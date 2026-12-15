@@ -24,15 +24,28 @@ _warnings.warn(
 )
 
 
-class _RedirectLoader:
-    """Loader returning an already-imported canonical module without re-executing."""
+def _is_initializing(module) -> bool:
+    """True while another thread is executing the module's import."""
+    spec = getattr(module, "__spec__", None)
+    return bool(getattr(spec, "_initializing", False))
 
-    def __init__(self, target_module):
-        self._target = target_module
-        self._canonical_spec = getattr(target_module, "__spec__", None)
+
+class _RedirectLoader:
+    """Loader returning the canonical module without re-executing it.
+
+    The canonical module is resolved in ``create_module`` (not in the finder)
+    so the normal import lock waits for any in-flight canonical import to finish
+    instead of observing a half-initialized module object.
+    """
+
+    def __init__(self, mapped_name: str):
+        self._mapped_name = mapped_name
+        self._canonical_spec = None
 
     def create_module(self, spec):
-        return self._target
+        module = _import_module(self._mapped_name)
+        self._canonical_spec = getattr(module, "__spec__", None)
+        return module
 
     def exec_module(self, module):
         # The import machinery calls ``_init_module_attrs`` between
@@ -59,15 +72,19 @@ class _AliasFinder:
             return None
         mapped = self.new_name + fullname[len(self.old_name):]
         module = _sys.modules.get(mapped)
-        if module is None:
-            module = _import_module(mapped)
-        # Do NOT pre-populate ``sys.modules[fullname]`` here: on Python 3.12+
+        search_locations = None
+        if module is not None and not _is_initializing(module):
+            search_locations = getattr(module, "__path__", None)
+        # Do NOT import or wait here (``find_spec`` runs under the import lock),
+        # and do NOT pre-populate ``sys.modules[fullname]``: on Python 3.12+
         # ``importlib._bootstrap._find_spec`` sees the entry and swaps the
         # returned spec for ``module.__spec__`` (the canonical name), which
         # would make the import machinery re-execute the target module under
-        # its canonical name. Let ``_load_unlocked`` install the alias entry.
-        spec = _ModuleSpec(fullname, _RedirectLoader(module))
-        spec.submodule_search_locations = getattr(module, "__path__", None)
+        # its canonical name. Let ``create_module`` resolve the canonical module
+        # and ``_load_unlocked`` install the alias entry.
+        spec = _ModuleSpec(fullname, _RedirectLoader(mapped))
+        if search_locations is not None:
+            spec.submodule_search_locations = search_locations
         return spec
 
 
@@ -81,10 +98,12 @@ if not any(
 
 # Alias whatever canonical submodules are already loaded without walking the
 # package eagerly: ``gateway_host`` must stay lazy until first attribute access.
+# Skip modules still initializing in another thread; the alias loader resolves
+# them after their canonical import completes.
 _new_prefix = _NEW_NAME + "."
 _snapshot = list(_sys.modules.items())
 for _name, _module in _snapshot:
-    if _module is None:
+    if _module is None or _is_initializing(_module):
         continue
     if _name == _NEW_NAME or _name.startswith(_new_prefix):
         _old_name = __name__ + _name[len(_NEW_NAME):]

@@ -211,3 +211,99 @@ def test_patch_old_dotted_path_targets_canonical_module(monkeypatch):
 
     with patch("praisonai.integration.host_app.is_legacy_host", return_value=True):
         assert host_app.is_legacy_host() is True
+
+
+def test_legacy_alias_waits_for_in_flight_canonical_import(tmp_path):
+    """A concurrent canonical import must not be cached while initializing.
+
+    Thread A pauses inside ``praisonai.ui_host.gateway_host``'s loader. Thread B
+    imports the legacy dotted path while the canonical module is still in
+    ``sys.modules`` with ``__spec__._initializing`` set; the alias must wait for
+    the canonical import to finish instead of binding to a half-built module.
+    """
+    _run_python(
+        """
+import importlib
+import sys
+import threading
+import time
+import warnings
+from importlib.machinery import PathFinder
+
+started = threading.Event()
+release = threading.Event()
+
+
+class SlowLoader:
+    def __init__(self, inner):
+        self.inner = inner
+
+    def create_module(self, spec):
+        if hasattr(self.inner, "create_module"):
+            return self.inner.create_module(spec)
+        return None
+
+    def exec_module(self, module):
+        started.set()
+        assert release.wait(5), "slow loader release timeout"
+        self.inner.exec_module(module)
+
+
+class SlowFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "praisonai.ui_host.gateway_host":
+            spec = PathFinder.find_spec(fullname, path)
+            if spec is not None and spec.loader is not None:
+                spec.loader = SlowLoader(spec.loader)
+            return spec
+        return None
+
+
+sys.meta_path.insert(0, SlowFinder())
+
+canonical = {}
+errors = []
+
+
+def import_canonical():
+    try:
+        canonical["module"] = importlib.import_module("praisonai.ui_host.gateway_host")
+    except BaseException as exc:
+        errors.append(exc)
+
+
+t = threading.Thread(target=import_canonical)
+t.start()
+assert started.wait(5), "canonical import never started"
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    import praisonai.integration
+assert "praisonai.integration.gateway_host" not in sys.modules, (
+    "initializing module was cached as a legacy alias"
+)
+
+legacy = {}
+
+
+def import_legacy():
+    try:
+        legacy["module"] = importlib.import_module("praisonai.integration.gateway_host")
+    except BaseException as exc:
+        errors.append(exc)
+
+
+b = threading.Thread(target=import_legacy)
+b.start()
+time.sleep(0.2)
+assert b.is_alive(), "legacy import returned before canonical import completed"
+release.set()
+t.join(5)
+b.join(5)
+assert not t.is_alive() and not b.is_alive()
+assert not errors, errors
+assert legacy["module"] is canonical["module"]
+assert legacy["module"] is sys.modules["praisonai.ui_host.gateway_host"]
+""",
+        tmp_path,
+    )
