@@ -30,7 +30,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ CLI | 5 | 125 | 40599 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 5052 |
+| ✅ Code Execution | 2 | 14 | 5071 |
 | ✅ Conditions | 1 | 3 | 1444 |
 | ✅ Configuration | 3 | 8 | 3446 |
 | ✅ Context Management | 16 | 37 | 15078 |

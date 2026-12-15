@@ -7,9 +7,11 @@ Usage:
     praisonai dashboard                # Dashboard on :8082 (or: praisonai claw)
     praisonai dashboard --port 9000    # Custom port
     praisonai dashboard --app my.py    # Custom app file
+    praisonai-bot claw --config team-chat.yaml   # Chat with a gateway config's team
 """
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -92,7 +94,7 @@ def _ensure_default_app() -> Path:
     return DEFAULT_APP
 
 
-def _run_server(cmd) -> None:
+def _run_server(cmd, env=None) -> None:
     """Run the aiui server and stop it when this process is stopped.
 
     subprocess.run left the server running when this process got SIGTERM (a
@@ -106,7 +108,7 @@ def _run_server(cmd) -> None:
     def _on_sigterm(signum, frame):
         raise KeyboardInterrupt
 
-    proc = subprocess.Popen(cmd)
+    proc = subprocess.Popen(cmd, env=env)
     try:
         previous = signal.signal(signal.SIGTERM, _on_sigterm)
     except ValueError:  # not the main thread
@@ -143,6 +145,10 @@ def claw(
         None, "--app", "-a", help="Custom app.py file (default: ~/.praisonai/claw/app.py)"
     ),
     reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload"),
+    config: Optional[str] = typer.Option(
+        None, "--config", "-c",
+        help="Gateway YAML with a 'rooms:' team; opens a chat with that team (no tokens needed)",
+    ),
 ):
     """
     Launch the PraisonAI 🦅 Dashboard (same app as ``praisonai dashboard``).
@@ -154,6 +160,7 @@ def claw(
         praisonai dashboard          # or: praisonai claw
         praisonai dashboard --port 9000
         praisonai dashboard --app my-dashboard.py
+        praisonai-bot claw --config examples/yaml/team-chat.yaml
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -169,7 +176,44 @@ def claw(
         sys.exit(1)
 
     # 2. Resolve app file
-    if app_file:
+    if not isinstance(config, str):
+        config = None  # called as a function (praisonai dashboard) without it
+    if config and app_file:
+        print("\033[91mERROR: use --config or --app, not both\033[0m")
+        sys.exit(1)
+    env = None
+    if config:
+        if not Path(config).is_file():
+            print(f"\033[91mERROR: Config file not found: {config}\033[0m")
+            sys.exit(1)
+        # Catch the common mistakes here, before the server starts; the full
+        # build (agents, rooms) still runs in the server process.
+        import yaml
+
+        try:
+            data = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
+            problem = None if isinstance(data, dict) and data.get("rooms") else "no rooms: section"
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            problem = str(exc).splitlines()[0]
+        if problem:
+            print(f"\033[91mERROR: Cannot open the team chat from {config}: {problem}\033[0m")
+            sys.exit(1)
+        # The team chat spends model credit and has no sign-in, so keep it on
+        # this machine. The shared guard has no token to accept here: refuse.
+        from praisonaiagents.agent.launch_security import require_bind_token
+
+        try:
+            require_bind_token(host, None, server="The team chat",
+                               hint="It has no sign-in yet")
+        except ValueError as exc:
+            print(f"\033[91mERROR: {exc}\033[0m")
+            sys.exit(1)
+        # Passed to the server process only; this process's env is untouched.
+        env = {**os.environ, "PRAISONAI_TEAM_CONFIG": str(Path(config).resolve())}
+        import praisonai_bot.claw
+
+        resolved = Path(praisonai_bot.claw.__file__).parent / "team_app.py"
+    elif app_file:
         resolved = Path(app_file)
         if not resolved.exists():
             print(f"\033[91mERROR: App file not found: {app_file}\033[0m")
@@ -199,6 +243,6 @@ def claw(
     print("")
 
     try:
-        _run_server(cmd)
+        _run_server(cmd, env)
     except KeyboardInterrupt:
         print("\n🦅 Dashboard stopped.")
