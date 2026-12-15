@@ -256,7 +256,9 @@ def test_build_app_turns_a_bad_config_into_one_line(tmp_path, monkeypatch, text)
         build_app(str(cfg))
 
 
-def test_load_team_needs_a_room(tmp_path):
+def test_load_team_needs_a_room(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     cfg = tmp_path / "g.yaml"
     cfg.write_text(
         "agents:\n  a:\n    instructions: hi\n"
@@ -315,9 +317,10 @@ def launch(monkeypatch):
     return run
 
 
-def test_claw_config_opens_the_team_app(launch, tmp_path):
+def test_claw_config_opens_the_team_app(launch, tmp_path, monkeypatch):
     import os
 
+    monkeypatch.delenv("PRAISONAI_TEAM_CONFIG", raising=False)
     cfg = tmp_path / "team.yaml"
     cfg.write_text("rooms:\n  team:\n    members: [a]\n")
     [(cmd, env)] = launch(app_file=None, config=str(cfg))

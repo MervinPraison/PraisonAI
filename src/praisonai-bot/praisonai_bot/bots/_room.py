@@ -396,16 +396,28 @@ class GatewayRoom:
         shown = False  # any part of any turn reached the chat
         viewed = False  # an on_turn callback showed a turn to its viewer
         pending_reply = False
+        # A finished turn the room has not recorded yet: the room appends a
+        # turn only after its reply returns, so a stop while the turn is being
+        # shown would otherwise drop it from history.
+        inflight: RoomEvent | None = None
 
         def voiced(aid: str, speak: Any) -> Any:
             if target is None and on_turn is None:
                 return speak
 
             async def reply(transcript: str) -> str:
-                nonlocal shown, viewed, pending_reply
+                nonlocal shown, viewed, pending_reply, inflight
+                rnd = room._scheduled_round(aid)  # the round the room tags this turn with
                 content = await speak(transcript) or ""
                 if not content.strip():
                     return content  # a blank turn has nothing to show
+                inflight = RoomEvent(speaker=aid, content=content, round=rnd)
+                out = await show(content)
+                inflight = None  # returned normally: the room records it now
+                return out
+
+            async def show(content: str) -> str:
+                nonlocal shown, viewed, pending_reply
                 if on_turn is not None:
                     try:
                         await on_turn(aid, content)
@@ -449,6 +461,8 @@ class GatewayRoom:
             # Someone already saw some turns: keep them (with their rounds) in
             # history so a retry does not redo them.
             turns = list(room.transcript[start:])
+            if inflight is not None:
+                turns.append(inflight)  # stopped while it was being shown
             logger.warning(
                 "Room %r stopped early; keeping %d finished turn(s)",
                 self.config.name, len(turns), exc_info=True,
