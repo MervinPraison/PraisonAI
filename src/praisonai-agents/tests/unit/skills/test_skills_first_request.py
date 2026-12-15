@@ -70,13 +70,14 @@ def test_first_request_advertises_skill_and_offers_reader(project, config_kind, 
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-def test_first_turn_scripted_read_of_skill_succeeds(project, use_async):
+@pytest.mark.parametrize("config_kind", ["auto_discover", "explicit_path"])
+def test_first_turn_scripted_read_of_skill_succeeds(project, config_kind, use_async):
     skill_md = str(project / "SKILL.md")
     model = ScriptedModel(
         [ScriptedModel.tool_call("read_file", {"filepath": skill_md}), "done"],
         model="gpt-4o",
     )
-    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+    agent = Agent(instructions="Helper.", llm=model, skills=_configs(project)[config_kind])
 
     _run(agent, "use the playbook", use_async)
 
@@ -105,6 +106,23 @@ def test_disabled_skill_tools_still_advertise_without_reader(project, monkeypatc
     req = model.requests[0]
     assert SKILL_NAME in (req.system_prompt or "")
     assert "read_file" not in req.tool_names
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_first_request_respects_explicit_tool_list(project, use_async):
+    def allowed_tool() -> str:
+        """Return a fixture value."""
+        return "ok"
+
+    model = ScriptedModel(["ok"])
+    agent = Agent(instructions="Helper.", llm=model, skills=SkillsConfig(auto_discover=True))
+    if use_async:
+        asyncio.run(agent.achat("first", tools=[allowed_tool]))
+    else:
+        agent.chat("first", tools=[allowed_tool])
+
+    assert SKILL_NAME in model.requests[0].system_prompt
+    assert model.requests[0].tool_names == ("allowed_tool",)
 
 
 def test_skills_off_stays_lazy(project):

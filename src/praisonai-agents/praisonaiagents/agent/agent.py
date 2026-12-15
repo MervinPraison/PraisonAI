@@ -3226,11 +3226,8 @@ Summary:"""
     @property
     def skill_manager(self) -> Optional[Any]:
         """Lazily initialize SkillManager only when skills are accessed."""
-        auto_discover = bool(getattr(self, "_skills_auto_discover", False))
-        should_init = self._skill_manager is None and (
-            self._skills or self._skills_dirs or auto_discover
-        )
-        if should_init:
+        if self._skills_pending():
+            auto_discover = bool(getattr(self, "_skills_auto_discover", False))
             from ..skills import SkillManager
             self._skill_manager = SkillManager()
 
