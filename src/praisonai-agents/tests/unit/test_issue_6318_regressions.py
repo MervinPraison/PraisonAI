@@ -26,6 +26,33 @@ def test_compaction_keeps_newest_message(strategy, with_system, preserve_recent)
     assert out[-1] == {"role": "user", "content": big}
 
 
+
+async def _fake_summary(_text):
+    return "earlier turns were small talk"
+
+
+@pytest.mark.parametrize("strategy", [CompactionStrategy.SUMMARIZE, CompactionStrategy.LLM_SUMMARIZE])
+@pytest.mark.parametrize("llm_fn", [None, _fake_summary])
+@pytest.mark.parametrize("preserve_recent", [0, 2])
+def test_summarizing_compaction_keeps_newest_message(strategy, llm_fn, preserve_recent):
+    c = ContextCompactor(
+        max_tokens=200,
+        strategy=strategy,
+        preserve_recent=preserve_recent,
+        llm_summarize_fn=llm_fn,
+    )
+    current = {"role": "user", "content": "what is 2 + 2?"}
+    msgs = [{"role": "system", "content": "You are helpful."}]
+    for _ in range(3):
+        msgs += [
+            {"role": "user", "content": "hi " * 100},
+            {"role": "assistant", "content": "ok " * 100},
+        ]
+    msgs.append(current)
+    out, _ = c.compact(msgs)
+    assert out[-1] == current
+
+
 def test_artifact_store_stays_inside_root(tmp_path):
     root = tmp_path / "store"
     store = FileSystemArtifactStore(base_dir=str(root))

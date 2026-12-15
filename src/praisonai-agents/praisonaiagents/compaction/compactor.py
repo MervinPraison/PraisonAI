@@ -939,10 +939,11 @@ class ContextCompactor:
         
         # Choose the recent/older boundary by count, then snap it so a
         # tool_calls message and its result are never split across it.
-        if len(other_msgs) > self.preserve_recent:
-            cut = self._snap_to_pair_boundary(
-                other_msgs, len(other_msgs) - self.preserve_recent
-            )
+        # Keep at least the newest message even when preserve_recent=0,
+        # as _truncate does, so the current user turn is never summarised away.
+        keep = max(self.preserve_recent, 1)
+        if len(other_msgs) > keep:
+            cut = self._snap_to_pair_boundary(other_msgs, len(other_msgs) - keep)
         else:
             cut = 0
         recent = other_msgs[cut:]
@@ -1088,9 +1089,11 @@ class ContextCompactor:
         
         # Keep recent messages, snapping the boundary so tool_calls/result
         # pairs are never split across the recent/older divide.
-        if len(other_msgs) > self.preserve_recent:
+        # Keep at least the newest message even when preserve_recent=0.
+        keep = max(self.preserve_recent, 1)
+        if len(other_msgs) > keep:
             recent_cut = self._snap_to_pair_boundary(
-                other_msgs, len(other_msgs) - self.preserve_recent
+                other_msgs, len(other_msgs) - keep
             )
         else:
             recent_cut = 0
@@ -1104,7 +1107,7 @@ class ContextCompactor:
             # Iterative: summarize only new messages since previous summary
             # Calculate how many old messages to summarize based on global position
             messages_since_summary = total_original_messages - self._previous_summary_global_idx
-            new_older_messages = max(0, messages_since_summary - self.preserve_recent)
+            new_older_messages = max(0, messages_since_summary - keep)
             if new_older_messages > 0:
                 to_summarize = other_msgs[-messages_since_summary:recent_cut]
             else:
@@ -1206,9 +1209,11 @@ class ContextCompactor:
         
         # Keep recent messages, snapping the boundary so tool_calls/result
         # pairs are never split across the recent/older divide.
-        if len(other_msgs) > self.preserve_recent:
+        # Keep at least the newest message even when preserve_recent=0.
+        keep = max(self.preserve_recent, 1)
+        if len(other_msgs) > keep:
             recent_cut = self._snap_to_pair_boundary(
-                other_msgs, len(other_msgs) - self.preserve_recent
+                other_msgs, len(other_msgs) - keep
             )
         else:
             recent_cut = 0
@@ -1221,7 +1226,7 @@ class ContextCompactor:
             total_original_messages > self._previous_summary_global_idx):
             # Iterative: summarize only new messages since previous summary
             messages_since_summary = total_original_messages - self._previous_summary_global_idx
-            new_older_messages = max(0, messages_since_summary - self.preserve_recent)
+            new_older_messages = max(0, messages_since_summary - keep)
             if new_older_messages > 0:
                 older = other_msgs[-messages_since_summary:recent_cut]
             else:
