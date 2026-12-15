@@ -316,3 +316,9 @@ def test_claw_called_without_config_still_works(launch, tmp_path):
     app.write_text("")
     [(cmd, env)] = launch(app_file=str(app))
     assert cmd[cmd.index("run") + 1] == str(app) and env is None
+
+
+def test_sync_chat_refuses_on_turn():
+    room = _room()
+    with pytest.raises(TypeError, match="achat"):
+        room.chat("hi", on_turn=_collect([]))

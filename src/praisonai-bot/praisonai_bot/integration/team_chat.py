@@ -95,6 +95,7 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     async def reply(msg: Any) -> None:
         sid = getattr(msg, "session_id", None)  # aiui MessageContext.session_id
         if not sid:
+            logger.debug("Team chat message has no session id; it runs without history")
             await run(fresh(), str(msg))
             return
         if sid not in sessions:

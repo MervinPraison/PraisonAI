@@ -21,8 +21,9 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
   not fully posted (and every turn after it, to keep the order) goes into the
   primary reply, minus any part a voice already delivered.
 * **Turn callback (optional, async only)** — ``achat(..., on_turn=fn)`` awaits
-  ``fn(member, text)`` as each member finishes a non-blank turn, so a caller
-  such as the browser team chat can show the turns one by one.
+  ``fn(member, text)`` inline as each member finishes a non-blank turn (before
+  any voice post), so a caller such as the browser team chat can show the
+  turns one by one. Keep it quick.
 """
 
 from __future__ import annotations
@@ -483,9 +484,11 @@ class GatewayRoom:
         prompt: str,
         attachments: Optional[List[str]] = None,
         cancel_token: Any = None,
-        **_: Any,
+        **kwargs: Any,
     ) -> str:
         """Sync entry point (the session runs this in an executor thread)."""
+        if kwargs.get("on_turn") is not None:
+            raise TypeError("on_turn is supported by achat() only")
         return asyncio.run(self._run(prompt, True, attachments, cancel_token))
 
     def start(self, prompt: str, **kwargs: Any) -> str:
