@@ -41,7 +41,7 @@ Then run the same team in a Telegram group, each agent as its own bot, with a 07
 </td>
 <td width="33%" valign="top">
 <a href="src/praisonai-bot"><b>Bot</b></a><br />
-<sub>Your agent on Telegram, Discord, Slack and WhatsApp, 24/7.</sub><br />
+<sub>Your agent on Telegram, Discord, Slack and WhatsApp, 24/7. Add <code>[bot]</code> for Discord and Slack.</sub><br />
 <code>pip install praisonai-bot</code><br />
 <code>praisonai-bot onboard</code>
 </td>
