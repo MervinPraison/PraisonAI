@@ -205,6 +205,26 @@ class TestModelInfoResolution:
         )
         assert result.route == CompactionRoute.FITS
 
+    def test_output_reserve_uses_the_budgeters_effective_window(self, monkeypatch):
+        import sys
+        from types import SimpleNamespace
+
+        from praisonaiagents.context.budgeter import ContextBudgeter
+
+        model_cost = {"local-8k": {"max_input_tokens": 8192, "max_output_tokens": 8192}}
+        monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(model_cost=model_cost))
+
+        larger = ContextBudgeter(model="local-8k", model_limit=16384)
+        assert larger.output_reserve == 8192
+        assert larger.usable == 8192
+
+        smaller = ContextBudgeter(model="local-8k", model_limit=1024)
+        assert smaller.output_reserve == 256
+        assert smaller.usable == 768
+
+        explicit = ContextBudgeter(model="local-8k", model_limit=8192, output_reserve=7000)
+        assert explicit.output_reserve == 7000
+
     def test_falls_back_to_static_when_litellm_absent(self, monkeypatch):
         """When litellm is unavailable, the static table is used."""
         import praisonaiagents.context.budgeter as budgeter
