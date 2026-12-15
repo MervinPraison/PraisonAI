@@ -441,8 +441,10 @@ class GatewayRoom:
         try:
             turns = await room.on_message(opener)
         except Exception as exc:  # includes a cancel (InterruptedError)
-            if not (shown or viewed):
-                raise  # nothing reached the group: the turn stays retryable
+            # A group run counts only what reached the group; a callback-only
+            # run (no target) counts what the viewer saw.
+            if not (shown or (viewed and target is None)):
+                raise  # nothing reached anyone: the turn stays retryable
             # Someone already saw some turns: keep them in history so a retry
             # does not redo them.
             logger.warning(
