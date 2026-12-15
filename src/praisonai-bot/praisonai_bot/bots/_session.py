@@ -1887,6 +1887,7 @@ class BotSessionManager:
         # finally below regardless of outcome). ``None`` when no gate is set.
         _admission_cm = None
         _admission_active = False
+        _deferred_agent_cleanup = False
         # Issue #3804: mark this session in-flight for the duration of the turn
         # so the memory-pressure sweep never soft-evicts a cache with a live
         # turn executing against it. Set inside the user_lock below, cleared in
@@ -1963,7 +1964,6 @@ class BotSessionManager:
                     # (not only the history swap) so concurrent users on a shared
                     # Agent instance never observe each other's chat_history.
                     await agent_lock.acquire()
-                    _deferred_agent_cleanup = False
                     try:
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
@@ -2208,6 +2208,13 @@ class BotSessionManager:
                                     )
                             raise
                         finally:
+                            # The worker already copied this context; reset the
+                            # caller's clarify binding here so a later tool in
+                            # this task cannot see the finished turn's handler.
+                            if _clarify_token is not None:
+                                from praisonaiagents.tools.clarify import reset_clarify_handler
+                                reset_clarify_handler(_clarify_token)
+                                _clarify_token = None
                             # A cancelled/timed-out executor worker can still be
                             # running with this turn's messages. Do not restore
                             # the shared client or release the agent lock until
@@ -2215,16 +2222,21 @@ class BotSessionManager:
                             # endpoint override could receive those messages.
                             # Return the timeout/cancellation reply promptly and
                             # finish restoration in a background task that owns
-                            # the lock until the worker exits.
+                            # the lock and admission slot until the worker exits.
                             if _worker_future is not None and not _worker_future.done():
                                 _deferred_agent_cleanup = True
+                                deferred_admission = (
+                                    _admission_cm if _admission_active else None
+                                )
+                                if deferred_admission is not None:
+                                    _admission_active = False
                                 deferred_state = (
                                     saved_history,
-                                    _clarify_token,
                                     _restore_tools,
                                     _restore_model,
                                     controller,
                                     storage_key,
+                                    deferred_admission,
                                 )
 
                                 async def _finish_deferred_turn():
@@ -2238,22 +2250,13 @@ class BotSessionManager:
                                                 break
                                         (
                                             d_saved_history,
-                                            d_clarify_token,
                                             d_restore_tools,
                                             d_restore_model,
                                             d_controller,
                                             d_storage_key,
+                                            d_admission_cm,
                                         ) = deferred_state
                                         agent.chat_history = d_saved_history
-                                        if d_clarify_token is not None:
-                                            # The token belongs to the finished
-                                            # caller's context; this task only
-                                            # needs to clear its own copy.
-                                            try:
-                                                from praisonaiagents.tools.clarify import set_clarify_handler
-                                                set_clarify_handler(None)
-                                            except Exception:  # noqa: BLE001 - best-effort
-                                                pass
                                         if d_restore_tools is not None:
                                             d_restore_tools()
                                         if d_restore_model is not None:
@@ -2261,6 +2264,16 @@ class BotSessionManager:
                                         if d_controller:
                                             self._active_runs.pop(d_storage_key, None)
                                     finally:
+                                        if d_admission_cm is not None:
+                                            try:
+                                                await d_admission_cm.__aexit__(
+                                                    None, None, None
+                                                )
+                                            except Exception:  # noqa: BLE001
+                                                logger.debug(
+                                                    "Failed to release deferred admission slot",
+                                                    exc_info=True,
+                                                )
                                         agent_lock.release()
 
                                 cleanup_task = asyncio.create_task(_finish_deferred_turn())
@@ -2270,9 +2283,6 @@ class BotSessionManager:
                                 )
                             else:
                                 agent.chat_history = saved_history
-                                if _clarify_token is not None:
-                                    from praisonaiagents.tools.clarify import reset_clarify_handler
-                                    reset_clarify_handler(_clarify_token)
                                 # Restore the agent's original toolset if a
                                 # per-route policy scoped it for this turn.
                                 if _restore_tools is not None:
