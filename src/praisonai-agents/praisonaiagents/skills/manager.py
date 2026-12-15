@@ -68,7 +68,7 @@ class SkillManager:
         self._validation_cache: Dict[str, ValidationResult] = {}
         # Bumped whenever the index changes so callers that cache a prompt
         # built from it (e.g. Agent) rebuild it on the next turn.
-        self.revision = 0
+        self._revision = 0
 
         # Initialize capability validator
         if enforcement_level is None:
@@ -131,7 +131,7 @@ class SkillManager:
         self._discover_dirs = list(skill_dirs) if skill_dirs else None
         self._discover_include_defaults = include_defaults
         self._discovered = True
-        self.revision += 1
+        self._revision += 1
         return len(props_list)
 
     def reload(self) -> Dict[str, List[str]]:
@@ -214,7 +214,7 @@ class SkillManager:
         self._validation_cache.clear()
         self._discovered = True
         if added or changed or removed:
-            self.revision += 1
+            self._revision += 1
 
         return {
             "added": added,
@@ -384,7 +384,7 @@ class SkillManager:
         if skill:
             skill._source_mtime = self._current_mtime(skill.properties)
             self._skills[skill.properties.name] = skill
-            self.revision += 1
+            self._revision += 1
         return skill
 
     def add_skill_by_name(
@@ -750,6 +750,7 @@ version: 1.0.0
         if properties.name == skill.properties.name:
             skill.properties = properties
             self._validation_cache.pop(properties.name, None)
+            self._revision += 1
             self.activate(skill)
 
     def edit_skill(self, name: str, content: str,
@@ -924,6 +925,7 @@ version: 1.0.0
             import shutil
             shutil.rmtree(skill.properties.path)
             self._skills.pop(name, None)
+            self._revision += 1
             
             return {"success": True, "skill": name, "path": str(skill.properties.path)}
             
@@ -966,6 +968,7 @@ version: 1.0.0
 
             shutil.move(str(skill.properties.path), str(dest))
             self._skills.pop(name, None)
+            self._revision += 1
 
             return {"success": True, "skill": name, "archive_path": str(dest)}
 
@@ -1726,7 +1729,9 @@ version: 1.0.0
 
     def clear(self) -> None:
         """Clear all loaded skills."""
-        self._skills.clear()
+        if self._skills:
+            self._skills.clear()
+            self._revision += 1
         self._bundles.clear()
         self._selected_bundles.clear()
         self._discovered_names.clear()

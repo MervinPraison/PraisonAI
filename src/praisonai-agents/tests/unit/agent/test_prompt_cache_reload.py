@@ -7,6 +7,7 @@ up edits, so the agent kept sending the stale rules and skill metadata.
 
 import asyncio
 import os
+import shutil
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,7 @@ def project(tmp_path, monkeypatch):
     home.mkdir()
     proj = tmp_path / "proj"
     proj.mkdir()
+    (proj / ".git").mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
     monkeypatch.chdir(proj)
@@ -79,9 +81,22 @@ def test_unchanged_turns_reuse_cached_prompt(project):
     agent = Agent(name="a", instructions="Be brief.", llm=model)
     with patch.object(agent, "get_rules_context", wraps=agent.get_rules_context) as build_rules:
         agent.start("one")
+        agent.rules_manager.reload()
         agent.start("two")
         build_rules.assert_called_once_with()
     assert all("RULE_V1" in r.system_prompt for r in model.requests)
+
+
+def test_rules_disabled_stays_lazy_across_turns(project):
+    (project / "AGENTS.md").write_text("Marker RULE_DISABLED\n", encoding="utf-8")
+    model = ScriptedModel(["ok", "ok"])
+    agent = Agent(instructions="Be brief.", llm=model, rules=False)
+
+    agent.start("one")
+    agent.start("two")
+
+    assert not agent._rules_manager_initialized
+    assert all("RULE_DISABLED" not in req.system_prompt for req in model.requests)
 
 
 def _write_skill(skills_dir, name, description):
@@ -121,7 +136,6 @@ def test_skill_reload_reaches_next_request(project, use_async):
     prompt = model.requests[-1].system_prompt
     assert "DESC_V2" in prompt and "DESC_V1" not in prompt
 
-    import shutil
     shutil.rmtree(skills_dir / "alpha-skill")
     report = agent.skill_manager.reload()
     assert report["removed"] == ["alpha-skill"]
@@ -129,3 +143,7 @@ def test_skill_reload_reaches_next_request(project, use_async):
     prompt = model.requests[-1].system_prompt
     assert "alpha-skill" not in prompt and "DESC_V2" not in prompt
     assert "BETA_KEEP" in prompt
+
+    agent.skill_manager.clear()
+    _turn(agent, "five", use_async)
+    assert "BETA_KEEP" not in model.requests[-1].system_prompt

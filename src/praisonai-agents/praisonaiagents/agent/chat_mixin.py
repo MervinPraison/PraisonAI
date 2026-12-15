@@ -884,8 +884,8 @@ class ChatMixin:
                 self._skills or self._skills_dirs or getattr(self, "_skills_auto_discover", False)
             ) else None
             sources_key = (
-                getattr(rules_mgr, "revision", None),
-                getattr(skill_mgr, "revision", None),
+                getattr(rules_mgr, "_revision", None),
+                getattr(skill_mgr, "_revision", None),
             )
             cache_key = (persona_key, tools_key, self._offers_edit_tool(tools), sources_key)
 
