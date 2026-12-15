@@ -297,6 +297,8 @@ def _reparse_structured_output(agents_instance, task, task_id, task_output, raw_
             # Enforce the schema when output_json is a Pydantic model.
             if hasattr(task.output_json, "model_validate"):
                 parsed = task.output_json.model_validate(parsed).model_dump(mode="json")
+            if not isinstance(parsed, dict):
+                raise TypeError("Task JSON output must be an object")
             task_output.json_dict = parsed
             task_output.output_format = "JSON"
         except Exception as e:
@@ -1736,8 +1738,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         }
         return task_output, True
 
-    def _apply_task_guardrail(self, task, task_id, task_output, *, final_attempt=False):
-        """Validate the task result, retrying only when the runner has attempts left."""
+    def _apply_task_guardrail(self, task, task_id, task_output):
+        """Validate the task result and signal whether the runner should retry."""
         if not task._guardrail_fn:
             return task_output, False
 
@@ -1780,7 +1782,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info("Task %s: Guardrail validation passed", task_id)
             return task_output, False
 
-        if final_attempt or task.retry_count >= _task_retry_limit(self, task):
+        if task.retry_count >= _task_retry_limit(self, task):
             task.status = "failed"
             failure = "due to guardrail processing error" if processing_error else "guardrail validation"
             raise Exception(
@@ -1797,7 +1799,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)
         return task_output, True
 
-    async def _aapply_task_guardrail(self, task, task_id, task_output, *, final_attempt=False):
+    async def _aapply_task_guardrail(self, task, task_id, task_output):
         """Async wrapper for _apply_task_guardrail.
 
         A string/LLMGuardrail guardrail fires a *blocking* LLM call inside
@@ -1815,7 +1817,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         return await loop.run_in_executor(
             None,
             copy_context_to_callable(
-                lambda: self._apply_task_guardrail(task, task_id, task_output, final_attempt=final_attempt)
+                lambda: self._apply_task_guardrail(task, task_id, task_output)
             ),
         )
 
@@ -1948,9 +1950,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 if task_output and self.completion_checker(task, task_output.raw):
                     # Apply guardrail validation using shared helper (offloaded to
                     # a thread so a blocking LLM guardrail does not stall the loop)
-                    task_output, should_retry = await self._aapply_task_guardrail(
-                        task, task_id, task_output, final_attempt=retries + 1 == attempt_limit
-                    )
+                    task_output, should_retry = await self._aapply_task_guardrail(task, task_id, task_output)
                     if not should_retry:
                         # A person reviews only what already passed the automatic
                         # checks, mirroring run_task. Without this an async task
@@ -2605,9 +2605,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task_output = self.execute_task(task_id)
                 if task_output and self.completion_checker(task, task_output.raw):
                     # Apply guardrail validation using shared helper
-                    task_output, should_retry = self._apply_task_guardrail(
-                        task, task_id, task_output, final_attempt=retries + 1 == attempt_limit
-                    )
+                    task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
                     if not should_retry:
                         # A person reviews only what already passed the automatic
                         # checks: waking someone to reject output a guardrail

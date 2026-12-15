@@ -30,7 +30,7 @@ def _isolate_env(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("max_retries,expected_attempts", [(0, 1), (1, 1), (2, 2), (3, 3)])
-def test_sync_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries, expected_attempts):
+def test_sync_task_guardrail_exhausted_preserves_attempt_budget(max_retries, expected_attempts):
     model = ScriptedModel(["BAD-OUTPUT"] * expected_attempts)
     agent = Agent(name="A", instructions="test", llm=model, output="silent")
     task = Task(
@@ -41,8 +41,12 @@ def test_sync_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries
         guardrail=lambda out: (False, "rejected"),
     )
     team = AgentTeam(agents=[agent], tasks=[task], output="silent")
-    with pytest.raises(Exception, match="Task failed guardrail validation"):
-        team.start()
+    if max_retries == 0:
+        with pytest.raises(Exception, match="Task failed guardrail validation"):
+            team.start()
+    else:
+        result = team.start()
+        assert list(result["task_status"].values()) == ["failed"]
 
     assert task.status == "failed"
     assert len(model.requests) == expected_attempts
@@ -50,7 +54,7 @@ def test_sync_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("max_retries,expected_attempts", [(0, 1), (1, 1), (2, 2), (3, 3)])
-async def test_async_task_guardrail_exhausted_raises_and_honors_retry_count(max_retries, expected_attempts):
+async def test_async_task_guardrail_exhausted_preserves_attempt_budget(max_retries, expected_attempts):
     model = ScriptedModel(["BAD-OUTPUT"] * expected_attempts)
     agent = Agent(name="A", instructions="test", llm=model, output="silent")
     task = Task(
@@ -62,8 +66,12 @@ async def test_async_task_guardrail_exhausted_raises_and_honors_retry_count(max_
         guardrail=lambda out: (False, "rejected"),
     )
     team = AgentTeam(agents=[agent], tasks=[task], output="silent")
-    with pytest.raises(Exception, match="Task failed guardrail validation"):
-        await team.astart()
+    if max_retries == 0:
+        with pytest.raises(Exception, match="Task failed guardrail validation"):
+            await team.astart()
+    else:
+        result = await team.astart()
+        assert list(result["task_status"].values()) == ["failed"]
 
     assert task.status == "failed"
     assert len(model.requests) == expected_attempts
@@ -258,25 +266,47 @@ async def test_guardrail_rejection_respects_attempts_used_by_completion_check(en
         hooks={"completion_checker": lambda *_: next(completion_checks)},
     )
 
-    with pytest.raises(Exception, match="Rejected on the final attempt"):
-        if entry == "astart":
-            await team.astart()
-        else:
-            team.start()
+    result = await team.astart() if entry == "astart" else team.start()
 
+    assert list(result["task_status"].values()) == ["failed"]
     assert len(model.requests) == 2
     assert task.status == "failed"
 
 
-def test_guardrail_rewrite_preserves_task_json_result_contract():
+@pytest.mark.parametrize("rewritten", ["null", "[1, 2]", "42", '"text"'])
+def test_guardrail_rewrite_preserves_task_json_result_contract(rewritten):
     agent = Agent(instructions="Produce JSON", llm=ScriptedModel(['{"name": "alice"}']), output="silent")
     task = Task(
         description="Produce a JSON object",
         agent=agent,
         output_json=True,
         max_retries=0,
-        guardrail=lambda _: (True, "null"),
+        guardrail=lambda _: (True, rewritten),
     )
     with pytest.raises(Exception, match="failed JSON validation"):
         AgentTeam(agents=[agent], tasks=[task], output="silent").start()
     assert task.status == "failed"
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dependent_async", [False, True])
+@pytest.mark.parametrize("on_error", ["stop", "continue"])
+async def test_guardrail_exhaustion_preserves_async_dependent_policy(dependent_async, on_error):
+    upstream = Agent(instructions="Give an answer", llm=ScriptedModel(["first", "second"]), output="silent")
+    downstream = Agent(instructions="Continue the task", llm=ScriptedModel(["finished"]), output="silent")
+    first = Task(
+        name="first", description="Give an answer", agent=upstream,
+        max_retries=2, async_execution=True, guardrail=lambda _: (False, "Rejected"),
+        output_variable="answer",
+    )
+    second = Task(
+        name="second", description="Continue when allowed", agent=downstream,
+        async_execution=dependent_async, context=[first], on_error=on_error,
+    )
+    team = AgentTeam(agents=[upstream, downstream], tasks=[first, second], output="silent")
+    await team.astart()
+
+    assert first.status == "failed"
+    assert "answer" not in team.variables
+    assert second.status == ("completed" if on_error == "continue" else "failed")
