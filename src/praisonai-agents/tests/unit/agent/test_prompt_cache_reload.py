@@ -147,3 +147,24 @@ def test_skill_reload_reaches_next_request(project, use_async):
     agent.skill_manager.clear()
     _turn(agent, "five", use_async)
     assert "BETA_KEEP" not in model.requests[-1].system_prompt
+
+
+def test_bundle_selection_and_clear_refresh_the_cached_prompt(project):
+    from praisonaiagents.skills.bundles import BundleManifest
+
+    skills_dir = project / "skills"
+    skills_dir.mkdir()
+    model = ScriptedModel(["ok"] * 4)
+    agent = Agent(instructions="Be brief.", llm=model, skills=SkillsConfig(dirs=[str(skills_dir)]))
+    agent.start("one")
+    agent.start("two")
+    manager = agent.skill_manager
+    manager.add_bundle(BundleManifest("bundle", instruction="BUNDLE_MARKER"))
+
+    manager.resolve(["@bundle"])
+    agent.start("three")
+    assert "BUNDLE_MARKER" in model.requests[-1].system_prompt
+
+    manager.clear()
+    agent.start("four")
+    assert "BUNDLE_MARKER" not in model.requests[-1].system_prompt

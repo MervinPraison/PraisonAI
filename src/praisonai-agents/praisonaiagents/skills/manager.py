@@ -354,6 +354,8 @@ class SkillManager:
             # be surfaced in the prompt, including nested bundles.
             if name not in self._selected_bundles:
                 self._selected_bundles.append(name)
+                if manifest.instruction:
+                    self._revision += 1
             for member in manifest.skills:
                 _expand(member, stack + (name,))
 
@@ -1729,9 +1731,9 @@ version: 1.0.0
 
     def clear(self) -> None:
         """Clear all loaded skills."""
-        if self._skills:
-            self._skills.clear()
+        if self._skills or self._selected_bundles:
             self._revision += 1
+        self._skills.clear()
         self._bundles.clear()
         self._selected_bundles.clear()
         self._discovered_names.clear()
