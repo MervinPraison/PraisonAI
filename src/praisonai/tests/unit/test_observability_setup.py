@@ -190,6 +190,63 @@ def test_activate_context_emitter_refcounts_overlapping_runs(monkeypatch):
     assert len(sink_instances[0].bridge.events) == 1
 
 
+def test_permanent_install_survives_temporary_fanout_restore(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import (
+        ContextTraceEmitter,
+        set_context_emitter,
+    )
+
+    class RecordingSink:
+        def __init__(self):
+            self.events = []
+
+        def emit(self, event):
+            self.events.append(event)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+    original_sink = RecordingSink()
+    active = ContextTraceEmitter(sink=original_sink, session_id="replay-permanent", enabled=True)
+    set_context_emitter(active)
+
+    activation = langfuse_obs.activate_context_emitter()
+    assert activation is not None
+    langfuse_obs.install_context_emitter()
+    activation.restore()
+
+    # The permanent install keeps the shared recorder emitter fanned out to
+    # Langfuse after the temporary run releases its reference.
+    assert active._sink is not original_sink
+    active.agent_start("Researcher")
+    assert len(original_sink.events) == 1
+    assert len(sink_instances[0].bridge.events) == 1
+
+
+def test_permanent_install_survives_temporary_langfuse_restore(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    activation = langfuse_obs.activate_context_emitter()
+    assert activation is not None
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+
+    installed = langfuse_obs.install_context_emitter()
+    assert installed is langfuse_obs.get_context_emitter()
+    activation.restore()
+
+    # Permanent installation must not be undone by the earlier temporary
+    # activation's token reset.
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+    assert get_context_emitter().enabled
+
+
 def test_observability_session_keeps_replay_recording_with_langfuse(monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
     monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))

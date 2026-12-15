@@ -345,6 +345,9 @@ _context_bridge: Optional[Any] = None
 _active_run_key_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "praisonai_langfuse_run_key", default=None
 )
+_permanent_context_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "praisonai_langfuse_permanent", default=False
+)
 _fanout_attachments: Dict[int, Any] = {}
 
 
@@ -392,13 +395,21 @@ class _ContextSinkFanout:
 class _FanoutAttachment:
     """Reference-counted Langfuse fanout attached to a shared active emitter."""
 
-    __slots__ = ("emitter", "previous_sink", "fanout", "refcount")
+    __slots__ = ("emitter", "previous_sink", "fanout", "refcount", "permanent")
 
-    def __init__(self, emitter: Any, previous_sink: Any, fanout: Any) -> None:
+    def __init__(
+        self,
+        emitter: Any,
+        previous_sink: Any,
+        fanout: Any,
+        *,
+        permanent: bool = False,
+    ) -> None:
         self.emitter = emitter
         self.previous_sink = previous_sink
         self.fanout = fanout
         self.refcount = 1
+        self.permanent = permanent
 
 
 class ContextEmitterActivation:
@@ -441,11 +452,14 @@ class ContextEmitterActivation:
             _release_fanout_attachment(self._attachment)
             self._attachment = None
         if self._token is not None:
-            try:
-                self._reset_emitter(self._token)
-            except (LookupError, ValueError):
-                # Finalized from a different context than the one that installed it.
-                logger.debug("Context emitter token belongs to another context", exc_info=True)
+            # A process-wide/permanent Langfuse installation in this context
+            # must survive teardown of an earlier temporary activation.
+            if not _permanent_context_var.get():
+                try:
+                    self._reset_emitter(self._token)
+                except (LookupError, ValueError):
+                    # Finalized from a different context than the one that installed it.
+                    logger.debug("Context emitter token belongs to another context", exc_info=True)
             self._token = None
         if self._run_key_token is not None:
             try:
@@ -573,38 +587,59 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
             **kwargs,
         )
 
+    if not run_scoped:
+        # Permanent installation is context-local: later temporary activation
+        # teardown in this context must not undo it.
+        _permanent_context_var.set(True)
+
     if current is langfuse_emitter:
         return _make_activation(langfuse_emitter)
 
     if current is None or not getattr(current, "enabled", False):
-        token = set_context_emitter(langfuse_emitter)
-        return _make_activation(
-            langfuse_emitter,
-            token=token,
-            reset_emitter=reset_context_emitter,
-        )
+        if run_scoped:
+            token = set_context_emitter(langfuse_emitter)
+            return _make_activation(
+                langfuse_emitter,
+                token=token,
+                reset_emitter=reset_context_emitter,
+            )
+        # Permanent installation: install without a restorable token.
+        set_context_emitter(langfuse_emitter)
+        return _make_activation(langfuse_emitter)
 
     # Another active emitter owns this context (e.g. replay recorder). Keep its
     # sequence/session state intact and attach Langfuse via a sink fanout.
-    previous_sink = getattr(current, "_sink", None)
     attachment = None
-    if previous_sink is not None:
-        with _observability_lock:
+    with _observability_lock:
+        # Read the current sink under the same lock that guards fanout
+        # installation/tracking so two threads sharing one emitter cannot
+        # install competing fanouts from stale sink snapshots.
+        previous_sink = getattr(current, "_sink", None)
+        if previous_sink is not None:
+            tracked = _fanout_attachments.get(id(current))
+            tracked_valid = (
+                tracked is not None
+                and tracked.emitter is current
+                and _contains_sink(previous_sink, tracked.fanout)
+            )
             if not _contains_sink(previous_sink, bridge):
                 fanout = _ContextSinkFanout(previous_sink, bridge)
                 _swap_emitter_sink(current, fanout)
+                new_attachment = _FanoutAttachment(
+                    current, previous_sink, fanout, permanent=not run_scoped
+                )
+                _fanout_attachments[id(current)] = new_attachment
                 if run_scoped:
-                    attachment = _FanoutAttachment(current, previous_sink, fanout)
-                    _fanout_attachments[id(current)] = attachment
-            elif run_scoped:
-                tracked = _fanout_attachments.get(id(current))
-                if (
-                    tracked is not None
-                    and tracked.emitter is current
-                    and _contains_sink(previous_sink, tracked.fanout)
-                ):
+                    attachment = new_attachment
+            elif tracked_valid:
+                if run_scoped:
                     tracked.refcount += 1
                     attachment = tracked
+                elif not tracked.permanent:
+                    # Permanent installation holds one reference that temporary
+                    # run teardown never releases.
+                    tracked.permanent = True
+                    tracked.refcount += 1
     return _make_activation(current, attachment=attachment)
 
 
@@ -653,6 +688,7 @@ def reset_langfuse_observability_for_tests() -> None:
         _context_bridge = None
         _fanout_attachments.clear()
     _active_run_key_var.set(None)
+    _permanent_context_var.set(False)
 
 
 class _ContextToActionBridge:
