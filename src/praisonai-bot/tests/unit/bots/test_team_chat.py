@@ -463,6 +463,41 @@ def test_kept_turns_keep_their_round(monkeypatch):
     assert ("b", 1) in rounds
 
 
+def test_kept_turns_keep_silent_turn_metadata(monkeypatch):
+    """With routing='auto', a member that passed before a later failure is
+    still recorded as a silent turn, as on success."""
+    import praisonai_bot.bots._room as room_mod
+
+    class Silent(Member):
+        def chat(self, prompt, **_):
+            return ""
+
+        def clone_for_channel(self):
+            return Silent(self.name)
+
+    class FailsSecond(Member):
+        def chat(self, prompt, **_):
+            if self.calls:
+                raise RuntimeError("model down")
+            return super().chat(prompt)
+
+    members = {"a": Member("a", mention="c"), "s": Silent("s"), "c": FailsSecond("c")}
+    room = GatewayRoom(RoomConfig(name="team", roster=["a", "s", "c"]), members, routing="auto")
+
+    async def no_selector(*_a, **_k):
+        raise ValueError("no selector in this test")
+
+    monkeypatch.setattr(room_mod, "_select_recipients", no_selector)
+    with pytest.raises(RuntimeError):
+        asyncio.run(room.achat("plan it", on_turn=_collect([])))
+    silent = [
+        t[0]
+        for m in room.chat_history
+        for t in m.get("metadata", {}).get("room_routing", {}).get("silent_turns", [])
+    ]
+    assert "s" in silent
+
+
 def test_queued_messages_in_a_session_share_one_room(monkeypatch):
     from praisonai_bot.integration import team_chat
 
