@@ -586,11 +586,15 @@ async def test_cancelled_turn_keeps_model_until_worker_stops():
     task = asyncio.create_task(mgr.chat(agent, "u1", "slow"))
     await asyncio.to_thread(agent.started.wait, 2)
     task.cancel()
-    await asyncio.sleep(0.05)
-    assert not task.done()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The caller returned promptly, but the still-running worker keeps the
+    # agent lock/client until it actually stops.
     assert agent.llm == "gpt-4o-mini"
 
     agent.release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    for _ in range(100):
+        if agent.llm == "gpt-4o":
+            break
+        await asyncio.sleep(0.01)
     assert agent.llm == "gpt-4o"

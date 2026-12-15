@@ -384,6 +384,9 @@ class BotSessionManager:
         # threads without letting one cold key's store I/O block another key.
         self._model_override_locks: dict[str, threading.RLock] = {}
         self._model_override_locks_guard = threading.Lock()
+        # Background cleanups for timed-out/cancelled executor turns that still
+        # hold the shared agent lock until their worker actually stops.
+        self._deferred_turn_cleanups: set = set()
         # Prompt-cache-stability contract (Issue #3352): last prompt-prefix
         # signature seen per storage_key. The prefix is the cache-relevant
         # part of every request (model + tool schemas + system-prompt fp); a
@@ -1959,7 +1962,9 @@ class BotSessionManager:
                     # W1 robustness: hold ``agent_lock`` across the FULL LLM call
                     # (not only the history swap) so concurrent users on a shared
                     # Agent instance never observe each other's chat_history.
-                    async with agent_lock:
+                    await agent_lock.acquire()
+                    _deferred_agent_cleanup = False
+                    try:
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
                         controller = None
@@ -2156,8 +2161,8 @@ class BotSessionManager:
                                 # cannot orphan it while it still holds this
                                 # turn's messages; restoration waits for worker
                                 # completion in the finally below.
-                                _worker_future = loop.run_in_executor(
-                                    None, _ctx.run, chat_call
+                                _worker_future = asyncio.ensure_future(
+                                    loop.run_in_executor(None, _ctx.run, chat_call)
                                 )
                                 try:
                                     response = await asyncio.wait_for(
@@ -2208,29 +2213,80 @@ class BotSessionManager:
                             # the shared client or release the agent lock until
                             # the worker has actually stopped, or a later user's
                             # endpoint override could receive those messages.
+                            # Return the timeout/cancellation reply promptly and
+                            # finish restoration in a background task that owns
+                            # the lock until the worker exits.
                             if _worker_future is not None and not _worker_future.done():
-                                while not _worker_future.done():
+                                _deferred_agent_cleanup = True
+                                deferred_state = (
+                                    saved_history,
+                                    _clarify_token,
+                                    _restore_tools,
+                                    _restore_model,
+                                    controller,
+                                    storage_key,
+                                )
+
+                                async def _finish_deferred_turn():
                                     try:
-                                        await asyncio.shield(_worker_future)
-                                    except asyncio.CancelledError:
-                                        continue
-                                    except Exception:
-                                        break
-                            agent.chat_history = saved_history
-                            if _clarify_token is not None:
-                                from praisonaiagents.tools.clarify import reset_clarify_handler
-                                reset_clarify_handler(_clarify_token)
-                            # Restore the agent's original toolset if a
-                            # per-route policy scoped it for this turn.
-                            if _restore_tools is not None:
-                                _restore_tools()
-                            # Restore the agent's original model/client if we
-                            # applied a per-user override for this turn.
-                            if _restore_model is not None:
-                                _restore_model()
-                            # Clean up active run tracking
-                            if controller:
-                                self._active_runs.pop(storage_key, None)
+                                        while not _worker_future.done():
+                                            try:
+                                                await asyncio.shield(_worker_future)
+                                            except asyncio.CancelledError:
+                                                continue
+                                            except Exception:
+                                                break
+                                        (
+                                            d_saved_history,
+                                            d_clarify_token,
+                                            d_restore_tools,
+                                            d_restore_model,
+                                            d_controller,
+                                            d_storage_key,
+                                        ) = deferred_state
+                                        agent.chat_history = d_saved_history
+                                        if d_clarify_token is not None:
+                                            # The token belongs to the finished
+                                            # caller's context; this task only
+                                            # needs to clear its own copy.
+                                            try:
+                                                from praisonaiagents.tools.clarify import set_clarify_handler
+                                                set_clarify_handler(None)
+                                            except Exception:  # noqa: BLE001 - best-effort
+                                                pass
+                                        if d_restore_tools is not None:
+                                            d_restore_tools()
+                                        if d_restore_model is not None:
+                                            d_restore_model()
+                                        if d_controller:
+                                            self._active_runs.pop(d_storage_key, None)
+                                    finally:
+                                        agent_lock.release()
+
+                                cleanup_task = asyncio.create_task(_finish_deferred_turn())
+                                self._deferred_turn_cleanups.add(cleanup_task)
+                                cleanup_task.add_done_callback(
+                                    self._deferred_turn_cleanups.discard
+                                )
+                            else:
+                                agent.chat_history = saved_history
+                                if _clarify_token is not None:
+                                    from praisonaiagents.tools.clarify import reset_clarify_handler
+                                    reset_clarify_handler(_clarify_token)
+                                # Restore the agent's original toolset if a
+                                # per-route policy scoped it for this turn.
+                                if _restore_tools is not None:
+                                    _restore_tools()
+                                # Restore the agent's original model/client if we
+                                # applied a per-user override for this turn.
+                                if _restore_model is not None:
+                                    _restore_model()
+                                # Clean up active run tracking
+                                if controller:
+                                    self._active_runs.pop(storage_key, None)
+                    finally:
+                        if not _deferred_agent_cleanup:
+                            agent_lock.release()
 
                     # Persist outside the agent_lock — it's session-scoped and
                     # the agent is no longer touched. ``route`` keys the shared
