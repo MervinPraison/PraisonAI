@@ -20,7 +20,7 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
   supergroup caller that opens :func:`reply_target` gets this. A turn that is
   not fully posted (and every turn after it, to keep the order) goes into the
   primary reply, minus any part a voice already delivered.
-* **Turn callback (optional)** — ``achat(..., on_turn=fn)`` awaits
+* **Turn callback (optional, async only)** — ``achat(..., on_turn=fn)`` awaits
   ``fn(member, text)`` as each member finishes a non-blank turn, so a caller
   such as the browser team chat can show the turns one by one.
 """

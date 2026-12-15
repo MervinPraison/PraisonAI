@@ -211,6 +211,12 @@ def test_load_team_builds_the_example_without_tokens(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     room = load_team(str(example))
     assert room.config.roster == ["lead", "researcher", "writer", "critic"]
+    # Every browser session's copy keeps the example's spend and time caps.
+    from praisonai_bot.bots._room import GatewayRoom
+
+    copy = GatewayRoom(room.config, room.agents, routing=room.routing)
+    for member in copy.agents.values():
+        assert member._max_budget == 0.5 and member.max_execution_time == 120
 
 
 @pytest.fixture

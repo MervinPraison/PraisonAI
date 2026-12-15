@@ -15,7 +15,10 @@ from praisonai_bot.integration.team_chat import SAMPLE_REQUEST, load_team, make_
 CONFIG = os.environ.get("PRAISONAI_TEAM_CONFIG")
 if not CONFIG:
     raise SystemExit("Run this app with: praisonai-bot claw --config team-chat.yaml")
-ROOM = load_team(CONFIG)
+try:
+    ROOM = load_team(CONFIG)
+except (OSError, ValueError) as exc:  # missing file, no rooms:, invalid config
+    raise SystemExit(f"Cannot open the team chat: {exc}") from None
 MEMBERS = ", ".join(m.capitalize() for m in ROOM.config.roster)
 
 configure_host(pages=["chat"], title="PraisonAI team chat", layout="chat")
