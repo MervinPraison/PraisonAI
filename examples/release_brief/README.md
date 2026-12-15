@@ -1,0 +1,51 @@
+# Release brief: one project folder, one checked deliverable
+
+A single agent writes a release brief from this folder's records, and a deterministic
+checker confirms the brief before the example reports success.
+
+| File | Purpose |
+|------|---------|
+| `sources/inventory.json` | Two synthetic products |
+| `sources/strategy.json` | Dated strategy record: owner, focus product, playbook, release date |
+| `skills/release-brief/SKILL.md` | The brief template the agent follows (`/release-brief`) |
+| `agents.yaml` | The agent, its model, tool and skill |
+| `release_brief.py` | Read-only `read_project_source` tool, checker and command line |
+
+## First command (offline, no API key)
+
+```bash
+pip install praisonai
+python examples/release_brief/release_brief.py
+```
+
+The command prints the JSON brief and `CHECK PASSED`, and exits 0. Offline runs use
+a scripted model that reads the same tool results a real model would. Add
+`--via python` to build the agent in Python instead of from `agents.yaml`.
+
+## Try a change
+
+1. Change `owner` and `revision` in `sources/strategy.json`, then run the command
+   again. The brief shows the new owner and `source_revision`.
+2. Delete `release_date` and run again. The brief lists it in `missing_facts`, and
+   the command prints `CHECK FAILED` and exits 1.
+
+The checker reads the sources again for every run, so a stale brief also fails.
+
+## Real model
+
+```bash
+export OPENAI_API_KEY=...
+python examples/release_brief/release_brief.py --live
+```
+
+## Live ease-of-use test (manual, not in CI)
+
+CI only proves the pieces work together. To judge ease of use, give a new user this folder
+and the README with no other help, with `--live` and a real key, and ask them to:
+
+1. produce a brief and say which files it came from;
+2. change the owner and produce a second brief;
+3. remove a fact and explain why the check failed.
+
+Record the time per step, where they got stuck, and whether the live model's brief
+passed the checker on the first try.
