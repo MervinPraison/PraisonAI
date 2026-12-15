@@ -146,6 +146,17 @@ def test_single_json_record_can_contain_a_data_field(tmp_path, data):
     assert ev.read_rows(path) == [row]
 
 
+def test_eval_examples_preserves_renamed_record_with_list_metadata(tmp_path):
+    path = tmp_path / "renamed.json"
+    path.write_text(json.dumps({"q": "Question", "a": "Answer", "data": [{"id": 1}]}))
+    config = {"dataset": [{"name": str(path), "rename": {"q": "prompt", "a": "response"}}]}
+
+    examples, _, _ = ev.eval_examples(config)
+
+    assert examples == [{"messages": [{"role": "user", "content": "Question"}],
+                         "reference": "Answer"}]
+
+
 def test_json_data_list_wrapper_is_preserved(tmp_path):
     path = tmp_path / "wrapped.json"
     path.write_text(json.dumps({"data": [{"x": 1}, {"x": 2}], "source": "fixture"}))

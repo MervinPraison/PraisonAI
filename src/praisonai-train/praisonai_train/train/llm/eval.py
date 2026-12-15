@@ -108,7 +108,10 @@ def select_rows(rows, n, *, val_split_ratio=None, seed=3407, sample=False, tail=
 # --------------------------------------------------------------------------
 # Loading rows the way training does
 # --------------------------------------------------------------------------
-def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None):
+_ROW_FIELDS = frozenset({"messages", "conversations", "instruction", "prompt", "text"})
+
+
+def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None, _row_fields=_ROW_FIELDS):
     """Rows of a local JSON / JSONL file (read directly) or anything
     `datasets.load_dataset` takes (hub name, csv, parquet...). Cap Python rows when requested."""
     import os
@@ -130,9 +133,7 @@ def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None):
             if isinstance(body, dict):
                 data = body.get("data")
                 # A recognized training row may have a list-valued metadata field.
-                if isinstance(data, list) and not any(
-                    key in body for key in ("messages", "conversations", "instruction", "prompt", "text")
-                ):
+                if isinstance(data, list) and _row_fields.isdisjoint(body):
                     return list(islice(data, limit))
                 return list(islice([body], limit))
         lines = (line for line in text.splitlines() if line.strip())
@@ -157,10 +158,16 @@ _flag = _TrainModel._flag   # the trainer's own reading of yes/no config flags
 def training_rows(dataset_info, config, *, reader=read_rows, split=None):
     """One config dataset entry's rows in the order training sees them:
     rename, filter, num_samples head, then shuffle (TrainModel.process_dataset)."""
+    rename = dataset_info.get("rename")
+    reader_options = {}
+    if reader is read_rows and isinstance(rename, dict):
+        # Recognize configured row fields before JSON envelope detection.
+        reader_options["_row_fields"] = _ROW_FIELDS.union(
+            source for source, target in rename.items() if target in _ROW_FIELDS
+        )
     rows = reader(dataset_info["name"], data_files=dataset_info.get("data_files"),
                   split=split or dataset_info.get("split_type", "train"),
-                  fmt=dataset_info.get("format"))
-    rename = dataset_info.get("rename")
+                  fmt=dataset_info.get("format"), **reader_options)
     if isinstance(rename, dict):
         rows = [{rename.get(k, k): v for k, v in r.items()} for r in rows]
     if _flag(dataset_info.get("filter_data")) and dataset_info.get("filter_column_value"):
