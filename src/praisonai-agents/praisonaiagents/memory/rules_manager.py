@@ -183,6 +183,9 @@ class RulesManager:
         
         self._rules: Dict[str, Rule] = {}
         self._extra_rule_files: List[str] = []
+        # Bumped on every change to the loaded rules so callers that cache a
+        # prompt built from them (e.g. Agent) know when to rebuild it.
+        self._revision = 0
         self._load_all_rules()
     
     def _log(self, msg: str, level: int = logging.INFO):
@@ -486,6 +489,7 @@ class RulesManager:
     
     def _load_all_rules(self):
         """Load rules from all sources including git root and additional directories."""
+        previous_rules = self._rules
         self._rules = {}
         self._explicit_rule_keys = set()
         
@@ -587,6 +591,8 @@ class RulesManager:
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)
 
+        if previous_rules != self._rules:
+            self._revision += 1
         self._log(f"Loaded {len(self._rules)} rules total")
     
     def add_rule_file(self, path: str) -> int:
@@ -608,7 +614,10 @@ class RulesManager:
         if path in self._extra_rule_files:
             self._extra_rule_files.remove(path)
         self._extra_rule_files.append(path)
-        return self._load_extra_rule_file(path)
+        added = self._load_extra_rule_file(path)
+        if added:
+            self._revision += 1
+        return added
 
     def _load_extra_rule_file(self, path: str) -> int:
         """Load the current matches for a registered instruction file or glob."""
@@ -899,6 +908,7 @@ class RulesManager:
         )
         
         self._rules[f"{scope}:{name}"] = rule
+        self._revision += 1
         self._log(f"Created rule '{name}' at {file_path}")
         
         return rule
@@ -936,6 +946,7 @@ class RulesManager:
             Path(rule.file_path).unlink()
             del self._rules[key]
             self._explicit_rule_keys.discard(key)
+            self._revision += 1
             self._log(f"Deleted rule '{name}'")
             return True
         except Exception as e:

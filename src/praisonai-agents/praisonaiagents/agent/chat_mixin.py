@@ -873,8 +873,22 @@ class ChatMixin:
             # edit-hint decision too; otherwise a cached prefix would keep (or
             # miss) the hint after the agent's tools change.
             persona_key = (self.system_template, self.role, self.goal, hash(self.backstory))
-            cache_key = (persona_key, tools_key, self._offers_edit_tool(tools))
-            
+            # Key on the rules/skills revisions so an explicit reload (or other
+            # change) reaches the next request instead of a stale prefix. The
+            # managers are resolved under the same conditions as the build
+            # below, so this triggers no discovery the build would not.
+            rules_mgr = (
+                self.rules_manager if getattr(self, "_rules_enabled", True) else None
+            )
+            skill_mgr = self.skill_manager if (
+                self._skills or self._skills_dirs or getattr(self, "_skills_auto_discover", False)
+            ) else None
+            sources_key = (
+                getattr(rules_mgr, "_revision", None),
+                getattr(skill_mgr, "_revision", None),
+            )
+            cache_key = (persona_key, tools_key, self._offers_edit_tool(tools), sources_key)
+
             cached_prompt = self._cache_get(self._system_prompt_cache, cache_key)
             if cached_prompt is not None:
                 return self._append_system_prompt_turn_context(
