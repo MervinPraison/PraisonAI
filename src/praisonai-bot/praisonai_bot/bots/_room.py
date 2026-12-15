@@ -16,9 +16,10 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
   flows through the adapter's existing (outbox-backed) delivery path.
 * **Voices (optional)** — ``voices: {member: channel}`` posts each member's
   turn through that channel's own bot as soon as the turn finishes, so every
-  agent appears as a separate member of the group. Only a caller that opens
-  :func:`reply_target` gets this; turns that are not posted stay in the
-  combined reply.
+  agent appears as a separate member of the group. Only a Telegram group or
+  supergroup caller that opens :func:`reply_target` gets this. A turn that is
+  not fully posted (and every turn after it, to keep the order) goes into the
+  primary reply, minus any part a voice already delivered.
 """
 
 from __future__ import annotations
@@ -38,8 +39,23 @@ logger = logging.getLogger(__name__)
 
 ROOM_ROUTE_PREFIX = "room:"
 
-# ``(channel, chat_id, thread_id, text) -> posted?`` — supplied by the gateway.
-VoiceSender = Callable[[str, str, str, str], Awaitable[bool]]
+@dataclass(frozen=True)
+class VoicePost:
+    """Outcome of posting one turn through a member's own bot.
+
+    ``shown`` is true once any part of the turn reached the chat; ``rest`` is
+    the text the primary reply must still carry (``""`` when fully handled).
+    """
+
+    shown: bool = False
+    rest: str = ""
+
+
+# ``(channel, chat_id, thread_id, text) -> VoicePost`` — supplied by the gateway.
+VoiceSender = Callable[[str, str, str, str], Awaitable[VoicePost]]
+
+# Room voices post as separate bots, which only makes sense in a shared chat.
+VOICE_CHAT_TYPES = frozenset({"group", "supergroup"})
 
 
 @dataclass
@@ -57,9 +73,10 @@ class ReplyTarget:
 
 
 # Bound by :func:`reply_target` for one turn (copied into executor threads).
-# Upper bound on one voice post from a worker loop (router retries included);
-# past it the turn stays in the combined reply instead of holding the session.
+# Voice delivery has a gateway-side budget. The extra second lets an expired
+# send return its partial result before the worker's cross-loop watchdog fires.
 _VOICE_POST_TIMEOUT = 60.0
+_VOICE_POST_RETURN_GRACE = 1.0
 
 REPLY_TARGET: contextvars.ContextVar[Optional[ReplyTarget]] = contextvars.ContextVar(
     "praisonai_bot_room_reply_target", default=None
@@ -67,14 +84,18 @@ REPLY_TARGET: contextvars.ContextVar[Optional[ReplyTarget]] = contextvars.Contex
 
 
 @contextlib.contextmanager
-def reply_target(agent: Any, chat_id: Any, thread_id: Any = "") -> Iterator[Optional[ReplyTarget]]:
-    """Let a voiced room post into this chat while the block runs.
+def reply_target(
+    agent: Any, chat_id: Any, thread_id: Any = "", chat_type: str = ""
+) -> Iterator[Optional[ReplyTarget]]:
+    """Let a voiced room post into this Telegram group chat while the block runs.
 
-    Yields the :class:`ReplyTarget` (``None`` for anything but a voiced room).
-    The caller must skip its own send when ``target.delivered`` is true; every
-    caller that does not open this gets the room's normal combined reply.
+    Yields the :class:`ReplyTarget` (``None`` for anything but a voiced room
+    in a group or supergroup). The caller must skip its own send when
+    ``target.delivered`` is true; every other caller gets the room's normal
+    combined reply.
     """
-    if not getattr(agent, "voices", None) or not chat_id:
+    # ``str()``: PTB's ``ChatType`` enum hashes by name, not by value.
+    if not getattr(agent, "voices", None) or not chat_id or str(chat_type) not in VOICE_CHAT_TYPES:
         yield None
         return
     target = ReplyTarget(str(chat_id), str(thread_id or ""), asyncio.get_running_loop())
@@ -308,29 +329,33 @@ class GatewayRoom:
 
         return reply
 
-    async def _post_voice(self, target: ReplyTarget, agent_id: str, content: str) -> bool:
-        """Post one turn through the member's own channel bot; ``True`` if sent."""
+    async def _post_voice(self, target: ReplyTarget, agent_id: str, content: str) -> VoicePost:
+        """Post one turn through the member's own channel bot."""
         channel = self.voices.get(agent_id)
         if not channel or self.voice_sender is None:
-            return False
+            return VoicePost(rest=content)
         send = self.voice_sender(channel, target.chat_id, target.thread_id, content)
         try:
             running = asyncio.get_running_loop()
             if target.loop is None or target.loop is running or target.loop.is_closed():
-                return bool(await send)
-            # The turn runs on a worker loop; the channel bots live on the gateway loop.
-            future = asyncio.run_coroutine_threadsafe(send, target.loop)
-            try:
-                return bool(await asyncio.wait_for(asyncio.wrap_future(future), _VOICE_POST_TIMEOUT))
-            except asyncio.TimeoutError:
-                future.cancel()
-                raise
+                post = await send
+            else:
+                # The turn runs on a worker loop; the channel bots live on the gateway loop.
+                future = asyncio.run_coroutine_threadsafe(send, target.loop)
+                try:
+                    post = await asyncio.wait_for(
+                        asyncio.wrap_future(future), _VOICE_POST_TIMEOUT + _VOICE_POST_RETURN_GRACE
+                    )
+                except asyncio.TimeoutError:
+                    future.cancel()
+                    raise
         except Exception:
             logger.warning(
                 "Room %r voice %r could not post via %r; keeping it in the reply",
                 self.config.name, agent_id, channel, exc_info=True,
             )
-            return False
+            return VoicePost(rest=content)
+        return post if isinstance(post, VoicePost) else VoicePost(rest=content)
 
     # ── agent-shaped surface consumed by BotSessionManager ──────────────
     async def achat(
@@ -349,18 +374,32 @@ class GatewayRoom:
         if cancel_token is not None and cancel_token.is_set():
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
         target = REPLY_TARGET.get() if self.voices else None
-        posted: List[tuple] = []  # (speaker, content) per successful post, in order
         said: List[RoomEvent] = []  # every finished turn, in order
+        # One ``(speaker, rest)`` per non-blank turn, in turn order; ``rest`` is
+        # what the primary reply still carries ("" = handled by the voice).
+        outcomes: List[tuple] = []
+        shown = False  # any part of any turn reached the chat
+        pending_reply = False
 
         def voiced(aid: str, speak: Any) -> Any:
             if target is None:
                 return speak
 
             async def reply(transcript: str) -> str:
+                nonlocal shown, pending_reply
                 content = await speak(transcript) or ""
                 said.append(RoomEvent(speaker=aid, content=content, passed=not content.strip()))
-                if aid in self.voices and content.strip() and await self._post_voice(target, aid, content):
-                    posted.append((aid, content))
+                if not content.strip():
+                    return content  # a blank turn has nothing to show
+                if pending_reply:
+                    # An earlier turn is waiting for the primary reply; posting
+                    # this one now would show the group the turns out of order.
+                    outcomes.append((aid, content))
+                    return content
+                post = await self._post_voice(target, aid, content)
+                shown = shown or post.shown
+                pending_reply = bool(post.rest)
+                outcomes.append((aid, post.rest))
                 return content
 
             return reply
@@ -376,13 +415,13 @@ class GatewayRoom:
         try:
             turns = await room.on_message(opener)
         except Exception:  # includes a cancel (InterruptedError)
-            if not posted:
+            if not shown:
                 raise  # nothing reached the group: the turn stays retryable
             # The group already saw some turns: keep them in history and end
             # the turn here instead of reposting them on a retry.
             logger.warning(
-                "Room %r stopped early; keeping %d posted turn(s)",
-                self.config.name, len(posted), exc_info=True,
+                "Room %r stopped early; keeping %d finished turn(s)",
+                self.config.name, len(said), exc_info=True,
             )
             turns, stopped = list(said), True
 
@@ -404,18 +443,12 @@ class GatewayRoom:
         combined = "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
         if target is None:
             return combined
-        # Match posts to turns one-for-one, so a repeated line whose second
-        # post failed still reaches the reply.
-        pending, unposted = list(posted), []
-        for t in spoken:
-            if (t.speaker, t.content) in pending:
-                pending.remove((t.speaker, t.content))
-            elif t.speaker not in self.voices or t.content.strip():
-                unposted.append(t)  # a blank voiced turn has nothing to show
-        if spoken and not unposted and not stopped:
+        # Per-turn outcomes, in turn order: only what no voice delivered
+        # (including the unsent tail of a partly posted turn) is sent again.
+        rest = [f"**{aid}**: {text}" for aid, text in outcomes if text]
+        if spoken and not rest and not stopped:
             target.delivered = True  # the caller sends nothing more
             return combined  # still returned for the session's records
-        rest = [f"**{t.speaker}**: {t.content}" for t in unposted]
         if stopped:
             rest.append("_The team stopped early; see the gateway log._")
         return "\n\n".join(rest)

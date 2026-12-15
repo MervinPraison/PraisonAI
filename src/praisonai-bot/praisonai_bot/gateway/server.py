@@ -7340,24 +7340,30 @@ class WebSocketGateway:
             return None
         return self._scheduled_outbox
 
-    async def _post_room_voice(self, channel: str, chat_id: str, thread_id: str, text: str) -> bool:
+    async def _post_room_voice(self, channel: str, chat_id: str, thread_id: str, text: str):
         """Post one room member's turn through its own channel bot (``rooms.<name>.voices``).
 
         Same outbound path as a reply plus the scheduled/hook path: the bot's
         message hook (silence tokens, secret scrubbing), the platform's
         message-length split, then the delivery router (rate limits, retries,
-        dead-target suppression). ``False`` keeps the turn in the room's
-        combined reply.
+        dead-target suppression). Returns a ``VoicePost``: its ``rest`` is the
+        text the room's primary reply must still carry, so chunks already
+        accepted are never sent twice.
         """
+        from praisonai_bot.bots._room import _VOICE_POST_TIMEOUT, VoicePost
+
         bot = self._resolve_channel_bot(channel)
-        if bot is None:
-            logger.warning("Room voice channel '%s' is not running", channel)
-            return False
+        if bot is None or getattr(bot, "platform", None) != "telegram":
+            logger.warning(
+                "Room voice channel '%s' is not a running Telegram bot; using the primary reply",
+                channel,
+            )
+            return VoicePost(rest=text)
         gate = getattr(bot, "fire_message_sending", None)
         if callable(gate):
             result = gate(chat_id, text) or {}
             if result.get("cancel"):
-                return True
+                return VoicePost()
             text = result.get("content", text)
         max_len = getattr(getattr(bot, "config", None), "max_message_length", None)
         chunks = [text]
@@ -7368,13 +7374,25 @@ class WebSocketGateway:
             chunks = enforce_hard_cap(chunk_message(text, max_len, length_unit=unit), max_len, length_unit=unit)
         router = self.delivery_router
         target = f"{channel}:{chat_id}" + (f":{thread_id}" if thread_id else "")
-        for chunk in chunks:
-            if router is not None:
-                if not await router.deliver(target, chunk):
-                    return False
-            else:
-                await bot.send_message(chat_id, chunk, **({"thread_id": thread_id} if thread_id else {}))
-        return True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _VOICE_POST_TIMEOUT
+        for i, chunk in enumerate(chunks):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return VoicePost(shown=i > 0, rest="\n".join(chunks[i:]))
+            try:
+                if router is not None:
+                    ok = await asyncio.wait_for(router.deliver(target, chunk), remaining)
+                else:
+                    kwargs = {"thread_id": thread_id} if thread_id else {}
+                    await asyncio.wait_for(bot.send_message(chat_id, chunk, **kwargs), remaining)
+                    ok = True
+            except Exception:
+                logger.warning("Room voice post via '%s' failed", channel, exc_info=True)
+                ok = False
+            if not ok:
+                return VoicePost(shown=i > 0, rest="\n".join(chunks[i:]))
+        return VoicePost(shown=True)
 
     async def _deliver_hook_reply(self, deliver_to: str, text: str) -> bool:
         """Deliver a hook reply to a ``channel:target`` via the router.
@@ -11693,12 +11711,14 @@ class WebSocketGateway:
                         else:
                             _session_ids["stream_callback"] = streamer.on_event
 
-                    # A room with ``voices`` posts each member's turn through
-                    # that member's own bot into this chat (and forum topic).
+                    # In a group or supergroup, a room with ``voices`` posts
+                    # each member's turn through that member's own bot into
+                    # this chat (and forum topic).
                     from praisonai_bot.bots._room import reply_target
 
                     _topic = message.thread_id if getattr(update.message, "is_topic_message", False) else ""
-                    with reply_target(agent, chat_id, _topic) as voiced:
+                    _chat_type = getattr(getattr(update.message, "chat", None), "type", "") or ""
+                    with reply_target(agent, chat_id, _topic, _chat_type) as voiced:
                         # Show typing indicator with renewal during long operation
                         if bot.config.typing_indicator:
                             from praisonai_bot.bots._typing_indicator import with_typing_renewal

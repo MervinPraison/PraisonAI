@@ -30,11 +30,14 @@ rooms:
     voices: {lead: lead_bot, researcher: researcher_bot, writer: writer_bot}
 ```
 
-Each voice must name a channel declared under `channels:`. Posts go through
-that channel's outbound message hook and the gateway's delivery router, which
-splits long messages and respects rate limits. A turn that cannot be posted
-(no voice, a channel that is not running, or a failed send) stays in the
-combined reply. Other paths, such as scheduled runs and `/retry`, get the
+Each voice must name a Telegram channel declared under `channels:`. Voices
+post only in Telegram groups and supergroups; private chats get the combined
+reply. Posts go through that channel's outbound message hook and the gateway's
+delivery router, which splits long messages and respects rate limits. A turn
+that cannot be fully posted (no voice, a channel that is not running, or a
+failed send) goes into the primary reply, together with every later turn so
+the group sees them in order. Parts of a turn that were already accepted are
+not sent again. Other paths, such as scheduled runs and `/retry`, get the
 combined reply as before.
 
 Cap each member with the SDK's own limits on its agent: `max_budget` (USD,

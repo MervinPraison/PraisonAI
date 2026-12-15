@@ -5,7 +5,7 @@ import contextvars
 import threading
 
 import pytest
-from praisonai_bot.bots._room import REPLY_TARGET, GatewayRoom, build_rooms, reply_target
+from praisonai_bot.bots._room import REPLY_TARGET, GatewayRoom, VoicePost, build_rooms, reply_target
 from praisonaiagents.rooms import RoomConfig
 
 
@@ -34,7 +34,7 @@ def _sender(sent, fail=(), loops=None):
         if channel in fail:
             raise RuntimeError("platform down")
         sent.append((channel, chat_id, thread_id, text))
-        return True
+        return VoicePost(shown=True)
 
     return send
 
@@ -45,9 +45,9 @@ def _room(voices, sender, **cfg):
     return GatewayRoom(config, members, voices=voices, voice_sender=sender)
 
 
-async def _run(room, prompt="find flats", blocking=False, thread_id=""):
+async def _run(room, prompt="find flats", blocking=False, thread_id="", chat_type="supergroup"):
     """Run one turn as the gateway does; return ``(reply, delivered)``."""
-    with reply_target(room, "42", thread_id) as target:
+    with reply_target(room, "42", thread_id, chat_type) as target:
         if blocking:
             out = await asyncio.get_running_loop().run_in_executor(
                 None, contextvars.copy_context().run, room.chat, prompt
@@ -90,18 +90,45 @@ def test_unvoiced_and_failed_turns_stay_in_the_reply():
     assert not delivered and out == "**writer**: writer here"
     assert sent == [("tg_lead", "42", "", "lead here @writer")]
 
+    # An unvoiced first turn holds back later voices so the group keeps the order.
     room = _room({"writer": "tg_writer"}, _sender(sent := []))
     out, delivered = asyncio.run(_run(room))
-    assert not delivered and out == "**lead**: lead here @writer"
+    assert not delivered and out == COMBINED and sent == []
 
 
 def test_a_sender_that_declines_keeps_the_turn():
-    async def declines(*_):
-        return False
+    async def declines(channel, chat_id, thread_id, text):
+        return VoicePost(rest=text)
 
     room = _room(BOTH, declines)
     out, delivered = asyncio.run(_run(room))
     assert not delivered and out == COMBINED
+
+
+def test_a_partly_posted_turn_resends_only_the_unsent_tail():
+    async def partial(channel, chat_id, thread_id, text):
+        if channel == "tg_writer":
+            return VoicePost(shown=True, rest="here")  # "writer" was accepted
+        return VoicePost(shown=True)
+
+    room = _room(BOTH, partial)
+    out, delivered = asyncio.run(_run(room))
+    assert not delivered and out == "**writer**: here"
+    assert room.chat_history[-1]["content"] == "writer: writer here"
+
+
+@pytest.mark.parametrize("chat_type", ["private", "channel", ""])
+def test_voices_only_post_in_a_group_or_supergroup(chat_type):
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    out, delivered = asyncio.run(_run(room, chat_type=chat_type))
+    assert not delivered and out == COMBINED and sent == []
+
+
+def test_a_plain_group_posts_like_a_supergroup():
+    sent = []
+    out, delivered = asyncio.run(_run(_room(BOTH, _sender(sent)), chat_type="group"))
+    assert delivered and len(sent) == 2
 
 
 class Broken(Member):
@@ -143,6 +170,15 @@ def test_a_cancel_after_a_post_keeps_the_posted_turn():
     assert not delivered and "stopped early" in out
     assert room.chat_history[-1]["content"] == "lead: lead here @writer"
 
+    # Nothing reached the group yet: the cancel propagates as before.
+    room = GatewayRoom(
+        RoomConfig(name="team", roster=["lead", "writer"], lead="lead"),
+        members, voices={"writer": "tg_writer"}, voice_sender=_sender([]),
+    )
+    with pytest.raises(InterruptedError):
+        asyncio.run(_run(room))
+    assert room.chat_history == []
+
 
 def test_a_failure_before_any_post_is_raised():
     members = {"lead": Member("lead", mention="writer"), "writer": Broken("writer")}
@@ -170,21 +206,22 @@ def test_no_voices_output_unchanged():
 def test_a_failed_repeat_of_the_same_text_is_not_dropped():
     sent = []
 
-    async def fail_second(channel, chat_id, thread_id, text):
-        if sent:
+    async def fail_third(channel, chat_id, thread_id, text):
+        if len(sent) == 2:  # a's second, identical "same @b"
             raise RuntimeError("platform down")
         sent.append(text)
-        return True
+        return VoicePost(shown=True)
 
     members = {"a": Member("a", reply="same @b"), "b": Member("b", reply="ok @a")}
     room = GatewayRoom(
         RoomConfig(name="t", roster=["a", "b"], lead="a", max_rounds=3),
-        members, voices={"a": "tg"}, voice_sender=fail_second,
+        members, voices={"a": "tg_a", "b": "tg_b"}, voice_sender=fail_third,
     )
     out, delivered = asyncio.run(_run(room))
-    spoken_a = [m for m in room.chat_history if m["content"] == "a: same @b"]
-    assert len(spoken_a) >= 2 and len(sent) == 1 and not delivered
-    assert out.count("**a**: same @b") == len(spoken_a) - 1
+    turns = [m["content"].split(": ", 1) for m in room.chat_history if m["role"] == "assistant"]
+    assert len(turns) >= 3 and sent == ["same @b", "ok @a"] and not delivered
+    # Everything from the failed repeat on, in turn order, and nothing before it.
+    assert out == "\n\n".join(f"**{who}**: {text}" for who, text in turns[2:])
 
 
 def test_blank_voiced_turn_is_not_shown():
@@ -239,7 +276,7 @@ def test_reply_target_reaches_the_room_through_the_session():
     mgr = BotSessionManager(platform="test")
 
     async def opted_in():
-        with reply_target(room, "-100", "3") as target:
+        with reply_target(room, "-100", "3", "supergroup") as target:
             await mgr.chat(room, "u1", "find flats", chat_id="-100")
         return target.delivered
 
@@ -259,7 +296,7 @@ def test_paths_that_do_not_opt_in_get_the_combined_reply():
 
 def test_reply_target_is_a_no_op_for_plain_agents():
     async def check():
-        with reply_target(Member("solo"), "-100") as target:
+        with reply_target(Member("solo"), "-100", "", "supergroup") as target:
             return target, REPLY_TARGET.get()
 
     assert asyncio.run(check()) == (None, None)
@@ -319,6 +356,8 @@ def test_gateway_rejects_bad_agent_limits(key, bad, tmp_path, monkeypatch):
 
 
 class _Bot:
+    platform = "telegram"
+
     def __init__(self, cancel=False):
         self.cancel, self.sent = cancel, []
 
@@ -330,12 +369,17 @@ class _Bot:
 
 
 class _Router:
-    def __init__(self):
-        self.calls = []
+    def __init__(self, accept=None):
+        self.calls, self.accept = [], accept  # ``accept``: how many sends succeed
 
     async def deliver(self, target, text):
+        if self.accept is not None and len(self.calls) >= self.accept:
+            return False
         self.calls.append((target, text))
         return True
+
+
+DONE = VoicePost(shown=True)
 
 
 def _gateway(bot, router=None):
@@ -352,35 +396,48 @@ def _gateway(bot, router=None):
 def test_post_room_voice_uses_the_delivery_router_after_the_gate():
     router = _Router()
     gw = _gateway(_Bot(), router)
-    assert asyncio.run(gw._post_room_voice("tg", "-100", "9", "key SECRET")) is True
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "9", "key SECRET")) == DONE
     assert router.calls == [("tg:-100:9", "key ***")]
-    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "hi")) is True
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "hi")) == DONE
     assert router.calls[-1] == ("tg:-100", "hi")
 
 
 def test_post_room_voice_cancelled_by_the_gate_counts_as_handled():
     router = _Router()
     gw = _gateway(_Bot(cancel=True), router)
-    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "NO_REPLY")) is True
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "NO_REPLY")) == VoicePost()
     assert router.calls == []
 
 
 def test_post_room_voice_without_router_sends_directly_and_unknown_channel_fails():
     bot = _Bot()
     gw = _gateway(bot)
-    assert asyncio.run(gw._post_room_voice("tg", "-100", "9", "hi")) is True
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "9", "hi")) == DONE
     assert bot.sent == [("-100", "hi", "9")]
-    assert asyncio.run(gw._post_room_voice("missing", "-100", "", "hi")) is False
+    assert asyncio.run(gw._post_room_voice("missing", "-100", "", "hi")) == VoicePost(rest="hi")
 
 
-def test_post_room_voice_splits_to_the_platform_limit():
+def test_post_room_voice_needs_a_telegram_channel():
+    bot = _Bot()
+    bot.platform = "discord"
+    router = _Router()
+    gw = _gateway(bot, router)
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "hi")) == VoicePost(rest="hi")
+    assert router.calls == []
+
+
+def _long_bot():
     from types import SimpleNamespace
 
     bot = _Bot()
     bot.config = SimpleNamespace(max_message_length=10)
+    return bot
+
+
+def test_post_room_voice_splits_to_the_platform_limit():
     router = _Router()
-    gw = _gateway(bot, router)
-    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "first part.\n\nsecond part")) is True
+    gw = _gateway(_long_bot(), router)
+    assert asyncio.run(gw._post_room_voice("tg", "-100", "", "first part.\n\nsecond part")) == DONE
     assert len(router.calls) >= 2 and all(len(text) <= 10 for _, text in router.calls)
 
 
@@ -398,7 +455,7 @@ def test_stuck_cross_loop_post_times_out_and_keeps_the_turn(monkeypatch):
 
         room = _room({"lead": "tg_lead"}, stuck)
         target = room_mod.ReplyTarget(chat_id="1", thread_id="", loop=gateway_loop)
-        assert asyncio.run(room._post_voice(target, "lead", "hi")) is False
+        assert asyncio.run(room._post_voice(target, "lead", "hi")) == VoicePost(rest="hi")
     finally:
         gateway_loop.call_soon_threadsafe(gateway_loop.stop)
         thread.join(2)
@@ -414,3 +471,34 @@ def test_real_router_reads_the_voice_topic_segment():
     router = DeliveryRouter(_BotOS())
     assert router.resolve("tg_lead:-100123:77") == ("tg_lead", "-100123", "77")
     assert router.resolve("tg_lead:-100123") == ("tg_lead", "-100123", None)
+
+
+def test_post_room_voice_returns_only_the_unaccepted_chunks():
+    router = _Router(accept=1)
+    gw = _gateway(_long_bot(), router)
+    post = asyncio.run(gw._post_room_voice("tg", "-100", "", "first part.\n\nsecond part"))
+    assert post.shown and post.rest and router.calls
+    accepted = router.calls[0][1]
+    assert accepted not in post.rest and "second" in post.rest
+
+    nothing = asyncio.run(_gateway(_long_bot(), _Router(accept=0))._post_room_voice("tg", "-100", "", "first part."))
+    assert not nothing.shown and nothing.rest
+
+
+def test_timed_out_voice_send_keeps_prior_chunks_out_of_fallback(monkeypatch):
+    import praisonai_bot.bots._room as room_module
+
+    class SlowRouter(_Router):
+        async def deliver(self, target, text):
+            sent = await super().deliver(target, text)
+            if not sent:
+                await asyncio.sleep(30)
+            return sent
+
+    monkeypatch.setattr(room_module, "_VOICE_POST_TIMEOUT", 0.1)
+    router = SlowRouter(accept=1)
+    gw = _gateway(_long_bot(), router)
+    post = asyncio.run(gw._post_room_voice("tg", "-100", "", "first part.\n\nsecond part"))
+    assert post.shown and post.rest
+    assert router.calls[0][1] not in post.rest
+    assert "second" in post.rest
