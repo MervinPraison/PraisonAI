@@ -28,7 +28,7 @@ import type {
 
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
-import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider } from './adapter';
+import { applyAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider } from './adapter';
 import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
 
 /**
@@ -193,16 +193,12 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    // Convert messages to AI SDK format
-    const prompt = toAISDKPrompt(options.messages);
-    
     // Convert tools if provided (now async)
     const tools = options.tools ? await toAISDKTools(options.tools) : undefined;
-    
+
     // Build call options
     const callOptions: Record<string, unknown> = {
       model: this.model,
-      messages: prompt,
       // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
       // stays for the ai@4 peer range. Without it the cap never reached the model.
       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
@@ -214,7 +210,9 @@ export class AISDKBackend implements LLMProvider {
       stopSequences: options.stop,
       maxRetries: this.config.maxRetries,
     };
-    
+    // Convert messages; system messages go through the dedicated option.
+    applyAISDKPrompt(callOptions, options.messages);
+
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
       callOptions.toolChoice = toAISDKToolChoice(options.toolChoice as any);
@@ -300,16 +298,12 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    // Convert messages to AI SDK format
-    const prompt = toAISDKPrompt(options.messages);
-    
     // Convert tools if provided (now async)
     const tools = options.tools ? await toAISDKTools(options.tools) : undefined;
-    
+
     // Build call options
     const callOptions: Record<string, unknown> = {
       model: this.model,
-      messages: prompt,
       // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
       // stays for the ai@4 peer range. Without it the cap never reached the model.
       maxOutputTokens: options.maxTokens || this.config.maxOutputTokens,
@@ -320,7 +314,9 @@ export class AISDKBackend implements LLMProvider {
       presencePenalty: options.presencePenalty,
       stopSequences: options.stop,
     };
-    
+    // Convert messages; system messages go through the dedicated option.
+    applyAISDKPrompt(callOptions, options.messages);
+
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
       callOptions.toolChoice = toAISDKToolChoice(options.toolChoice as any);
@@ -426,13 +422,9 @@ export class AISDKBackend implements LLMProvider {
     
     const ai = await getAIModule();
     
-    // Convert messages to AI SDK format
-    const prompt = toAISDKPrompt(options.messages);
-    
     // Build call options
     const callOptions: Record<string, unknown> = {
       model: this.model,
-      messages: prompt,
       schema: options.schema,
       // AI SDK >= 5 reads `maxOutputTokens` (it renamed `maxTokens`); `maxTokens`
       // stays for the ai@4 peer range. Without it the cap never reached the model.
@@ -441,6 +433,8 @@ export class AISDKBackend implements LLMProvider {
       temperature: options.temperature,
       maxRetries: options.maxRetries ?? this.config.maxRetries,
     };
+    // Convert messages; system messages go through the dedicated option.
+    applyAISDKPrompt(callOptions, options.messages);
 
     applyModelCompatCallOptions(callOptions, this.modelId);
     
