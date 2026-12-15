@@ -11,8 +11,9 @@ def test_core_floor_covers_room_routing():
         rf'"{version_pattern}"', (package / "pyproject.toml").read_text(encoding="utf-8"),
     )
     assert dependency, "praisonaiagents lower bound is missing from pyproject.toml"
-    # 1.8.13 is the first published planner that accepts the lead argument.
-    assert tuple(map(int, dependency.groups())) >= (1, 8, 13)
+    # 1.8.13: the room planner accepts the lead argument.
+    # 1.9.3: praisonaiagents.plugins.registry, used by the channel registry.
+    assert tuple(map(int, dependency.groups())) >= (1, 9, 3)
 
     documented = re.search(
         rf'`{version_pattern}`', (package / "README.md").read_text(encoding="utf-8"),

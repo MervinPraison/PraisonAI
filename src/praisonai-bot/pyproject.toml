@@ -9,8 +9,9 @@ authors = [
     { name = "Mervin Praison" }
 ]
 dependencies = [
-    # The room planner accepts the lead argument starting in 1.8.13.
-    "praisonaiagents>=1.8.13",
+    # 1.9.3 ships praisonaiagents.plugins.registry, which the channel registry
+    # needs (it no longer borrows it from praisonai-code).
+    "praisonaiagents>=1.9.3",
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",

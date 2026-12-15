@@ -95,7 +95,7 @@ def test_third_party_ag2_dispatches_by_entry_point(agents_file, monkeypatch):
     group = "praisonai.framework_adapters"
     entry_point = EntryPoint("ag2", f"{__name__}:ThirdPartyAG2Adapter", group)
     monkeypatch.setattr(
-        "praisonai_code._registry.entry_points",
+        "praisonaiagents.plugins.registry.entry_points",
         lambda *, group: [entry_point] if group == entry_point.group else [],
     )
     registry = registry_module.FrameworkAdapterRegistry()

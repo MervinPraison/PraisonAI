@@ -18,7 +18,7 @@ try:
 except ModuleNotFoundError:  # Python < 3.11
     import tomli as tomllib
 
-import praisonai_code._registry as base_registry
+import praisonaiagents.plugins.registry as base_registry
 from praisonai.endpoints import registry as endpoints_registry
 from praisonai.endpoints.discovery import EndpointInfo, ProviderInfo
 from praisonai.endpoints.providers.base import BaseProvider, HealthResult, InvokeResult

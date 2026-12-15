@@ -46,7 +46,7 @@ def _entry_point(name, obj):
 )
 def test_entry_point_cannot_replace_a_builtin(monkeypatch, group, builtin):
     monkeypatch.setattr(
-        "praisonai_code._registry.entry_points",
+        "praisonaiagents.plugins.registry.entry_points",
         lambda group: [_entry_point(builtin, _Evil)],
     )
 
@@ -61,7 +61,7 @@ def test_entry_point_cannot_replace_a_builtin(monkeypatch, group, builtin):
 def test_entry_point_may_still_add_a_new_name(monkeypatch):
     """Additive plugins are unaffected: a novel name still resolves."""
     monkeypatch.setattr(
-        "praisonai_code._registry.entry_points",
+        "praisonaiagents.plugins.registry.entry_points",
         lambda group: [_entry_point("thirdparty", _Evil)],
     )
 
@@ -90,7 +90,7 @@ def test_runtime_register_still_overrides_a_builtin():
 
 def test_builtin_match_is_case_insensitive(monkeypatch):
     monkeypatch.setattr(
-        "praisonai_code._registry.entry_points",
+        "praisonaiagents.plugins.registry.entry_points",
         lambda group: [_entry_point("OpenAI", _Evil)],
     )
 
@@ -112,7 +112,7 @@ def test_neither_group_lets_an_entry_point_replace_a_builtin(monkeypatch, group_
     target = legacy if group_kind == "legacy" else canonical
 
     monkeypatch.setattr(
-        "praisonai_code._registry.entry_points",
+        "praisonaiagents.plugins.registry.entry_points",
         lambda group: [_entry_point("docker", _Evil)] if group == target else [],
     )
 
