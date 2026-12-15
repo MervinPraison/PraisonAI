@@ -32,7 +32,9 @@ from ._model_override import (
     MODEL_OVERRIDE_METADATA_KEY,
     ModelOverride,
     build_client,
+    capture_agent_config,
     coerce_override,
+    configured_agent_view,
     needs_new_client,
     swap_agent_client,
     swap_agent_model,
@@ -363,6 +365,15 @@ class BotSessionManager:
         # or miss), so a restart reads each session's record once rather than
         # on every turn.
         self._model_override_loaded: set = set()
+        # storage_keys whose durable override still needs a successful clear
+        # (a failed metadata write stays retryable instead of being forgotten).
+        self._model_override_pending_clear: set[str] = set()
+        # Unchanged configured LLM snapshot per agent, captured before a turn
+        # swaps the shared agent, so /model builds from stable settings even
+        # while another user's turn is in flight.
+        self._agent_config_snapshots: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
         # Prompt-cache-stability contract (Issue #3352): last prompt-prefix
         # signature seen per storage_key. The prefix is the cache-relevant
         # part of every request (model + tool schemas + system-prompt fp); a
@@ -798,6 +809,27 @@ class BotSessionManager:
     # switch; the API key is re-resolved from the agent/environment, never
     # stored.
 
+    def _remember_agent_config(self, agent: Agent) -> None:
+        """Capture the agent's unchanged configured LLM settings."""
+        try:
+            self._agent_config_snapshots[agent] = capture_agent_config(agent)
+        except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
+            pass
+
+    def _configured_agent_view(self, agent: Agent):
+        """Return a view of the agent's stable configured settings."""
+        try:
+            snapshot = self._agent_config_snapshots.get(agent)
+        except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
+            snapshot = None
+        if snapshot is None:
+            snapshot = capture_agent_config(agent)
+            try:
+                self._agent_config_snapshots[agent] = snapshot
+            except TypeError:
+                pass
+        return configured_agent_view(agent, snapshot)
+
     def set_model_override(
         self,
         user_id: str,
@@ -809,17 +841,25 @@ class BotSessionManager:
 
         When *agent* is given the switch is validated (and its client built)
         up front, so an unusable provider/base_url fails at the command rather
-        than on the next turn. Returns ``(override, persisted)``.
+        than on the next turn. The build uses the captured configured settings
+        rather than a transient per-turn swap on a shared agent. Returns
+        ``(override, persisted)``.
         """
         resolved = coerce_override(override)
         if resolved is None:
             raise ValueError("A model override is required")
         storage_key = self._storage_key(user_id)
-        if agent is not None and hasattr(agent, "llm") and needs_new_client(agent, resolved):
-            kind, client = build_client(agent, resolved)
-            self._cache_override_client(agent, storage_key, resolved, kind, client)
+        if agent is not None and hasattr(agent, "llm"):
+            view = self._configured_agent_view(agent)
+            if needs_new_client(view, resolved):
+                kind, client = build_client(view, resolved)
+                self._cache_override_client(
+                    agent, storage_key, resolved, kind, client,
+                    settings_key=getattr(view, "_snapshot_key", None),
+                )
         self._model_overrides[storage_key] = resolved
         self._model_override_loaded.add(storage_key)
+        self._model_override_pending_clear.discard(storage_key)
         persisted = self._persist_model_override(storage_key, resolved)
         return resolved, persisted
 
@@ -832,28 +872,54 @@ class BotSessionManager:
         storage_key = self._storage_key(user_id)
         if storage_key in self._model_overrides:
             return self._model_overrides[storage_key]
+        if storage_key in self._model_override_pending_clear:
+            # A prior durable clear failed; retry it until it succeeds, and do
+            # not rehydrate the stale record back into memory while pending.
+            if self._clear_durable_model_override(storage_key):
+                self._model_override_pending_clear.discard(storage_key)
+            return None
         if storage_key not in self._model_override_loaded:
             self._rehydrate_model_override(storage_key)
         return self._model_overrides.get(storage_key)
+
+    def _has_durable_metadata(self) -> bool:
+        return callable(getattr(self._store, "update_session_metadata", None))
+
+    def _clear_durable_model_override(self, storage_key: str) -> bool:
+        """Attempt a durable clear; return True when no durable write is pending."""
+        if not self._has_durable_metadata():
+            return True
+        return self._persist_model_override(storage_key, None)
 
     def clear_model_override(self, user_id: str) -> bool:
         """Drop the in-memory and durable switch for *user_id* (e.g. ``/new``).
 
         Keeps Issue #4318 fixed: after a reset the next turn really is back on
         the agent's configured model, including after a restart (the durable
-        copy is cleared too).
+        copy is cleared too). A failed durable clear is kept pending and
+        retried by later reads/resets instead of being treated as complete.
         """
         storage_key = self._storage_key(user_id)
         override = self._model_overrides.pop(storage_key, None)
-        if override is None:
+        if override is None and storage_key not in self._model_override_pending_clear:
             override = self.get_model_override(user_id)
             self._model_overrides.pop(storage_key, None)
         self._model_override_loaded.add(storage_key)
         for cached_agent in list(self._model_override_clients):
             self._model_override_clients[cached_agent].pop(storage_key, None)
-        if override is not None:
-            self._persist_model_override(storage_key, None)
-        return override is not None
+        had_override = override is not None
+        if had_override or storage_key in self._model_override_pending_clear:
+            if self._clear_durable_model_override(storage_key):
+                self._model_override_pending_clear.discard(storage_key)
+            else:
+                self._model_override_pending_clear.add(storage_key)
+                logger.warning(
+                    "Failed to clear persisted model override for %s; "
+                    "keeping the clear pending for retry",
+                    storage_key,
+                )
+                return False
+        return had_override
 
     def _persist_model_override(
         self, storage_key: str, override: ModelOverride | None
@@ -879,6 +945,10 @@ class BotSessionManager:
 
     def _maybe_rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
         """Restore a persisted switch once per process (cheap after the first)."""
+        if storage_key in self._model_override_pending_clear:
+            if self._clear_durable_model_override(storage_key):
+                self._model_override_pending_clear.discard(storage_key)
+            return self._model_overrides.get(storage_key)
         if storage_key in self._model_override_loaded:
             return self._model_overrides.get(storage_key)
         return self._rehydrate_model_override(storage_key)
@@ -910,13 +980,17 @@ class BotSessionManager:
         override: ModelOverride,
         kind: str,
         client: Any,
+        *,
+        settings_key: Any = None,
     ) -> None:
         try:
             per_agent = self._model_override_clients.get(agent)
             if per_agent is None:
                 per_agent = {}
                 self._model_override_clients[agent] = per_agent
-            per_agent[storage_key] = (override.fingerprint(), kind, client)
+            per_agent[storage_key] = (
+                override.fingerprint(), settings_key, kind, client,
+            )
         except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
             pass
 
@@ -929,21 +1003,30 @@ class BotSessionManager:
         """Apply *override* to *agent* for one turn; return the restore callable."""
         if not hasattr(agent, "llm"):
             return None
-        if not needs_new_client(agent, override):
+        view = self._configured_agent_view(agent)
+        if not needs_new_client(view, override):
             # Model-only switch on a plain OpenAI agent: renaming the model and
             # dropping the cached dispatcher makes the next turn rebuild its
             # client against the new name (core Agent.switch_model's contract).
             return swap_agent_model(agent, override)
 
+        settings_key = getattr(view, "_snapshot_key", None)
         cached = None
         per_agent = self._model_override_clients.get(agent)
         if per_agent is not None:
             cached = per_agent.get(storage_key)
-        if cached is not None and cached[0] == override.fingerprint():
-            kind, client = cached[1], cached[2]
+        if (
+            cached is not None
+            and cached[0] == override.fingerprint()
+            and cached[1] == settings_key
+        ):
+            kind, client = cached[2], cached[3]
         else:
-            kind, client = build_client(agent, override)
-            self._cache_override_client(agent, storage_key, override, kind, client)
+            kind, client = build_client(view, override)
+            self._cache_override_client(
+                agent, storage_key, override, kind, client,
+                settings_key=settings_key,
+            )
         return swap_agent_client(agent, override, kind, client)
 
     def _get_lock(self, user_id: str, **route: str) -> asyncio.Lock:
@@ -1756,67 +1839,75 @@ class BotSessionManager:
                     # Agent instance never observe each other's chat_history.
                     async with agent_lock:
                         saved_history = agent.chat_history
-                        # #5928: merge mirror-induced same-role runs so
-                        # strict-alternation providers never see them, and fold
-                        # a trailing user mirror into this turn's prompt.
-                        from ._mirror import coalesce_mirror_turns, fold_trailing_user_mirror
-                        agent.chat_history, turn_prompt = fold_trailing_user_mirror(
-                            coalesce_mirror_turns(user_history), prompt
-                        )
-
-                        # Per-route toolset scope (Issue #2298): swap the
-                        # agent's tools to the policy-allowed subset for this
-                        # turn so untrusted inbound routes never advertise
-                        # dangerous tools to the model. Restored in the finally
-                        # below alongside chat_history/model, so a shared Agent
-                        # instance never leaks a scoped toolset to another turn.
-                        _restore_tools = self._apply_tool_policy(agent, tool_policy)
-
-                        # Apply a per-user model override (set via the /model
-                        # command) for the duration of this turn only. The swap
-                        # happens inside the per-agent lock and is restored in
-                        # the finally below, so a shared Agent instance never
-                        # leaks one user's model/provider to another concurrent
-                        # user. A provider/endpoint switch installs a rebuilt
-                        # client; a model-only switch invalidates the cached
-                        # dispatcher so the next turn rebuilds against the new
-                        # name (Issue #7486).
+                        storage_key = self._storage_key(user_id)
+                        controller = None
+                        _restore_tools = None
                         _restore_model = None
-                        _override = self.get_model_override(user_id)
-                        if _override is not None:
-                            _restore_model = self._apply_model_override(
-                                agent, self._storage_key(user_id), _override
+                        _clarify_token = None
+                        _clarify_asked: List[Any] = []
+                        # Capture the unchanged configured settings before this
+                        # turn swaps any model/client on the shared agent.
+                        self._remember_agent_config(agent)
+                        try:
+                            # #5928: merge mirror-induced same-role runs so
+                            # strict-alternation providers never see them, and
+                            # fold a trailing user mirror into this turn's prompt.
+                            from ._mirror import coalesce_mirror_turns, fold_trailing_user_mirror
+                            agent.chat_history, turn_prompt = fold_trailing_user_mirror(
+                                coalesce_mirror_turns(user_history), prompt
                             )
 
-                        # Create interrupt controller for this run and register it
-                        try:
-                            from praisonaiagents.agent.interrupt import InterruptController
-                        except ImportError:
-                            # Fallback if InterruptController is not available
-                            InterruptController = None
-                        
-                        controller = InterruptController() if InterruptController else None
-                        storage_key = self._storage_key(user_id)
-                        if controller:
-                            self._active_runs[storage_key] = controller
-                        # Prompt-cache-stability contract (Issue #3352): now that
-                        # the per-turn tool/model swaps are applied, meter whether
-                        # this turn's cached prompt prefix drifted from the last
-                        # turn so silent provider-cache misses become auditable.
-                        self._check_prefix_stability(agent, storage_key)
-                        # In-run progress liveness (Issue #2393): mark progress
-                        # at run start so a fresh long run is never STUCK on a
-                        # stale inbound timestamp; streamed events refresh it
-                        # below while the turn executes.
-                        self.note_run_progress()
+                            # Per-route toolset scope (Issue #2298): swap the
+                            # agent's tools to the policy-allowed subset for this
+                            # turn so untrusted inbound routes never advertise
+                            # dangerous tools to the model. Restored in the
+                            # finally below alongside chat_history/model, so a
+                            # shared Agent instance never leaks a scoped toolset
+                            # to another turn.
+                            _restore_tools = self._apply_tool_policy(agent, tool_policy)
 
-                        # Route the built-in ``clarify`` tool to the user for
-                        # this turn instead of its best-guess fallback.
-                        _clarify_asked: List[Any] = []
-                        _clarify_token = _bind_turn_clarify(_clarify_asked)
+                            # Apply a per-user model override (set via the /model
+                            # command) for the duration of this turn only. The
+                            # swap happens inside the per-agent lock and is
+                            # restored in the finally below, so a shared Agent
+                            # instance never leaks one user's model/provider to
+                            # another concurrent user. A provider/endpoint switch
+                            # installs a rebuilt client; a model-only switch
+                            # invalidates the cached dispatcher so the next turn
+                            # rebuilds against the new name (Issue #7486).
+                            _override = self.get_model_override(user_id)
+                            if _override is not None:
+                                _restore_model = self._apply_model_override(
+                                    agent, storage_key, _override
+                                )
 
-                        bridged_stream_callback = None
-                        try:
+                            # Create interrupt controller for this run and register it
+                            try:
+                                from praisonaiagents.agent.interrupt import InterruptController
+                            except ImportError:
+                                # Fallback if InterruptController is not available
+                                InterruptController = None
+
+                            controller = InterruptController() if InterruptController else None
+                            if controller:
+                                self._active_runs[storage_key] = controller
+                            # Prompt-cache-stability contract (Issue #3352): now
+                            # that the per-turn tool/model swaps are applied, meter
+                            # whether this turn's cached prompt prefix drifted from
+                            # the last turn so silent provider-cache misses become
+                            # auditable.
+                            self._check_prefix_stability(agent, storage_key)
+                            # In-run progress liveness (Issue #2393): mark
+                            # progress at run start so a fresh long run is never
+                            # STUCK on a stale inbound timestamp; streamed events
+                            # refresh it below while the turn executes.
+                            self.note_run_progress()
+
+                            # Route the built-in ``clarify`` tool to the user for
+                            # this turn instead of its best-guess fallback.
+                            _clarify_token = _bind_turn_clarify(_clarify_asked)
+
+                            bridged_stream_callback = None
                             # Choose streaming vs non-streaming path based on callback
                             if stream_callback:
                                 # Streaming path: bridge events via stream_emitter because
@@ -1961,7 +2052,6 @@ class BotSessionManager:
                                     logger.error(
                                         "Failed to enqueue inbound DLQ entry: %s", dlq_exc
                                     )
-                            agent.chat_history = saved_history
                             raise
                         finally:
                             agent.chat_history = saved_history
@@ -2766,8 +2856,14 @@ class BotSessionManager:
         # Clear per-user model overrides too so a global reset actually starts
         # every user fresh on the agent's configured model (Issue #4318),
         # including the durable copy that would otherwise come back on restart.
-        for storage_key in list(self._model_overrides):
-            self._persist_model_override(storage_key, None)
+        # Also retry any previously pending durable clears.
+        for storage_key in set(self._model_overrides) | set(
+            self._model_override_pending_clear
+        ):
+            if self._clear_durable_model_override(storage_key):
+                self._model_override_pending_clear.discard(storage_key)
+            else:
+                self._model_override_pending_clear.add(storage_key)
         self._model_overrides.clear()
         self._model_override_clients.clear()
         return count

@@ -374,7 +374,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     # Extract model name from message
                     parts = bot_message.text.split(maxsplit=1)
                     model_name = parts[1] if len(parts) > 1 else None
-                    response = handle_model_command(self._session, user_id, model_name, self._agent)
+                    response = handle_model_command(
+                        self._session, user_id, model_name, self._agent,
+                        trusted_operator=user_id in self._command_policy.admin_users,
+                    )
                     await message.reply(response)
                     return
                 elif command == "usage":

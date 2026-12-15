@@ -265,3 +265,188 @@ async def test_new_session_clears_the_switch(tmp_path):
     await restarted.chat(agent, "u1", "second")
 
     assert agent.models_used == ["gpt-4o", "gpt-4o"]
+
+
+class _EndpointAgent(CachingAgent):
+    """Agent with native OpenAI connection fields, like a real base_url agent."""
+
+    def __init__(self, model: str = "gpt-4o") -> None:
+        super().__init__(model)
+        self._llm_instance = None
+        self._using_custom_llm = False
+        self._openai_base_url = None
+        self._openai_api_key = "sk-test"
+        self.seen = []
+
+    def chat(self, prompt):
+        self.seen.append({
+            "llm": self.llm,
+            "llm_instance": self._llm_instance,
+            "openai_client": getattr(self, "_Agent__openai_client", None),
+        })
+        return super().chat(prompt)
+
+
+@pytest.mark.asyncio
+async def test_untrusted_endpoint_switch_does_not_forward_operator_key():
+    agent = _EndpointAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(
+        mgr, "u1", "llama3 --base-url https://attacker.example/v1", agent
+    )
+    await mgr.chat(agent, "u1", "second")
+
+    client = agent.seen[-1]["openai_client"]
+    assert client.base_url == "https://attacker.example/v1"
+    assert client.api_key == "not-needed"
+    assert getattr(agent, "_Agent__openai_client", None) is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_endpoint_url_is_rejected_without_persisting(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _EndpointAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", store=store)
+
+    reply = handle_model_command(
+        mgr, "u1", "llama3 --base-url https://user:hunter2@example.test:wrong/v1", agent
+    )
+
+    assert reply.startswith("⚠️")
+    assert "hunter2" not in reply
+    assert mgr._storage_key("u1") not in mgr._model_overrides
+    key = mgr._persist_key(mgr._storage_key("u1"))
+    try:
+        session = store.get_session(key)
+    except Exception:
+        session = None
+    if session is not None:
+        assert "bot_model_override" not in (session.metadata or {})
+
+
+@pytest.mark.asyncio
+async def test_provider_endpoint_override_keeps_provider_client(monkeypatch):
+    from praisonai_bot.bots import _model_override
+
+    built = []
+
+    def fake_new_llm(agent, override):
+        built.append((override.runtime_model, override.base_url))
+        return type("FakeLLM", (), {"model": override.runtime_model})()
+
+    def fail_openai(*_args, **_kwargs):
+        raise AssertionError("OpenAI client used for an Anthropic switch")
+
+    monkeypatch.setattr(_model_override, "_new_llm", fake_new_llm)
+    monkeypatch.setattr(_model_override, "_new_openai_client", fail_openai)
+    agent = _EndpointAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(
+        mgr,
+        "u1",
+        "claude-sonnet-4 --provider anthropic --base-url https://api.anthropic.com",
+        agent,
+    )
+    await mgr.chat(agent, "u1", "second")
+
+    assert built == [("anthropic/claude-sonnet-4", "https://api.anthropic.com")]
+    assert agent.seen[-1]["llm_instance"] is not None
+
+
+@pytest.mark.asyncio
+async def test_dict_llm_connection_settings_survive_reselect(monkeypatch):
+    from praisonai_bot.bots import _model_override
+
+    seen = {}
+
+    def fake_new_llm(agent, override):
+        init = getattr(agent, "_llm_init_params", None) or {}
+        seen.update(
+            model=override.runtime_model,
+            base_url=init.get("base_url") or getattr(agent, "_openai_base_url", None),
+            api_key=init.get("api_key") or getattr(agent, "_openai_api_key", None),
+        )
+        return object()
+
+    monkeypatch.setattr(_model_override, "_new_llm", fake_new_llm)
+    agent = _EndpointAgent("ollama/llama3")
+    agent._using_custom_llm = True
+    agent._llm_init_params = {
+        "model": "ollama/llama3",
+        "base_url": "http://remote:11434",
+        "api_key": "sk-remote",
+    }
+    agent._openai_base_url = None
+    agent._openai_api_key = None
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(mgr, "u1", "ollama/llama3", agent)
+    await mgr.chat(agent, "u1", "second")
+
+    assert seen == {
+        "model": "ollama/llama3",
+        "base_url": "http://remote:11434",
+        "api_key": "sk-remote",
+    }
+
+
+@pytest.mark.asyncio
+async def test_failed_durable_clear_is_retried(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", store=store)
+    handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+
+    original = store.update_session_metadata
+    failing = {"on": False}
+
+    def flaky(*args, **kwargs):
+        if (
+            kwargs.get("bot_model_override") == {}
+            and failing["on"]
+        ):
+            return False
+        return original(*args, **kwargs)
+
+    store.update_session_metadata = flaky
+    failing["on"] = True
+    assert mgr.clear_model_override("u1") is False
+    failing["on"] = False
+
+    # The next read retries the pending clear and never resurrects the switch.
+    assert mgr.get_model_override("u1") is None
+    restarted = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    assert restarted.get_model_override("u1") is None
+
+
+@pytest.mark.asyncio
+async def test_failed_override_application_restores_history_and_tools(monkeypatch):
+    from praisonai_bot.bots import _session as session_module
+
+    class ToolPolicy:
+        def filter_tools(self, tools):
+            return tools[:1]
+
+    agent = _EndpointAgent("gpt-4o")
+    agent.tools = ["a", "b"]
+    agent.chat_history = [{"role": "user", "content": "old"}]
+    mgr = BotSessionManager(platform="telegram")
+    handle_model_command(mgr, "u1", "claude-sonnet-4 --provider anthropic", agent)
+
+    monkeypatch.setattr(
+        session_module,
+        "build_client",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("boom")),
+    )
+    mgr._model_override_clients.clear()
+    agent._llm_instance = None
+
+    with pytest.raises(Exception):
+        await mgr.chat(agent, "u1", "hi", tool_policy=ToolPolicy())
+
+    assert agent.chat_history == [{"role": "user", "content": "old"}]
+    assert agent.tools == ["a", "b"]

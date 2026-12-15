@@ -1140,6 +1140,8 @@ def handle_model_command(
     user_id: str,
     model_name: Optional[str] = None,
     agent: Optional["Agent"] = None,
+    *,
+    trusted_operator: bool = False,
 ) -> str:
     """Handle /model command for runtime model switching.
 
@@ -1221,7 +1223,15 @@ def handle_model_command(
         return "\n".join(lines)
 
     try:
-        override = ModelOverride(model=model, provider=provider, base_url=base_url)
+        # Endpoint changes are allowed for local/managed endpoints; only a
+        # trusted operator's approval lets the configured provider credential
+        # follow a different endpoint (see _model_override._may_use_agent_credentials).
+        override = ModelOverride(
+            model=model,
+            provider=provider,
+            base_url=base_url,
+            allow_existing_credentials=bool(trusted_operator),
+        )
     except ModelSwitchError as exc:
         return f"⚠️ {exc}"
 
