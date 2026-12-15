@@ -6,7 +6,7 @@ Follow existing conventions, preserve public behavior and test affected entry po
 
 ## Issue and PR routing
 
-Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes and the linked manifest when a package boundary is involved. Run the commands below from the listed package directory and run wrapper compatibility tests for any changed legacy entry points. See the Python SDK guide §9 for test isolation and live test requirements.
+Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes. Use the routing table for ownership and read the applicable manifest. Test from the package directory, including wrapper compatibility for legacy paths. See the SDK guide §9 for test isolation and live tests.
 
 | Area | Source | Package guidance and validation |
 |------|--------|---------------------------------|
@@ -33,9 +33,9 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 
 ## Reviewing a pull request
 
-Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable guides, and record the reviewed SHA. Grade SDK value separately from readiness. Strong means material, evidenced user or framework benefit in the owning package. Marginal means limited benefit or evidence. Insufficient means duplication, unjustified surface or wrong ownership. Trace affected APIs and dependencies. Cite findings and record passed, skipped and unavailable tests. A green shard covers only the tests it runs. Keep review-only requests read-only. Apply or push fixes only when asked.
+Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable guides, and record the reviewed SHA. Grade SDK value and readiness separately. Strong means material, evidenced user or framework benefit in the owning package. Marginal means limited benefit or evidence. Insufficient means duplication, unjustified surface or wrong ownership. Trace APIs, dependencies, entry points and shared protocols to consumers and legacy paths. Cite findings with file and line references. Record passed, skipped and unavailable tests. A green shard covers only the tests it runs. Keep review-only requests read-only. Apply or push fixes only when asked.
 
-The [Claude Assistant workflow](.github/workflows/claude.yml) runs read-only triage for first-time external issues (`NONE`). Issues from `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or owner-labeled `claude`, run `fix-issue` and open a ready PR. Same-repo ready PRs to `main` get advisory review. Owner `@claude` comments on open same-repo PRs run `fix-pr` on the PR branch. Owners can dispatch `triage-issue`, `review-pr`, `fix-issue` or `fix-pr` from `main`. Supply a validation command or let PR CI run. UTC daily defaults are 20 issue runs and 75 reviews (`vars.CLAUDE_MAX_DAILY_RUNS`, `vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active reviews reserve slots. A completed run counts once if `Run Claude` started. Manual runs and owner comments bypass the cap.
+The [Claude Assistant workflow](.github/workflows/claude.yml) runs read-only triage for first-time external issues (`NONE`). Issues from `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or owner-labeled `claude`, run `fix-issue` and open a ready PR. Same-repo ready PRs to `main` run read-only `review-pr`. Owner `@claude` comments run `fix-pr` on open same-repo PR branches. Owners can dispatch `triage-issue`, `review-pr`, `fix-issue` or `fix-pr` from `main`. Supply validation or let PR CI run. UTC daily defaults are 20 issue runs and 75 reviews (`vars.CLAUDE_MAX_DAILY_RUNS`, `vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active reviews reserve slots. A completed run counts once if `Run Claude` started. Manual dispatch and owner `@claude` bypass the cap.
 
 ## Before you build
 

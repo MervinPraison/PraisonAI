@@ -14,15 +14,19 @@ def test_root_guide_fits_default_rules_context(tmp_path, monkeypatch):
     guide = root / "AGENTS.md"
     if not (root / "ARCHITECTURE.md").is_file():
         pytest.skip("requires the monorepo checkout")
-    monkeypatch.chdir(root)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    (tmp_path / ".git").mkdir()
     text = guide.read_text(encoding="utf-8")
-    manager = RulesManager(workspace_path=str(root), global_rules_path=str(tmp_path / "global"))
+    (tmp_path / guide.name).write_text(text, encoding="utf-8")
+    manager = RulesManager(workspace_path=str(tmp_path), global_rules_path=str(tmp_path / "global"))
 
     context = manager.build_rules_context()
 
-    assert text.strip() in context
+    assert text.strip() in context, (
+        f"The {len(text)}-character root guide was truncated by the default rules budget"
+    )
     for target in (
         "ARCHITECTURE.md",
         "src/praisonai-agents/AGENTS.md",
