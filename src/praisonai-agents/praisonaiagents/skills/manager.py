@@ -130,8 +130,8 @@ class SkillManager:
         # Remember discovery scope so reload() can re-scan the same sources.
         self._discover_dirs = list(skill_dirs) if skill_dirs else None
         self._discover_include_defaults = include_defaults
-        self._discovered = True
         self._revision += 1
+        self._discovered = True
         return len(props_list)
 
     def reload(self) -> Dict[str, List[str]]:
