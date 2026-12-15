@@ -21,6 +21,14 @@ from ..output.console import get_output_controller
 app = typer.Typer(help="Configuration management")
 
 
+def _config_file_for_scope(scope: str) -> Path:
+    if scope == "user":
+        return Path.home() / ".praisonai" / "config.yaml"
+    if scope == "project":
+        return Path.cwd() / ".praisonai" / "config.yaml"
+    raise typer.BadParameter("Expected user or project.", param_hint="--scope")
+
+
 @app.command("list")
 def config_list(
     scope: str = typer.Option(
@@ -159,13 +167,8 @@ def config_set(
             except ValueError:
                 parsed_value = value
     
-    # Determine which config file to update
-    if scope == "user":
-        config_path = Path.home() / ".praisonai" / "config.yaml"
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    else:  # project
-        config_path = Path.cwd() / ".praisonai" / "config.yaml"
-        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    config_path = _config_file_for_scope(scope)
+    config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700 if scope == "user" else 0o755)
     
     # Load existing config
     config = {}
@@ -229,6 +232,7 @@ def config_reset(
     ),
 ):
     """Reset configuration to defaults."""
+    config_path = _config_file_for_scope(scope)
     output = get_output_controller()
     
     if not confirm:
@@ -236,12 +240,6 @@ def config_reset(
         if not confirmed:
             output.print_info("Cancelled")
             raise typer.Exit(0)
-    
-    # Determine which config file to reset
-    if scope == "user":
-        config_path = Path.home() / ".praisonai" / "config.yaml"
-    else:  # project
-        config_path = Path.cwd() / ".praisonai" / "config.yaml"
     
     if config_path.exists():
         config_path.unlink()
@@ -268,10 +266,7 @@ def config_path(
     """Show configuration file path."""
     output = get_output_controller()
     
-    if scope == "project":
-        path = Path.cwd() / ".praisonai" / "config.yaml"
-    else:
-        path = Path.home() / ".praisonai" / "config.yaml"
+    path = _config_file_for_scope(scope)
     
     if output.is_json_mode:
         output.print_json({"path": str(path), "exists": path.exists()})

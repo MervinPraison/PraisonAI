@@ -63,6 +63,11 @@ _LEGACY_ENV_ATTRS = {
 }
 
 
+def _is_preview_realtime_model(model_or_url: Optional[str]) -> bool:
+    """Return True when targeting a legacy beta ``*-preview`` Realtime model."""
+    return "preview" in (model_or_url or "").lower()
+
+
 def _resolve_realtime_endpoint():
     """Resolve the realtime WebSocket URL + auth headers.
 
@@ -77,19 +82,19 @@ def _resolve_realtime_endpoint():
     api_key = os.getenv('PRAISONAI_REALTIME_API_KEY') or _openai_api_key()
     if explicit_url:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        if "openai.com" in explicit_url:
+        if "openai.com" in explicit_url and _is_preview_realtime_model(explicit_url):
             headers["OpenAI-Beta"] = "realtime=v1"
         return explicit_url, headers
 
     model = os.getenv(
-        'PRAISONAI_REALTIME_MODEL', 'gpt-4o-realtime-preview-2024-10-01'
+        'PRAISONAI_REALTIME_MODEL', 'gpt-realtime-2.1'
     )
+    headers = {"Authorization": f"Bearer {api_key}"}
+    if _is_preview_realtime_model(model):
+        headers["OpenAI-Beta"] = "realtime=v1"
     return (
         f"wss://api.openai.com/v1/realtime?model={model}",
-        {
-            "Authorization": f"Bearer {api_key}",
-            "OpenAI-Beta": "realtime=v1",
-        },
+        headers,
     )
 
 
@@ -553,7 +558,7 @@ async def handle_media_stream(websocket):
             close_timeout=5,
             max_size=2 ** 20,  # 1 MiB frame cap
         ) as openai_ws:
-            await send_session_update(state, openai_ws)
+            await send_session_update(state, openai_ws, realtime_url=realtime_url)
             stream_sid = None
 
             async def receive_from_twilio():
@@ -594,7 +599,7 @@ async def handle_media_stream(websocket):
                         if response['type'] == 'response.done':
                             await handle_response_done(state, response, openai_ws)
 
-                        if response['type'] == 'response.audio.delta' and response.get('delta'):
+                        if response['type'] in ('response.output_audio.delta', 'response.audio.delta') and response.get('delta'):
                             # Audio from OpenAI
                             audio_payload = base64.b64encode(base64.b64decode(response['delta'])).decode('utf-8')
                             audio_delta = {
@@ -660,7 +665,7 @@ async def call_tool(state, function_name, arguments):
     except Exception as e:
         return {"error": str(e)}
 
-async def send_session_update(state, openai_ws):
+async def send_session_update(state, openai_ws, realtime_url: Optional[str] = None):
     """Send session update to OpenAI WebSocket."""
     print(f"Formatted tools: {state.tools}")
     
@@ -669,10 +674,12 @@ async def send_session_update(state, openai_ws):
         for tool in state.tools
         if isinstance(tool, tuple) and len(tool) > 0 and isinstance(tool[0], dict)
     ]
-    
-    session_update = {
-        "type": "session.update",
-        "session": {
+
+    target = realtime_url or os.getenv('PRAISONAI_REALTIME_URL') or os.getenv(
+        'PRAISONAI_REALTIME_MODEL', 'gpt-realtime-2.1'
+    )
+    if _is_preview_realtime_model(target):
+        session_payload = {
             "turn_detection": {
                 "type": "server_vad",
                 "threshold": 0.5,
@@ -688,6 +695,33 @@ async def send_session_update(state, openai_ws):
             "modalities": ["text", "audio"],
             "temperature": 0.8
         }
+    else:
+        session_payload = {
+            "type": "realtime",
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcmu"},
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.5,
+                        "prefix_padding_ms": 300,
+                        "silence_duration_ms": 200
+                    },
+                },
+                "output": {
+                    "format": {"type": "audio/pcmu"},
+                    "voice": VOICE,
+                },
+            },
+            "tools": use_tools,
+            "tool_choice": "auto",
+            "instructions": SYSTEM_MESSAGE,
+        }
+
+    session_update = {
+        "type": "session.update",
+        "session": session_payload,
     }
     print('Sending session update:', json.dumps(session_update))
     await openai_ws.send(json.dumps(session_update))

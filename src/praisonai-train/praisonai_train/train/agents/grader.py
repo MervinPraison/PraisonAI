@@ -8,6 +8,7 @@ to share common prompt building and response parsing logic.
 """
 
 import logging
+import os
 from typing import Optional
 
 # DRY: Import base grader and result from praisonaiagents
@@ -53,11 +54,12 @@ class TrainingGrader(BaseLLMGrader):
         Initialize the grader.
         
         Args:
-            model: LLM model to use for grading (default: gpt-4o-mini)
+            model: LLM model to use for grading (default: gpt-6-luna)
             temperature: Temperature for LLM calls (default: 0.1 for consistency)
         """
         # DRY: Use parent class initialization
-        super().__init__(model=model, temperature=temperature, max_tokens=500)
+        resolved_model = model or os.getenv("OPENAI_MODEL_NAME", "gpt-6-luna")
+        super().__init__(model=resolved_model, temperature=temperature, max_tokens=500)
     
     # All methods (grade, grade_async, _build_prompt, _parse_response)
     # are inherited from BaseLLMGrader - no duplication needed!

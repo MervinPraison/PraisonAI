@@ -21,6 +21,7 @@ except ModuleNotFoundError:             # 3.10, which pyproject still supports
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 from praisonai_train import preflight as pf
 
@@ -64,6 +65,20 @@ def test_the_floors_match_pyproject():
 def test_gguf_is_in_the_llm_extra():
     """`gguf_file` makes unsloth refuse to load without the `gguf` package."""
     assert _declared_floors().get("gguf") == "0.10.0"
+
+
+def test_reranker_extra_requires_working_adapter_and_retrieval_evaluation():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    extras = project["optional-dependencies"]
+    reranker = {req.name: req.specifier for req in map(Requirement, extras["reranker"])}
+    embedding = {req.name: req.specifier for req in map(Requirement, extras["embedding"])}
+
+    assert "6.3.0" in reranker["sentence-transformers"]
+    assert "6.2.0" not in reranker["sentence-transformers"]
+    assert "0.19.1" in reranker["peft"]
+    assert "0.18.0" not in reranker["peft"]
+    assert "3.4.1" in reranker["datasets"]
+    assert "5.0.0" in embedding["sentence-transformers"]
 
 
 # unsloth 2026.12.5's own lower bounds (pypi.org/pypi/unsloth/2026.12.5/json,

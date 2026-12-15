@@ -1373,10 +1373,21 @@ export class Agent {
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(): Record<string, unknown> {
     const extras: Record<string, unknown> = {};
+    const bare = this.llm.split('/').pop() ?? this.llm;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
     if (nimReasoning) extras.chat_template_kwargs = nimReasoning;
-    else if (this.reasoningEffort && this.reasoningEffort !== 'off') extras.reasoning_effort = this.reasoningEffort;
-    if (this.defaultMaxTokens !== undefined) extras.max_tokens = this.defaultMaxTokens;
+    else if (this.reasoningEffort === 'off') {
+      if (/^gpt-6-luna(?:$|-)/i.test(bare)) extras.reasoning_effort = 'none';
+    } else if (this.reasoningEffort) {
+      extras.reasoning_effort = this.reasoningEffort;
+    }
+    if (this.defaultMaxTokens !== undefined) {
+      if (/^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(bare)) {
+        extras.max_completion_tokens = this.defaultMaxTokens;
+      } else {
+        extras.max_tokens = this.defaultMaxTokens;
+      }
+    }
     if (this._turnSeed !== undefined) extras.seed = this._turnSeed;
     if (this._toolConfig?.parallel !== undefined) extras.parallel_tool_calls = this._toolConfig.parallel;
     return extras;

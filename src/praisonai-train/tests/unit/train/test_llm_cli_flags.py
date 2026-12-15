@@ -132,6 +132,23 @@ def test_dry_run_refuses_malformed_reward_lists(tmp_path, rewards):
     assert "Bad reward_funcs" in result.output
 
 
+def test_dry_run_refuses_an_unknown_task(tmp_path):
+    # Live training refuses a misspelled task; the preview must too, or a
+    # dry-run CI gate passes a config that cannot train.
+    cfg = _write(tmp_path, task="embeding", model_name="BAAI/bge-small-en-v1.5")
+    result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
+    assert result.exit_code == 1, result.output
+    assert "Unknown task 'embeding'" in result.output
+    assert "Did you mean 'embedding'?" in result.output
+
+
+@pytest.mark.parametrize("task", ["embedding", "Text_Diffusion", "llm"])
+def test_dry_run_accepts_known_tasks_and_aliases(tmp_path, monkeypatch, task):
+    monkeypatch.setattr(train_cmd, "_task_import_problems", lambda _task: [])
+    cfg = _write(tmp_path, task=task)
+    assert _dry(["-c", str(cfg)])["task"] == task
+
+
 def test_dry_run_refuses_grpo_without_rewards(tmp_path):
     cfg = _write(tmp_path, method="grpo")
     result = runner.invoke(app_mod.app, ["llm", "-c", str(cfg), "--dry-run"])
@@ -144,6 +161,13 @@ def test_dry_run_leaves_module_paths_to_the_remote_host(tmp_path):
                  reward_funcs=["builtin:correctness", "only_on_remote_xyz:fn"])
     resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
     assert "only_on_remote_xyz:fn" in resolved["reward_funcs"]
+
+
+def test_dry_run_leaves_task_validation_to_the_remote_host(tmp_path):
+    cfg = _write(tmp_path, task="remote-only-task")
+    resolved = _dry(["-c", str(cfg), "--remote-host", "gpubox"])
+    assert resolved["task"] == "remote-only-task"
+    assert resolved["remote"]["host"] == "gpubox"
 
 
 # --------------------------------------------------------------------------- #

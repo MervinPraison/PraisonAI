@@ -84,7 +84,7 @@ class MCPConfig:
 @dataclass
 class ModelConfig:
     """Model configuration."""
-    default: str = "gpt-4o-mini"
+    default: str = "gpt-6-luna"
     temperature: float = 0.7
     max_tokens: int = 16000
 
@@ -99,7 +99,7 @@ class SessionConfig:
 @dataclass
 class LLMConfig:
     """LLM configuration for default model and provider settings."""
-    model: str = "gpt-4o-mini"
+    model: str = "gpt-6-luna"
     provider: Optional[str] = None
     base_url: Optional[str] = None
     temperature: float = 0.7
@@ -301,12 +301,12 @@ class ConfigSchema:
             ),
             mcp=MCPConfig(servers=mcp_servers),
             model=ModelConfig(
-                default=model_data.get("default", "gpt-4o-mini"),
+                default=model_data.get("default", "gpt-6-luna"),
                 temperature=model_data.get("temperature", 0.7),
                 max_tokens=model_data.get("max_tokens", 16000),
             ),
             llm=LLMConfig(
-                model=llm_data.get("model", "gpt-4o-mini"),
+                model=llm_data.get("model", "gpt-6-luna"),
                 provider=llm_data.get("provider"),
                 base_url=llm_data.get("base_url"),
                 temperature=llm_data.get("temperature", 0.7),

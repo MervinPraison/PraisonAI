@@ -1,7 +1,9 @@
 """Gateway enactment of multi-agent rooms (Issue #5768)."""
 
 import asyncio
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -33,11 +35,11 @@ class FakeAgent:
         return FakeAgent(self.name, self.mention)
 
 
-def _room(**kw):
+def _room(routing="mentions", **kw):
     agents = {"researcher": FakeAgent("researcher", mention="critic"),
               "critic": FakeAgent("critic")}
     cfg = RoomConfig(name="standup", roster=["researcher", "critic"], **kw)
-    room = GatewayRoom(cfg, agents)
+    room = GatewayRoom(cfg, agents, routing=routing)
     return room, room.agents
 
 
@@ -67,6 +69,306 @@ def test_room_resumes_from_persisted_history():
     fresh.chat("second")
     assert len(fresh.chat_history) > len(persisted)
     assert "first" in agents["researcher"].prompts[0]
+
+
+@pytest.mark.parametrize("routing", [None, "mentions", "auto"])
+def test_custom_encrypted_store_controls_session_history(tmp_path, monkeypatch, routing):
+    pytest.importorskip("cryptography")
+    from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    class FilteredStore(EncryptedSessionStore):
+        def get_chat_history(self, session_id, max_messages=None):
+            return [m for m in super().get_chat_history(session_id, max_messages)
+                    if m["role"] == "user"]
+
+    store = FilteredStore(DefaultSessionStore(session_dir=str(tmp_path)), generate_session_key())
+    mgr = BotSessionManager(platform="test", store=store)
+    key = mgr._session_key("alice")
+    store.add_user_message(key, "visible question")
+    store.add_assistant_message(key, "critic: filtered reply")
+    exported = mgr.export_history("alice")
+    assert mgr._read_rewrite_history("alice") == exported
+    if routing is None:
+        class Reader:
+            chat_history = []
+
+            def chat(self, prompt):
+                return str(self.chat_history)
+
+        reply = asyncio.run(mgr.chat(Reader(), "alice", "continue"))
+        assert "visible question" in reply and "filtered reply" not in reply
+    else:
+        room, agents = _room(routing=routing)
+        asyncio.run(mgr.chat(room, "alice", "@critic continue"))
+        prompt = agents["critic"].prompts[-1]
+        assert "visible question" in prompt and "filtered reply" not in prompt
+    assert exported == [{"role": "user", "content": "visible question"}]
+
+    # A successful write leaves a warm cache. The store may filter every row.
+    mgr.seed_history("alice", [{"role": "assistant", "content": "filtered reply"}])
+    assert mgr._load_history("alice", preserve_room_routing=routing == "auto") == []
+    assert mgr.export_history("alice") == []
+    monkeypatch.setattr(store, "get_chat_history", Mock(side_effect=OSError("unavailable")))
+    with pytest.raises(OSError, match="unavailable"):
+        mgr._read_rewrite_history("alice")
+
+
+@pytest.mark.parametrize("backend", ["plain", "encrypted", "legacy-encrypted"])
+def test_deliveries_preserve_completed_room_decision_after_restart(tmp_path, monkeypatch, backend):
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    if backend != "plain":
+        pytest.importorskip("cryptography")
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore, generate_session_key
+        key = generate_session_key()
+        if backend == "legacy-encrypted":
+            # Older SDK wrappers delegate optional writes to their backend.
+            monkeypatch.setattr(EncryptedSessionStore, "__getattr__", lambda self, name: getattr(self._store, name))
+
+    def restart():
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        if backend != "plain":
+            store = EncryptedSessionStore(store, key)
+        return BotSessionManager(platform="test", store=store)
+
+    select = AsyncMock(return_value=["critic"])
+    monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
+    room, _ = _room(routing="auto")
+    asyncio.run(restart().chat(room, "alice", "review this"))
+    mgr = restart()
+    assert mgr.record_passive("alice", "group update")
+    assert mgr._add_mirror_entry_sync("alice", {"role": "assistant", "content": "notification", "mirror": True})
+    asyncio.run(mgr._append_delivered_exchange("alice", "scheduled question", "scheduled reply"))
+
+    if backend != "plain":
+        raw_store = DefaultSessionStore(session_dir=str(tmp_path))
+        messages = raw_store.get_session(mgr._session_key("alice")).messages
+        assert set(messages[0].metadata) == {"__enc__"}
+        assert all(m.content.startswith(EncryptedSessionStore.PREFIX) for m in messages)
+
+    fresh, _ = _room(routing="auto")
+    restore = Mock(wraps=fresh._to_events)
+    monkeypatch.setattr(fresh, "_to_events", restore)
+    asyncio.run(restart().chat(fresh, "alice", "@critic continue"))
+    history = restore.call_args.args[0]
+    assert history[0]["metadata"]["room_routing"]["recipients"] == ["critic"]
+    assert [m["content"] for m in history[-4:]] == [
+        "group update", "notification", "scheduled question", "scheduled reply",
+    ]
+    select.assert_awaited_once()
+
+
+@pytest.fixture
+def selector_config(tmp_path, monkeypatch):
+    from praisonaiagents.config import loader
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    config = loader.PraisonConfig(defaults=loader.DefaultsConfig(small_model="gpt-4o-mini"))
+    monkeypatch.setattr(loader, "_config_cache", config)
+    monkeypatch.setattr(loader, "_config_loaded", True)
+    monkeypatch.setattr(loader, "_defaults_has_values", None)
+
+
+@pytest.mark.parametrize("selection", ['["researcher"]', '```json\n["researcher"]\n```'])
+def test_auto_room_routes_and_replays_after_store_restart(tmp_path, monkeypatch, selector_config, selection):
+    from praisonaiagents import Agent
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(key, raising=False)
+    message = SimpleNamespace(content=selection, role="assistant", tool_calls=None)
+    choice = SimpleNamespace(message=message, index=0, finish_reason="stop")
+    select = AsyncMock(return_value=SimpleNamespace(choices=[choice], usage=None))
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", select)
+
+    def example_tool() -> str:
+        """Return an example value."""
+        return "example"
+
+    monkeypatch.setattr(Agent, "_merge_plugin_tools", lambda agent: agent.tools.append(example_tool))
+    agents = {"researcher": FakeAgent("researcher", mention="critic"), "critic": FakeAgent("critic")}
+    cfg = {"desk": {"agents": list(agents), "routing": "auto"}}
+    room = build_rooms(cfg, agents)["room:desk"]
+    room.agents["researcher"].role = room.agents["critic"].role = "Assistant"
+    room.agents["researcher"].goal = "Find primary sources"
+    room.agents["critic"].goal = "Evaluate claims"
+    store_dir = str(tmp_path / "sessions")
+    mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
+    out = asyncio.run(mgr.chat(room, "alice", "review this"))
+    assert out.count("**researcher**") == out.count("**critic**") == 1
+    select.assert_awaited_once()
+    request = select.await_args
+    messages = request.kwargs.get("messages") or request.args[0]
+    payload = json.loads(messages[-1]["content"])
+    assert payload["message"] == "review this"
+    assert payload["roster"] == {
+        "researcher": {"role": "Assistant", "goal": "Find primary sources"},
+        "critic": {"role": "Assistant", "goal": "Evaluate claims"},
+    }
+    assert not request.kwargs.get("tools")
+
+    fresh = build_rooms(cfg, agents)["room:desk"]
+    mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
+    assert all("metadata" not in m for m in mgr.export_history("alice"))
+    restore = Mock(wraps=fresh._to_events)
+    monkeypatch.setattr(fresh, "_to_events", restore)
+    asyncio.run(mgr.chat(fresh, "alice", "@critic continue after restart"))
+    history = restore.call_args.args[0]
+    assert [m["content"] for m in history] == [
+        "review this", "researcher: researcher says hi @critic", "critic: critic says hi",
+    ]
+    assert history[0]["metadata"]["room_routing"]["recipients"] == ["researcher"]
+    events = fresh._to_events(history)
+    assert events[0].recipients == ("researcher",)
+    assert [(t.speaker, t.round) for t in events[1:]] == [("researcher", 0), ("critic", 1)]
+    planner = fresh._planner()
+    assert planner.plan_next(list(agents), events[:1]) == "researcher"
+    assert planner.plan_next(list(agents), events) is None
+    select.assert_awaited_once()
+
+    mentions = build_rooms({"desk": {**cfg["desk"], "routing": "mentions"}}, agents)["room:desk"]
+    mgr = BotSessionManager(platform="test", store=DefaultSessionStore(session_dir=store_dir))
+    asyncio.run(mgr.chat(mentions, "alice", "@critic continue in mentions mode"))
+    restored = mgr._load_history("alice", preserve_room_routing=True)
+    assert restored[0]["metadata"]["room_routing"]["recipients"] == ["researcher"]
+
+    # The delivery mirror and a member reply can be combined by the session
+    # manager. The member's original text must survive into the next prompt.
+    mgr = BotSessionManager(platform="test")
+    mgr.seed_history("alice", history)
+    assert mgr._add_mirror_entry_sync("alice", {"role": "assistant", "content": "Job finished", "mirror": True})
+    asyncio.run(mgr.chat(fresh, "alice", "@critic continue"))
+    assert "critic: critic says hi\n\nJob finished" in fresh.agents["critic"].prompts[-1]
+    assert "researcher: researcher says hi" in fresh.agents["critic"].prompts[-1]
+    select.assert_awaited_once()
+
+
+def test_failed_room_read_keeps_history(tmp_path, monkeypatch):
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonai_bot.bots._session import BotSessionManager
+
+    def restart():
+        store = DefaultSessionStore(session_dir=str(tmp_path))
+        return BotSessionManager(platform="test", store=store)
+
+    room, _ = _room(routing="mentions")
+    asyncio.run(restart().chat(room, "alice", "@critic first turn"))
+    mgr = restart()
+    old_history = mgr.export_history("alice")
+    load = mgr._store._load_session_from_disk
+    monkeypatch.setattr(
+        mgr._store, "_load_session_from_disk", Mock(side_effect=OSError("unavailable")),
+    )
+    with pytest.raises(OSError, match="unavailable"):
+        asyncio.run(mgr.chat(room, "alice", "@critic second turn"))
+    monkeypatch.setattr(mgr._store, "_load_session_from_disk", load)
+    assert mgr.export_history("alice") == old_history
+
+
+def test_export_keeps_room_routing_metadata_local():
+    from praisonai_bot.bots._session import BotSessionManager
+
+    mgr = BotSessionManager(platform="test")
+    history = [{
+        "role": "user", "content": "question",
+        "metadata": {"room_routing": {"recipients": ["critic"]}, "custom": True},
+    }]
+    mgr.seed_history("alice", history)
+
+    assert mgr.export_history("alice") == [
+        {"role": "user", "content": "question", "metadata": {"custom": True}},
+    ]
+    assert mgr._load_history("alice", preserve_room_routing=True) == history
+
+
+@pytest.mark.parametrize(("prompt", "options", "expected"), [
+    ("@critic help", {}, ["critic"]),
+    ("@all help", {}, ["researcher", "critic"]),
+    ("help", {"lead": "critic"}, ["critic"]),
+    ("help", {"max_messages": 1}, []),
+])
+def test_auto_respects_existing_addressing(monkeypatch, prompt, options, expected):
+    select = AsyncMock()
+    monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
+    room, _ = _room(routing="auto", max_rounds=1, **options)
+    room.chat(prompt)
+    assert [e.speaker for e in room._to_events(room.chat_history)[1:]] == expected
+    select.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    (["critic", "unknown", "critic"], ["critic"]),
+    (["critic", "researcher"], ["researcher", "critic"]),
+    ([], ["researcher", "critic"]),
+    ("critic", ["researcher", "critic"]),
+])
+def test_auto_validates_selected_members(monkeypatch, answer, expected):
+    select = AsyncMock(return_value=answer)
+    monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
+    room, _ = _room(routing="auto", max_rounds=1)
+    room.chat("help")
+    assert room.chat_history[0]["metadata"]["room_routing"]["recipients"] == expected
+    assert [e.speaker for e in room._to_events(room.chat_history)[1:]] == expected
+
+
+def test_schema_rejects_unknown_routing():
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
+    with pytest.raises(ValueError, match="rooms.desk.*routing"):
+        validate_gateway_config({"rooms": {"desk": {"agents": ["a"], "routing": "typo"}}})
+
+
+@pytest.mark.parametrize(("routing", "lead", "address", "calls"), [
+    ("mentions", None, "", ["desk", "billing", "shipping"]),
+    ("mentions", None, "@shipping ", ["shipping"]),
+    ("mentions", "desk", "", ["desk"]),
+    ("auto", None, "", ["selector", "shipping"]),
+])
+def test_single_round_support_room_call_count(monkeypatch, routing, lead, address, calls):
+    """Count dispatches with a fixed selector response, independent of a provider."""
+    select = AsyncMock(return_value=["shipping"])
+    monkeypatch.setattr("praisonai_bot.bots._room._select_recipients", select)
+    ids = ["desk", "billing", "shipping"]
+    agents = {aid: FakeAgent(aid) for aid in ids}
+    room = GatewayRoom(RoomConfig("support", ids, max_rounds=1, lead=lead), agents, routing=routing)
+    room.chat(address + "Tracking says delivered but my parcel never arrived.")
+    requested = ["selector"] * select.await_count
+    requested.extend(e.speaker for e in room._to_events(room.chat_history)[1:])
+    assert requested == calls
+
+
+def test_auto_selection_shares_room_cancellation(monkeypatch, selector_config):
+    from praisonaiagents import Agent
+
+    stop = asyncio.Event()
+    selecting = asyncio.Event()
+
+    async def select(agent, prompt, *, cancel_token=None, **kwargs):
+        selecting.set()
+        assert cancel_token is stop
+        await cancel_token.wait()
+        raise InterruptedError("cancelled")
+
+    monkeypatch.setattr(Agent, "achat", select)
+    room, members = _room(routing="auto")
+
+    async def stop_during_selection():
+        task = asyncio.create_task(room.achat("choose", cancel_token=stop))
+        await asyncio.wait_for(selecting.wait(), timeout=2)
+        stop.set()
+        with pytest.raises(InterruptedError, match="cancelled"):
+            await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(stop_during_selection())
+    assert all(not member.prompts for member in members.values())
+    assert room.chat_history == []
 
 
 def test_room_async_path():

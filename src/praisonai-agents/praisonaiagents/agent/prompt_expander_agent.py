@@ -39,6 +39,7 @@ from typing import List, Optional, Any, Dict
 from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime
+from ..llm.model_providers import DEFAULT_MODEL
 
 class ExpandStrategy(Enum):
     """Enumeration of available prompt expansion strategies."""
@@ -183,7 +184,7 @@ Expanded prompt:"""
     def __init__(
         self,
         name: str = "PromptExpanderAgent",
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         instructions: Optional[str] = None,
         verbose: bool = False,
         temperature: float = 0.7,  # Higher for creativity
@@ -195,7 +196,7 @@ Expanded prompt:"""
         
         Args:
             name: Name of the agent
-            model: LLM model to use (default: gpt-4o-mini)
+            model: LLM model to use (default: gpt-6-luna)
             instructions: Custom instructions for the agent
             verbose: Whether to print detailed logs
             temperature: Temperature for LLM generation (default: 0.7 for creativity)

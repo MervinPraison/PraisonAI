@@ -13,7 +13,7 @@ class TestBrowserAgent:
         """Test agent initialization with defaults."""
         agent = BrowserAgent()
         
-        assert agent.model == "gpt-4o-mini"
+        assert agent.model == "gpt-6-luna"
         assert agent.max_steps == 20
         assert agent.verbose is False
         assert agent._agent is None  # Lazy initialization
@@ -345,4 +345,86 @@ class TestConsentDialogHandling:
         
         # Should contain the error prominently
         assert "Element not found" in prompt or "FAILED" in prompt
+
+
+class TestGpt6LunaVisionSupport:
+    """Regression tests ensuring default gpt-6-luna retains vision support."""
+
+    def test_diagnostics_recognizes_gpt6_luna_vision(self):
+        from praisonai_browser.diagnostics import check_vision_capability, DiagnosticStatus
+
+        res = check_vision_capability("gpt-6-luna")
+        assert res.status == DiagnosticStatus.PASS
+        assert res.details["vision_capable"] is True
+
+    def test_browser_agent_sends_screenshot_with_gpt6_luna_and_max_completion_tokens(self):
+        import sys
+        import types
+
+        agent = BrowserAgent()  # default: gpt-6-luna
+        captured = {}
+
+        def _fake_completion(**kwargs):
+            captured.update(kwargs)
+            msg = types.SimpleNamespace(content='{"thought": "done", "action": "done", "done": true}')
+            return types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=msg)],
+                usage=types.SimpleNamespace(total_tokens=10),
+            )
+
+        fake_litellm = types.SimpleNamespace(completion=_fake_completion)
+        with patch.dict(sys.modules, {"litellm": fake_litellm}):
+            action = agent.process_observation({
+                "task": "Verify vision",
+                "url": "https://example.com",
+                "title": "Example",
+                "step_number": 1,
+                "elements": [],
+                "screenshot": "AAAA",
+            })
+
+        assert action["done"] is True
+        assert captured["model"] == "gpt-6-luna"
+        assert captured.get("max_completion_tokens") == 500
+        assert "max_tokens" not in captured
+
+    def test_check_api_key_valid_fallback_when_model_capabilities_missing_helpers(self):
+        """Backward-compat: check_api_key_valid works on older praisonaiagents installs."""
+        import sys
+        import types
+        from praisonai_browser.diagnostics import check_api_key_valid, DiagnosticStatus
+
+        calls = []
+
+        def _fake_completion(**kwargs):
+            calls.append(kwargs)
+            msg = types.SimpleNamespace(content="ok")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+        # Simulate an older praisonaiagents.llm.model_capabilities without is_gpt6_luna_model
+        legacy_caps = types.ModuleType("praisonaiagents.llm.model_capabilities")
+        fake_litellm = types.SimpleNamespace(completion=_fake_completion)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "litellm": fake_litellm,
+                "praisonaiagents.llm.model_capabilities": legacy_caps,
+            },
+        ):
+            res_4o = check_api_key_valid("gpt-4o")
+            res_luna = check_api_key_valid("gpt-6-luna")
+
+        assert res_4o.status == DiagnosticStatus.PASS
+        assert res_luna.status == DiagnosticStatus.PASS
+        assert calls[0]["model"] == "gpt-4o"
+        assert calls[0].get("max_tokens") == 5
+        assert "max_completion_tokens" not in calls[0]
+        assert calls[1]["model"] == "gpt-6-luna"
+        assert calls[1].get("max_completion_tokens") == 16
+        assert calls[1].get("reasoning_effort") == "none"
+        assert calls[1].get("allowed_openai_params") == ["reasoning_effort"]
+        assert "max_tokens" not in calls[1]
+
+
 

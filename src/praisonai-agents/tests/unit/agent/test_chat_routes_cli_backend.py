@@ -14,6 +14,7 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.cli_backend.protocols import CliBackendResult
+from praisonaiagents.config.feature_configs import OutputConfig, TemplateConfig
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +57,7 @@ def test_chat_delegates_to_cli_backend():
     assert agent.chat("banana") == "from-cli"
     assert len(backend.calls) == 1
     assert backend.calls[0]["prompt"] == "banana"
+    assert backend.calls[0]["system_prompt"] == agent.system_prompt
 
 
 def test_achat_delegates_to_cli_backend():
@@ -63,6 +65,43 @@ def test_achat_delegates_to_cli_backend():
     agent = _agent(backend)
     assert asyncio.run(agent.achat("banana")) == "from-cli"
     assert len(backend.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat", "achat"])
+@pytest.mark.parametrize("use_system_prompt", [True, False])
+async def test_cli_backend_applies_templates_and_keeps_raw_history(
+    monkeypatch, method, use_system_prompt,
+):
+    monkeypatch.setenv("PRAISONAI_APPEND_SYSTEM_PROMPT", "Keep it concise.")
+    backend = SpyBackend()
+    agent = _agent(
+        backend,
+        output=OutputConfig(template="Fallback format"),
+        templates=TemplateConfig(
+            system="You are a science teacher.",
+            prompt="Explain simply: {input}",
+            response="Use bullets." if use_system_prompt else None,
+            use_system_prompt=use_system_prompt,
+        ),
+    )
+    question = "Why is the sky blue?"
+    result = getattr(agent, method)(question, attachments=["sky.png"])
+    if method == "achat":
+        result = await result
+
+    assert result == "from-cli"
+    call, = backend.calls
+    assert call["prompt"].startswith(f"Explain simply: {question}\n\n")
+    expected_format = "Use bullets." if use_system_prompt else "Fallback format"
+    assert call["prompt"].endswith(expected_format)
+    expected_system = "You are a science teacher.\n\nKeep it concise."
+    assert call["system_prompt"] == (expected_system if use_system_prompt else None)
+    assert call["images"] == ["sky.png"]
+    assert agent.chat_history == [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": "from-cli"},
+    ]
 
 
 @pytest.mark.asyncio

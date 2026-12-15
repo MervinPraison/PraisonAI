@@ -30,12 +30,14 @@ class ConfigValidator:
         """Initialize validator with optional tool resolver.
         
         Args:
-            tool_resolver: Tool resolver for validating tool references
+            tool_resolver: Tool resolver for validating tool references.
+                Defaults to the shared (scope-aware) resolver the runtime
+                generator uses, so validation and execution agree.
         """
+        if tool_resolver is None:
+            from ..tool_resolver import _get_default_resolver
+            tool_resolver = _get_default_resolver()
         self.tool_resolver = tool_resolver
-        if not self.tool_resolver:
-            # Create a default tool resolver
-            self.tool_resolver = ToolResolver()
     
     def validate_yaml_string(self, yaml_content: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from string.
@@ -203,11 +205,14 @@ class ConfigValidator:
                 if task.tools:
                     tool_refs.update(task.tools)
         
-        # Validate each tool reference
+        # Older praisonai-code versions only support exact lookup.
+        resolve_tool = getattr(self.tool_resolver, "_resolve_with_name_variations", None)
+        if resolve_tool is None:
+            resolve_tool = self.tool_resolver.resolve
+
         for tool_name in tool_refs:
             try:
-                # Try to resolve the tool
-                resolved = self.tool_resolver.resolve(tool_name)
+                resolved = resolve_tool(tool_name)
                 if resolved is None:
                     # Check if it might be a valid tool that's not installed
                     if self._is_known_optional_tool(tool_name):

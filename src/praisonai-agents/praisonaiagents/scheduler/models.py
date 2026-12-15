@@ -4,6 +4,7 @@ Schedule models for PraisonAI Agents.
 Lightweight dataclasses — no heavy dependencies.
 """
 
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -23,8 +24,15 @@ def _coerce_optional_float(value: Any) -> Optional[float]:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _idle_threshold(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    seconds = _coerce_optional_float(value)
+    return seconds if seconds is not None and math.isfinite(seconds) and seconds >= 0 else None
 
 
 @dataclass
@@ -424,6 +432,14 @@ class ScheduleJob:
                  clears it on the first run that reaches the model (proof the
                  window reopened). ``None`` (default) keeps today's behaviour,
                  so jobs that never hit a quota wall are unchanged.
+        idle_only: When ``True`` the tick fires only if the target session
+                 (``delivery.session_id``) is idle; otherwise it is recorded
+                 as ``skipped`` with reason ``"session_active"`` (no tokens,
+                 no delivery). Skips consume one scheduled slot, including
+                 for bounded jobs. The executor's ``session_activity`` probe
+                 supplies the activity. Default ``False`` (unchanged).
+        idle_threshold_seconds: Minimum seconds since the last session
+                 activity for ``idle_only``. ``None`` means 60s.
     """
 
     name: str = ""
@@ -458,6 +474,17 @@ class ScheduleJob:
     backend: Optional[str] = None
     backend_options: Dict[str, Any] = field(default_factory=dict)
     hold_until: Optional[float] = None
+    idle_only: bool = False
+    idle_threshold_seconds: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.idle_only, bool):
+            raise ValueError("idle_only must be a boolean")
+        if self.idle_threshold_seconds is not None:
+            value = _idle_threshold(self.idle_threshold_seconds)
+            if value is None:
+                raise ValueError("idle_threshold_seconds must be finite and nonnegative")
+            self.idle_threshold_seconds = value
 
     # ── bounded-run retirement ───────────────────────────────────────
 
@@ -591,6 +618,11 @@ class ScheduleJob:
         # survive a restart so a benched job stays parked across processes.
         if self.hold_until is not None:
             d["hold_until"] = self.hold_until
+        # Idle-only gate. Persisted only when enabled so other jobs are unchanged.
+        if self.idle_only:
+            d["idle_only"] = True
+            if self.idle_threshold_seconds is not None:
+                d["idle_threshold_seconds"] = self.idle_threshold_seconds
         # Atomic-claim lease metadata (set dynamically by stores that support
         # ``claim_due``). Persisted so a lease is visible across processes and
         # survives a restart; omitted when no lease is held.
@@ -662,6 +694,9 @@ class ScheduleJob:
                 else {}
             ),
             hold_until=d.get("hold_until"),
+            idle_only=str(d.get("idle_only", False)).strip().lower() == "true",
+            # Malformed stored values fall back to the default so other jobs still load.
+            idle_threshold_seconds=_idle_threshold(d.get("idle_threshold_seconds")),
         )
         # Restore atomic-claim lease metadata if present (see ``to_dict``).
         job._lease_until = d.get("lease_until", 0.0) or 0.0

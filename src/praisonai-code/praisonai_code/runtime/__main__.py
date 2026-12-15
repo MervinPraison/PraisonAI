@@ -49,6 +49,7 @@ def main(argv=None) -> int:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--model", default=None)
     parser.add_argument("--idle-timeout", type=float, default=1800.0)
+    parser.add_argument("--origin", choices=("manual", "auto"), default="manual")
     args = parser.parse_args(argv)
 
     # Terminate cleanly on SIGTERM so the lockfile is removed.
@@ -63,6 +64,7 @@ def main(argv=None) -> int:
             port=args.port,
             model=args.model,
             idle_timeout=args.idle_timeout,
+            origin=args.origin,
         )
     except KeyboardInterrupt:
         # Clean stop (SIGTERM/Ctrl+C) — lockfile removed, do not restart-loop.

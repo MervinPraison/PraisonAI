@@ -48,6 +48,36 @@ class TestRagQueryFlags:
         assert "profile_top" in params
 
 
+    def test_rag_query_passes_scope_from_yaml(self, tmp_path, monkeypatch):
+        """Issue #7635: top-level YAML user_id reaches rag.query()."""
+        from praisonai.cli.commands.rag import app
+
+        monkeypatch.chdir(tmp_path)
+        cfg = tmp_path / "knowledge.yaml"
+        cfg.write_text("user_id: tenant-a\nknowledge:\n  collection: scope-demo\n")
+        fake_rag = MagicMock()
+        fake_rag.query.return_value = MagicMock(answer="47", citations=[], metadata={})
+        with patch("praisonaiagents.knowledge.Knowledge"), \
+             patch("praisonaiagents.rag.RAG", return_value=fake_rag):
+            result = runner.invoke(app, ["query", "Ward 4?", "-c", "scope-demo", "-f", str(cfg)])
+        assert result.exit_code == 0, result.output
+        fake_rag.query.assert_called_once_with("Ward 4?", user_id="tenant-a")
+
+    def test_rag_query_cli_scope_overrides_yaml(self, tmp_path, monkeypatch):
+        from praisonai.cli.commands.rag import app
+
+        monkeypatch.chdir(tmp_path)
+        cfg = tmp_path / "knowledge.yaml"
+        cfg.write_text("user_id: yaml-user\n")
+        fake_rag = MagicMock()
+        fake_rag.query.return_value = MagicMock(answer="ok", citations=[], metadata={})
+        with patch("praisonaiagents.knowledge.Knowledge"), \
+             patch("praisonaiagents.rag.RAG", return_value=fake_rag):
+            result = runner.invoke(app, ["query", "Q?", "-f", str(cfg), "-u", "cli-user", "-a", "bot"])
+        assert result.exit_code == 0, result.output
+        fake_rag.query.assert_called_once_with("Q?", user_id="cli-user", agent_id="bot")
+
+
 class TestRagChatFlags:
     """Tests for rag chat command flags."""
     

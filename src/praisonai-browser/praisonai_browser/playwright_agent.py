@@ -38,7 +38,7 @@ class PlaywrightBrowserAgent:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 15,
         headless: bool = True,
         browser_type: str = "chromium",  # chromium, firefox, webkit
@@ -250,7 +250,7 @@ class PlaywrightBrowserAgent:
 async def run_playwright(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     headless: bool = True,
     browser_type: str = "chromium",
     max_steps: int = 15,

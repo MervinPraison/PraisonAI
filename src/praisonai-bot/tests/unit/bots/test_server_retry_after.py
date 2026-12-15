@@ -273,5 +273,35 @@ def test_outbox_drain_gates_next_retry_by_server_hint(tmp_path):
     assert (succeeded, failed) == (0, 0)
 
 
+@pytest.mark.asyncio
+async def test_durable_delivery_retains_structured_retry_hint_on_final_attempt(tmp_path, monkeypatch):
+    from praisonai_bot.bots import _outbox
+    from praisonai_bot.bots._delivery import DurableDelivery
+    from praisonai_bot.bots._outbox import OutboundQueue
+
+    class Adapter:
+        calls = 0
+
+        async def send_message(self, channel_id, content, **kwargs):
+            self.calls += 1
+            raise HTTPRateLimit("50")
+
+    adapter = Adapter()
+    queue = OutboundQueue(path=str(tmp_path / "outbox.sqlite"))
+    delivery = DurableDelivery(outbox=queue, adapter=adapter, platform="discord", max_attempts=1)
+
+    assert not await delivery.send("channel", "hello", idempotency_key="message")
+    entry = queue._get_pending_entries()[0]
+    assert server_retry_after(Exception(entry.error)) == 50.0
+
+    monkeypatch.setattr(_outbox.time, "time", lambda: entry.last_attempt + 40)
+    assert await delivery.drain_pending() == (0, 0)
+    assert adapter.calls == 1
+
+    monkeypatch.setattr(_outbox.time, "time", lambda: entry.last_attempt + 51)
+    assert await delivery.drain_pending() == (0, 1)
+    assert adapter.calls == 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

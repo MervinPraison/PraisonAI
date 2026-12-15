@@ -21,6 +21,7 @@ import math
 from praisonaiagents._logging import get_logger
 from typing import TYPE_CHECKING, Optional, Callable, Any, List
 from dataclasses import dataclass
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
@@ -45,7 +46,7 @@ class EvaluationLoopConfig:
     threshold: float = 8.0
     max_iterations: int = 5
     mode: str = "optimize"
-    model: str = "gpt-4o-mini"
+    model: str = DEFAULT_MODEL
     verbose: bool = False
     metric: Optional[Callable[[str], float]] = None
 
@@ -67,7 +68,7 @@ class EvaluationLoop:
         judge: Optional custom Judge instance
         on_iteration: Optional callback called after each iteration
         verbose: Enable verbose logging
-        model: LLM model for Judge (default: gpt-4o-mini)
+        model: LLM model for Judge (default: gpt-6-luna)
         
     Example:
         loop = EvaluationLoop(
@@ -90,7 +91,7 @@ class EvaluationLoop:
         judge: Optional[Any] = None,
         on_iteration: Optional[Callable[[Any], None]] = None,
         verbose: bool = False,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         metric: Optional[Callable[[str], float]] = None,
     ):
         self.agent = agent

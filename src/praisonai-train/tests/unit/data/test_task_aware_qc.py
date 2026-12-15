@@ -75,6 +75,16 @@ def test_ta_en_english_output_recovered_via_metadata():
     assert res["metrics"]["translation"]["exempted"] == 1
 
 
+def test_rejected_duplicate_does_not_hide_qualified_row():
+    unlabeled = {"instruction": "மொழிபெயர்க்க", "input": "", "output": ENGLISH_OUT}
+    qualified = {**unlabeled, "task_type": TA_EN_TASK}
+
+    result = score([unlabeled, qualified, qualified], TA)
+
+    assert result["kept"] == [qualified]
+    assert result["drops"] == {"low_script_purity": 1, "exact_dup": 1}
+
+
 def test_ta_en_english_output_recovered_via_text_fallback():
     rows = [{"instruction": "இந்த வாக்கியத்தை ஆங்கிலத்தில் மொழிபெயர்க்கவும்.",
              "input": "", "output": ENGLISH_OUT}]

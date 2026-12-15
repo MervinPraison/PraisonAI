@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Union
 import asyncio
 import logging
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 
 @dataclass
 class CodeConfig:
@@ -71,7 +72,7 @@ class CodeAgent:
         Args:
             name: Agent name
             llm: Deprecated alias for model=. Passing both raises TypeError.
-            model: Model to use (default: gpt-4o-mini)
+            model: Model to use (default: gpt-6-luna)
             code: Code configuration (bool, dict, or CodeConfig)
             instructions: System instructions
             verbose: Enable verbose output
@@ -79,7 +80,7 @@ class CodeAgent:
         """
         from ..utils.model_alias import resolve_model_name
         self.name = name
-        self.llm = resolve_model_name(llm, model, "CodeAgent") or "gpt-4o-mini"
+        self.llm = resolve_model_name(llm, model, "CodeAgent") or DEFAULT_MODEL
         self.instructions = instructions
         self.verbose = verbose
         
@@ -131,6 +132,21 @@ class CodeAgent:
         """Log message if verbose."""
         if self.verbose and self.console:
             self.console.print(f"[{style}]{message}[/{style}]" if style else message)
+
+    def _prepare_completion_params(
+        self,
+        messages: List[Dict[str, str]],
+        kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build and normalize litellm completion kwargs for the target model."""
+        from ..eval.grader import _normalize_litellm_params
+
+        params: Dict[str, Any] = {
+            "model": kwargs.get("model") or self.llm,
+            "messages": messages,
+            **{k: v for k, v in kwargs.items() if k != "model"},
+        }
+        return _normalize_litellm_params(params)
     
     # =========================================================================
     # Code Generation Methods
@@ -163,9 +179,7 @@ Follow best practices and coding standards."""
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         if not response.choices or response.choices[0].message is None:
             raise ValueError("LLM returned empty or filtered response")
@@ -204,9 +218,7 @@ Follow best practices and coding standards."""
         ]
         
         response = await self.litellm.acompletion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         if not response.choices or response.choices[0].message is None:
             raise ValueError("LLM returned empty or filtered response")
@@ -326,9 +338,7 @@ Provide clear, actionable feedback."""
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:
@@ -368,9 +378,7 @@ Include:
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:
@@ -416,9 +424,7 @@ Only output the refactored code."""
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:
@@ -462,9 +468,7 @@ Ensure the fix:
         ]
         
         response = self.litellm.completion(
-            model=kwargs.get("model", self.llm),
-            messages=messages,
-            **{k: v for k, v in kwargs.items() if k != "model"}
+            **self._prepare_completion_params(messages, kwargs)
         )
         
         if not response.choices or response.choices[0].message is None:

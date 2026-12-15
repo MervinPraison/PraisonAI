@@ -6,8 +6,10 @@ agent.chat() call, preventing duplicate processing and wasted tokens.
 """
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
 import pytest
-from unittest.mock import patch
 
 
 class TestInboundDebouncer:
@@ -101,27 +103,34 @@ class TestInboundDebouncer:
         await task
 
     @pytest.mark.asyncio
-    async def test_max_wait_bounds_sustained_stream(self):
+    async def test_max_wait_bounds_sustained_stream(self, monkeypatch):
         """A stream faster than debounce_ms still flushes by max_wait_ms."""
         from praisonai_bot.bots import _debounce
-        with patch.object(_debounce, "_MAX_WAIT_FACTOR", 2.5):
-            debouncer = _debounce.InboundDebouncer(debounce_ms=100)
+
         loop = asyncio.get_running_loop()
-        start = loop.time()
-        first = asyncio.create_task(debouncer.debounce("u", "m0"))
-        tasks = [first]
-        for i in range(1, 10):
-            await asyncio.sleep(0.05)
-            if first.done():
-                break
-            tasks.append(asyncio.create_task(debouncer.debounce("u", f"m{i}")))
-        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
-        assert loop.time() - start < 0.4
-        # Exactly one caller dispatches the burst: the final one.
-        batches = [r for r in results if r is not None]
-        assert len(batches) == 1
-        assert batches[0].final.startswith("m0\nm1")
-        debouncer.cancel_all()
+        now = 0.0
+        schedule = Mock(side_effect=lambda *args: Mock())
+        clock = SimpleNamespace(time=lambda: now, create_future=loop.create_future,
+                                call_later=schedule)
+        monkeypatch.setattr(_debounce, "asyncio", SimpleNamespace(get_running_loop=lambda: clock))
+        debouncer = _debounce.InboundDebouncer(debounce_ms=100)
+        tasks = []
+        try:
+            for i in range(6):
+                now = i * 0.09
+                tasks.append(asyncio.create_task(debouncer.debounce("u", f"m{i}")))
+                await asyncio.sleep(0)
+                delay, flush, key = schedule.call_args.args
+                assert now + delay == pytest.approx(min(now + 0.1, 0.5))
+
+            assert all(not task.done() for task in tasks)
+            now += delay
+            flush(key)
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+            assert results[:-1] == [None] * 5
+            assert results[-1].final == "m0\nm1\nm2\nm3\nm4\nm5"
+        finally:
+            debouncer.cancel_all()
 
     @pytest.mark.asyncio
     async def test_max_buffered_flushes_immediately(self):

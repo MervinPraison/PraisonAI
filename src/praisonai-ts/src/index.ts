@@ -1267,3 +1267,5 @@ export {
 
 // Human sign-off on a task's output (Python parity: Task(human_input=True)).
 export { reviewTaskOutput, type ReviewOutcome, type ReviewableTask, type ReviewApprovalManager } from './agent/task-review';
+
+export * from './jobs';

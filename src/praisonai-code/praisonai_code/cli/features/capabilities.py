@@ -44,7 +44,7 @@ class CapabilitiesHandler:
         """Handle: praisonai audio transcribe <file> [options]"""
         parser = argparse.ArgumentParser(prog="praisonai audio transcribe")
         parser.add_argument("file", help="Audio file to transcribe")
-        parser.add_argument("--model", "-m", default="whisper-1", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-transcribe", help="Model to use")
         parser.add_argument("--language", "-l", help="Language code (e.g., en, es)")
         parser.add_argument("--format", "-f", default="text", 
                            choices=["json", "text", "srt", "vtt", "verbose_json"],
@@ -141,9 +141,15 @@ class CapabilitiesHandler:
         """Handle: praisonai images generate <prompt> [options]"""
         parser = argparse.ArgumentParser(prog="praisonai images generate")
         parser.add_argument("prompt", help="Text description of the image")
-        parser.add_argument("--model", "-m", default="dall-e-3", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-image-2.5-flare", help="Model to use")
         parser.add_argument("--size", "-s", default="1024x1024", help="Image size")
-        parser.add_argument("--quality", "-q", default="standard", choices=["standard", "hd"])
+        parser.add_argument(
+            "--quality",
+            "-q",
+            default=None,
+            choices=["auto", "low", "medium", "high", "standard", "hd"],
+            help="Image quality",
+        )
         parser.add_argument("--output", "-o", default="output.png", help="Output file path")
         parser.add_argument("--n", type=int, default=1, help="Number of images")
         
@@ -153,13 +159,15 @@ class CapabilitiesHandler:
             return 1
         image_generate = _cap("images", "image_generate")
         try:
-            results = image_generate(
-                prompt=parsed.prompt,
-                model=parsed.model,
-                size=parsed.size,
-                quality=parsed.quality,
-                n=parsed.n,
-            )
+            gen_kwargs = {
+                "prompt": parsed.prompt,
+                "model": parsed.model,
+                "size": parsed.size,
+                "n": parsed.n,
+            }
+            if parsed.quality is not None:
+                gen_kwargs["quality"] = parsed.quality
+            results = image_generate(**gen_kwargs)
             
             for i, result in enumerate(results):
                 output_path = parsed.output if len(results) == 1 else f"{parsed.output.rsplit('.', 1)[0]}_{i}.{parsed.output.rsplit('.', 1)[1]}"
@@ -686,7 +694,7 @@ class CapabilitiesHandler:
         parser = argparse.ArgumentParser(prog="praisonai assistants create")
         parser.add_argument("--name", "-n", required=True, help="Assistant name")
         parser.add_argument("--instructions", "-i", help="System instructions")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model to use")
         
         try:
             parsed = parser.parse_args(remaining_args)
@@ -800,7 +808,7 @@ class CapabilitiesHandler:
         """Handle completions subcommands."""
         parser = argparse.ArgumentParser(prog="praisonai completions")
         parser.add_argument("prompt", nargs="?", help="Prompt text")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model to use")
         parser.add_argument("--max-tokens", type=int, help="Maximum tokens")
         parser.add_argument("--temperature", "-t", type=float, default=1.0, help="Temperature")
         parser.add_argument("--system", "-s", help="System prompt")
@@ -856,7 +864,7 @@ class CapabilitiesHandler:
         """Handle: praisonai messages create <prompt>"""
         parser = argparse.ArgumentParser(prog="praisonai messages create")
         parser.add_argument("prompt", help="Prompt text")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model")
         parser.add_argument("--max-tokens", type=int, default=1024, help="Max tokens")
         parser.add_argument("--system", "-s", help="System prompt")
         
@@ -888,7 +896,7 @@ class CapabilitiesHandler:
         """Handle: praisonai messages count-tokens <text>"""
         parser = argparse.ArgumentParser(prog="praisonai messages count-tokens")
         parser.add_argument("text", help="Text to count tokens for")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model for tokenization")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model for tokenization")
         
         try:
             parsed = parser.parse_args(remaining_args)
@@ -913,7 +921,7 @@ class CapabilitiesHandler:
         parser = argparse.ArgumentParser(prog="praisonai guardrails")
         parser.add_argument("content", help="Content to check")
         parser.add_argument("--rules", "-r", nargs="+", help="Rules to apply")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model to use")
         
         try:
             parsed = parser.parse_args(unknown_args)
@@ -947,7 +955,7 @@ class CapabilitiesHandler:
         parser.add_argument("query", help="Query string")
         parser.add_argument("--documents", "-d", nargs="+", help="Documents to search")
         parser.add_argument("--vector-store", "-v", help="Vector store ID")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model to use")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model to use")
         
         try:
             parsed = parser.parse_args(unknown_args)
@@ -979,7 +987,7 @@ class CapabilitiesHandler:
         """Handle realtime subcommands."""
         parser = argparse.ArgumentParser(prog="praisonai realtime")
         parser.add_argument("action", choices=["connect", "info"], help="Action")
-        parser.add_argument("--model", "-m", default="gpt-realtime", help="Model")
+        parser.add_argument("--model", "-m", default="gpt-realtime-2.1", help="Model")
         
         try:
             parsed = parser.parse_args(unknown_args)
@@ -1210,7 +1218,7 @@ class CapabilitiesHandler:
         """Handle responses API."""
         parser = argparse.ArgumentParser(prog="praisonai responses")
         parser.add_argument("input", help="Input text")
-        parser.add_argument("--model", "-m", default="gpt-4o-mini", help="Model")
+        parser.add_argument("--model", "-m", default="gpt-6-luna", help="Model")
         parser.add_argument("--instructions", "-i", help="Instructions")
         
         try:

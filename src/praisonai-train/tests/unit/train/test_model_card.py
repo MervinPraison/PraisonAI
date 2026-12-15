@@ -122,3 +122,15 @@ def test_a_local_base_model_is_named_by_its_hub_id_or_not_at_all(tmp_path):
     model_card.write(str(out), {"task": "llm", "model_name": str(base), "dataset": "org/d"}, {})
     card = (out / "README.md").read_text()
     assert "base_model: Qwen/Qwen3-0.6B" in card and "alice" not in card
+
+
+@pytest.mark.parametrize("adapter", [False, True])
+def test_decision_card_loads_the_complete_checkpoint(tmp_path, adapter):
+    from praisonai_train.train.model_card import render
+
+    if adapter:
+        (tmp_path / "adapter_config.json").write_text('{"task_type": "CAUSAL_LM"}')
+    card = render(str(tmp_path), {"task": "decision", "model_name": "org/base-model"}, {}, "org/decision")
+    assert 'model, tokenizer = FastDecisionModel.from_pretrained("org/decision")' in card
+    assert "AutoModelForCausalLM" not in card
+    assert "AutoPeftModel" not in card

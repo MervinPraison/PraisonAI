@@ -19,8 +19,9 @@ from praisonaiagents._logging import get_logger
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Type, TYPE_CHECKING
 
-from .grader import BaseLLMGrader, _extract_score_reasoning
+from .grader import BaseLLMGrader, _extract_score_reasoning, _normalize_litellm_params
 from .results import JudgeResult
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
@@ -37,7 +38,7 @@ class JudgeConfig:
     Configuration for Judge instances.
     
     Attributes:
-        model: LLM model to use for judging (default: gpt-4o-mini)
+        model: LLM model to use for judging (default: gpt-6-luna)
         temperature: Temperature for LLM calls (default: 0.1 for consistency)
         max_tokens: Maximum tokens for LLM response
         threshold: Score threshold for passing (default: 7.0)
@@ -51,7 +52,7 @@ class JudgeConfig:
     
     def __post_init__(self):
         if self.model is None:
-            self.model = os.getenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+            self.model = os.getenv("OPENAI_MODEL_NAME", DEFAULT_MODEL)
 
 @dataclass
 class JudgeCriteriaConfig:
@@ -178,7 +179,7 @@ SUGGESTIONS:
         Initialize the Judge.
         
         Args:
-            model: LLM model to use (default: gpt-4o-mini)
+            model: LLM model to use (default: gpt-6-luna)
             temperature: Temperature for LLM calls (default: 0.1)
             max_tokens: Maximum tokens for response
             threshold: Score threshold for passing (default: 7.0)
@@ -369,10 +370,12 @@ SUGGESTIONS:
         
         try:
             response = litellm.completion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             response_text = response.choices[0].message.content or ""
@@ -446,10 +449,12 @@ SUGGESTIONS:
         
         try:
             response = await litellm.acompletion(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **_normalize_litellm_params({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": self.temperature,
+                    "max_tokens": self.max_tokens,
+                })
             )
             
             response_text = response.choices[0].message.content or ""

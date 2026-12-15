@@ -253,3 +253,36 @@ async def test_interrupt_mode_queues_while_turn_is_protected():
     # Once the protected window closes, interrupting works as before.
     assert await rc.submit("u1", "new") == RunDecision.INTERRUPTED
     assert ctrl.is_set()
+
+
+@pytest.mark.asyncio
+async def test_follow_up_requeued_behind_another_run_is_not_run_twice(monkeypatch):
+    from praisonai_bot.bots._run_control import RunDecision, SessionRunControl
+    from praisonai_bot.bots._session import BotSessionManager
+
+    run_control = SessionRunControl(busy_mode="queue")
+    mgr = BotSessionManager(run_control=run_control)
+    prompts: list[str] = []
+
+    async def fake_chat(agent, user_id, prompt, *args, **kwargs):
+        prompts.append(prompt)
+        assert prompt == "first", "follow-up ran without owning the slot"
+        await run_control.submit(user_id, "follow-up")
+        return "ok"
+
+    real_finish = run_control.finish_run
+
+    async def finish_then_race(user_id, generation=None):
+        await real_finish(user_id, generation)
+        # Another message takes the free slot before the follow-up resubmits.
+        assert await run_control.submit(user_id, "other") == RunDecision.RUN_NOW
+
+    agent = MagicMock()
+    agent.interrupt_controller = None
+    monkeypatch.setattr(mgr, "chat", fake_chat)
+    monkeypatch.setattr(run_control, "finish_run", finish_then_race)
+    result = await mgr.chat_with_run_control(agent, "u", "first")
+
+    assert prompts == ["first"]
+    assert "pending_processed" not in result["metadata"]
+    assert run_control.next_pending("u") == "follow-up"  # owned by "other"

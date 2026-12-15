@@ -255,7 +255,7 @@ class BotHandler:
             agent:
               name: "My Assistant"
               instructions: "You are a helpful assistant."
-              llm: "gpt-4o-mini"
+              llm: "gpt-6-luna"
               tools: [search_web]
               memory: true
               web_search: true
@@ -331,8 +331,11 @@ class BotHandler:
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
         )
         
-        if channel.streaming and channel.streaming.show_todos and capabilities.stream:
-            capabilities.streaming_config = StreamingConfig.from_dict(channel.streaming.model_dump())
+        streaming = channel.streaming
+        if capabilities.stream and streaming and (
+            streaming.show_todos or streaming.stream_min_initial_chars or streaming.stream_min_preview_dwell_ms
+        ):
+            capabilities.streaming_config = StreamingConfig.from_dict(streaming.model_dump())
 
         # Start bot based on platform
         if platform == "telegram":
@@ -1264,7 +1267,7 @@ class BotHandler:
                 if browser_available():
                     tools.append(
                         create_browser_tool(
-                            model=capabilities.model or "gpt-4o-mini",
+                            model=capabilities.model or "gpt-6-luna",
                             headless=capabilities.browser_headless,
                             profile=capabilities.browser_profile,
                         )

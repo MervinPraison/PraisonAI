@@ -36,7 +36,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 from enum import Enum
 from typing import Callable, Dict, Optional, Any, TYPE_CHECKING
 from .._lockmap import LockMap
@@ -114,9 +113,6 @@ class SessionRunState:
         self.last_activity: float = time.time()  # Always track activity for cleanup
         self.agent: Optional[Any] = None  # Live agent handle for STEER mode
         self.interrupt_deferred = False  # Last busy message was queued, not interrupting
-        self.store_run_id: Optional[str] = None  # Claim held in the shared store
-        self.queued_in_store = False  # This run queued a follow-up in the store
-        self.store_handoff: Optional[str] = None  # Handed off, not yet consumed
 
 
 class SessionRunControl:
@@ -132,7 +128,6 @@ class SessionRunControl:
         busy_mode: str = "queue",
         busy_ack_template: str = "⏳ {action} — will be considered next",
         on_supersede: Optional[Callable[[str, int], Any]] = None,
-        store: Optional[Any] = None,
     ):
         """Initialize session run control.
         
@@ -146,14 +141,7 @@ class SessionRunControl:
                 superseding message) unblocks an approval-parked turn and drops
                 a resolution that arrives after the turn is gone. ``None``
                 (default) keeps today's behaviour (no approval cancellation).
-            store: Optional ``SqliteRunControlStore`` shared by every worker.
-                A run starts only after atomically claiming the user in the
-                store; otherwise the message is queued in the store's pending
-                slot, and the claim holder picks it up when its run finishes.
-                ``None`` (default) keeps the in-process behaviour.
-                Experimental and Python-only; no bot or config path sets it.
         """
-        self._store = store
         try:
             self._busy_mode = BusyMode(busy_mode)
         except ValueError:
@@ -206,43 +194,7 @@ class SessionRunControl:
             session = self._get_session(user_id)
             session.last_activity = time.time()  # Update activity timestamp
             
-            # Resubmission of the follow-up handed off by finish_run(). The
-            # text stays durable in the store until consume_handoff().
-            is_handoff = self._store is not None and (
-                session.store_handoff is not None and text == session.store_handoff
-            )
-            if is_handoff:
-                session.store_handoff = None
-            if is_handoff and session.is_running:
-                # Another local message took the slot first; the handoff is
-                # still on the claim row and comes back at that run's finish.
-                session.queued_in_store = True
-                session.interrupt_deferred = False
-                return RunDecision.QUEUED
-
             if not session.is_running:
-                if is_handoff:
-                    held = await asyncio.to_thread(
-                        self._store.consume_handoff, user_id, session.store_run_id
-                    )
-                    if not held:
-                        # Lease lost: the new owner already re-queued the text.
-                        session.store_run_id = None
-                        session.interrupt_deferred = False
-                        return RunDecision.QUEUED
-                    session.queued_in_store = False
-                elif self._store is not None:
-                    # Reuse a claim kept by a handoff in finish_run().
-                    run_id = session.store_run_id or uuid.uuid4().hex
-                    outcome = await asyncio.to_thread(
-                        self._store.claim_or_enqueue, user_id, run_id, text
-                    )
-                    if outcome != "run":
-                        # Another worker holds the run; it will pick this up.
-                        session.interrupt_deferred = False
-                        return RunDecision.MERGED if outcome == "merged" else RunDecision.QUEUED
-                    session.store_run_id = run_id
-                    session.queued_in_store = False
                 # No active run, start immediately
                 session.is_running = True
                 session.run_generation += 1
@@ -266,7 +218,6 @@ class SessionRunControl:
             # follow-up is never dropped by a later interrupt.
             session.interrupt_deferred = self._busy_mode == BusyMode.INTERRUPT and (
                 session.pending_message is not None
-                or session.queued_in_store
                 or bool(getattr(ctrl, "is_protected", lambda: False)())
             )
             if self._busy_mode == BusyMode.INTERRUPT and not session.interrupt_deferred:
@@ -314,11 +265,6 @@ class SessionRunControl:
                 # Safe fallback: queue the message below.
                 
             # Default to queue mode (or steer fallback)
-            if self._store is not None:
-                # The store is the single pending slot for every worker.
-                merged = await asyncio.to_thread(self._store.enqueue, user_id, text)
-                session.queued_in_store = True
-                return RunDecision.MERGED if merged else RunDecision.QUEUED
             if session.pending_message is None:
                 session.pending_message = text
                 return RunDecision.QUEUED
@@ -389,13 +335,6 @@ class SessionRunControl:
             self._notify_supersede(user_id, session.run_generation)
 
             # Clear state
-            if self._store is not None and session.store_run_id is not None:
-                await asyncio.to_thread(
-                    self._store.release_and_drop, user_id, session.store_run_id
-                )
-                session.store_run_id = None
-                session.queued_in_store = False
-                session.store_handoff = None
             session.is_running = False
             session.pending_message = None
             session.interrupt_controller = None
@@ -432,19 +371,6 @@ class SessionRunControl:
             
             # Race protection: only clear if this is the current generation
             if run_generation is None or run_generation == session.run_generation:
-                if self._store is not None and session.store_run_id is not None:
-                    # Atomically take pending (keeping the claim and the text
-                    # durable for the follow-up) or release, so no queued text
-                    # is stranded. The store copy includes any earlier
-                    # unconsumed handoff, so it replaces the local slot.
-                    handoff = await asyncio.to_thread(
-                        self._store.release_or_handoff, user_id, session.store_run_id
-                    )
-                    session.queued_in_store = False
-                    session.pending_message = handoff
-                    session.store_handoff = handoff
-                    if handoff is None:
-                        session.store_run_id = None
                 session.is_running = False
                 session.interrupt_controller = None
                 session.start_time = None
@@ -492,7 +418,7 @@ class SessionRunControl:
         status = {
             "is_running": session.is_running,
             "run_generation": session.run_generation,
-            "has_pending": session.pending_message is not None or session.queued_in_store,
+            "has_pending": session.pending_message is not None,
             "busy_mode": self._busy_mode.value
         }
         
@@ -530,7 +456,6 @@ class SessionRunControl:
                 stale_users.append(user_id)
                 
         for user_id in stale_users:
-            # A shared-store claim left here expires after its lease.
             del self._sessions[user_id]
             self._locks.drop(user_id)
             

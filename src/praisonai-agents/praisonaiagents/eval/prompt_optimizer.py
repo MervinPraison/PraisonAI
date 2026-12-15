@@ -28,6 +28,7 @@ import math
 from praisonaiagents._logging import get_logger
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Generator, List, Optional, Tuple
+from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
@@ -76,7 +77,7 @@ class PromptOptimizer:
             set, empirical scoring replaces the LLM Judge.
         criteria: Optional criteria passed to the default Judge.
         n_candidates: Number of instruction candidates to generate (default: 6).
-        model: LLM model used to propose candidates / judge (default: gpt-4o-mini).
+        model: LLM model used to propose candidates / judge (default: gpt-6-luna).
         apply: Write the winning instructions back to the agent (default: True).
     """
 
@@ -91,7 +92,7 @@ class PromptOptimizer:
         metric: Optional[Callable[[str, Any], float]] = None,
         criteria: str = "",
         n_candidates: int = 6,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         apply: bool = True,
     ):
         if not evalset:

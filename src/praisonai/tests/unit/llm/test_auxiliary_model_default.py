@@ -14,6 +14,7 @@ for a model called "gpt-4o-mini", which no local server serves.
 import pytest
 
 from praisonaiagents.llm.model_providers import (DEFAULT_AUXILIARY_MODEL,
+                                                 DEFAULT_MODEL,
                                                  default_auxiliary_model)
 
 pytestmark = pytest.mark.unit
@@ -26,7 +27,7 @@ def clean(monkeypatch):
 
 
 def test_default_is_unchanged_when_nothing_is_set():
-    assert default_auxiliary_model() == DEFAULT_AUXILIARY_MODEL == "gpt-4o-mini"
+    assert default_auxiliary_model() == DEFAULT_AUXILIARY_MODEL == DEFAULT_MODEL == "gpt-6-luna"
 
 
 def test_openai_model_name_is_honoured(monkeypatch):
