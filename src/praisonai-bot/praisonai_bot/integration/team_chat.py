@@ -13,6 +13,7 @@ import atexit
 import logging
 import secrets
 import shlex
+import subprocess
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -178,11 +179,14 @@ def build_app(config_path: str) -> Any:
         def _starters():
             return [{"label": SAMPLE_REQUEST, "message": SAMPLE_REQUEST}]
 
+    # Quoted for the shell the user will paste it into (cmd.exe has no '...').
+    shown_path = subprocess.list2cmdline([config_path]) if os.name == "nt" else shlex.quote(config_path)
+
     @aiui.welcome
     async def _welcome():
         await aiui.say(
             f"Your team: {members}. Ask for something and watch them take turns. "
-            f"To run it in Telegram: praisonai-bot gateway start --config {shlex.quote(config_path)}"
+            f"To run it in Telegram: praisonai-bot gateway start --config {shown_path}"
         )
 
     return create_host_app()
