@@ -266,3 +266,17 @@ async def test_guardrail_rejection_respects_attempts_used_by_completion_check(en
 
     assert len(model.requests) == 2
     assert task.status == "failed"
+
+
+def test_guardrail_rewrite_preserves_task_json_result_contract():
+    agent = Agent(instructions="Produce JSON", llm=ScriptedModel(['{"name": "alice"}']), output="silent")
+    task = Task(
+        description="Produce a JSON object",
+        agent=agent,
+        output_json=True,
+        max_retries=0,
+        guardrail=lambda _: (True, "null"),
+    )
+    with pytest.raises(Exception, match="failed JSON validation"):
+        AgentTeam(agents=[agent], tasks=[task], output="silent").start()
+    assert task.status == "failed"

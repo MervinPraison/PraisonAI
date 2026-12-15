@@ -1768,10 +1768,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                         json_error, pydantic_error = _reparse_structured_output(
                             self, task, task_id, task_output, task_output.raw
                         )
-                        if pydantic_error is not None:
-                            error = f"Guardrail-modified output failed Pydantic validation: {pydantic_error}"
-                        elif json_error is not None:
-                            error = f"Guardrail-modified output failed JSON validation: {json_error}"
+                        if task.output_pydantic and task_output.pydantic is None:
+                            detail = pydantic_error or "no model instance was produced"
+                            error = f"Guardrail-modified output failed Pydantic validation: {detail}"
+                        elif task.output_json and task_output.json_dict is None:
+                            detail = json_error or "no JSON result was produced"
+                            error = f"Guardrail-modified output failed JSON validation: {detail}"
 
         if error is None:
             task.result = task_output
