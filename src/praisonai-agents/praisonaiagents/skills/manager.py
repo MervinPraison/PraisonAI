@@ -66,7 +66,10 @@ class SkillManager:
         # of band via add_skill() (which must be preserved on reload).
         self._discovered_names: set = set()
         self._validation_cache: Dict[str, ValidationResult] = {}
-        
+        # Bumped whenever the index changes so callers that cache a prompt
+        # built from it (e.g. Agent) rebuild it on the next turn.
+        self.revision = 0
+
         # Initialize capability validator
         if enforcement_level is None:
             enforcement_level = self._get_default_enforcement_level()
@@ -128,6 +131,7 @@ class SkillManager:
         self._discover_dirs = list(skill_dirs) if skill_dirs else None
         self._discover_include_defaults = include_defaults
         self._discovered = True
+        self.revision += 1
         return len(props_list)
 
     def reload(self) -> Dict[str, List[str]]:
@@ -209,6 +213,8 @@ class SkillManager:
         self._discovered_names = new_names
         self._validation_cache.clear()
         self._discovered = True
+        if added or changed or removed:
+            self.revision += 1
 
         return {
             "added": added,
@@ -378,6 +384,7 @@ class SkillManager:
         if skill:
             skill._source_mtime = self._current_mtime(skill.properties)
             self._skills[skill.properties.name] = skill
+            self.revision += 1
         return skill
 
     def add_skill_by_name(

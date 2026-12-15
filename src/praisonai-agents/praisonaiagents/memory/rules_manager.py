@@ -183,6 +183,9 @@ class RulesManager:
         
         self._rules: Dict[str, Rule] = {}
         self._extra_rule_files: List[str] = []
+        # Bumped on every change to the loaded rules so callers that cache a
+        # prompt built from them (e.g. Agent) know when to rebuild it.
+        self.revision = 0
         self._load_all_rules()
     
     def _log(self, msg: str, level: int = logging.INFO):
@@ -486,6 +489,7 @@ class RulesManager:
     
     def _load_all_rules(self):
         """Load rules from all sources including git root and additional directories."""
+        self.revision += 1
         self._rules = {}
         self._explicit_rule_keys = set()
         
@@ -588,6 +592,7 @@ class RulesManager:
         if path in self._extra_rule_files:
             self._extra_rule_files.remove(path)
         self._extra_rule_files.append(path)
+        self.revision += 1
         return self._load_extra_rule_file(path)
 
     def _load_extra_rule_file(self, path: str) -> int:
@@ -879,6 +884,7 @@ class RulesManager:
         )
         
         self._rules[f"{scope}:{name}"] = rule
+        self.revision += 1
         self._log(f"Created rule '{name}' at {file_path}")
         
         return rule
@@ -916,6 +922,7 @@ class RulesManager:
             Path(rule.file_path).unlink()
             del self._rules[key]
             self._explicit_rule_keys.discard(key)
+            self.revision += 1
             self._log(f"Deleted rule '{name}'")
             return True
         except Exception as e:
