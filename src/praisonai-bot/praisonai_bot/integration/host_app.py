@@ -222,18 +222,30 @@ def configure_host(
     _configured_global = True
 
 
+def _import_wrapper_bridge(name: str):
+    """Import a wrapper bridge, preferring ``praisonai.ui_host``.
+
+    Falls back to the pre-rename ``praisonai.integration`` path so a newer
+    praisonai-bot can still pair with an older praisonai wrapper.
+    """
+    from praisonai_bot._wrapper_bridge import import_wrapper_module
+
+    try:
+        return import_wrapper_module(f"praisonai.ui_host.bridges.{name}")
+    except ImportError:
+        return import_wrapper_module(f"praisonai.integration.bridges.{name}")
+
+
 def setup_bridges() -> None:
     """Register optional L1→L2 bridge hooks (usage sink, schedules, aiui backends)."""
     import logging
-
-    from praisonai_bot._wrapper_bridge import import_wrapper_module
 
     log = logging.getLogger(__name__)
     sink = None
     usage_bridge = None
 
     try:
-        usage_bridge = import_wrapper_module("praisonai.integration.bridges.usage_bridge")
+        usage_bridge = _import_wrapper_bridge("usage_bridge")
         sink = usage_bridge.register_usage_sink()
     except ImportError as exc:
         log.debug("usage bridge unavailable: %s", exc)
@@ -241,7 +253,7 @@ def setup_bridges() -> None:
         log.warning("usage bridge unavailable: %s", exc)
 
     try:
-        schedules_runner = import_wrapper_module("praisonai.integration.bridges.schedules_runner")
+        schedules_runner = _import_wrapper_bridge("schedules_runner")
         schedules_runner.ensure_schedule_runner()
     except ImportError as exc:
         log.debug("schedule runner unavailable: %s", exc)
@@ -251,9 +263,9 @@ def setup_bridges() -> None:
     try:
         import praisonaiui.backends as backends
 
-        hooks_query = import_wrapper_module("praisonai.integration.bridges.hooks_query")
-        workflows_service = import_wrapper_module("praisonai.integration.bridges.workflows_service")
-        approvals_bridge = import_wrapper_module("praisonai.integration.bridges.approvals_bridge")
+        hooks_query = _import_wrapper_bridge("hooks_query")
+        workflows_service = _import_wrapper_bridge("workflows_service")
+        approvals_bridge = _import_wrapper_bridge("approvals_bridge")
 
         def _workflow_backend(wf_id, *, workflow, input_data):
             text = (input_data or {}).get("text") or (input_data or {}).get("message") or ""

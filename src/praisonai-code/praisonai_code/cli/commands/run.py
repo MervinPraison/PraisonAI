@@ -3445,6 +3445,7 @@ def _wire_subtree_context_hook(
         # implementation otherwise.
         context_files = None
         for _mod in ("praisonai_bot.integration.context_files",
+                     "praisonai.ui_host.context_files",
                      "praisonai.integration.context_files",
                      "praisonai_code.integration.context_files"):
             try:

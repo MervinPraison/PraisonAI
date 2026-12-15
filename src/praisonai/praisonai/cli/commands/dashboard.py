@@ -239,7 +239,7 @@ def _run_aiui_dashboard(port: int, host: str, console) -> bool:
     try:
         app = _load_bundled_dashboard_app()
         if app is None:
-            from praisonai.integration.host_app import build_host_app
+            from praisonai.ui_host.host_app import build_host_app
             app = build_host_app(pages=["chat", "sessions", "workflows", "hooks", "usage"])
         console.print(f"[green]✓ Starting in-process host on {host}:{port}[/green]")
         uvicorn.run(_guard(app, host), host=host, port=port, log_level="info")

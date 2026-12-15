@@ -1,25 +1,27 @@
-"""Regression tests for lazy ``gateway_host`` loading in ``praisonai.integration``.
+"""Regression tests for lazy ``gateway_host`` loading in ``praisonai.ui_host``.
 
-Importing ``praisonai.integration`` must NOT force-load the
-``praisonai.integration.gateway_host`` stack — only ``host_app`` symbols are
+Importing ``praisonai.ui_host`` must NOT force-load the
+``praisonai.ui_host.gateway_host`` stack — only ``host_app`` symbols are
 eager (what UI/dashboard presets need). ``run_integrated_gateway`` resolves
 lazily on first attribute access via the package ``__getattr__``.
 
 Guards against a future eager import silently undoing the startup improvement.
+The deprecated ``praisonai.integration`` shim coverage lives in
+``test_ui_host_shim.py``.
 """
 import importlib
 import sys
 
 import pytest
 
-_GATEWAY_HOST = "praisonai.integration.gateway_host"
-_PACKAGE = "praisonai.integration"
-_HOST_APP = "praisonai.integration.host_app"
+_GATEWAY_HOST = "praisonai.ui_host.gateway_host"
+_PACKAGE = "praisonai.ui_host"
+_HOST_APP = "praisonai.ui_host.host_app"
 
 
 @pytest.fixture
 def reload_integration():
-    """Reload ``praisonai.integration`` cleanly, restoring global state after.
+    """Reload ``praisonai.ui_host`` cleanly, restoring global state after.
 
     The tests here poke at import-time behaviour by dropping cached modules,
     so we snapshot and restore the affected ``sys.modules`` entries to avoid
@@ -74,7 +76,7 @@ def test_run_integrated_gateway_loads_on_access(reload_integration):
     assert resolved is not None
     assert _GATEWAY_HOST in sys.modules
 
-    from praisonai.integration.gateway_host import run_integrated_gateway
+    from praisonai.ui_host.gateway_host import run_integrated_gateway
 
     assert resolved is run_integrated_gateway
 

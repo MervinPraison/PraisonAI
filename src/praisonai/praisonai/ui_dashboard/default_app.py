@@ -4,7 +4,7 @@ Loaded by ``praisonai unified`` (aiui mode) via ``build_host_app()``.
 """
 
 import os
-from praisonai.integration.host_app import UIPreset, build_ui_app
+from praisonai.ui_host.host_app import UIPreset, build_ui_app
 
 app = build_ui_app(UIPreset(
     title="PraisonAI Unified Dashboard",

@@ -7,7 +7,7 @@ Requires: pip install "praisonai[ui]"
 """
 
 import os
-from praisonai.integration.host_app import UIPreset, build_ui_app
+from praisonai.ui_host.host_app import UIPreset, build_ui_app
 
 def load_agents_from_yaml():
     """Load agents from agents.yaml and register them."""

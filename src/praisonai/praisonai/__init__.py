@@ -150,13 +150,13 @@ def __getattr__(name):
         from praisonaiagents.embedding import EmbeddingResult
         return EmbeddingResult
     elif name == 'build_host_app':
-        from .integration.host_app import build_host_app
+        from .ui_host.host_app import build_host_app
         return build_host_app
     elif name == 'configure_host':
-        from .integration.host_app import configure_host
+        from .ui_host.host_app import configure_host
         return configure_host
     elif name == 'run_integrated_gateway':
-        from .integration.gateway_host import run_integrated_gateway
+        from .ui_host.gateway_host import run_integrated_gateway
         return run_integrated_gateway
     elif name in ('AgentOS', 'AgentApp'):
         # AgentApp is a silent alias for AgentOS (backward compatibility)
