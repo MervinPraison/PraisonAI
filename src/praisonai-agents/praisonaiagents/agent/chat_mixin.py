@@ -6490,6 +6490,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # _start_stream_turn returns "failed" when a guardrail or hook blocks
             # the turn, matching chat(), which records a blocked turn as failed.
             status = (yield from self._start_stream_turn(prompt, **kwargs)) or status
+            if status == "failed" and self._last_stop_reason == "completed":
+                self._last_stop_reason = "error"
         except (GeneratorExit, InterruptedError):
             status = "cancelled"
             raise
@@ -6608,12 +6610,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
         _finished_text = None
+        original_verbose = self.verbose
         try:
             # Reset the final display flag for each new conversation
             self._final_display_shown = False
             
             # Temporarily disable verbose mode to prevent console output conflicts during streaming
-            original_verbose = self.verbose
             self.verbose = False
             # Initialize persistence so streamed turns reach the session store
             # incrementally (Issue #5407). chat()/achat() do this already; the
@@ -7489,14 +7491,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception:
                             logger.debug("Failed to close native provider stream", exc_info=True)
             
-            # Restore original verbose mode
-            self.verbose = original_verbose
-                    
         except (ToolExecutionError, InterruptedError, BudgetExceededError):
-            self.verbose = original_verbose
             raise
         except Exception as e:
-            # Restore verbose mode on any error
             self.verbose = original_verbose
             if _tools_ran or _yielded_text:
                 # Preserve the provider exception after a committed stream.
@@ -7525,6 +7522,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             response = self._stream_fallback_chat(prompt, kwargs, e)
             if response:
                 yield response
+        finally:
+            self.verbose = original_verbose
         # The fallback path above goes through chat(), which runs its own
         # after-turn pipeline; only a completed stream sets _finished_text.
         if _finished_text is not None:

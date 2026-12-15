@@ -204,6 +204,7 @@ def test_before_llm_rewrite_reaches_streamed_request(tmp_path, monkeypatch):
 
 def test_blocking_before_llm_skips_streamed_request(tmp_path, monkeypatch):
     agent, client = _agent(tmp_path, monkeypatch, [_text_response("never")])
+    agent.verbose = True
     registry = agent._hook_runner.registry
     hook_id = registry.register_function(
         HookEvent.BEFORE_LLM, lambda data: HookResult.deny("policy")
@@ -214,6 +215,8 @@ def test_blocking_before_llm_skips_streamed_request(tmp_path, monkeypatch):
         registry.unregister(hook_id)
 
     assert client.completions.calls == []
+    assert agent.last_stop_reason == "error"
+    assert agent.verbose is True
 
 
 def test_before_tool_definitions_shapes_streamed_request(tmp_path, monkeypatch):
