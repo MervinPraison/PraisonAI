@@ -217,6 +217,76 @@ def test_gateway_session_chat_receives_chat_and_message_ids(fake_ptb, monkeypatc
     gateway._record_channel_inbound.assert_called_once_with("telegram")
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "chat_type,all_posted",
+    [("supergroup", True), ("group", True), ("supergroup", False), ("private", True)],
+)
+def test_gateway_voiced_room_posts_into_the_topic_and_sends_nothing_more(
+    fake_ptb, monkeypatch, streaming, chat_type, all_posted
+):
+    import praisonai_bot.bots.telegram as tg_mod
+    from praisonai_bot.bots._room import REPLY_TARGET
+    from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode
+
+    inbound = SimpleNamespace(
+        sender=SimpleNamespace(user_id="777"), content="plan the week", thread_id="9"
+    )
+    monkeypatch.setattr(
+        tg_mod, "process_inbound_telegram_message", AsyncMock(return_value=inbound)
+    )
+    seen = []
+    voiced = chat_type != "private"  # voices only post into a group chat
+
+    async def chat(*_a, **_k):
+        target = REPLY_TARGET.get()
+        seen.append(target and (target.chat_id, target.thread_id))
+        if target is not None and all_posted:
+            target.delivered = True  # every member posted through its own bot
+            return "**lead**: done"
+        return "**writer**: rest"  # the room's primary reply
+
+    async def run():
+        bot = TelegramBot(
+            token="123:abc", config=BotConfig(token="123:abc", typing_indicator=False)
+        )
+        if streaming:
+            bot.configure_streaming(StreamingConfig(mode=StreamingMode.DRAFT, min_interval=0))
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id="draft"))
+        bot.edit_message = AsyncMock()
+        bot._session = MagicMock()
+        bot._session.chat = chat
+        bot._ack = SimpleNamespace(enabled=False)
+        bot._debouncer = SimpleNamespace(debounce=AsyncMock(side_effect=lambda u, t: t))
+        bot._send_response_with_media = AsyncMock()
+        bot._agent = SimpleNamespace(voices={"lead": "lead"})
+        task = await _start(bot)
+        try:
+            handler = next(
+                h
+                for h in fake_ptb.handlers
+                if isinstance(h, MessageHandler) and h.callback.__name__ == "handle_message"
+            )
+            message = MagicMock(voice=None, audio=None, chat_id=-100, message_id=7, is_topic_message=True)
+            message.chat.type = chat_type
+            message.chat.id = -100
+            await handler.callback(SimpleNamespace(message=message), None)
+            assert REPLY_TARGET.get() is None  # reset in the handler's own context
+        finally:
+            await _stop(task)
+        return bot
+
+    bot = asyncio.run(run())
+    assert seen == [("-100", "9") if voiced else None]
+    sent = [c.args[1] if len(c.args) > 1 else c.kwargs.get("content") for c in bot.send_message.await_args_list]
+    assert "**lead**: done" not in sent  # the combined reply is never posted again
+    if voiced and all_posted:
+        bot._send_response_with_media.assert_not_awaited()
+    else:
+        # Primary reply path: only what the voices did not deliver.
+        assert bot._send_response_with_media.await_args.args[1] == "**writer**: rest"
+
+
 def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatch):
     import praisonai_bot.bots.telegram as tg_mod
     from praisonai_bot.bots._streaming import StreamingConfig, StreamingMode

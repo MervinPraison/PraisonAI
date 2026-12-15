@@ -53,7 +53,7 @@ praisonai-rust run agents.yaml
 
 ## Jobs HTTP client
 
-Use `praisonai::jobs::JobsClient` to submit, list, inspect, fetch results from,
+Use `praisonai::jobs::JobsClient` to submit, list, inspect, wait for, retrieve,
 or cancel runs on a running PraisonAI Jobs server.
 
 ```rust
@@ -63,8 +63,9 @@ let key = std::env::var("PRAISONAI_JOBS_API_KEY").ok();
 let jobs = JobsClient::new("http://127.0.0.1:8005", key.as_deref())?;
 let request = JobSubmitRequest::builder("Summarize the report").build();
 let run = jobs.submit(&request, Some("report-summary-42")).await?;
-let status = jobs.status(&run.job_id).await?;
-println!("{:?}", status.status);
+if let Some(status) = jobs.wait(&run.job_id, std::time::Duration::from_secs(60)).await? {
+    println!("{:?}", status.status);
+}
 ```
 
 Pass the server URL with any reverse-proxy path prefix, such as
@@ -72,8 +73,9 @@ Pass the server URL with any reverse-proxy path prefix, such as
 optional key as bearer authentication. Reuse the same idempotency key when
 retrying the same submission. A nonempty header key takes precedence over the
 body's `idempotency_key`. Use `list` with `JobListOptions` for pagination and
-filtering. Poll with `status`, then call `result` when the job reaches a terminal
-state. An early `result` or a late `cancel` returns HTTP 409.
+filtering. Call `status` for a single observation or `wait` to poll until the job
+reaches a terminal state. The SDK returns `Ok(None)` when the local wait expires.
+An early `result` or a late `cancel` returns HTTP 409.
 `JobsError::Http` exposes the status, response body, and any `Retry-After`
 header. Redirects and retries are left to the caller. HTTP requests, including
 response body reads, time out after 30 seconds by default. SDK callers can set
@@ -88,6 +90,7 @@ To submit, put a JSON body such as `{"prompt":"Summarize the report"}` into
 praisonai-rust jobs submit request.json --idempotency-key report-summary-42
 praisonai-rust jobs list --status queued --page 1
 praisonai-rust jobs status run_123
+praisonai-rust jobs wait run_123 --timeout 60
 praisonai-rust jobs result run_123
 praisonai-rust jobs cancel run_123
 ```
@@ -99,10 +102,17 @@ Use a positive integer, for example `praisonai-rust jobs --request-timeout 60 li
 The submit JSON's `timeout` field controls server-side job execution separately.
 Accepted submissions include Location and Retry-After when the server returns them.
 
+`jobs wait` polls the status endpoint, honoring the server's suggested interval
+when available. Its local `--timeout` defaults to 60 seconds and covers the entire
+wait. It prints the terminal status as JSON and exits successfully for
+`succeeded`. A `failed` or `cancelled` status still prints JSON and exits nonzero.
+A local timeout exits nonzero with a message on stderr. The remote job continues
+independently. Use `jobs result` to fetch the result of a terminal run.
+
 ## Features
 
 - **Agent-Centric**: Every design decision centers on Agents
-- **Multi-Provider LLM**: OpenAI, Anthropic, Ollama support via rig-core
+- **OpenAI-compatible LLMs**: OpenAI, Ollama or any OpenAI-compatible gateway, via `base_url` or `OPENAI_BASE_URL` (`OPENAI_API_KEY` must be set; any value works for servers without auth, such as Ollama)
 - **Tool System**: `#[tool]` macro for easy tool creation
 - **Multi-Agent Workflows**: AgentTeam, AgentFlow patterns
 - **Memory**: Conversation history and long-term storage

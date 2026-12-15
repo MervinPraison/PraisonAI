@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from praisonaiagents import Agent, tool
-from praisonaiagents.config import GuardrailConfig, ToolConfig
+from praisonaiagents.config import GuardrailConfig, ReflectionConfig, ToolConfig
+from praisonaiagents.hooks import after_model
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.session import DefaultSessionStore
 from praisonaiagents.tools.injected import AgentState, Injected
@@ -245,6 +246,54 @@ async def test_second_guardrail_retry_replays_each_tool_round_once(tmp_path, mon
             "first", "second",
         ]
         assert history[-1]["content"] == "Correct"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_model_middleware_rewrite_preserves_tool_exchange(tmp_path, as_async):
+    @after_model
+    def rewrite(response):
+        response.content = "Confirmed."
+        return response
+
+    client = _ScriptedClient(_response(call_id="rewritten"), _response("Found order 42."))
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(client, "middleware-history", store, hooks=[rewrite])
+
+    assert await _chat(agent, "Where is order 42?", as_async) == "Confirmed."
+    for history in (agent.chat_history, store.get_chat_history("middleware-history")):
+        assert [msg["role"] for msg in history] == ["user", "assistant", "tool", "assistant"]
+        assert history[2]["tool_call_id"] == "rewritten"
+        assert history[3]["content"] == "Confirmed."
+
+
+def test_sync_reflection_accepts_regenerated_middleware_text(tmp_path):
+    @after_model
+    def rewrite(response):
+        response.content = f"Rewritten: {response.content}"
+        return response
+
+    client = _ScriptedClient(_response("Initial"), _response("Revised"), _response("Final"))
+    statuses = iter(["no", "yes"])
+    reflected = []
+
+    def reflect(**kwargs):
+        reflected.append(kwargs["messages"][-1]["content"])
+        parsed = SimpleNamespace(reflection="Review", satisfactory=next(statuses))
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=parsed))])
+
+    client._sync_client = SimpleNamespace(
+        beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=reflect))),
+    )
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(
+        client, "middleware-reflection", store, hooks=[rewrite],
+        reflection=ReflectionConfig(max_iterations=2),
+    )
+
+    assert agent.chat("Where is order 42?", stream=False) == "Rewritten: Final"
+    assert len(reflected) == 2
+    assert "Self Reflection failed." not in [msg["content"] for msg in client.requests[-1]]
 
 
 def test_sync_reflection_persists_the_tool_exchange(tmp_path):

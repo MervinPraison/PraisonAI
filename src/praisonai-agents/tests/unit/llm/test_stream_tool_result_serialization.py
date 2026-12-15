@@ -3,19 +3,18 @@ value must not be reported to the model as an execution error.
 
 The non-streaming sync/async loops in ``openai_client.py`` guard JSON
 serialization separately from tool execution, so a tool returning a
-``datetime`` (or ``set``, ``bytes``, DataFrame, custom object) falls into the
+``bytes`` value falls into the
 ``except (TypeError, ValueError)`` branch and is stringified. The streaming
 loop, ``chat_completion_with_tools_stream``, previously wrapped execution *and*
 serialization in one ``try`` with only a generic ``except Exception`` -- so the
 same successful tool call was mislabelled ``"Error executing function: ..."``.
 
 This test drives the streaming loop with a tool that succeeds and returns a
-``datetime`` and asserts the tool result carried to the model contains the
+``bytes`` value and asserts the tool result carried to the model contains the
 serialized value, not an error string.
 """
 import json
 import types
-from datetime import datetime
 
 from praisonaiagents.llm.openai_client import OpenAIClient
 import praisonaiagents.llm.openai_client as oc
@@ -59,7 +58,7 @@ class _Completions:
 def test_streaming_non_serializable_success_is_not_reported_as_error(monkeypatch):
     client = OpenAIClient(api_key="sk-not-a-real-key")
 
-    tool_call = _ToolCall("c1", "get_time", {})
+    tool_call = _ToolCall("c1", "read_payload", {})
     scripted = iter([
         _FinalResp(_Msg(tool_calls=[tool_call])),
         _FinalResp(_Msg(content="done", tool_calls=None)),
@@ -75,9 +74,9 @@ def test_streaming_non_serializable_success_is_not_reported_as_error(monkeypatch
 
     def execute_tool_fn(name, arguments, **kwargs):
         # Tool SUCCEEDS and returns a non-JSON-serializable value.
-        return {"created_at": datetime(2024, 1, 1, 12, 0, 0)}
+        return {"data": b"sample"}
 
-    messages = [{"role": "user", "content": "what time is it"}]
+    messages = [{"role": "user", "content": "read the payload"}]
     list(client.chat_completion_with_tools_stream(
         messages=messages,
         model="gpt-4o-mini",
@@ -95,8 +94,7 @@ def test_streaming_non_serializable_success_is_not_reported_as_error(monkeypatch
     )
     # Parity with the sync/async fallback: stringified into {"result": "..."}.
     payload = json.loads(content)
-    assert "result" in payload
-    assert "2024" in payload["result"] and "created_at" in payload["result"]
+    assert payload == {"result": "{'data': b'sample'}"}
 
 
 def test_streaming_tool_execution_failure_still_reported_as_error(monkeypatch):

@@ -6178,7 +6178,9 @@ Answer:"""
             else:
                 result = self._guardrail_fn(task_output)
 
-            # Convert the result to a GuardrailResult
+            # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
+            if isinstance(result, GuardrailResult):
+                return result
             return GuardrailResult.from_tuple(result)
 
         except GuardrailRetry as e:

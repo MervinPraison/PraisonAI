@@ -25,6 +25,7 @@ use reqwest::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
+use tokio::time::{sleep, timeout, Instant};
 
 /// Failure to configure the client, send a request, or read a response.
 #[derive(Debug, Error)]
@@ -438,6 +439,53 @@ impl JobsClient {
     /// Returns an error for an invalid ID, request failure, server rejection, or invalid response.
     pub async fn status(&self, job_id: &str) -> Result<JobStatusResponse, JobsError> {
         self.job_request(Method::GET, job_id, None).await
+    }
+
+    /// Polls immediately and returns the first succeeded, failed, or cancelled status.
+    ///
+    /// The total wait includes HTTP response bodies and delays between polls. A positive
+    /// server `retry_after` controls the next poll, with a one-second interval otherwise.
+    /// Returns `Ok(None)` when the local deadline expires. Waiting never cancels the job.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use praisonai::jobs::JobsClient;
+    ///
+    /// # async fn example() -> Result<(), praisonai::jobs::JobsError> {
+    /// let jobs = JobsClient::new("http://127.0.0.1:8005", None)?;
+    /// if let Some(job) = jobs.wait("run_123", Duration::from_secs(60)).await? {
+    ///     println!("{:?}", job.status);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [Self::status], including individual HTTP request timeouts.
+    pub async fn wait(
+        &self,
+        job_id: &str,
+        max_wait: Duration,
+    ) -> Result<Option<JobStatusResponse>, JobsError> {
+        let started = Instant::now();
+        timeout(max_wait, async {
+            while started.elapsed() < max_wait {
+                let job = self.status(job_id).await?;
+                match job.status {
+                    JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled => {
+                        return Ok(Some(job));
+                    }
+                    JobStatus::Queued | JobStatus::Running => {
+                        let seconds = job.retry_after.unwrap_or(1).max(1);
+                        sleep(Duration::from_secs(seconds)).await;
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .unwrap_or(Ok(None))
     }
 
     /// Retrieves a terminal job's result. The server returns HTTP 409 while it is still running or queued.

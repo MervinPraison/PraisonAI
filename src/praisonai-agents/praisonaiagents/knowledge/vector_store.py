@@ -10,6 +10,7 @@ Implementations are provided by praisonai-tools or wrapper layer.
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 
 logger = get_logger(__name__)
 
@@ -235,6 +236,10 @@ def get_vector_store_registry() -> VectorStoreRegistry:
     """Get the global vector store registry instance."""
     return VectorStoreRegistry()
 
+class _VectorBatchSizeError(ValueError, PraisonAIError):
+    """The number of records differs across vector batch fields."""
+
+
 class InMemoryVectorStore:
     """
     Pure Python in-memory vector store for testing and default usage.
@@ -271,12 +276,17 @@ class InMemoryVectorStore:
         """Add vectors to the store."""
         import uuid
         
-        ns_data = self._get_namespace_data(namespace)
+        if len(embeddings) != len(texts):
+            raise _VectorBatchSizeError("embeddings must have the same length as texts")
+        for name, values in (("metadatas", metadatas), ("ids", ids)):
+            if values and len(values) != len(texts):
+                raise _VectorBatchSizeError(f"{name} must have the same length as texts")
         metadatas = metadatas or [{} for _ in texts]
         ids = ids or [str(uuid.uuid4()) for _ in texts]
-        
+
+        ns_data = self._get_namespace_data(namespace)
         result_ids = []
-        for i, (text, embedding, metadata, id_) in enumerate(zip(texts, embeddings, metadatas, ids)):
+        for text, embedding, metadata, id_ in zip(texts, embeddings, metadatas, ids):
             record = VectorRecord(
                 id=id_,
                 text=text,

@@ -15,6 +15,37 @@ the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
 
+### Give each room member its own bot
+
+By default a room answers with one combined `**speaker**: text` message. Map
+members to channels with `voices` and, in a Telegram group served by the
+gateway, each turn is posted live by that member's own bot (in the same forum
+topic), so the group sees the team work one message at a time:
+
+```yaml
+rooms:
+  team:
+    agents: [lead, researcher, writer]
+    lead: lead
+    voices: {lead: lead_bot, researcher: researcher_bot, writer: writer_bot}
+```
+
+Each voice must name a Telegram channel declared under `channels:`. Voices
+post only in Telegram groups and supergroups; private chats get the combined
+reply. Posts go through that channel's outbound message hook and the gateway's
+delivery router, which splits long messages and respects rate limits. A turn
+that cannot be fully posted (no voice, a channel that is not running, or a
+failed send) goes into the primary reply, together with every later turn so
+the group sees them in order. Parts of a turn that were already accepted are
+not sent again (a send cut off by the timeout may still repeat once). Other paths, such as scheduled runs and `/retry`, get the
+combined reply as before.
+
+Cap each member with the SDK's own limits on its agent: `max_budget` (USD,
+counted per agent copy until restart) and `max_execution_time` (seconds per turn). A cron schedule can take
+`tz:` so its times are local to that zone. See
+[`examples/yaml/team-chat.yaml`](../../examples/yaml/team-chat.yaml)
+for four Telegram bots in one group and a 07:00 briefing.
+
 ### Route a room message to selected agents
 
 Set `routing: auto` on a gateway room to let the configured auxiliary model
