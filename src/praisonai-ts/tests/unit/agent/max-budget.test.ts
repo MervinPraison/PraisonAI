@@ -1,0 +1,133 @@
+/**
+ * Agent `maxBudget` / `onBudgetExceeded` (Python `ExecutionConfig.max_budget`).
+ *
+ * Runs the real OpenAI SDK against a fake fetch that reports 1,000 input and
+ * 1,000 output tokens per call. At `gpt-4o-mini` pricing in MODEL_PRICING
+ * ($0.00015 / $0.0006 per 1K) every call costs $0.00075.
+ */
+process.env.PRAISONAI_PARITY_SILENT = '1';
+
+jest.unmock('openai');
+
+import { Agent } from '../../../src/agent/simple';
+import { BudgetExceededError } from '../../../src/tools/registry/types';
+
+const USAGE = { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 };
+const CALL_COST = 0.00075;
+
+const bodies: any[] = [];
+
+const jsonFetch = jest.fn(async (_url: any, init: any) => {
+  bodies.push(JSON.parse(init.body));
+  return new Response(JSON.stringify({
+    id: 'chatcmpl-test',
+    object: 'chat.completion',
+    created: 0,
+    model: 'gpt-4o-mini',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: USAGE,
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+}) as unknown as typeof fetch;
+
+const sseFetch = jest.fn(async (_url: any, init: any) => {
+  bodies.push(JSON.parse(init.body));
+  const chunk = (extra: object) => `data: ${JSON.stringify({
+    id: 'chatcmpl-test', object: 'chat.completion.chunk', created: 0, model: 'gpt-4o-mini', ...extra,
+  })}\n\n`;
+  const body = chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] })
+    + chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+    + chunk({ choices: [], usage: USAGE })
+    + 'data: [DONE]\n\n';
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}) as unknown as typeof fetch;
+
+function agent(extra: Record<string, unknown> = {}, fetchImpl: typeof fetch = jsonFetch) {
+  return new Agent({
+    instructions: 'Fixture',
+    llm: 'gpt-4o-mini',
+    verbose: false,
+    stream: false,
+    fetch: fetchImpl,
+    ...extra,
+  } as any);
+}
+
+const savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  for (const key of ['OPENAI_MODEL_NAME', 'PRAISONAI_MODEL']) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+  bodies.length = 0;
+});
+
+afterEach(() => {
+  for (const key of ['OPENAI_MODEL_NAME', 'PRAISONAI_MODEL']) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+});
+
+describe('Agent maxBudget', () => {
+  it('is off when unconfigured: every call reaches the provider', async () => {
+    const a = agent();
+    await expect(a.chat('one')).resolves.toBe('ok');
+    await expect(a.chat('two')).resolves.toBe('ok');
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('lets calls through while spending stays below the cap', async () => {
+    const a = agent({ maxBudget: 0.01 });
+    await expect(a.chat('one')).resolves.toBe('ok');
+    await expect(a.chat('two')).resolves.toBe('ok');
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('stops on the call that reaches the cap and refuses later calls without a request', async () => {
+    const a = agent({ maxBudget: 0.001 });
+    await expect(a.chat('one')).resolves.toBe('ok');
+
+    const crossing = a.chat('two');
+    await expect(crossing).rejects.toBeInstanceOf(BudgetExceededError);
+    await crossing.catch((e: BudgetExceededError) => {
+      expect(e.budgetType).toBe('cost');
+      expect(e.maxBudget).toBe(0.001);
+      expect(e.totalCost).toBeCloseTo(2 * CALL_COST, 10);
+    });
+    expect(bodies).toHaveLength(2);
+
+    // The exhausted agent sends nothing further.
+    await expect(a.chat('three')).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(bodies).toHaveLength(2);
+  });
+
+  it("does not block with 'warn' or a callback", async () => {
+    const seen: Array<[number, number]> = [];
+    const a = agent({ maxBudget: 0.000001, onBudgetExceeded: (cost: number, max: number) => seen.push([cost, max]) });
+    await expect(a.chat('one')).resolves.toBe('ok');
+    await expect(a.chat('two')).resolves.toBe('ok');
+    expect(bodies).toHaveLength(2);
+    expect(seen).toHaveLength(2);
+    expect(seen[0][0]).toBeCloseTo(CALL_COST, 10);
+    expect(seen[0][1]).toBe(0.000001);
+
+    const w = agent({ maxBudget: 0.000001, onBudgetExceeded: 'warn' });
+    await expect(w.chat('one')).resolves.toBe('ok');
+    await expect(w.chat('two')).resolves.toBe('ok');
+  });
+
+  it('meters streamed calls from the final usage chunk', async () => {
+    const a = agent({ maxBudget: 0.0005, stream: true }, sseFetch);
+    await expect(a.chat('one')).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(bodies[0].stream_options).toEqual({ include_usage: true });
+    await expect(a.chat('two')).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('treats 0 as no budget and rejects invalid values', () => {
+    expect(() => agent({ maxBudget: 0 })).not.toThrow();
+    expect(() => agent({ maxBudget: -1 })).toThrow(TypeError);
+    expect(() => agent({ maxBudget: 1, onBudgetExceeded: 'explode' })).toThrow(TypeError);
+  });
+});
