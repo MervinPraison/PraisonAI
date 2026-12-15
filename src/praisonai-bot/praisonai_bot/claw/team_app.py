@@ -8,10 +8,12 @@ under that member's name.
 import os
 
 import praisonaiui as aiui
+
 from praisonai_bot.integration.host_app import configure_host, create_host_app
 from praisonai_bot.integration.team_chat import SAMPLE_REQUEST, load_team, make_reply
 
-ROOM = load_team(os.environ["PRAISONAI_TEAM_CONFIG"])
+CONFIG = os.environ["PRAISONAI_TEAM_CONFIG"]
+ROOM = load_team(CONFIG)
 MEMBERS = ", ".join(m.capitalize() for m in ROOM.config.roster)
 
 configure_host(pages=["chat"], title="PraisonAI team chat", layout="chat")
@@ -33,7 +35,7 @@ def _starters():
 async def _welcome():
     await aiui.say(
         f"Your team: {MEMBERS}. Ask for something and watch them take turns. "
-        "Want this in your Telegram group? Setup steps are at the top of team-chat.yaml."
+        f"Want this in your Telegram group? Setup steps are at the top of {os.path.basename(CONFIG)}."
     )
 
 

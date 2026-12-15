@@ -7,7 +7,7 @@ Usage:
     praisonai dashboard                # Dashboard on :8082 (or: praisonai claw)
     praisonai dashboard --port 9000    # Custom port
     praisonai dashboard --app my.py    # Custom app file
-    praisonai dashboard --config team-chat.yaml  # Chat with a gateway config's team
+    praisonai-bot claw --config team-chat.yaml   # Chat with a gateway config's team
 """
 
 import hashlib
@@ -94,7 +94,7 @@ def _ensure_default_app() -> Path:
     return DEFAULT_APP
 
 
-def _run_server(cmd) -> None:
+def _run_server(cmd, env=None) -> None:
     """Run the aiui server and stop it when this process is stopped.
 
     subprocess.run left the server running when this process got SIGTERM (a
@@ -108,7 +108,7 @@ def _run_server(cmd) -> None:
     def _on_sigterm(signum, frame):
         raise KeyboardInterrupt
 
-    proc = subprocess.Popen(cmd)
+    proc = subprocess.Popen(cmd, env=env)
     try:
         previous = signal.signal(signal.SIGTERM, _on_sigterm)
     except ValueError:  # not the main thread
@@ -160,7 +160,7 @@ def claw(
         praisonai dashboard          # or: praisonai claw
         praisonai dashboard --port 9000
         praisonai dashboard --app my-dashboard.py
-        praisonai dashboard --config examples/yaml/team-chat.yaml
+        praisonai-bot claw --config examples/yaml/team-chat.yaml
     """
     if ctx.invoked_subcommand is not None:
         return
@@ -181,11 +181,13 @@ def claw(
     if config and app_file:
         print("\033[91mERROR: use --config or --app, not both\033[0m")
         sys.exit(1)
+    env = None
     if config:
         if not Path(config).is_file():
             print(f"\033[91mERROR: Config file not found: {config}\033[0m")
             sys.exit(1)
-        os.environ["PRAISONAI_TEAM_CONFIG"] = str(Path(config).resolve())
+        # Passed to the server process only; this process's env is untouched.
+        env = {**os.environ, "PRAISONAI_TEAM_CONFIG": str(Path(config).resolve())}
         resolved = Path(__file__).parent.parent.parent / "claw" / "team_app.py"
     elif app_file:
         resolved = Path(app_file)
@@ -217,6 +219,6 @@ def claw(
     print("")
 
     try:
-        _run_server(cmd)
+        _run_server(cmd, env)
     except KeyboardInterrupt:
         print("\n🦅 Dashboard stopped.")

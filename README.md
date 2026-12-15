@@ -22,7 +22,7 @@
 
 ## AI team chat
 
-Four agents work as one team, each taking its turn under its own name, with spend caps. Try it in your browser:
+Four agents work as one team, each taking its turn under its own name, with spend caps. Try it in your browser (no bot tokens needed, only your model's API key, such as `OPENAI_API_KEY`):
 
 ```bash
 pip install "praisonai[dashboard]"

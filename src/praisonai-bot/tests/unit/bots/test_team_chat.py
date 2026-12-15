@@ -7,10 +7,11 @@ from pathlib import Path
 
 import pytest
 import typer
+from praisonaiagents.rooms import RoomConfig
+
 from praisonai_bot.bots._room import GatewayRoom
 from praisonai_bot.cli.commands import claw as claw_mod
 from praisonai_bot.integration.team_chat import load_team, make_reply
-from praisonaiagents.rooms import RoomConfig
 
 
 class Member:
@@ -90,9 +91,56 @@ def test_each_browser_session_gets_its_own_room():
     # Session "a" kept its own history; session "b" started fresh.
     sessions = reply.sessions
     assert set(sessions) == {"a", "b"}
-    users = lambda r: [m["content"] for m in r.chat_history if m["role"] == "user"]
+    users = lambda s: [m["content"] for m in s[0].chat_history if m["role"] == "user"]
     assert users(sessions["a"]) == ["one", "three"]
     assert users(sessions["b"]) == ["two"]
+
+
+def test_a_message_without_a_session_gets_a_fresh_room():
+    seen = []
+    reply = make_reply(_room(), _collect(seen))
+
+    async def go():
+        await reply(_Msg("one", None))
+        await reply(_Msg("two", None))
+
+    asyncio.run(go())
+    # Both runs started from fresh members, and nothing was kept.
+    assert seen.count(("lead", "lead here @writer")) == 2
+    assert not reply.sessions
+
+
+def test_one_sessions_messages_run_one_at_a_time():
+    running, peak = 0, 0
+
+    async def post(member, text):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+
+    reply = make_reply(_room(), post)
+
+    async def go():
+        await asyncio.gather(reply(_Msg("one", "a")), reply(_Msg("two", "a")))
+
+    asyncio.run(go())
+    assert peak == 1
+
+
+def test_old_sessions_are_dropped(monkeypatch):
+    from praisonai_bot.integration import team_chat
+
+    monkeypatch.setattr(team_chat, "MAX_SESSIONS", 2)
+    reply = make_reply(_room(), _collect([]))
+
+    async def go():
+        for sid in ("a", "b", "a", "c"):
+            await reply(_Msg("hi", sid))
+
+    asyncio.run(go())
+    assert list(reply.sessions) == ["a", "c"]  # "b" was used least recently
 
 
 def test_load_team_needs_a_room(tmp_path):
@@ -128,8 +176,8 @@ def launch(monkeypatch):
     calls = []
 
     class _FakePopen:
-        def __init__(self, cmd, **kw):
-            calls.append(cmd)
+        def __init__(self, cmd, env=None, **kw):
+            calls.append((cmd, env))
 
         def wait(self, timeout=None):
             return 0
@@ -138,7 +186,6 @@ def launch(monkeypatch):
             return 0
 
     monkeypatch.setattr(subprocess, "Popen", _FakePopen)
-    monkeypatch.delenv("PRAISONAI_TEAM_CONFIG", raising=False)
     ctx = typer.Context(typer.main.get_command(claw_mod.app))
 
     def run(**kw):
@@ -148,15 +195,17 @@ def launch(monkeypatch):
     return run
 
 
-def test_claw_config_opens_the_team_app(launch, tmp_path, monkeypatch):
+def test_claw_config_opens_the_team_app(launch, tmp_path):
     import os
 
     cfg = tmp_path / "team.yaml"
     cfg.write_text("rooms: {}\n")
-    calls = launch(app_file=None, config=str(cfg))
-    app = Path(calls[0][4])
+    [(cmd, env)] = launch(app_file=None, config=str(cfg))
+    app = Path(cmd[cmd.index("run") + 1])
     assert app.name == "team_app.py" and app.exists()
-    assert os.environ["PRAISONAI_TEAM_CONFIG"] == str(cfg.resolve())
+    # Only the server process gets the path; this process is left unchanged.
+    assert env["PRAISONAI_TEAM_CONFIG"] == str(cfg.resolve())
+    assert "PRAISONAI_TEAM_CONFIG" not in os.environ
 
 
 def test_claw_config_and_app_are_exclusive(launch, tmp_path):
@@ -170,5 +219,5 @@ def test_claw_called_without_config_still_works(launch, tmp_path):
     """``praisonai dashboard`` calls claw() without the new option."""
     app = tmp_path / "app.py"
     app.write_text("")
-    calls = launch(app_file=str(app))
-    assert calls[0][4] == str(app)
+    [(cmd, env)] = launch(app_file=str(app))
+    assert cmd[cmd.index("run") + 1] == str(app) and env is None

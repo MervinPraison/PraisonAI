@@ -409,6 +409,8 @@ class GatewayRoom:
                     except Exception:  # a viewer's error must not stop the team
                         logger.warning("Room %r on_turn failed for %r", self.config.name, aid, exc_info=True)
                 if target is None:
+                    # No voice posted this turn: ``shown`` stays False, so the
+                    # reply below is the full combined text as before.
                     return content
                 if pending_reply:
                     # An earlier turn is waiting for the primary reply; posting

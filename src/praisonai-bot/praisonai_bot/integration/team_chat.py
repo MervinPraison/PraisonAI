@@ -8,9 +8,12 @@ name. No channel tokens are needed: the room runs on its own, without Telegram.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
-from typing import Any, Awaitable, Callable, Dict, Optional
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,9 @@ TurnPoster = Callable[[str, str], Awaitable[None]]
 
 # Pre-filled first request, so a new visitor can press Enter and watch.
 SAMPLE_REQUEST = "Plan a weekend in Cambridge under £300"
+
+# Chat sessions kept in memory; the least recently used one is dropped first.
+MAX_SESSIONS = 100
 
 
 def load_team(config_path: str) -> Any:
@@ -35,8 +41,9 @@ def load_team(config_path: str) -> Any:
     rooms_cfg = cfg.get("rooms") or {}
     if not rooms_cfg:
         raise ValueError(f"{config_path} has no 'rooms:' section; add a team to chat with")
-    # Only the agent and room builders are used; nothing is started or bound.
-    # A fixed token keeps the builder from generating and saving one.
+    # Only the agent and room builders are used, as `gateway start` calls
+    # them; nothing is started or bound. Passing a token keeps the gateway
+    # from generating one and saving it to ~/.praisonai/.env.
     gw = WebSocketGateway(config=GatewayConfig(auth_token=secrets.token_hex(16)))
     gw._create_agents_from_config(
         cfg.get("agents") or {},
@@ -45,6 +52,8 @@ def load_team(config_path: str) -> Any:
         mcp_servers_cfg=cfg.get("mcp_servers"),
     )
     first = next(iter(rooms_cfg))
+    if len(rooms_cfg) > 1:
+        logger.info("Team chat uses room %r; other rooms are ignored", first)
     gw._register_rooms_from_config({first: rooms_cfg[first]})
     return gw._agents[f"room:{first}"]
 
@@ -52,19 +61,30 @@ def load_team(config_path: str) -> Any:
 def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     """Return an ``@aiui.reply`` handler that runs ``room`` per chat session.
 
-    Each session gets its own copy of the room (members are cloned), so two
-    browser tabs never share a transcript.
+    Each chat session gets its own copy of the room (members are cloned), so
+    two browser tabs never share a transcript, and its messages run one at a
+    time. A message with no session id gets a fresh room with no history.
     """
     from praisonai_bot.bots._room import GatewayRoom
 
-    sessions: Dict[Optional[str], Any] = {}
+    sessions: OrderedDict[str, tuple] = OrderedDict()  # id -> (room, lock)
+
+    def fresh() -> Any:
+        return GatewayRoom(room.config, room.agents, routing=room.routing)
 
     async def reply(msg: Any) -> None:
-        sid = getattr(msg, "session_id", None)
-        team = sessions.get(sid)
-        if team is None:
-            team = sessions[sid] = GatewayRoom(room.config, room.agents, routing=room.routing)
-        await team.achat(str(msg), on_turn=post)
+        sid = getattr(msg, "session_id", None)  # aiui MessageContext.session_id
+        if not sid:
+            await fresh().achat(str(msg), on_turn=post)
+            return
+        if sid not in sessions:
+            sessions[sid] = (fresh(), asyncio.Lock())
+            while len(sessions) > MAX_SESSIONS:
+                sessions.popitem(last=False)
+        sessions.move_to_end(sid)
+        team, lock = sessions[sid]
+        async with lock:
+            await team.achat(str(msg), on_turn=post)
 
     reply.sessions = sessions  # type: ignore[attr-defined]  # one room per session
     return reply
