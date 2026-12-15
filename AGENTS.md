@@ -2,11 +2,11 @@
 
 ## Project guidelines
 
-Follow existing conventions, preserve public behavior and test affected entry points. Follow [ARCHITECTURE.md](ARCHITECTURE.md) §2 for package ownership and dependencies. Keep the SDK lightweight and core protocol-driven. In triage, design and review, match the API to the framework concern or user goal. Prefer existing `instructions`, `backstory`, `tools`, `hooks` and `memory`. New surface requires a real consumer and distinct benefit. Preserve legacy `praisonai.*` imports and CLI entry points using the [Python SDK guide](src/praisonai-agents/AGENTS.md) §2.3 and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
+Follow conventions, preserve public behavior and test affected entry points thoroughly. Use the routing table and [ARCHITECTURE.md](ARCHITECTURE.md) §2 for dependency direction. Keep core light and protocol-driven. Reject scope creep in triage, design and review. Match the API to a framework need or user goal. Prefer existing `instructions`, `backstory`, `tools`, `hooks` and `memory`. New surface requires a real consumer and distinct benefit. Preserve legacy `praisonai.*` imports and CLI entry points using the [Python SDK guide](src/praisonai-agents/AGENTS.md) §2.3 and the [shim helpers](src/praisonai/praisonai/cli/_shim.py).
 
 ## Issue and PR routing
 
-Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes. Use the routing table for ownership and read the applicable manifest. Test from the package directory, including wrapper compatibility for legacy paths. See the SDK guide §9 for test isolation and live tests.
+Read the [Python SDK guide](src/praisonai-agents/AGENTS.md) for Python changes. Read the linked manifest for cross-package work. Test from the listed directory and check wrapper compatibility for legacy paths. See the SDK guide §9 for test isolation and live tests.
 
 | Area | Source | Package guidance and validation |
 |------|--------|---------------------------------|
@@ -33,9 +33,9 @@ For TS/JS issues and PRs, always read the TypeScript SDK guide. Implement fixes 
 
 ## Reviewing a pull request
 
-Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable guides, and record the reviewed SHA. Grade SDK value and readiness separately. Strong means material, evidenced user or framework benefit in the owning package. Marginal means limited benefit or evidence. Insufficient means duplication, unjustified surface or wrong ownership. Trace APIs, dependencies, entry points and shared protocols to consumers and legacy paths. Cite findings with file and line references. Record passed, skipped and unavailable tests. A green shard covers only the tests it runs. Keep review-only requests read-only. Apply or push fixes only when asked.
+Follow the [PR maintenance runbook](.github/PR_MAINTENANCE.md). Use trusted `main` policy, read the full diff and applicable guides, and record the reviewed SHA. Grade SDK value and readiness separately. Strong means material, evidenced user or framework benefit in the owning package. Marginal means limited benefit or evidence. Insufficient means duplication, unjustified surface or wrong ownership. Trace APIs, dependencies, entry points and shared protocols to consumers and legacy paths. Cite findings with file and line references. Record test results, including failures, and unavailable checks. A green shard covers only the tests it runs. Keep review-only requests read-only. Apply or push fixes only when asked.
 
-The [Claude Assistant workflow](.github/workflows/claude.yml) runs read-only triage for first-time external issues (`NONE`). Issues from `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or owner-labeled `claude`, run `fix-issue` and open a ready PR. Same-repo ready PRs to `main` run read-only `review-pr`. Owner `@claude` comments run `fix-pr` on open same-repo PR branches. Owners can dispatch `triage-issue`, `review-pr`, `fix-issue` or `fix-pr` from `main`. Supply validation or let PR CI run. UTC daily defaults are 20 issue runs and 75 reviews (`vars.CLAUDE_MAX_DAILY_RUNS`, `vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active reviews reserve slots. A completed run counts once if `Run Claude` started. Manual dispatch and owner `@claude` bypass the cap.
+The [Claude Assistant workflow](.github/workflows/claude.yml) runs read-only triage for first-time external issues (`NONE`) using the guides from `main`. Issues from `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, or owner-labeled `claude`, run `fix-issue` and open a ready PR. Same-repo ready PRs to `main` run read-only `review-pr`. Owner `@claude` comments run `fix-pr` on open same-repo PR branches. Owners can dispatch `triage-issue`, `review-pr`, `fix-issue` or `fix-pr` from `main`. Supply a `validation` command for affected package tests, or let PR CI run. UTC daily defaults are 20 issue runs and 75 reviews (`vars.CLAUDE_MAX_DAILY_RUNS`, `vars.CLAUDE_MAX_DAILY_PR_REVIEWS`). Earlier active PR runs reserve review slots. A completed run counts once if `Run Claude` started. Manual dispatch and owner `@claude` bypass the cap.
 
 ## Before you build
 
