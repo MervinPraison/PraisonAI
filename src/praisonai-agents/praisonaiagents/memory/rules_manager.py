@@ -498,14 +498,32 @@ class RulesManager:
             rule.priority = rule.priority - 1000  # Lower priority for global
             self._rules[f"global:{rule.name}"] = rule
         
-        # 2. Load root instruction files from git root (if different from workspace)
+        # 2. Load root instruction files from the git root and each directory
+        # between it and the workspace (exclusive). Siblings are never visited.
+        # A closer directory gets a higher priority, so it renders first and
+        # keeps its place when the shared character budget runs out:
+        # workspace (+0) > nearest ancestor > ... > git root (-100).
         if git_root and git_root != self.workspace_path:
-            for filename in self.ROOT_INSTRUCTION_FILES:
-                file_path = git_root / filename
-                rule = self._load_root_instruction_file(file_path)
-                if rule:
-                    rule.priority = rule.priority - 100  # Slightly lower than workspace
-                    self._rules[f"gitroot:{rule.name}"] = rule
+            root = git_root.resolve()
+            ancestors = []
+            current = self.workspace_path.resolve().parent
+            if self.workspace_path.resolve().is_relative_to(root):
+                while current != root and current.is_relative_to(root):
+                    ancestors.append(current)
+                    current = current.parent
+            chain = [root] + ancestors[::-1]
+            for index, directory in enumerate(chain):
+                offset = -100 + (index * 100) // len(chain)
+                for filename in self.ROOT_INSTRUCTION_FILES:
+                    rule = self._load_root_instruction_file(directory / filename)
+                    if not rule:
+                        continue
+                    rule.priority = rule.priority + offset
+                    if index == 0:
+                        self._rules[f"gitroot:{rule.name}"] = rule
+                    else:
+                        rel = directory.relative_to(root).as_posix()
+                        self._rules[f"ancestor:{rel}:{rule.name}"] = rule
         
         # 3. Load root instruction files from workspace (CLAUDE.md, AGENTS.md, etc.)
         for filename in self.ROOT_INSTRUCTION_FILES:
