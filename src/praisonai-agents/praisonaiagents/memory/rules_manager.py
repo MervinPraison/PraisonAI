@@ -491,6 +491,8 @@ class RulesManager:
         
         # Find git root for monorepo support
         git_root = self._find_git_root()
+        if git_root is not None:
+            git_root = git_root.resolve()
         
         # 1. Load global rules (lowest priority)
         global_rules = self._discover_rules_in_dir(self.global_rules_path)
@@ -498,39 +500,34 @@ class RulesManager:
             rule.priority = rule.priority - 1000  # Lower priority for global
             self._rules[f"global:{rule.name}"] = rule
         
-        # 2. Load root instruction files from the git root and each directory
-        # between it and the workspace (exclusive). Siblings are never visited.
-        # A closer directory gets a higher priority, so it renders first and
-        # keeps its place when the shared character budget runs out:
-        # workspace (+0) > nearest ancestor > ... > git root (-100).
-        if git_root and git_root != self.workspace_path:
-            root = git_root.resolve()
-            ancestors = []
-            current = self.workspace_path.resolve().parent
-            if self.workspace_path.resolve().is_relative_to(root):
-                while current != root and current.is_relative_to(root):
-                    ancestors.append(current)
-                    current = current.parent
-            chain = [root] + ancestors[::-1]
-            for index, directory in enumerate(chain):
-                offset = -100 + (index * 100) // len(chain)
-                for filename in self.ROOT_INSTRUCTION_FILES:
-                    rule = self._load_root_instruction_file(directory / filename)
-                    if not rule:
-                        continue
-                    rule.priority = rule.priority + offset
-                    if index == 0:
-                        self._rules[f"gitroot:{rule.name}"] = rule
-                    else:
-                        rel = directory.relative_to(root).as_posix()
-                        self._rules[f"ancestor:{rel}:{rule.name}"] = rule
-        
-        # 3. Load root instruction files from workspace (CLAUDE.md, AGENTS.md, etc.)
-        for filename in self.ROOT_INSTRUCTION_FILES:
-            file_path = self.workspace_path / filename
-            rule = self._load_root_instruction_file(file_path)
-            if rule:
-                self._rules[f"root:{rule.name}"] = rule
+        # 2-3. Load instruction files from the workspace through its Git root.
+        # For equal base priorities, nearer files render first and get the
+        # character budget first. The file type and frontmatter still supply
+        # the base priority. Stable insertion order breaks deep-path ties.
+        workspace = self.workspace_path.resolve()
+        project_chain = [workspace]
+        if git_root and workspace.is_relative_to(git_root):
+            while project_chain[-1] != git_root:
+                project_chain.append(project_chain[-1].parent)
+        seen_instruction_files = set()
+        for depth, directory in enumerate(project_chain):
+            offset = (depth * 100) // max(1, len(project_chain) - 1)
+            if depth == 0:
+                scope = "root"
+            elif directory == git_root:
+                scope = "gitroot"
+            else:
+                scope = f"ancestor:{directory.relative_to(git_root).as_posix()}"
+            for filename in self.ROOT_INSTRUCTION_FILES:
+                rule = self._load_root_instruction_file(directory / filename)
+                if rule is None:
+                    continue
+                source = os.path.normcase(rule.file_path)
+                if source in seen_instruction_files:
+                    continue
+                seen_instruction_files.add(source)
+                rule.priority -= offset
+                self._rules[f"{scope}:{rule.name}"] = rule
         
         # 4. Load workspace rules from .praisonai/rules/
         workspace_rules_dir = self.workspace_path / self.RULES_DIR_NAME.replace("/", os.sep)

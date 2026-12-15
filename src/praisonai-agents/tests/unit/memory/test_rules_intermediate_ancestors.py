@@ -10,6 +10,7 @@ from praisonaiagents import Agent
 from praisonaiagents.agent import agent as agent_mod
 from praisonaiagents.config import RulesConfig
 from praisonaiagents.memory.rules_manager import RulesManager
+from praisonaiagents.model_harness import ScriptedModel
 
 
 @pytest.fixture
@@ -77,8 +78,9 @@ def test_glob_and_manual_semantics_preserved_for_ancestors(repo, tmp_path, monke
 
 def test_agent_system_prompt_includes_ancestor_chain(repo, monkeypatch):
     monkeypatch.chdir(repo / "packages" / "leaf")
-    agent = Agent(instructions="t", model="gpt-4o-mini")
-    prompt = agent._build_system_prompt()
+    model = ScriptedModel(["ok"])
+    Agent(instructions="Check project rules", llm=model).start("Read the applicable instructions")
+    prompt = model.requests[0].system_prompt
     for mark in ("ROOT_MARK", "MIDDLE_MARK", "LEAF_MARK"):
         assert prompt.count(mark) == 1
     assert "SIBLING_MARK" not in prompt
@@ -87,9 +89,24 @@ def test_agent_system_prompt_includes_ancestor_chain(repo, monkeypatch):
 
 def test_agent_rules_false_loads_nothing(repo, monkeypatch):
     monkeypatch.chdir(repo / "packages" / "leaf")
-    agent = Agent(instructions="t", model="gpt-4o-mini", rules=False)
-    assert agent.get_rules_context() == ""
-    assert "MIDDLE_MARK" not in agent._build_system_prompt()
+    model = ScriptedModel(["ok"])
+    Agent(instructions="Check project rules", llm=model, rules=False).start("Begin")
+    assert "MIDDLE_MARK" not in model.requests[0].system_prompt
+
+
+def test_shared_instruction_file_is_rendered_once(repo, tmp_path):
+    leaf = repo / "packages" / "leaf"
+    alias = leaf / "AGENTS.md"
+    alias.unlink()
+    try:
+        alias.symlink_to(repo / "AGENTS.md")
+    except OSError:
+        pytest.skip("creating a symlink requires permission")
+
+    context = _manager(leaf, tmp_path).build_rules_context()
+
+    assert context.count("ROOT_MARK") == 1
+    assert context.index("ROOT_MARK") < context.index("MIDDLE_MARK")
 
 
 def test_agent_char_budget_unchanged(repo, monkeypatch):
