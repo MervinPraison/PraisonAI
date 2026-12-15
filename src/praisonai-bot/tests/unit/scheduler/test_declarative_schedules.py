@@ -403,7 +403,30 @@ def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
     spec = yaml.safe_load(target.read_text())["schedules"]["digest"]
     job = schedule_job_from_config("digest", spec)
     assert (job.idle_only, job.idle_threshold_seconds) == (True, 120)
-    assert (job.session_target, job.delivery.session_id) == ("main", "live")
+    assert (job.session_target, job.session_id, job.delivery.session_id) == ("main", "live", "live")
+
+
+def test_cli_rejects_new_session_binding_on_older_core(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonaiagents.scheduler import models
+    from praisonai_bot.cli.commands.gateway import app
+
+    class LegacyScheduleJob:
+        pass
+
+    monkeypatch.setattr(models, "ScheduleJob", LegacyScheduleJob)
+    target = tmp_path / "gateway.yaml"
+    target.write_text("schedules: {}\n")
+    result = CliRunner().invoke(app, [
+        "schedule", "add", "digest", "--every", "10s", "--agent", "test",
+        "--prompt", "news", "--config", str(target), "--channel", "telegram",
+        "--session-id", "live", "--session-target", "main",
+    ])
+
+    assert result.exit_code != 0
+    assert "session_id requires a newer praisonaiagents package" in result.output
+    assert target.read_text() == "schedules: {}\n"
 
 
 def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
@@ -418,3 +441,35 @@ def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
     assert job.schedule.every_seconds == 3600
     assert job.delivery.channel_id == "42"
     assert job.idle_only and job.session_target == "main"
+
+
+def test_yaml_session_binds_a_silent_job_without_delivery():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config(
+        "recheck", _spec(deliver=None, session_target="main", session_id="case-17"),
+    )
+    assert (job.session_target, job.session_id, job.delivery) == ("main", "case-17", None)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"session_id": "case-17"},  # isolated: delivery or session alone never binds
+    {"session_id": " ", "session_target": "main"},
+])
+def test_yaml_session_requires_main_target(overrides):
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    with pytest.raises(ValueError, match="session_id requires"):
+        schedule_job_from_config("recheck", _spec(**overrides))
+
+
+
+def test_yaml_idle_guard_accepts_silent_execution_session():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config(
+        "recheck", _spec(deliver=None, session_target="main", session_id="case-17", idle_only=True),
+    )
+    assert job.idle_only
+    assert job.execution_session_id == "case-17"
+    assert job.delivery is None

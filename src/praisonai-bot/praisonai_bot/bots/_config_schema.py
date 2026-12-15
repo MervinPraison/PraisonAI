@@ -438,6 +438,8 @@ class ScheduleConfigSchema(BaseModel):
     enabled: bool = True
 
     session_target: Literal["main", "isolated"] = "isolated"
+    # Conversation a "main" job continues, independent of ``deliver``.
+    session_id: Optional[str] = None
     idle_only: bool = Field(
         default=False,
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
@@ -475,10 +477,15 @@ class ScheduleConfigSchema(BaseModel):
                 "schedule accepts only one of 'cron', 'every' or 'at'; got "
                 f"{', '.join(set_triggers)}"
             )
+        if self.session_id is not None and not (
+            self.session_id.strip() and self.session_target == "main"
+        ):
+            raise ValueError("session_id requires a non-empty value and session_target: main")
         if self.idle_threshold_seconds is not None and not self.idle_only:
             raise ValueError("idle_threshold_seconds requires idle_only")
-        if self.idle_only and not (self.deliver and (self.deliver.session_id or "").strip()):
-            raise ValueError("idle_only requires deliver.session_id")
+        delivery_session = (self.deliver.session_id or "").strip() if self.deliver else ""
+        if self.idle_only and not (self.session_id or delivery_session):
+            raise ValueError("idle_only requires session_id or deliver.session_id")
         return self
 
 

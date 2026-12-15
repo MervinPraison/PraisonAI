@@ -261,14 +261,19 @@ def is_session_idle(job: Any, probe: Any) -> bool:
     """Return ``False`` when an ``idle_only`` job's target session is active.
 
     A session is active when a turn is in flight or the last activity was
-    less than ``idle_threshold_seconds`` ago (default 60s). Jobs without
-    ``idle_only``, jobs without a ``delivery.session_id``, and callers without
-    a probe always return ``True``: busy cannot be proven, so the job runs.
+    less than ``idle_threshold_seconds`` ago (default 60s). An explicit main
+    session requires observed inactivity. Legacy jobs still use the delivery
+    session and run if the probe has no activity information.
     """
-    if not getattr(job, "idle_only", False) or probe is None:
+    if not getattr(job, "idle_only", False):
         return True
+    explicit_session = (
+        getattr(job, "session_id", None) if getattr(job, "session_target", None) == "main" else None
+    )
+    if probe is None:
+        return not explicit_session
     delivery = getattr(job, "delivery", None)
-    session_id = getattr(delivery, "session_id", None) if delivery else None
+    session_id = getattr(job, "execution_session_id", None) or getattr(delivery, "session_id", None)
     if not session_id:
         return True
     if probe.is_session_busy(session_id):
@@ -277,7 +282,7 @@ def is_session_idle(job: Any, probe: Any) -> bool:
     threshold = getattr(job, "idle_threshold_seconds", None)
     if threshold is None:
         threshold = DEFAULT_IDLE_THRESHOLD_SECONDS
-    return gap is None or gap >= threshold
+    return not explicit_session if gap is None else gap >= threshold
 
 
 def is_due(
