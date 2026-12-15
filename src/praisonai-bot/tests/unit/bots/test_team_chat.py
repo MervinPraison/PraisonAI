@@ -201,11 +201,31 @@ def test_team_app_import_without_config_does_nothing(monkeypatch):
     import importlib
     import sys
 
-    monkeypatch.delenv("PRAISONAI_TEAM_CONFIG", raising=False)
-    sys.modules.pop("praisonai_bot.claw.team_app", None)
-    mod = importlib.import_module("praisonai_bot.claw.team_app")
-    assert mod.app is None
-    sys.modules.pop("praisonai_bot.claw.team_app", None)
+    for value in (None, "/nowhere/team-chat.yaml"):  # unset, or left exported
+        if value is None:
+            monkeypatch.delenv("PRAISONAI_TEAM_CONFIG", raising=False)
+        else:
+            monkeypatch.setenv("PRAISONAI_TEAM_CONFIG", value)
+        sys.modules.pop("praisonai_bot.claw.team_app", None)
+        mod = importlib.import_module("praisonai_bot.claw.team_app")
+        assert mod.app is None
+        sys.modules.pop("praisonai_bot.claw.team_app", None)
+
+
+def test_team_app_builds_when_run_as_the_server_app(monkeypatch, tmp_path):
+    """aiui runs the file as module ``user_app``; that is when the app is built."""
+    import importlib.util
+
+    import praisonai_bot.claw
+    import praisonai_bot.integration.team_chat as tc
+
+    monkeypatch.setenv("PRAISONAI_TEAM_CONFIG", str(tmp_path / "t.yaml"))
+    monkeypatch.setattr(tc, "build_app", lambda path: ("built", path))
+    path = Path(praisonai_bot.claw.__file__).parent / "team_app.py"
+    spec = importlib.util.spec_from_file_location("user_app", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.app == ("built", str(tmp_path / "t.yaml"))
 
 
 def test_a_team_with_nothing_to_say_still_answers():
