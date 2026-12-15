@@ -87,6 +87,17 @@ class TestClearToolResults:
         assert len(cleared) == 4  # 10 total - 6 recent
         assert len(kept) == 6
 
+    def test_zero_retention_clears_every_tool_result(self):
+        messages = self._build_messages(n_tools=2)
+        out = ContextCompactor().clear_tool_results(
+            messages, keep_recent=0, placeholder="[cleared]"
+        )
+
+        assert [m["content"] for m in out if m["role"] == "tool"] == ["[cleared]"] * 2
+        assert [m.get("tool_call_id") for m in out] == [m.get("tool_call_id") for m in messages]
+        assert [m for m in out if m["role"] != "tool"] == [m for m in messages if m["role"] != "tool"]
+        assert messages[2]["content"].startswith("verbose")
+
     def test_tool_calls_survive_clear(self):
         compactor = ContextCompactor()
         messages = self._build_messages(n_tools=10)

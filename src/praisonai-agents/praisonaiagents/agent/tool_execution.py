@@ -168,7 +168,10 @@ def _coerce_value(value, annotation):
     origin, args = get_origin(annotation), get_args(annotation)
     if origin is _Union or origin is getattr(types, "UnionType", _Union):  # Optional/Union, X | Y
         members = [a for a in args if a is not type(None)]
-        if value is None or any(isinstance(a, type) and isinstance(value, a) for a in members):
+        if value is None or any(
+            a is not typing.Any and isinstance(a, type) and isinstance(value, a)
+            for a in members
+        ):
             return value
         for arg in members:
             try:
