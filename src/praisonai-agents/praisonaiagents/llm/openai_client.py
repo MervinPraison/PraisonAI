@@ -2534,7 +2534,14 @@ class OpenAIClient:
             )
 
             async def _before_request() -> None:
+                nonlocal _unreported_usage
                 if not _is_cancelled():
+                    # A follow-up must see the preceding response's token debit.
+                    # The agent still owns accounting for the terminal response.
+                    if (getattr(rate_limiter, "tokens_per_minute", None) is not None
+                            and usage_callback is not None and _unreported_usage is not None):
+                        preceding, _unreported_usage = _unreported_usage, None
+                        usage_callback(preceding)
                     try:
                         if acquire_async is None:
                             await asyncio.to_thread(rate_limiter.acquire)

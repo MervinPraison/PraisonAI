@@ -318,7 +318,8 @@ async def test_cancelled_limiter_wait_accounts_for_usage_even_over_budget(cancel
 
 
 @pytest.mark.parametrize("entry", ["chat", "achat"])
-def test_reported_token_usage_delays_next_request(entry):
+@pytest.mark.parametrize("tool_followup", [False, True])
+def test_reported_token_usage_delays_next_request(entry, tool_followup):
     from praisonaiagents.llm import RateLimiter
 
     now = 0.0
@@ -339,18 +340,27 @@ def test_reported_token_usage_delays_next_request(entry):
 
     async def complete(**_kwargs):
         calls.append(now)
-        response = _response()
+        tool_call = None
+        if tool_followup and len(calls) == 1:
+            tool_call = SimpleNamespace(
+                id="lookup-1",
+                type="function",
+                function=SimpleNamespace(name="_lookup", arguments="{}"),
+            )
+        response = _response(tool_call=tool_call)
         response.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=3)
         return response
 
     agent = Agent(
         model="gpt-4o-mini", instructions="Answer", rules=False, output="silent",
+        tools=[_lookup] if tool_followup else None,
         execution=ExecutionConfig(rate_limiter=limiter),
     )
 
     async def chat_twice():
         assert await agent.achat("first", stream=False) == "done"
-        assert await agent.achat("second", stream=False) == "done"
+        if not tool_followup:
+            assert await agent.achat("second", stream=False) == "done"
 
     with (
         patch.object(OpenAIClient, "_use_responses_api", return_value=False),
@@ -359,8 +369,10 @@ def test_reported_token_usage_delays_next_request(entry):
     ):
         if entry == "chat":
             assert agent.chat("first", stream=False) == "done"
-            assert agent.chat("second", stream=False) == "done"
+            if not tool_followup:
+                assert agent.chat("second", stream=False) == "done"
         else:
             asyncio.run(chat_twice())
 
     assert calls == [0.0, 12.0]
+    assert limiter.available_api_tokens == pytest.approx(-13.0)
