@@ -28,7 +28,8 @@ import type {
 
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
-import { applyAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider } from './adapter';
+import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider } from './adapter';
+import { getAISDKVersion } from './version';
 import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
 
 /**
@@ -57,6 +58,30 @@ async function getAIModule(): Promise<any> {
     }
   }
   return _aiModule;
+}
+
+let usesInstructions: Promise<boolean> | undefined;
+
+async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message[]): Promise<void> {
+  const prompt = toAISDKPrompt(messages);
+  if (!prompt.some(message => message.role === 'system')) {
+    call.messages = prompt;
+    return;
+  }
+
+  usesInstructions ??= getAISDKVersion().then(version => Number.parseInt(version ?? '', 10) >= 7);
+  if (!(await usesInstructions)) {
+    // Older AI SDK versions support positional system messages.
+    call.messages = prompt;
+    return;
+  }
+
+  const instructions = prompt.flatMap(message =>
+    message.role === 'system' && message.content ? [message.content] : []);
+  call.messages = prompt.filter(message => message.role !== 'system');
+  if (instructions.length > 0) {
+    call.instructions = instructions.join('\n\n');
+  }
 }
 
 const stripModelPrefix = (modelId: string): string => modelId.split('/').pop() ?? modelId;
@@ -210,8 +235,7 @@ export class AISDKBackend implements LLMProvider {
       stopSequences: options.stop,
       maxRetries: this.config.maxRetries,
     };
-    // Convert messages; system messages go through the dedicated option.
-    applyAISDKPrompt(callOptions, options.messages);
+    await applyAISDKPrompt(callOptions, options.messages);
 
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
@@ -314,8 +338,7 @@ export class AISDKBackend implements LLMProvider {
       presencePenalty: options.presencePenalty,
       stopSequences: options.stop,
     };
-    // Convert messages; system messages go through the dedicated option.
-    applyAISDKPrompt(callOptions, options.messages);
+    await applyAISDKPrompt(callOptions, options.messages);
 
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
@@ -433,8 +456,7 @@ export class AISDKBackend implements LLMProvider {
       temperature: options.temperature,
       maxRetries: options.maxRetries ?? this.config.maxRetries,
     };
-    // Convert messages; system messages go through the dedicated option.
-    applyAISDKPrompt(callOptions, options.messages);
+    await applyAISDKPrompt(callOptions, options.messages);
 
     applyModelCompatCallOptions(callOptions, this.modelId);
     

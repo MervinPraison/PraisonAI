@@ -121,46 +121,6 @@ export function toAISDKPrompt(messages: Message[]): AISDKMessage[] {
 }
 
 /**
- * Convert praisonai-ts messages to AI SDK call options, moving system-role
- * entries out of `messages`. AI SDK 7 rejects system messages in `messages`
- * and expects them through a dedicated option, which every supported major
- * accepts (`system` on ai@4–6, `instructions` on ai@7). System messages are
- * joined in order; the remaining messages keep their order.
- */
-export function toAISDKCallPrompt(messages: Message[]): {
-  system?: string;
-  messages: Exclude<AISDKMessage, AISDKSystemMessage>[];
-} {
-  const systemParts: string[] = [];
-  const rest: Exclude<AISDKMessage, AISDKSystemMessage>[] = [];
-  for (const msg of toAISDKPrompt(messages)) {
-    if (msg.role === 'system') {
-      if (msg.content) systemParts.push(msg.content);
-    } else {
-      rest.push(msg);
-    }
-  }
-  return {
-    system: systemParts.length > 0 ? systemParts.join('\n\n') : undefined,
-    messages: rest,
-  };
-}
-
-/**
- * Set the converted prompt on AI SDK call options. `system` is read by
- * ai@4–6 and `instructions` by ai@7; each major ignores the other key, the
- * same dual-field approach used for `maxTokens`/`maxOutputTokens`.
- */
-export function applyAISDKPrompt(callOptions: Record<string, unknown>, messages: Message[]): void {
-  const prompt = toAISDKCallPrompt(messages);
-  callOptions.messages = prompt.messages;
-  if (prompt.system !== undefined) {
-    callOptions.system = prompt.system;
-    callOptions.instructions = prompt.system;
-  }
-}
-
-/**
  * Convert praisonai-ts tool definitions to AI SDK format
  * AI SDK expects tools created with the tool() helper from @ai-sdk/provider-utils
  */
