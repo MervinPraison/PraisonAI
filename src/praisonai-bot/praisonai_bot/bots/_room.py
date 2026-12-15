@@ -58,6 +58,7 @@ class VoicePost:
 VoiceSender = Callable[[str, str, str, str], Awaitable[VoicePost]]
 
 # ``(member, text) -> None`` — awaited as each member finishes a non-blank turn.
+# Async path only: ``achat(..., on_turn=fn)``.
 TurnCallback = Callable[[str, str], Awaitable[None]]
 
 # Room voices post as separate bots, which only makes sense in a shared chat.

@@ -23,6 +23,9 @@ TurnPoster = Callable[[str, str], Awaitable[None]]
 # Pre-filled first request, so a new visitor can press Enter and watch.
 SAMPLE_REQUEST = "Plan a weekend in Cambridge under £300"
 
+# The example config this sample request suits.
+EXAMPLE_CONFIG = "team-chat.yaml"
+
 # Chat sessions kept in memory; the least recently used one is dropped first.
 MAX_SESSIONS = 100
 
@@ -58,6 +61,11 @@ def load_team(config_path: str) -> Any:
     return gw._agents[f"room:{first}"]
 
 
+def display_name(member: str) -> str:
+    """``code_reviewer`` -> ``Code reviewer``."""
+    return member.replace("_", " ").replace("-", " ").capitalize()
+
+
 def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     """Return an ``@aiui.reply`` handler that runs ``room`` per chat session.
 
@@ -72,10 +80,22 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     def fresh() -> Any:
         return GatewayRoom(room.config, room.agents, routing=room.routing)
 
+    async def run(team: Any, text: str) -> None:
+        spoke = False
+
+        async def turn(member: str, content: str) -> None:
+            nonlocal spoke
+            spoke = True
+            await post(member, content)
+
+        await team.achat(text, on_turn=turn)
+        if not spoke:  # every member passed: say so instead of showing nothing
+            await post(room.config.lead or room.config.roster[0], "_The team had nothing to add._")
+
     async def reply(msg: Any) -> None:
         sid = getattr(msg, "session_id", None)  # aiui MessageContext.session_id
         if not sid:
-            await fresh().achat(str(msg), on_turn=post)
+            await run(fresh(), str(msg))
             return
         if sid not in sessions:
             sessions[sid] = (fresh(), asyncio.Lock())
@@ -88,7 +108,7 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
         sessions.move_to_end(sid)
         team, lock = sessions[sid]
         async with lock:
-            await team.achat(str(msg), on_turn=post)
+            await run(team, str(msg))
 
     reply.sessions = sessions  # type: ignore[attr-defined]  # one room per session
     return reply
@@ -98,37 +118,43 @@ def build_app(config_path: str) -> Any:
     """Configure the dashboard for the team in ``config_path``; return the app.
 
     Raises:
-        SystemExit: the file is missing, invalid or has no ``rooms:``.
+        SystemExit: the team cannot be built from the file (missing, invalid
+            YAML or config, or no ``rooms:``); the message says why.
     """
     import os
+
+    import yaml
+
+    try:
+        room = load_team(config_path)
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
+        # Missing file, bad YAML or config, no rooms:: one line, no traceback.
+        raise SystemExit(f"Cannot open the team chat from {config_path}: {exc}") from None
+    members = ", ".join(display_name(m) for m in room.config.roster)
+    name = os.path.basename(config_path)
 
     import praisonaiui as aiui
 
     from praisonai_bot.integration.host_app import configure_host, create_host_app
 
-    try:
-        room = load_team(config_path)
-    except (OSError, ValueError) as exc:  # missing file, no rooms:, invalid config
-        raise SystemExit(f"Cannot open the team chat: {exc}") from None
-    members = ", ".join(m.capitalize() for m in room.config.roster)
-
     configure_host(pages=["chat"], title="PraisonAI team chat", layout="chat")
 
     async def post_turn(member: str, text: str) -> None:
-        await aiui.Message(content=text, author=member.capitalize()).send()
+        await aiui.Message(content=text, author=display_name(member)).send()
 
     aiui.reply(make_reply(room, post_turn))
 
-    @aiui.starters
-    def _starters():
-        return [{"label": SAMPLE_REQUEST, "message": SAMPLE_REQUEST}]
+    if name == EXAMPLE_CONFIG:  # the sample request fits the example team only
+
+        @aiui.starters
+        def _starters():
+            return [{"label": SAMPLE_REQUEST, "message": SAMPLE_REQUEST}]
 
     @aiui.welcome
     async def _welcome():
         await aiui.say(
             f"Your team: {members}. Ask for something and watch them take turns. "
-            "Want this in your Telegram group? Setup steps are at the top of "
-            f"{os.path.basename(config_path)}."
+            f"To run it in Telegram: praisonai-bot gateway start --config {name}"
         )
 
     return create_host_app()

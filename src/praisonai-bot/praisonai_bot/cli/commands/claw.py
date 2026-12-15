@@ -188,7 +188,9 @@ def claw(
             sys.exit(1)
         # Passed to the server process only; this process's env is untouched.
         env = {**os.environ, "PRAISONAI_TEAM_CONFIG": str(Path(config).resolve())}
-        resolved = Path(__file__).parent.parent.parent / "claw" / "team_app.py"
+        import praisonai_bot.claw
+
+        resolved = Path(praisonai_bot.claw.__file__).parent / "team_app.py"
     elif app_file:
         resolved = Path(app_file)
         if not resolved.exists():

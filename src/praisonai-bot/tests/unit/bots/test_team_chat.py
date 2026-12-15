@@ -37,6 +37,11 @@ def _room(writer_reply=None):
     return GatewayRoom(RoomConfig(name="team", roster=["lead", "writer"], lead="lead"), members)
 
 
+def _quiet_room():
+    members = {"lead": Member("lead", reply=""), "writer": Member("writer", reply="")}
+    return GatewayRoom(RoomConfig(name="team", roster=["lead", "writer"], lead="lead"), members)
+
+
 def _collect(seen):
     async def post(member, text):
         seen.append((member, text))
@@ -201,6 +206,30 @@ def test_team_app_import_without_config_does_nothing(monkeypatch):
     mod = importlib.import_module("praisonai_bot.claw.team_app")
     assert mod.app is None
     sys.modules.pop("praisonai_bot.claw.team_app", None)
+
+
+def test_a_team_with_nothing_to_say_still_answers():
+    seen = []
+    quiet = make_reply(_quiet_room(), _collect(seen))
+    asyncio.run(quiet(_Msg("hi", "a")))
+    assert seen == [("lead", "_The team had nothing to add._")]
+
+
+def test_display_names():
+    from praisonai_bot.integration.team_chat import display_name
+
+    assert display_name("code_reviewer") == "Code reviewer"
+    assert display_name("lead") == "Lead"
+
+
+@pytest.mark.parametrize("text", ["agents: [unclosed\n", "rooms: {team: {agents: 5}}\n"])
+def test_build_app_turns_a_bad_config_into_one_line(tmp_path, text):
+    from praisonai_bot.integration.team_chat import build_app
+
+    cfg = tmp_path / "bad.yaml"
+    cfg.write_text(text)
+    with pytest.raises(SystemExit, match="Cannot open the team chat"):
+        build_app(str(cfg))
 
 
 def test_load_team_needs_a_room(tmp_path):
