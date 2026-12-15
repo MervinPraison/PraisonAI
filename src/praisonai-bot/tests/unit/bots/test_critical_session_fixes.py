@@ -256,33 +256,48 @@ async def test_interrupt_mode_queues_while_turn_is_protected():
 
 
 @pytest.mark.asyncio
-async def test_follow_up_requeued_behind_another_run_is_not_run_twice(monkeypatch):
+@pytest.mark.parametrize("mode", ["queue", "interrupt", "steer"])
+async def test_follow_up_stays_pending_when_another_run_owns_the_slot(mode, tmp_path, monkeypatch):
     from praisonai_bot.bots._run_control import RunDecision, SessionRunControl
     from praisonai_bot.bots._session import BotSessionManager
 
-    run_control = SessionRunControl(busy_mode="queue")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    run_control = SessionRunControl(busy_mode=mode)
     mgr = BotSessionManager(run_control=run_control)
     prompts: list[str] = []
+    competing_agent = MagicMock(message_steering_enabled=True)
 
     async def fake_chat(agent, user_id, prompt, *args, **kwargs):
         prompts.append(prompt)
         assert prompt == "first", "follow-up ran without owning the slot"
-        await run_control.submit(user_id, "follow-up")
+        controller = run_control.get_interrupt_controller(user_id)
+        with controller.protect():
+            assert await run_control.submit(user_id, "follow-up") == RunDecision.QUEUED
         return "ok"
 
     real_finish = run_control.finish_run
+    competing = {}
 
     async def finish_then_race(user_id, generation=None):
         await real_finish(user_id, generation)
-        # Another message takes the free slot before the follow-up resubmits.
+        # Another message claims the slot before the older turn can resume.
         assert await run_control.submit(user_id, "other") == RunDecision.RUN_NOW
+        run_control.register_agent(user_id, competing_agent)
+        competing["controller"] = run_control.get_interrupt_controller(user_id)
+        competing["generation"] = run_control.get_run_status(user_id)["run_generation"]
 
-    agent = MagicMock()
-    agent.interrupt_controller = None
+    agent = MagicMock(interrupt_controller=None, message_steering_enabled=False)
     monkeypatch.setattr(mgr, "chat", fake_chat)
     monkeypatch.setattr(run_control, "finish_run", finish_then_race)
     result = await mgr.chat_with_run_control(agent, "u", "first")
 
     assert prompts == ["first"]
-    assert "pending_processed" not in result["metadata"]
-    assert run_control.next_pending("u") == "follow-up"  # owned by "other"
+    assert result["metadata"]["decision"] == RunDecision.RUN_NOW.value
+    assert not result["metadata"].get("pending_processed")
+    assert not competing["controller"].is_set()
+    assert run_control.get_run_status("u")["run_generation"] == competing["generation"]
+    competing_agent.steer.assert_not_called()
+    assert run_control.get_run_status("u")["has_pending"]
+    await real_finish("u", competing["generation"])
+    assert await run_control._resume_pending("u") == "follow-up"
+    assert await run_control._resume_pending("u") is None
