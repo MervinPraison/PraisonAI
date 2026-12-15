@@ -18,6 +18,7 @@ keywords = ["praisonai", "fine-tuning", "yaml", "llm", "training"]
 aitrain = "aitrain.__main__:main"
 
 [project.optional-dependencies]
+cuda = ["praisonai-train[cuda]"]
 llm = ["praisonai-train[llm]"]
 vision = ["praisonai-train[vision]"]
 mlx = ["praisonai-train[mlx]"]
