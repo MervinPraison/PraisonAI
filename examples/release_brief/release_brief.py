@@ -239,7 +239,7 @@ def run_job(agent, project, request=REQUEST):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Write and check a release brief.")
     parser.add_argument("--project", default=str(HERE), help="project folder (default: this one)")
-    parser.add_argument("--via", choices=("yaml", "python"), default="yaml",
+    parser.add_argument("--via", choices=("yaml", "python"), default="python",
                         help="build the agent from agents.yaml or from Python")
     parser.add_argument("--live", action="store_true",
                         help=f"call {LIVE_MODEL} instead of the offline scripted model")

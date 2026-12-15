@@ -2,9 +2,7 @@
 
 import importlib.util
 import json
-import os
 import shutil
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
@@ -19,17 +17,14 @@ if not EXAMPLE_DIR.is_dir():
     pytest.skip("examples/release_brief is not in this checkout", allow_module_level=True)
 
 
-@pytest.fixture(scope="module")
-def example():
+@pytest.fixture
+def example(project, monkeypatch):
     name = "release_brief_example"
-    spec = importlib.util.spec_from_file_location(name, EXAMPLE_DIR / "release_brief.py")
+    spec = importlib.util.spec_from_file_location(name, project / "release_brief.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-        yield module
-    finally:
-        sys.modules.pop(name, None)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture
@@ -99,27 +94,17 @@ def test_yaml_loader_builds_the_agent_with_skill_and_scoped_tool(example, projec
 
 
 @pytest.mark.parametrize("via", ["yaml", "python"])
-def test_cli_passes_then_fails_when_a_fact_is_missing(project, via):
+def test_example_command_passes_then_fails_when_a_fact_is_missing(example, project, capsys, via):
     if via == "yaml":
         pytest.importorskip("litellm")
         pytest.importorskip("yaml")
-    root = EXAMPLE_DIR.parents[1]
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join(
-            str(root / "src" / package)
-            for package in ("praisonai", "praisonai-code", "praisonai-agents")
-        ),
-    }
-    cmd = [sys.executable, str(project / "release_brief.py"), "--via", via]
-    success = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
-    assert success.returncode == 0, success.stderr
-    assert "CHECK PASSED" in success.stdout
+    args = ["--project", str(project), "--via", via]
+    assert example.main(args) == 0
+    assert "CHECK PASSED" in capsys.readouterr().out
 
     _edit_strategy(project, release_date=None)
-    failure = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
-    assert failure.returncode == 1, failure.stderr
-    out = failure.stdout
+    assert example.main(args) == 1
+    out = capsys.readouterr().out
     assert "CHECK FAILED" in out
     assert "sources are missing release_date" in out
     assert "brief does not flag" not in out  # the brief named the gap itself

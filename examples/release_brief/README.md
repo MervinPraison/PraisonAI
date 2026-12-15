@@ -13,6 +13,8 @@ checker confirms the brief before the example reports success.
 
 ## First command (offline, no API key)
 
+From the repository checkout, run:
+
 ```bash
 pip install praisonai
 python examples/release_brief/release_brief.py
@@ -20,8 +22,8 @@ python examples/release_brief/release_brief.py
 
 The command prints the JSON brief and `CHECK PASSED`, and exits 0. Offline runs use
 a scripted model to verify the tool calls, first-turn skill context and checked
-output. Real-model quality is assessed separately below. Add `--via python` to
-build the agent in Python instead of from `agents.yaml`. The regression suite
+output. Real-model quality is assessed separately below. Add `--via yaml` to
+build the agent from `agents.yaml` with the PraisonAI wrapper. The regression suite
 also exercises `praisonai run agents.yaml` with a scripted model and the same
 scoped tool registered for the CLI invocation.
 
@@ -47,7 +49,7 @@ The checker reads the sources again for every run, so a stale brief also fails.
 
 ```bash
 export OPENAI_API_KEY=...
-python examples/release_brief/release_brief.py --live
+python examples/release_brief/release_brief.py --via yaml --live
 ```
 
 ## Live ease-of-use test (manual, not in CI)
