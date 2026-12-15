@@ -233,7 +233,7 @@ def test_a_team_with_nothing_to_say_still_answers():
     seen = []
     quiet = make_reply(_quiet_room(), _collect(seen))
     asyncio.run(quiet(_Msg("hi", "a")))
-    assert seen == [("lead", "_The team had nothing to add._")]
+    assert seen == [("team", "_The team had nothing to add._")]
 
 
 def test_display_names():
@@ -311,6 +311,7 @@ def launch(monkeypatch):
         claw_mod.claw(ctx, port=9001, host="127.0.0.1", reload=False, **kw)
         return calls
 
+    run.calls = calls
     return run
 
 
@@ -318,13 +319,23 @@ def test_claw_config_opens_the_team_app(launch, tmp_path):
     import os
 
     cfg = tmp_path / "team.yaml"
-    cfg.write_text("rooms: {}\n")
+    cfg.write_text("rooms:\n  team:\n    members: [a]\n")
     [(cmd, env)] = launch(app_file=None, config=str(cfg))
     app = Path(cmd[cmd.index("run") + 1])
     assert app.name == "team_app.py" and app.exists()
     # Only the server process gets the path; this process is left unchanged.
     assert env["PRAISONAI_TEAM_CONFIG"] == str(cfg.resolve())
     assert "PRAISONAI_TEAM_CONFIG" not in os.environ
+
+
+@pytest.mark.parametrize("text", ["agents: {}\n", "rooms: [\n", ""])
+def test_claw_config_without_rooms_stops_before_the_server(launch, tmp_path, text, capsys):
+    cfg = tmp_path / "team.yaml"
+    cfg.write_text(text)
+    with pytest.raises(SystemExit):
+        launch(app_file=None, config=str(cfg))
+    assert "Cannot open the team chat" in capsys.readouterr().out
+    assert launch.calls == []  # no server was started
 
 
 def test_claw_config_and_app_are_exclusive(launch, tmp_path):
@@ -419,9 +430,8 @@ def test_a_cancel_after_a_shown_turn_keeps_it_and_still_cancels():
 
 
 def test_kept_turns_keep_their_round(monkeypatch):
-    import praisonai_bot.bots._room as room_mod
-
     """With routing='auto', a kept turn keeps its round metadata, as on success."""
+    import praisonai_bot.bots._room as room_mod
 
     class FailsSecond(Member):
         def chat(self, prompt, **_):

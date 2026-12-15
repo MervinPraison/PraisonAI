@@ -186,6 +186,18 @@ def claw(
         if not Path(config).is_file():
             print(f"\033[91mERROR: Config file not found: {config}\033[0m")
             sys.exit(1)
+        # Catch the common mistakes here, before the server starts; the full
+        # build (agents, rooms) still runs in the server process.
+        import yaml
+
+        try:
+            data = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
+            problem = None if isinstance(data, dict) and data.get("rooms") else "no rooms: section"
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            problem = str(exc).splitlines()[0]
+        if problem:
+            print(f"\033[91mERROR: Cannot open the team chat from {config}: {problem}\033[0m")
+            sys.exit(1)
         # Passed to the server process only; this process's env is untouched.
         env = {**os.environ, "PRAISONAI_TEAM_CONFIG": str(Path(config).resolve())}
         import praisonai_bot.claw

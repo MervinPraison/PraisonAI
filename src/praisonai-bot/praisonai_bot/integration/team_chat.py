@@ -103,7 +103,7 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
 
         await team.achat(text, on_turn=turn)
         if not spoke:  # every member passed: say so instead of showing nothing
-            await post(room.config.lead or room.config.roster[0], "_The team had nothing to add._")
+            await post("team", "_The team had nothing to add._")
 
     async def reply(msg: Any) -> None:
         sid = getattr(msg, "session_id", None)  # aiui MessageContext.session_id
