@@ -390,7 +390,6 @@ class GatewayRoom:
         if cancel_token is not None and cancel_token.is_set():
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
         target = REPLY_TARGET.get() if self.voices else None
-        said: List[RoomEvent] = []  # every finished turn, in order
         # One ``(speaker, rest)`` per non-blank turn, in turn order; ``rest`` is
         # what the primary reply still carries ("" = handled by the voice).
         outcomes: List[tuple] = []
@@ -405,7 +404,6 @@ class GatewayRoom:
             async def reply(transcript: str) -> str:
                 nonlocal shown, viewed, pending_reply
                 content = await speak(transcript) or ""
-                said.append(RoomEvent(speaker=aid, content=content, passed=not content.strip()))
                 if not content.strip():
                     return content  # a blank turn has nothing to show
                 if on_turn is not None:
@@ -440,20 +438,22 @@ class GatewayRoom:
         opener = await self._opener(prompt, cancel_token)
         stopped = False
         failure: Optional[BaseException] = None
+        start = len(room.transcript) + 1  # first reply, after the opener
         try:
             turns = await room.on_message(opener)
-        except Exception as exc:  # includes a cancel (InterruptedError)
+        except (Exception, asyncio.CancelledError) as exc:  # incl. InterruptedError
             # A group run counts only what reached the group; a callback-only
             # run (no target) counts what the viewer saw.
             if not (shown or (viewed and target is None)):
                 raise  # nothing reached anyone: the turn stays retryable
-            # Someone already saw some turns: keep them in history so a retry
-            # does not redo them.
+            # Someone already saw some turns: keep them (with their rounds) in
+            # history so a retry does not redo them.
+            turns = list(room.transcript[start:])
             logger.warning(
                 "Room %r stopped early; keeping %d finished turn(s)",
-                self.config.name, len(said), exc_info=True,
+                self.config.name, len(turns), exc_info=True,
             )
-            turns, stopped, failure = list(said), True, exc
+            stopped, failure = True, exc
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
@@ -471,9 +471,11 @@ class GatewayRoom:
                 routing.setdefault("silent_turns", []).append([t.speaker, t.round, t.passed])
         self.chat_history = history
         combined = "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
+        # Turns are saved; the caller still sees the error. A task cancel is
+        # always passed on, on the group path too.
+        if failure is not None and (target is None or isinstance(failure, asyncio.CancelledError)):
+            raise failure
         if target is None:
-            if failure is not None:
-                raise failure  # turns are saved; the caller still sees the error
             return combined
         # Per-turn outcomes, in turn order: only what no voice delivered
         # (including the unsent tail of a partly posted turn) is sent again.

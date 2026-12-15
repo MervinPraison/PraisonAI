@@ -14,7 +14,7 @@ import logging
 import secrets
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,7 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
     from praisonai_bot.bots._room import GatewayRoom
 
     sessions: OrderedDict[str, tuple] = OrderedDict()  # id -> (room, lock)
+    busy: Dict[str, int] = {}  # id -> requests running or waiting on its lock
 
     def fresh() -> Any:
         return GatewayRoom(room.config, room.agents, routing=room.routing)
@@ -115,17 +116,21 @@ def make_reply(room: Any, post: TurnPoster) -> Callable[[Any], Awaitable[None]]:
             trim(sid)
         sessions.move_to_end(sid)
         team, lock = sessions[sid]
+        busy[sid] = busy.get(sid, 0) + 1
         try:
             async with lock:
                 await run(team, str(msg))
         finally:
+            busy[sid] -= 1
+            if not busy[sid]:
+                del busy[sid]
             trim(sid)  # a burst of busy sessions may have pushed past the limit
 
     def trim(keep: str) -> None:
-        # Drop the least recently used idle sessions; a running one (and the
-        # one just used, which may have messages queued) stays, so it never
-        # gets a second room with a split history.
-        for old in [k for k, (_, held) in sessions.items() if k != keep and not held.locked()]:
+        # Drop the least recently used idle sessions. A session with a request
+        # running or waiting stays, so it never gets a second room with a
+        # split history.
+        for old in [k for k in sessions if k != keep and k not in busy]:
             if len(sessions) <= MAX_SESSIONS:
                 break
             del sessions[old]

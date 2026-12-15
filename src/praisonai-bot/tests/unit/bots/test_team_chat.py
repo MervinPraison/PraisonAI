@@ -392,3 +392,86 @@ def test_turns_a_viewer_saw_stay_in_history_when_a_later_member_fails():
         asyncio.run(room.achat("plan it", on_turn=_collect(seen)))
     assert seen == [("lead", "lead here @writer")]
     assert [m["content"] for m in room.chat_history] == ["plan it", "lead: lead here @writer"]
+
+
+def test_a_cancel_after_a_shown_turn_keeps_it_and_still_cancels():
+    """aiui's stop button cancels the reply task; shown turns stay in history."""
+
+    class Slow(Member):
+        async def achat(self, prompt, **_):
+            await asyncio.sleep(5)
+            return "too late"
+
+    members = {"lead": Member("lead", mention="writer"), "writer": Slow("writer")}
+    room = GatewayRoom(RoomConfig(name="team", roster=["lead", "writer"], lead="lead"), members)
+    seen = []
+
+    async def go():
+        task = asyncio.create_task(room.achat("plan it", on_turn=_collect(seen)))
+        while not seen:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert [m["content"] for m in room.chat_history] == ["plan it", "lead: lead here @writer"]
+
+
+def test_kept_turns_keep_their_round(monkeypatch):
+    import praisonai_bot.bots._room as room_mod
+
+    """With routing='auto', a kept turn keeps its round metadata, as on success."""
+
+    class FailsSecond(Member):
+        def chat(self, prompt, **_):
+            if self.calls:
+                raise RuntimeError("model down")
+            return super().chat(prompt)
+
+    members = {
+        "a": Member("a", mention="b"),
+        "b": Member("b", mention="c"),
+        "c": FailsSecond("c"),
+    }
+    room = GatewayRoom(RoomConfig(name="team", roster=["a", "b", "c"]), members, routing="auto")
+
+    async def no_selector(*_a, **_k):
+        raise ValueError("no selector in this test")  # falls back to the whole roster
+
+    monkeypatch.setattr(room_mod, "_select_recipients", no_selector)
+    with pytest.raises(RuntimeError):
+        asyncio.run(room.achat("plan it", on_turn=_collect([])))
+    rounds = [
+        (m["content"].split(":")[0], m.get("metadata", {}).get("room_routing", {}).get("round", 0))
+        for m in room.chat_history
+        if m["role"] == "assistant"
+    ]
+    assert ("b", 1) in rounds
+
+
+def test_queued_messages_in_a_session_share_one_room(monkeypatch):
+    from praisonai_bot.integration import team_chat
+
+    monkeypatch.setattr(team_chat, "MAX_SESSIONS", 1)
+    gate = asyncio.Event()
+
+    async def post(member, text):
+        await gate.wait()
+
+    reply = make_reply(_room(), post)
+
+    async def go():
+        first = asyncio.create_task(reply(_Msg("one", "a")))
+        await asyncio.sleep(0)
+        queued = asyncio.create_task(reply(_Msg("two", "a")))  # waits on a's lock
+        await asyncio.sleep(0)
+        room_a = reply.sessions["a"][0]
+        other = asyncio.create_task(reply(_Msg("hi", "b")))
+        await asyncio.sleep(0)
+        assert reply.sessions["a"][0] is room_a
+        gate.set()
+        await asyncio.gather(first, queued, other)
+        assert len(room_a.chat_history) > 2  # both of a's messages ran on one room
+
+    asyncio.run(go())
