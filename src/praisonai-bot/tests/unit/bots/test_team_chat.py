@@ -359,3 +359,21 @@ def test_team_app_under_an_alias_name_does_nothing(monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.app is None
+
+
+def test_mcp_clients_are_closed_and_one_failure_does_not_stop_the_rest():
+    from praisonai_bot.integration.team_chat import _close_mcp
+
+    closed = []
+
+    class Client:
+        def __init__(self, name, fail=False):
+            self.name, self.fail = name, fail
+
+        def shutdown(self):
+            if self.fail:
+                raise RuntimeError("boom")
+            closed.append(self.name)
+
+    _close_mcp([Client("a", fail=True), Client("b")])
+    assert closed == ["b"]

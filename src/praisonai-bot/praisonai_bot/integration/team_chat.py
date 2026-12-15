@@ -9,6 +9,7 @@ name. No channel tokens are needed: the room runs on its own, without Telegram.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
 import secrets
 from collections import OrderedDict
@@ -45,8 +46,9 @@ def load_team(config_path: str) -> Any:
     if not rooms_cfg:
         raise ValueError(f"{config_path} has no 'rooms:' section; add a team to chat with")
     # Only the agent and room builders are used, as `gateway start` calls
-    # them; nothing is started or bound. Passing a token keeps the gateway
-    # from generating one and saving it to ~/.praisonai/.env.
+    # them; no server is bound. MCP servers named in an agent's tools start
+    # as they do under `gateway start` and are closed when the process exits.
+    # Passing a token keeps the gateway from saving one to ~/.praisonai/.env.
     gw = WebSocketGateway(config=GatewayConfig(auth_token=secrets.token_hex(16)))
     gw._create_agents_from_config(
         cfg.get("agents") or {},
@@ -58,7 +60,17 @@ def load_team(config_path: str) -> Any:
     if len(rooms_cfg) > 1:
         logger.info("Team chat uses room %r; other rooms are ignored", first)
     gw._register_rooms_from_config({first: rooms_cfg[first]})
+    if gw._mcp_pool:
+        atexit.register(_close_mcp, list(gw._mcp_pool.values()))
     return gw._agents[f"room:{first}"]
+
+
+def _close_mcp(clients: list) -> None:
+    for client in clients:
+        try:
+            client.shutdown()
+        except Exception:  # exiting anyway; one bad client must not stop the rest
+            logger.debug("Failed to shut down an MCP client", exc_info=True)
 
 
 def display_name(member: str) -> str:
@@ -129,7 +141,9 @@ def build_app(config_path: str) -> Any:
     try:
         room = load_team(config_path)
     except (ImportError, OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
-        # Missing file, bad YAML or config, no rooms:: one line, no traceback.
+        # Missing file, bad YAML or config, no rooms:: one line, no traceback
+        # (the traceback is kept at debug level in case it is a real bug).
+        logger.debug("Team chat config failed to load", exc_info=True)
         raise SystemExit(f"Cannot open the team chat from {config_path}: {exc}") from None
     members = ", ".join(display_name(m) for m in room.config.roster)
     name = os.path.basename(config_path)
