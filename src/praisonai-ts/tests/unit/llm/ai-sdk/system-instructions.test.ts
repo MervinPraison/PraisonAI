@@ -11,9 +11,10 @@ import type { Message } from '../../../../src/llm/providers/types';
 type Call = { messages: AISDKMessage[]; system?: string; instructions?: string };
 const calls: Record<string, Call[]> = { generateText: [], streamText: [], generateObject: [] };
 let major = 7;
+let reportedVersion: string | null;
 
 jest.mock('../../../../src/llm/providers/ai-sdk/version', () => ({
-  getAISDKVersion: async () => `${major}.0.0`,
+  getAISDKVersion: async () => reportedVersion,
 }));
 
 function checkPrompt(opts: Call) {
@@ -75,6 +76,7 @@ describe('AISDKBackend sends system messages through the dedicated option', () =
   beforeEach(() => {
     jest.resetModules();
     major = 7;
+    reportedVersion = '7.0.0';
     for (const captured of Object.values(calls)) captured.length = 0;
   });
 
@@ -114,6 +116,7 @@ describe('AISDKBackend sends system messages through the dedicated option', () =
 
   it.each([4, 5, 6])('keeps positional system messages on v%i', async version => {
     major = version;
+    reportedVersion = `${version}.0.0`;
     await backend().generateText({
       messages: [
         { role: 'system', content: 'A' },
@@ -125,5 +128,14 @@ describe('AISDKBackend sends system messages through the dedicated option', () =
     expect(call.instructions).toBeUndefined();
     expect(call.messages.map(message => message.role)).toEqual(['system', 'user', 'system']);
     expect(call.messages[2].content).toBe('B');
+  });
+
+  it.each(['installed', null])('supports a bundle without version metadata (%s)', async version => {
+    reportedVersion = version;
+    await backend().generateText({ messages });
+    const [call] = calls.generateText;
+    expect(call.instructions).toBe('You are a helpful assistant.');
+    expect(call.system).toBe('You are a helpful assistant.');
+    expect(call.messages.map(message => message.role)).toEqual(['user', 'assistant', 'user']);
   });
 });

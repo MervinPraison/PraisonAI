@@ -14,7 +14,6 @@ For the optional Mistral AI SDK backend, tested pairings are `ai@6.0.347` with
 `@ai-sdk/mistral@3.0.85`, and `ai@7.1.5` with `@ai-sdk/mistral@4.0.99`.
 AI SDK 7 sends system messages as leading instructions, in their original order.
 
-
 ## Development Setup
 
 1. Clone the repository:

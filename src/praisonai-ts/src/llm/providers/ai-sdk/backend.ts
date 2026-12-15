@@ -60,7 +60,7 @@ async function getAIModule(): Promise<any> {
   return _aiModule;
 }
 
-let usesInstructions: Promise<boolean> | undefined;
+let promptMajor: Promise<number> | undefined;
 
 async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message[]): Promise<void> {
   const prompt = toAISDKPrompt(messages);
@@ -69,8 +69,9 @@ async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message
     return;
   }
 
-  usesInstructions ??= getAISDKVersion().then(version => Number.parseInt(version ?? '', 10) >= 7);
-  if (!(await usesInstructions)) {
+  promptMajor ??= getAISDKVersion().then(version => Number.parseInt(version ?? '', 10));
+  const major = await promptMajor;
+  if (major < 7) {
     // Older AI SDK versions support positional system messages.
     call.messages = prompt;
     return;
@@ -80,7 +81,13 @@ async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message
     message.role === 'system' && message.content ? [message.content] : []);
   call.messages = prompt.filter(message => message.role !== 'system');
   if (instructions.length > 0) {
-    call.instructions = instructions.join('\n\n');
+    const text = instructions.join('\n\n');
+    call.instructions = text;
+    if (Number.isNaN(major)) {
+      // A bundle can omit the peer's package.json. Both supported option
+      // names can be supplied together, and the SDK reads only the one it uses.
+      call.system = text;
+    }
   }
 }
 
