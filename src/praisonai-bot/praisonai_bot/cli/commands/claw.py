@@ -198,6 +198,16 @@ def claw(
         if problem:
             print(f"\033[91mERROR: Cannot open the team chat from {config}: {problem}\033[0m")
             sys.exit(1)
+        # The team chat spends model credit and has no sign-in, so keep it on
+        # this machine. The shared guard has no token to accept here: refuse.
+        from praisonaiagents.agent.launch_security import require_bind_token
+
+        try:
+            require_bind_token(host, None, server="The team chat",
+                               hint="It has no sign-in yet")
+        except ValueError as exc:
+            print(f"\033[91mERROR: {exc}\033[0m")
+            sys.exit(1)
         # Passed to the server process only; this process's env is untouched.
         env = {**os.environ, "PRAISONAI_TEAM_CONFIG": str(Path(config).resolve())}
         import praisonai_bot.claw

@@ -309,8 +309,8 @@ def launch(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", _FakePopen)
     ctx = typer.Context(typer.main.get_command(claw_mod.app))
 
-    def run(**kw):
-        claw_mod.claw(ctx, port=9001, host="127.0.0.1", reload=False, **kw)
+    def run(host="127.0.0.1", **kw):
+        claw_mod.claw(ctx, port=9001, host=host, reload=False, **kw)
         return calls
 
     run.calls = calls
@@ -523,3 +523,13 @@ def test_queued_messages_in_a_session_share_one_room(monkeypatch):
         assert len(room_a.chat_history) > 2  # both of a's messages ran on one room
 
     asyncio.run(go())
+
+
+def test_claw_config_refuses_a_non_loopback_bind(launch, tmp_path, capsys):
+    """The team chat has no sign-in, so a LAN bind stops before the server starts."""
+    cfg = tmp_path / "team.yaml"
+    cfg.write_text("rooms:\n  r: {lead: a, members: [a]}\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        launch(app_file=None, config=str(cfg), host="0.0.0.0")
+    assert launch.calls == []
+    assert "127.0.0.1" in capsys.readouterr().out
