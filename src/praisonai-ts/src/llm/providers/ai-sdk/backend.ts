@@ -62,7 +62,11 @@ async function getAIModule(): Promise<any> {
 
 let promptMajor: Promise<number> | undefined;
 
-async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message[]): Promise<void> {
+async function applyAISDKPrompt(
+  call: Record<string, unknown>,
+  messages: Message[],
+  ai: { defaultInstructionsMiddleware?: unknown }
+): Promise<void> {
   const prompt = toAISDKPrompt(messages);
   if (!prompt.some(message => message.role === 'system')) {
     call.messages = prompt;
@@ -71,7 +75,11 @@ async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message
 
   promptMajor ??= getAISDKVersion().then(version => Number.parseInt(version ?? '', 10));
   const major = await promptMajor;
-  if (major < 7) {
+  // Bundlers can hide package.json. The instructions middleware is a v7 API.
+  const usesInstructions = Number.isNaN(major)
+    ? typeof ai.defaultInstructionsMiddleware === 'function'
+    : major >= 7;
+  if (!usesInstructions) {
     // Older AI SDK versions support positional system messages.
     call.messages = prompt;
     return;
@@ -81,13 +89,7 @@ async function applyAISDKPrompt(call: Record<string, unknown>, messages: Message
     message.role === 'system' && message.content ? [message.content] : []);
   call.messages = prompt.filter(message => message.role !== 'system');
   if (instructions.length > 0) {
-    const text = instructions.join('\n\n');
-    call.instructions = text;
-    if (Number.isNaN(major)) {
-      // A bundle can omit the peer's package.json. Both supported option
-      // names can be supplied together, and the SDK reads only the one it uses.
-      call.system = text;
-    }
+    call.instructions = instructions.join('\n\n');
   }
 }
 
@@ -242,7 +244,7 @@ export class AISDKBackend implements LLMProvider {
       stopSequences: options.stop,
       maxRetries: this.config.maxRetries,
     };
-    await applyAISDKPrompt(callOptions, options.messages);
+    await applyAISDKPrompt(callOptions, options.messages, ai);
 
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
@@ -345,7 +347,7 @@ export class AISDKBackend implements LLMProvider {
       presencePenalty: options.presencePenalty,
       stopSequences: options.stop,
     };
-    await applyAISDKPrompt(callOptions, options.messages);
+    await applyAISDKPrompt(callOptions, options.messages, ai);
 
     if (tools && Object.keys(tools).length > 0) {
       callOptions.tools = tools;
@@ -463,7 +465,7 @@ export class AISDKBackend implements LLMProvider {
       temperature: options.temperature,
       maxRetries: options.maxRetries ?? this.config.maxRetries,
     };
-    await applyAISDKPrompt(callOptions, options.messages);
+    await applyAISDKPrompt(callOptions, options.messages, ai);
 
     applyModelCompatCallOptions(callOptions, this.modelId);
     

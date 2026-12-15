@@ -26,6 +26,7 @@ function checkPrompt(opts: Call) {
 }
 
 jest.mock('ai', () => ({
+  ...(major === 7 && { defaultInstructionsMiddleware: jest.fn() }),
   generateText: jest.fn(async (opts: Call) => {
     checkPrompt(opts);
     calls.generateText.push(opts);
@@ -130,12 +131,25 @@ describe('AISDKBackend sends system messages through the dedicated option', () =
     expect(call.messages[2].content).toBe('B');
   });
 
-  it.each(['installed', null])('supports a bundle without version metadata (%s)', async version => {
+  it.each(['installed', null])('detects a bundled v7 SDK without metadata (%s)', async version => {
     reportedVersion = version;
     await backend().generateText({ messages });
+    expectPrompt(calls.generateText[0]);
+  });
+
+  it('keeps positional system messages on bundled v6 without metadata', async () => {
+    major = 6;
+    reportedVersion = 'installed';
+    await backend().generateText({
+      messages: [
+        { role: 'system', content: 'A' },
+        { role: 'user', content: 'u' },
+        { role: 'system', content: 'B' },
+      ],
+    });
     const [call] = calls.generateText;
-    expect(call.instructions).toBe('You are a helpful assistant.');
-    expect(call.system).toBe('You are a helpful assistant.');
-    expect(call.messages.map(message => message.role)).toEqual(['user', 'assistant', 'user']);
+    expect(call.instructions).toBeUndefined();
+    expect(call.messages.map(message => message.role)).toEqual(['system', 'user', 'system']);
+    expect(call.messages[2].content).toBe('B');
   });
 });
