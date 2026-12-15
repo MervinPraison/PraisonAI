@@ -99,7 +99,7 @@ class RateLimiter:
 
         # Token-based limiting
         if self.tokens_per_minute is not None:
-            token_burst = max(self.burst, self.tokens_per_minute // 60)
+            token_burst = self._token_capacity
             self._api_tokens = float(token_burst)
         else:
             self._api_tokens = float('inf')
@@ -157,13 +157,18 @@ class RateLimiter:
         self._tokens = min(self.burst, self._tokens + elapsed * self._rate)
         self._last_update = now
 
+    @property
+    def _token_capacity(self) -> int:
+        """Maximum number of API tokens the bucket can hold."""
+        return max(self.burst, (self.tokens_per_minute or 0) // 60, 1)
+
     def _refill_api_tokens(self) -> None:
         """Refill API tokens based on elapsed time."""
         if self.tokens_per_minute is None:
             return
         now = self._get_time()
         elapsed = now - self._api_tokens_last_update
-        token_burst = max(self.burst, self.tokens_per_minute // 60)
+        token_burst = self._token_capacity
         self._api_tokens = min(token_burst, self._api_tokens + elapsed * self._token_rate)
         self._api_tokens_last_update = now
 
@@ -223,31 +228,35 @@ class RateLimiter:
             logger.debug(f"Rate limit: waiting {wait:.2f}s before next request")
             self._sleep(wait)
 
+    def _take_token_chunk(self, remaining: int) -> tuple[int, float]:
+        """Consume at most one burst, or return how long it needs to refill."""
+        with self._sync_api_tokens_lock:
+            self._refill_api_tokens()
+            chunk = min(remaining, self._token_capacity)
+            wait = self._wait_time_for_tokens(chunk)
+            if wait > 0:
+                return 0, wait
+            self._api_tokens -= chunk
+            return chunk, 0.0
+
     def acquire_tokens(self, num_tokens: int) -> None:
         """Acquire API tokens, blocking if necessary.
 
         Args:
             num_tokens: Number of API tokens to acquire
 
-        Note:
-            If num_tokens exceeds the burst capacity, this will wait until
-            enough tokens accumulate. For very large requests, consider
-            splitting into smaller chunks or increasing tokens_per_minute.
+        Requests larger than the bucket consume successive bursts and wait
+        for the remaining tokens to refill.
         """
         if self.tokens_per_minute is None:
             return
 
-        while True:
-            with self._sync_api_tokens_lock:
-                self._refill_api_tokens()
-                if self._api_tokens >= num_tokens:
-                    self._api_tokens -= num_tokens
-                    return
-                wait = self._wait_time_for_tokens(num_tokens)
-            # Do NOT cap internal wait time - this ensures correct rate limiting
-            # The wait time is calculated based on token refill rate and must be honored
-            logger.debug(f"Token limit: waiting {wait:.2f}s for {num_tokens} tokens")
-            self._sleep(wait)
+        while num_tokens > 0:
+            taken, wait = self._take_token_chunk(num_tokens)
+            num_tokens -= taken
+            if wait > 0:
+                logger.debug(f"Token limit: waiting {wait:.2f}s for {num_tokens} tokens")
+                self._sleep(wait)
 
     async def acquire_async(self) -> None:
         """Acquire a request token asynchronously, waiting if necessary.
@@ -270,24 +279,18 @@ class RateLimiter:
         Args:
             num_tokens: Number of API tokens to acquire
 
-        Note:
-            If num_tokens exceeds the burst capacity, this will wait until
-            enough tokens accumulate. For very large requests, consider
-            splitting into smaller chunks or increasing tokens_per_minute.
+        Requests larger than the bucket consume successive bursts and wait
+        for the remaining tokens to refill.
         """
         if self.tokens_per_minute is None:
             return
 
-        while True:
-            with self._sync_api_tokens_lock:
-                self._refill_api_tokens()
-                if self._api_tokens >= num_tokens:
-                    self._api_tokens -= num_tokens
-                    return
-                wait = self._wait_time_for_tokens(num_tokens)
-            # Do NOT cap internal wait time - this ensures correct rate limiting
-            logger.debug(f"Token limit: waiting {wait:.2f}s for {num_tokens} tokens")
-            await self._async_sleep(wait)
+        while num_tokens > 0:
+            taken, wait = self._take_token_chunk(num_tokens)
+            num_tokens -= taken
+            if wait > 0:
+                logger.debug(f"Token limit: waiting {wait:.2f}s for {num_tokens} tokens")
+                await self._async_sleep(wait)
 
     def try_acquire(self) -> bool:
         """Try to acquire a token without blocking.
@@ -313,7 +316,7 @@ class RateLimiter:
             self._last_update = self._get_time()
         with self._sync_api_tokens_lock:
             if self.tokens_per_minute is not None:
-                token_burst = max(self.burst, self.tokens_per_minute // 60)
+                token_burst = self._token_capacity
                 self._api_tokens = float(token_burst)
             self._api_tokens_last_update = self._get_time()
 

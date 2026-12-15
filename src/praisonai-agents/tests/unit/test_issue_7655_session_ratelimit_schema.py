@@ -96,6 +96,25 @@ def test_tokens_per_minute_delays_after_recorded_usage():
     assert sum(clock.slept) == pytest.approx(120.0)
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_token_acquire_larger_than_burst_waits_for_full_amount(asynchronous):
+    class BoundedClock(_Clock):
+        def _sleep(self, seconds):
+            assert len(self.slept) < 3, "The same request never reached bucket capacity"
+            super()._sleep(seconds)
+
+    limiter = RateLimiter(tokens_per_minute=60, burst=2)
+    clock = BoundedClock()
+    clock.install(limiter)
+    if asynchronous:
+        asyncio.run(limiter.acquire_tokens_async(5))
+    else:
+        limiter.acquire_tokens(5)
+
+    assert clock.now == pytest.approx(3.0)
+    assert limiter.available_api_tokens == pytest.approx(0.0)
+
+
 def test_agent_usage_is_debited_from_token_limiter(clean):
     lim = RateLimiter(tokens_per_minute=60)
     agent = Agent(name="a", instructions="x",
