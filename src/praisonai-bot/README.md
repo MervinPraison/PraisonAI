@@ -37,7 +37,7 @@ delivery router, which splits long messages and respects rate limits. A turn
 that cannot be fully posted (no voice, a channel that is not running, or a
 failed send) goes into the primary reply, together with every later turn so
 the group sees them in order. Parts of a turn that were already accepted are
-not sent again. Other paths, such as scheduled runs and `/retry`, get the
+not sent again (a send cut off by the timeout may still repeat once). Other paths, such as scheduled runs and `/retry`, get the
 combined reply as before.
 
 Cap each member with the SDK's own limits on its agent: `max_budget` (USD,

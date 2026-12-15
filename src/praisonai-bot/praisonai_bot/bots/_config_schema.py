@@ -1731,7 +1731,10 @@ class GatewayConfigSchema(BaseModel):
         # A room voice must name a declared channel, or its turns would
         # silently fall back into the combined reply. Case-insensitive, like
         # the runtime lookup (``_resolve_channel_bot``).
-        declared = {str(c).lower() for c in (self.channels or {})}
+        declared = {
+            str(c).lower(): str(getattr(cfg, "platform", "") or c).lower()
+            for c, cfg in (self.channels or {}).items()
+        }
         for room_name, data in (self.rooms or {}).items():
             for member, channel in ((data or {}).get("voices") or {}).items():
                 if str(channel).lower() not in declared:
@@ -1739,6 +1742,11 @@ class GatewayConfigSchema(BaseModel):
                     raise ValueError(
                         f"rooms.{room_name}.voices.{member} -> unknown channel "
                         f"'{channel}'; valid channels: {valid}"
+                    )
+                if declared[str(channel).lower()] != "telegram":
+                    raise ValueError(
+                        f"rooms.{room_name}.voices.{member} -> channel '{channel}' "
+                        "is not a Telegram channel; voices post only in Telegram groups"
                     )
 
 

@@ -263,6 +263,13 @@ def test_schema_checks_voice_channels():
         validate_gateway_config({**base, "rooms": {"t": {"agents": ["a"], "voices": {"b": "tg_b"}}}})
     # Same case-insensitive match as the runtime lookup.
     validate_gateway_config({**base, "rooms": {"t": {"agents": ["a", "b"], "voices": {"a": "TG_A"}}}})
+    # A voice must be a Telegram channel; anything else fails at load.
+    with pytest.raises(Exception, match="not a Telegram channel"):
+        validate_gateway_config({
+            **base,
+            "channels": {**base["channels"], "dc": {"platform": "discord", "token": "z"}},
+            "rooms": {"t": {"agents": ["a", "b"], "voices": {"a": "dc"}}},
+        })
     # A voice with no channels declared at all is still caught.
     with pytest.raises(Exception, match="channel"):
         validate_gateway_config({"agents": {"a": {}}, "rooms": {"t": {"agents": ["a"], "voices": {"a": "tg_a"}}}})
