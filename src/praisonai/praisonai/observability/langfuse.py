@@ -349,8 +349,11 @@ _active_run_key_var: contextvars.ContextVar[Optional[str]] = contextvars.Context
 _permanent_install_var: contextvars.ContextVar[tuple["_PermanentInstall", ...]] = contextvars.ContextVar(
     "praisonai_langfuse_permanent", default=()
 )
-_shared_install_var: contextvars.ContextVar[Optional["_SharedLangfuseInstall"]] = contextvars.ContextVar(
-    "praisonai_langfuse_shared_install", default=None
+_shared_install_var: contextvars.ContextVar[tuple["_SharedLangfuseInstall", ...]] = contextvars.ContextVar(
+    "praisonai_langfuse_shared_install", default=()
+)
+_pending_shared_resets_var: contextvars.ContextVar[tuple["_SharedLangfuseInstall", ...]] = contextvars.ContextVar(
+    "praisonai_langfuse_pending_shared_resets", default=()
 )
 _fanout_attachments: Dict[int, Any] = {}
 
@@ -513,29 +516,81 @@ def _purge_dead_fanout_attachments_locked() -> None:
         _fanout_attachments.pop(key, None)
 
 
-def _release_shared_install(install_id: str, emitter: Any, reset_emitter: Any) -> None:
-    token = None
-    reset = reset_emitter
-    with _observability_lock:
-        install = _shared_install_var.get()
-        if install is not None and install.emitter is emitter:
-            remaining = install.active_ids - {install_id}
-            if remaining:
-                _shared_install_var.set(
-                    _SharedLangfuseInstall(install.emitter, install.token, install.reset_emitter, remaining)
-                )
-                return
-            _shared_install_var.set(None)
-            token = install.token
-            reset = install.reset_emitter or reset_emitter
-    if token is None:
-        return
-    if _find_permanent_install(emitter) is not None:
-        return
+def _current_context_emitter() -> Any:
     try:
-        reset(token)
+        from praisonaiagents.trace.context_events import get_context_emitter
+
+        return get_context_emitter()
+    except Exception:  # noqa: BLE001 -- older core without the accessor
+        return None
+
+
+def _reset_shared_install_token(install: _SharedLangfuseInstall) -> Any:
+    """Reset one shared-install token and return the current context emitter."""
+    try:
+        install.reset_emitter(install.token)
     except (LookupError, ValueError):
         logger.debug("Context emitter token belongs to another context", exc_info=True)
+    return _current_context_emitter()
+
+
+def _resolve_pending_shared_resets(current_emitter: Any) -> Any:
+    """Apply deferred shared-install token resets once their scope is current."""
+    active_records = _shared_install_var.get()
+    while True:
+        pending = list(_pending_shared_resets_var.get())
+        match_index = None
+        for index in range(len(pending) - 1, -1, -1):
+            record = pending[index]
+            if record.emitter is not current_emitter:
+                continue
+            if any(active.emitter is record.emitter for active in active_records):
+                continue
+            match_index = index
+            break
+        if match_index is None:
+            return current_emitter
+        record = pending.pop(match_index)
+        _pending_shared_resets_var.set(tuple(pending))
+        if _find_permanent_install(record.emitter) is not None:
+            return current_emitter
+        current_emitter = _reset_shared_install_token(record)
+        active_records = _shared_install_var.get()
+
+
+def _release_shared_install(install_id: str, emitter: Any, reset_emitter: Any) -> None:
+    with _observability_lock:
+        records = list(_shared_install_var.get())
+        found_index = None
+        for index in range(len(records) - 1, -1, -1):
+            if install_id in records[index].active_ids:
+                found_index = index
+                break
+        if found_index is None:
+            return
+        install = records[found_index]
+        remaining = install.active_ids - {install_id}
+        if remaining:
+            records[found_index] = _SharedLangfuseInstall(
+                install.emitter, install.token, install.reset_emitter, remaining
+            )
+            _shared_install_var.set(tuple(records))
+            return
+        del records[found_index]
+        _shared_install_var.set(tuple(records))
+        is_top_record = found_index == len(records)
+
+    current_emitter = _current_context_emitter()
+    if not is_top_record or current_emitter is not install.emitter:
+        # A newer scope (recorder, or another shared install) is on top of the
+        # context-var stack; resetting this token now would overwrite it.
+        pending = _pending_shared_resets_var.get()
+        _pending_shared_resets_var.set(pending + (install,))
+        return
+    if _find_permanent_install(install.emitter) is not None:
+        return
+    current_emitter = _reset_shared_install_token(install)
+    _resolve_pending_shared_resets(current_emitter)
 
 
 class ContextEmitterActivation:
@@ -704,6 +759,7 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
     except Exception:  # noqa: BLE001 -- missing accessor on older cores
         current = None
 
+    current = _resolve_pending_shared_resets(current)
     _cleanup_stale_permanent_install()
     with _observability_lock:
         _purge_dead_fanout_attachments_locked()
@@ -739,17 +795,19 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
         if run_scoped:
             install_id = uuid.uuid4().hex
             with _observability_lock:
-                install = _shared_install_var.get()
-                if install is not None and install.emitter is langfuse_emitter:
-                    _shared_install_var.set(
-                        _SharedLangfuseInstall(
+                records = list(_shared_install_var.get())
+                for index in range(len(records) - 1, -1, -1):
+                    install = records[index]
+                    if install.emitter is langfuse_emitter:
+                        records[index] = _SharedLangfuseInstall(
                             install.emitter,
                             install.token,
                             install.reset_emitter,
                             install.active_ids | {install_id},
                         )
-                    )
-                    shared_install_id = install_id
+                        _shared_install_var.set(tuple(records))
+                        shared_install_id = install_id
+                        break
         return _make_activation(
             langfuse_emitter,
             shared_install_id=shared_install_id,
@@ -760,7 +818,8 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
         if run_scoped:
             token = set_context_emitter(langfuse_emitter)
             install_id = uuid.uuid4().hex
-            _shared_install_var.set(
+            records = list(_shared_install_var.get())
+            records.append(
                 _SharedLangfuseInstall(
                     langfuse_emitter,
                     token,
@@ -768,6 +827,7 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
                     frozenset({install_id}),
                 )
             )
+            _shared_install_var.set(tuple(records))
             return _make_activation(
                 langfuse_emitter,
                 reset_emitter=reset_context_emitter,
@@ -869,7 +929,8 @@ def reset_langfuse_observability_for_tests() -> None:
         _fanout_attachments.clear()
     _active_run_key_var.set(None)
     _permanent_install_var.set(())
-    _shared_install_var.set(None)
+    _shared_install_var.set(())
+    _pending_shared_resets_var.set(())
 
 
 class _ContextToActionBridge:

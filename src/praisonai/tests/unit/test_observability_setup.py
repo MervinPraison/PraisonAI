@@ -316,6 +316,78 @@ def test_nested_permanent_install_preserves_outer_langfuse_marker(monkeypatch, t
     assert get_context_emitter().enabled
 
 
+def test_finalize_inside_record_keeps_recorder_emitter(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    monkeypatch.setenv("PRAISONAI_TRACES_DIR", str(tmp_path))
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonai.replay import record
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    token = hooks._run_stack.set(None)
+    try:
+        run_a = hooks.init_observability("a")
+        run_b = hooks.init_observability("b")
+        hooks.finalize_observability("a", run=run_a)
+
+        with record(run_id="run-finalize-inside") as rec:
+            hooks.finalize_observability("b", run=run_b)
+            # The recorder emitter installed by record() must remain active
+            # after the last shared Langfuse run finalizes mid-recording.
+            assert get_context_emitter() is rec.emitter
+            rec.emitter.agent_start("DuringRecord")
+
+        events = [
+            json.loads(line)
+            for line in rec.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(
+            event["event_type"] == "agent_start" and event.get("agent_name") == "DuringRecord"
+            for event in events
+        )
+
+        # The deferred token reset is applied when the outer scope's emitter is
+        # current again on the next activation.
+        with hooks.observability_session("later"):
+            pass
+        assert not get_context_emitter().enabled
+    finally:
+        hooks._run_stack.reset(token)
+
+
+def test_nested_disabled_scope_preserves_shared_install_records(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import (
+        ContextNoOpSink,
+        ContextTraceEmitter,
+        get_context_emitter,
+        reset_context_emitter,
+        set_context_emitter,
+    )
+
+    base = get_context_emitter()
+    activation_a = langfuse_obs.activate_context_emitter()
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+
+    other = ContextTraceEmitter(sink=ContextNoOpSink(), enabled=False)
+    token_other = set_context_emitter(other)
+    activation_b = langfuse_obs.activate_context_emitter()
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+
+    activation_b.restore()
+    assert get_context_emitter() is other
+
+    # Unwind the temporary disabled scope and confirm A's own reset token is
+    # still intact instead of having been overwritten by B's shared record.
+    reset_context_emitter(token_other)
+    assert get_context_emitter() is langfuse_obs.get_context_emitter()
+    activation_a.restore()
+    assert get_context_emitter() is base
+
+
 def test_successive_record_permanent_installs_release_previous_emitter(monkeypatch, tmp_path):
     import gc
     import weakref
