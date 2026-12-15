@@ -319,6 +319,10 @@ def get_output_reserve(model: str) -> int:
     Returns:
         Output reserve in tokens
     """
+    return _fit_reserve_to_window(model, _raw_output_reserve(model))
+
+
+def _raw_output_reserve(model: str) -> int:
     # Prefer data-driven lookup via litellm (output reserve = max_output_tokens)
     info = _litellm_model_info(model)
     if info:
@@ -333,6 +337,20 @@ def get_output_reserve(model: str) -> int:
             return reserve
     
     return OUTPUT_RESERVES["default"]
+
+
+def _fit_reserve_to_window(model: str, reserve: int) -> int:
+    """Keep room for input when the reserve would take the whole window.
+
+    litellm lists several local models (``ollama/llama3``, ``ollama/mistral``)
+    with ``max_output_tokens`` equal to the context window, and a probed local
+    window can be smaller than the listed output limit. Reserving all of it
+    leaves zero usable tokens, so every turn looks 100% full and is compacted.
+    """
+    limit = get_model_limit(model)
+    if reserve >= limit:
+        return max(limit // 4, 1)
+    return reserve
 
 
 class ContextBudgeter:

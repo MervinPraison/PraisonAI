@@ -7731,11 +7731,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             model_name = self.llm if isinstance(self.llm, str) else DEFAULT_MODEL
             limit = get_model_limit(model_name)
             reserve = get_output_reserve(model_name)
-            # litellm lists many local models (``ollama/llama3``, ``ollama/mistral``)
-            # with ``max_output_tokens`` equal to the whole window. Subtracting
-            # that leaves nothing, and a trigger of 1 token compacts every turn.
-            # Keep at least a quarter of the window before compacting.
-            return max(int(limit * 0.8) - reserve, limit // 4, 1)
+            return max(1, int(limit * 0.8) - reserve)
         except Exception:
             return 8000
 
