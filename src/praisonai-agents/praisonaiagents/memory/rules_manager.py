@@ -506,9 +506,14 @@ class RulesManager:
         # the base priority. Stable insertion order breaks deep-path ties.
         workspace = self.workspace_path.resolve()
         project_chain = [workspace]
-        if git_root and workspace.is_relative_to(git_root):
-            while project_chain[-1] != git_root:
-                project_chain.append(project_chain[-1].parent)
+        if git_root and git_root != workspace:
+            if workspace.is_relative_to(git_root):
+                while project_chain[-1] != git_root:
+                    project_chain.append(project_chain[-1].parent)
+            else:
+                # An explicitly selected Git worktree can live elsewhere.
+                # Preserve its root instructions without walking unrelated paths.
+                project_chain.append(git_root)
         seen_instruction_files = set()
         for depth, directory in enumerate(project_chain):
             offset = (depth * 100) // max(1, len(project_chain) - 1)

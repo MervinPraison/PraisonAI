@@ -109,6 +109,20 @@ def test_shared_instruction_file_is_rendered_once(repo, tmp_path):
     assert context.index("ROOT_MARK") < context.index("MIDDLE_MARK")
 
 
+def test_git_override_keeps_selected_root_instructions(repo, tmp_path, monkeypatch):
+    workspace = tmp_path / "outside" / "worktree"
+    workspace.mkdir(parents=True)
+    (workspace / "AGENTS.md").write_text("WORKSPACE_MARK", encoding="utf-8")
+    (workspace.parent / "AGENTS.md").write_text("UNRELATED_MARK", encoding="utf-8")
+    monkeypatch.setattr(RulesManager, "_find_git_root", lambda self: repo)
+
+    context = _manager(workspace, tmp_path).build_rules_context()
+
+    assert "ROOT_MARK" in context
+    assert "WORKSPACE_MARK" in context
+    assert "UNRELATED_MARK" not in context
+
+
 def test_agent_char_budget_unchanged(repo, monkeypatch):
     monkeypatch.chdir(repo / "packages" / "leaf")
     agent = Agent(instructions="t", model="gpt-4o-mini", rules=RulesConfig(char_budget=60))
