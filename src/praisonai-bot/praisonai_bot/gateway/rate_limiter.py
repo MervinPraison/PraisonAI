@@ -82,8 +82,13 @@ class AuthRateLimiter:
         now = time.time()
 
         with self._lock:
-            # Auto-prune if memory grows too large
-            if len(self._buckets) + len(self._lockouts) > self._max_keys:
+            # Auto-prune once the map reaches capacity. Pruning at exactly
+            # ``max_keys`` (not only above it) matters: new-key admission is
+            # refused at that size, so waiting for a strictly larger map would
+            # leave expired entries behind forever and keep rejecting fresh
+            # clients after their windows already elapsed. Active lockouts are
+            # preserved by ``_prune_locked``.
+            if len(self._buckets) + len(self._lockouts) >= self._max_keys:
                 self._prune_locked(now)
 
             # Check lockout first

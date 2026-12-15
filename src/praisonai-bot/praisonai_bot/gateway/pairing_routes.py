@@ -9,6 +9,7 @@ Provides REST endpoints for approving pairing requests:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from typing import Any, Dict, List
@@ -42,10 +43,16 @@ def create_pairing_routes(
 
     def _check_scope(request):
         return scope_checker(request) if scope_checker is not None else None
+
+    async def _check_auth(request):
+        result = auth_checker(request)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
     
     async def pending(request):
         """GET /api/pairing/pending — list pending pairing requests."""
-        auth_err = auth_checker(request)
+        auth_err = await _check_auth(request)
         if auth_err:
             return auth_err
 
@@ -66,7 +73,7 @@ def create_pairing_routes(
         
         Body: {"channel": "telegram", "code": "ABCD1234"}
         """
-        auth_err = auth_checker(request)
+        auth_err = await _check_auth(request)
         if auth_err:
             return auth_err
 
@@ -121,7 +128,7 @@ def create_pairing_routes(
         
         Body: {"channel": "telegram", "user_id": "12345"}
         """
-        auth_err = auth_checker(request)
+        auth_err = await _check_auth(request)
         if auth_err:
             return auth_err
 

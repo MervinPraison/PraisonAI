@@ -177,3 +177,14 @@ class TestWebSocketIntegration:
         # Verify lockout is in effect
         retry_time = limiter.time_until_allowed("ws_upgrade", client_ip)
         assert retry_time > 0
+
+def test_capacity_prunes_expired_entries_before_rejecting_new_key():
+    import time
+
+    limiter = AuthRateLimiter(
+        max_attempts=1, window_seconds=0.05, lockout_seconds=10.0, max_keys=2
+    )
+    assert limiter.allow("auth", "first")
+    assert limiter.allow("auth", "second")
+    time.sleep(0.06)
+    assert limiter.allow("auth", "third")

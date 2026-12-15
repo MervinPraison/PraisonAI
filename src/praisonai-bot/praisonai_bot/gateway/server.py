@@ -1736,7 +1736,7 @@ class WebSocketGateway:
             data = self.health()
             # A probe needs only the status; channel names, supervision state
             # and counters are for an authenticated operator.
-            if _check_auth(request) is not None:
+            if (await _check_auth(request)) is not None:
                 data = {"status": data.get("status")}
             return JSONResponse(data)
         
@@ -1805,7 +1805,7 @@ class WebSocketGateway:
             (e.g. ``/info``) so channel names and message-flow volumes are not
             exposed to unauthenticated clients on externally bound gateways.
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             self._refresh_metric_gauges()
@@ -1817,8 +1817,12 @@ class WebSocketGateway:
                 media_type="text/plain; version=0.0.4; charset=utf-8",
             )
         
-        def _check_auth(request) -> Optional[JSONResponse]:
+        async def _check_auth(request) -> Optional[JSONResponse]:
             """Validate auth token if configured. Returns error response or None.
+
+            Redis-backed operator attempt accounting is offloaded with
+            ``asyncio.to_thread`` so a slow Redis server cannot stall the
+            serving event loop while other gateway tasks are pending.
 
             Accepts either:
               - ``Authorization: Bearer <token>`` header (preferred for APIs)
@@ -1886,7 +1890,9 @@ class WebSocketGateway:
             # token at all is answered 401 and must not spend the client's
             # guess budget, nor turn into a 429 on a later unauthenticated
             # call from the same address.
-            if not _operator_rate.allow("operator_token", client_ip):
+            if not await asyncio.to_thread(
+                _operator_rate.allow, "operator_token", client_ip
+            ):
                 return JSONResponse(
                     {"error": "Too many authentication attempts"},
                     status_code=429,
@@ -1896,7 +1902,9 @@ class WebSocketGateway:
                     {"error": "Invalid authentication token"},
                     status_code=403,
                 )
-            _operator_rate.reset("operator_token", client_ip)
+            await asyncio.to_thread(
+                _operator_rate.reset, "operator_token", client_ip
+            )
             return None
 
         def _extract_request_token(request) -> Optional[str]:
@@ -1954,7 +1962,7 @@ class WebSocketGateway:
             handler cannot forget a check (``test_route_auth_guard.py``).
             """
             async def _guarded(request):
-                err = _check_auth(request) or (scope and _require_scope(request, scope))
+                err = (await _check_auth(request)) or (scope and _require_scope(request, scope))
                 return err or await handler(request)
             return _guarded
 
@@ -2073,7 +2081,7 @@ class WebSocketGateway:
             return f"operator:{subject}"
 
         async def info(request):
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             api_cfg = getattr(self.config, "api", None)
@@ -2382,7 +2390,7 @@ class WebSocketGateway:
 
         async def approval_pending(request):
             """GET /api/approval/pending — list pending approval requests."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.APPROVALS)
@@ -2411,7 +2419,7 @@ class WebSocketGateway:
             Body: {"request_id": "...", "approved": true/false,
                    "reason": "...", "allow_always": false}
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.APPROVALS)
@@ -2472,7 +2480,7 @@ class WebSocketGateway:
             agent (legacy behaviour); when provided the grant is scoped to that
             agent only. Grants are durable and survive gateway restarts.
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
 
@@ -2640,7 +2648,7 @@ class WebSocketGateway:
         # Channel control endpoints
         async def pause_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/pause — pause a channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2655,7 +2663,7 @@ class WebSocketGateway:
         
         async def resume_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/resume — resume a paused channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2670,7 +2678,7 @@ class WebSocketGateway:
         
         async def reconnect_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/reconnect — reconnect a channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2693,7 +2701,7 @@ class WebSocketGateway:
             await self.wake()
             return JSONResponse({"status": "awake", "was_dormant": was_dormant})
 
-        def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
+        async def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
             """Authenticate an inbound hook request.
 
             Prefers a hook-specific ``auth`` secret when configured; otherwise
@@ -2705,7 +2713,7 @@ class WebSocketGateway:
             """
             secret = getattr(hook, "auth", None)
             if not secret:
-                return _check_auth(request)
+                return await _check_auth(request)
             auth_header = request.headers.get("authorization", "")
             token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
             if not token:
@@ -2740,7 +2748,7 @@ class WebSocketGateway:
             signed = callable(verify) and bool(getattr(hook, "secret", None))
             signature_only = signed and getattr(hook, "signature_only", False) is True
             if not signature_only or getattr(hook, "auth", None):
-                auth_err = _check_hook_auth(request, hook)
+                auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
                     return auth_err
             elif not request.headers.get(getattr(hook, "signature_header", None) or ""):
@@ -8902,33 +8910,60 @@ class WebSocketGateway:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Failed to load declarative schedules: %s", e)
 
-    def _channel_session_managers(self, channel: str | None = None) -> list[Any]:
-        """Return the live ``BotSessionManager`` behind each channel bot.
+    def _channel_session_entries(self, channel: str | None = None) -> list[tuple[Any, str]]:
+        """Return ``(BotSessionManager, account)`` for each matching channel bot.
 
         Channel adapters expose the manager as ``_session`` or
         ``_session_mgr``, sometimes behind the ``Bot`` wrapper's ``_adapter``.
         Same discovery as ``_seed_continuable_session`` so activity reads and
-        delivery seeding stay aligned.
+        delivery seeding stay aligned. The account is the one ``chat()`` uses
+        when building a per-chat storage key.
         """
-        managers: list[Any] = []
+        entries: list[tuple[Any, str]] = []
         seen: set[int] = set()
         for bot in self._channel_bots.values():
             for holder in (bot, getattr(bot, "_adapter", None)):
                 if holder is None:
                     continue
+                account = (
+                    getattr(getattr(holder, "config", None), "account", None)
+                    or "default"
+                )
                 for attr in ("_session", "_session_mgr"):
                     manager = getattr(holder, attr, None)
                     if manager is None or id(manager) in seen:
                         continue
-                    if channel and getattr(manager, "_platform", None) != channel:
+                    manager_platform = getattr(manager, "_platform", None)
+                    if (
+                        channel
+                        and str(manager_platform or "").lower()
+                        != str(channel).lower()
+                    ):
                         continue
                     seen.add(id(manager))
-                    managers.append(manager)
-        return managers
+                    entries.append((manager, str(account)))
+        return entries
+
+    def _channel_session_managers(self, channel: str | None = None) -> list[Any]:
+        """Return the live ``BotSessionManager`` behind each channel bot."""
+        return [manager for manager, _account in self._channel_session_entries(channel)]
 
     @staticmethod
-    def _session_activity_keys(manager: Any, session_id: str) -> set[str]:
-        """Candidate storage keys for a configured delivery session id."""
+    def _session_activity_keys(
+        manager: Any,
+        session_id: str,
+        *,
+        chat_id: str | None = None,
+        thread_id: str | None = None,
+        account: str = "",
+    ) -> set[str]:
+        """Candidate storage keys for a configured delivery session id.
+
+        A native ``per_chat`` group turn writes its in-flight/activity state
+        under the resolved key ``{platform}:acct:{account}:chat:{chat_id}:{thread}``.
+        The delivery may carry that group id in ``channel_id`` (or directly as
+        ``session_id``), so include both the user-keyed and per-chat keys.
+        """
         keys = {session_id}
         storage_key = getattr(manager, "_storage_key", None)
         if callable(storage_key):
@@ -8938,9 +8973,36 @@ class WebSocketGateway:
                 logger.debug(
                     "Session key resolution failed for %r: %s", session_id, e,
                 )
+            chat_candidates: set[str] = set()
+            if chat_id:
+                chat_candidates.add(str(chat_id))
+            # A delivery may name the group id directly as session_id.
+            if session_id:
+                chat_candidates.add(str(session_id))
+            for candidate_chat in chat_candidates:
+                try:
+                    keys.add(
+                        storage_key(
+                            session_id,
+                            account=account or "",
+                            chat_id=candidate_chat,
+                            thread_id=str(thread_id or ""),
+                        )
+                    )
+                except Exception as e:  # noqa: BLE001 - best-effort key lookup
+                    logger.debug(
+                        "Per-chat session key resolution failed for %r: %s",
+                        candidate_chat, e,
+                    )
         return keys
 
-    def is_session_busy(self, session_id: str, channel: str | None = None) -> bool:
+    def is_session_busy(
+        self,
+        session_id: str,
+        channel: str | None = None,
+        chat_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> bool:
         """Report queued, admitted or running work for a scheduled delivery.
 
         Covers both the WebSocket gateway's own sessions and the native
@@ -8952,8 +9014,11 @@ class WebSocketGateway:
             session._is_executing or session._inflight_unstarted or not session._inbox.empty()
         )):
             return True
-        for manager in self._channel_session_managers(channel):
-            keys = self._session_activity_keys(manager, session_id)
+        for manager, account in self._channel_session_entries(channel):
+            keys = self._session_activity_keys(
+                manager, session_id,
+                chat_id=chat_id, thread_id=thread_id, account=account,
+            )
             probe = getattr(manager, "is_session_busy", None)
             if callable(probe):
                 if any(probe(key) for key in keys):
@@ -8965,7 +9030,13 @@ class WebSocketGateway:
                 return True
         return False
 
-    def seconds_since_activity(self, session_id: str, channel: str | None = None) -> float | None:
+    def seconds_since_activity(
+        self,
+        session_id: str,
+        channel: str | None = None,
+        chat_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> float | None:
         """Return seconds since the target's last conversation activity."""
         gaps: list[float] = []
         session = self._sessions.get(session_id)
@@ -8976,11 +9047,15 @@ class WebSocketGateway:
             messages = session.get_messages(limit=1)
             last_message = messages[0].timestamp if messages else session.created_at
             gaps.append(max(0.0, time.time() - last_message))
-        for manager in self._channel_session_managers(channel):
+        for manager, account in self._channel_session_entries(channel):
             probe = getattr(manager, "seconds_since_activity", None)
             if not callable(probe):
                 continue
-            for key in self._session_activity_keys(manager, session_id):
+            keys = self._session_activity_keys(
+                manager, session_id,
+                chat_id=chat_id, thread_id=thread_id, account=account,
+            )
+            for key in keys:
                 gap = probe(key)
                 if isinstance(gap, (int, float)):
                     gaps.append(float(gap))

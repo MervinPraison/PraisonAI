@@ -258,22 +258,55 @@ def past_until(job: Any, now: float, default_timezone: str | None = None) -> boo
 DEFAULT_IDLE_THRESHOLD_SECONDS = 60.0
 
 
-def _activity_probe_call(method: Any, session_id: str, channel: str | None) -> Any:
-    """Call a session-activity probe, scoping it to ``channel`` when supported.
+def _activity_probe_call(
+    method: Any,
+    session_id: str,
+    channel: str | None,
+    *,
+    chat_id: str | None = None,
+    thread_id: str | None = None,
+) -> Any:
+    """Call a session-activity probe with the optional routing context it accepts.
 
     A delivery usually names its channel, and a gateway can hold several
     channel bots at once, so the same raw session key on an unrelated channel
-    must not be read as activity for this target. Probes that only accept
-    ``session_id`` (the original shape of ``SessionActivityProtocol``) are
-    still called unchanged: narrowing the probe is an optional capability.
+    must not be read as activity for this target. A per-chat group session
+    additionally needs the chat/thread route to resolve the same storage key
+    that inbound turns write. Probes that only accept ``session_id`` (the
+    original shape of ``SessionActivityProtocol``) are still called unchanged:
+    narrowing the probe is an optional capability.
+
+    Keyword arguments are only passed when the corresponding parameter can
+    actually receive a keyword (``POSITIONAL_OR_KEYWORD`` or ``KEYWORD_ONLY``,
+    or a ``**kwargs`` catch-all). A positional-only parameter named
+    ``channel`` must not be turned into a keyword call.
     """
-    if channel:
-        try:
-            params = inspect.signature(method).parameters.values()
-        except (TypeError, ValueError):
-            params = ()
-        if any(p.name == "channel" or p.kind is p.VAR_KEYWORD for p in params):
-            return method(session_id, channel=channel)
+    try:
+        params = list(inspect.signature(method).parameters.values())
+    except (TypeError, ValueError):
+        params = []
+    has_var_kw = any(p.kind is p.VAR_KEYWORD for p in params)
+    by_name = {
+        p.name: p
+        for p in params
+        if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+    }
+
+    def _accepts_keyword(name: str) -> bool:
+        param = by_name.get(name)
+        if param is None:
+            return has_var_kw
+        return param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+
+    kwargs: dict[str, str] = {}
+    if channel and _accepts_keyword("channel"):
+        kwargs["channel"] = channel
+    if chat_id and _accepts_keyword("chat_id"):
+        kwargs["chat_id"] = chat_id
+    if thread_id and _accepts_keyword("thread_id"):
+        kwargs["thread_id"] = thread_id
+    if kwargs:
+        return method(session_id, **kwargs)
     return method(session_id)
 
 
@@ -292,9 +325,17 @@ def is_session_idle(job: Any, probe: Any) -> bool:
     if not session_id:
         return True
     channel = getattr(delivery, "channel", None)
-    if _activity_probe_call(probe.is_session_busy, session_id, channel):
+    chat_id = getattr(delivery, "channel_id", None)
+    thread_id = getattr(delivery, "thread_id", None)
+    if _activity_probe_call(
+        probe.is_session_busy, session_id, channel,
+        chat_id=chat_id, thread_id=thread_id,
+    ):
         return False
-    gap = _activity_probe_call(probe.seconds_since_activity, session_id, channel)
+    gap = _activity_probe_call(
+        probe.seconds_since_activity, session_id, channel,
+        chat_id=chat_id, thread_id=thread_id,
+    )
     threshold = getattr(job, "idle_threshold_seconds", None)
     if threshold is None:
         threshold = DEFAULT_IDLE_THRESHOLD_SECONDS

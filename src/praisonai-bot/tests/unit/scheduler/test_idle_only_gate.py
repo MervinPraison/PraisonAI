@@ -334,8 +334,8 @@ async def test_a_long_channel_turn_is_not_idle_when_it_finishes(monkeypatch):
 
     agent.chat = MagicMock(side_effect=slow_chat)
 
-    async def fake_executor(*_args, **_kwargs):
-        return []
+    async def fake_executor(_executor, func, *args):
+        return func(*args)
 
     with patch.object(manager, "_load_history", return_value=[]), patch.object(manager, "_save_history"):
         with patch("asyncio.get_running_loop") as mock_loop:
@@ -344,5 +344,57 @@ async def test_a_long_channel_turn_is_not_idle_when_it_finishes(monkeypatch):
             mock_loop.return_value = loop
             await manager.chat(agent, "user1", "hello")
 
+    agent.chat.assert_called_once()
     key = next(iter(manager._last_active))
     assert manager.seconds_since_activity(key) == 0.0
+
+
+def test_group_per_chat_turn_suppresses_idle_only_job():
+    import time as _time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    telegram = BotSessionManager(platform="telegram", session_scope="per_chat")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=telegram)
+    key = telegram._storage_key(
+        "-100123", account="default", chat_id="-100123", thread_id=""
+    )
+    assert key == "telegram:acct:default:chat:-100123:"
+    telegram._active_runs[key] = object()
+    job = make_job(
+        delivery=DeliveryTarget(
+            channel="telegram",
+            channel_id="-100123",
+            session_id="-100123",
+            thread_id=None,
+        )
+    )
+    assert not is_session_idle(job, gateway)
+
+    telegram._active_runs.pop(key)
+    telegram._last_active[key] = _time.monotonic()
+    assert not is_session_idle(job, gateway)
+
+
+def test_positional_only_channel_parameter_is_not_passed_as_keyword():
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    class PositionalOnlyProbe:
+        def __init__(self):
+            self.calls = []
+
+        def is_session_busy(self, session_id, channel=None, /):
+            self.calls.append((session_id, channel))
+            return False
+
+        def seconds_since_activity(self, session_id, channel=None, /):
+            self.calls.append((session_id, channel))
+            return 120.0
+
+    probe = PositionalOnlyProbe()
+    assert is_session_idle(make_job(), probe)
+    assert probe.calls == [("live", None), ("live", None)]
