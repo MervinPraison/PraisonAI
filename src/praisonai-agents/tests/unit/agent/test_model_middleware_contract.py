@@ -169,3 +169,27 @@ def test_middleware_does_not_publish_stop_reason_from_discarded_attempt(monkeypa
 
     assert agent.chat("hello", stream=False) == "OK"
     assert agent.last_stop_reason == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_middleware_rewrite_preserves_selected_refusal(monkeypatch, as_async):
+    @after_model
+    def explain(response):
+        response.content = "The provider declined the request."
+        return response
+
+    agent = Agent(instructions="test", llm="gpt-4o-mini", hooks=[explain], output="silent")
+    selected = _fake_completion("")
+    selected.choices[0].finish_reason = "stop"
+    selected.choices[0].message.refusal = "Refused"
+
+    async def async_core(*args, **kwargs):
+        return selected
+
+    monkeypatch.setattr(agent, "_chat_completion_with_retry_core", lambda *a, **kw: selected)
+    monkeypatch.setattr(agent, "_achat_completion_with_retry_core", async_core)
+
+    result = await agent.achat("hello", stream=False) if as_async else agent.chat("hello", stream=False)
+    assert result == "The provider declined the request."
+    assert agent.last_stop_reason == "refused"

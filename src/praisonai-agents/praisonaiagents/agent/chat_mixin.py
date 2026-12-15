@@ -7880,8 +7880,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._middleware_manager = manager
         return manager if manager.has_model_hooks else None
 
-    @staticmethod
-    def _unwrap_model_response(response):
+    def _unwrap_model_response(self, response):
         """Unwrap a middleware ModelResponse back to the agent's return shape.
 
         Preserves ``after_model``/``wrap_model_call`` mutations: if a hook
@@ -7898,6 +7897,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if raw is not None:
             if synthesized is not None and response.content == synthesized:
                 return raw
+            if not isinstance(raw, str):
+                # Record terminal metadata from the selected provider result before discarding it.
+                self._extract_llm_response_content(raw)
             _rebind_tool_turns(raw, response.content)
         return response.content
 
