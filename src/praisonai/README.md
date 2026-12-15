@@ -31,19 +31,19 @@ Private AI that earns trust one task at a time. Each task moves to your own AI o
 </tr>
 <tr>
 <td width="33%" valign="top">
-<a href="src/praisonai-agents"><b>Agents</b></a><br />
+<a href="https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-agents"><b>Agents</b></a><br />
 <sub>Python agent framework: teams, workflows, memory, tools.</sub><br />
 <code>pip install praisonaiagents</code><br />
 <a href="#quick-start">Your first agent</a>
 </td>
 <td width="33%" valign="top">
-<a href="src/praisonai-bot"><b>Bot</b></a><br />
+<a href="https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-bot"><b>Bot</b></a><br />
 <sub>Your agent on Telegram, Discord, Slack and WhatsApp, 24/7. Add <code>[bot]</code> for Discord and Slack.</sub><br />
 <code>pip install praisonai-bot</code><br />
 <code>praisonai-bot onboard</code>
 </td>
 <td width="33%" valign="top">
-<a href="src/praisonai-code"><b>Code</b></a><br />
+<a href="https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-code"><b>Code</b></a><br />
 <sub>An agent in your terminal that reads and edits your code.</sub><br />
 <code>pip install praisonai-code</code><br />
 <code>praisonai-code code</code>
@@ -51,13 +51,13 @@ Private AI that earns trust one task at a time. Each task moves to your own AI o
 </tr>
 <tr>
 <td valign="top">
-<a href="src/praisonai-mcp"><b>MCP</b></a><br />
+<a href="https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-mcp"><b>MCP</b></a><br />
 <sub>Your agents and tools inside Cursor, Claude Desktop and other MCP clients.</sub><br />
 <code>pip install praisonai-mcp</code><br />
 <code>praisonai-mcp connect cursor</code>
 </td>
 <td valign="top">
-<a href="src/praisonai-train"><b>Train</b></a><br />
+<a href="https://github.com/MervinPraison/PraisonAI/tree/main/src/praisonai-train"><b>Train</b></a><br />
 <sub>Fine-tune an open model on your own GPUs, and train agents on past runs.</sub><br />
 <code>pip install "praisonai-train[llm]"</code><br />
 <code>praisonai-train --help</code>
