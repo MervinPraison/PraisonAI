@@ -7,6 +7,7 @@ up edits, so the agent kept sending the stale rules and skill metadata.
 
 import asyncio
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -72,15 +73,14 @@ def test_rules_reload_reaches_next_request(project, use_async):
     assert "RULE_V3" in prompt and "RULE_V2" not in prompt
 
 
-def test_unchanged_reload_keeps_cached_prompt(project):
+def test_unchanged_turns_reuse_cached_prompt(project):
     (project / "AGENTS.md").write_text("Marker RULE_V1\n")
     model = ScriptedModel(["ok"] * 3)
     agent = Agent(name="a", instructions="Be brief.", llm=model)
-    agent.start("one")
-    agent.start("two")
-    cached = len(agent._system_prompt_cache)
-    agent.start("three")
-    assert len(agent._system_prompt_cache) == cached
+    with patch.object(agent, "get_rules_context", wraps=agent.get_rules_context) as build_rules:
+        agent.start("one")
+        agent.start("two")
+        build_rules.assert_called_once_with()
     assert all("RULE_V1" in r.system_prompt for r in model.requests)
 
 

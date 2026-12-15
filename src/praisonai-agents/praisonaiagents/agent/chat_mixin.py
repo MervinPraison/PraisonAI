@@ -880,7 +880,9 @@ class ChatMixin:
             rules_mgr = (
                 self.rules_manager if getattr(self, "_rules_enabled", True) else None
             )
-            skill_mgr = self.skill_manager if (self._skills or self._skills_dirs) else None
+            skill_mgr = self.skill_manager if (
+                self._skills or self._skills_dirs or getattr(self, "_skills_auto_discover", False)
+            ) else None
             sources_key = (
                 getattr(rules_mgr, "revision", None),
                 getattr(skill_mgr, "revision", None),

@@ -489,7 +489,6 @@ class RulesManager:
     
     def _load_all_rules(self):
         """Load rules from all sources including git root and additional directories."""
-        self.revision += 1
         self._rules = {}
         self._explicit_rule_keys = set()
         
@@ -571,6 +570,7 @@ class RulesManager:
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)
 
+        self.revision += 1
         self._log(f"Loaded {len(self._rules)} rules total")
     
     def add_rule_file(self, path: str) -> int:
@@ -592,8 +592,10 @@ class RulesManager:
         if path in self._extra_rule_files:
             self._extra_rule_files.remove(path)
         self._extra_rule_files.append(path)
-        self.revision += 1
-        return self._load_extra_rule_file(path)
+        added = self._load_extra_rule_file(path)
+        if added:
+            self.revision += 1
+        return added
 
     def _load_extra_rule_file(self, path: str) -> int:
         """Load the current matches for a registered instruction file or glob."""
