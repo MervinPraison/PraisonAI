@@ -2280,7 +2280,11 @@ class BotSessionManager:
                                             d_restore_tools()
                                         if d_restore_model is not None:
                                             d_restore_model()
-                                        if d_controller:
+                                        if (
+                                            d_controller
+                                            and self._active_runs.get(d_storage_key)
+                                            is d_controller
+                                        ):
                                             self._active_runs.pop(d_storage_key, None)
                                     finally:
                                         if d_admission_cm is not None:
@@ -2310,8 +2314,13 @@ class BotSessionManager:
                                 # applied a per-user override for this turn.
                                 if _restore_model is not None:
                                     _restore_model()
-                                # Clean up active run tracking
-                                if controller:
+                                # Clean up active run tracking only if this
+                                # turn's controller is still the registered one.
+                                if (
+                                    controller
+                                    and self._active_runs.get(storage_key)
+                                    is controller
+                                ):
                                     self._active_runs.pop(storage_key, None)
                     finally:
                         if not _deferred_agent_cleanup:
