@@ -22,6 +22,19 @@ from contextlib import contextmanager
 app = typer.Typer(help="RAG (Retrieval Augmented Generation) commands")
 
 
+def _chroma_store_config(collection: str) -> dict:
+    """On-disk Chroma path (canonical + legacy fallback), same as unified retrieval."""
+    from praisonai_code.cli.configuration.paths import get_knowledge_store_path
+
+    return {
+        "provider": "chroma",
+        "config": {
+            "collection_name": collection,
+            "path": get_knowledge_store_path(collection),
+        },
+    }
+
+
 @contextmanager
 def rag_profiler(enabled: bool, profile_out: Optional[Path], profile_top: int = 20):
     """
@@ -71,13 +84,7 @@ def rag_index(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                },
+"vector_store": _chroma_store_config(collection),
                 # --chunking and --chunk-size were declared, shown in this
                 # command's own example, and never read: knowledge_config
                 # carried only vector_store, so Knowledge used its defaults
@@ -206,13 +213,7 @@ def rag_query(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                }
+"vector_store": _chroma_store_config(collection)
             }
             
             # Add hybrid retrieval config if enabled
@@ -328,13 +329,7 @@ def rag_chat(
         
         # Build config - use unified knowledge path
         knowledge_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": collection,
-                    "path": f"./.praison/knowledge/{collection}",
-                }
-            }
+            "vector_store": _chroma_store_config(collection),
         }
         
         # Add hybrid retrieval config if enabled
@@ -467,13 +462,7 @@ def rag_eval(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                }
+"vector_store": _chroma_store_config(collection)
             }
             
             # Initialize
@@ -636,13 +625,7 @@ def rag_serve(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                }
+"vector_store": _chroma_store_config(collection)
             }
             
             # Add hybrid retrieval config if enabled
