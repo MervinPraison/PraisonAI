@@ -31,13 +31,13 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Citations | 2 | 1 | 71 |
 | ✅ Code Execution | 5 | 1 | 104 |
 | ✅ Conditions | 1 | 1 | 132 |
-| ✅ Configuration | 2 | 1 | 128 |
+| ✅ Configuration | 2 | 1 | 142 |
 | ✅ Context Management | 21 | 1 | 96 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 12 | 1 | 64 |
 | ✅ Documents | 1 | 1 | 71 |
-| ✅ Embeddings | 8 | 2 | 143 |
+| ✅ Embeddings | 8 | 2 | 145 |
 | ✅ Evaluation | 5 | 1 | 100 |
 | ✅ Events | 3 | 1 | 114 |
 | ✅ Execution | 3 | 1 | 105 |
@@ -50,7 +50,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Hooks | 12 | 1 | 339 |
 | ✅ Image | 4 | 1 | 85 |
 | ✅ Knowledge | 12 | 1 | 150 |
-| ✅ LLM | 10 | 1 | 207 |
+| ✅ LLM | 10 | 1 | 241 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 11 | 1 | 200 |
 | ✅ Memory | 11 | 1 | 273 |
@@ -62,7 +62,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Plugins | 11 | 1 | 62 |
 | ✅ Process | 2 | 1 | 257 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 3 | 1 | 74 |
+| ✅ Providers | 3 | 1 | 87 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 78 |
 | ✅ Realtime | 3 | 1 | 87 |

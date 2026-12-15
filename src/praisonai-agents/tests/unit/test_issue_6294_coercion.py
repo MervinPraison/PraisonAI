@@ -80,6 +80,28 @@ def test_union_edge_cases():
     assert _coerce_value('{"x": "4"}', Point) == Point(x=4)
 
 
+def test_optional_any_does_not_abort_sibling_casts():
+    from typing import Any
+
+    from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+    def search(limit: int, data: Optional[Any]) -> None:
+        pass
+
+    args = {"limit": "5", "data": [1]}
+    assert ToolExecutionMixin()._cast_arguments(search, args) == {"limit": 5, "data": [1]}
+
+
+def test_any_in_tool_argument_union():
+    from typing import Any
+
+    payload = {"nested": [1]}
+    assert _coerce_value(payload, Optional[Any]) is payload
+    assert _coerce_value(None, Optional[Any]) is None
+    assert _coerce_value("5", Union[int, Any]) == 5
+    assert _coerce_value("unknown", Union[int, Any]) == "unknown"
+
+
 def test_failed_conversion_returns_original_string():
     # Parsed JSON must not leak out when the target type is not produced
     assert _coerce_value('{"town": 1}', Addr) == '{"town": 1}'

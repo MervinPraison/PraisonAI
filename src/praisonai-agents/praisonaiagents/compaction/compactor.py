@@ -1051,7 +1051,8 @@ class ContextCompactor:
             New message list with old tool results cleared
         """
         tool_idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-        to_clear = set(tool_idxs[:-keep_recent]) if len(tool_idxs) > keep_recent else set()
+        clear_count = max(0, len(tool_idxs) - keep_recent)
+        to_clear = set(tool_idxs[:clear_count])
 
         out = []
         for i, m in enumerate(messages):
