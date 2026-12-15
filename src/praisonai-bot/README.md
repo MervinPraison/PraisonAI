@@ -3,7 +3,8 @@
 Bots, gateway, and channel CLI for PraisonAI.
 
 ```bash
-pip install praisonai-bot[gateway,bot]
+pip install praisonai-bot                  # gateway + Telegram
+pip install "praisonai-bot[bot]"           # + Discord, Slack
 praisonai-bot gateway start --config gateway.yaml
 praisonai-bot bot start --config bot.yaml
 ```

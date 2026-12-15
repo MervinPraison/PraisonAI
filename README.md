@@ -25,7 +25,7 @@
 Four agents in one Telegram group, each posting as its own bot, with spend caps and a 07:00 local-time run.
 
 ```bash
-pip install "praisonai-bot[gateway,bot]"
+pip install praisonai-bot
 praisonai-bot gateway start --config examples/yaml/team-chat.yaml
 ```
 
@@ -42,7 +42,7 @@ Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
 <td width="33%" valign="top">
 <a href="src/praisonai-bot"><b>Bot</b></a><br />
 <sub>Your agent on Telegram, Discord, Slack and WhatsApp, 24/7.</sub><br />
-<code>pip install "praisonai-bot[gateway,bot]"</code><br />
+<code>pip install praisonai-bot</code><br />
 <code>praisonai-bot onboard</code>
 </td>
 <td width="33%" valign="top">
