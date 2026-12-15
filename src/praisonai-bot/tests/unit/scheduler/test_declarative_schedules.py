@@ -418,3 +418,23 @@ def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
     assert job.schedule.every_seconds == 3600
     assert job.delivery.channel_id == "42"
     assert job.idle_only and job.session_target == "main"
+
+
+def test_yaml_session_binds_a_silent_job_without_delivery():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config(
+        "recheck", _spec(deliver=None, session_target="main", session_id="case-17"),
+    )
+    assert (job.session_target, job.session_id, job.delivery) == ("main", "case-17", None)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"session_id": "case-17"},  # isolated: delivery or session alone never binds
+    {"session_id": " ", "session_target": "main"},
+])
+def test_yaml_session_requires_main_target(overrides):
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    with pytest.raises(ValueError, match="session_id requires"):
+        schedule_job_from_config("recheck", _spec(**overrides))

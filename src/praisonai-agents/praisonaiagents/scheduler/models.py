@@ -289,6 +289,11 @@ class ScheduleJob:
         agent_id: Optional owning agent.
         session_target: ``"main"`` injects into running session;
                         ``"isolated"`` creates a fresh agent turn.
+        session_id: Optional conversation a ``"main"`` job continues,
+                    independent of ``delivery`` so a silent job can keep
+                    context without a notification channel. Ignored for
+                    ``"isolated"`` jobs; when unset a ``"main"`` job falls
+                    back to the legacy ``delivery.session_id``.
         enabled: Toggle without deleting.
         delete_after_run: Auto-remove after first execution (one-shot).
                           Sugar for ``max_runs=1``; either retires the job.
@@ -476,6 +481,7 @@ class ScheduleJob:
     hold_until: Optional[float] = None
     idle_only: bool = False
     idle_threshold_seconds: Optional[float] = None
+    session_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.idle_only, bool):
@@ -554,6 +560,8 @@ class ScheduleJob:
         # Bounded-run stop conditions. Only persist when configured / non-zero
         # so unbounded jobs stay byte-for-byte unchanged and fully backward
         # compatible; ``run_count`` is persisted only once it starts counting.
+        if self.session_id:
+            d["session_id"] = self.session_id
         if self.max_runs is not None:
             d["max_runs"] = self.max_runs
         if self.run_count:
@@ -659,6 +667,7 @@ class ScheduleJob:
             message=d.get("message", ""),
             agent_id=d.get("agent_id"),
             session_target=d.get("session_target", "isolated"),
+            session_id=d.get("session_id") or None,
             enabled=d.get("enabled", True),
             delete_after_run=d.get("delete_after_run", False),
             max_runs=d.get("max_runs"),

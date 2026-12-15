@@ -584,7 +584,12 @@ class ScheduledAgentExecutor:
         try:
             session_target = getattr(job, "session_target", "isolated")
             delivery = getattr(job, "delivery", None)
-            session_id = (
+            # The job's own session_id selects the conversation of a "main" job;
+            # delivery.session_id is the legacy fallback. Isolated jobs ignore both.
+            bound_session = (
+                getattr(job, "session_id", None) if session_target == "main" else None
+            )
+            session_id = bound_session or (
                 getattr(delivery, "session_id", None)
                 if delivery else None
             )
@@ -608,6 +613,15 @@ class ScheduledAgentExecutor:
                     chat_kwargs["session_id"] = session_id
                 else:
                     chat_kwargs["session_id"] = f"cron_{job.id}"
+            elif bound_session and bound_session != getattr(agent, "_session_id", None):
+                # Never continue an unrelated conversation in place of the bound one.
+                raise RuntimeError(
+                    f"Session '{bound_session}' is unavailable: agent "
+                    f"'{getattr(job, 'agent_id', None) or 'default'}' cannot switch "
+                    "sessions. Use an agent configured with "
+                    "memory=MemoryConfig(session_id=...) for that session, or "
+                    "set session_target='isolated'."
+                )
 
             chat = agent.chat
             if session_target == "main":
