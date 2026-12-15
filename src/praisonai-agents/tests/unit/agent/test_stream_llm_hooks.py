@@ -364,3 +364,52 @@ def test_custom_llm_stream_applies_tool_definition_hook(tmp_path, monkeypatch):
     tool, = sent["tools"]
     assert tool["function"]["name"] == "lookup_order"
     assert tool["function"]["parameters"]["properties"]["order_id"]["type"] == "string"
+
+
+def test_denied_custom_stream_never_persists_a_user_turn(tmp_path, monkeypatch):
+    agent, _ = _agent(tmp_path, monkeypatch, [])
+    agent._using_custom_llm = True
+    stored = []
+    monkeypatch.setattr(agent, "_persist_message", lambda *args: stored.append(args))
+
+    def unexpected_request(**kwargs):
+        pytest.fail("The model was called despite the hook denial")
+
+    agent.llm_instance = types.SimpleNamespace(
+        model="fake/model", get_response_stream=unexpected_request,
+    )
+    registry = agent._hook_runner.registry
+    hook_id = registry.register_function(HookEvent.BEFORE_LLM, lambda _: HookResult.deny("denied"))
+    try:
+        assert list(agent.iter_stream("hello")) == []
+    finally:
+        registry.unregister(hook_id)
+
+    assert agent.chat_history == []
+    assert stored == []
+
+
+@pytest.mark.parametrize("after_tool", [False, True])
+def test_budget_stop_reports_completed_stream_to_after_llm(tmp_path, monkeypatch, after_tool):
+    from praisonaiagents.errors import BudgetExceededError
+
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    completed_response = _text_response("done", usage=(2, 3))
+    responses = [[_ToolChunk("call_1", "add", '{"a": 2, "b": 3}')], completed_response] if after_tool else [completed_response]
+    agent, _ = _agent(tmp_path, monkeypatch, responses, tools=[add] if after_tool else None)
+    agent._max_budget = 1
+    agent._on_budget_exceeded = "stop"
+    monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *a, **kw: 1)
+    seen = []
+    hook_id = _record(agent, HookEvent.AFTER_LLM, seen)
+    try:
+        with pytest.raises(BudgetExceededError):
+            list(agent.iter_stream("go"))
+    finally:
+        agent._hook_runner.registry.unregister(hook_id)
+
+    assert [item.response for item in seen] == (["", "done"] if after_tool else ["done"])
+    assert seen[-1].tokens_used == 5

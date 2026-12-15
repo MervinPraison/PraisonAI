@@ -6678,15 +6678,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if isinstance(prompt, list):
                     normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
-                # Prevent duplicate messages in chat history
-                if not (self.chat_history and 
-                        self.chat_history[-1].get("role") == "user" and 
-                        self.chat_history[-1].get("content") == normalized_content):
-                    self._append_to_chat_history({"role": "user", "content": normalized_content})
-                    # Persist the user turn so a recovered partial assistant turn
-                    # is paired with its prompt on resume (Issue #5407).
-                    self._persist_message("user", normalized_content)
-                
                 try:
                     # Use the new streaming generator from LLM class
                     response_content = ""
@@ -6755,7 +6746,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     stream_llm_kwargs = {
                         'prompt': self._apply_prompt_templates(actual_prompt),
                         'system_prompt': stream_system_prompt,
-                        'chat_history': self._history_before_turn(stream_history, normalized_content),
+                        'chat_history': list(self._history_before_turn(stream_history, normalized_content)),
                         'temperature': kwargs.get('temperature', 1.0),
                         'tools': stream_tools,
                         'output_json': kwargs.get('output_json'),
@@ -6785,6 +6776,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                         if _blocked:
                             return "failed"
+
+                    if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
+                        # Pair partial streamed output with its accepted prompt on resume.
+                        self._persist_message("user", normalized_content)
 
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
@@ -7044,13 +7039,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 stream_tool_calls.add(tool_call_delta)
                     
                     _stream_prompt_tokens = _stream_completion_tokens = 0
+                    _stream_budget_error = None
                     if _stream_usage is not None:  # one billed call (F-08)
                         _stream_prompt_tokens, _stream_completion_tokens, _stream_cost = (
                             self._extract_llm_usage(_stream_usage)
                         )
-                        self._record_llm_usage(
-                            _stream_prompt_tokens, _stream_completion_tokens, _stream_cost
-                        )
+                        try:
+                            self._record_llm_usage(
+                                _stream_prompt_tokens, _stream_completion_tokens, _stream_cost
+                            )
+                        except BudgetExceededError as exc:
+                            _stream_budget_error = exc
                     # Emit LAST_TOKEN and STREAM_END events after streaming loop
                     if last_content_time:
                         self.stream_emitter.emit(StreamEvent(
@@ -7074,6 +7073,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         latency_ms=(time_module.perf_counter() - request_start_perf) * 1000,
                     )
                     
+                    if _stream_budget_error is not None:
+                        raise _stream_budget_error
                     # Handle any tool calls that were accumulated
                     tool_calls_data = stream_tool_calls.complete()
                     if tool_calls_data:
@@ -7377,13 +7378,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     _yielded_text = True
                                     yield piece
                             _followup_prompt_tokens = _followup_completion_tokens = 0
+                            _followup_budget_error = None
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 _followup_prompt_tokens, _followup_completion_tokens, _followup_cost = (
                                     self._extract_llm_usage(_followup_usage)
                                 )
-                                self._record_llm_usage(
-                                    _followup_prompt_tokens, _followup_completion_tokens, _followup_cost
-                                )
+                                try:
+                                    self._record_llm_usage(
+                                        _followup_prompt_tokens, _followup_completion_tokens, _followup_cost
+                                    )
+                                except BudgetExceededError as exc:
+                                    _followup_budget_error = exc
                             if followup_last_content_time:
                                 self.stream_emitter.emit(StreamEvent(
                                     type=StreamEventType.LAST_TOKEN,
@@ -7405,6 +7410,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _followup_prompt_tokens, _followup_completion_tokens,
                                 latency_ms=(time_module.perf_counter() - _followup_started) * 1000,
                             )
+                            if _followup_budget_error is not None:
+                                raise _followup_budget_error
                             _next_tool_calls = _next_stream_calls.complete()
                             if _next_tool_calls and _tool_round < _max_tool_rounds:
                                 # Another round of tools: run them and ask again.
