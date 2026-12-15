@@ -18,7 +18,7 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 64 | 20387 |
+| ✅ Agent | 22 | 64 | 20405 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
 | ✅ Approval | 1 | 9 | 4640 |
@@ -39,11 +39,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3799 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1860 |
+| ✅ Execution | 3 | 5 | 1878 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2718 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 107 | 42762 |
+| ✅ Gateway | 7 | 108 | 43100 |
 | ✅ Guardrails | 5 | 5 | 2967 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5409 |
@@ -61,7 +61,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 1846 |
 | ✅ Plugins | 8 | 7 | 4912 |
 | ✅ Prompts | 2 | 9 | 2128 |
-| ✅ Providers | 1 | 52 | 8787 |
+| ✅ Providers | 1 | 52 | 8991 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2968 |
 | ✅ Realtime | 2 | 5 | 709 |
