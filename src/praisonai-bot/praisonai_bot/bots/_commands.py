@@ -32,10 +32,12 @@ class CommandAccessPolicy:
     # backward-compatible. /learn reads host sources and authors skills that
     # alter future agent behaviour, /undo rolls back files on the host, and
     # /blueprint and /automations create scheduled jobs, so they belong here.
-    # /handoff copies a transcript to another channel the gateway can reach;
-    # its handler (BotOS._handle_handoff_command) also refuses it until a
-    # policy is configured, so it is off by default.
+    # /handoff copies a transcript to another channel the gateway can reach.
     PRIVILEGED_COMMANDS = frozenset({"learn", "undo", "blueprint", "automations", "handoff"})
+
+    # Commands with an outside effect that stay off until an operator
+    # configures a policy (names admin_users or user_allowed_commands).
+    OFF_UNTIL_CONFIGURED = frozenset({"handoff"})
     
     def __init__(
         self, 
@@ -79,6 +81,9 @@ class CommandAccessPolicy:
         if command in self.ALWAYS_ALLOWED:
             return True
 
+        if command in self.OFF_UNTIL_CONFIGURED and not self.is_configured:
+            return False
+
         # Privileged commands are admin-only once any policy is configured.
         # (Admins were already allowed above.) With no policy configured we
         # fall through to the permissive default below for backward compat.
@@ -109,7 +114,7 @@ class CommandAccessPolicy:
         
         if self.user_allowed_commands is None:
             if not self.is_configured:
-                return all_commands
+                return all_commands - self.OFF_UNTIL_CONFIGURED
             # admin_users configured but no per-user allow list: everything
             # except privileged commands is available to regular users.
             return all_commands - self.PRIVILEGED_COMMANDS

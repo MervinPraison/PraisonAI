@@ -282,16 +282,7 @@ def test_handoff_command_is_admin_only_once_policy_configured():
     policy = CommandAccessPolicy(admin_users={"admin"})
     assert policy.can_run("admin", "handoff") is True
     assert policy.can_run("user", "handoff") is False
-    assert CommandAccessPolicy().can_run("anyone", "handoff") is True
-
-
-if __name__ == "__main__":
-    test_handoff_creates_thread_and_seeds_session()
-    test_handoff_posts_seed_text_into_new_thread()
-    test_handoff_unsupported_when_adapter_cannot_thread()
-    test_handoff_no_route_for_unknown_platform()
-    test_handoff_of_empty_session_still_creates_thread()
-    print("all handoff tests passed")
+    assert CommandAccessPolicy().can_run("anyone", "handoff") is False
 
 
 def test_handoff_chat_command_reads_slack_argument_only_text():
@@ -357,3 +348,12 @@ def test_handoff_chat_command_reads_policy_from_config_when_adapter_has_none():
 
     assert _replies(bot) == ["You are not permitted to run /handoff."]
     assert adapter.created == []
+
+
+if __name__ == "__main__":
+    test_handoff_creates_thread_and_seeds_session()
+    test_handoff_posts_seed_text_into_new_thread()
+    test_handoff_unsupported_when_adapter_cannot_thread()
+    test_handoff_no_route_for_unknown_platform()
+    test_handoff_of_empty_session_still_creates_thread()
+    print("all handoff tests passed")

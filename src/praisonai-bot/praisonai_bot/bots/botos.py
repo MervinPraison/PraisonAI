@@ -1578,12 +1578,14 @@ class BotOS:
             from ._commands import build_command_access_policy
 
             policy = build_command_access_policy(getattr(adapter, "config", None))
-        if not policy.is_configured:
-            # Copying a conversation elsewhere is an outside effect: off until
-            # the operator names who may do it.
-            reply = "/handoff is off. Set admin_users in the bot config to enable it."
-        elif not policy.can_run(user_id, "handoff"):
-            reply = "You are not permitted to run /handoff."
+        if not policy.can_run(user_id, "handoff"):
+            # Off until the operator names who may run it (see
+            # CommandAccessPolicy.OFF_UNTIL_CONFIGURED).
+            reply = (
+                "You are not permitted to run /handoff."
+                if policy.is_configured
+                else "/handoff is off. Set admin_users in the bot config to enable it."
+            )
         elif not target:
             reply = "Usage: /handoff <platform | platform:channel | alias>"
         else:
@@ -1607,7 +1609,7 @@ class BotOS:
         try:
             await self._delivery_router.deliver("origin", reply, origin)
         except Exception as e:  # pragma: no cover — defensive
-            logger.debug("handoff reply delivery failed: %s", e)
+            logger.warning("handoff reply delivery failed: %s", e)
         return None
 
     def _export_session_history(self, session_key: str) -> List[Dict[str, Any]]:
