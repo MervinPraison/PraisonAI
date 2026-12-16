@@ -15,7 +15,7 @@ dependencies = [
     "praisonaiagents>=1.9.1",
     "praisonai-code>=0.3.1",
     "praisonai-bot>=0.3.1",
-    "praisonai-train>=0.3.1",
+    "praisonai-train>=0.3.3",
     "praisonai-browser>=0.3.1",
     "praisonai-mcp>=0.3.1",
     "praisonai-sandbox>=0.3.1",
@@ -141,7 +141,7 @@ call = [
     "rich"
 ]
 # C10: training lives in praisonai-train; this extra pulls the heavy ML stack.
-train = ["praisonai-train[llm]"]
+train = ["praisonai-train[cuda]"]
 browser = ["praisonai-browser[all]"]
 mcp = ["praisonai-mcp[all]"]
 crewai = ["crewai>=0.157.0", "praisonai-tools>=0.1.0"]  # Task 2: alias to praisonai-frameworks[crewai]
