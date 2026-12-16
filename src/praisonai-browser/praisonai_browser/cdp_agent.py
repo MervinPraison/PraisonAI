@@ -15,6 +15,8 @@ import json
 import logging
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
+from urllib.parse import quote
+from uuid import uuid4
 
 from .cdp_utils import js_string
 
@@ -151,6 +153,7 @@ class CDPBrowserAgent:
         self.video_fps = video_fps
         self.verify_actions = verify_actions
         self.ws = None
+        self._startup_tab: Optional[Dict] = None
         self._message_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
         self._session_manager = None
@@ -161,17 +164,24 @@ class CDPBrowserAgent:
         self._video_encoder = None  # FFmpegVideoEncoder instance
         self._screencast_active = False
     
-    async def _get_targets(self, *, create_blank: bool = False) -> List[Dict]:
-        """List Chrome targets, or request just one newly created blank target."""
+    async def _get_targets(
+        self, *, create_blank: Optional[str] = None, close_id: Optional[str] = None,
+    ) -> List[Dict]:
+        """List Chrome targets, create a blank tab, or close a startup tab."""
         try:
             import aiohttp
         except ImportError:
             raise ImportError("aiohttp required: pip install aiohttp")
         
         endpoint = f"http://127.0.0.1:{self.port}/json"
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_CDP_TIMEOUT)) as session:
+            if close_id:
+                async with session.get(endpoint + "/close/" + quote(close_id, safe=""), allow_redirects=False) as resp:
+                    if resp.status != 200:
+                        raise ConnectionError("Chrome could not close the startup tab")
+                    return []
             if create_blank:
-                async with session.put(endpoint + "/new?about:blank", allow_redirects=False) as resp:
+                async with session.put(endpoint + "/new?" + quote(create_blank, safe=":"), allow_redirects=False) as resp:
                     if resp.status != 200:
                         raise ConnectionError("Chrome could not create a blank tab")
                     return [await resp.json()]
@@ -179,6 +189,22 @@ class CDPBrowserAgent:
                 if resp.status != 200:
                     raise ConnectionError(f"Chrome not responding on port {self.port}")
                 return await resp.json()
+
+    async def _discard_startup_tab(self) -> None:
+        """Close only the tab we created if startup failed before the first observation."""
+        tab, self._startup_tab = self._startup_tab, None
+        if not tab:
+            return
+        try:
+            tab_id = tab.get("id")
+            if not tab_id:
+                # Chrome may have created the tab even if the reply timed out.
+                pages = await self._get_targets()
+                tab_id = next((p["id"] for p in pages if p.get("url") == tab["url"]), None)
+            if tab_id:
+                await self._get_targets(close_id=tab_id)
+        except Exception as e:
+            logger.warning(f"Could not close the startup tab: {e}")
 
     async def _connect_to_page(self, url: Optional[str] = None, target_id: Optional[str] = None) -> str:
         """Attach without reloading a selected or sole page, or navigate a blank tab to url.
@@ -207,15 +233,20 @@ class CDPBrowserAgent:
         elif url:
             # Only a single blank tab is safe to reuse. Never overwrite a live page.
             blanks = [p for p in pages if p.get("url") == "about:blank"]
-            page = blanks[0] if len(blanks) == 1 else (await self._get_targets(create_blank=True))[0]
+            if len(blanks) == 1:
+                page = blanks[0]
+            else:
+                blank_url = f"about:blank#{uuid4().hex}"
+                self._startup_tab = {"url": blank_url}
+                page = (await self._get_targets(create_blank=blank_url))[0]
         elif len(pages) == 1:
             page = pages[0]
         else:
             raise RuntimeError("Attach requires exactly one eligible page target")
 
+        expected_url = self._startup_tab["url"] if self._startup_tab else page["url"]
         self.ws = await websockets.connect(page["webSocketDebuggerUrl"])
         target = (await self._send("Target.getTargetInfo"))["targetInfo"]
-        expected_url = "about:blank" if url else page["url"]
         if (target["targetId"] != page["id"] or target["type"] != "page"
                 or target["url"] != expected_url):
             raise RuntimeError("Chrome page target changed before attachment")
@@ -223,9 +254,17 @@ class CDPBrowserAgent:
         await self._send("Page.enable")
         await self._send("DOM.enable")
         await self._send("Runtime.enable")
+        frame = await self._main_frame()
         if not url:
-            self._initial_loader = (await self._main_frame())["loaderId"]
+            self._initial_loader = frame["loaderId"]
             return target["url"]
+
+        # Another controller can claim the blank tab while the domains are enabled.
+        if frame["url"] + frame.get("urlFragment", "") != expected_url:
+            raise RuntimeError("Chrome page changed before navigation")
+        if self._startup_tab:
+            # Until navigation starts, clean up only a tab still showing our marker.
+            self._startup_tab["id"] = page["id"]
 
         navigation = await self._send("Page.navigate", {"url": url})
         if navigation.get("errorText") or navigation.get("isDownload"):
@@ -838,6 +877,8 @@ class CDPBrowserAgent:
                 import base64
                 image_bytes = base64.b64decode(result["data"])
                 self._video_encoder.write_frame(image_bytes)
+        except asyncio.TimeoutError:
+            raise
         except Exception as e:
             if self.debug:
                 logger.warning(f"Failed to capture frame: {e}")
@@ -849,21 +890,19 @@ class CDPBrowserAgent:
             Path to output video if successful
         """
         video_path = None
-        
         try:
             if self._screencast_active:
                 await self._send("Page.stopScreencast", {})
-                self._screencast_active = False
-                
-            if self._video_encoder:
-                video_path = self._video_encoder.finish()
-                if video_path and self.debug:
-                    logger.info(f"[DEBUG] Video saved: {video_path}")
-                self._video_encoder = None
-                
         except Exception as e:
             logger.warning(f"Error stopping screencast: {e}")
-        
+        finally:
+            self._screencast_active = False
+            encoder, self._video_encoder = self._video_encoder, None
+            if encoder:
+                try:
+                    video_path = encoder.finish()
+                except Exception as e:
+                    logger.warning(f"Error finalizing video: {e}")
         return video_path
     
     async def _capture_vision_screenshot(self, name_prefix: str = "step") -> Optional[str]:
@@ -1196,6 +1235,8 @@ Respond in this exact JSON format:
                                 import base64
                                 with open(screenshot_path, "wb") as f:
                                     f.write(base64.b64decode(screenshot_base64))
+                    except asyncio.TimeoutError:
+                        raise
                     except Exception as e:
                         logger.debug(f"Screenshot capture failed: {e}")
                 screenshot_duration = _time.perf_counter() - screenshot_start
@@ -1206,6 +1247,7 @@ Respond in this exact JSON format:
                     if (frame["loaderId"] != self._initial_loader
                             or frame["url"] + frame.get("urlFragment", "") != initial_url):
                         raise RuntimeError("Chrome page changed before the first observation")
+                    self._startup_tab = None
 
                 # Build observation with action history and overlay info
                 observation = {
@@ -1482,6 +1524,8 @@ Respond in this exact JSON format:
             if video_path:
                 logger.info(f"Video saved: {video_path}")
             
+            await self._discard_startup_tab()
+
             # Generate session report
             if self._action_history and self.debug:
                 try:

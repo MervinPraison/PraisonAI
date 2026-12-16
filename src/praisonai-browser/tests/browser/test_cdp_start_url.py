@@ -1,7 +1,7 @@
 """Direct CDP startup must select the right target before the first decision."""
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from typer.testing import CliRunner
@@ -23,13 +23,25 @@ def chrome(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     targets = [page("blank")]
-    monkeypatch.setattr(CDPBrowserAgent, "_get_targets", AsyncMock(return_value=targets))
     socket = AsyncMock()
+    socket.lose_creation_reply = False
     socket.calls = []
     socket.destination = FINAL
     socket.navigation = {"frameId": "main", "loaderId": "load"}
     socket.ready = True
     socket.loader = "load"
+
+    async def get_targets(self, *, create_blank=None, close_id=None):
+        if create_blank:
+            targets.append(page("created", create_blank))
+            if socket.lose_creation_reply:
+                raise asyncio.TimeoutError
+            return [targets[-1]]
+        if close_id:
+            targets[:] = [tab for tab in targets if tab["id"] != close_id]
+        return targets
+
+    monkeypatch.setattr(CDPBrowserAgent, "_get_targets", get_targets)
 
     async def connect(address):
         socket.tab = next(t for t in targets if t["webSocketDebuggerUrl"] == address)
@@ -92,20 +104,60 @@ def test_tab_selection_is_order_independent(chrome, reverse):
     [], [page("extension", "chrome-extension://id/")],
     [page("other", "https://other.test/")], [page("a"), page("b")],
 ])
-def test_create_fresh_tab_when_no_unique_blank(chrome, pages, monkeypatch):
+def test_create_fresh_tab_when_no_unique_blank(chrome, pages):
     targets, socket, _ = chrome
     targets[:] = pages
-
-    async def get_targets(*, create_blank=False):
-        if create_blank:
-            targets.append(page("created"))
-            return [targets[-1]]
-        return targets
-
     browser = CDPBrowserAgent(record_session=False)
-    monkeypatch.setattr(browser, "_get_targets", get_targets)
     assert asyncio.run(browser._connect_to_page(START)) == FINAL
     assert socket.tab["id"] == "created"
+
+
+@pytest.mark.parametrize("when", ["Target.getTargetInfo", "Runtime.enable"])
+@pytest.mark.parametrize("created", [False, True])
+def test_tab_claimed_during_setup_is_not_overwritten(chrome, when, created):
+    targets, socket, decision = chrome
+    if created:
+        targets.clear()
+    send = socket.send.side_effect
+
+    async def claim_tab(message):
+        if json.loads(message)["method"] == when:
+            socket.url = socket.tab["url"] = "https://other.test/"
+        await send(message)
+
+    socket.send.side_effect = claim_tab
+    with pytest.raises(RuntimeError, match="changed"):
+        asyncio.run(CDPBrowserAgent(record_session=False).run("inspect", START))
+    assert all(method != "Page.navigate" for method, _ in socket.calls)
+    assert [tab["url"] for tab in targets] == ["https://other.test/"]
+    decision.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["creation_reply", "attach", "navigate", "observe", None])
+def test_only_failed_startup_closes_created_tab(chrome, monkeypatch, failure):
+    targets, socket, decision = chrome
+    original = page("original", "https://other.test/")
+    targets[:] = [original]
+    browser = CDPBrowserAgent(record_session=False)
+
+    if failure == "creation_reply":
+        socket.lose_creation_reply = True
+    elif failure == "attach":
+        monkeypatch.setattr("websockets.connect", AsyncMock(side_effect=ConnectionError("closed")))
+    elif failure == "navigate":
+        socket.navigation = {"errorText": "net::ERR_FAILED"}
+    elif failure == "observe":
+        monkeypatch.setattr(browser, "_get_page_state", AsyncMock(side_effect=RuntimeError("lost page")))
+
+    if failure:
+        with pytest.raises((ConnectionError, RuntimeError, asyncio.TimeoutError)):
+            asyncio.run(browser.run("inspect", START))
+        assert targets == [original]
+        decision.assert_not_awaited()
+    else:
+        asyncio.run(browser.run("inspect", START))
+        assert [tab["id"] for tab in targets] == ["original", "created"]
+        decision.assert_awaited_once()
 
 
 def test_attach_does_not_reload(chrome):
@@ -205,6 +257,47 @@ def test_timeout_after_submit_does_not_replay_input(chrome, monkeypatch):
     socket.close.assert_awaited_once()
 
 
+@pytest.mark.parametrize(("error", "image_format"), [
+    (asyncio.TimeoutError, "png"), (asyncio.TimeoutError, "jpeg"), (RuntimeError, "png"),
+])
+def test_screenshot_timeout_blocks_decision_but_ordinary_error_does_not(chrome, error, image_format):
+    _, socket, decision = chrome
+    send = socket.send.side_effect
+
+    async def fail_screenshot(message):
+        cmd = json.loads(message)
+        if cmd["method"] == "Page.captureScreenshot" and cmd["params"]["format"] == image_format:
+            raise error("capture failed")
+        await send(message)
+
+    socket.send.side_effect = fail_screenshot
+    browser = CDPBrowserAgent(record_session=False, enable_vision=True)
+    if image_format == "jpeg":
+        browser._screencast_active = True
+        browser._video_encoder = MagicMock()
+    if error is asyncio.TimeoutError:
+        with pytest.raises(asyncio.TimeoutError, match="Page.captureScreenshot"):
+            asyncio.run(browser.run("inspect", START))
+        decision.assert_not_awaited()
+    else:
+        asyncio.run(browser.run("inspect", START))
+        decision.assert_awaited_once()
+    socket.close.assert_awaited_once()
+
+
+def test_screencast_timeout_still_finalizes_encoder():
+    browser = CDPBrowserAgent(record_session=False)
+    browser._screencast_active = True
+    browser._send = AsyncMock(side_effect=asyncio.TimeoutError)
+    browser._video_encoder = encoder = MagicMock()
+    encoder.finish.return_value = "recording.webm"
+    assert asyncio.run(browser._stop_screencast()) == "recording.webm"
+    assert not browser._screencast_active
+    assert browser._video_encoder is None
+    assert asyncio.run(browser._stop_screencast()) is None
+    encoder.finish.assert_called_once()
+
+
 def test_one_document_per_observation(chrome):
     _, socket, _ = chrome
     browser = CDPBrowserAgent(record_session=False)
@@ -243,7 +336,6 @@ def test_selected_tab_cannot_fall_back_to_another_tab(chrome):
 @pytest.fixture
 def launch(chrome, monkeypatch, tmp_path):
     import sys
-    from unittest.mock import MagicMock
     from praisonai_browser.cli.commands import browser
 
     process = MagicMock()
@@ -277,6 +369,30 @@ def test_launch_preserves_result_status_after_cleanup(launch, monkeypatch, outco
     args, process = launch
     monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(return_value=outcome))
     result = CliRunner().invoke(app, [*args, "inspect"])
+    process.terminate.assert_called_once()
+    assert result.exit_code == code, result.output
+
+
+@pytest.mark.parametrize(("timeout", "code"), [(0, 3), (10, 2)])
+def test_extension_launch_preserves_timeout_and_error_codes(launch, monkeypatch, timeout, code):
+    args, process = launch
+    args[args.index("cdp")] = "extension"
+    monkeypatch.setenv("PRAISONAI_BROWSER_SKIP_EXTENSION_WAIT", "1")
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    client = MagicMock()
+    session = client.return_value.__aenter__.return_value = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={"extension_connections": 1})
+    monkeypatch.setattr("aiohttp.ClientSession", client)
+    connect = MagicMock()
+    ws = connect.return_value.__aenter__.return_value
+    ws.recv = AsyncMock(side_effect=['{"type":"status","status":"connected"}',
+                                     '{"type":"error","error":"bridge failed"}'])
+    ws.send = AsyncMock()
+    monkeypatch.setattr("websockets.connect", connect)
+    result = CliRunner().invoke(app, [*args, "inspect", "--timeout", str(timeout)])
+    assert ("Timeout after" if timeout == 0 else "bridge failed") in result.output
     process.terminate.assert_called_once()
     assert result.exit_code == code, result.output
 

@@ -3111,15 +3111,10 @@ def launch_browser(
                         
                         raise Exception(f"Extension not connected to bridge server after {elapsed}s. Manual: Load unpacked from {extension_path}")
                     
-                    try:
-                        result = await run_with_extension()
-                        if not result.get("error"):
-                            return result
-                        console.print(f"[yellow]Extension mode failed: {result.get('error')}[/yellow]")
-                        raise Exception(result.get("error", "Extension mode failed"))
-                    except Exception as e:
-                        console.print(f"[red]Extension mode error: {e}[/red]")
-                        raise
+                    result = await run_with_extension()
+                    if result.get("error"):
+                        result.setdefault("status", "error")
+                    return result
                 
                 # Auto mode: try extension first, fall back to CDP
                 if selected_engine == "auto":
