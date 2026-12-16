@@ -63,7 +63,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train → praison
 
 - `praisonai/inc/config.py::generate_config` — legacy training-config generator (shared with `agents_generator` / `inbuilt_tools`; candidate for a later C10.x move)
 - `praisonai` pyproject extra `train = ["praisonai-train[cuda]"]`
-- Wrapper base dep: `praisonai-train>=0.0.1`
+- Wrapper base dep: `praisonai-train>=0.3.3`
 
 ## Install matrix
 
