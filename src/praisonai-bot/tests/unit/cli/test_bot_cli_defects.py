@@ -672,12 +672,13 @@ class TestSecurityBannerMatchesPolicy:
 @pytest.mark.parametrize(
     "mode, option, value",
     [
+        ("progress", None, None),
         ("progress", "show_todos", True),
         ("draft", "stream_min_initial_chars", 20),
         ("draft", "stream_min_preview_dwell_ms", 1000),
     ],
 )
-def test_bot_start_passes_opted_in_streaming_to_adapter(platform, mode, option, value, clean_env, tmp_path):
+def test_bot_start_passes_streaming_to_builtin_adapter(platform, mode, option, value, clean_env, tmp_path):
     from praisonai_bot import bots
     from praisonai_bot.cli.features import bots_cli
 
@@ -694,17 +695,81 @@ def test_bot_start_passes_opted_in_streaming_to_adapter(platform, mode, option, 
     clean_env.setattr(bots, label, Bot, raising=False)
     clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: object())
     clean_env.setattr(bots_cli, "_run_bot", lambda bot: None)
+    clean_env.chdir(tmp_path)
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
     clean_env.setenv("SLACK_APP_TOKEN", "test-app-token")
     config_file = tmp_path / "bot.yaml"
+    option_yaml = f"      {option}: {value}\n" if option is not None else ""
     config_file.write_text(
         f"channels:\n  {platform}:\n    platform: {platform}\n    token: test-token\n"
-        f"    streaming:\n      mode: {mode}\n      min_interval: 0.7\n      {option}: {value}\n"
+        f"    streaming:\n      mode: {mode}\n      min_interval: 0.7\n{option_yaml}"
         "agent:\n  name: assistant\n  instructions: Be helpful.\n"
     )
 
     result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
     assert result.exit_code == 0, result.output
     assert len(configs) == 1
-    assert getattr(configs[0], option) == value
+    if option is not None:
+        assert getattr(configs[0], option) == value
     assert configs[0].mode.value == mode
     assert configs[0].min_interval == 0.7
+
+
+@pytest.mark.parametrize(
+    "streaming, supports_streaming, expected_mode",
+    [
+        ({"mode": "progress", "min_interval": 2}, True, "progress"),
+        ({"mode": "off"}, True, "off"),
+        (None, True, None),
+        ({"mode": "progress"}, False, None),
+    ],
+)
+def test_bot_start_passes_existing_streaming_to_registered_adapter(
+    streaming, supports_streaming, expected_mode, clean_env, tmp_path,
+):
+    import yaml
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.cli.features import bots_cli
+
+    class Adapter:
+        streaming_config = None
+
+        def __init__(self, token):
+            self.token = token
+
+    class StreamingAdapter(Adapter):
+        def configure_streaming(self, config):
+            self.streaming_config = config
+
+    clean_env.chdir(tmp_path)
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_entry_points", lambda self: None)
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_files", lambda self: None)
+    registry = _registry.BotPlatformRegistry()
+    clean_env.setattr(_registry, "_default_registry", registry)
+    clean_env.setattr(_registry, "_bot_registry", registry)
+    _registry.register_platform("fixture_channel", StreamingAdapter if supports_streaming else Adapter)
+
+    adapters = []
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+    channel = {"token": "test-token"}
+    if streaming is not None:
+        channel["streaming"] = streaming
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(yaml.safe_dump({
+        "auto_enable_from_env": False,
+        "agent": {"name": "assistant", "instructions": "Be helpful."},
+        "channels": {"fixture_channel": channel},
+    }), encoding="utf-8")
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    config = adapters[0].streaming_config
+    if expected_mode is None:
+        assert config is None
+    else:
+        assert config is not None
+        assert config.mode.value == expected_mode
+        if "min_interval" in streaming:
+            assert config.min_interval == streaming["min_interval"]
