@@ -993,7 +993,11 @@ def _revert_workspace(ref: str, workspace: str, verbose: bool = False) -> None:
             handler._print_error(f"No checkpoint found for: {ref}")
             return False
         # Preview what restoring will change before applying it.
-        await handler.diff(resolved, None)
+        try:
+            await handler.diff(resolved, None, strict=True)
+        except RuntimeError as exc:
+            handler._print_error(f"Cannot preview restore: {exc}")
+            return False
         return await handler.restore(resolved)
 
     if not asyncio.run(_run()):

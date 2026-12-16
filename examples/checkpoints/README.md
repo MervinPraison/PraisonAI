@@ -23,5 +23,9 @@ to recover the previous workspace. A clean restore keeps one undo slot until
 the next clean restore. Unsaved work gets its own pinned snapshot. Explicit
 IDs can select pinned history, while `last` and the list follow the current tip.
 Human previews escape control characters in paths. JSON preserves the original names.
+The list omits unmeasured change counts. Use `diff` for line counts.
+Restore stops if the target would overwrite an excluded file. A concurrent
+writer must finish before you can restore. One-shot `code --revert` requires
+strict checkpoint reads and stops if the comparison fails.
 If history cannot be read or the comparison fails, the JSON commands exit
 with status 1 and write a diagnostic to stderr, leaving stdout empty.

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from types import SimpleNamespace
@@ -99,6 +100,7 @@ def test_checkpoint_json_workflow(tmp_path, monkeypatch):
 
     newest, oldest = json.loads(invoke("list", "--limit", "2", "--json"))
     assert [newest["message"], oldest["message"]] == ["Second", "First"]
+    assert {"files_changed", "insertions", "deletions"}.isdisjoint(newest)
     assert json.loads(invoke("list", "--limit", "1", "--json")) == [newest]
     assert newest["id"] != oldest["id"]
 
@@ -166,8 +168,6 @@ def test_restore_can_recover_displaced_history(tmp_path, monkeypatch, dirty):
 
 
 def test_failed_sdk_restore_preserves_cli_undo(tmp_path, monkeypatch):
-    import asyncio
-
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     store = str(tmp_path / "store")
@@ -195,6 +195,83 @@ def test_failed_sdk_restore_preserves_cli_undo(tmp_path, monkeypatch):
     result = CliRunner().invoke(checkpoint.app, ["restore", undo, "--workspace", str(workspace)])
     assert result.exit_code == 0, result.output
     assert file.read_text() == "second"
+
+
+@pytest.mark.parametrize("mode", ["clean", "dirty", "ignored"])
+def test_restore_refuses_to_overwrite_excluded_file(tmp_path, mode):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    service = CheckpointService(workspace_dir=str(workspace), storage_dir=str(tmp_path / "store"),
+                                max_file_size=10)
+    file = workspace / (os.fsdecode(b"bad\xff.txt") if os.name == "posix" else "x")
+
+    async def run():
+        assert await service.initialize()
+        file.write_bytes(b"small")
+        first = await service.save("first")
+        file.unlink()
+        assert (await service.save("deleted")).success
+        if mode == "ignored":
+            (workspace / ".gitignore").write_text("*txt\nx\n")
+        contents = b"ignored" if mode == "ignored" else b"x" * 20
+        file.write_bytes(contents)
+        if mode == "dirty":
+            (workspace / "other").write_text("edit")
+        result = await service.restore(first.checkpoint.id)
+        assert not result.success and result.recovery_id is None
+        assert file.read_bytes() == contents
+
+    asyncio.run(run())
+
+
+def test_interrupted_restore_retains_undo_and_excludes_other_writers(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    file = workspace / "file"
+    kwargs = dict(workspace_dir=str(workspace), storage_dir=str(tmp_path / "store"))
+    service = CheckpointService(**kwargs)
+    other = CheckpointService(**kwargs)
+
+    async def run():
+        assert await service.initialize() and await other.initialize()
+        file.write_text("A")
+        a = await service.save("a")
+        file.write_text("B")
+        b = await service.save("b")
+        assert (await service.restore(a.checkpoint.id)).success
+
+        async def interrupt(target):
+            overlap = await other.restore(target)
+            assert not overlap.success and "busy" in overlap.error.lower()
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_restore_unlocked", interrupt)
+            with pytest.raises(asyncio.CancelledError):
+                await service.restore(b.checkpoint.id)
+        assert file.read_text() == "A"
+        pinned = await other.list_checkpoints(include_recovery=True)
+        assert b.checkpoint.id in {cp.id for cp in pinned}
+        assert (await other.restore(b.checkpoint.id)).success
+        assert file.read_text() == "B"
+
+    asyncio.run(run())
+
+
+def test_one_shot_revert_aborts_on_failed_preview(monkeypatch, tmp_path):
+    import typer
+    from praisonai_code.cli.commands.code import _revert_workspace
+    from praisonai_code.cli.features.checkpoints import CheckpointsHandler
+
+    service = create_autospec(CheckpointService, instance=True)
+    service.list_checkpoints.return_value = [SimpleNamespace(id="abc12345")]
+    service.diff.side_effect = RuntimeError("preview failed")
+    monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=service))
+    with pytest.raises(typer.Exit) as exc:
+        _revert_workspace("abc12345", str(tmp_path))
+    assert exc.value.exit_code == 1
+    service.diff.assert_awaited_once_with("abc12345", None, strict=True)
+    service.restore.assert_not_awaited()
 
 
 def test_json_empty_diff_and_failed_git_operations(tmp_path, monkeypatch):

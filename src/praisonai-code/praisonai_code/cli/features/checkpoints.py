@@ -51,14 +51,14 @@ class CheckpointsHandler:
             await self._service.initialize()
         return self._service
 
-    async def _get_json_service(self):
+    async def _get_strict_service(self):
         """Older SDKs silently return empty results on Git errors."""
         from inspect import signature
 
         service = await self._get_service()
         if any("strict" not in signature(method).parameters
                for method in (service.list_checkpoints, service.diff)):
-            raise RuntimeError("For checkpoint JSON output, upgrade praisonaiagents to a version with strict checkpoint reads.")
+            raise RuntimeError("Please upgrade praisonaiagents to a version with strict checkpoint reads.")
         return service
     
     async def save(self, message: str, allow_empty: bool = False, quiet: bool = False) -> bool:
@@ -156,8 +156,14 @@ class CheckpointsHandler:
             else:
                 self._print_info("No checkpoints found")
         else:
-            service = await self._get_json_service()
+            service = await self._get_strict_service()
             checkpoints = await service.list_checkpoints(limit=limit, strict=True)
+            # Git log supplies metadata only, not measured change counts.
+            return [
+                {key: value for key, value in cp.to_dict().items()
+                 if key not in {"files_changed", "insertions", "deletions"}}
+                for cp in checkpoints
+            ]
         return [cp.to_dict() for cp in checkpoints]
     
     def _print_checkpoints_table(self, checkpoints):
@@ -191,6 +197,7 @@ class CheckpointsHandler:
         to_id: Optional[str] = None,
         *,
         display: bool = True,
+        strict: bool = False,
     ) -> dict:
         """
         Show diff between checkpoints.
@@ -199,17 +206,19 @@ class CheckpointsHandler:
             from_id: Starting checkpoint (default: previous)
             to_id: Ending checkpoint (default: current)
             display: Print the human-readable summary
+            strict: Require a successful preview before a destructive restore.
             
         Returns:
             Diff dictionary
         """
-        if display:
+        if display and not strict:
             service = await self._get_service()
             diff = await service.diff(from_id, to_id)
-            self._print_diff(diff)
         else:
-            service = await self._get_json_service()
+            service = await self._get_strict_service()
             diff = await service.diff(from_id, to_id, strict=True)
+        if display:
+            self._print_diff(diff)
         return diff.to_dict()
     
     def _print_diff(self, diff):
