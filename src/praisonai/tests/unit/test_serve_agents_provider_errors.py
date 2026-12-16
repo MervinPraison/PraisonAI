@@ -162,3 +162,24 @@ def test_native_provider_failure_reaches_the_route(agents_file, monkeypatch, tmp
         assert result.status_code == expected[0], result.text
         assert result.json()["code"] == expected[1]
         assert "Controlled provider failure" not in result.text
+
+
+def test_unreadable_agent_yaml_stays_an_internal_error(agents_file, monkeypatch):
+    import builtins
+    import errno
+
+    app, route = _apps(agents_file)[0]
+    with TestClient(app) as client:
+        read = builtins.open
+
+        def open_config(path, *args, **kwargs):
+            if path == agents_file:
+                raise PermissionError(errno.EACCES, "Permission denied", agents_file)
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", open_config)
+        result = client.post(route, json={"query": "Hello"})
+
+    assert result.status_code == 500
+    assert result.json()["error"] == "Internal server error"
+    assert agents_file not in result.text

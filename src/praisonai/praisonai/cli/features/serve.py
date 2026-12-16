@@ -63,6 +63,7 @@ def _internal_error():
 
 def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
     """Map provider failures to fixed HTTP payloads without internal details."""
+    from praisonaiagents.errors import LLMError
     from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
 
     seen = set()
@@ -70,7 +71,7 @@ def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
     while isinstance(current, Exception) and id(current) not in seen:
         seen.add(id(current))
         message = str(current).lower()
-        if (
+        if not isinstance(current, OSError) and (
             getattr(current, "code", None) == "model_not_found"
             or getattr(current, "error_category", None) == "model_not_found"
             or "model_not_found" in message
@@ -86,7 +87,18 @@ def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
                 ),
             }
 
-        category = classify_error(current)
+        # The shared classifier also understands generic messages. Require a
+        # provider signal before using its auth/rate-limit mapping at an HTTP
+        # boundary that handles local configuration and file errors too.
+        provider_error = (
+            isinstance(current, LLMError)
+            or (getattr(current, "status_code", None) is not None and hasattr(current, "response"))
+            or any(
+                cls.__name__ in {"AuthenticationError", "PermissionDeniedError", "RateLimitError"}
+                for cls in type(current).__mro__
+            )
+        )
+        category = classify_error(current) if provider_error else None
         if category == ErrorCategory.AUTH:
             return {
                 "status": 401,
