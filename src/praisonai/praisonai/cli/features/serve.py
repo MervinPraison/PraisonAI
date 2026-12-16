@@ -61,6 +61,87 @@ def _internal_error():
     )
 
 
+def _exception_text_chain(exc: BaseException) -> str:
+    """Flatten ``exc`` + cause/context messages for safe classification only."""
+    parts: List[str] = []
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    return "\n".join(parts)
+
+
+def _classify_agents_exception(exc: BaseException) -> Optional[Dict[str, Any]]:
+    """Map known LLM/provider failures to a safe client payload.
+
+    Returns ``None`` for unknown errors (caller should use :func:`_internal_error`).
+    Never includes exception text, paths, or provider bodies — only fixed strings
+    (regression #6268).
+    """
+    text = _exception_text_chain(exc).lower()
+    name = type(exc).__name__.lower()
+
+    if (
+        "authenticationerror" in name
+        or "invalid_api_key" in text
+        or "incorrect api key" in text
+        or "invalid api key" in text
+        or "authentication failed" in text
+    ):
+        return {
+            "status": 401,
+            "code": "auth",
+            "error": "Authentication failed for the configured LLM provider",
+        }
+
+    if "ratelimiterror" in name or "rate limit" in text or "rate_limit" in text:
+        return {
+            "status": 429,
+            "code": "rate_limit",
+            "error": "LLM provider rate limit exceeded",
+        }
+
+    # Typical OpenAI project gating when catalogue/default model is not entitled.
+    if (
+        "does not have access to model" in text
+        or "model_not_found" in text
+        or ("the model `" in text and "does not exist" in text)
+        or ("model" in text and "not found" in text and "404" in text)
+    ):
+        return {
+            "status": 422,
+            "code": "model_not_entitled",
+            "error": (
+                "Configured LLM model is unavailable for this API key. "
+                "Set llm: in agents.yaml or PRAISONAI_MODEL to a model your project can use."
+            ),
+        }
+
+    return None
+
+
+def _agents_invoke_error(exc: BaseException):
+    """HTTP response for ``POST /agents`` failures: classified when possible,
+    otherwise opaque 500. Always logs the real cause under ``error_id``."""
+    from fastapi.responses import JSONResponse
+
+    classified = _classify_agents_exception(exc)
+    if classified is None:
+        return _internal_error()
+
+    error_id = _log_error_id()
+    return JSONResponse(
+        {
+            "error": classified["error"],
+            "code": classified["code"],
+            "error_id": error_id,
+        },
+        status_code=classified["status"],
+    )
+
+
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Env var carrying the JSON-serialised {"builder": name, "config": {...}} used by
@@ -526,8 +607,8 @@ Launch PraisonAI servers with unified discovery support.
             try:
                 result = await _run_query(request, query)
                 return {"response": result}
-            except Exception:
-                return _internal_error()
+            except Exception as exc:
+                return _agents_invoke_error(exc)
 
         # Add simple /agents/{agent_name} endpoint for n8n compatibility. The
         # path segment is accepted as a compatibility alias only: it runs the
@@ -554,8 +635,8 @@ Launch PraisonAI servers with unified discovery support.
             try:
                 result = await _run_query(request, query)
                 return {"response": str(result)}
-            except Exception:
-                return _internal_error()
+            except Exception as exc:
+                return _agents_invoke_error(exc)
         
         # Add endpoint to discovery
         discovery.add_endpoint(EndpointInfo(
@@ -1089,8 +1170,8 @@ Launch PraisonAI servers with unified discovery support.
                 query = _query_from_body(body)
                 try:
                     return {"response": await run_query(query)}
-                except Exception:
-                    return _internal_error()
+                except Exception as exc:
+                    return _agents_invoke_error(exc)
 
             self._add_a2a_route(app, run_query)
             discovery.add_provider(ProviderInfo(
