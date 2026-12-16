@@ -77,10 +77,22 @@ def enqueue_inbound(dlq: Any, *, authority: str = "", **fields: Any) -> Any:
     Custom duck-typed DLQs predating Issue #7159 keep working unchanged.
     """
     if authority:
+        import inspect
+
         try:
+            params = inspect.signature(dlq.enqueue).parameters.values()
+        except (TypeError, ValueError):
+            params = ()
+        params = list(params)
+        if any(p.name == "authority" for p in params):
             return dlq.enqueue(authority=authority, **fields)
-        except TypeError:
-            logger.debug("DLQ %r does not accept authority; storing without it", dlq)
+        if not params or any(p.kind is p.VAR_KEYWORD for p in params):
+            try:  # cannot tell from the signature; try, then fall back
+                return dlq.enqueue(authority=authority, **fields)
+            except TypeError as e:
+                if "authority" not in str(e):
+                    raise
+        logger.debug("DLQ %r does not accept authority; storing without it", dlq)
     return dlq.enqueue(**fields)
 
 
@@ -158,7 +170,11 @@ class InboundDLQ:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON entries(ts)")
             cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
             if "authority" not in cols:  # migrate pre-#7159 databases
-                conn.execute("ALTER TABLE entries ADD COLUMN authority TEXT DEFAULT ''")
+                try:
+                    conn.execute("ALTER TABLE entries ADD COLUMN authority TEXT DEFAULT ''")
+                except sqlite3.OperationalError as e:  # another process migrated first
+                    if "duplicate column" not in str(e).lower():
+                        raise
 
     # ── Mutations ───────────────────────────────────────────────────
     def enqueue(

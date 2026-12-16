@@ -1817,7 +1817,12 @@ class BotSessionManager:
                                 try:
                                     from ._dlq import enqueue_inbound
 
-                                    _frozen = self._freeze_authority(agent, tool_policy)
+                                    _frozen = self._freeze_authority(
+                                        agent,
+                                        tool_policy.frozen
+                                        if isinstance(tool_policy, _ChainedToolFilter)
+                                        else tool_policy,
+                                    )
                                     await loop.run_in_executor(
                                         None,
                                         lambda: enqueue_inbound(
@@ -2948,11 +2953,11 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
 class _ChainedToolFilter:
     """Apply two ``filter_tools`` policies in turn, so a tool must pass both."""
 
-    def __init__(self, first: Any, second: Any) -> None:
-        self._first, self._second = first, second
+    def __init__(self, frozen: Any, live: Any) -> None:
+        self.frozen, self.live = frozen, live
 
     def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
-        return self._second.filter_tools(self._first.filter_tools(tools))
+        return self.live.filter_tools(self.frozen.filter_tools(tools))
 
 
 def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optional[Any]:

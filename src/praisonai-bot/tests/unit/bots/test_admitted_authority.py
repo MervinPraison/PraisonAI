@@ -211,3 +211,54 @@ def test_stricter_tool_policy_chains_a_custom_live_filter():
     combined = _stricter_tool_policy(ToolPolicy(deny_tools={"run_shell"}), DropWebSearch())
     tools = [_named("run_shell"), _named("web_search"), _named("read_file")]
     assert [t.__name__ for t in combined.filter_tools(tools)] == ["read_file"]
+
+
+def test_admitted_turn_serialises_every_tool_policy_field():
+    import dataclasses
+
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+    policy = ToolPolicy(allow_tools={"a"}, deny_tools={"b"}, deny_substrings=["c"])
+    stored = _AdmittedTurn(agent="x", tool_policy=policy).to_dict()["tool_policy"]
+    assert set(stored) == {f.name for f in dataclasses.fields(ToolPolicy)}
+
+
+def test_dlq_with_explicit_authority_error_is_not_retried():
+    from praisonai_bot.bots._dlq import enqueue_inbound
+
+    class StrictDLQ:
+        def __init__(self):
+            self.calls = 0
+
+        def enqueue(self, *, authority="", **kw):
+            self.calls += 1
+            raise TypeError("bad row")
+
+    dlq = StrictDLQ()
+    with pytest.raises(TypeError):
+        enqueue_inbound(dlq, authority="{}", platform="t", user_id="u", prompt="p", error="e")
+    assert dlq.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_recovery_under_custom_live_filter_parks_the_saved_policy(tmp_path):
+    class Custom:
+        def filter_tools(self, tools):
+            return list(tools)
+
+    agent = FlakyAgent([_named("run_shell"), _named("web_search")])
+    journal = InboundJournal(path=tmp_path / "ingress.sqlite")
+    dlq = InboundDLQ(path=tmp_path / "dlq.sqlite")
+    mgr = BotSessionManager(platform="telegram", ingress_journal=journal, dlq=dlq)
+
+    with pytest.raises(RuntimeError):
+        await mgr.chat(agent, "u1", "hi", message_id="m1", tool_policy=UNTRUSTED)
+    agent.calls = 0  # the redelivery fails too
+    with pytest.raises(RuntimeError):
+        await mgr.chat(agent, "u1", "hi", message_id="m1", tool_policy=Custom())
+
+    entries = dlq.list()
+    assert len(entries) == 2, [e.authority for e in entries]
+    entry = max(entries, key=lambda e: e.id)
+    grant = _AdmittedTurn.from_dict(json.loads(entry.authority))
+    assert grant is not None and grant.tool_policy == UNTRUSTED
