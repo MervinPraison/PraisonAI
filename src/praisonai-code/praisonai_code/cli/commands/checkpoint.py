@@ -54,7 +54,7 @@ def _handler(workspace: Optional[str] = None, verbose: bool = False):
     )
 
 
-async def _resolve_checkpoint_id(handler, ref: str) -> Optional[str]:
+async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False) -> Optional[str]:
     """Resolve a checkpoint reference (an id/short_id or the literal 'last').
 
     Resolution order: literal ``last``/``latest`` -> exact id/short_id ->
@@ -63,7 +63,8 @@ async def _resolve_checkpoint_id(handler, ref: str) -> Optional[str]:
     checkpoint.
 
     Returns the resolved checkpoint id, or ``None`` when no matching (or an
-    ambiguous) checkpoint reference is given.
+    ambiguous) checkpoint reference is given. In JSON mode an ambiguous
+    reference exits immediately with a single diagnostic on stderr.
     """
     service = await handler._get_service()
     checkpoints = await service.list_checkpoints(limit=100)
@@ -82,7 +83,11 @@ async def _resolve_checkpoint_id(handler, ref: str) -> Optional[str]:
     if len(prefix_matches) == 1:
         return prefix_matches[0]
     if len(prefix_matches) > 1:
-        handler._print_error(f"Ambiguous checkpoint reference: {ref}")
+        message = f"Ambiguous checkpoint reference: {ref}"
+        if json_output:
+            typer.echo(message, err=True)
+            raise typer.Exit(1)
+        handler._print_error(message)
     return None
 
 
@@ -168,10 +173,12 @@ def diff(
         # Resolve the same references restore accepts ('last'/short id/prefix)
         # so `diff last` or `diff <short_id>` don't reach git as literal refs.
         resolved_from = (
-            await _resolve_checkpoint_id(handler, from_id) if from_id else None
+            await _resolve_checkpoint_id(handler, from_id, json_output=json_output)
+            if from_id else None
         )
         resolved_to = (
-            await _resolve_checkpoint_id(handler, to_id) if to_id else None
+            await _resolve_checkpoint_id(handler, to_id, json_output=json_output)
+            if to_id else None
         )
         if from_id and resolved_from is None:
             if json_output:

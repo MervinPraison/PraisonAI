@@ -1,8 +1,31 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from typer.testing import CliRunner
 
 from praisonai.cli.commands import checkpoint
+
+
+@pytest.mark.parametrize("refs", [("abc", "last"), ("last", "abc")])
+def test_diff_json_ambiguous_prefix_uses_stderr(monkeypatch, tmp_path, refs):
+    from praisonai_code.cli.features.checkpoints import CheckpointsHandler
+
+    service = AsyncMock()
+    service.list_checkpoints.return_value = [
+        SimpleNamespace(id=value, short_id=value[:7])
+        for value in ("abc1234567", "abc7654321")
+    ]
+    monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
+    result = CliRunner().invoke(
+        checkpoint.app, ["diff", *refs, "--json", "--workspace", str(tmp_path)]
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "Ambiguous checkpoint reference: abc"
+    service.diff.assert_not_awaited()
 
 
 def test_checkpoint_json_workflow(tmp_path, monkeypatch):
