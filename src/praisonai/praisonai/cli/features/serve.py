@@ -70,8 +70,22 @@ def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
     current = exc
     while isinstance(current, Exception) and id(current) not in seen:
         seen.add(id(current))
+        # Only consider explicit causes. A local error can have a provider
+        # exception as implicit context simply because it was raised later.
+        provider_error = (
+            isinstance(current, LLMError)
+            or (getattr(current, "status_code", None) is not None and hasattr(current, "response"))
+            or any(
+                cls.__name__ in {"AuthenticationError", "PermissionDeniedError", "RateLimitError", "NotFoundError"}
+                for cls in type(current).__mro__
+            )
+        )
+        if not provider_error:
+            current = current.__cause__
+            continue
+
         message = str(current).lower()
-        if not isinstance(current, OSError) and (
+        if (
             getattr(current, "code", None) == "model_not_found"
             or getattr(current, "error_category", None) == "model_not_found"
             or "model_not_found" in message
@@ -79,7 +93,7 @@ def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
             or ("the model `" in message and "does not exist" in message)
         ):
             return {
-                "status": 422,
+                "status": 502,
                 "code": "model_not_entitled",
                 "error": (
                     "Configured LLM model is unavailable for this API key. "
@@ -87,38 +101,25 @@ def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
                 ),
             }
 
-        # The shared classifier also understands generic messages. Require a
-        # provider signal before using its auth/rate-limit mapping at an HTTP
-        # boundary that handles local configuration and file errors too.
-        provider_error = (
-            isinstance(current, LLMError)
-            or (getattr(current, "status_code", None) is not None and hasattr(current, "response"))
-            or any(
-                cls.__name__ in {"AuthenticationError", "PermissionDeniedError", "RateLimitError"}
-                for cls in type(current).__mro__
-            )
-        )
-        category = classify_error(current) if provider_error else None
+        category = classify_error(current)
         if category == ErrorCategory.AUTH:
             return {
-                "status": 401,
+                "status": 502,
                 "code": "auth",
                 "error": "Authentication failed for the configured LLM provider",
             }
         if category == ErrorCategory.RATE_LIMIT:
             return {
-                "status": 429,
+                "status": 503,
                 "code": "rate_limit",
                 "error": "LLM provider rate limit exceeded",
             }
-        current = current.__cause__ or (
-            None if current.__suppress_context__ else current.__context__
-        )
+        current = current.__cause__
 
     return None
 
 
-def _agents_invoke_error(exc: BaseException):
+def _agents_invoke_error(exc: Exception):
     """HTTP response for ``POST /agents`` failures: classified when possible,
     otherwise opaque 500. Always logs the real cause under ``error_id``."""
     from fastapi.responses import JSONResponse

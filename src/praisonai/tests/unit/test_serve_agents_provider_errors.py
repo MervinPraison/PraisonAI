@@ -1,7 +1,7 @@
 """Serve agents: map known LLM provider failures to safe HTTP codes.
 
-Opaque 500 remains the default (#6268). Model entitlement / auth / rate-limit
-get fixed status codes and fixed messages — never exception text or paths.
+Opaque 500 remains the default (#6268). Upstream model and auth errors return
+502 and rate limits return 503 with fixed messages — never exception text or paths.
 """
 
 from __future__ import annotations
@@ -44,13 +44,17 @@ def _boom(monkeypatch, exc: BaseException):
 # --- classifier (unit, no FastAPI) -------------------------------------------
 
 
+class NotFoundError(Exception):
+    pass
+
+
 def test_classify_model_not_entitled():
-    exc = RuntimeError(
+    exc = NotFoundError(
         "Error code: 404 - Project `proj_x` does not have access to model `gpt-5.4`"
     )
     out = _classify_agents_exception(exc)
     assert out is not None
-    assert out["status"] == 422
+    assert out["status"] == 502
     assert out["code"] == "model_not_entitled"
     assert "llm:" in out["error"]
     assert "proj_x" not in out["error"]
@@ -63,7 +67,7 @@ def test_classify_auth():
 
     out = _classify_agents_exception(AuthenticationError("Incorrect API key provided: sk-secret"))
     assert out is not None
-    assert out["status"] == 401
+    assert out["status"] == 502
     assert out["code"] == "auth"
     assert "sk-secret" not in out["error"]
 
@@ -74,7 +78,7 @@ def test_classify_rate_limit():
 
     out = _classify_agents_exception(RateLimitError("Rate limit exceeded for gpt-4o"))
     assert out is not None
-    assert out["status"] == 429
+    assert out["status"] == 503
     assert out["code"] == "rate_limit"
 
 
@@ -85,10 +89,10 @@ def test_classify_unknown_stays_none():
 # --- HTTP endpoints ----------------------------------------------------------
 
 
-def test_model_not_entitled_returns_422(agents_file, monkeypatch, caplog):
+def test_model_not_entitled_returns_502(agents_file, monkeypatch, caplog):
     _boom(
         monkeypatch,
-        RuntimeError(
+        NotFoundError(
             "openai.NotFoundError: Project does not have access to model `gpt-5.4` "
             "and leaked /etc/secret/path sk-leaked"
         ),
@@ -96,7 +100,7 @@ def test_model_not_entitled_returns_422(agents_file, monkeypatch, caplog):
     for app, route in _apps(agents_file):
         caplog.clear()
         resp = TestClient(app).post(route, json={"query": "hi"})
-        assert resp.status_code == 422, route
+        assert resp.status_code == 502, route
         body = resp.json()
         assert body["code"] == "model_not_entitled"
         assert body["error_id"]
@@ -117,15 +121,18 @@ def test_unknown_error_still_opaque_500(agents_file, monkeypatch):
 
 
 @pytest.mark.parametrize("status, code, expected", [
-    (401, "invalid_api_key", (401, "auth")),
-    (429, "rate_limit_exceeded", (429, "rate_limit")),
-    (404, "model_not_found", (422, "model_not_entitled")),
+    (401, "invalid_api_key", (502, "auth")),
+    (429, "rate_limit_exceeded", (503, "rate_limit")),
+    (404, "model_not_found", (502, "model_not_entitled")),
 ])
 def test_native_provider_failure_reaches_the_route(agents_file, monkeypatch, tmp_path, status, code, expected):
     import httpx
     from pathlib import Path
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     Path(agents_file).write_text(
         "framework: praisonai\n"
@@ -183,3 +190,17 @@ def test_unreadable_agent_yaml_stays_an_internal_error(agents_file, monkeypatch)
     assert result.status_code == 500
     assert result.json()["error"] == "Internal server error"
     assert agents_file not in result.text
+
+
+
+def test_implicit_provider_context_does_not_relabel_a_local_error(agents_file, monkeypatch):
+    class AuthenticationError(Exception):
+        pass
+
+    local = PermissionError("Permission denied on a local file")
+    local.__context__ = AuthenticationError("Invalid API key")
+    _boom(monkeypatch, local)
+    for app, route in _apps(agents_file):
+        result = TestClient(app).post(route, json={"query": "Hello"})
+        assert result.status_code == 500
+        assert result.json()["error"] == "Internal server error"
