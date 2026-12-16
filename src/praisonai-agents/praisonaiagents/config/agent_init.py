@@ -1181,6 +1181,15 @@ def resolve_agent_tools(
         resolved = resolve_list(tools)
         if len(resolved) > 1:
             resolved = _deduplicate_python_tools(resolved, agent_name)
+    elif (
+        tools is not None
+        and not isinstance(tools, (bytes, dict, type))
+        and hasattr(tools, "as_tools")
+        and callable(tools.as_tools)
+    ):
+        resolved = resolve_list(list(tools.as_tools()))
+        if len(resolved) > 1:
+            resolved = _deduplicate_python_tools(resolved, agent_name)
     else:
         resolved = tools or []
 

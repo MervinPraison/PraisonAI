@@ -222,3 +222,16 @@ class TestFormatPercent:
         from praisonaiagents.context import format_percent
         assert format_percent(1.1) == "110.0%"
         assert format_percent(1.5) == "150.0%"
+
+
+class TestPositiveDimsBoolGuard:
+    """Ensure bool values are rejected as image dimensions."""
+
+    def test_positive_dims_rejects_booleans(self):
+        from praisonaiagents.context.tokens import _positive_dims
+
+        assert _positive_dims({"width": True, "height": 100}) is None
+        assert _positive_dims({"width": 100, "height": True}) is None
+        assert _positive_dims({"width": True, "height": True}) is None
+        assert _positive_dims({"width": False, "height": 100}) is None
+        assert _positive_dims({"width": 640, "height": 480}) == (640, 480)

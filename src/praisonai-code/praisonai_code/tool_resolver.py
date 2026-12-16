@@ -112,6 +112,16 @@ _quiet_lookup: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "quiet_tool_lookup", default=False,
 )
 
+# Desktop computer-use tool names lazily resolved via ``praisonai.computer``.
+_COMPUTER_TOOL_NAMES = frozenset({
+    "computer",
+    "observe_screen",
+    "guide_highlight",
+    "perform_action",
+    "run_batched_plan",
+    "stop_computer_session",
+})
+
 
 class ToolSource(Protocol):
     """Protocol for anything that can provide tools."""
@@ -322,6 +332,8 @@ class ToolResolver:
         # tools/ tree instead of returning a stale first-scan result.
         self._local_tools_dir_cache: Dict[str, Dict[str, Any]] = {}
         self._local_tools_dir_lock = threading.Lock()
+        self._computer_tools_instance: Optional[Any] = None
+        self._computer_tools_lock = threading.Lock()
         self._registry = registry
         self._source_registry = source_registry
         
@@ -388,6 +400,8 @@ class ToolResolver:
                             lambda n: self._resolve_from_praisonai_tools(n)),
             _CallableSource("core-registry",
                             lambda n: self._resolve_from_registry(n)),
+            _CallableSource("computer-tools",
+                            lambda n: self._resolve_from_computer_tools(n)),
         ]
 
     def _entry_point_sources(self) -> List[ToolSource]:
@@ -578,6 +592,39 @@ class ToolResolver:
             logger.debug(f"Error resolving '{name}' from registry: {e}")
         
         return None
+
+    def _resolve_from_computer_tools(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
+        """Lazily resolve desktop computer-use tools via ``importlib``.
+
+        Preserves Tier 2 dependency isolation (no static ``praisonai`` import)
+        and pays zero import cost for unrelated tool names.
+        """
+        if name not in _COMPUTER_TOOL_NAMES:
+            return None
+        try:
+            import importlib
+
+            mod = importlib.import_module("praisonai.computer")
+            computer_tools_cls = getattr(mod, "ComputerTools", None)
+            if computer_tools_cls is None:
+                return _ResolveResult(None, cacheable=False)
+            if name == "computer":
+                return _ResolveResult(computer_tools_cls)
+            with self._computer_tools_lock:
+                if self._computer_tools_instance is None:
+                    self._computer_tools_instance = computer_tools_cls(mode="guide")
+                instance = self._computer_tools_instance
+            method = getattr(instance, name, None)
+            if callable(method):
+                return _ResolveResult(method)
+        except ImportError:
+            return _ResolveResult(None, cacheable=False)
+        except Exception as e:
+            logger.debug("Error resolving computer tool %r: %s", name, e)
+            return _ResolveResult(None, cacheable=False)
+        return _ResolveResult(None)
     
     def invalidate(self, name: Optional[str] = None) -> None:
         """Invalidate cached tool lookups.

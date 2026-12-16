@@ -228,5 +228,152 @@ class TestInputValidation:
         fake.scroll.assert_not_called()
 
 
+class TestScreenshotReturnImage:
+    """Verify backward-compatible str default and multimodal ToolResult opt-in."""
+
+    def setup_method(self):
+        _reset_approval()
+
+    def teardown_method(self):
+        _reset_approval()
+
+    def test_screenshot_default_returns_str(self, monkeypatch):
+        from unittest.mock import MagicMock
+        from praisonaiagents.tools import computer_screenshot, computer_tools
+
+        fake = MagicMock()
+        fake.screenshot.return_value.size = (640, 480)
+        monkeypatch.setattr(computer_tools, "_get_backend", lambda: fake)
+        result = computer_screenshot()
+        assert isinstance(result, str)
+        assert result == "Screenshot captured (640x480)"
+
+    def test_screenshot_return_image_returns_tool_result(self, monkeypatch):
+        from unittest.mock import MagicMock
+        from praisonaiagents.tools import ToolResult, computer_screenshot, computer_tools
+
+        fake_png = b"\x89PNG\r\n\x1a\nfake-png-payload"
+
+        class _FakeImage:
+            size = (1280, 720)
+
+            def save(self, target, format=None):
+                if hasattr(target, "write"):
+                    assert format == "PNG"
+                    target.write(fake_png)
+
+        fake = MagicMock()
+        fake.screenshot.return_value = _FakeImage()
+        monkeypatch.setattr(computer_tools, "_get_backend", lambda: fake)
+
+        result = computer_screenshot(return_image=True)
+        assert isinstance(result, ToolResult)
+        assert result.is_multimodal is True
+        assert result.output == "Screenshot captured (1280x720)"
+        assert isinstance(result.content, list)
+        assert len(result.content) == 2
+        assert result.content[0] == {"type": "text", "text": "Screenshot captured (1280x720)"}
+        assert result.content[1]["type"] == "image"
+        assert result.content[1]["mime"] == "image/png"
+        assert result.content[1]["data"] == fake_png
+
+
+class TestApprovalRegistryIntegration:
+    """Verify fail-closed ApprovalRegistry wiring for computer control tools."""
+
+    def setup_method(self):
+        from praisonaiagents.approval import get_approval_registry
+
+        _reset_approval()
+        reg = get_approval_registry()
+        self._prev_backend = reg._configured_backend(None)
+        reg.remove_backend()
+        reg.clear_approved()
+
+    def teardown_method(self):
+        from praisonaiagents.approval import get_approval_registry
+
+        _reset_approval()
+        reg = get_approval_registry()
+        reg.clear_approved()
+        if self._prev_backend is not None:
+            reg.set_backend(self._prev_backend)
+        else:
+            reg.remove_backend()
+
+    def test_registry_backend_approves_without_callback(self, monkeypatch):
+        from unittest.mock import MagicMock
+        from praisonaiagents.approval import get_approval_registry
+        from praisonaiagents.approval.protocols import ApprovalDecision
+        from praisonaiagents.tools import computer_click, computer_tools
+
+        seen = []
+
+        class _AllowBackend:
+            def request_approval_sync(self, request):
+                seen.append(request)
+                return ApprovalDecision(approved=True, reason="allowed in test")
+
+        fake = MagicMock()
+        monkeypatch.setattr(computer_tools, "_get_backend", lambda: fake)
+        get_approval_registry().set_backend(_AllowBackend())
+
+        result = computer_click(42, 84, button="left")
+        assert "denied" not in result.lower()
+        fake.click.assert_called_once_with(x=42, y=84, button="left")
+        assert len(seen) == 1
+        assert seen[0].tool_name == "computer_click"
+        assert seen[0].arguments == {"x": 42, "y": 84, "button": "left"}
+        assert seen[0].risk_level == "critical"
+
+    def test_registry_backend_denies_without_callback(self, monkeypatch):
+        from unittest.mock import MagicMock
+        from praisonaiagents.approval import get_approval_registry
+        from praisonaiagents.approval.protocols import ApprovalDecision
+        from praisonaiagents.tools import computer_click, computer_tools
+
+        class _DenyBackend:
+            def request_approval_sync(self, request):
+                return ApprovalDecision(approved=False, reason="denied in test")
+
+        fake = MagicMock()
+        monkeypatch.setattr(computer_tools, "_get_backend", lambda: fake)
+        get_approval_registry().set_backend(_DenyBackend())
+
+        result = computer_click(11, 22)
+        assert "denied" in result.lower()
+        fake.click.assert_not_called()
+
+    def test_fail_closed_even_on_interactive_tty_without_backend(self, monkeypatch):
+        import sys
+        from unittest.mock import MagicMock
+        from praisonaiagents.approval import backends as approval_backends
+        from praisonaiagents.tools import computer_click, computer_tools
+
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(
+            approval_backends,
+            "ConsoleBackend",
+            lambda *a, **kw: pytest.fail("ConsoleBackend must not be used when unconfigured"),
+        )
+        fake = MagicMock()
+        monkeypatch.setattr(computer_tools, "_get_backend", lambda: fake)
+
+        result = computer_click(5, 5)
+        assert "denied" in result.lower()
+        fake.click.assert_not_called()
+
+    def test_reset_callback_does_not_clobber_registry_backend(self):
+        from praisonaiagents.approval import get_approval_registry
+        from praisonaiagents.tools import set_computer_approval
+
+        sentinel = object()
+        reg = get_approval_registry()
+        reg.set_backend(sentinel)
+        set_computer_approval(lambda action: True)
+        set_computer_approval(None)
+        assert reg._configured_backend(None) is sentinel
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

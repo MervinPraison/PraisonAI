@@ -130,6 +130,8 @@ jobs:
 
       - name: Build the bundle
         working-directory: src/praisonai-desktop/src-tauri
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
         run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: The Windows binary must carry the release version
