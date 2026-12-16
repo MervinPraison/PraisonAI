@@ -174,6 +174,57 @@ class TestModelInfoResolution:
 
         assert budgeter.get_model_limit("someprovider/tiny-32k") == 32768
 
+    def test_output_reserve_leaves_room_when_it_fills_window(self, monkeypatch):
+        """A reserve as large as the window is capped so usable stays positive."""
+        import praisonaiagents.context.budgeter as budgeter
+        from praisonaiagents.context.policy import CompactionRoute, get_default_policy
+
+        fake_cost = {
+            "local-8k": {"max_input_tokens": 8192, "max_output_tokens": 8192},
+            "big-out": {"max_input_tokens": 200000, "max_output_tokens": 128000},
+            # No output limit listed, so the 8000 default applies.
+            "unlisted-8k": {"max_input_tokens": 8192},
+        }
+        monkeypatch.setitem(
+            __import__("sys").modules, "litellm", type("m", (), {"model_cost": fake_cost})
+        )
+
+        assert budgeter.get_output_reserve("local-8k") == 2048
+        assert budgeter.ContextBudgeter(model="local-8k").usable == 6144
+        # A reserve just below the window is treated the same way.
+        assert budgeter.get_output_reserve("unlisted-8k") == 2048
+        # A reserve below the window is left alone.
+        assert budgeter.get_output_reserve("big-out") == 128000
+
+        result = get_default_policy().compute_context_budget(
+            messages=[{"role": "user", "content": "hi"}], model="local-8k"
+        )
+        assert result.route == CompactionRoute.FITS
+        result = get_default_policy().compute_context_budget(
+            messages=[{"role": "user", "content": "hi"}], model="unlisted-8k"
+        )
+        assert result.route == CompactionRoute.FITS
+
+    def test_output_reserve_uses_the_budgeters_effective_window(self, monkeypatch):
+        import sys
+        from types import SimpleNamespace
+
+        from praisonaiagents.context.budgeter import ContextBudgeter
+
+        model_cost = {"local-8k": {"max_input_tokens": 8192, "max_output_tokens": 8192}}
+        monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(model_cost=model_cost))
+
+        larger = ContextBudgeter(model="local-8k", model_limit=16384)
+        assert larger.output_reserve == 8192
+        assert larger.usable == 8192
+
+        smaller = ContextBudgeter(model="local-8k", model_limit=1024)
+        assert smaller.output_reserve == 256
+        assert smaller.usable == 768
+
+        explicit = ContextBudgeter(model="local-8k", model_limit=8192, output_reserve=7000)
+        assert explicit.output_reserve == 7000
+
     def test_falls_back_to_static_when_litellm_absent(self, monkeypatch):
         """When litellm is unavailable, the static table is used."""
         import praisonaiagents.context.budgeter as budgeter

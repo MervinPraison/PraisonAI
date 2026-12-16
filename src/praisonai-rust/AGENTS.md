@@ -167,18 +167,20 @@ pub trait MemoryAdapter: Send + Sync {
 ```toml
 # Cargo.toml - workspace dependencies
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }    # Async runtime
+tokio = { version = "1.49", features = ["full"] } # Async runtime (1.49+: runtime::Id)
 async-trait = "0.1"                                # Async trait support
 serde = { version = "1", features = ["derive"] }  # Serialization
 serde_json = "1"                                   # JSON
 serde_yaml = "0.9"                                 # YAML config
 thiserror = "2"                                    # Error handling
 anyhow = "1"                                       # Error context
-rig-core = "0.9"                                   # LLM providers
 clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
-reqwest = { version = "0.12", features = ["json"] } # HTTP client
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "stream", "charset", "http2", "macos-system-configuration",
+    "rustls-tls-native-roots", "rustls-tls-webpki-roots",
+] }                                                # HTTP client (rustls, no OpenSSL; trusts the system store plus the bundled Mozilla roots)
 ```
 
 ---
@@ -942,7 +944,7 @@ cargo publish -p praisonai-cli
 
 ### 11.3 Version Bumping
 
-The version lives once, in `[workspace.package]` of the workspace `Cargo.toml` (currently `0.2.0`); the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them.
+The version lives once, in `[workspace.package]` of the workspace `Cargo.toml`; the three crates use `version.workspace = true`. When releasing, bump it there and update the version of the `praisonai` and `praisonai-derive` dependencies wherever a crate names them.
 
 ---
 
@@ -1130,6 +1132,7 @@ Current implementation status tracked in `FEATURE_PARITY_TRACKER.json`.
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `OPENAI_API_KEY` | OpenAI API authentication | Required |
+| `OPENAI_BASE_URL` | OpenAI-compatible API base URL (falls back to legacy `OPENAI_API_BASE`, then `https://api.openai.com/v1`); an explicit `base_url` wins | - |
 | `RUST_LOG` | Tracing log filter | - |
 
 The model is set in code or with the CLI `--model` flag. The crate reads no `PRAISONAI_*` environment variable.

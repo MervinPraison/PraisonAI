@@ -77,6 +77,7 @@ def resolve_roles(column_names: Sequence[str], aliases: Mapping[str, Sequence[st
     """
     config = config or {}
     names = list(column_names)
+    explicit_columns = tuple(config.get(f"{role}_column") for role in aliases)
     found: Dict[str, str] = {}
     for role, role_aliases in aliases.items():
         explicit = config.get(f"{role}_column")
@@ -87,7 +88,7 @@ def resolve_roles(column_names: Sequence[str], aliases: Mapping[str, Sequence[st
             found[role] = explicit
             continue
         for alias in role_aliases:
-            if alias in names and alias not in found.values():
+            if alias in names and alias not in explicit_columns and alias not in found.values():
                 found[role] = alias
                 break
     missing = [r for r in required if r not in found]

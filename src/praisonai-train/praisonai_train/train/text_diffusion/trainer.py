@@ -65,7 +65,7 @@ from praisonai_train.train.tasks import cli
 
 logger = logging.getLogger(__name__)
 
-INSTALL_HINT = "pip install 'praisonai-train[llm]' (unsloth >= 2026.12, on a GPU)"
+INSTALL_HINT = "pip install 'praisonai-train[cuda]' (unsloth >= 2026.12, on a GPU)"
 
 DEFAULTS = {
     "max_seq_length": 1024,

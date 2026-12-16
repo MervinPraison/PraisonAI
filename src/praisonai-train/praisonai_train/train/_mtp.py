@@ -209,7 +209,7 @@ def fetch_drafter(
     except ImportError as exc:  # pragma: no cover - exercised via friendly message
         raise ValueError(
             "huggingface_hub is required to download the MTP drafter. "
-            'Install it with: pip install "praisonai-train[llm]" (or pip install huggingface_hub).'
+            'Install it with: pip install "praisonai-train[cuda]" (or pip install huggingface_hub).'
         ) from exc
 
     dest_dir = Path(dest_dir)

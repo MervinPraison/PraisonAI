@@ -497,7 +497,11 @@ class SQLiteKanbanStore:
             return result.rowcount > 0
 
     def list_tasks(self, filters: Optional[Dict[str, Any]] = None) -> List[Task]:
-        """List tasks with optional filters."""
+        """List tasks with optional filters.
+
+        ``claimable`` selects ready tasks without a claim lock. This is a
+        snapshot; callers must still use ``claim_task`` to acquire a task.
+        """
         query = "SELECT * FROM tasks WHERE 1=1"
         values = []
         
@@ -522,6 +526,9 @@ class SQLiteKanbanStore:
             if 'tenant' in filters:
                 query += " AND tenant = ?"
                 values.append(filters['tenant'])
+
+            if filters.get('claimable'):
+                query += " AND status = 'ready' AND (claim_lock IS NULL OR claim_lock = '')"
         
         query += " ORDER BY priority DESC, created_at ASC"
         

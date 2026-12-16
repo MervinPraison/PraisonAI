@@ -562,7 +562,7 @@ class ExecutionMixin:
 
         def _execute():
             if self.planning:
-                _result = self._start_with_planning(prompt, **kwargs)
+                _result = self._start_with_planning(prompt, show_progress=False, **kwargs)
             else:
                 _result = self.chat(prompt, **kwargs)
             # Auto-save session if enabled
@@ -888,6 +888,21 @@ class ExecutionMixin:
         finally:
             _planned_turn_block.reset(token)
 
+    def _fail_planning(self, result, message):
+        self._last_stop_reason = _PLANNING_FAILED
+        self._last_error = self._last_error or RuntimeError(message)
+        return result
+
+    def _finish_planned_turn(self, result, turn):
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+            if turn.blocked:
+                return self._fail_planning(result, "A planned turn was blocked by a guardrail or hook")
+            if result is None:
+                return self._fail_planning(result, "A planned turn did not complete")
+        return result
+
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
         from .run_outcome import PROVIDER_BLOCK_REASONS, classify_finish_reason
 
@@ -895,22 +910,14 @@ class ExecutionMixin:
             if cancel is not None:
                 cancel.check()
 
-        def failed(result, message):
-            self._last_stop_reason = _PLANNING_FAILED
-            self._last_error = self._last_error or RuntimeError(message)
-            return result
+        failed = self._fail_planning
 
         async def execute_prompt(step_prompt):
             self._last_error = None
             with self._track_planned_turn() as turn:
                 result = await self.achat(step_prompt, **kwargs)
             check_cancelled()
-            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
-                if turn.blocked:
-                    return failed(result, "A planned turn was blocked by a guardrail or hook")
-                if result is None:
-                    return failed(result, "A planned turn did not complete")
-            return result
+            return self._finish_planned_turn(result, turn)
 
         check_cancelled()
         self._last_stop_reason = "completed"
@@ -969,34 +976,49 @@ class ExecutionMixin:
             return results[0]["result"]
         return await execute_prompt(self._planning_compilation_prompt(results))
 
-    def _start_with_planning(self, prompt: str, **kwargs):
+    def _start_with_planning(self, prompt: str, *, show_progress: bool = True, **kwargs):
         """Execute with planning mode - creates plan then executes each step."""
-        from rich.console import Console
-        from rich.panel import Panel
-        from rich.markdown import Markdown
-        
-        console = _get_console()()
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        console = _get_console()() if show_progress else None
+
+        def show(message):
+            if console is not None:
+                console.print(message)
+
+        def execute_prompt(step_prompt):
+            self._last_error = None
+            with self._track_planned_turn() as turn:
+                result = self.chat(step_prompt, **kwargs)
+            return self._finish_planned_turn(result, turn)
+
+        self._last_stop_reason = "completed"
+        self._last_error = None
         
         # Step 1: Create the plan
-        console.print("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
-        console.print("[dim]Creating implementation plan...[/dim]\n")
+        show("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
+        show("[dim]Creating implementation plan...[/dim]\n")
         
         planner = self._get_planning_agent()
         plan = planner.create_plan_sync(request=prompt, agents=[self])
         
         if not plan or not plan.steps:
-            console.print("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
-            return self.chat(prompt, **kwargs)
+            show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
+            return execute_prompt(prompt)
         
         # Display the plan
-        console.print(Panel(
-            Markdown(plan.to_markdown()),
-            title="[bold green]Generated Plan[/bold green]",
-            border_style="green"
-        ))
+        if console is not None:
+            from rich.markdown import Markdown
+            from rich.panel import Panel
+
+            console.print(Panel(
+                Markdown(plan.to_markdown()),
+                title="[bold green]Generated Plan[/bold green]",
+                border_style="green",
+            ))
         
         # Step 2: Execute each step
-        console.print("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
+        show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
         
         results = []
         context = ""
@@ -1007,8 +1029,8 @@ class ExecutionMixin:
             filled = int(bar_length * progress)
             bar = "█" * filled + "░" * (bar_length - filled)
             
-            console.print(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
-            console.print(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
+            show(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
+            show(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
             
             # Build prompt with context from previous steps
             step_prompt = step.description
@@ -1016,23 +1038,26 @@ class ExecutionMixin:
                 step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
             
             # Execute the step
-            result = self.chat(step_prompt, **kwargs)
+            result = execute_prompt(step_prompt)
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+                show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
+                return result
             results.append({"step": i + 1, "description": step.description, "result": result})
             
             # Update context for next step (use full result, not truncated)
             context += f"\n\nStep {i + 1} result: {result if result else 'No result'}"
             
-            console.print(f"   [green]✅ Completed[/green]")
+            show("   [green]✅ Completed[/green]")
         
-        console.print(f"\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
-        console.print(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
-        console.print(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
+        show("\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
+        show(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
+        show(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
         
         # Compile all results into a comprehensive final output
         if len(results) > 1:
-            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
-            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
-            return self.chat(self._planning_compilation_prompt(results), **kwargs)
+            show("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
+            show("[dim]Creating comprehensive output from all steps...[/dim]\n")
+            return execute_prompt(self._planning_compilation_prompt(results))
 
         # Return the single result if only one step
         return results[0]["result"] if results else None
@@ -2308,6 +2333,7 @@ Write the complete compiled report:"""
             # An exception in that window would otherwise raise NameError here
             # and mask the original failure.
             breaker_saw_outcome = {"done": False}
+            breaker = None
 
             try:
                 method_name = _class_tool_method(func)
@@ -2432,7 +2458,6 @@ Write the complete compiled report:"""
                 # CircuitBreakerException is surfaced as an error dict carrying
                 # circuit_open=True, which the retry loop in
                 # _execute_tool_async_with_retry already treats as terminal.
-                breaker = None
                 # Sentinel exception type so the `except` clause below is always a
                 # valid type even when the circuit_breaker module is unavailable
                 # (a never-raised local class never matches a real exception).
@@ -2693,19 +2718,11 @@ Write the complete compiled report:"""
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)
-                # Circuit breaker (failure on raised exception) — a raised tool
-                # exception is a failure just like an error-dict result, and the
-                # sync path's ``breaker.call`` counts it. Approval/permission/
-                # policy/guardrail denials surface as error dicts (handled
-                # above), not raises, so this path only ever sees genuine tool
-                # failures.
-                #
-                # Again only when the breaker wrapper did not run: ``acall``
-                # records the failure and re-raises, so the exception arriving
-                # here has already been counted once.
+                # The breaker counts failures from acall itself. Caller
+                # errors such as invalid arguments never count against a tool.
                 breaker_record = (
                     getattr(self, '_circuit_breaker_record', None)
-                    if breaker is None else None
+                    if breaker is None and not isinstance(e, _CALLER_ERROR_TYPES) else None
                 )
                 if breaker_record is not None:
                     breaker_record(function_name, False)

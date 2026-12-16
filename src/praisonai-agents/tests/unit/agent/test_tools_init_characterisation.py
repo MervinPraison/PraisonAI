@@ -18,6 +18,7 @@ from praisonaiagents import Agent
 from praisonaiagents.agent.autonomy import AutonomyConfig
 from praisonaiagents.config.feature_configs import OutputConfig, ToolConfig
 from praisonaiagents.config.loader import clear_config_cache
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.plugins.manager import PluginManager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo
 from praisonaiagents.tools.resolver import ToolResolutionError
@@ -43,6 +44,30 @@ plugin_my_tool.__name__ = "my_tool"
 
 def names(tools):
     return [getattr(t, "__name__", None) or getattr(t, "name", None) for t in tools]
+
+
+def test_agent_rejects_distinct_callables_with_the_same_unambiguous_name():
+    class Inventory:
+        def search(self, sku: str) -> str:
+            return sku
+
+    def search(query: str) -> str:
+        return query
+
+    with pytest.raises(ValueError, match="Duplicate tool name 'search'") as error:
+        make(tools=[search, Inventory().search])
+    assert isinstance(error.value, PraisonAIError)
+
+
+def test_repeated_function_or_bound_method_is_advertised_once():
+    class Inventory:
+        def lookup(self, sku: str) -> str:
+            return sku
+
+    inventory = Inventory()
+    agent = make(tools=[my_tool, my_tool, inventory.lookup, inventory.lookup])
+    assert agent.tools == [my_tool, inventory.lookup]
+    assert sorted(schema["function"]["name"] for schema in agent._format_tools_for_completion()) == ["lookup", "my_tool"]
 
 
 def make(**kwargs):

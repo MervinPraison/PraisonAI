@@ -21,7 +21,7 @@ import concurrent.futures
 import threading
 import random
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
-from ..errors import ToolExecutionError
+from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
@@ -149,10 +149,16 @@ def _scalar_types():
             uuid.UUID, decimal.Decimal, pathlib.PurePath)
 
 
-def _coerce_value(value, annotation):
+class _ToolArgumentError(ValueError, PraisonAIError):
+    """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
+
+
+def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
-    Returns ``value`` unchanged when it cannot be converted.
+    Outside tool dispatch, failed conversions return ``value`` unchanged.
+    A tool argument that fails Pydantic validation raises ``_ToolArgumentError``
+    when ``strict_model`` is enabled.
     """
     import collections.abc as cabc
     import types
@@ -163,10 +169,20 @@ def _coerce_value(value, annotation):
     origin, args = get_origin(annotation), get_args(annotation)
     if origin is _Union or origin is getattr(types, "UnionType", _Union):  # Optional/Union, X | Y
         members = [a for a in args if a is not type(None)]
-        if value is None or any(isinstance(a, type) and isinstance(value, a) for a in members):
+        if value is None or any(
+            a is not typing.Any and isinstance(a, type) and isinstance(value, a)
+            for a in members
+        ):
             return value
+        model_error = None
         for arg in members:
-            coerced = _coerce_value(value, arg)
+            if arg is typing.Any:
+                return value
+            try:
+                coerced = _coerce_value(value, arg, strict_model=strict_model)
+            except _ToolArgumentError as e:
+                model_error = e
+                continue  # another union member may accept the value
             # Inside a union, skip lossy scalar casts ("1.5"->1, "5"->False).
             if arg is int and coerced is not value and not _int_cast_exact(value, coerced):
                 continue
@@ -177,6 +193,10 @@ def _coerce_value(value, annotation):
             # Only accept a member's result if it actually produced that type.
             if coerced is not value and (not isinstance(target, type) or isinstance(coerced, target)):
                 return coerced
+            if model_error is not None and isinstance(target, type) and isinstance(value, target):
+                return value
+        if strict_model and model_error is not None:
+            raise model_error
         return value
     original = value  # returned whenever conversion does not succeed
     try:
@@ -205,24 +225,31 @@ def _coerce_value(value, annotation):
             if stripped[:1] in ('[', '{'):
                 value = json.loads(stripped)
         if is_model and isinstance(value, dict):
-            return container.model_validate(value)
+            try:
+                return container.model_validate(value)
+            except ValueError as e:  # pydantic.ValidationError: field paths and messages
+                if not strict_model:
+                    return original
+                raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
-            return container(**{k: _coerce_value(v, hints[k]) if k in hints else v
+            return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
                                 for k, v in value.items()})
         if isinstance(value, (list, tuple)) and not isinstance(value, str):
             if container is tuple and args and Ellipsis not in args:
                 if len(args) != len(value):
                     return original
-                return tuple(_coerce_value(v, a) for v, a in zip(value, args))
+                return tuple(_coerce_value(v, a, strict_model=strict_model) for v, a in zip(value, args))
             if container in (set, frozenset, tuple):
                 item_ann = args[0] if args else None
-                items = [_coerce_value(v, item_ann) for v in value] if item_ann else list(value)
+                items = [_coerce_value(v, item_ann, strict_model=strict_model) for v in value] if item_ann else list(value)
                 return container(items)
             if container is list and args:
-                return [_coerce_value(v, args[0]) for v in value]
+                return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
+    except _ToolArgumentError:
+        raise
     except (ValueError, TypeError):
         return original
     except Exception as e:  # e.g. pydantic.ValidationError, json.JSONDecodeError
@@ -1074,13 +1101,15 @@ class ToolExecutionMixin:
                     param = sig.parameters[param_name]
                     if param.annotation != inspect.Parameter.empty:
                         annotation = hints.get(param_name, param.annotation)
-                        casted_args[param_name] = _coerce_value(arg_value, annotation)
+                        casted_args[param_name] = _coerce_value(arg_value, annotation, strict_model=True)
                     else:
                         casted_args[param_name] = arg_value
                 else:
                     casted_args[param_name] = arg_value
             
             return casted_args
+        except _ToolArgumentError:
+            raise  # surfaced to the model as the tool error so it can retry
         except Exception as e:
             logger.debug(f"Type casting failed for {getattr(func, '__name__', 'unknown function')}: {e}")
             return arguments

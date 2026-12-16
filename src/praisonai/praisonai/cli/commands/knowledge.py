@@ -75,12 +75,13 @@ def knowledge_index(
             
             # Build config based on backend
             if backend == "chroma":
+                from praisonai_code.cli.configuration.paths import get_knowledge_store_path
                 knowledge_config = {
                     "vector_store": {
                         "provider": "chroma",
                         "config": {
                             "collection_name": collection,
-                            "path": f"./.praison/knowledge/{collection}",
+                            "path": get_knowledge_store_path(collection),
                         }
                     }
                 }
@@ -188,12 +189,13 @@ def knowledge_search(
             
             # Build config based on backend
             if backend == "chroma":
+                from praisonai_code.cli.configuration.paths import get_knowledge_store_path
                 knowledge_config = {
                     "vector_store": {
                         "provider": "chroma",
                         "config": {
                             "collection_name": collection,
-                            "path": f"./.praison/knowledge/{collection}",
+                            "path": get_knowledge_store_path(collection),
                         }
                     }
                 }
@@ -339,7 +341,17 @@ def knowledge_list(
     console = Console()
     
     # Check for knowledge directories
-    knowledge_dirs = ["./.praison/knowledge", "./.praison/rag", ".praison"]
+    from praisonai_code.cli.configuration.paths import (
+        LEGACY_PROJECT_DATA_DIRNAME,
+        PROJECT_DATA_DIRNAME,
+    )
+    knowledge_dirs = [
+        f"./{PROJECT_DATA_DIRNAME}/knowledge",
+        f"./{LEGACY_PROJECT_DATA_DIRNAME}/knowledge",
+        f"./{PROJECT_DATA_DIRNAME}/rag",
+        f"./{LEGACY_PROJECT_DATA_DIRNAME}/rag",
+        f"./{LEGACY_PROJECT_DATA_DIRNAME}",
+    ]
     collections = set()
     
     for base_dir in knowledge_dirs:

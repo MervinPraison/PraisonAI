@@ -167,9 +167,11 @@ def test_the_llm_extra_pulls_no_other_praisonai_package():
     (`praisonai` requires `praisonai-train`). Neither is needed now.
     """
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    llm = data["project"]["optional-dependencies"]["llm"]
-    names = {re.split(r"[<>=!\[ ]", spec)[0].strip() for spec in llm}
+    extras = data["project"]["optional-dependencies"]
+    names = {re.split(r"[<>=!\[ ]", spec)[0].strip() for spec in extras["cuda"]}
     assert not {n for n in names if n.startswith("praisonai")}, names
+    # [llm] is the old name for [cuda] and must keep installing the same stack.
+    assert extras["llm"] == ["praisonai-train[cuda]"]
 
 
 def test_classification_extra_supports_sentencepiece_tokenizers():

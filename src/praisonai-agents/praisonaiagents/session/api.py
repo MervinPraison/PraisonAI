@@ -500,6 +500,8 @@ class Session:
         # Current-format records win; legacy (tagged / opted-in) ones fill the
         # gaps so a partially-migrated parent still recovers every agent.
         for agent_key, messages in self._merged_agent_histories(session_store).items():
+            if (self._agents.get(agent_key) or {}).get("agent") is not None:
+                continue  # a live agent's history is newer than the stored copy
             self._agents[agent_key] = {"agent": None, "chat_history": messages}
 
         results = self.memory.search_short_term(

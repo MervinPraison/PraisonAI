@@ -34,7 +34,7 @@ SETUP_SH = ROOT / "praisonai_train" / "setup" / "setup_conda_env.sh"
 # --------------------------------------------------------------------------- #
 def _llm_specs():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    return data["project"]["optional-dependencies"]["llm"]
+    return data["project"]["optional-dependencies"]["cuda"]
 
 
 def _spec_name(spec):
