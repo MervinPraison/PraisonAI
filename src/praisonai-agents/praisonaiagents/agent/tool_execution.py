@@ -20,6 +20,7 @@ import contextvars
 import concurrent.futures
 import threading
 import random
+from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
 from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
@@ -47,6 +48,22 @@ def _class_tool_arguments(method, arguments):
         for key, value in arguments.items()
         if key != "self" and (accepts_extra_keywords or key in parameters)
     }
+
+
+def _with_tool_idempotency_key(target, arguments, state):
+    """Use the journal key, or fill a tool's explicit retry key parameter."""
+    try:
+        from .durable import _accepts_idempotency_key, get_durable_idempotency_key
+    except ImportError:
+        return arguments
+
+    durable_key = get_durable_idempotency_key()
+    key = durable_key or (state.metadata.get("idempotency_key") if state is not None else None)
+    if not key or (not durable_key and arguments.get("idempotency_key") not in (None, "")):
+        return arguments
+    if not _accepts_idempotency_key(target, allow_kwargs=bool(durable_key)):
+        return arguments
+    return {**arguments, "idempotency_key": key}
 
 
 def _loaded_mcp_class():
@@ -1059,9 +1076,9 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments):
-        """Cast arguments to their expected types based on function signature."""
-        if not callable(func) or not arguments:
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
+        """Normalize argument names, optionally bind a tool key, and cast values."""
+        if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
         
         try:
@@ -1095,6 +1112,10 @@ class ToolExecutionMixin:
                 else:
                     sanitized[clean] = arg_value
             arguments = sanitized
+            if bind_idempotency_key:
+                from ..tools.injected import get_current_state
+
+                arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
                 if param_name in sig.parameters:
@@ -1165,7 +1186,7 @@ class ToolExecutionMixin:
             return None
         return lambda: not event.is_set()
 
-    def _build_agent_state(self):
+    def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
         Shared by the sync (``execute_tool``) and async
@@ -1174,23 +1195,27 @@ class ToolExecutionMixin:
         drift where one path silently omits injected state.
         """
         from ..tools.injected import AgentState
+        from .turn_lock import _current_turn_id
+
+        run_id = getattr(self, '_current_run_id', None)
         try:
-            from .durable import get_durable_idempotency_key
+            from .durable import get_durable_idempotency_key, get_durable_run
 
             idempotency_key = get_durable_idempotency_key()
+            durable_run = get_durable_run()
+            if durable_run is not None:
+                run_id = run_id or durable_run.run_id
         except ImportError:
             idempotency_key = None
-        state_metadata = {'agent_name': self.name}
-        if idempotency_key:
-            state_metadata['idempotency_key'] = idempotency_key
+        run_id = run_id or _current_turn_id(self)
         return AgentState(
             agent_id=self.name,
-            run_id=getattr(self, '_current_run_id', 'unknown'),
+            run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
             session_id=getattr(self, '_session_id', None) or 'default',
             last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata=state_metadata,
+            metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
         )
 
@@ -4093,20 +4118,6 @@ class ToolExecutionMixin:
             bind_target = func
             bind_arguments = arguments
             try:
-                try:
-                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
-
-                    durable_key = get_durable_idempotency_key()
-                except ImportError:
-                    durable_key = None
-
-                def _with_durable_key(target, values):
-                    if not durable_key or not _accepts_idempotency_key(target):
-                        return values
-                    scoped = dict(values)
-                    scoped["idempotency_key"] = durable_key
-                    return scoped
-
                 # Any of the callables below (BaseTool.run, LangChain .run,
                 # CrewAI ._run, or a plain function) may be `async def`. On this
                 # sync tool-calling path we must await it, otherwise a bare
@@ -4131,29 +4142,27 @@ class ToolExecutionMixin:
                 if isinstance(func, BaseTool):
                     bind_target = func.run
                     # Introspect the real parameters (e.g. the @tool-wrapped
-                    # function) so casting and durable-key injection match
+                    # function) so casting and key injection match
                     # plain functions instead of seeing run(**kwargs).
                     sig_target = func._signature_target()
-                    keyed_arguments = _with_durable_key(sig_target, arguments)
-                    casted_arguments = self._cast_arguments(sig_target, keyed_arguments)
+                    casted_arguments = self._cast_arguments(sig_target, arguments, bind_idempotency_key=True)
                     bind_arguments = casted_arguments
                     return _invoke_approved(func.run, casted_arguments)
                 
                 method_name = _class_tool_method(func)
                 if method_name:
+                    from ..tools.injected import inject_into_plain_callable
+
                     bind_target = getattr(func(), method_name)
                     run_params = _class_tool_arguments(bind_target, arguments)
-                    casted_params = self._cast_arguments(bind_target, run_params)
-                    keyed_params = _with_durable_key(bind_target, casted_params)
-                    from ..tools.injected import inject_into_plain_callable
-                    bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
+                    casted_params = self._cast_arguments(bind_target, run_params, bind_idempotency_key=True)
+                    bind_arguments = inject_into_plain_callable(bind_target, casted_params)
                     return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function
                 elif callable(func):
                     bind_target = func
-                    keyed_arguments = _with_durable_key(func, arguments)
-                    casted_arguments = self._cast_arguments(func, keyed_arguments)
+                    casted_arguments = self._cast_arguments(func, arguments, bind_idempotency_key=True)
                     from ..tools.injected import inject_into_plain_callable
                     casted_arguments = inject_into_plain_callable(func, casted_arguments)
                     bind_arguments = casted_arguments
