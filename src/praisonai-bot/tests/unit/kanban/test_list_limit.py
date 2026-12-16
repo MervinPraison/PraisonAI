@@ -12,7 +12,7 @@ from praisonai_bot.kanban.sqlite_store import SQLiteKanbanStore
 @pytest.fixture
 def two_task_store(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "board.db"))
-    store = SQLiteKanbanStore()
+    store = SQLiteKanbanStore(board="default")
     store.create_task({"title": "first"})
     store.create_task({"title": "second"})
     monkeypatch.setattr(kanban, "_get_kanban_store", lambda: store)
