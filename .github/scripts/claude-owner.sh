@@ -237,11 +237,15 @@ validate_grade() {
     {
       echo "Claude did not return a valid SDK value grade" >&2
       # Show what came back so the cause (empty output, usage limit, preamble) is visible.
+      # Model output is untrusted: pause workflow-command parsing with a random token.
+      local stop_token
+      stop_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+      echo "::stop-commands::$stop_token" >&2
       printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1")" >&2
-      # The "| " prefix stops model output from being read as a workflow command.
       head -n 5 "$1" | cut -c1-200 | sed 's/^/| /' >&2
       # cat -A (GNU) reveals a BOM, CR or trailing spaces that would fail the match.
       printf 'First line, escaped: %s\n' "$(head -n 1 "$1" | cat -A | cut -c1-200)" >&2
+      echo "::$stop_token::" >&2
       return 1
     }
 }
