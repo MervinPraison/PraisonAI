@@ -626,8 +626,15 @@ class DesktopBridgeDriver(BaseComputerDriver):
         res = self.call_rpc("frontmost_app") or {}
         return (res.get("pid"), str(res.get("app_name", "")))
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
-        res = self.call_rpc("window_at", {"x": point.x, "y": point.y}) or {}
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
+        params: Dict[str, Any] = {"x": point.x, "y": point.y}
+        if display_id is not None:
+            params["display_id"] = display_id
+        res = self.call_rpc("window_at", params) or {}
         return (res.get("pid"), str(res.get("app_name", "")))
 
     def is_secure_input_active(self) -> bool:

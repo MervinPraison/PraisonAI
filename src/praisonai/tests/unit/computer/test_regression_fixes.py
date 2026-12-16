@@ -739,3 +739,107 @@ def test_computer_tools_canonical_methods_batched_fence_and_agent_execution():
     out = agent_direct.execute_tool("observe_screen", {"include_a11y": True})
     assert isinstance(out, dict) and "error" not in out
     assert out["frontmost_app"] == "Safari"
+
+
+# ---------------------------------------------------------------------------
+# 9. Secondary-display window_at propagation in LatencyEngine & drivers
+# ---------------------------------------------------------------------------
+
+
+def test_secondary_display_window_at_forwarded_through_engine_and_drivers():
+    from praisonai.computer.drivers.bridge import DesktopBridgeDriver
+    from praisonai.computer.drivers.linux import LinuxComputerDriver
+    from praisonai.computer.drivers.sandbox import SandboxComputerDriver
+
+    disp1 = DisplayGeometry(
+        display_id="disp-1",
+        x=0.0,
+        y=0.0,
+        width_pt=1440.0,
+        height_pt=900.0,
+        width_px=2880,
+        height_px=1800,
+        scale_factor=2.0,
+        is_primary=True,
+    )
+    disp2 = DisplayGeometry(
+        display_id="disp-2",
+        x=1440.0,
+        y=0.0,
+        width_pt=1920.0,
+        height_pt=1080.0,
+        width_px=1920,
+        height_px=1080,
+        scale_factor=1.0,
+        is_primary=False,
+    )
+
+    seen_window_at_calls: list[tuple[NormPoint, Optional[str]]] = []
+
+    class _TrackingDriver(MockComputerDriver):
+        def window_at(
+            self,
+            point: NormPoint,
+            display_id: Optional[str] = None,
+        ) -> Tuple[Optional[int], str]:
+            seen_window_at_calls.append((point, display_id))
+            return super().window_at(point, display_id=display_id)
+
+    driver = _TrackingDriver(displays=[disp1, disp2], frontmost=(1001, "Safari"))
+    # Place a blocked/sensitive occluder ONLY on secondary display disp-2
+    driver.add_occluder(
+        NormRect(400.0, 400.0, 200.0, 200.0),
+        app_name="1Password",
+        pid=9001,
+        display_id="disp-2",
+    )
+
+    ct = ComputerTools(mode="drive", driver=driver, app_scope=("Safari",))
+    # Observe secondary display -> act() propagates display_id="disp-2" -> window_at receives disp-2
+    # -> detects 1Password on disp-2 and blocks!
+    ct.observe_screen(display_id="disp-2", include_a11y=False)
+    blocked = ct.act("click", x=500.0, y=500.0)
+    assert blocked["success"] is False
+    assert seen_window_at_calls[-1][1] == "disp-2"
+
+    # Clicking same normalized point on primary display disp-1 passes cleanly!
+    seen_window_at_calls.clear()
+    allowed = ct.act("click", x=500.0, y=500.0, display_id="disp-1")
+    assert allowed["success"] is True
+    assert seen_window_at_calls[-1][1] == "disp-1"
+
+    # Legacy custom mock driver whose window_at(point) only accepts 1 arg still works!
+    legacy_calls: list[NormPoint] = []
+
+    class _LegacyOneArgDriver(MockComputerDriver):
+        def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:  # type: ignore[override]
+            legacy_calls.append(point)
+            return (1001, "Safari")
+
+    legacy_driver = _LegacyOneArgDriver(displays=[disp1, disp2], frontmost=(1001, "Safari"))
+    engine = LatencyEngine(mode=ExecutionMode.DRIVE, driver=legacy_driver, app_scope=("Safari",))
+    res_legacy = engine.execute_action(
+        ComputerAction(verb="click", point=NormPoint(500.0, 500.0), display_id="disp-2")
+    )
+    assert res_legacy.success is True
+    assert len(legacy_calls) == 1
+
+    # DesktopBridgeDriver forwards display_id in RPC params when set and omits when None
+    rpc_calls: list[tuple[str, dict]] = []
+    bridge = DesktopBridgeDriver(endpoint="/tmp/nonexistent-bridge.sock")
+    bridge.call_rpc = lambda method, params=None: (  # type: ignore[method-assign]
+        rpc_calls.append((method, dict(params or {}))) or {"pid": 55, "app_name": "Notes"}
+    )
+    assert bridge.window_at(NormPoint(250.0, 350.0), display_id="disp-2") == (55, "Notes")
+    assert rpc_calls[-1] == ("window_at", {"x": 250.0, "y": 350.0, "display_id": "disp-2"})
+    assert bridge.window_at(NormPoint(250.0, 350.0)) == (55, "Notes")
+    assert rpc_calls[-1] == ("window_at", {"x": 250.0, "y": 350.0})
+
+    # Linux & Sandbox drivers accept optional display_id cleanly
+    linux_drv = LinuxComputerDriver()
+    linux_drv.frontmost_app = lambda: (77, "Firefox")  # type: ignore[method-assign]
+    assert linux_drv.window_at(NormPoint(100.0, 100.0), display_id="disp-2") == (77, "Firefox")
+
+    sb_drv = SandboxComputerDriver()
+    sb_drv.frontmost_app = lambda: (88, "Chromium")  # type: ignore[method-assign]
+    assert sb_drv.window_at(NormPoint(100.0, 100.0), display_id="disp-2") == (88, "Chromium")

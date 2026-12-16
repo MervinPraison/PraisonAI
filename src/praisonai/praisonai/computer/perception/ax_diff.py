@@ -154,9 +154,9 @@ def _center_distance(a: Optional[NormRect], b: Optional[NormRect]) -> float:
     return math.hypot(ca.x - cb.x, ca.y - cb.y)
 
 
-def _with_stable_id(node: A11yNode, stable_id: str) -> A11yNode:
+def _with_stable_id(node: A11yNode, ref_id: str) -> A11yNode:
     return A11yNode(
-        ref_id=stable_id,
+        ref_id=ref_id,
         role=node.role,
         name=node.name,
         value=node.value,
@@ -166,6 +166,9 @@ def _with_stable_id(node: A11yNode, stable_id: str) -> A11yNode:
         secure=node.secure,
         pid=node.pid,
         children=(),
+        subrole=node.subrole,
+        help_text=node.help_text,
+        dialog_text=node.dialog_text,
     )
 
 
@@ -205,6 +208,14 @@ class AXDiffResult:
     stable_nodes: Tuple[A11yNode, ...] = ()
     fingerprint: str = ""
     formatted_text: str = ""
+    stable_id_to_ref: Tuple[Tuple[str, str], ...] = ()
+
+    def resolve_ref_id(self, stable_id: str) -> str:
+        """Map a tracked ``stable_id`` to the latest snapshot's live driver ``ref_id``."""
+        for sid, ref_id in self.stable_id_to_ref:
+            if sid == stable_id:
+                return ref_id
+        return stable_id
 
     def format_diff(self, *, app_name: str = "", pid: Optional[int] = None) -> str:
         """Return a compact, untrusted-header-prefixed diff summary."""
@@ -229,6 +240,14 @@ def format_diff(
     ]
 
     by_id: Dict[str, A11yNode] = {n.ref_id: n for n in result.stable_nodes}
+    if len(result.stable_id_to_ref) == len(result.stable_nodes):
+        for (sid, _), node in zip(result.stable_id_to_ref, result.stable_nodes):
+            by_id[sid] = node
+    elif result.stable_id_to_ref:
+        for sid, live_ref in result.stable_id_to_ref:
+            node = by_id.get(live_ref)
+            if node is not None:
+                by_id[sid] = node
     if result.is_full_snapshot:
         for node in result.stable_nodes:
             lines.append(_format_node_line(node))
@@ -465,13 +484,19 @@ class AXDiffEngine:
 
         new_entries: Dict[str, _TrackedEntry] = {}
         stable_nodes_list: List[A11yNode] = []
+        sid_to_ref: List[Tuple[str, str]] = []
         for idx, node in enumerate(flat_nodes):
             sid = assigned[idx]
-            snode = _with_stable_id(node, sid)
+            # Always adopt the latest snapshot's live driver ref_id (e.g. macOS
+            # snapshot-scoped ``ax-<pid>-s<snap>-n<idx>``) so callers receive an
+            # actionable ref while ``sid`` keeps diff identity stable across turns.
+            live_ref_id = (node.ref_id or "").strip() or sid
+            snode = _with_stable_id(node, live_ref_id)
             stable_nodes_list.append(snode)
+            sid_to_ref.append((sid, live_ref_id))
             new_entries[sid] = _TrackedEntry(
                 stable_id=sid,
-                orig_ref_id=node.ref_id,
+                orig_ref_id=live_ref_id,
                 node=snode,
                 semantic_key=_semantic_key(snode),
                 content_sig=_content_signature(snode),
@@ -482,6 +507,7 @@ class AXDiffEngine:
         added_t = tuple(sorted(added_ids))
         modified_t = tuple(sorted(modified_ids))
         removed_t = tuple(removed_ids)
+        sid_to_ref_t = tuple(sid_to_ref)
 
         if not is_full and not added_t and not modified_t and not removed_t:
             # No meaningful change (identical tree or scroll-noise suppressed).
@@ -498,6 +524,7 @@ class AXDiffEngine:
                 removed=(),
                 stable_nodes=tuple(stable_nodes_list),
                 fingerprint=fp,
+                stable_id_to_ref=sid_to_ref_t,
             )
             formatted = format_diff(res, app_name=tree.app_name, pid=tree.pid)
             return AXDiffResult(
@@ -509,6 +536,7 @@ class AXDiffEngine:
                 stable_nodes=res.stable_nodes,
                 fingerprint=res.fingerprint,
                 formatted_text=formatted,
+                stable_id_to_ref=res.stable_id_to_ref,
             )
 
         self._prev_entries = new_entries
@@ -522,6 +550,7 @@ class AXDiffEngine:
             removed=removed_t,
             stable_nodes=tuple(stable_nodes_list),
             fingerprint=fp,
+            stable_id_to_ref=sid_to_ref_t,
         )
         formatted = format_diff(res, app_name=tree.app_name, pid=tree.pid)
         return AXDiffResult(
@@ -533,6 +562,7 @@ class AXDiffEngine:
             stable_nodes=res.stable_nodes,
             fingerprint=res.fingerprint,
             formatted_text=formatted,
+            stable_id_to_ref=res.stable_id_to_ref,
         )
 
     def reset(self) -> None:

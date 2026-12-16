@@ -310,7 +310,11 @@ class ComputerDriverProtocol(Protocol):
         """Return ``(pid, app_name)`` for the currently frontmost application."""
         ...
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
         """Return ``(pid, app_name)`` for the window at ``point``."""
         ...
 

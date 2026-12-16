@@ -13,6 +13,7 @@ Protects the user's clipboard during synthetic paste operations:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shutil
@@ -518,6 +519,9 @@ class LinuxClipboardBackend:
     def __init__(self, *, timeout_s: float = 1.0) -> None:
         self._timeout_s = float(timeout_s)
         self._is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+        self._lock = threading.RLock()
+        self._owned_sentinel: Optional[str] = None
+        self._owned_text_digest: Optional[str] = None
 
     def _use_wayland(self) -> bool:
         return self._is_wayland and bool(shutil.which("wl-copy")) and bool(shutil.which("wl-paste"))
@@ -564,9 +568,28 @@ class LinuxClipboardBackend:
             raise ClipboardPasteError(f"xclip snapshot failed (rc={res.returncode}): {err}")
         raise ClipboardPasteError("Neither wl-paste nor xclip is installed")
 
+    def _read_live_bytes(self) -> Optional[bytes]:
+        """Read current live clipboard bytes for ownership verification; returns None on error/empty."""
+        if self._use_wayland():
+            res = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                timeout=self._timeout_s,
+            )
+            return res.stdout if res.returncode == 0 else None
+        if shutil.which("xclip"):
+            res = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-o"],
+                capture_output=True,
+                timeout=self._timeout_s,
+            )
+            return res.stdout if res.returncode == 0 else None
+        return None
+
     def write_text_with_sentinel(self, text: str, sentinel: str) -> None:
+        """Write ``text`` in ONE selection-owning CLI call and bind ``sentinel`` to its SHA-256."""
         data = text.encode("utf-8")
-        sentinel_bytes = sentinel.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
         if self._use_wayland():
             subprocess.run(
                 ["wl-copy", "--type", "text/plain;charset=utf-8"],
@@ -574,49 +597,31 @@ class LinuxClipboardBackend:
                 check=True,
                 timeout=self._timeout_s,
             )
-            subprocess.run(
-                ["wl-copy", "--type", SENTINEL_MIME_TYPE],
-                input=sentinel_bytes,
-                check=True,
-                timeout=self._timeout_s,
-            )
-            return
-        if shutil.which("xclip"):
+        elif shutil.which("xclip"):
             subprocess.run(
                 ["xclip", "-selection", "clipboard", "-t", "text/plain;charset=utf-8", "-i"],
                 input=data,
                 check=True,
                 timeout=self._timeout_s,
             )
-            subprocess.run(
-                ["xclip", "-selection", "clipboard", "-t", SENTINEL_MIME_TYPE, "-i"],
-                input=sentinel_bytes,
-                check=True,
-                timeout=self._timeout_s,
-            )
-            return
-        raise ClipboardPasteError("Neither wl-copy nor xclip is installed")
+        else:
+            raise ClipboardPasteError("Neither wl-copy nor xclip is installed")
+        with self._lock:
+            self._owned_sentinel = sentinel
+            self._owned_text_digest = digest
 
     def read_sentinel(self) -> Optional[str]:
-        if self._use_wayland():
-            res = subprocess.run(
-                ["wl-paste", "--no-newline", "--type", SENTINEL_MIME_TYPE],
-                capture_output=True,
-                timeout=self._timeout_s,
-            )
-            if res.returncode != 0:
-                return None
-            return res.stdout.decode("utf-8", errors="ignore").strip() or None
-        if shutil.which("xclip"):
-            res = subprocess.run(
-                ["xclip", "-selection", "clipboard", "-t", SENTINEL_MIME_TYPE, "-o"],
-                capture_output=True,
-                timeout=self._timeout_s,
-            )
-            if res.returncode != 0:
-                return None
-            return res.stdout.decode("utf-8", errors="ignore").strip() or None
-        return None
+        with self._lock:
+            sentinel = self._owned_sentinel
+            expected_digest = self._owned_text_digest
+        if not sentinel or not expected_digest:
+            return None
+        live = self._read_live_bytes()
+        if live is None:
+            return None
+        if hashlib.sha256(live).hexdigest() != expected_digest:
+            return None
+        return sentinel
 
     def restore(self, snapshot: Any) -> bool:
         if self._use_wayland():
@@ -636,6 +641,9 @@ class LinuxClipboardBackend:
             if res.returncode != 0:
                 err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
                 raise ClipboardPasteError(f"wl-copy restore failed (rc={res.returncode}): {err}")
+            with self._lock:
+                self._owned_sentinel = None
+                self._owned_text_digest = None
             return True
         if shutil.which("xclip"):
             data = b"" if snapshot is None else bytes(snapshot)
@@ -648,13 +656,20 @@ class LinuxClipboardBackend:
             if res.returncode != 0:
                 err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
                 raise ClipboardPasteError(f"xclip restore failed (rc={res.returncode}): {err}")
+            with self._lock:
+                self._owned_sentinel = None
+                self._owned_text_digest = None
             return True
         raise ClipboardPasteError("Neither wl-copy nor xclip is installed")
 
     def restore_if_owned(self, sentinel: str, snapshot: Any) -> bool:
-        if self.read_sentinel() != sentinel:
-            return False
-        return self.restore(snapshot)
+        with self._lock:
+            if not sentinel or self.read_sentinel() != sentinel:
+                if self._owned_sentinel == sentinel:
+                    self._owned_sentinel = None
+                    self._owned_text_digest = None
+                return False
+            return self.restore(snapshot)
 
 
 def default_clipboard_backend() -> ClipboardBackendProtocol:

@@ -459,3 +459,195 @@ class TestRealtimeReaderTasks:
             assert iter_session._reader_task is None
 
         asyncio.run(scenario())
+
+    def test_openai_reader_clean_eof_disconnects_clears_transport_and_allows_reconnect(self) -> None:
+        class ConnectionClosedOK(Exception):
+            pass
+
+        class _ExhaustingIterTransport:
+            def __init__(self, payloads: list[str]) -> None:
+                self.sent: list[dict] = []
+                self._payloads = list(payloads)
+
+            async def send(self, payload: str) -> None:
+                self.sent.append(json.loads(payload))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                if not self._payloads:
+                    raise StopAsyncIteration
+                return self._payloads.pop(0)
+
+            async def close(self) -> None:
+                pass
+
+        async def scenario() -> None:
+            # 1. ConnectionClosedOK from recv()
+            t1 = _AsyncQueueWSTransport()
+            session = OpenAIRealtimeSession(transport=t1)
+            events = []
+            got_disc = asyncio.Event()
+
+            def _on_ev(ev) -> None:
+                events.append(ev)
+                if ev.kind == "disconnected":
+                    got_disc.set()
+
+            session.on_event(_on_ev)
+            await session.connect()
+            t1.push(ConnectionClosedOK("normal closure"))
+            await asyncio.wait_for(got_disc.wait(), timeout=2.0)
+
+            assert session.state == "disconnected"
+            assert session._transport is None
+            assert session._reader_task is None
+            disc_evs = [e for e in events if e.kind == "disconnected"]
+            assert len(disc_evs) == 1
+            assert disc_evs[0].raw == {"type": "disconnected", "reason": "eof"}
+
+            # Subsequent connect() opens a fresh socket cleanly!
+            fresh_t = _AsyncQueueWSTransport()
+
+            async def _fake_open_ws():
+                session._transport = fresh_t
+                session._owns_transport = True
+                return fresh_t
+
+            session._open_websocket = _fake_open_ws  # type: ignore[method-assign]
+            await session.connect()
+            assert session.state == "connected"
+            assert session._transport is fresh_t
+            assert session._reader_task is not None and not session._reader_task.done()
+
+            # Intentional disconnect does NOT emit a spurious EOF disconnected event
+            await session.disconnect()
+            assert len([e for e in events if e.kind == "disconnected"]) == 1
+
+            # 2. Exhausted async iterator also transitions cleanly to disconnected
+            iter_t = _ExhaustingIterTransport(
+                [json.dumps({"type": "response.text.delta", "delta": "last-msg"})]
+            )
+            iter_session = OpenAIRealtimeSession(transport=iter_t)
+            iter_events = []
+            iter_disc = asyncio.Event()
+
+            def _on_iter(ev) -> None:
+                iter_events.append(ev)
+                if ev.kind == "disconnected":
+                    iter_disc.set()
+
+            iter_session.on_event(_on_iter)
+            await iter_session.connect()
+            await asyncio.wait_for(iter_disc.wait(), timeout=2.0)
+            assert iter_session.state == "disconnected"
+            assert iter_session._transport is None
+            assert any(e.kind == "text" and e.text == "last-msg" for e in iter_events)
+            assert any(
+                e.kind == "disconnected" and e.raw == {"type": "disconnected", "reason": "eof"}
+                for e in iter_events
+            )
+
+        asyncio.run(scenario())
+
+    def test_gemini_reader_clean_eof_disconnects_clears_transport_and_allows_reconnect(self) -> None:
+        class ConnectionClosedOK(Exception):
+            pass
+
+        class _ExhaustingIterTransport:
+            def __init__(self, payloads: list[str]) -> None:
+                self.sent: list[dict] = []
+                self._payloads = list(payloads)
+
+            async def send(self, payload: str) -> None:
+                self.sent.append(json.loads(payload))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                if not self._payloads:
+                    raise StopAsyncIteration
+                return self._payloads.pop(0)
+
+            async def close(self) -> None:
+                pass
+
+        async def scenario() -> None:
+            # 1. ConnectionClosedOK from recv()
+            t1 = _AsyncQueueWSTransport()
+            session = GeminiLiveSession(transport=t1)
+            events = []
+            got_disc = asyncio.Event()
+
+            def _on_ev(ev) -> None:
+                events.append(ev)
+                if ev.kind == "disconnected":
+                    got_disc.set()
+
+            session.on_event(_on_ev)
+            await session.connect()
+            t1.push(ConnectionClosedOK("normal closure"))
+            await asyncio.wait_for(got_disc.wait(), timeout=2.0)
+
+            assert session.state == "disconnected"
+            assert session._transport is None
+            assert session._reader_task is None
+            assert session.tool_queue_paused is True
+            disc_evs = [e for e in events if e.kind == "disconnected"]
+            assert len(disc_evs) == 1
+            assert disc_evs[0].raw == {"type": "disconnected", "reason": "eof"}
+
+            # Subsequent connect() opens a fresh socket cleanly!
+            fresh_t = _AsyncQueueWSTransport()
+
+            async def _fake_open_ws():
+                session._transport = fresh_t
+                session._owns_transport = True
+                return fresh_t
+
+            session._open_websocket = _fake_open_ws  # type: ignore[method-assign]
+            await session.connect()
+            assert session.state == "connected"
+            assert session._transport is fresh_t
+            assert session.tool_queue_paused is False
+            assert session._reader_task is not None and not session._reader_task.done()
+
+            # Intentional disconnect does NOT emit a spurious EOF disconnected event
+            await session.disconnect()
+            assert len([e for e in events if e.kind == "disconnected"]) == 1
+
+            # 2. Exhausted async iterator also transitions cleanly to disconnected
+            iter_t = _ExhaustingIterTransport(
+                [
+                    json.dumps(
+                        {
+                            "serverContent": {
+                                "modelTurn": {"parts": [{"text": "final-gemini"}]}
+                            }
+                        }
+                    )
+                ]
+            )
+            iter_session = GeminiLiveSession(transport=iter_t)
+            iter_events = []
+            iter_disc = asyncio.Event()
+
+            def _on_iter(ev) -> None:
+                iter_events.append(ev)
+                if ev.kind == "disconnected":
+                    iter_disc.set()
+
+            iter_session.on_event(_on_iter)
+            await iter_session.connect()
+            await asyncio.wait_for(iter_disc.wait(), timeout=2.0)
+            assert iter_session.state == "disconnected"
+            assert iter_session._transport is None
+            assert any(e.kind == "text" and e.text == "final-gemini" for e in iter_events)
+            assert any(
+                e.kind == "disconnected" and e.raw == {"type": "disconnected", "reason": "eof"}
+                for e in iter_events
+            )
+
+        asyncio.run(scenario())

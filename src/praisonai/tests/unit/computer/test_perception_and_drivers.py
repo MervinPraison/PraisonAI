@@ -1636,23 +1636,80 @@ def test_paste_windows_64bit_prototypes_hwnd_formats_linux_mime_and_atomic_guard
         ):
             assert lin_backend.snapshot() is None
 
-        # read_sentinel queries custom SENTINEL_MIME_TYPE (not text equality!)
-        seen_cmds: list[list[str]] = []
+        # write_text_with_sentinel writes ONLY text in ONE wl-copy call (never a second
+        # sentinel-only call that would wipe the Wayland selection!) and verifies SHA-256
+        # ownership in read_sentinel() / restore_if_owned().
+        live_clip = [b"prior-user-clip"]
+        wl_copy_calls: list[tuple[list[str], bytes | None]] = []
 
-        def _fake_linux_sub(cmd, **kwargs):
-            seen_cmds.append(list(cmd))
-            if cmd[0] == "wl-paste" and SENTINEL_MIME_TYPE in cmd:
-                return subprocess.CompletedProcess(cmd, 0, b"tok-linux", b"")
-            if cmd[0] == "wl-copy" and kwargs.get("input") == b"fail-restore":
-                return subprocess.CompletedProcess(cmd, 1, b"", b"copy error")
+        def _fake_linux_wayland_sub(cmd, **kwargs):
+            if cmd[0] == "wl-copy":
+                wl_copy_calls.append((list(cmd), kwargs.get("input")))
+                if kwargs.get("input") == b"fail-restore":
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"copy error")
+                live_clip[0] = b"" if "--clear" in cmd else (kwargs.get("input") or b"")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[0] == "wl-paste":
+                return subprocess.CompletedProcess(cmd, 0, live_clip[0], b"")
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-        with patch("praisonai.computer.drivers.paste.subprocess.run", side_effect=_fake_linux_sub):
+        with patch("praisonai.computer.drivers.paste.subprocess.run", side_effect=_fake_linux_wayland_sub):
+            # Before writing, read_sentinel fails closed with None
+            assert lin_backend.read_sentinel() is None
+
+            lin_backend.write_text_with_sentinel("hello pasted", "tok-linux")
+            # Invoked ONCE with the exact pasted text — NOT overwritten by a sentinel-only call!
+            assert len(wl_copy_calls) == 1
+            assert wl_copy_calls[0][1] == b"hello pasted"
+            assert SENTINEL_MIME_TYPE not in wl_copy_calls[0][0]
+            assert live_clip[0] == b"hello pasted"
             assert lin_backend.read_sentinel() == "tok-linux"
-            assert any(SENTINEL_MIME_TYPE in c for c in seen_cmds)
-            assert lin_backend.restore(b"restored-ok") is True
+
+            # Concurrent user copy invalidates ownership and fails closed without clobbering!
+            live_clip[0] = b"user-copied-secret"
+            assert lin_backend.read_sentinel() is None
+            assert lin_backend.restore_if_owned("tok-linux", b"prior-user-clip") is False
+            assert live_clip[0] == b"user-copied-secret"
+            assert len(wl_copy_calls) == 1  # No restore write occurred!
+
+            # Re-write with untouched clipboard -> restore_if_owned succeeds cleanly
+            wl_copy_calls.clear()
+            lin_backend.write_text_with_sentinel("second paste", "tok-linux-2")
+            assert len(wl_copy_calls) == 1
+            assert wl_copy_calls[0][1] == b"second paste"
+            assert lin_backend.restore_if_owned("tok-linux-2", b"restored-ok") is True
+            assert live_clip[0] == b"restored-ok"
+            assert lin_backend.read_sentinel() is None
+
             with pytest.raises(ClipboardPasteError, match="wl-copy restore failed"):
                 lin_backend.restore(b"fail-restore")
+
+    # X11 xclip backend: ALSO invokes xclip ONCE with pasted text and verifies SHA-256 ownership
+    x11_backend = LinuxClipboardBackend(timeout_s=1.0)
+    x11_backend._is_wayland = False
+    x11_live = [b"x11-original"]
+    xclip_writes: list[tuple[list[str], bytes | None]] = []
+
+    def _fake_xclip_sub(cmd, **kwargs):
+        if cmd[0] == "xclip" and "-i" in cmd:
+            xclip_writes.append((list(cmd), kwargs.get("input")))
+            x11_live[0] = kwargs.get("input") or b""
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if cmd[0] == "xclip" and "-o" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, x11_live[0], b"")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    with (
+        patch("praisonai.computer.drivers.paste.shutil.which", return_value="/usr/bin/xclip"),
+        patch("praisonai.computer.drivers.paste.subprocess.run", side_effect=_fake_xclip_sub),
+    ):
+        x11_backend.write_text_with_sentinel("x11 text", "tok-x11")
+        assert len(xclip_writes) == 1
+        assert xclip_writes[0][1] == b"x11 text"
+        assert SENTINEL_MIME_TYPE not in xclip_writes[0][0]
+        assert x11_backend.read_sentinel() == "tok-x11"
+        assert x11_backend.restore_if_owned("tok-x11", b"x11-original") is True
+        assert x11_live[0] == b"x11-original"
 
     # --- C. UUIDPasteGuard: restored=False when restore fails; deadline checked before write ---
     class _FailingRestoreBackend(InMemoryClipboardBackend):
@@ -1689,3 +1746,118 @@ def test_paste_windows_64bit_prototypes_hwnd_formats_linux_mime_and_atomic_guard
     assert r_dead.reason == "deadline_exceeded"
     assert slow_b.writes == 0
     assert slow_b.items["text/plain"] == b"untouched"
+
+
+def test_macos_ax_diff_adopts_latest_snapshot_ref_id_and_rejects_stale_obs1(monkeypatch):
+    """Consecutive macOS observations + AXDiffEngine.diff() yield clickable live ref_ids while old refs stay stale."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    posted_hid: list[tuple] = []
+    fake_quartz = MagicMock()
+    fake_quartz.CGEventPost.side_effect = lambda tap, ev: posted_hid.append((tap, ev))
+
+    btn_elem = {
+        "AXRole": "AXButton",
+        "AXTitle": "Submit",
+        "AXPosition": (100.0, 100.0),
+        "AXSize": (200.0, 50.0),
+        "AXEnabled": True,
+        "AXChildren": (),
+    }
+    win_elem = {
+        "AXRole": "AXWindow",
+        "AXTitle": "Main",
+        "AXPosition": (0.0, 0.0),
+        "AXSize": (1000.0, 1000.0),
+        "AXChildren": (btn_elem,),
+    }
+    app_elem = {"AXWindows": (win_elem,), "AXManualAccessibility": False}
+
+    class FakeAX:
+        def __init__(self) -> None:
+            self.pressed: list[tuple] = []
+
+        def AXUIElementCreateApplication(self, pid):
+            return app_elem
+
+        def AXUIElementCopyAttributeValue(self, elem, attr, _):
+            if isinstance(elem, dict) and attr in elem:
+                return (0, elem[attr])
+            return (-25212, None)
+
+        def AXUIElementSetAttributeValue(self, elem, attr, val):
+            elem[attr] = val
+            return 0
+
+        def AXUIElementPerformAction(self, elem, action_name):
+            self.pressed.append((elem, action_name))
+            return 0
+
+    fake_ax = FakeAX()
+    ledger = ManualAccessibilityLedger(ax_module=fake_ax, register_atexit=False)
+    driver = MacOSComputerDriver(manual_ax_ledger=ledger)
+    diff = AXDiffEngine()
+    disp = DisplayGeometry(
+        display_id="1",
+        x=0.0,
+        y=0.0,
+        width_pt=1000.0,
+        height_pt=1000.0,
+        width_px=1000,
+        height_px=1000,
+        scale_factor=1.0,
+        is_primary=True,
+    )
+
+    with (
+        patch("praisonai.computer.drivers.macos._try_quartz", return_value=fake_quartz),
+        patch("praisonai.computer.drivers.macos._try_ax", return_value=fake_ax),
+        patch.object(driver, "list_displays", return_value=[disp]),
+    ):
+        # Observation #1
+        t1 = driver.snapshot_a11y(pid=42)
+        r1 = diff.diff(t1)
+        obs1_btn = next(n for n in r1.stable_nodes if n.role == "AXButton")
+        assert obs1_btn.ref_id.startswith("ax-42-s1-")
+        assert obs1_btn.ref_id in r1.formatted_text
+
+        # Observation #2 (same UI -> new snapshot-scoped ref_ids minted by macOS driver)
+        t2 = driver.snapshot_a11y(pid=42)
+        r2 = diff.diff(t2)
+        assert r2.changed is False
+        obs2_btn = next(n for n in r2.stable_nodes if n.role == "AXButton")
+        assert obs2_btn.ref_id.startswith("ax-42-s2-")
+        assert obs2_btn.ref_id != obs1_btn.ref_id
+
+        # Obs #2 ref_id from AXDiffEngine is LIVE and clickable via AXPress!
+        res_live = driver.execute_action(
+            ComputerAction(verb="click", target_ref=obs2_btn.ref_id, point=NormPoint(200.0, 125.0))
+        )
+        assert res_live.success is True
+        assert res_live.delivered_via == "ax_press"
+        assert len(fake_ax.pressed) == 1
+
+        # Stale Obs #1 ref_id is STILL rejected as stale_ax_ref (zero HID fallthrough)!
+        res_stale = driver.execute_action(
+            ComputerAction(verb="click", target_ref=obs1_btn.ref_id, point=NormPoint(200.0, 125.0))
+        )
+        assert res_stale.success is False
+        assert res_stale.blocked_reason == "stale_ax_ref"
+        assert posted_hid == []
+
+        # Observation #3 (title modified) -> diff reports modified with latest live ref_id in text & nodes
+        btn_elem["AXTitle"] = "Confirm"
+        t3 = driver.snapshot_a11y(pid=42)
+        r3 = diff.diff(t3)
+        assert r3.changed is True
+        assert len(r3.modified) == 1
+        obs3_btn = next(n for n in r3.stable_nodes if n.role == "AXButton")
+        assert obs3_btn.ref_id.startswith("ax-42-s3-")
+        assert f"[{obs3_btn.ref_id}]" in r3.formatted_text
+
+        res_live_3 = driver.execute_action(
+            ComputerAction(verb="click", target_ref=obs3_btn.ref_id, point=NormPoint(200.0, 125.0))
+        )
+        assert res_live_3.success is True
+        assert res_live_3.delivered_via == "ax_press"
+        assert len(fake_ax.pressed) == 2

@@ -433,7 +433,11 @@ class SandboxComputerDriver(BaseComputerDriver):
             logger.debug("Sandbox frontmost_app query failed: %s", exc)
         return (None, "")
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
         return self.frontmost_app()
 
     def close(self) -> None:

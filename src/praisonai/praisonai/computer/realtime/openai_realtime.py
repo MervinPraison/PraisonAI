@@ -182,6 +182,7 @@ class OpenAIRealtimeSession:
         my_task = asyncio.current_task()
         recv_fn = getattr(transport, "recv", None)
         use_recv = callable(recv_fn)
+        clean_eof = False
         try:
             if use_recv:
                 while (
@@ -193,6 +194,7 @@ class OpenAIRealtimeSession:
                     if asyncio.iscoroutine(raw) or hasattr(raw, "__await__"):
                         raw = await raw
                     if raw is None:
+                        clean_eof = True
                         break
                     if self._reader_task is not my_task or self.state != "connected":
                         break
@@ -234,16 +236,23 @@ class OpenAIRealtimeSession:
                         continue
                     if msg is not None:
                         await self.handle_server_event(msg)
+                else:
+                    clean_eof = True
         except asyncio.CancelledError:
             raise
         except (StopAsyncIteration, EOFError):
-            pass
+            clean_eof = True
         except Exception as exc:
             if type(exc).__name__ == "ConnectionClosedOK":
-                pass
+                clean_eof = True
             elif self._reader_task is my_task and self._transport is transport and self.state == "connected":
                 logger.warning("OpenAIRealtimeSession reader closed unexpectedly: %s", exc)
                 self.state = "disconnected"
+                self.connected_at = None
+                self._transport = None
+                self._owns_transport = False
+                self._reader_task = None
+                self._safe_release_modifiers()
                 self._emit_event(
                     RealtimeEvent(
                         kind="error",
@@ -252,8 +261,26 @@ class OpenAIRealtimeSession:
                     )
                 )
         finally:
+            is_active_owner = (
+                self._reader_task is my_task
+                and self._transport is transport
+                and self.state == "connected"
+            )
             if self._reader_task is my_task:
                 self._reader_task = None
+            if clean_eof and is_active_owner:
+                self.state = "disconnected"
+                self.connected_at = None
+                self._transport = None
+                self._owns_transport = False
+                self._safe_release_modifiers()
+                self._emit_event(
+                    RealtimeEvent(
+                        kind="disconnected",
+                        text="eof",
+                        raw={"type": "disconnected", "reason": "eof"},
+                    )
+                )
 
     def _start_reader_task(self) -> Optional[asyncio.Task[Any]]:
         if not self._transport_supports_receive():

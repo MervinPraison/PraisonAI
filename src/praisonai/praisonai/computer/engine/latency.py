@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import re
 import sys
@@ -477,6 +478,11 @@ class LatencyEngine:
             if node is not None:
                 self._last_resolved_node = node
                 point = node.bounds.center() if node.bounds is not None else None
+                frame_disp = (
+                    (frame.display_id or (frame.geometry.display_id if frame.geometry is not None else None))
+                    if frame is not None
+                    else None
+                )
                 return (
                     ComputerAction(
                         verb="click",
@@ -485,6 +491,7 @@ class LatencyEngine:
                         target_pid=node.pid or a11y_tree.pid,
                         app_name=a11y_tree.app_name,
                         generation_id=frame.generation_id if frame is not None else None,
+                        display_id=frame_disp or None,
                         metadata={
                             "tier": "T1_a11y",
                             "node_name": node.name,
@@ -497,11 +504,15 @@ class LatencyEngine:
         if self.motor is not None and frame is not None:
             pred = self.motor.locate(instruction, frame)
             if pred.found and pred.point is not None:
+                frame_disp = frame.display_id or (
+                    frame.geometry.display_id if frame.geometry is not None else None
+                )
                 return (
                     ComputerAction(
                         verb="click",
                         point=pred.point,
                         generation_id=frame.generation_id,
+                        display_id=frame_disp or None,
                         metadata={
                             "tier": "T1_motor",
                             "confidence": pred.confidence,
@@ -536,6 +547,12 @@ class LatencyEngine:
             if planned is not None:
                 if planned.generation_id is None and frame is not None:
                     planned.generation_id = frame.generation_id
+                if getattr(planned, "display_id", None) is None and frame is not None:
+                    frame_disp = frame.display_id or (
+                        frame.geometry.display_id if frame.geometry is not None else None
+                    )
+                    if frame_disp:
+                        planned.display_id = frame_disp
                 planned.metadata.setdefault("tier", "T3")
                 return planned, "T3"
 
@@ -709,6 +726,45 @@ class LatencyEngine:
                 return None
         return None
 
+    @staticmethod
+    def _resolve_action_display_id(
+        action: ComputerAction,
+        frame: Optional[FrameEnvelope] = None,
+    ) -> Optional[str]:
+        did = getattr(action, "display_id", None)
+        if not did and isinstance(action.metadata, dict):
+            did = action.metadata.get("display_id")
+        if not did and frame is not None:
+            did = frame.display_id or (
+                frame.geometry.display_id if frame.geometry is not None else None
+            )
+        return str(did) if did is not None and str(did).strip() else None
+
+    def _query_window_at(
+        self,
+        point: Any,
+        *,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
+        if self.driver is None:
+            return (None, "")
+        if display_id is None:
+            return self.driver.window_at(point)
+        try:
+            return self.driver.window_at(point, display_id=display_id)
+        except TypeError as exc:
+            try:
+                sig = inspect.signature(self.driver.window_at)
+                params = sig.parameters
+                accepts_kw = "display_id" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_kw = False
+            if accepts_kw:
+                raise exc
+            return self.driver.window_at(point)
+
     def _recheck_confirmation_drift(
         self,
         action: ComputerAction,
@@ -724,6 +780,7 @@ class LatencyEngine:
         post_secure = False
         post_gen_id = pre_gen_id
         post_frame: Optional[FrameEnvelope] = None
+        action_display_id = self._resolve_action_display_id(action, before_frame)
 
         if self.driver is not None:
             try:
@@ -734,7 +791,7 @@ class LatencyEngine:
                 return "frontmost_probe_failed"
             if action.point is not None:
                 try:
-                    _, win = self.driver.window_at(action.point)
+                    _, win = self._query_window_at(action.point, display_id=action_display_id)
                     post_window_at = win or ""
                 except Exception as exc:
                     logger.warning("TOCTOU drift check window_at failed: %s", exc)
@@ -894,7 +951,10 @@ class LatencyEngine:
                 logger.warning("driver.frontmost_app() failed during safety check: %s", exc)
             if action.point is not None:
                 try:
-                    _, win_app = self.driver.window_at(action.point)
+                    action_display_id = self._resolve_action_display_id(action, frame)
+                    _, win_app = self._query_window_at(
+                        action.point, display_id=action_display_id
+                    )
                     if win_app:
                         target_window_app = win_app
                 except Exception as exc:
@@ -1007,6 +1067,7 @@ class LatencyEngine:
         action_id: str,
         target_node: Optional[A11yNode],
         frontmost_app: str,
+        frame: Optional[FrameEnvelope] = None,
         delivery: str = "auto",
     ) -> Optional[ActionResult]:
         if self.actionability_gate is None:
@@ -1047,10 +1108,11 @@ class LatencyEngine:
         from ..safety import matches_app_name
 
         expected_app = action.app_name or frontmost_app
+        action_display_id = self._resolve_action_display_id(action, frame)
 
         def _hit_tester(pt: Any) -> bool:
             try:
-                _, win_app = self.driver.window_at(pt)
+                _, win_app = self._query_window_at(pt, display_id=action_display_id)
             except Exception as exc:
                 logger.warning("window_at failed during 5-point hit-test: %s", exc)
                 return False
@@ -1060,7 +1122,7 @@ class LatencyEngine:
 
         def _occluder_lookup(pt: Any) -> Optional[str]:
             try:
-                _, win_app = self.driver.window_at(pt)
+                _, win_app = self._query_window_at(pt, display_id=action_display_id)
                 return win_app or None
             except Exception as exc:
                 logger.debug("occluder_lookup failed: %s", exc)
@@ -1221,6 +1283,7 @@ class LatencyEngine:
             action_id=action_id,
             target_node=target_node,
             frontmost_app=frontmost_app,
+            frame=frame,
             delivery=delivery,
         )
         if act_blocked is not None:

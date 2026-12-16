@@ -81,7 +81,11 @@ class BaseComputerDriver:
     def frontmost_app(self) -> Tuple[Optional[int], str]:
         raise NotImplementedError
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
         raise NotImplementedError
 
     def is_secure_input_active(self) -> bool:
@@ -128,7 +132,7 @@ class MockComputerDriver(BaseComputerDriver):
         self._a11y_tree: A11yTree = a11y_tree or self._default_a11y_tree()
         self._frame_bytes: Optional[bytes] = None
         self._frame_counter: int = 0
-        self._occluders: List[Tuple[NormRect, int, str]] = []
+        self._occluders: List[Tuple[NormRect, int, str, Optional[str]]] = []
         self.executed_actions: List[ComputerAction] = []
         self.held_modifiers: Set[str] = set()
         self.modifier_release_count: int = 0
@@ -175,8 +179,14 @@ class MockComputerDriver(BaseComputerDriver):
         self._frame_width = int(width)
         self._frame_height = int(height)
 
-    def add_occluder(self, rect: NormRect, app_name: str, pid: int = 9999) -> None:
-        self._occluders.append((rect.clamped(), int(pid), app_name))
+    def add_occluder(
+        self,
+        rect: NormRect,
+        app_name: str,
+        pid: int = 9999,
+        display_id: Optional[str] = None,
+    ) -> None:
+        self._occluders.append((rect.clamped(), int(pid), app_name, display_id))
 
     def clear_occluders(self) -> None:
         self._occluders.clear()
@@ -268,9 +278,24 @@ class MockComputerDriver(BaseComputerDriver):
     def frontmost_app(self) -> Tuple[Optional[int], str]:
         return self._frontmost
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
         pt = point.clamped()
-        for rect, pid, app_name in reversed(self._occluders):
+        for rect, pid, app_name, occ_display_id in reversed(self._occluders):
+            if occ_display_id is not None:
+                if display_id is not None:
+                    if occ_display_id != display_id:
+                        continue
+                else:
+                    primary = next(
+                        (d.display_id for d in self._displays if d.is_primary),
+                        self._displays[0].display_id if self._displays else None,
+                    )
+                    if primary is not None and occ_display_id != primary:
+                        continue
             if (
                 rect.x <= pt.x <= rect.x + rect.width
                 and rect.y <= pt.y <= rect.y + rect.height
