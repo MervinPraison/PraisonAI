@@ -239,6 +239,9 @@ validate_grade() {
       # Show what came back so the cause (empty output, usage limit, preamble) is visible.
       printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1")" >&2
       head -n 5 "$1" | cut -c1-200 >&2
+      # cat -A reveals a BOM, CR or trailing spaces that would fail the match.
+      printf 'First line, escaped: ' >&2
+      head -n 1 "$1" | cat -A | cut -c1-200 >&2
       return 1
     }
 }
