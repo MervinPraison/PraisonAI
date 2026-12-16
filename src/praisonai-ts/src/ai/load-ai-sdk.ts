@@ -1,60 +1,30 @@
-/**
- * Shared lazy loader for the Vercel AI SDK (`ai` peer).
- *
- * Peers are optional at install time; calling aiStreamText / aiGenerateObject
- * without them must fail with {@link MissingDependencyError}, not a bare Error.
- */
+/** Shared lazy loader for the optional Vercel AI SDK peer. */
 
 import { MissingDependencyError } from '../tools/registry/types';
 
-let aiSdk: any = null;
-let aiSdkLoaded = false;
+// The optional peer spans AI SDK majors. Public adapters retain their existing
+// compatibility types instead of using the installed major's shape here.
+let aiSdk: any;
 
 const AI_SDK_INSTALL = {
-  npm: 'npm install ai @ai-sdk/openai',
-  pnpm: 'pnpm add ai @ai-sdk/openai',
-  yarn: 'yarn add ai @ai-sdk/openai',
-  bun: 'bun add ai @ai-sdk/openai',
+  npm: 'npm install ai',
+  pnpm: 'pnpm add ai',
+  yarn: 'yarn add ai',
+  bun: 'bun add ai',
 };
 
-/** Build the error thrown when the `ai` peer is not installed. */
-export function createAISDKMissingError(featureId: string = 'ai-sdk'): MissingDependencyError {
-  return new MissingDependencyError(
-    featureId,
-    'ai',
-    AI_SDK_INSTALL,
-    ['OPENAI_API_KEY'],
-    'ai-sdk'
-  );
-}
-
-/**
- * Dynamically import `ai`. Returns ``null`` when the peer package is missing.
- */
-export async function loadAISDK(): Promise<any | null> {
-  if (aiSdkLoaded) return aiSdk;
+export async function requireAISDK(featureId: string): Promise<any> {
   try {
-    aiSdk = await import('ai');
-    aiSdkLoaded = true;
+    aiSdk ??= await import('ai');
     return aiSdk;
-  } catch {
-    return null;
+  } catch (error) {
+    const loadError = error as NodeJS.ErrnoException;
+    if (
+      (loadError?.code === 'MODULE_NOT_FOUND' || loadError?.code === 'ERR_MODULE_NOT_FOUND') &&
+      /^Cannot find (?:module|package) ['"]ai['"]/.test(loadError.message)
+    ) {
+      throw new MissingDependencyError(featureId, 'ai', AI_SDK_INSTALL, [], 'ai-sdk');
+    }
+    throw error;
   }
-}
-
-/**
- * Load `ai` or throw {@link MissingDependencyError} with install hints.
- */
-export async function requireAISDK(featureId: string = 'ai-sdk'): Promise<any> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw createAISDKMissingError(featureId);
-  }
-  return sdk;
-}
-
-/** Test helper: reset the lazy-load cache between unit tests. */
-export function _resetAISDKCacheForTests(): void {
-  aiSdk = null;
-  aiSdkLoaded = false;
 }

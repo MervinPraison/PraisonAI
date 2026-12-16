@@ -129,7 +129,7 @@ export async function embed(options: EmbedOptions): Promise<EmbedResult> {
  * ```
  */
 export async function embedMany(options: EmbedManyOptions): Promise<EmbedManyResult> {
-  const sdk = await requireAISDK('aiEmbed');
+  const sdk = await requireAISDK('aiEmbedMany');
 
   const model = await resolveEmbeddingModel(options.model);
 

@@ -1,20 +1,36 @@
-/**
- * AI SDK peer missing → MissingDependencyError (not a bare Error).
- */
+import { aiGenerateText, aiStreamText, MissingDependencyError } from '../../../src';
 
-import { describe, it, expect } from 'vitest';
-import { createAISDKMissingError } from '../../../src/ai/load-ai-sdk';
-import { MissingDependencyError } from '../../../src/tools/registry/types';
+const options = { model: 'google/gemini-2.0-flash', prompt: 'Say hello.' };
 
-describe('createAISDKMissingError', () => {
-  it('is a MissingDependencyError with npm install hints', () => {
-    const err = createAISDKMissingError('aiStreamText');
-    expect(err).toBeInstanceOf(MissingDependencyError);
-    expect(err).toBeInstanceOf(Error);
-    expect(err.name).toBe('MissingDependencyError');
-    expect(err.toolId).toBe('aiStreamText');
-    expect(err.packageName).toBe('ai');
-    expect(err.message).toContain('npm install ai @ai-sdk/openai');
-    expect(err.message).toContain('pnpm add ai @ai-sdk/openai');
+afterEach(() => {
+  jest.dontMock('ai');
+});
+
+it.each([
+  ['aiGenerateText', aiGenerateText],
+  ['aiStreamText', aiStreamText],
+] as const)('reports an absent AI SDK peer from %s', async (toolId, call) => {
+  jest.doMock('ai', () => {
+    throw Object.assign(new Error("Cannot find module 'ai'"), { code: 'MODULE_NOT_FOUND' });
   });
+
+  const result = call(options);
+  await expect(result).rejects.toBeInstanceOf(MissingDependencyError);
+  await expect(result).rejects.toMatchObject({
+    toolId,
+    packageName: 'ai',
+    requiredEnv: [],
+    installHints: { npm: 'npm install ai', pnpm: 'pnpm add ai' },
+  });
+});
+
+it('preserves AI SDK initialization failures', async () => {
+  const failure = Object.assign(new Error("Cannot find module '@ai-sdk/provider'"), {
+    code: 'MODULE_NOT_FOUND',
+  });
+  jest.doMock('ai', () => {
+    throw failure;
+  });
+
+  await expect(aiGenerateText(options)).rejects.toBe(failure);
 });

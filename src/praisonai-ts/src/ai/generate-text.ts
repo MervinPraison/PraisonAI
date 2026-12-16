@@ -295,7 +295,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  * ```
  */
 export async function streamText(options: StreamTextOptions): Promise<StreamTextResult> {
-  const sdk = await requireAISDK('aiGenerateText');
+  const sdk = await requireAISDK('aiStreamText');
 
   // Handle both string model names and pre-resolved model objects
   const model = typeof options.model === 'string' 

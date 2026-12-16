@@ -207,7 +207,7 @@ export async function generateObject<T = unknown>(
 export async function streamObject<T = unknown>(
   options: StreamObjectOptions<T>
 ): Promise<StreamObjectResult<T>> {
-  const sdk = await requireAISDK('aiGenerateObject');
+  const sdk = await requireAISDK('aiStreamObject');
 
   const model = await resolveModel(options.model);
 
