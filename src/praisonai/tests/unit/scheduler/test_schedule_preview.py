@@ -29,6 +29,7 @@ def test_cron_and_one_shot_preview():
 def test_cli_preview_paused_job_is_read_only(monkeypatch):
     from praisonai.cli.commands import schedule
 
+    monkeypatch.delenv("PRAISONAI_SCHEDULE_TIMEZONE", raising=False)
     job = ScheduleJob(name="example", enabled=False,
                       schedule=Schedule(kind="every", every_seconds=60), last_run_at=100)
     before = job.to_dict()
