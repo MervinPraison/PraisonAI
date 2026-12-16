@@ -37,9 +37,13 @@ class _FakeAdapter:
     """Adapter exposing the native thread primitive + capability flag."""
 
     def __init__(self, *, threads=True, thread_id="T-99"):
+        from praisonai_bot.bots._commands import CommandAccessPolicy
+
         self.capabilities = {"threads": threads}
         self._thread_id = thread_id
         self.created = []
+        # /handoff runs only once an operator names who may use it.
+        self._command_policy = CommandAccessPolicy(admin_users={"alice"})
 
     async def create_thread(self, channel_id, name):
         self.created.append((channel_id, name))
@@ -284,6 +288,41 @@ def test_handoff_chat_command_enforces_command_policy():
     session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
     adapter = _FakeAdapter(thread_id="T-42")
     adapter._command_policy = CommandAccessPolicy(admin_users={"admin"})
+    bot = _FakeBot("telegram", adapter=adapter, session=session)
+    botos = _make_botos(bot)
+
+    asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
+    )
+
+    assert _replies(bot) == ["You are not permitted to run /handoff."]
+    assert adapter.created == []
+
+
+def test_handoff_chat_command_is_off_without_admin_users():
+    from praisonai_bot.bots._commands import CommandAccessPolicy
+
+    session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
+    adapter = _FakeAdapter(thread_id="T-42")
+    adapter._command_policy = CommandAccessPolicy()
+    bot = _FakeBot("telegram", adapter=adapter, session=session)
+    botos = _make_botos(bot)
+
+    asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
+    )
+
+    assert _replies(bot)[0].startswith("/handoff is off.")
+    assert adapter.created == []
+
+
+def test_handoff_chat_command_reads_policy_from_config_when_adapter_has_none():
+    import types
+
+    session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
+    adapter = _FakeAdapter(thread_id="T-42")
+    del adapter._command_policy  # like Signal and WhatsApp
+    adapter.config = types.SimpleNamespace(admin_users="someone-else")
     bot = _FakeBot("telegram", adapter=adapter, session=session)
     botos = _make_botos(bot)
 

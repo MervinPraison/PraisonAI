@@ -1574,7 +1574,16 @@ class BotOS:
         # check, so enforce the privileged-command policy here too.
         adapter = getattr(bot, "_adapter", None) or getattr(bot, "adapter", None)
         policy = getattr(adapter, "_command_policy", None)
-        if policy is not None and not policy.can_run(user_id, "handoff"):
+        if policy is None:
+            # Signal and WhatsApp don't build a policy; read it from their config.
+            from ._commands import build_command_access_policy
+
+            policy = build_command_access_policy(getattr(adapter, "config", None))
+        if not policy.is_configured:
+            # Copying a conversation elsewhere is an outside effect: off until
+            # the operator names who may do it.
+            reply = "/handoff is off. Set admin_users in the bot config to enable it."
+        elif not policy.can_run(user_id, "handoff"):
             reply = "You are not permitted to run /handoff."
         elif not target:
             reply = "Usage: /handoff <platform | platform:channel | alias>"
