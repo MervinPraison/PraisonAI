@@ -19,3 +19,12 @@ def test_channel_registry_loads_without_praisonai_code():
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_registry_is_core_registry():
+    from praisonaiagents.plugins import registry as core_registry
+
+    from praisonai_bot import _registry
+
+    assert _registry.PluginRegistry is core_registry.PluginRegistry
+    assert _registry.create_lazy_getattr is core_registry.create_lazy_getattr
