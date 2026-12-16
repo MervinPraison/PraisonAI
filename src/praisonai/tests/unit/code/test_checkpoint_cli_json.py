@@ -15,7 +15,7 @@ def test_diff_json_ambiguous_prefix_uses_stderr(monkeypatch, tmp_path, refs):
     service = AsyncMock()
     service.list_checkpoints.return_value = [
         SimpleNamespace(id=value, short_id=value[:7])
-        for value in ("abc1234567", "abc7654321")
+        for value in ("abc1234567", "abc1234599")
     ]
     monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=service))
     monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
@@ -26,6 +26,16 @@ def test_diff_json_ambiguous_prefix_uses_stderr(monkeypatch, tmp_path, refs):
     assert result.stdout == ""
     assert result.stderr.strip() == "Ambiguous checkpoint reference: abc"
     service.diff.assert_not_awaited()
+
+
+def test_json_list_unavailable_workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
+    result = CliRunner().invoke(
+        checkpoint.app, ["list", "--json", "--workspace", str(tmp_path / "missing")]
+    )
+    assert result.exit_code == 1
+    assert not result.stdout
+    assert "not initialized" in result.stderr
 
 
 def test_checkpoint_json_workflow(tmp_path, monkeypatch):
@@ -57,6 +67,7 @@ def test_checkpoint_json_workflow(tmp_path, monkeypatch):
     assert diff["from_checkpoint"] == oldest["short_id"]
     assert diff["to_checkpoint"] == newest["short_id"]
     assert [entry["path"] for entry in diff["files"]] == ["example.txt"]
+    assert diff["files"][0]["status"] == "modified"
     assert "absolute_path" not in diff["files"][0]
     assert diff["total_additions"] == 1
     assert diff["total_deletions"] == 0
@@ -69,3 +80,56 @@ def test_checkpoint_json_workflow(tmp_path, monkeypatch):
     assert invalid.exit_code == 1
     assert invalid.stdout == ""
     assert "No checkpoint found for: missing" in invalid.stderr
+
+
+def test_json_empty_diff_and_failed_git_operations(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = tmp_path / "store"
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(store))
+    runner = CliRunner()
+
+    def invoke(*args):
+        return runner.invoke(checkpoint.app, [*args, "--json", "--workspace", str(workspace)])
+
+    assert json.loads(invoke("diff", "last").stdout)["files"] == []
+    git_dir = next(store.rglob("HEAD")).parent
+    (git_dir / "index.lock").touch()
+    failed = invoke("diff", "last")
+    assert failed.exit_code == 1 and not failed.stdout and failed.stderr
+    (git_dir / "HEAD").write_text("invalid")
+    failed = invoke("list")
+    assert failed.exit_code == 1 and not failed.stdout and failed.stderr
+
+
+def test_json_preserves_filenames_and_empty_file_status(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
+    runner = CliRunner()
+    args = ["--workspace", str(workspace)]
+    (workspace / "empty.txt").touch()
+    assert runner.invoke(checkpoint.app, ["save", "one | two", *args]).exit_code == 0
+    (workspace / "empty.txt").unlink()
+    (workspace / "café.txt").touch()
+    result = runner.invoke(checkpoint.app, ["diff", "last", "--json", *args])
+    assert result.exit_code == 0, result.output
+    files = json.loads(result.stdout)["files"]
+    assert {f["path"]: f["status"] for f in files} == {"empty.txt": "deleted", "café.txt": "added"}
+
+
+def test_diff_resolves_id_beyond_first_page(monkeypatch):
+    from praisonai_code.cli.features.checkpoints import CheckpointsHandler
+
+    history = [SimpleNamespace(id=f"{i:040x}", short_id="00000000") for i in range(101)]
+    service = AsyncMock()
+    service.list_checkpoints.side_effect = lambda limit, **kwargs: history[:limit]
+    service.diff.return_value = SimpleNamespace(to_dict=lambda: {"files": []})
+    monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=service))
+    result = CliRunner().invoke(checkpoint.app, ["diff", history[-1].id, "--json"])
+    assert result.exit_code == 0, result.output
+    assert service.diff.await_args.args == (history[-1].id, None)
+    ambiguous = CliRunner().invoke(checkpoint.app, ["diff", "00000000", "--json"])
+    assert ambiguous.exit_code == 1
+    assert not ambiguous.stdout
+    assert "Ambiguous checkpoint reference" in ambiguous.stderr

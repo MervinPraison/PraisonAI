@@ -137,7 +137,7 @@ class CheckpointsHandler:
             List of checkpoint dictionaries
         """
         service = await self._get_service()
-        checkpoints = await service.list_checkpoints(limit=limit)
+        checkpoints = await service.list_checkpoints(limit=limit, strict=not display)
         
         if display:
             if checkpoints:
@@ -190,7 +190,7 @@ class CheckpointsHandler:
             Diff dictionary
         """
         service = await self._get_service()
-        diff = await service.diff(from_id, to_id)
+        diff = await service.diff(from_id, to_id, strict=not display)
         
         if display:
             self._print_diff(diff)

@@ -67,7 +67,12 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
     reference exits immediately with a single diagnostic on stderr.
     """
     service = await handler._get_service()
-    checkpoints = await service.list_checkpoints(limit=100)
+    if json_output:
+        checkpoints = await service.list_checkpoints(
+            limit=1 if ref in ("last", "latest") else None, strict=True
+        )
+    else:
+        checkpoints = await service.list_checkpoints(limit=100)
     if not checkpoints:
         return None
 
@@ -75,7 +80,7 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
         # list_checkpoints returns newest-first.
         return checkpoints[0].id
 
-    exact = [cp.id for cp in checkpoints if cp.id == ref or cp.short_id == ref]
+    exact = [cp.id for cp in checkpoints if cp.id == ref]
     if exact:
         return exact[0]
 
@@ -112,7 +117,11 @@ def list_checkpoints(
 ):
     """List checkpoints for the workspace (newest first)."""
     handler = _handler(workspace)
-    checkpoints = asyncio.run(handler.list_checkpoints(limit=limit, display=not json_output))
+    try:
+        checkpoints = asyncio.run(handler.list_checkpoints(limit=limit, display=not json_output))
+    except (RuntimeError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     if json_output:
         typer.echo(json.dumps(checkpoints))
 
@@ -198,7 +207,13 @@ def diff(
                 del file["absolute_path"]
             typer.echo(json.dumps(summary))
 
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+    except typer.Exit:
+        raise
+    except (RuntimeError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
 
 
 @app.command("delete")

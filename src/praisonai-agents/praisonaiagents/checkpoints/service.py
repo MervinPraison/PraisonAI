@@ -661,7 +661,9 @@ class CheckpointService:
     async def diff(
         self,
         from_id: Optional[str] = None,
-        to_id: Optional[str] = None
+        to_id: Optional[str] = None,
+        *,
+        strict: bool = False,
     ) -> CheckpointDiff:
         """
         Get diff between checkpoints.
@@ -669,11 +671,14 @@ class CheckpointService:
         Args:
             from_id: Starting checkpoint (default: previous checkpoint)
             to_id: Ending checkpoint (default: current working directory)
+            strict: Raise on failure instead of returning an empty comparison.
             
         Returns:
             CheckpointDiff with file changes
         """
         if not self._initialized:
+            if strict:
+                raise RuntimeError("Checkpoint service not initialized")
             return CheckpointDiff(from_checkpoint="", to_checkpoint="", files=[])
         
         try:
@@ -684,19 +689,17 @@ class CheckpointService:
                 except RuntimeError:
                     from_id = await self._run_git("rev-parse", "HEAD")
             
-            # Build diff command
+            # One snapshot supplies both status and counts. Report moves as a
+            # deletion and an addition so each entry has one real path.
+            options = ("diff", "--raw", "--numstat", "-z", "--no-renames")
             if to_id:
-                diff_output = await self._run_git(
-                    "diff", "--stat", "--numstat", from_id, to_id
-                )
+                diff_output = await self._run_git(*options, from_id, to_id)
             else:
                 # Diff against working directory; staging mutates the index so
                 # it must not interleave with save()/restore().
                 async with self._get_op_lock():
                     await self._run_git("add", "-A")  # Stage to include untracked
-                    diff_output = await self._run_git(
-                        "diff", "--stat", "--numstat", "--cached", from_id
-                    )
+                    diff_output = await self._run_git(*options, "--cached", from_id)
             
             # Parse diff output
             files = self._parse_diff_output(diff_output)
@@ -708,81 +711,68 @@ class CheckpointService:
             )
             
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Failed to get diff: {e}") from e
             logger.error(f"Failed to get diff: {e}")
             return CheckpointDiff(from_checkpoint="", to_checkpoint="", files=[])
     
     def _parse_diff_output(self, output: str) -> List[FileDiff]:
-        """Parse git diff --numstat output."""
+        """Read NUL-delimited raw records followed by numstat records."""
+        if not output:
+            return []
+        fields = iter(output.rstrip("\0").split("\0"))
+        statuses = {}
         files = []
-        
-        for line in output.strip().split("\n"):
-            if not line or "\t" not in line:
+        for field in fields:
+            if field.startswith(":"):
+                code = field.split()[-1]
+                path = next(fields)
+                statuses[path] = {"A": "added", "D": "deleted"}.get(code, "modified")
                 continue
-            
-            parts = line.split("\t")
-            if len(parts) >= 3:
-                try:
-                    additions = int(parts[0]) if parts[0] != "-" else 0
-                    deletions = int(parts[1]) if parts[1] != "-" else 0
-                    path = parts[2]
-                    
-                    # Determine status
-                    if additions > 0 and deletions == 0:
-                        status = "added"
-                    elif additions == 0 and deletions > 0:
-                        status = "deleted"
-                    else:
-                        status = "modified"
-                    
-                    files.append(FileDiff(
-                        path=path,
-                        absolute_path=os.path.join(self.config.workspace_dir, path),
-                        status=status,
-                        additions=additions,
-                        deletions=deletions
-                    ))
-                except ValueError:
-                    continue
-        
+            added, deleted, path = field.split("\t", 2)
+            files.append(FileDiff(
+                path=path,
+                absolute_path=os.path.join(self.config.workspace_dir, path),
+                status=statuses[path],
+                additions=int(added) if added != "-" else 0,
+                deletions=int(deleted) if deleted != "-" else 0,
+            ))
         return files
     
-    async def list_checkpoints(self, limit: int = 50) -> List[Checkpoint]:
+    async def list_checkpoints(self, limit: Optional[int] = 50, *, strict: bool = False) -> List[Checkpoint]:
         """
         List all checkpoints.
         
         Args:
-            limit: Maximum number of checkpoints to return
+            limit: Maximum number of checkpoints to return, or None for all.
+            strict: Raise on failure instead of returning an empty history.
             
         Returns:
             List of checkpoints, newest first
         """
         if not self._initialized:
+            if strict:
+                raise RuntimeError("Checkpoint service not initialized")
             return []
         
         try:
             # Get commit log
-            log_output = await self._run_git(
-                "log", f"-{limit}", "--format=%H|%s|%aI"
-            )
+            count = [] if limit is None else [f"-{limit}"]
+            log_output = await self._run_git("log", *count, "--format=%H|%aI|%s")
             
             checkpoints = []
-            for line in log_output.strip().split("\n"):
-                if not line or "|" not in line:
-                    continue
-                
-                parts = line.split("|", 2)
-                if len(parts) >= 3:
-                    checkpoints.append(Checkpoint(
-                        id=parts[0],
-                        short_id=parts[0][:8],
-                        message=parts[1],
-                        timestamp=_parse_iso_timestamp(parts[2]),
-                        step=_extract_step(parts[1])
-                    ))
+            for line in log_output.splitlines():
+                commit, timestamp, message = line.split("|", 2)
+                checkpoints.append(Checkpoint(
+                    id=commit, short_id=commit[:8], message=message,
+                    timestamp=_parse_iso_timestamp(timestamp), step=_extract_step(message)
+                ))
             
             return checkpoints
             
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Failed to list checkpoints: {e}") from e
             logger.error(f"Failed to list checkpoints: {e}")
             return []
     
