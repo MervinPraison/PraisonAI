@@ -156,6 +156,8 @@ OPERATOR = frozenset({
     "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._stream_request::urlopen",
     "praisonai/praisonai/cli/features/tools.py::ToolsHandler.action_add::urlopen",
     "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient.__init__::requests.Session",
+    # `praisonai.computer` local vision: operator-configured OLLAMA_HOST / base_url, default local Ollama.
+    "praisonai/praisonai/computer/realtime/ollama_vision.py::_http_post_json::urlopen",
     "praisonai/praisonai/endpoints/providers/a2a.py::A2AProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/a2u.py::A2UProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/base.py::BaseProvider._make_request::urlopen",
@@ -251,6 +253,7 @@ LOCAL = frozenset({
     "praisonai-code/praisonai_code/llm/local_detect.py::_get_json::urlopen",
     "praisonai-code/praisonai_code/runtime/client.py::RuntimeClient._post::urlopen",
     "praisonai-code/praisonai_code/runtime/client.py::RuntimeClient.attach::urlopen",
+    "praisonai-sandbox/praisonai_sandbox/gui_desktop.py::LumeVmSandbox._api_request._do_req::urlopen",
     "praisonai-train/praisonai_train/train/_llamacpp.py::_server_ready::urlopen",
     "praisonai-train/praisonai_train/train/_ollama.py::_ollama_ready::urlopen",
 })

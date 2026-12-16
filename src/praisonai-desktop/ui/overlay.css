@@ -1,0 +1,259 @@
+/* External stylesheet for PraisonAI Computer Use overlay webviews.
+ * Zero inline styles / zero 'unsafe-inline' dependencies.
+ * Uses CSS logical properties for automatic LTR/RTL layout mirroring. */
+
+html,
+body {
+  margin-block: 0;
+  margin-inline: 0;
+  padding-block: 0;
+  padding-inline: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  color: #f4f6fa;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.is-hidden {
+  display: none;
+}
+
+#canvas {
+  position: fixed;
+  inset-inline: 0;
+  inset-block: 0;
+  inline-size: 100vw;
+  block-size: 100vh;
+  pointer-events: none;
+}
+
+.hud-root {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 100%;
+  block-size: 100%;
+  box-sizing: border-box;
+  padding-block: 6px;
+  padding-inline: 6px;
+}
+
+.hud-capsule {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-block: 8px;
+  padding-inline: 14px;
+  border-radius: 999px;
+  background: rgba(15, 18, 26, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.hud-dot {
+  inline-size: 9px;
+  block-size: 9px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex: 0 0 auto;
+}
+
+.hud-dot.mode-paused {
+  background: #f59e0b;
+}
+
+.hud-dot.mode-stopped {
+  background: #ef4444;
+}
+
+.hud-status {
+  font-weight: 500;
+  white-space: nowrap;
+  max-inline-size: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sigil-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  padding-block: 2px;
+  padding-inline: 7px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.24);
+  border: 1px solid rgba(129, 140, 248, 0.5);
+  color: #e0e7ff;
+  flex: 0 0 auto;
+}
+
+.app-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding-block: 2px;
+  padding-inline: 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #dbe3f0;
+  max-inline-size: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-stop {
+  appearance: none;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  font-size: 12px;
+  font-weight: 600;
+  padding-block: 4px;
+  padding-inline: 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.hud-stop:hover {
+  background: rgba(239, 68, 68, 0.38);
+}
+
+.confirm-pill {
+  inline-size: 100%;
+  box-sizing: border-box;
+  border-radius: 14px;
+  padding-block: 12px;
+  padding-inline: 14px;
+  background: rgba(15, 18, 26, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.confirm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.confirm-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+  letter-spacing: 0.02em;
+}
+
+.confirm-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.confirm-summary {
+  font-size: 13px;
+  line-height: 1.35;
+  color: #f8fafc;
+  word-break: break-word;
+  max-block-size: 44px;
+  overflow: hidden;
+  text-align: start;
+}
+
+.confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-block-start: 2px;
+}
+
+.confirm-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-end: auto;
+  padding-inline-end: 4px;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.countdown-ring {
+  display: block;
+  transform: rotate(-90deg);
+  flex: 0 0 auto;
+}
+
+.countdown-track {
+  fill: none;
+  stroke: rgba(148, 163, 184, 0.24);
+  stroke-width: 2.5;
+}
+
+.countdown-progress {
+  fill: none;
+  stroke: #38bdf8;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.08s linear, stroke 0.15s ease;
+}
+
+.confirm-countdown.is-paused .countdown-progress {
+  stroke: #f59e0b;
+}
+
+.confirm-countdown.is-paused .countdown-text {
+  color: #fcd34d;
+}
+
+.btn {
+  appearance: none;
+  border-radius: 8px;
+  padding-block: 6px;
+  padding-inline: 14px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.btn-deny {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+}
+
+.btn-deny:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.btn-allow {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.btn-allow:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.btn-allow:disabled {
+  background: rgba(37, 99, 235, 0.32);
+  color: rgba(255, 255, 255, 0.55);
+  cursor: not-allowed;
+}

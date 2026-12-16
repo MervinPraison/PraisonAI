@@ -42,6 +42,31 @@ INSUFFICIENT_SCOPE = -32001
 SCOPE_ENFORCEMENT_DISABLED = None
 
 
+def _as_mcp_content_block(item: Any) -> Optional[Dict[str, Any]]:
+    """Return a JSON-serializable MCP content block dict, or None if not one."""
+    if isinstance(item, dict):
+        block_type = item.get("type")
+        if block_type == "text" and isinstance(item.get("text"), str):
+            return item
+        if (
+            block_type in ("image", "audio")
+            and isinstance(item.get("data"), str)
+            and isinstance(item.get("mimeType"), str)
+        ):
+            return item
+        if block_type == "resource" and isinstance(item.get("resource"), dict):
+            return item
+        return None
+    block_type = getattr(item, "type", None)
+    if block_type in ("text", "image", "audio", "resource"):
+        model_dump = getattr(item, "model_dump", None)
+        if callable(model_dump):
+            dumped = model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return _as_mcp_content_block(dumped)
+    return None
+
+
 class MCPServer:
     """
     MCP Server that exposes PraisonAI capabilities.
@@ -417,6 +442,12 @@ class MCPServer:
             # Format result as MCP content
             if isinstance(result, str):
                 content = [{"type": "text", "text": result}]
+            elif isinstance(result, list) and result:
+                blocks = [_as_mcp_content_block(item) for item in result]
+                if all(block is not None for block in blocks):
+                    content = blocks  # type: ignore[assignment]
+                else:
+                    content = [{"type": "text", "text": json.dumps(result, indent=2)}]
             elif isinstance(result, dict):
                 content = [{"type": "text", "text": json.dumps(result, indent=2)}]
             elif isinstance(result, list):

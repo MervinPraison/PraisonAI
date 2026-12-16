@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>PraisonAI captures your screen only when you explicitly start a Computer Use or screen-sharing session. PraisonAI excludes its own overlay windows from captures.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>PraisonAI accesses your microphone only when you enable voice input during an active session.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>PraisonAI uses Apple Events to read active application context and perform user-approved desktop automation actions.</string>
+</dict>
+</plist>

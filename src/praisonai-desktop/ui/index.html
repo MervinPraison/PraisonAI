@@ -1300,7 +1300,19 @@ let engineBootPromise=invoke('engine_status');
 const turns=document.getElementById('turns'), thread=document.getElementById('thread');
 const status=document.getElementById('status'), box=document.getElementById('p'), send=document.getElementById('send');
 status.textContent='starting engine…'; status.className='s-boot';
-let PORT=null, engineBlocked=true, atBottom=true, activeRun=null, activeReader=null;
+let PORT=null, ENGINE_TOKEN=null, engineBlocked=true, atBottom=true, activeRun=null, activeReader=null;
+function engineHeaders(extra){
+  const h={...(extra||{})};
+  if(ENGINE_TOKEN) h['Authorization']='Bearer '+ENGINE_TOKEN;
+  return h;
+}
+function engineFetch(urlOrPath, opts){
+  const url=String(urlOrPath).startsWith('http')?urlOrPath:`http://127.0.0.1:${PORT}${urlOrPath}`;
+  const o=opts?{...opts}:{};
+  const h=engineHeaders(o.headers);
+  if(Object.keys(h).length) o.headers=h;
+  return Object.keys(o).length ? fetch(url, o) : fetch(url);
+}
 /** Set by Regenerate for exactly one submit, then cleared. */
 let regenerateOf=null;
 // The renderer honours these directly -- everything in here was previously
@@ -1353,7 +1365,7 @@ function dataFolderPath(){
 /** The folder the engine is really using, or the default if it cannot say. */
 async function actualDataFolder(){
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/health`);
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/health`);
     const {data_dir}=await r.json();
     if(data_dir) return data_dir;
   }catch(e){ /* the engine may be down; the default is still useful */ }
@@ -1490,11 +1502,11 @@ let chatId=rid();
 async function refreshChats(){
   if(!PORT) return;
   try{
-    const {chats}=await (await fetch(`http://127.0.0.1:${PORT}/chats`)).json();
+    const {chats}=await (await engineFetch(`http://127.0.0.1:${PORT}/chats`)).json();
     // Standing instructions per project, so the label can show one is set and
     // clicking it edits it. A failure here must not blank the sidebar.
     let projInstr={};
-    try{ projInstr=(await (await fetch(`http://127.0.0.1:${PORT}/projects`)).json()).instructions||{}; }catch{}
+    try{ projInstr=(await (await engineFetch(`http://127.0.0.1:${PORT}/projects`)).json()).instructions||{}; }catch{}
     chatsEl.innerHTML='';
     const groups={};
     for(const c of chats){ (groups[c.project||'']??=[]).push(c); }
@@ -1510,7 +1522,7 @@ async function refreshChats(){
                  `Instructions for project \u201c${g}\u201d (prepended to every chat here):`,
                  projInstr[g]||'');
                if(text===null) return;
-               await fetch('http://127.0.0.1:'+PORT+'/projects',{method:'POST',
+               await engineFetch('http://127.0.0.1:'+PORT+'/projects',{method:'POST',
                  headers:{'content-type':'application/json'},
                  body:JSON.stringify({project:g,instructions:text})});
                refreshChats();
@@ -1540,7 +1552,7 @@ async function refreshChats(){
         ev.stopPropagation();
         if(CFG.confirm_delete!==false && !await askConfirm(
              `Delete \u201c${c.title}\u201d? This cannot be undone.`)) return;
-        const r=await fetch(`http://127.0.0.1:${PORT}/chats/${c.id}`,{method:'DELETE'})
+        const r=await engineFetch(`http://127.0.0.1:${PORT}/chats/${c.id}`,{method:'DELETE'})
                   .catch(()=>null);
         if(!r||!r.ok){ toast('Could not delete that conversation.'); return; }
         if(c.id===chatId){ chatId=rid(); turns.innerHTML=''; syncEmpty(); }
@@ -1550,7 +1562,7 @@ async function refreshChats(){
         ev.preventDefault();
         const name=await askText('Move to project (blank to remove):', c.project||'');
         if(name===null) return;
-        await fetch('http://127.0.0.1:'+PORT+'/project/'+c.id,{method:'POST',
+        await engineFetch('http://127.0.0.1:'+PORT+'/project/'+c.id,{method:'POST',
           headers:{'content-type':'application/json'},body:JSON.stringify({project:name})});
         refreshChats();
       };
@@ -1563,7 +1575,7 @@ async function refreshChats(){
 async function openChat(id){
   chatId=id; turns.innerHTML=''; syncEmpty();
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/chats/${id}`);
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/chats/${id}`);
     if(!r.ok){ fail('Conversation not found',
       'It may have been deleted in another window.',''); refreshChats(); return; }
     const c=await r.json();
@@ -1748,7 +1760,7 @@ function versionNav(turnEl, userIndex, count, active){
     const want=active+d;
     if(want<0||want>=count) return;
     try{
-      const r=await fetch(`http://127.0.0.1:${PORT}/version/${chatId}/${userIndex}/${want}`,
+      const r=await engineFetch(`http://127.0.0.1:${PORT}/version/${chatId}/${userIndex}/${want}`,
         {method:'POST'});
       const j=await r.json();
       if(!r.ok||!j.ok){ fail('Could not switch version', j.error||`HTTP ${r.status}`,''); return; }
@@ -1779,7 +1791,7 @@ function addActions(turnEl, prompt, answer, userIndex, versions, active){
   if(Number.isInteger(userIndex)){
     mk('Fork',async()=>{
       try{
-        const r=await fetch(`http://127.0.0.1:${PORT}/fork/${chatId}/${userIndex+1}`,
+        const r=await engineFetch(`http://127.0.0.1:${PORT}/fork/${chatId}/${userIndex+1}`,
           {method:'POST'});
         const j=await r.json();
         if(r.ok && j.ok) openChat(j.id);
@@ -1790,7 +1802,7 @@ function addActions(turnEl, prompt, answer, userIndex, versions, active){
       if(CFG.confirm_delete!==false && !await askConfirm(
            'Delete this exchange? This cannot be undone.')) return;
       try{
-        const r=await fetch(`http://127.0.0.1:${PORT}/messages/${chatId}/${userIndex}`,
+        const r=await engineFetch(`http://127.0.0.1:${PORT}/messages/${chatId}/${userIndex}`,
           {method:'POST'});
         if(!r.ok){
           // Removing it from the screen anyway is how a message looked deleted
@@ -1901,7 +1913,7 @@ for(let attempt=0; attempt<3 && st.state!=='ready' && st.state!=='failed' && !ne
 engineBlocked=st.state!=='ready';
 if(engineBlocked) showView('chat',{persist:false});
 if(st.state==='ready'){
-  PORT=st.port; status.textContent=`engine :${PORT}`; status.className='s-ready';
+  PORT=st.port; if(st.token) ENGINE_TOKEN=st.token; status.textContent=`engine :${PORT}`; status.className='s-ready';
   box.disabled=send.disabled=false; box.focus(); refreshChats(); refreshModelName();
   // The training view may have been restored before the engine had a port, in
   // which case its first refresh returned empty. Ask again now there is one,
@@ -1913,8 +1925,8 @@ if(st.state==='ready'){
   // the saved choice so a deliberate Train view returns rather than being stuck
   // on Chat after setup completes.
   restoreView();
-  try{ CFG={...DEFAULTS,...await (await fetch(
-        `http://127.0.0.1:${PORT}/settings`)).json()}; }catch{}
+  try{ CFG={...DEFAULTS,...await (await engineFetch(
+        `http://127.0.0.1:${PORT}/settings`,{headers:engineHeaders()})).json()}; }catch{}
   applyTheme(CFG.theme);
   applyPrefs(CFG);
   if(CFG.check_updates!==false) checkUpdates();
@@ -2044,7 +2056,7 @@ async function maybeOnboarding(){
   if(!PORT) return;
   let ob;
   try{
-    ob=await (await fetch(`http://127.0.0.1:${PORT}/onboarding`)).json();
+    ob=await (await engineFetch(`http://127.0.0.1:${PORT}/onboarding`)).json();
   }catch{ return; }
   if(ob.complete) return;
   // Render in its own modal backdrop, not #turns: the transcript belongs to the
@@ -2086,7 +2098,7 @@ async function maybeOnboarding(){
     w.querySelector('#obPane3').hidden=n!==3;
   };
   const finish=async()=>{
-    try{ await fetch(`http://127.0.0.1:${PORT}/onboarding/complete`,{method:'POST'}); }catch{}
+    try{ await engineFetch(`http://127.0.0.1:${PORT}/onboarding/complete`,{method:'POST'}); }catch{}
     back.remove(); syncEmpty();
   };
   w.querySelector('#obSkip').onclick=finish;
@@ -2099,10 +2111,10 @@ async function maybeOnboarding(){
     if(!path){ showStep(3); return; }
     msg.textContent='Indexing…';
     try{
-      await fetch(`http://127.0.0.1:${PORT}/knowledge/configure`,{
+      await engineFetch(`http://127.0.0.1:${PORT}/knowledge/configure`,{
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({paths:[path]})});
-      const r=await fetch(`http://127.0.0.1:${PORT}/knowledge/reindex`,{method:'POST'});
+      const r=await engineFetch(`http://127.0.0.1:${PORT}/knowledge/reindex`,{method:'POST'});
       const j=await r.json().catch(()=>({}));
       if(!r.ok||j.ok===false){ msg.textContent=j.error||'Index failed'; return; }
       msg.textContent='Knowledge index ready.';
@@ -2115,11 +2127,11 @@ async function maybeOnboarding(){
     msg.textContent='';
     try{
       if(key){
-        await fetch(`http://127.0.0.1:${PORT}/settings`,{
-          method:'POST',headers:{'Content-Type':'application/json'},
+        await engineFetch(`http://127.0.0.1:${PORT}/settings`,{
+          method:'POST',headers:engineHeaders({'Content-Type':'application/json'}),
           body:JSON.stringify({api_key:key})});
       }
-      const r=await fetch(`http://127.0.0.1:${PORT}/onboarding/test`,{
+      const r=await engineFetch(`http://127.0.0.1:${PORT}/onboarding/test`,{
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({prompt:'Hi'})});
       const j=await r.json();
@@ -2142,7 +2154,7 @@ async function refreshKnowledge(){
   if(!PORT) return;
   knError.textContent='';
   try{
-    const st=await (await fetch(`http://127.0.0.1:${PORT}/knowledge/status`)).json();
+    const st=await (await engineFetch(`http://127.0.0.1:${PORT}/knowledge/status`)).json();
     if(st.paths&&st.paths.length) knPaths.value=st.paths.join('\n');
     knStatus.textContent=st.ready
       ?`Indexed ${st.paths.length} folder(s) · ${st.indexed_at?new Date(st.indexed_at*1000).toLocaleString():''}`
@@ -2163,7 +2175,7 @@ document.getElementById('knSave').addEventListener('click',async()=>{
   const prev=knSaveBtn.textContent;
   knSaveBtn.textContent='Saving…';
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/knowledge/configure`,{
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/knowledge/configure`,{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths})});
     const j=await r.json().catch(()=>({}));
     if(!r.ok||j.ok===false){
@@ -2184,7 +2196,7 @@ document.getElementById('knIndex').addEventListener('click',async()=>{
   knIndexBtn.textContent='Building index…';
   knStatus.textContent='Indexing documents (may take a minute)…';
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/knowledge/reindex`,{method:'POST'});
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/knowledge/reindex`,{method:'POST'});
     const j=await r.json().catch(()=>({}));
     if(!r.ok||j.ok===false){
       knError.textContent=j.error||`Index failed (${r.status})`;
@@ -2205,7 +2217,7 @@ document.getElementById('knTest').addEventListener('click',async()=>{
   knTest.disabled=true;
   try{
     const q='What is the PraisonAI desktop E2E secret code?';
-    const r=await fetch(`http://127.0.0.1:${PORT}/knowledge/query`,{
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/knowledge/query`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({query:q})});
     const j=await r.json().catch(()=>({}));
@@ -2242,7 +2254,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
 
   try{
     // SSE straight from the webview to the engine. Nothing streams through IPC.
-    const res=await fetch(`http://127.0.0.1:${PORT}/chat`,{
+    const res=await engineFetch(`http://127.0.0.1:${PORT}/chat`,{
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({prompt:text,chat_id:chatId,session:chatId,run_id:runId,
       attachments:sent,tools:toolsOn,use_knowledge:knowledgeOn,regenerate_of:regen})});
     const reader=res.body.getReader(); activeReader=reader;
@@ -2287,8 +2299,8 @@ document.getElementById('f').addEventListener('submit',async e=>{
             // "Allowed" while the run sat blocked until its timeout.
             btns.innerHTML='<span class="hint">Sending\u2026</span>';
             try{
-              const r=await fetch('http://127.0.0.1:'+PORT+'/approve/'+data.approval_id,
-                {method:'POST',headers:{'content-type':'application/json'},
+              const r=await engineFetch('http://127.0.0.1:'+PORT+'/approve/'+data.approval_id,
+                {method:'POST',headers:engineHeaders({'content-type':'application/json'}),
                  body:JSON.stringify({choice})});
               if(!r.ok) throw new Error('engine returned '+r.status);
               btns.innerHTML='<span class="hint">'
@@ -2364,7 +2376,7 @@ stopBtn.addEventListener('click',async()=>{
   stopBtn.disabled=true;
   // Tell the engine first, then drop the reader. Cancelling only client-side
   // would leave the engine generating into a socket nobody reads.
-  try{ await fetch(`http://127.0.0.1:${PORT}/cancel/${activeRun}`,{method:'POST'}); }catch{}
+  try{ await engineFetch(`http://127.0.0.1:${PORT}/cancel/${activeRun}`,{method:'POST',headers:engineHeaders()}); }catch{}
   try{ await activeReader?.cancel(); }catch{}
   if(queue.length){ queue.length=0; renderQueue(); }
   stopBtn.disabled=false;
@@ -2412,7 +2424,7 @@ overlay.addEventListener('click',e=>{ if(e.target===overlay) closeOverlay(); });
 document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&overlay.classList.contains('open')) closeOverlay(); });
 
 async function refreshModelName(){
-  try{ const c=await (await fetch(`http://127.0.0.1:${PORT}/settings`)).json();
+  try{ const c=await (await engineFetch(`http://127.0.0.1:${PORT}/settings`,{headers:engineHeaders()})).json();
        modelName.textContent=c.model; }catch{}
 }
 document.getElementById('modelpill').addEventListener('click',
@@ -2504,7 +2516,7 @@ fiEl.addEventListener('drop',e=>{ if(e.dataTransfer&&e.dataTransfer.files.length
 document.getElementById('logsBtn').addEventListener('click',async()=>{
   if(!requireEngine('The engine log')) return;
   let r;
-  try{ r=await (await fetch('http://127.0.0.1:'+PORT+'/logs')).json(); }
+  try{ r=await (await engineFetch('http://127.0.0.1:'+PORT+'/logs')).json(); }
   catch(e){ engineDownPanel('The engine log'); return; }
   const body=r.lines.length ? r.lines.map(l=>esc(l)).join('\n') : '(nothing yet)';
   panel.innerHTML='<h2>Engine log</h2><pre class="logpre">'
@@ -2523,7 +2535,7 @@ let wsPath='';
 async function wsCall(path, body){
   const opts=body===undefined ? {} : {method:'POST', headers:{'content-type':'application/json'},
                                        body:JSON.stringify(body)};
-  const r=await fetch('http://127.0.0.1:'+PORT+path, opts);
+  const r=await engineFetch('http://127.0.0.1:'+PORT+path, opts);
   return r.json();
 }
 async function wsLoad(path=''){
@@ -2658,8 +2670,8 @@ async function persistCfg(patch){
   // un-flipped itself on the next click.
   let r=null;
   try{
-    r=await fetch('http://127.0.0.1:'+PORT+'/settings',{method:'POST',
-      headers:{'content-type':'application/json'},body:JSON.stringify(patch)});
+    r=await engineFetch('http://127.0.0.1:'+PORT+'/settings',{method:'POST',
+      headers:engineHeaders({'content-type':'application/json'}),body:JSON.stringify(patch)});
   }catch(_){}
   if(!r||!r.ok){
     // Prefer the engine's own reason (e.g. a model id this build cannot run)
@@ -2756,12 +2768,12 @@ async function runAction(def){
 }
 async function runActionInner(def){
   if(def.action==='export'){
-    const cr=await fetch('http://127.0.0.1:'+PORT+'/chats');
+    const cr=await engineFetch('http://127.0.0.1:'+PORT+'/chats');
     if(!cr.ok) throw new Error('Could not read conversations ('+cr.status+')');
     const {chats}=await cr.json();
     const all=[];
     for(const c of chats){
-      const dr=await fetch('http://127.0.0.1:'+PORT+'/chats/'+c.id);
+      const dr=await engineFetch('http://127.0.0.1:'+PORT+'/chats/'+c.id);
       if(!dr.ok) throw new Error('Could not read a conversation ('+dr.status+')');
       all.push(await dr.json());
     }
@@ -2771,10 +2783,10 @@ async function runActionInner(def){
     toast(all.length+' conversation(s) copied as JSON. Paste into a file to save.');
     closeOverlay();
   } else if(def.action==='clear'){
-    const {chats}=await (await fetch('http://127.0.0.1:'+PORT+'/chats')).json();
+    const {chats}=await (await engineFetch('http://127.0.0.1:'+PORT+'/chats')).json();
     let failed=0, activeGone=false;
     for(const c of chats){
-      const r=await fetch('http://127.0.0.1:'+PORT+'/chats/'+c.id,{method:'DELETE'})
+      const r=await engineFetch('http://127.0.0.1:'+PORT+'/chats/'+c.id,{method:'DELETE'})
                 .catch(()=>null);
       if(!r||!r.ok) failed++;
       else if(c.id===chatId) activeGone=true;
@@ -2791,10 +2803,10 @@ async function runActionInner(def){
     await navigator.clipboard.writeText(where);
     toast(`Path copied: ${where}`);
   } else if(def.action==='update'){
-    const u=await (await fetch('http://127.0.0.1:'+PORT+'/update')).json();
+    const u=await (await engineFetch('http://127.0.0.1:'+PORT+'/update')).json();
     toast(u.message || ('PraisonAI Desktop '+u.current));
   } else if(def.action==='mcp'){
-    const servers=((await (await fetch('http://127.0.0.1:'+PORT+'/mcp')).json()).servers||[])
+    const servers=((await (await engineFetch('http://127.0.0.1:'+PORT+'/mcp')).json()).servers||[])
       .filter(sv=>!sv.url);
     panel.innerHTML='<h2>MCP servers</h2>'
       +'<h3>Remote connectors</h3>'
@@ -2818,14 +2830,14 @@ async function runActionInner(def){
       d.querySelector('b').textContent=sv.name;
       d.querySelector('span').textContent=sv.command||'(no command)';
       d.querySelector('.sw').onclick=async()=>{
-        await fetch('http://127.0.0.1:'+PORT+'/mcp',{method:'POST',
+        await engineFetch('http://127.0.0.1:'+PORT+'/mcp',{method:'POST',
           headers:{'content-type':'application/json'},
           body:JSON.stringify({action:'toggle',name:sv.name})});
         runAction(def);
       };
       d.querySelector('.rst').onclick=async()=>{
         if(!await askConfirm('Remove '+sv.name+'?',{ok:'Remove'})) return;
-        await fetch('http://127.0.0.1:'+PORT+'/mcp',{method:'POST',
+        await engineFetch('http://127.0.0.1:'+PORT+'/mcp',{method:'POST',
           headers:{'content-type':'application/json'},
           body:JSON.stringify({action:'remove',name:sv.name})});
         runAction(def);
@@ -2840,13 +2852,13 @@ async function runActionInner(def){
       // and unreadable while this overlay is open. Errors that occur here must
       // surface through the in-app dialog, which paints above the scrim.
       if(!name){ await askConfirm('A name is required.',{danger:false,ok:'OK',cancel:'Dismiss'}); return; }
-      const r=await (await fetch('http://127.0.0.1:'+PORT+'/mcp',{method:'POST',
+      const r=await (await engineFetch('http://127.0.0.1:'+PORT+'/mcp',{method:'POST',
         headers:{'content-type':'application/json'},
         body:JSON.stringify({action:'add',name,command:cmd,enabled:false})})).json();
       if(!r.ok){ await askConfirm(r.error,{danger:false,ok:'OK',cancel:'Dismiss'}); return; }
       runAction(def);
     };
-    const connApi=(p,b)=>fetch('http://127.0.0.1:'+PORT+p,b?{method:'POST',
+    const connApi=(p,b)=>engineFetch('http://127.0.0.1:'+PORT+p,b?{method:'POST',
       headers:{'content-type':'application/json'},body:JSON.stringify(b)}:undefined)
       .then(r=>r.json());
     const connList=panel.querySelector('#connlist'), pick=panel.querySelector('#c-pick');
@@ -2900,7 +2912,7 @@ async function runActionInner(def){
   } else if(def.action==='connect'){
     const base='http://127.0.0.1:'+PORT;
     const unavailable={ok:false,error:'The engine did not answer.'};
-    const request=(path,opts)=>fetch(base+path,opts).then(r=>r.json()).catch(()=>unavailable);
+    const request=(path,opts)=>engineFetch(base+path,opts).then(r=>r.json()).catch(()=>unavailable);
     const data=await request('/connect/clients');
     panel.innerHTML='<h2>Connect editors</h2>'
       +'<p class="hint">Copy the PraisonAI MCP entry into your editor configuration or use <code>praisonai connect</code> in your terminal. <a id="c-docs" href="https://praison.ai/docs/features/praisonai-connect/" target="_blank" rel="noreferrer">Read the Connect guide</a>.</p>'
@@ -2944,7 +2956,7 @@ async function runActionInner(def){
       const st=await invoke('restart_engine');
       engineBlocked=st.state!=='ready';
       if(st.state==='ready'){
-        PORT=st.port; status.textContent=`engine :${PORT}`; status.className='s-ready';
+        PORT=st.port; if(st.token) ENGINE_TOKEN=st.token; status.textContent=`engine :${PORT}`; status.className='s-ready';
         toast('Engine restarted');
       }else if(needsSetup(st)){ firstRun(st); }
       else{ failWithSetup(st); }
@@ -3069,10 +3081,10 @@ function renderSettings(){
 document.getElementById('settings').addEventListener('click',async()=>{
   if(!requireEngine('Settings')) return;
   try{
-    cfg = await (await fetch('http://127.0.0.1:'+PORT+'/settings')).json();
+    cfg = await (await engineFetch('http://127.0.0.1:'+PORT+'/settings',{headers:engineHeaders()})).json();
   }catch(e){ engineDownPanel('Settings'); return; }
   try{
-    const health=await (await fetch('http://127.0.0.1:'+PORT+'/health')).json();
+    const health=await (await engineFetch('http://127.0.0.1:'+PORT+'/health')).json();
     globalThis.__PRAISONAI_AGENTS_VERSION__=health.agents_version||'unknown';
   }catch(e){}
   settingsQuery=''; renderSettings(); overlay.classList.add('open');
@@ -3081,7 +3093,7 @@ document.getElementById('settings').addEventListener('click',async()=>{
 
 async function checkUpdates(){
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/update`);
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/update`);
     if(!r.ok) return;
     const u=await r.json();
     if(!u.update_available) return;
@@ -3118,7 +3130,7 @@ document.getElementById('search').addEventListener('click',()=>{
       if(!term){ out.innerHTML=''; return; }
       let hits;
       try{
-        ({hits}=await (await fetch(
+        ({hits}=await (await engineFetch(
           `http://127.0.0.1:${PORT}/search?q=${encodeURIComponent(term)}`)).json());
       }catch(e){
         out.innerHTML='<div class="hint"></div>';
@@ -3312,7 +3324,7 @@ function studioJobPill(status){
 }
 
 async function studioFetch(path,opts){
-  const res=await fetch(`http://127.0.0.1:${PORT}${path}`,opts);
+  const res=await engineFetch(`http://127.0.0.1:${PORT}${path}`,opts);
   const data=await res.json().catch(()=>({}));
   if(!res.ok) throw new Error(data.error||res.statusText);
   return data;
@@ -3624,7 +3636,7 @@ trainForm.addEventListener('submit',async e=>{
     }else{
       let pre=null;
       try{
-        const r=await fetch(`http://127.0.0.1:${PORT}/train/preflight`,{
+        const r=await engineFetch(`http://127.0.0.1:${PORT}/train/preflight`,{
           method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({config})});
         if(r.ok) pre=await r.json();
       }catch(_){ /* an older engine without the route: start as before */ }
@@ -3638,7 +3650,7 @@ trainForm.addEventListener('submit',async e=>{
       }
     }
     trainPreflightSeen=null;
-    const res=await fetch(`http://127.0.0.1:${PORT}/train/start`,{
+    const res=await engineFetch(`http://127.0.0.1:${PORT}/train/start`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({config})});
     const body=await res.json();
@@ -3669,7 +3681,7 @@ tStop.addEventListener('click',async()=>{
     // fire at all: a tab left open from a finished run would cancel whatever
     // someone started after it, and be told it succeeded.
     const target=trainRunId?`/train/stop/${encodeURIComponent(trainRunId)}`:'/train/stop';
-    const res=await fetch(`http://127.0.0.1:${PORT}${target}`,{
+    const res=await engineFetch(`http://127.0.0.1:${PORT}${target}`,{
       method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     if(!res.ok){ const b=await res.json(); tError.textContent=b.error||'Nothing was running.'; }
   }catch(err){ tError.textContent=`Could not reach the engine: ${err.message}`; }
@@ -3678,46 +3690,138 @@ tStop.addEventListener('click',async()=>{
 
 function follow(runId){
   if(trainStream){ trainStream.close(); trainStream=null; }
+  const ctrl=new AbortController();
+  let closed=false, reader=null, reconnectTimer=null;
+  const stream={
+    close(){
+      if(reconnectTimer){ clearTimeout(reconnectTimer); reconnectTimer=null; }
+      if(closed) return;
+      closed=true;
+      ctrl.abort();
+      if(reader){ try{ reader.cancel(); }catch(_){} reader=null; }
+    },
+  };
+  trainStream=stream;
   const url=`http://127.0.0.1:${PORT}/train/progress?run=${encodeURIComponent(runId)}`
           +`&cursor=${trainCursor}`;
-  const stream=new EventSource(url);
-  trainStream=stream;
-  const bump=d=>{ if(typeof d.cursor==='number') trainCursor=d.cursor; };
-  stream.addEventListener('resync',()=>{
-    // History was evicted mid-run. Say so rather than splicing a log with a
-    // hole in it and letting it read as continuous.
-    appendLog('… earlier output dropped; the full log is in the run directory.');
-    trainCursor=-1;
-  });
-  stream.addEventListener('start',e=>bump(JSON.parse(e.data)));
-  stream.addEventListener('state',e=>{ const d=JSON.parse(e.data); bump(d); setTrainState(d.state); });
-  stream.addEventListener('log',e=>{ const d=JSON.parse(e.data); bump(d); appendLog(d.line); });
-  stream.addEventListener('progress',e=>{
-    const d=JSON.parse(e.data); bump(d);
-    tStepEl.textContent=`${d.step} / ${d.total}`;
-    tBar.style.width=`${Math.min(100,(d.step/d.total)*100).toFixed(1)}%`;
-  });
-  stream.addEventListener('metric',e=>{
-    const d=JSON.parse(e.data); bump(d);
-    tLossEl.textContent=d.loss.toFixed(4);
-    lossSeries.push(d.loss); drawLoss();
-  });
-  stream.addEventListener('end',e=>{
-    const d=JSON.parse(e.data); bump(d);
-    setTrainState(d.state);
-    tElapsed.textContent=formatElapsed(d.elapsed);
-    if(d.error) tError.textContent=d.error;
-    if(d.state==='done') tBar.style.width='100%';
-    stream.close(); trainStream=null;
-    loadHistory();
-  });
-  stream.onerror=()=>{
-    // EventSource reconnects on its own, but it would reopen the original URL
-    // with the original cursor and replay everything. Close it and reconnect
-    // from where we actually are.
-    stream.close();
-    if(trainStream===stream){ trainStream=null; setTimeout(()=>follow(runId),1500); }
+  const bump=(d,id)=>{
+    if(d && typeof d.cursor==='number') trainCursor=d.cursor;
+    else if(id!==null && id!==''){
+      const n=Number(id);
+      if(Number.isFinite(n)) trainCursor=n;
+    }
   };
+  const dispatch=(kind,rawData,id)=>{
+    if(closed||trainStream!==stream) return;
+    if(kind==='resync'){
+      // History was evicted mid-run. Say so rather than splicing a log with a
+      // hole in it and letting it read as continuous.
+      appendLog('… earlier output dropped; the full log is in the run directory.');
+      trainCursor=-1;
+      return;
+    }
+    let d={};
+    if(rawData){
+      try{ d=JSON.parse(rawData); }catch(_){ return; }
+    }
+    if(kind==='start'){
+      bump(d,id);
+    }else if(kind==='state'){
+      bump(d,id); setTrainState(d.state);
+    }else if(kind==='log'){
+      bump(d,id); appendLog(d.line);
+    }else if(kind==='progress'){
+      bump(d,id);
+      tStepEl.textContent=`${d.step} / ${d.total}`;
+      tBar.style.width=`${Math.min(100,(d.step/d.total)*100).toFixed(1)}%`;
+    }else if(kind==='metric'){
+      bump(d,id);
+      tLossEl.textContent=d.loss.toFixed(4);
+      lossSeries.push(d.loss); drawLoss();
+    }else if(kind==='end'){
+      bump(d,id);
+      setTrainState(d.state);
+      tElapsed.textContent=formatElapsed(d.elapsed);
+      if(d.error) tError.textContent=d.error;
+      if(d.state==='done') tBar.style.width='100%';
+      stream.close();
+      if(trainStream===stream) trainStream=null;
+      loadHistory();
+    }
+  };
+  const scheduleReconnect=()=>{
+    if(closed||trainStream!==stream) return;
+    closed=true;
+    ctrl.abort();
+    if(reader){ try{ reader.cancel(); }catch(_){} reader=null; }
+    // Reconnect from the current cursor instead of replaying from the initial URL.
+    reconnectTimer=setTimeout(()=>{
+      reconnectTimer=null;
+      if(trainStream===stream){ trainStream=null; follow(runId); }
+    },1500);
+  };
+  (async()=>{
+    try{
+      const res=await engineFetch(url,{
+        headers:{Accept:'text/event-stream'},
+        signal:ctrl.signal,
+      });
+      if(!res||!res.ok||!res.body){
+        // Stop on auth/missing-run failures instead of spinning in a 401 loop.
+        if(res && (res.status===401||res.status===403||res.status===404)){
+          stream.close();
+          if(trainStream===stream) trainStream=null;
+          return;
+        }
+        scheduleReconnect();
+        return;
+      }
+      reader=res.body.getReader();
+      const dec=new TextDecoder();
+      let buf='', evName='message', evId=null, dataLines=[];
+      const flushFrame=()=>{
+        if(!dataLines.length && evName==='message' && evId===null) return;
+        const kind=evName||'message';
+        const payload=dataLines.join('\n');
+        const id=evId;
+        evName='message'; evId=null; dataLines=[];
+        dispatch(kind,payload,id);
+      };
+      const parseLine=rawLine=>{
+        const line=rawLine.endsWith('\r')?rawLine.slice(0,-1):rawLine;
+        if(line===''){ flushFrame(); return; }
+        if(line.startsWith(':')) return; // SSE comment / keepalive
+        const colon=line.indexOf(':');
+        const field=colon>=0?line.slice(0,colon):line;
+        let val=colon>=0?line.slice(colon+1):'';
+        if(val.startsWith(' ')) val=val.slice(1);
+        if(field==='event') evName=val;
+        else if(field==='data') dataLines.push(val);
+        else if(field==='id') evId=val;
+      };
+      for(;;){
+        const {done,value}=await reader.read();
+        if(done||closed) break;
+        buf+=typeof value==='string'?value:dec.decode(value,{stream:true});
+        let nl;
+        while((nl=buf.indexOf('\n'))>=0){
+          const line=buf.slice(0,nl);
+          buf=buf.slice(nl+1);
+          parseLine(line);
+          if(closed) break;
+        }
+        if(closed) break;
+      }
+      if(!closed){
+        if(buf.length) parseLine(buf);
+        flushFrame();
+        if(!closed && trainStream===stream) scheduleReconnect();
+      }
+    }catch(err){
+      if(closed||(err&&err.name==='AbortError')) return;
+      scheduleReconnect();
+    }
+  })();
 }
 
 function appendLog(line){
@@ -3762,7 +3866,7 @@ window.addEventListener('resize',()=>{ if(trainView.classList.contains('on')) dr
 
 async function loadHistory(){
   try{
-    const {runs}=await (await fetch(`http://127.0.0.1:${PORT}/train/runs`)).json();
+    const {runs}=await (await engineFetch(`http://127.0.0.1:${PORT}/train/runs`)).json();
     tHistoryCard.hidden=!runs.length;
     tHistory.textContent='';
     runs.forEach(run=>{
@@ -3785,7 +3889,7 @@ async function loadHistory(){
 async function refreshTraining(){
   if(!PORT) return;
   try{
-    const {run,metrics}=await (await fetch(`http://127.0.0.1:${PORT}/train/status`)).json();
+    const {run,metrics}=await (await engineFetch(`http://127.0.0.1:${PORT}/train/status`)).json();
     loadHistory();
     if(!run){ setTrainState(null); return; }
     // Reattach to whatever the engine is doing, including a run started before
@@ -3849,7 +3953,7 @@ const chList=document.getElementById('chList'),
 async function loadChannelLog(id){
   if(!PORT||!chLog) return;
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/bots/logs?target=${encodeURIComponent(id)}`);
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/logs?target=${encodeURIComponent(id)}`);
     const j=await r.json();
     chLog.textContent=(j.lines||[]).join('\n')||'(empty log)';
   }catch{ chLog.textContent='Could not load log'; }
@@ -3891,7 +3995,7 @@ function renderChGuide(){
 async function loadChCatalog(){
   if(!PORT) return;
   try{
-    const {platforms}=await (await fetch(`http://127.0.0.1:${PORT}/bots/platforms`)).json();
+    const {platforms}=await (await engineFetch(`http://127.0.0.1:${PORT}/bots/platforms`)).json();
     if(!platforms||!platforms.length) return;
     const cur=chPlatform.value;
     chCatalog={};
@@ -3916,8 +4020,8 @@ async function refreshChannels(){
   chError.textContent='';
   try{
     const [chRes,gwRes]=await Promise.all([
-      fetch(`http://127.0.0.1:${PORT}/bots/channels`),
-      fetch(`http://127.0.0.1:${PORT}/bots/gateway`),
+      engineFetch(`http://127.0.0.1:${PORT}/bots/channels`),
+      engineFetch(`http://127.0.0.1:${PORT}/bots/gateway`),
     ]);
     const {channels}=await chRes.json();
     const gw=await gwRes.json().catch(()=>({state:'stopped'}));
@@ -3961,7 +4065,7 @@ async function refreshChannels(){
         chError.textContent='';
         startBtn.disabled=true;
         try{
-          const r=await fetch(`http://127.0.0.1:${PORT}/bots/channels/${ch.id}/start`,{method:'POST'});
+          const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/channels/${ch.id}/start`,{method:'POST'});
           const j=await r.json().catch(()=>({}));
           if(!r.ok||j.ok===false){ chError.textContent=j.error||`start failed (${r.status})`; return; }
           refreshChannels();
@@ -3976,7 +4080,7 @@ async function refreshChannels(){
       stopBtn.onclick=async()=>{
         chError.textContent='';
         try{
-          const r=await fetch(`http://127.0.0.1:${PORT}/bots/channels/${ch.id}/stop`,{method:'POST'});
+          const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/channels/${ch.id}/stop`,{method:'POST'});
           if(!r.ok){
             const j=await r.json().catch(()=>({}));
             chError.textContent=j.error||`stop failed (${r.status})`;
@@ -3992,7 +4096,7 @@ async function refreshChannels(){
         if(ch.state==='running'){ chError.textContent='Stop the bot first, then Delete will work'; return; }
         chError.textContent='';
         try{
-          const r=await fetch(`http://127.0.0.1:${PORT}/bots/channels/${ch.id}`,{method:'DELETE'});
+          const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/channels/${ch.id}`,{method:'DELETE'});
           if(!r.ok){
             const j=await r.json().catch(()=>({}));
             chError.textContent=j.error||`delete failed (${r.status})`;
@@ -4017,7 +4121,7 @@ chAddForm.addEventListener('submit',async e=>{
     const body={platform:data.get('platform'),name:data.get('name'),token_ref:data.get('token_ref')};
     if(data.get('platform')==='slack') body.app_token_ref=data.get('app_token_ref');
     body.unknown_user_policy='allow';
-    const r=await fetch(`http://127.0.0.1:${PORT}/bots/channels`,{
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/channels`,{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
     if(!r.ok){ chError.textContent=j.error||`add failed (${r.status})`; return; }
@@ -4033,8 +4137,8 @@ async function refreshGateway(){
   gwError.textContent='';
   try{
     const [gwRes,chRes]=await Promise.all([
-      fetch(`http://127.0.0.1:${PORT}/bots/gateway`),
-      fetch(`http://127.0.0.1:${PORT}/bots/channels`),
+      engineFetch(`http://127.0.0.1:${PORT}/bots/gateway`),
+      engineFetch(`http://127.0.0.1:${PORT}/bots/channels`),
     ]);
     const g=await gwRes.json();
     const {channels}=await chRes.json().catch(()=>({channels:[]}));
@@ -4062,7 +4166,7 @@ gwStart.addEventListener('click',async()=>{
   gwError.textContent='';
   gwStart.disabled=true;
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/bots/gateway/start`,{
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/gateway/start`,{
       method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     const j=await r.json().catch(()=>({}));
     if(!r.ok||j.ok===false) gwError.textContent=j.error||`start failed (${r.status})`;
@@ -4073,7 +4177,7 @@ gwStop.addEventListener('click',async()=>{
   gwError.textContent='';
   gwStop.disabled=true;
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/bots/gateway/stop`,{method:'POST'});
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/bots/gateway/stop`,{method:'POST'});
     if(!r.ok){
       const j=await r.json().catch(()=>({}));
       gwError.textContent=j.error||`stop failed (${r.status})`;
@@ -4101,7 +4205,7 @@ async function refreshImages(){
   if(!PORT) return;
   imgError.textContent='';
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/media/recent?kind=image`);
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/media/recent?kind=image`);
     const j=await r.json();
     imgRecent.textContent='';
     (j.items||[]).forEach(it=>{
@@ -4116,7 +4220,7 @@ async function refreshVideo(){
   if(!PORT) return;
   vidError.textContent='';
   try{
-    const c=await (await fetch(`http://127.0.0.1:${PORT}/media/capabilities`)).json();
+    const c=await (await engineFetch(`http://127.0.0.1:${PORT}/media/capabilities`)).json();
     if(vidHint) vidHint.textContent=c.video_hint||vidHint.textContent;
     if(vidModel){
       vidModel.textContent='';
@@ -4138,7 +4242,7 @@ imgGen.addEventListener('click',async()=>{
   if(!prompt){ imgError.textContent='Enter a prompt'; return; }
   imgError.textContent=''; imgGen.disabled=true;
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/media/image`,{
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/media/image`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({prompt,model:imgModel.value,size:imgSize.value})});
     const j=await r.json().catch(()=>({}));
@@ -4155,7 +4259,7 @@ vidGen.addEventListener('click',async()=>{
   if(!prompt){ vidError.textContent='Enter a prompt'; return; }
   vidError.textContent=''; vidGen.disabled=true; vidGen.textContent='Generating…';
   try{
-    const r=await fetch(`http://127.0.0.1:${PORT}/media/video`,{
+    const r=await engineFetch(`http://127.0.0.1:${PORT}/media/video`,{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({prompt,model:vidModel&&vidModel.value?vidModel.value:undefined})});
     const j=await r.json().catch(()=>({}));

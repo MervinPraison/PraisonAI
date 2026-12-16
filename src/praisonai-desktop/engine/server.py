@@ -10,6 +10,7 @@ reference apps converge on.
 import atexit
 import collections
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -115,6 +116,7 @@ CHATS_DIR = DATA_DIR / "chats"
 # tool trying to find a running engine -- had nothing to read. `pgrep -f` is not
 # a substitute: the shell running the pgrep matches the pattern itself.
 LOCK_PATH = DATA_DIR / "engine.lock"
+TOKEN_PATH = DATA_DIR / "engine.token"
 
 # Built on first use: importing the training module costs nothing until someone
 # opens the tab, and the engine must stay fast to start for chat.
@@ -302,6 +304,70 @@ def write_lock(port: int) -> pathlib.Path:
 def clear_lock() -> None:
     try:
         LOCK_PATH.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def write_engine_token(
+    token: str = "", path: "pathlib.Path | None" = None
+) -> "pathlib.Path | None":
+    """Atomically write the active engine Bearer token with strict 0600 mode.
+
+    When `token` is omitted, reads `PRAISONAI_ENGINE_TOKEN` from the environment.
+    If no token is configured, removes any stale token file and returns None.
+    """
+    target = TOKEN_PATH if path is None else pathlib.Path(path)
+    value = (token or _configured_engine_token()).strip()
+    if not value:
+        clear_engine_token(target)
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(value.encode("utf-8"))
+            fh.flush()
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        _replace_with_retry(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def clear_engine_token(path: "pathlib.Path | None" = None) -> None:
+    """Unlink `engine.token` cleanly on shutdown without clobbering a newer token."""
+    target = TOKEN_PATH if path is None else pathlib.Path(path)
+    expected = _configured_engine_token()
+    if expected:
+        try:
+            on_disk = target.read_text(encoding="utf-8").strip()
+            if on_disk and not hmac.compare_digest(
+                on_disk.encode("utf-8"), expected.encode("utf-8")
+            ):
+                return
+        except OSError:
+            pass
+    try:
+        target.unlink()
     except FileNotFoundError:
         pass
 
@@ -2120,34 +2186,80 @@ def redacted(cfg: dict) -> dict:
 # would need the Rust shell to carry one). Requests with NO Origin are allowed:
 # that is cli.py, the tests and curl -- local processes that already have the
 # user's filesystem, so a token would protect nothing.
-ALLOWED_ORIGIN_HOSTS = {
-    "tauri.localhost",
-    "asset.localhost",  # some WebView2 builds use this for embedded assets
+# Strict webview origins allowed in production (non-dev) mode.
+# Loopback web dev origins (`localhost`, `127.0.0.1`, `::1`) are gated behind
+# `PRAISONAI_DEV_CORS=1` so an unrelated localhost dev server (e.g.
+# `http://localhost:3000`) cannot drive the engine or approve tool calls.
+ALLOWED_WEBVIEW_ORIGINS = frozenset({
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+})
+DEV_ORIGIN_HOSTS = frozenset({
     "localhost",
     "127.0.0.1",
     "[::1]",
     "::1",
-}
+})
+ALLOWED_ORIGIN_HOSTS = frozenset({
+    "tauri.localhost",
+})
 
 
 def origin_allowed(origin: str) -> bool:
     """Whether a browser Origin may talk to the engine.
 
-    Accepts the webview's own origin on every platform Tauri targets --
-    `tauri://localhost` on macOS and Linux, `http://tauri.localhost` on Windows
-    and Android -- plus localhost on any port for `npm run dev`.
+    In non-dev mode, accepts ONLY the Tauri webview's own origin:
+    `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`.
+    Loopback dev origins (`localhost`, `127.0.0.1`, `::1`) are permitted only
+    when `PRAISONAI_DEV_CORS=1` is set in the environment. Requests with no
+    Origin header are admitted at the CORS gate and still require Bearer auth
+    on privileged routes whenever `PRAISONAI_ENGINE_TOKEN` is configured.
     """
     if not origin:
-        return True                      # not a browser; see the note above
+        return True                      # not a browser; Bearer auth still enforced when token set
+    if "\r" in origin or "\n" in origin:
+        return False
     if origin == "null":
         return False                     # sandboxed iframe / file:// document
+    normalized = origin.strip().lower()
+    if normalized in ALLOWED_WEBVIEW_ORIGINS:
+        return True
+    if os.environ.get("PRAISONAI_DEV_CORS") != "1":
+        return False
     try:
         parsed = urlparse(origin)
     except ValueError:
         return False
-    if parsed.scheme not in ("tauri", "http", "https"):
+    if parsed.scheme not in ("http", "https"):
         return False
-    return (parsed.hostname or "") in ALLOWED_ORIGIN_HOSTS
+    return (parsed.hostname or "").lower() in DEV_ORIGIN_HOSTS
+
+
+def _configured_engine_token() -> str:
+    """Return the per-session engine token from env (never CLI args), or ''."""
+    return os.environ.get("PRAISONAI_ENGINE_TOKEN", "").strip()
+
+
+def engine_token_valid(auth_header: str = "", token_header: str = "") -> bool:
+    """Verify per-session Bearer or X-PraisonAI-Token using constant-time digest.
+
+    When `PRAISONAI_ENGINE_TOKEN` is unset/empty, returns True so CLI tools and
+    existing unit tests that do not configure a token continue to work cleanly.
+    """
+    expected = _configured_engine_token()
+    if not expected:
+        return True
+    candidate = ""
+    if auth_header:
+        parts = auth_header.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            candidate = parts[1].strip()
+    if not candidate and token_header:
+        candidate = token_header.strip()
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
 # DNS rebinding: a page on foreign.example re-resolves its own name to
@@ -2177,7 +2289,7 @@ class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         # Echo the caller's own origin rather than "*", so only the origins
         # origin_allowed() admits can read a reply.
-        origin = self.headers.get("Origin") or ""
+        origin = (self.headers.get("Origin") or "").strip()
         if origin and origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
@@ -2186,7 +2298,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header(
             "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"
         )
-        self.send_header("Access-Control-Allow-Headers", "content-type")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "content-type, authorization, x-praisonai-token",
+        )
+
+    def _auth_ok(self) -> bool:
+        """Enforce per-session Bearer/X-PraisonAI-Token on privileged routes."""
+        if engine_token_valid(
+            self.headers.get("Authorization") or "",
+            self.headers.get("X-PraisonAI-Token") or "",
+        ):
+            return True
+        self._drain()
+        body = b'{"error":"unauthorized"}'
+        self.send_response(401)
+        self._cors()
+        self.send_header("WWW-Authenticate", "Bearer")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        return False
 
     def _origin_ok(self) -> bool:
         """Refuse a browser origin, or a Host, the engine does not recognise.
@@ -2501,6 +2637,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._origin_ok():
             return
         route = urlparse(self.path).path
+        if self.path != "/health" and not self._auth_ok():
+            return
         if route.startswith("/studio"):
             self._studio_dispatch("GET", route)
             return
@@ -2578,7 +2716,7 @@ class Handler(BaseHTTPRequestHandler):
                         "metrics": list(run.metrics)[-500:] if run else []})
             return
 
-        if self.path == "/settings":
+        if route == "/settings":
             cfg = load_settings()
             # The UI only needs to know whether a key is set, never its value.
             self._json(redacted(cfg))
@@ -2677,6 +2815,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self._origin_ok():
             return
+        if not self._auth_ok():
+            return
         route = urlparse(self.path).path
         if route.startswith("/bots/channels/"):
             channel_id = route.rsplit("/", 1)[-1]
@@ -2695,6 +2835,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         if not self._origin_ok():
+            return
+        if not self._auth_ok():
             return
         route = urlparse(self.path).path
         if route.startswith("/bots/channels/"):
@@ -2722,6 +2864,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self._origin_ok():
+            return
+        if not self._auth_ok():
             return
         route = urlparse(self.path).path
 
@@ -2933,9 +3077,9 @@ class Handler(BaseHTTPRequestHandler):
                        200 if stopped else 404)
             return
 
-        if self.path.startswith("/cancel/"):
+        if route.startswith("/cancel/"):
             self._drain()
-            run_id = self.path.rsplit("/", 1)[-1]
+            run_id = route.rsplit("/", 1)[-1]
             known = cancel_run(run_id)
             body = json.dumps({"ok": known, "run_id": run_id,
                                "error": None if known else "no such active run"}).encode()
@@ -2947,8 +3091,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if self.path.startswith("/approve/"):
-            aid = self.path.rsplit("/", 1)[-1]
+        if route.startswith("/approve/"):
+            aid = route.rsplit("/", 1)[-1]
             # A malformed or absent body must never mean "allow".
             choice = self._body().get("choice", "deny")
             ok = resolve_approval(aid, choice)
@@ -2956,7 +3100,7 @@ class Handler(BaseHTTPRequestHandler):
                        200 if ok else 404)
             return
 
-        if self.path == "/settings":
+        if route == "/settings":
             length = int(self.headers.get("Content-Length") or 0)
             try:
                 patch = json.loads(self.rfile.read(length) or b"{}")
@@ -3407,10 +3551,12 @@ def main():
     ThreadingHTTPServer.allow_reuse_address = allow_address_reuse()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
-    print(f"{PORT_MARKER}{port}", flush=True)
-    print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
+    write_engine_token()
     write_lock(port)
     atexit.register(clear_lock)
+    atexit.register(clear_engine_token)
+    print(f"{PORT_MARKER}{port}", flush=True)
+    print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
 
     def _stop_everything(*_):
         # The trainer runs in its own session (start_new_session=True), so a
@@ -3432,6 +3578,7 @@ def main():
         pass
     finally:
         clear_lock()
+        clear_engine_token()
 
 
 if __name__ == "__main__":

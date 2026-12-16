@@ -73,6 +73,9 @@ def __getattr__(name: str):
     if name == "handle_mcp_command":
         from praisonai_mcp.mcp_server.cli import handle_mcp_command
         return handle_mcp_command
+    if name == "register_computer_mcp_tools":
+        from praisonai_mcp.computer_tools import register_computer_mcp_tools
+        return register_computer_mcp_tools
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -81,6 +84,7 @@ __all__ = [
     "MCPServer",
     "handle_mcp_command",
     "serve_agents",
+    "register_computer_mcp_tools",
     "SESSION_LIST_TOOL",
     "STATUS_AWAITING_APPROVAL",
 ]

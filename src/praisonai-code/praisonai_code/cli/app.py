@@ -238,6 +238,7 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
 
     "browser": ("praisonai_browser.cli.commands.browser", "app", "Browser automation (extension bridge, CDP, Playwright)"),
     "browser-tool": (".commands.browser_tool", "app", "praisonai-tools browser automation (snapshot/click/navigate)"),
+    "computer": ("praisonai.cli.commands.computer", "app", "Real-time desktop visual guidance and computer-use agent"),
     "plugins": (".commands.plugins", "app", "Plugin management and inspection"),
     "sandbox": (".commands.sandbox", "app", "Sandbox container management"),
     "flow": ("praisonai.cli.commands.flow", "app", "Visual workflow builder (Langflow)"),
@@ -292,6 +293,7 @@ _WRAPPER_RESIDENT_COMMANDS = frozenset({
     "context",
     "recipe",
     "validate",
+    "computer",
 })
 
 # C10: Training commands implemented in ``praisonai_train.cli.commands.*``.
