@@ -3226,7 +3226,7 @@ def launch_browser(
             exit_code = 130
             console.print("\n[yellow]Interrupted[/yellow]")
         except Exception as e:
-            exit_code = 3 if isinstance(e, asyncio.TimeoutError) else 2
+            exit_code = 3 if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else 2
             console.print(f"[red]Error:[/red] {e}")
         
         # Cleanup

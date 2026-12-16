@@ -29,7 +29,8 @@ def chrome(monkeypatch, tmp_path):
     socket.destination = FINAL
     socket.navigation = {"frameId": "main", "loaderId": "load"}
     socket.ready = True
-    socket.loader = "load"
+    socket.loader = "blank"
+    socket.destination_loader = "load"
 
     async def connect(address):
         socket.tab = next(t for t in targets if t["webSocketDebuggerUrl"] == address)
@@ -46,6 +47,7 @@ def chrome(monkeypatch, tmp_path):
             result = {"targetInfo": {"targetId": socket.tab["id"], "type": "page", "url": socket.url}}
         elif method == "Page.navigate":
             result = socket.navigation
+            socket.loader = socket.destination_loader
             socket.url = socket.destination if params["url"] == START else params["url"]
         elif method == "Page.getFrameTree":
             result = {"frameTree": {"frame": {"id": "main", "loaderId": socket.loader, "url": socket.url}}}
@@ -152,7 +154,7 @@ def test_failed_startup_never_reaches_the_model(chrome, failure, monkeypatch):
 def test_slow_page_times_out_before_first_decision(chrome, monkeypatch, stale_loader):
     _, socket, decision = chrome
     if stale_loader:
-        socket.navigation["loaderId"] = "not-yet-committed"
+        socket.destination_loader = "blank"
     else:
         socket.ready = False
     monkeypatch.setattr(cdp_agent, "_CDP_TIMEOUT", 0.2)
@@ -258,9 +260,16 @@ def launch(chrome, monkeypatch, tmp_path):
     return args, process
 
 
-def test_launch_reports_failure_after_cleanup(launch, monkeypatch):
+@pytest.mark.parametrize("exception_source", ["asyncio", "builtin"])
+def test_launch_reports_failure_after_cleanup(launch, monkeypatch, exception_source):
+    class AsyncioTimeoutError(Exception):
+        pass
+
+    # Python 3.10 exposes asyncio's timeout as a distinct exception class.
+    monkeypatch.setattr(asyncio, "TimeoutError", AsyncioTimeoutError)
+    exception_type = AsyncioTimeoutError if exception_source == "asyncio" else TimeoutError
     args, process = launch
-    monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(side_effect=asyncio.TimeoutError("startup timed out")))
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(side_effect=exception_type("startup timed out")))
     result = CliRunner().invoke(app, [*args, "inspect"])
     assert "startup timed out" in result.output
     process.terminate.assert_called_once()
@@ -281,11 +290,12 @@ def test_launch_preserves_result_status_after_cleanup(launch, monkeypatch, outco
     assert result.exit_code == code, result.output
 
 
-def test_launch_extension_task_timeout_exits_after_cleanup(launch, monkeypatch):
+@pytest.mark.parametrize("engine, exit_code", [("extension", 3), ("auto", 0)])
+def test_launch_handles_extension_task_timeout_after_cleanup(launch, monkeypatch, engine, exit_code):
     from unittest.mock import MagicMock
 
     args, process = launch
-    args[args.index("cdp")] = "extension"
+    args[args.index("cdp")] = engine
     health = MagicMock(status=200, json=AsyncMock(return_value={"connections": 1}))
     response = MagicMock()
     response.__aenter__.return_value = health
@@ -301,13 +311,19 @@ def test_launch_extension_task_timeout_exits_after_cleanup(launch, monkeypatch):
     connection = MagicMock()
     connection.__aenter__.return_value = socket
     monkeypatch.setattr("websockets.connect", MagicMock(return_value=connection))
+    fallback = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", fallback)
 
     result = CliRunner().invoke(app, [*args, "--timeout", "0", "inspect"])
 
     process.terminate.assert_called_once()
     socket.send.assert_awaited_once()
-    assert "Timeout after 0.0s" in result.output
-    assert result.exit_code == 3, result.output
+    assert result.exit_code == exit_code, result.output
+    if engine == "auto":
+        fallback.assert_awaited_once()
+    else:
+        assert "Timeout after 0.0s" in result.output
+        fallback.assert_not_awaited()
 
 
 def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):

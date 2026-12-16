@@ -227,25 +227,37 @@ class CDPBrowserAgent:
             self._initial_loader = (await self._main_frame())["loaderId"]
             return target["url"]
 
+        previous_loader = (await self._main_frame())["loaderId"]
         navigation = await self._send("Page.navigate", {"url": url})
         if navigation.get("errorText") or navigation.get("isDownload"):
             raise RuntimeError(f"Chrome navigation failed: {navigation.get('errorText') or 'download'}")
 
-        # A completed document may still be the old one until this loader commits.
+        self._initial_frame_id = navigation["frameId"]
+        return await self._wait_for_document(
+            self._initial_frame_id, url, previous_loader if navigation.get("loaderId") else None,
+        )
+
+    async def _wait_for_document(self, frame_id: str, url: str, previous_loader: Optional[str] = None) -> str:
         while True:
             frame = await self._main_frame()
-            if frame["id"] != navigation["frameId"] or frame.get("unreachableUrl"):
+            if frame["id"] != frame_id or frame.get("unreachableUrl"):
                 raise RuntimeError("Chrome navigation did not reach the requested page")
-            if not navigation.get("loaderId") or frame["loaderId"] == navigation["loaderId"]:
+            # A client-side redirect can replace the requested loader before it is ready.
+            if frame["loaderId"] != previous_loader:
                 final_url = frame["url"] + frame.get("urlFragment", "")
                 if final_url != url and not final_url.startswith(("https://", "http://")):
                     raise RuntimeError("Chrome redirected to a non-web destination")
                 ready = await self._send("Runtime.evaluate", {
-                    "expression": "document.readyState === 'complete'",
+                    "expression": "['interactive', 'complete'].includes(document.readyState)",
                 })
                 if ready["result"].get("value") is True:
-                    self._initial_loader = frame["loaderId"]
-                    return final_url
+                    # The frame may have navigated while Runtime.evaluate was in flight.
+                    confirmed = await self._main_frame()
+                    if (confirmed["id"] == frame_id and confirmed["loaderId"] == frame["loaderId"]
+                            and not confirmed.get("unreachableUrl")
+                            and confirmed["url"] + confirmed.get("urlFragment", "") == final_url):
+                        self._initial_loader = frame["loaderId"]
+                        return final_url
             await asyncio.sleep(0.05)
 
     async def _main_frame(self) -> Dict:
@@ -1165,7 +1177,13 @@ Respond in this exact JSON format:
                 # Get page state
                 state = await self._get_page_state()
                 if step == 0 and state.url != initial_url:
-                    raise RuntimeError("Chrome page changed before the first observation")
+                    if start_url:
+                        initial_url = await asyncio.wait_for(
+                            self._wait_for_document(self._initial_frame_id, start_url), _CDP_TIMEOUT,
+                        )
+                        state = await self._get_page_state()
+                    if state.url != initial_url:
+                        raise RuntimeError("Chrome page changed before the first observation")
                 
                 if self.verbose or self.debug:
                     logger.info(f"Step {step}: {state.url}")
