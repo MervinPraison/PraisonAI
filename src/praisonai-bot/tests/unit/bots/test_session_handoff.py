@@ -161,6 +161,10 @@ def _command_message(text, user_id="alice", channel_id="D-1"):
     )
 
 
+def _replies(bot):
+    return [text for (chan, text, _t) in bot.sends if chan == "D-1"]
+
+
 def test_handoff_chat_command_moves_session_and_replies():
     transcript = [{"role": "user", "content": "start on phone"}]
     session = _FakeSession({"alice": transcript})
@@ -168,14 +172,14 @@ def test_handoff_chat_command_moves_session_and_replies():
     bot = _FakeBot("telegram", adapter=adapter, session=session)
     botos = _make_botos(bot)
 
-    reply = asyncio.run(
+    result = asyncio.run(
         botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
     )
 
-    assert reply == "Continued on telegram:C-home:T-42."
+    assert result is None  # replied once, through the delivery router
     assert session.seeded["telegram:C-home:T-42"] == transcript
     # The confirmation went back to the chat the command came from.
-    assert any(chan == "D-1" and text == reply for (chan, text, _t) in bot.sends)
+    assert _replies(bot) == ["Continued on telegram:C-home:T-42."]
 
 
 def test_handoff_chat_command_reports_why_it_failed():
@@ -183,11 +187,11 @@ def test_handoff_chat_command_reports_why_it_failed():
     bot = _FakeBot("telegram", adapter=_FakeAdapter(threads=False), session=session)
     botos = _make_botos(bot)
 
-    reply = asyncio.run(
+    asyncio.run(
         botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
     )
 
-    assert reply == "Couldn't hand off to telegram: unsupported."
+    assert _replies(bot) == ["Couldn't hand off to telegram: unsupported."]
     assert session.seeded == {}
 
 
@@ -197,11 +201,11 @@ def test_handoff_chat_command_without_target_shows_usage():
     bot = _FakeBot("telegram", adapter=adapter, session=session)
     botos = _make_botos(bot)
 
-    reply = asyncio.run(
+    asyncio.run(
         botos._handle_handoff_command("telegram", _command_message("/handoff"))
     )
 
-    assert reply.startswith("Usage: /handoff")
+    assert _replies(bot)[0].startswith("Usage: /handoff")
     assert adapter.created == []
 
 
@@ -259,3 +263,33 @@ if __name__ == "__main__":
     test_handoff_no_route_for_unknown_platform()
     test_handoff_of_empty_session_still_creates_thread()
     print("all handoff tests passed")
+
+
+def test_handoff_chat_command_reads_slack_argument_only_text():
+    transcript = [{"role": "user", "content": "start on phone"}]
+    session = _FakeSession({"alice": transcript})
+    adapter = _FakeAdapter(thread_id="T-42")
+    bot = _FakeBot("telegram", adapter=adapter, session=session)
+    botos = _make_botos(bot)
+
+    # Slack slash commands deliver only the arguments.
+    asyncio.run(botos._handle_handoff_command("telegram", _command_message("telegram")))
+
+    assert _replies(bot) == ["Continued on telegram:C-home:T-42."]
+
+
+def test_handoff_chat_command_enforces_command_policy():
+    from praisonai_bot.bots._commands import CommandAccessPolicy
+
+    session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
+    adapter = _FakeAdapter(thread_id="T-42")
+    adapter._command_policy = CommandAccessPolicy(admin_users={"admin"})
+    bot = _FakeBot("telegram", adapter=adapter, session=session)
+    botos = _make_botos(bot)
+
+    asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
+    )
+
+    assert _replies(bot) == ["You are not permitted to run /handoff."]
+    assert adapter.created == []

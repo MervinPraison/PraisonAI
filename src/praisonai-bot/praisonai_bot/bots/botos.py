@@ -1543,14 +1543,20 @@ class BotOS:
             if callable(on_command):
                 on_command("handoff")(partial(self._handle_handoff_command, platform))
 
-    async def _handle_handoff_command(self, platform: str, message: Any) -> str:
+    async def _handle_handoff_command(self, platform: str, message: Any) -> None:
         """Move the sender's conversation to the target named after ``/handoff``.
 
         Replies in the origin chat with where the conversation continued, or
-        why it could not move (the :class:`ThreadRef` status). Returns the reply.
+        why it could not move (the :class:`ThreadRef` status). Returns ``None``
+        so adapters that send a handler's return value don't reply twice.
         """
-        parts = (getattr(message, "text", "") or "").split(maxsplit=1)
-        target = parts[1].strip() if len(parts) > 1 else ""
+        text = (getattr(message, "text", "") or "").strip()
+        if text.startswith("/"):
+            # "/handoff telegram"; Slack slash commands pass only "telegram".
+            parts = text.split(maxsplit=1)
+            target = parts[1].strip() if len(parts) > 1 else ""
+        else:
+            target = text
         sender = getattr(message, "sender", None)
         channel = getattr(message, "channel", None)
         user_id = str(getattr(sender, "user_id", "") or "")
@@ -1563,10 +1569,16 @@ class BotOS:
             thread_id=thread_id,
             message_id=getattr(message, "message_id", None),
         )
-        if not target:
+        bot = self.get_bot(platform)
+        # Some adapters (Signal, WhatsApp) call handlers without the access
+        # check, so enforce the privileged-command policy here too.
+        adapter = getattr(bot, "_adapter", None) or getattr(bot, "adapter", None)
+        policy = getattr(adapter, "_command_policy", None)
+        if policy is not None and not policy.can_run(user_id, "handoff"):
+            reply = "You are not permitted to run /handoff."
+        elif not target:
             reply = "Usage: /handoff <platform | platform:channel | alias>"
         else:
-            bot = self.get_bot(platform)
             session = self._find_session_manager(bot) if bot else None
             session_key = user_id
             if session is not None and hasattr(session, "_storage_key"):
@@ -1588,7 +1600,7 @@ class BotOS:
             await self._delivery_router.deliver("origin", reply, origin)
         except Exception as e:  # pragma: no cover — defensive
             logger.debug("handoff reply delivery failed: %s", e)
-        return reply
+        return None
 
     def _export_session_history(self, session_key: str) -> List[Dict[str, Any]]:
         """Read a session's transcript from whichever bot owns *session_key*.
