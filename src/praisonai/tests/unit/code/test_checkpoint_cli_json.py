@@ -121,6 +121,50 @@ def test_checkpoint_json_workflow(tmp_path, monkeypatch):
     assert "No checkpoint found for: missing" in invalid.stderr
 
 
+def test_diff_displays_literal_paths_and_escapes_controls(capsys):
+    from praisonai_code.cli.features.checkpoints import CheckpointsHandler
+
+    paths = ["a\rb", "ab", "[red]x[/red]", "café"]
+    files = [SimpleNamespace(path=p, status="added", additions=1, deletions=0) for p in paths]
+    CheckpointsHandler()._print_diff(SimpleNamespace(
+        files=files, from_checkpoint="old", to_checkpoint="new",
+        total_additions=len(paths), total_deletions=0,
+    ))
+    output = capsys.readouterr().out
+    assert r"a\rb" in output
+    assert "[red]x[/red]" in output
+    assert "café" in output
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_restore_can_recover_displaced_history(tmp_path, monkeypatch, dirty):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
+    runner = CliRunner()
+
+    def invoke(*args):
+        result = runner.invoke(checkpoint.app, [*args, "--workspace", str(workspace)])
+        assert result.exit_code == 0, result.output
+        return result.stdout
+
+    file = workspace / "file.txt"
+    file.write_text("first")
+    invoke("save", "First")
+    file.write_text("second")
+    invoke("save", "Second")
+    tip, first = json.loads(invoke("list", "--limit", "2", "--json"))
+    if dirty:
+        file.write_text("unsaved")
+    output = invoke("restore", first["id"])
+    assert file.read_text() == "first"
+    assert json.loads(invoke("list", "--limit", "1", "--json")) == [first]
+    assert json.loads(invoke("diff", "last", tip["id"], "--json"))["files"]
+    recovery = output.split("Undo restore: ")[1].strip()
+    invoke("restore", recovery)
+    assert file.read_text() == ("unsaved" if dirty else "second")
+
+
 def test_json_empty_diff_and_failed_git_operations(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

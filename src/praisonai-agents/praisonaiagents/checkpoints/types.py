@@ -168,6 +168,7 @@ class CheckpointResult:
     success: bool
     checkpoint: Optional[Checkpoint] = None
     error: Optional[str] = None
+    recovery_id: Optional[str] = None
     
     @classmethod
     def ok(cls, checkpoint: Checkpoint) -> "CheckpointResult":

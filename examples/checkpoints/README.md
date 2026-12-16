@@ -18,5 +18,10 @@ JSON output requires a version of `praisonaiagents` with strict checkpoint
 reads. Older SDKs still support the human-readable commands.
 Use the full ID if a prefix matches multiple checkpoints. JSON comparisons
 search the entire history. Moves appear as a deletion and an addition.
+After a restore, pass the printed undo ID to `praisonai checkpoint restore <id>`
+to recover the previous workspace. A clean restore keeps one undo slot until
+the next clean restore. Unsaved work gets its own pinned snapshot. Explicit
+IDs can select pinned history, while `last` and the list follow the current tip.
+Human previews escape control characters in paths. JSON preserves the original names.
 If history cannot be read or the comparison fails, the JSON commands exit
 with status 1 and write a diagnostic to stderr, leaving stdout empty.

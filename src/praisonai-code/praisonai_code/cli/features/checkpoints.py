@@ -104,6 +104,8 @@ class CheckpointsHandler:
         
         if result.success:
             self._print_success(f"Restored to checkpoint: {result.checkpoint.short_id}")
+            if getattr(result, "recovery_id", None):
+                print(f"Undo restore: {result.recovery_id}")
             return True
         else:
             self._print_error(f"Failed to restore: {result.error}")
@@ -212,9 +214,16 @@ class CheckpointsHandler:
     
     def _print_diff(self, diff):
         """Print diff in a readable format."""
+        def display_path(path: str) -> str:
+            # Keep control characters, literal escapes and quotes distinct.
+            if not path.isprintable() or path.startswith(("'", '"')) or "\\" in path:
+                return repr(path)
+            return path
+
         try:
             from rich.console import Console
             from rich.table import Table
+            from rich.text import Text
             
             console = Console()
             
@@ -239,7 +248,7 @@ class CheckpointsHandler:
                 
                 table.add_row(
                     f"[{status_color}]{f.status}[/{status_color}]",
-                    f.path,
+                    Text(display_path(f.path)),
                     str(f.additions),
                     str(f.deletions)
                 )
@@ -249,7 +258,7 @@ class CheckpointsHandler:
         except ImportError:
             print(f"Changes from {diff.from_checkpoint} to {diff.to_checkpoint or 'working directory'}:")
             for f in diff.files:
-                print(f"  {f.status}: {f.path} (+{f.additions}/-{f.deletions})")
+                print(f"  {f.status}: {display_path(f.path)} (+{f.additions}/-{f.deletions})")
     
     async def delete_all(self) -> bool:
         """

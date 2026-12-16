@@ -71,14 +71,15 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
     # Older SDKs accept only numeric limits. Newer SDKs support unbounded
     # history, so diff and both restore commands resolve the same prefixes.
     limit = 1 if ref in ("last", "latest") else None
-    if json_output:
-        service = await handler._get_json_service()
-        checkpoints = await service.list_checkpoints(limit=limit, strict=True)
-    else:
-        service = await handler._get_service()
-        if limit is None and "strict" not in signature(service.list_checkpoints).parameters:
+    service = await handler._get_json_service() if json_output else await handler._get_service()
+    parameters = signature(service.list_checkpoints).parameters
+    options = {"strict": True} if json_output else {}
+    if limit is None:
+        if "include_recovery" in parameters:
+            options["include_recovery"] = True
+        elif "strict" not in parameters:
             limit = 100
-        checkpoints = await service.list_checkpoints(limit=limit)
+    checkpoints = await service.list_checkpoints(limit=limit, **options)
     if not checkpoints:
         return None
 

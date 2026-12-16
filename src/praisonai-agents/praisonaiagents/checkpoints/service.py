@@ -577,17 +577,17 @@ class CheckpointService:
             pre = await self._save_unlocked("[pre-restore] auto-save", allow_empty=False)
             if not pre.success and pre.error != "No changes to checkpoint":
                 return CheckpointResult.fail(f"Pre-restore snapshot failed: {pre.error}")
-            if pre.success:
-                # The reset below moves HEAD off the snapshot; pin it with a ref
-                # so gc never prunes it while it is off the HEAD timeline.
-                try:
-                    await self._run_git(
-                        "update-ref", f"refs/pre-restore/{pre.checkpoint.id}", pre.checkpoint.id
-                    )
-                except Exception as e:
-                    logger.debug(f"Could not pin pre-restore checkpoint: {e}")
-                logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
-            return await self._restore_unlocked(checkpoint_id)
+            # Keep each auto-save, but only one undo slot for clean restores.
+            # Do not move HEAD if the recovery point could not be retained.
+            try:
+                recovery_id = pre.checkpoint.id if pre.success else await self._run_git("rev-parse", "HEAD")
+                suffix = recovery_id if pre.success else "previous"
+                await self._run_git("update-ref", f"refs/pre-restore/{suffix}", recovery_id)
+            except RuntimeError as e:
+                return CheckpointResult.fail(f"Could not pin pre-restore checkpoint: {e}")
+            result = await self._restore_unlocked(checkpoint_id)
+            result.recovery_id = recovery_id
+            return result
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""
@@ -742,13 +742,16 @@ class CheckpointService:
             ))
         return files
     
-    async def list_checkpoints(self, limit: Optional[int] = 50, *, strict: bool = False) -> List[Checkpoint]:
+    async def list_checkpoints(
+        self, limit: Optional[int] = 50, *, strict: bool = False, include_recovery: bool = False
+    ) -> List[Checkpoint]:
         """
         List all checkpoints.
         
         Args:
             limit: Maximum number of checkpoints to return, or None for all.
             strict: Raise on failure instead of returning an empty history.
+            include_recovery: Also search history pinned before a restore.
             
         Returns:
             List of checkpoints, newest first
@@ -761,7 +764,8 @@ class CheckpointService:
         try:
             # Get commit log
             count = [] if limit is None else [f"-{limit}"]
-            log_output = await self._run_git("log", *count, "--format=%H|%aI|%s")
+            refs = ["HEAD", "--glob=refs/pre-restore/*"] if include_recovery else []
+            log_output = await self._run_git("log", *count, "--format=%H|%aI|%s", *refs)
             
             checkpoints = []
             # Only Git's LF separates records. Unicode line separators are subject text.
