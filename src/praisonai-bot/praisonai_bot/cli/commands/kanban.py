@@ -173,9 +173,9 @@ def kanban_show_cmd(
                 output.print_info(f"Unfinished dependencies ({len(unfinished)}):")
                 for parent in unfinished:
                     # Keep terminal controls and line separators out of the display row.
-                    title = re.sub(r"\r\n|[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", parent["title"])
+                    row = f"  {parent['id']} [{parent['status']}] {parent['title']}"
                     output.print(
-                        f"  {parent['id']} [{parent['status']}] {title}",
+                        re.sub(r"\r\n|[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", row),
                         markup=False,
                         emoji=False,
                     )
