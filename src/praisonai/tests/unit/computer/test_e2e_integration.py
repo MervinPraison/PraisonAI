@@ -752,15 +752,13 @@ def test_e2e_desktop_bridge_13_byte_media_frame_wire_parity_with_rust_ipc(
     """Verify exact 13-byte `>BdI` wire parity with src/praisonai-desktop/src-tauri/src/computer/ipc.rs."""
     # Local AF_UNIX IPC socket (no outbound TCP); allow past network_guard's connect wrapper
     monkeypatch.setenv("PRAISONAI_ALLOW_NETWORK", "1")
-    rust_ipc = (
-        Path(__file__).resolve().parents[4]
-        / "praisonai-desktop"
-        / "src-tauri"
-        / "src"
-        / "computer"
-        / "ipc.rs"
+    rust_tauri = Path(__file__).resolve().parents[4] / "praisonai-desktop" / "src-tauri"
+    rust_ipc_reexport = rust_tauri / "src" / "computer" / "ipc.rs"
+    rust_core_ipc = (
+        rust_tauri / "crates" / "praisonai-computer-core" / "src" / "ipc.rs"
     )
-    assert rust_ipc.is_file(), f"Missing Rust IPC source: {rust_ipc}"
+    assert rust_ipc_reexport.is_file(), f"Missing Rust IPC source: {rust_ipc_reexport}"
+    rust_ipc = rust_core_ipc if rust_core_ipc.is_file() else rust_ipc_reexport
     rust_src = rust_ipc.read_text(encoding="utf-8")
 
     # Parse constants directly from Rust ipc.rs and compare against Python bridge.py.
@@ -866,7 +864,10 @@ def test_e2e_desktop_bridge_13_byte_media_frame_wire_parity_with_rust_ipc(
         t.start()
         try:
             driver = DesktopBridgeDriver(
-                endpoint=str(sock_path), token="tok-256bit-test", session_id="sess-e2e"
+                endpoint=str(sock_path),
+                token="tok-256bit-test",
+                session_id="sess-e2e",
+                framed=False,
             )
             pid, app = driver.frontmost_app()
             assert (pid, app) == (777, "Safari")

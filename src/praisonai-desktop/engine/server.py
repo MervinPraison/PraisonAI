@@ -17,6 +17,7 @@ import os
 import pathlib
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2443,6 +2444,15 @@ class Handler(BaseHTTPRequestHandler):
             _STUDIO = StudioManager(DATA_DIR, log_fn=_log)
         return _STUDIO
 
+    def _computer_dispatch(self, method: str, route: str) -> None:
+        """Lazily dispatch /computer/* routes to engine/computer.py."""
+        engine_dir = str(pathlib.Path(__file__).resolve().parent)
+        if engine_dir not in sys.path:
+            sys.path.insert(0, engine_dir)
+        import computer as _computer
+
+        _computer.dispatch(self, method, route, data_dir=DATA_DIR, log_fn=log)
+
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
         parts = route.strip("/").split("/")
@@ -2639,6 +2649,33 @@ class Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         if self.path != "/health" and not self._auth_ok():
             return
+        if route == "/computer/bridge-rebind":
+            payload = self._body()
+            socket_path = payload.get("socket")
+            computer_token = payload.get("computer_token")
+            if (
+                not isinstance(socket_path, str)
+                or not socket_path.strip()
+                or not isinstance(computer_token, str)
+                or not computer_token.strip()
+            ):
+                self._json(
+                    {
+                        "ok": False,
+                        "error": "socket and computer_token must be non-empty strings",
+                    },
+                    400,
+                )
+                return
+            os.environ["PRAISONAI_COMPUTER_SOCKET"] = socket_path.strip()
+            os.environ["PRAISONAI_COMPUTER_TOKEN"] = computer_token.strip()
+            log("rebound computer bridge endpoint")
+            self._json({"ok": True})
+            return
+        if route.startswith("/computer/"):
+            self._computer_dispatch("GET", route)
+            return
+
         if route.startswith("/studio"):
             self._studio_dispatch("GET", route)
             return
@@ -2750,7 +2787,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/connect/clients":
             try:
-                self._json({"ok": True, "clients": connect_clients()})
+                resp = {"ok": True, "clients": connect_clients()}
+                query = parse_qs(urlparse(self.path).query)
+                if (query.get("include_computer") or [""])[0].strip().lower() in ("1", "true", "yes"):
+                    engine_dir = str(pathlib.Path(__file__).resolve().parent)
+                    if engine_dir not in sys.path:
+                        sys.path.insert(0, engine_dir)
+                    import computer as _computer
+
+                    resp["computer_bridge_available"] = True
+                    resp["computer_tools"] = list(_computer.COMPUTER_BRIDGE_TOOLS)
+                self._json(resp)
             except ConnectUnavailable as exc:
                 self._json({"ok": False, "error": str(exc)}, 503)
             return
@@ -2839,6 +2886,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return
         route = urlparse(self.path).path
+        if route.startswith("/computer/"):
+            self._computer_dispatch("DELETE", route)
+            return
         if route.startswith("/bots/channels/"):
             channel_id = route.rsplit("/", 1)[-1]
             ok = self._bots().delete_channel(channel_id)
@@ -2868,6 +2918,33 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return
         route = urlparse(self.path).path
+
+        if route == "/computer/bridge-rebind":
+            payload = self._body()
+            socket_path = payload.get("socket")
+            computer_token = payload.get("computer_token")
+            if (
+                not isinstance(socket_path, str)
+                or not socket_path.strip()
+                or not isinstance(computer_token, str)
+                or not computer_token.strip()
+            ):
+                self._json(
+                    {
+                        "ok": False,
+                        "error": "socket and computer_token must be non-empty strings",
+                    },
+                    400,
+                )
+                return
+            os.environ["PRAISONAI_COMPUTER_SOCKET"] = socket_path.strip()
+            os.environ["PRAISONAI_COMPUTER_TOKEN"] = computer_token.strip()
+            log("rebound computer bridge endpoint")
+            self._json({"ok": True})
+            return
+        if route.startswith("/computer/"):
+            self._computer_dispatch("POST", route)
+            return
 
         if route.startswith("/studio"):
             self._studio_dispatch("POST", route)
@@ -3544,6 +3621,66 @@ class Handler(BaseHTTPRequestHandler):
                 _forget(run_id)
 
 
+def _start_parent_watchdog() -> None:
+    """Exit cleanly when the supervising parent shell dies (EXIT_WITH_PARENT=1).
+
+    Watches both piped stdin EOF (immediate notification when the OS closes the
+    parent's pipe handle on crash/SIGKILL) and parent-PID reparenting as a
+    cross-platform fallback. Calls ``os._exit(0)`` after best-effort lock
+    cleanup so detached training workers survive a shell crash/restart.
+    """
+    if os.environ.get("EXIT_WITH_PARENT") != "1":
+        return
+
+    initial_ppid = os.getppid()
+
+    def _exit_now() -> None:
+        try:
+            clear_lock()
+        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+            pass
+        try:
+            clear_engine_token()
+        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+            pass
+        os._exit(0)
+
+    stdin_is_pipe = False
+    try:
+        if sys.stdin is not None and not sys.stdin.isatty():
+            mode = os.fstat(sys.stdin.fileno()).st_mode
+            stdin_is_pipe = stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+    except (OSError, ValueError, AttributeError):
+        stdin_is_pipe = False
+
+    if stdin_is_pipe:
+        def _watch_stdin() -> None:
+            try:
+                stream = getattr(sys.stdin, "buffer", sys.stdin)
+                while True:
+                    chunk = stream.read(1)
+                    if not chunk:
+                        break
+            except Exception:  # noqa: BLE001 - broken pipe means parent is gone
+                pass
+            _exit_now()
+
+        threading.Thread(
+            target=_watch_stdin, daemon=True, name="parent-stdin-watchdog"
+        ).start()
+
+    if initial_ppid > 0:
+        def _watch_ppid() -> None:
+            while True:
+                time.sleep(1.0)
+                if os.getppid() != initial_ppid:
+                    _exit_now()
+
+        threading.Thread(
+            target=_watch_ppid, daemon=True, name="parent-ppid-watchdog"
+        ).start()
+
+
 def main():
     # Port 0: the kernel assigns a free one, so a collision is impossible.
     # Set before construction: the socket is bound inside __init__, so a later
@@ -3572,6 +3709,7 @@ def main():
         sys.exit(0)
 
     register_exit_signals(_stop_everything)
+    _start_parent_watchdog()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

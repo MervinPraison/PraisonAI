@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -247,6 +248,14 @@ class ComputerTools:
 
             driver = create_driver("mock" if self.mode is ExecutionMode.DRY_RUN else "auto")
         self.driver: ComputerDriverProtocol = driver
+        if overlay is None:
+            bridge_mod = sys.modules.get("praisonai.computer.drivers.bridge")
+            if bridge_mod is not None:
+                bridge_cls = getattr(bridge_mod, "DesktopBridgeDriver", None)
+                if bridge_cls is not None and isinstance(driver, bridge_cls):
+                    from .drivers.bridge_overlay import DesktopBridgeOverlay
+
+                    overlay = DesktopBridgeOverlay(driver)
         self.overlay: Optional[VisualOverlayProtocol] = overlay
 
         if safety is None:
@@ -302,6 +311,20 @@ class ComputerTools:
             )
         self.preemption = preemption
         self.journal = journal
+
+        register_notif = getattr(self.driver, "register_notification_handler", None)
+        if callable(register_notif):
+            def _on_bridge_stop(params: Dict[str, Any]) -> None:
+                try:
+                    self.stop_computer_session()
+                except Exception as exc:
+                    logger.warning("bridge emergency stop handler failed: %s", exc)
+
+            try:
+                register_notif("stop", _on_bridge_stop)
+                register_notif("computer.emergency_stop", _on_bridge_stop)
+            except Exception:
+                pass
 
         resolved_planner = planner_fn
         is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)

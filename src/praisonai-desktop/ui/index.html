@@ -175,7 +175,7 @@ body{margin:0;background:var(--ground);color:var(--ink);font:.906rem/1.6 ui-sans
 .setup li.failed .dot{background:var(--bad)}
 .setup .dt{margin-left:auto;font-size:.68rem;opacity:.8;text-align:right;
   max-width:12rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.setup .row{display:flex;justify-content:center}
+.setup .row{display:flex;justify-content:center;gap:.5rem}
 .setup .why{margin:1rem 0 0;font-size:.74rem;color:var(--soft);line-height:1.5}
 .setup .why.bad{color:var(--bad)}
 @keyframes pulse{50%{opacity:.35}}
@@ -350,9 +350,10 @@ button.stop{background:var(--bad)}
    Same tokens as chat, same centred column. A training view that invented its
    own palette would read as a bolted-on second app, which is exactly what it
    must not be: it is the same product doing a different job. */
-#train,#channels,#gateway,#knowledge,#images,#video,#studio{flex:1;overflow-y:auto;padding:1.5rem 0;display:none}
-#train.on,#channels.on,#gateway.on,#knowledge.on,#images.on,#video.on,#studio.on{display:block}
+#train,#view-computer,#channels,#gateway,#knowledge,#images,#video,#studio{flex:1;overflow-y:auto;padding:1.5rem 0;display:none}
+#train.on,#view-computer.on,#channels.on,#gateway.on,#knowledge.on,#images.on,#video.on,#studio.on{display:block}
 body.training #thread,body.training #f{display:none}
+body.view-computer #thread,body.view-computer #f,body.view-computer #train,body.view-computer #channels,body.view-computer #gateway,body.view-computer #knowledge,body.view-computer #images,body.view-computer #video,body.view-computer #studio{display:none}
 body.view-channels #thread,body.view-channels #f,body.view-channels #train,body.view-channels #gateway,body.view-channels #knowledge,body.view-channels #images,body.view-channels #video,body.view-channels #studio{display:none}
 body.view-channels #channels{display:block}
 body.view-gateway #thread,body.view-gateway #f,body.view-gateway #train,body.view-gateway #channels,body.view-gateway #knowledge,body.view-gateway #images,body.view-gateway #video,body.view-gateway #studio{display:none}
@@ -518,7 +519,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
 #wsTree li:hover,#wsTree li:focus{background:var(--ground);outline:none}
 #wsPreview{flex:1 1 40%;overflow:auto;margin:0;padding:.5rem .7rem;border-top:1px solid var(--rule);
   font-size:.74rem;white-space:pre-wrap}
-</style></head><body>
+</style><link rel="stylesheet" href="computer-panel.css"/></head><body>
 <div class="titlebar" data-tauri-drag-region>
   <button class="modelpill" id="modelpill" type="button">
     <span id="modelname">Select model</span><span class="chev">▼</span></button>
@@ -538,6 +539,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
               aria-controls="thread"><span class="ic" aria-hidden="true">▫</span>Chat</button>
       <button class="navbtn" id="viewTrain" type="button" role="tab" aria-selected="false"
               aria-controls="train"><span class="ic" aria-hidden="true">◩</span>Train</button>
+      <button class="navbtn" id="tab-computer" type="button" role="tab" aria-selected="false"
+              aria-controls="view-computer"><span class="ic" aria-hidden="true">◫</span>Computer</button>
       <button class="navbtn" id="viewChannels" type="button" role="tab" aria-selected="false"
               aria-controls="channels"><span class="ic" aria-hidden="true">◎</span>Channels</button>
       <button class="navbtn" id="viewGateway" type="button" role="tab" aria-selected="false"
@@ -1008,6 +1011,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
         </div>
       </div>
     </section>
+    <section id="view-computer" class="view is-hidden" role="tabpanel" aria-labelledby="tab-computer" aria-label="Computer Use"></section>
   </main>
   <aside id="ws" class="is-hidden" aria-label="Workspace">
     <div class="ws-hd">
@@ -1313,6 +1317,7 @@ function engineFetch(urlOrPath, opts){
   if(Object.keys(h).length) o.headers=h;
   return Object.keys(o).length ? fetch(url, o) : fetch(url);
 }
+window.engineFetch=engineFetch;
 /** Set by Regenerate for exactly one submit, then cleared. */
 let regenerateOf=null;
 // The renderer honours these directly -- everything in here was previously
@@ -1897,7 +1902,44 @@ function gate(){
   };
 }
 
+let engineStatusListening=false;
+function setReconnectBanner(visible, message){
+  let b=document.getElementById('reconnectbar');
+  if(!visible){ if(b) b.remove(); return; }
+  if(!b){
+    b=document.createElement('div');
+    b.id='reconnectbar';
+    b.className='updbar';
+    b.setAttribute('role','status');
+    b.setAttribute('aria-live','polite');
+    b.appendChild(document.createElement('span'));
+    const form=document.getElementById('f');
+    if(form&&form.parentElement) form.parentElement.insertBefore(b, form);
+  }
+  b.querySelector('span').textContent=message||'Reconnecting to engine\u2026';
+}
+function listenEngineStatus(){
+  if(engineStatusListening) return;
+  const ev=window.__TAURI__&&window.__TAURI__.event;
+  if(!ev||typeof ev.listen!=='function') return;
+  engineStatusListening=true;
+  ev.listen('engine-status-changed',e=>{
+    const st=(e&&e.payload)||{};
+    if(st.state==='reconnecting'){
+      status.textContent='reconnecting\u2026'; status.className='s-boot';
+      setReconnectBanner(true, st.detail||'Reconnecting to engine\u2026');
+    }else if(st.state==='ready'){
+      if(st.port) PORT=st.port;
+      if(st.token) ENGINE_TOKEN=st.token;
+      status.textContent=PORT?`engine :${PORT}`:'engine ready';
+      status.className='s-ready';
+      setReconnectBanner(false);
+    }
+  }).catch(()=>{ engineStatusListening=false; });
+}
+
 async function boot(){
+listenEngineStatus();
 try{ globalThis.__PRAISONAI_DESKTOP_VERSION__=await window.__TAURI__.app.getVersion(); }catch{}
 let st=engineBootPromise ? await engineBootPromise.catch(()=>null) : null;
 engineBootPromise=null;
@@ -1914,6 +1956,7 @@ engineBlocked=st.state!=='ready';
 if(engineBlocked) showView('chat',{persist:false});
 if(st.state==='ready'){
   PORT=st.port; if(st.token) ENGINE_TOKEN=st.token; status.textContent=`engine :${PORT}`; status.className='s-ready';
+  setReconnectBanner(false);
   box.disabled=send.disabled=false; box.focus(); refreshChats(); refreshModelName();
   // The training view may have been restored before the engine had a port, in
   // which case its first refresh returned empty. Ask again now there is one,
@@ -1974,7 +2017,21 @@ function failWithSetup(st){
   copy.onclick=()=>{ navigator.clipboard.writeText(
     [st.reason,st.detail,st.tail].filter(Boolean).join('\n\n'));
     copy.textContent='Copied'; setTimeout(()=>copy.textContent='Copy details',1200); };
-  row.append(setup,copy);
+  const diag=document.createElement('button');
+  diag.type='button'; diag.className='ghost'; diag.textContent='Export Diagnostics';
+  diag.onclick=async()=>{
+    diag.disabled=true; diag.textContent='Exporting\u2026';
+    try{
+      const exported=await invoke('export_diagnostic_bundle');
+      diag.textContent=exported?'Exported':'Export Diagnostics';
+    }catch{
+      diag.textContent='Export failed';
+    }finally{
+      diag.disabled=false;
+      setTimeout(()=>{ diag.textContent='Export Diagnostics'; },2000);
+    }
+  };
+  row.append(setup,copy,diag);
   const err=d.querySelector('.err');
   if(err) err.appendChild(row);
 }
@@ -2003,7 +2060,8 @@ function firstRun(st){
     +'<h2>One-time setup</h2>'
     +'<p class="lede"></p>'
     +'<ol class="steps"></ol>'
-    +'<div class="row"><button type="button" class="go">Set up PraisonAI</button></div>'
+    +'<div class="row"><button type="button" class="go">Set up PraisonAI</button>'
+    +'<button type="button" class="ghost cancel is-hidden">Cancel</button></div>'
     +'<p class="why"></p>';
   w.querySelector('.lede').textContent=
     'PraisonAI needs a Python environment to run its engine. This downloads it '
@@ -2019,6 +2077,7 @@ function firstRun(st){
     list.appendChild(li); rows[s.id]=li;
   }
   const go=w.querySelector('.go');
+  const cancelBtn=w.querySelector('.cancel');
   turns.appendChild(w); syncEmpty();
 
   const mark=(id,state,detail)=>{
@@ -2027,14 +2086,22 @@ function firstRun(st){
     li.querySelector('.dt').textContent=detail||'';
   };
 
+  cancelBtn.onclick=async()=>{
+    cancelBtn.disabled=true;
+    try{ await invoke('provision_cancel'); }catch{}
+  };
+
   go.onclick=async()=>{
     go.disabled=true; go.textContent='Setting up\u2026';
+    cancelBtn.classList.remove('is-hidden'); cancelBtn.disabled=false;
     w.querySelector('.why').textContent='';
     let un=null;
     try{
       un=await window.__TAURI__.event.listen('provision',e=>{
-        const {id,state,detail}=e.payload||{};
-        mark(id,state,detail);
+        const {id,state,detail,pct}=e.payload||{};
+        const pctText=typeof pct==='number'&&Number.isFinite(pct)?`${Math.round(pct)}%`:'';
+        const info=pctText&&detail?`${pctText} \u00b7 ${detail}`:(pctText||detail||'');
+        mark(id,state,info);
       });
       await invoke('provision_engine');
       // The engine is spawned by engine_status, so the shortest correct path
@@ -2047,7 +2114,10 @@ function firstRun(st){
       const why=w.querySelector('.why');
       why.textContent=String(err&&err.message||err);
       why.className='why bad';
-    }finally{ if(un) un(); }
+    }finally{
+      cancelBtn.classList.add('is-hidden'); cancelBtn.disabled=false;
+      if(un) un();
+    }
   };
 }
 
@@ -2605,6 +2675,24 @@ box.addEventListener('input',autosize);
  *  event, so every programmatic path has to resize explicitly or the box stays
  *  whatever height the last typed character left it. */
 function setComposer(text){ box.value=text; autosize(); }
+function attachWorkWithAppsContext(text,{switchToChat=false}={}){
+  const snippet=String(text||'').trim();
+  if(!snippet) return false;
+  setComposer(box.value?(box.value+'\n\n'+snippet):snippet);
+  if(switchToChat){ showView('chat'); box.focus(); }
+  return true;
+}
+window.attachWorkWithAppsContext=attachWorkWithAppsContext;
+window.PraisonAIComputerHost={
+  attachContextToComposer:attachWorkWithAppsContext,
+  getEngineOrigin:()=>PORT?`http://127.0.0.1:${PORT}`:'',
+  switchToView:(name,opts)=>showView(name,opts),
+  invokeTauri:(cmd,args)=>invoke(cmd,args),
+  askConfirm:(msg,opts)=>askConfirm(msg,opts),
+  toast:(msg)=>toast(msg),
+  getOs:()=>OS,
+  isEngineReady:()=>!engineBlocked&&Boolean(PORT),
+};
 
 // Keyboard shortcuts matching the references.
 document.addEventListener('keydown',e=>{
@@ -3202,6 +3290,8 @@ const trainView=document.getElementById('train'),
       viewKnowledge=document.getElementById('viewKnowledge'),
       studioView=document.getElementById('studio'),
       viewStudio=document.getElementById('viewStudio'),
+      computerView=document.getElementById('view-computer'),
+      tabComputer=document.getElementById('tab-computer'),
       trainForm=document.getElementById('trainForm'),
       tStart=document.getElementById('tStart'), tStop=document.getElementById('tStop'),
       tState=document.getElementById('tState'), tError=document.getElementById('tError'),
@@ -3236,15 +3326,17 @@ const MAX_LOG_LINES=600;   // the pane is a tail, not an archive; the log file h
 // ready, a requested Train view is forced to Chat so that UI stays visible;
 // the deliberate choice is still persisted, and the post-boot restore below
 // returns Train once the engine is up.
-const VIEW_TABS={chat:viewChat,train:viewTrain,channels:viewChannels,gateway:viewGateway,
+const VIEW_TABS={chat:viewChat,train:viewTrain,computer:tabComputer,channels:viewChannels,gateway:viewGateway,
   knowledge:viewKnowledge,images:viewImages,video:viewVideo,studio:viewStudio};
 
 function showView(name,{persist=true}={}){
   const requested=name;
   if(name!=='chat' && engineBlocked) name='chat';
   const training=name==='train';
+  const computer=name==='computer';
   const studio=name==='studio';
   document.body.classList.toggle('training',training);
+  document.body.classList.toggle('view-computer',computer);
   document.body.classList.toggle('studio',studio);
   document.body.classList.remove('view-channels','view-gateway','view-knowledge','view-images','view-video');
   if(name==='channels') document.body.classList.add('view-channels');
@@ -3253,6 +3345,8 @@ function showView(name,{persist=true}={}){
   if(name==='images') document.body.classList.add('view-images');
   if(name==='video') document.body.classList.add('view-video');
   trainView.classList.toggle('on',training);
+  computerView.classList.toggle('is-hidden',!computer);
+  computerView.classList.toggle('on',computer);
   channelsView.classList.toggle('on',name==='channels');
   gatewayView.classList.toggle('on',name==='gateway');
   knowledgeView.classList.toggle('on',name==='knowledge');
@@ -3266,6 +3360,9 @@ function showView(name,{persist=true}={}){
   }
   if(persist) try{ localStorage.setItem('view',requested); }catch(e){}
   if(training) refreshTraining();
+  if(window.__PRAISONAI_COMPUTER_PANEL__&&typeof window.__PRAISONAI_COMPUTER_PANEL__.setActive==='function'){
+    window.__PRAISONAI_COMPUTER_PANEL__.setActive(computer);
+  }
   if(name==='channels'){ loadChCatalog(); refreshChannels(); }
   if(name==='gateway') refreshGateway();
   if(name==='knowledge') refreshKnowledge();
@@ -3275,6 +3372,7 @@ function showView(name,{persist=true}={}){
 }
 viewChat.addEventListener('click',()=>showView('chat'));
 viewTrain.addEventListener('click',()=>showView('train'));
+tabComputer.addEventListener('click',()=>showView('computer'));
 viewChannels.addEventListener('click',()=>showView('channels'));
 viewGateway.addEventListener('click',()=>showView('gateway'));
 viewKnowledge.addEventListener('click',()=>showView('knowledge'));
@@ -4275,9 +4373,9 @@ function restoreView(){
   let saved='chat';
   try{
     const v=localStorage.getItem('view');
-    if(v&&['train','channels','gateway','knowledge','images','video','studio'].includes(v)) saved=v;
+    if(v&&['train','computer','channels','gateway','knowledge','images','video','studio'].includes(v)) saved=v;
   }catch(e){}
   showView(saved);
 }
 initialBoot.then(restoreView);
-</script></body></html>
+</script><script src="computer-panel.js"></script></body></html>

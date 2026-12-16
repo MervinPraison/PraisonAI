@@ -86,6 +86,7 @@ def parse_progress(line):
 
 
 IS_WINDOWS = os.name == "nt"
+CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
 
 # Reserved DOS device names. They are alphanumeric, so an allowlist cannot see
 # them, and `os.makedirs("CON")` on Windows fails or resolves to a device.
@@ -428,8 +429,8 @@ class Trainer:
         return base + ["--config", run.config_path]
 
     def _spawn(self, run):
-        return subprocess.Popen(
-            self._command(run),
+        pg_kwargs = _new_process_group()
+        common = dict(
             cwd=os.path.dirname(run.config_path),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             # text=True alone decodes in the locale encoding -- cp1252 on a
@@ -438,9 +439,30 @@ class Trainer:
             # undefined and raise *inside* the reader loop, freezing the log
             # and the loss chart while the run carries on to completion.
             text=True, encoding="utf-8", errors="replace", bufsize=1,
+        )
+        if (IS_WINDOWS or sys.platform == "win32") and "creationflags" in pg_kwargs:
+            flags = pg_kwargs["creationflags"] | CREATE_BREAKAWAY_FROM_JOB
+            try:
+                return subprocess.Popen(
+                    self._command(run),
+                    **common,
+                    creationflags=flags,
+                )
+            except OSError:
+                # Inside a Windows Job Object without JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+                # CreateProcess fails with ERROR_ACCESS_DENIED. Retry without
+                # CREATE_BREAKAWAY_FROM_JOB so training still starts cleanly.
+                return subprocess.Popen(
+                    self._command(run),
+                    **common,
+                    creationflags=flags & ~CREATE_BREAKAWAY_FROM_JOB,
+                )
+        return subprocess.Popen(
+            self._command(run),
+            **common,
             # Its own group, so stopping kills the trainer AND anything it
             # spawned. Signalling the pid alone leaves the real work running.
-            **_new_process_group(),
+            **pg_kwargs,
         )
 
     @staticmethod
@@ -727,8 +749,12 @@ def _new_process_group():
         # rather than being the one path nobody runs until a user reports it.
         # CREATE_NO_WINDOW keeps a console from flashing: a Tauri app is a GUI
         # process with no console attached, so a bare Popen pops a black box.
+        # CREATE_BREAKAWAY_FROM_JOB lets active GPU fine-tuning survive a
+        # shell crash/restart when the shell runs inside a breakaway-enabled
+        # Job Object; _spawn() retries without it on OSError/access denied.
         return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | CREATE_BREAKAWAY_FROM_JOB}
     return {"start_new_session": True}
 
 

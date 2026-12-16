@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,6 +23,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 _HOME = tempfile.mkdtemp(prefix="praison-sec-hardening-")
 os.environ["PRAISONAI_DESKTOP_HOME"] = _HOME
@@ -319,6 +321,175 @@ class BearerTokenAuthTests(unittest.TestCase):
                 resp.headers.get("Access-Control-Allow-Origin"),
                 "tauri://localhost",
             )
+
+    def test_computer_bridge_rebind_auth_origin_validation_and_env_update(self):
+        prev_socket = os.environ.get("PRAISONAI_COMPUTER_SOCKET")
+        prev_ctoken = os.environ.get("PRAISONAI_COMPUTER_TOKEN")
+        os.environ.pop("PRAISONAI_COMPUTER_SOCKET", None)
+        os.environ.pop("PRAISONAI_COMPUTER_TOKEN", None)
+        try:
+            valid_body = {
+                "socket": "/tmp/praisonai-computer-rebind.sock",
+                "computer_token": "rebound-token-abc123",
+            }
+            # Missing Bearer token -> 401
+            status_missing, _ = self._call(
+                "POST",
+                "/computer/bridge-rebind",
+                valid_body,
+                headers={"Origin": "tauri://localhost"},
+            )
+            self.assertEqual(status_missing, 401)
+            self.assertNotIn("PRAISONAI_COMPUTER_SOCKET", os.environ)
+
+            # Wrong Bearer token -> 401
+            status_wrong, _ = self._call(
+                "POST",
+                "/computer/bridge-rebind",
+                valid_body,
+                headers={
+                    "Origin": "tauri://localhost",
+                    "Authorization": "Bearer wrong-token",
+                },
+            )
+            self.assertEqual(status_wrong, 401)
+            self.assertNotIn("PRAISONAI_COMPUTER_SOCKET", os.environ)
+
+            # Bad Origin -> 403 even with valid Bearer token
+            status_bad_origin, _ = self._call(
+                "POST",
+                "/computer/bridge-rebind",
+                valid_body,
+                headers={
+                    "Origin": "http://localhost:3000",
+                    "Authorization": f"Bearer {self.TOKEN}",
+                },
+            )
+            self.assertEqual(status_bad_origin, 403)
+            self.assertNotIn("PRAISONAI_COMPUTER_SOCKET", os.environ)
+
+            auth_hdrs = {
+                "Origin": "tauri://localhost",
+                "Authorization": f"Bearer {self.TOKEN}",
+            }
+            # Missing / invalid fields -> 400
+            for bad_body in (
+                {},
+                {"socket": "/tmp/s.sock"},
+                {"computer_token": "tok"},
+                {"socket": "   ", "computer_token": "tok"},
+                {"socket": "/tmp/s.sock", "computer_token": ""},
+                {"socket": 123, "computer_token": "tok"},
+            ):
+                status_bad, payload_bad = self._call(
+                    "POST",
+                    "/computer/bridge-rebind",
+                    bad_body,
+                    headers=auth_hdrs,
+                )
+                self.assertEqual(status_bad, 400, f"expected 400 for {bad_body!r}")
+                self.assertFalse(payload_bad.get("ok"))
+
+            # Valid Bearer + Origin -> 200 and updates env vars
+            status_ok, payload_ok = self._call(
+                "POST",
+                "/computer/bridge-rebind",
+                valid_body,
+                headers=auth_hdrs,
+            )
+            self.assertEqual(status_ok, 200)
+            self.assertEqual(payload_ok, {"ok": True})
+            self.assertEqual(
+                os.environ.get("PRAISONAI_COMPUTER_SOCKET"),
+                "/tmp/praisonai-computer-rebind.sock",
+            )
+            self.assertEqual(
+                os.environ.get("PRAISONAI_COMPUTER_TOKEN"),
+                "rebound-token-abc123",
+            )
+        finally:
+            if prev_socket is None:
+                os.environ.pop("PRAISONAI_COMPUTER_SOCKET", None)
+            else:
+                os.environ["PRAISONAI_COMPUTER_SOCKET"] = prev_socket
+            if prev_ctoken is None:
+                os.environ.pop("PRAISONAI_COMPUTER_TOKEN", None)
+            else:
+                os.environ["PRAISONAI_COMPUTER_TOKEN"] = prev_ctoken
+
+
+class LifecycleHardeningTests(unittest.TestCase):
+    """Parent-death watchdog and Windows training breakaway fallback."""
+
+    def test_exit_with_parent_exits_cleanly_on_stdin_eof(self):
+        env = dict(os.environ)
+        env["PRAISONAI_DESKTOP_HOME"] = tempfile.mkdtemp(prefix="praison-parent-wd-")
+        env["PRAISONAI_KEYCHAIN_SERVICE"] = (
+            "ai.praison.desktop.test.watchdog." + str(os.getpid())
+        )
+        env["EXIT_WITH_PARENT"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, str(_SERVER_PY)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            announced = ""
+            for _ in range(5):
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                if line.startswith("PRAISONAI_PORT="):
+                    announced = line.strip()
+                    break
+            self.assertTrue(
+                announced.startswith("PRAISONAI_PORT="),
+                f"engine did not announce port; got {announced!r}",
+            )
+            proc.stdin.close()
+            exit_code = proc.wait(timeout=5)
+            self.assertEqual(exit_code, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_windows_training_spawn_breaks_away_from_job_with_fallback(self):
+        training_py = pathlib.Path(__file__).resolve().parents[1] / "training.py"
+        spec = importlib.util.spec_from_file_location("engine_training_sec", training_py)
+        training = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(training)
+
+        home = tempfile.mkdtemp(prefix="praison-train-breakaway-")
+        trainer = training.Trainer(home, sys.executable, command_builder=lambda _r: ["echo"])
+        run_dir = pathlib.Path(home) / "runs" / "r1"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run = training.Run("r1", run_dir / "config.yaml", run_dir / "train.log")
+
+        seen_flags = []
+
+        def fake_popen(_argv, **kwargs):
+            flags = kwargs.get("creationflags", 0)
+            seen_flags.append(flags)
+            if len(seen_flags) == 1:
+                raise PermissionError("access denied in restricted Job Object")
+            return mock.MagicMock(pid=4242)
+
+        prev_is_win = training.IS_WINDOWS
+        try:
+            training.IS_WINDOWS = True
+            with mock.patch.object(training.subprocess, "Popen", side_effect=fake_popen):
+                proc = trainer._spawn(run)
+        finally:
+            training.IS_WINDOWS = prev_is_win
+
+        self.assertEqual(proc.pid, 4242)
+        self.assertEqual(len(seen_flags), 2)
+        self.assertTrue(seen_flags[0] & 0x01000000, "first attempt must set CREATE_BREAKAWAY_FROM_JOB")
+        self.assertFalse(seen_flags[1] & 0x01000000, "fallback retry must clear CREATE_BREAKAWAY_FROM_JOB")
 
 
 class EngineTokenPersistenceAndCliAuthTests(unittest.TestCase):

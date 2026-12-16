@@ -4,6 +4,10 @@
 <dict>
   <key>NSScreenCaptureUsageDescription</key>
   <string>PraisonAI captures your screen only when you explicitly start a Computer Use or screen-sharing session. PraisonAI excludes its own overlay windows from captures.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>PraisonAI uses Accessibility access to inspect on-screen UI elements and perform user-approved clicks, typing, and shortcuts during Computer Use sessions.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>PraisonAI captures system audio only when you explicitly enable audio capture during an active session.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>PraisonAI accesses your microphone only when you enable voice input during an active session.</string>
   <key>NSAppleEventsUsageDescription</key>

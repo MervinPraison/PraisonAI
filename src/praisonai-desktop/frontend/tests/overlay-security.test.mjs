@@ -36,11 +36,18 @@ test('overlay webviews have zero inline scripts, zero inline styles, and zero in
       .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
     assert.doesNotMatch(code, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/,
       `${name} must use textContent/Canvas2D only, never innerHTML`);
+    assert.doesNotMatch(code, /setAttribute\(\s*['"]style['"]/i,
+      `${name} must never set inline style attribute`);
+    assert.doesNotMatch(code, /\.style\./,
+      `${name} must use CSS classes, never inline .style.* mutations`);
   }
 });
 
 test('overlay capability is least-privilege and excludes opener:allow-open-url', () => {
-  assert.deepEqual(OVERLAY_CAP.windows, ['computer-canvas', 'computer-hud', 'computer-confirm']);
+  assert.deepEqual(
+    OVERLAY_CAP.windows,
+    ['computer-canvas', 'computer-canvas-*', 'computer-hud', 'computer-confirm'],
+  );
   for (const perm of [
     'core:default',
     'core:window:allow-set-ignore-cursor-events',
@@ -511,4 +518,550 @@ test('overlay-canvas renders circle, ellipse, and point primitives and mirrors R
   for (const t of texts) {
     assert.equal(t.direction, 'rtl', `expected ctx.direction='rtl' for ${t.text}`);
   }
+});
+
+test('HUD Pause/Resume is localized in all 8 LOCALES, toggles trust state, and controls Privacy/Multi-Display chips', async () => {
+  const emitted = [];
+  const invoked = [];
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: async (cmd, args) => { invoked.push({ cmd, args }); return {}; },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  const capsule = window.document.getElementById('hudCapsule');
+  const statusEl = window.document.getElementById('hudStatus');
+  const pauseBtn = window.document.getElementById('hud-pause');
+  const privacyChip = window.document.getElementById('hud-privacy');
+  const elsewhereBadge = window.document.getElementById('hud-confirm-elsewhere');
+
+  assert.ok(pauseBtn, '#hud-pause button missing');
+  assert.ok(privacyChip, '#hud-privacy chip missing');
+  assert.ok(elsewhereBadge, '#hud-confirm-elsewhere badge missing');
+  assert.ok(privacyChip.classList.contains('is-hidden'), 'Privacy Shield must start hidden');
+  assert.ok(elsewhereBadge.classList.contains('is-hidden'), 'Multi-display badge must start hidden');
+
+  // Verify Pause, Resume, Deny (Esc), and 4 trust states exist in all 8 LOCALES.
+  for (const code of ['en', 'ar', 'he', 'es', 'fr', 'de', 'ja', 'zh']) {
+    const dict = hud.LOCALES[code];
+    assert.ok(dict.pause && dict.pause.trim().length > 0, `${code} missing pause label`);
+    assert.ok(dict.resume && dict.resume.trim().length > 0, `${code} missing resume label`);
+    assert.ok(dict.deny.includes('Esc'), `${code} deny label must include (Esc)`);
+    assert.ok(dict.stateGuide && dict.stateConfirm && dict.stateDrive && dict.statePaused,
+      `${code} missing 4-state trust labels`);
+    hud.setLocale(code);
+    assert.equal(pauseBtn.textContent, dict.pause);
+  }
+  hud.setLocale('en');
+
+  // Verify 4-state trust language transitions + Privacy Shield + Multi-Display badge.
+  hud.updateHud({ trust_state: 'guide', session_sigil: 'A1B2' });
+  assert.equal(hud.getTrustState(), 'guide');
+  assert.ok(capsule.classList.contains('state-guide'));
+  assert.equal(statusEl.textContent, "Observing · won't click");
+
+  hud.updateHud({ trust_state: 'confirm', confirm_elsewhere_display: 2 });
+  assert.equal(hud.getTrustState(), 'confirm');
+  assert.ok(capsule.classList.contains('state-confirm'));
+  assert.equal(statusEl.textContent, 'Waiting for approval');
+  assert.ok(!elsewhereBadge.classList.contains('is-hidden'));
+  assert.ok(elsewhereBadge.textContent.includes('2'));
+
+  hud.updateHud({ trust_state: 'drive', privacy_masked: true });
+  assert.equal(hud.getTrustState(), 'drive');
+  assert.ok(capsule.classList.contains('state-drive'));
+  assert.equal(statusEl.textContent, 'Acting');
+  assert.ok(!privacyChip.classList.contains('is-hidden'));
+  assert.ok(elsewhereBadge.classList.contains('is-hidden'));
+
+  // Clicking #hud-pause pauses and emits computer-hud-pause + invokes computer_hud_pause.
+  pauseBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hud.isPaused(), true);
+  assert.equal(hud.getTrustState(), 'paused');
+  assert.equal(pauseBtn.textContent, 'Resume');
+  assert.equal(pauseBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(statusEl.textContent, 'Paused — you have control');
+  assert.equal(emitted[0].name, 'computer-hud-pause');
+  assert.equal(invoked.some((c) => c.cmd === 'computer_hud_pause'), true);
+
+  // Clicking #hud-pause again resumes and emits computer-hud-resume + invokes computer_hud_resume.
+  pauseBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hud.isPaused(), false);
+  assert.equal(hud.getTrustState(), 'drive');
+  assert.equal(pauseBtn.textContent, 'Pause');
+  assert.equal(pauseBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(emitted[1].name, 'computer-hud-resume');
+  assert.equal(invoked.some((c) => c.cmd === 'computer_hud_resume'), true);
+  dom.window.close();
+});
+
+test('ConfirmPill anti-keyjacking guard blocks bare Enter and Space from approving while Escape denies', async () => {
+  const invoked = [];
+  const emitted = [];
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html?mode=confirm',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: async (cmd, args) => { invoked.push({ cmd, args }); return null; },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  const allowBtn = window.document.getElementById('confirmAllow');
+  const denyBtn = window.document.getElementById('confirmDeny');
+  assert.equal(denyBtn.textContent, 'Deny (Esc)');
+
+  hud.showConfirm({
+    action_id: 'act-keyjack-1',
+    summary: 'Send wire transfer',
+    reason: 'Financial transaction',
+    target_app: 'Safari',
+    session_sigil: 'K9P1',
+    grace_ms: 300,
+    timeout_s: 30,
+  });
+
+  // During 300ms grace window, .is-arming is active.
+  assert.ok(allowBtn.classList.contains('is-arming'), 'Allow button must carry .is-arming during grace');
+  const reasonEl = window.document.getElementById('confirm-reason');
+  assert.equal(reasonEl.textContent, 'Financial transaction');
+  assert.ok(!reasonEl.classList.contains('is-hidden'));
+
+  // Wait past grace window so Allow is armed and focused.
+  await new Promise((r) => setTimeout(r, 340));
+  assert.equal(hud.isArmed(), true);
+  assert.ok(!allowBtn.classList.contains('is-arming'), '.is-arming must clear once armed');
+  allowBtn.focus();
+
+  // Bare Enter and Space on document AND on focused Allow button must NEVER approve.
+  for (const [target, key, code] of [
+    [window.document, 'Enter', 'Enter'],
+    [window.document, ' ', 'Space'],
+    [allowBtn, 'Enter', 'Enter'],
+    [allowBtn, ' ', 'Space'],
+    [allowBtn, 'Spacebar', 'Space'],
+  ]) {
+    const ev = new window.KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true });
+    target.dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, `${key} must be defaultPrevented on ConfirmPill`);
+  }
+
+  await new Promise((r) => setTimeout(r, 15));
+  const respondCalls = invoked.filter((c) => c.cmd === 'computer_confirm_respond');
+  assert.equal(respondCalls.length, 0, 'Enter/Space must NEVER invoke computer_confirm_respond');
+  assert.equal(emitted.length, 0, 'Enter/Space must NEVER emit computer-confirm-decision');
+
+  // Escape denies cleanly.
+  window.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await new Promise((r) => setTimeout(r, 15));
+  const afterEsc = invoked.filter((c) => c.cmd === 'computer_confirm_respond');
+  assert.equal(afterEsc.length, 1);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(afterEsc[0].args)),
+    { actionId: 'act-keyjack-1', approved: false, reason: 'escape_key' },
+  );
+  dom.window.close();
+});
+
+test('ConfirmPill pulls computer_confirm_pending on mount and calls computer_confirm_respond (with emit fallback)', async () => {
+  const invoked = [];
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  // Simulate ConfirmPill window identified via window.name === 'computer-confirm'.
+  window.name = 'computer-confirm';
+  window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async () => {},
+    },
+    core: {
+      invoke: async (cmd, args) => {
+        invoked.push({ cmd, args });
+        if (cmd === 'computer_confirm_pending') {
+          return {
+            action_id: 'act-pending-99',
+            summary: 'Click Confirm Purchase',
+            reason: 'Sensitive action',
+            target_app: 'Chrome',
+            session_sigil: 'PEND',
+            grace_ms: 300,
+            timeout_s: 12,
+          };
+        }
+        return {};
+      },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  await hud.pendingReady;
+
+  assert.equal(invoked[0].cmd, 'computer_confirm_pending');
+  assert.equal(window.document.getElementById('confirmSummary').textContent, 'Click Confirm Purchase');
+  assert.equal(window.document.getElementById('confirm-reason').textContent, 'Sensitive action');
+  // timeout_s: 12 <= 15s -> countdown urgency ramp .is-warn must be set.
+  assert.ok(window.document.getElementById('confirmCountdown').classList.contains('is-warn'));
+
+  // Wait past grace window and click Allow -> calls computer_confirm_respond.
+  await new Promise((r) => setTimeout(r, 340));
+  window.document.getElementById('confirmAllow').click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const respond = invoked.find((c) => c.cmd === 'computer_confirm_respond');
+  assert.ok(respond, 'Allow click must invoke computer_confirm_respond');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(respond.args)),
+    { actionId: 'act-pending-99', approved: true, reason: 'user_allow' },
+  );
+
+  // Also check urgent threshold (<= 5s -> .is-urgent) and graceful fallback when invoke is absent.
+  const emittedFallback = [];
+  const domFallback = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html?mode=confirm',
+    runScripts: 'outside-only',
+  });
+  domFallback.window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async (name, payload) => { emittedFallback.push({ name, payload }); },
+    },
+  };
+  domFallback.window.eval(HUD_JS);
+  const hudFallback = domFallback.window.__PRAISONAI_OVERLAY_HUD__;
+  hudFallback.showConfirm({
+    action_id: 'act-urgent-5',
+    summary: 'Delete folder',
+    target_app: 'Finder',
+    session_sigil: 'URG5',
+    grace_ms: 300,
+    timeout_s: 4,
+  });
+  assert.ok(domFallback.window.document.getElementById('confirmCountdown').classList.contains('is-urgent'));
+  domFallback.window.document.getElementById('confirmDeny').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(emittedFallback.length, 1);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(emittedFallback[0].payload)),
+    { action_id: 'act-urgent-5', decision: 'deny' },
+  );
+
+  dom.window.close();
+  domFallback.window.close();
+});
+
+test('overlay-canvas supports selective clear(annotation_id), per-display filtering, and 4-state perimeter border', () => {
+  const borderStrokes = [];
+  const dom = new JSDOM(CANVAS_HTML, {
+    url: 'http://tauri.localhost/overlay-canvas.html?display_id=2',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  Object.defineProperty(window, 'innerWidth', { value: 1200, configurable: true });
+  Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+
+  const mockCtx = {
+    strokeStyle: '',
+    lineWidth: 0,
+    globalAlpha: 1,
+    setTransform() {},
+    clearRect() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    arcTo() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    strokeRect(x, y, w, h) {
+      borderStrokes.push({
+        x,
+        y,
+        w,
+        h,
+        strokeStyle: mockCtx.strokeStyle,
+        lineWidth: mockCtx.lineWidth,
+        globalAlpha: mockCtx.globalAlpha,
+      });
+    },
+    measureText(t) { return { width: String(t).length * 8 }; },
+    fillText() {},
+  };
+  window.HTMLCanvasElement.prototype.getContext = () => mockCtx;
+  window.requestAnimationFrame = () => 1;
+  window.eval(CANVAS_JS);
+
+  const api = window.__PRAISONAI_OVERLAY_CANVAS__;
+  assert.equal(api.getDisplayId(), '2');
+
+  // Frame for another display (display_id: 1) must be ignored.
+  api.applyAnnotation({ kind: 'box', annotation_id: 'other-disp', display_id: 1, x: 10, y: 10, width: 50, height: 50 });
+  assert.equal(api.getAnnotations().length, 0, 'frame for display 1 must be filtered out on display 2');
+
+  // Frames for display 2 and broadcast frames (no display_id) are accepted.
+  api.applyAnnotation({ kind: 'box', annotation_id: 'keep-1', display_id: '2', x: 10, y: 10, width: 100, height: 100 });
+  api.applyAnnotation({ kind: 'box', annotation_id: 'drop-2', x: 200, y: 200, width: 100, height: 100 });
+  api.applyAnnotation({ kind: 'point', annotation_id: 'keep-3', display_id: 2, x: 500, y: 500 });
+  assert.equal(api.getAnnotations().length, 3);
+
+  // Selective clear removes ONLY 'drop-2', leaving 'keep-1' and 'keep-3' intact.
+  api.clear('drop-2');
+  assert.deepEqual(Array.from(api.getAnnotations(), (a) => a.id), ['keep-1', 'keep-3']);
+
+  // Also test selective clear via applyAnnotation({ kind: 'clear', annotation_id: 'keep-1' }).
+  api.applyAnnotation({ kind: 'clear', annotation_id: 'keep-1' });
+  assert.deepEqual(Array.from(api.getAnnotations(), (a) => a.id), ['keep-3']);
+
+  // Full clear with no ID removes everything.
+  api.clear();
+  assert.equal(api.getAnnotations().length, 0);
+
+  // Idle state draws NO perimeter border.
+  api.renderFrame(100);
+  assert.equal(borderStrokes.length, 0);
+
+  // Active 4 trust states draw 1.5px perimeter borders in their exact colors.
+  const expectedColors = {
+    guide: '#38bdf8',
+    confirm: '#6366f1',
+    drive: '#22c55e',
+    paused: '#f59e0b',
+  };
+  for (const [state, color] of Object.entries(expectedColors)) {
+    borderStrokes.length = 0;
+    api.setTrustState(state);
+    api.renderFrame(200);
+    assert.equal(borderStrokes.length, 1, `expected 1.5px border for ${state}`);
+    assert.equal(borderStrokes[0].strokeStyle, color);
+    assert.equal(borderStrokes[0].lineWidth, 1.5);
+  }
+  dom.window.close();
+});
+
+test('overlay-canvas uses dt-normalized cursor damping, stops idle rAF on convergence, and honors reduced motion', () => {
+  assert.match(CANVAS_JS, /1\s*-\s*Math\.exp\(/, 'overlay-canvas.js must use dt-normalized exponential damping');
+  assert.doesNotMatch(CANVAS_JS, /\*\s*0\.28\b/, 'frame-rate-dependent * 0.28 lerp must be removed');
+
+  let reducedMotion = false;
+  const rafQueue = [];
+  let nextRaf = 1;
+  const dom = new JSDOM(CANVAS_HTML, {
+    url: 'http://tauri.localhost/overlay-canvas.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  Object.defineProperty(window, 'innerWidth', { value: 1000, configurable: true });
+  Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+  window.matchMedia = (query) => ({
+    matches: query.includes('prefers-reduced-motion') ? reducedMotion : false,
+  });
+  window.HTMLCanvasElement.prototype.getContext = () => ({
+    setTransform() {},
+    clearRect() {},
+    save() {},
+    restore() {},
+    translate() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    arcTo() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    measureText(t) { return { width: String(t).length * 8 }; },
+    fillText() {},
+  });
+  window.requestAnimationFrame = (cb) => {
+    const id = nextRaf++;
+    rafQueue.push({ id, cb });
+    return id;
+  };
+  window.eval(CANVAS_JS);
+
+  const api = window.__PRAISONAI_OVERLAY_CANVAS__;
+  // Initially idle: no rAF loop running.
+  assert.equal(api.isLoopRunning(), false);
+
+  // Move cursor from (500, 500) to (900, 500): loop starts and converges at 120Hz (8.33ms steps).
+  api.applyAnnotation({ type: 'cursor', point: { x: 900, y: 500 }, visible: true });
+  assert.equal(api.isLoopRunning(), true);
+
+  let tMs = 1000;
+  let steps = 0;
+  while (rafQueue.length > 0 && steps < 200) {
+    const { cb } = rafQueue.shift();
+    tMs += 1000 / 120;
+    cb(tMs);
+    steps += 1;
+  }
+
+  // Must have converged cleanly and STOPPED scheduling rAF (zero idle GPU burn).
+  assert.ok(steps > 2 && steps < 120, `expected smooth convergence within <120 120Hz frames, got ${steps}`);
+  assert.equal(api.isLoopRunning(), false, 'idle rAF must stop once cursor converges and annotations are empty');
+  assert.equal(rafQueue.length, 0);
+  assert.equal(api.getCursor().x, 900);
+
+  // Next cursor event restarts rAF cleanly.
+  api.applyAnnotation({ type: 'cursor', point: { x: 100, y: 100 }, visible: true });
+  assert.equal(api.isLoopRunning(), true);
+
+  // Under prefers-reduced-motion: reduce, cursor snaps immediately and stops rAF after 1 paint.
+  reducedMotion = true;
+  rafQueue.length = 0;
+  api.applyAnnotation({ type: 'cursor', point: { x: 250, y: 750 }, visible: true });
+  assert.equal(api.getCursor().x, 250);
+  assert.equal(api.getCursor().y, 750);
+  api.renderFrame(tMs + 16);
+  assert.equal(api.isLoopRunning(), false);
+  dom.window.close();
+});
+
+test('overlay.css includes prefers-reduced-motion, prefers-contrast: more, forced-colors: active, light theme, and 2-line clamp', () => {
+  assert.match(OVERLAY_CSS, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
+  assert.match(OVERLAY_CSS, /@media\s*\(\s*prefers-contrast\s*:\s*more\s*\)/);
+  assert.match(OVERLAY_CSS, /@media\s*\(\s*forced-colors\s*:\s*active\s*\)/);
+  assert.match(OVERLAY_CSS, /@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)/);
+  assert.match(OVERLAY_CSS, /-webkit-line-clamp\s*:\s*2/);
+  assert.match(OVERLAY_CSS, /:focus-visible/);
+  assert.match(OVERLAY_CSS, /\.btn-allow\.is-arming/);
+});
+
+test('HUD Pause/Resume awaits invoke, disables button while in flight, and keeps prior label intact on rejection', async () => {
+  const emitted = [];
+  const listeners = {};
+  let resolveInvoke = null;
+  let rejectInvoke = null;
+  const invokeCalls = [];
+
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async (name, cb) => {
+        (listeners[name] ||= []).push(cb);
+        return () => {};
+      },
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: (cmd) => {
+        invokeCalls.push(cmd);
+        return new Promise((res, rej) => {
+          resolveInvoke = res;
+          rejectInvoke = rej;
+        });
+      },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  const capsule = window.document.getElementById('hudCapsule');
+  const statusEl = window.document.getElementById('hudStatus');
+  const pauseBtn = window.document.getElementById('hud-pause');
+  const privacyChip = window.document.getElementById('hud-privacy');
+
+  hud.updateHud({ trust_state: 'drive' });
+  assert.equal(hud.isPaused(), false);
+  assert.equal(pauseBtn.textContent, 'Pause');
+
+  // 1. Click Pause: must disable button and NOT flip label while invoke is pending.
+  pauseBtn.click();
+  assert.equal(invokeCalls.length, 1);
+  assert.equal(invokeCalls[0], 'computer_hud_pause');
+  assert.equal(pauseBtn.disabled, true);
+  assert.equal(pauseBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(hud.isPaused(), false, 'must not flip paused state before invoke resolves');
+  assert.equal(pauseBtn.textContent, 'Pause', 'label must stay Pause while in flight');
+  assert.equal(emitted.length, 0);
+
+  // Double-click while in flight is ignored.
+  pauseBtn.click();
+  assert.equal(invokeCalls.length, 1);
+
+  // 2. Reject invoke: prior label & trust state remain intact, inline error surfaced safely.
+  rejectInvoke(new Error('<b>engine down</b>'));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pauseBtn.disabled, false);
+  assert.equal(pauseBtn.getAttribute('aria-busy'), null);
+  assert.equal(hud.isPaused(), false);
+  assert.equal(hud.getTrustState(), 'drive');
+  assert.equal(pauseBtn.textContent, 'Pause');
+  assert.equal(pauseBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(emitted.length, 0, 'must not emit pause event when invoke rejects');
+  assert.ok(statusEl.classList.contains('is-error'));
+  assert.ok(capsule.classList.contains('has-error'));
+  assert.ok(statusEl.textContent.includes('engine down'));
+  assert.equal(statusEl.querySelectorAll('*').length, 0, 'error must render via textContent only');
+
+  // 3. Resolve invoke with { ok: true }: now flips to Paused / Resume and clears error class.
+  pauseBtn.click();
+  assert.equal(invokeCalls.length, 2);
+  resolveInvoke({ ok: true, paused: true, state: 'paused' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pauseBtn.disabled, false);
+  assert.equal(hud.isPaused(), true);
+  assert.equal(hud.getTrustState(), 'paused');
+  assert.equal(pauseBtn.textContent, 'Resume');
+  assert.equal(pauseBtn.getAttribute('aria-pressed'), 'true');
+  assert.ok(!statusEl.classList.contains('is-error'));
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].name, 'computer-hud-pause');
+
+  // 4. Resume returning { ok: false, error } must keep Resume label intact and show error.
+  pauseBtn.click();
+  assert.equal(invokeCalls[2], 'computer_hud_resume');
+  resolveInvoke({ ok: false, error: 'session locked' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hud.isPaused(), true);
+  assert.equal(pauseBtn.textContent, 'Resume');
+  assert.ok(statusEl.textContent.includes('session locked'));
+
+  // 5. computer-hud-state event updates HUD trust state, message, and privacy shield immediately.
+  assert.ok(listeners['computer-hud-state']?.length >= 1);
+  listeners['computer-hud-state'][0]({
+    payload: {
+      state: 'drive',
+      message: 'Clicking Save',
+      privacy_masked: true,
+    },
+  });
+  assert.equal(hud.getTrustState(), 'drive');
+  assert.equal(hud.isPaused(), false);
+  assert.equal(statusEl.textContent, 'Clicking Save');
+  assert.ok(!statusEl.classList.contains('is-error'));
+  assert.ok(!privacyChip.classList.contains('is-hidden'));
+
+  dom.window.close();
 });

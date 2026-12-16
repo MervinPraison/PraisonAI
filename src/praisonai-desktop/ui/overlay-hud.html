@@ -8,10 +8,13 @@
 </head>
 <body>
   <main class="hud-root">
-    <section id="hudCapsule" class="hud-capsule" aria-live="polite">
-      <span id="hudDot" class="hud-dot" aria-hidden="true"></span>
-      <span id="hudStatus" class="hud-status">Computer Use active</span>
+    <section id="hudCapsule" class="hud-capsule state-guide" data-trust-state="guide" aria-live="polite">
+      <span id="hudDot" class="hud-dot state-guide" aria-hidden="true"></span>
+      <span id="hudStatus" class="hud-status">Observing · won't click</span>
+      <span id="hud-privacy" class="hud-chip hud-privacy is-hidden" role="status">Privacy Shield</span>
+      <span id="hud-confirm-elsewhere" class="hud-chip hud-confirm-elsewhere is-hidden" role="status"></span>
       <span id="hudSigil" class="sigil-badge">----</span>
+      <button id="hud-pause" type="button" class="hud-pause" aria-pressed="false">Pause</button>
       <button id="hudStop" type="button" class="hud-stop">Stop</button>
     </section>
 
@@ -23,7 +26,10 @@
           <span id="confirmSigil" class="sigil-badge">----</span>
         </div>
       </div>
-      <div id="confirmSummary" class="confirm-summary">Pending action</div>
+      <div id="confirmSummary" class="confirm-summary" data-testid="confirm-summary">Pending action</div>
+      <div class="confirm-meta">
+        <span id="confirm-reason" class="confirm-reason is-hidden">Sensitive action</span>
+      </div>
       <div class="confirm-actions">
         <div id="confirmCountdown" class="confirm-countdown" aria-live="off">
           <svg class="countdown-ring" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
@@ -32,7 +38,7 @@
           </svg>
           <span id="confirmCountdownText" class="countdown-text">60s</span>
         </div>
-        <button id="confirmDeny" type="button" class="btn btn-deny">Deny</button>
+        <button id="confirmDeny" type="button" class="btn btn-deny">Deny (Esc)</button>
         <button id="confirmAllow" type="button" class="btn btn-allow" disabled>Allow</button>
       </div>
     </section>

@@ -1,16 +1,15 @@
 /**
- * The release pipeline has three moving parts that must agree, and none of
+ * The release pipeline has four moving parts that must agree, and none of
  * them fails loudly when they do not:
  *
- *   - the workflow matrix, which decides what gets built
- *   - tauri.conf.json's bundle targets, which decide what the bundler will
- *     actually emit -- given a target it does not know, it writes nothing and
- *     still exits zero
- *   - INSTALL.md, which tells people the filename to download
+ *   - the workflow jobs & matrix, which decide what gets built and verified
+ *   - tauri.conf.json's bundle targets, hooks, and signing defaults
+ *   - macOS Info.plist + Windows NSIS hook files
+ *   - INSTALL.md, which tells people the exact filenames to download
  *
- * A release that quietly ships three platforms instead of four is worse than
- * one that fails, because nobody notices. These are cheap string checks, but
- * each one stands for a way a release has already gone out empty.
+ * A release that quietly ships four assets instead of five is worse than
+ * one that fails, because nobody notices. Each check below locks in a real
+ * regression guard for Stage 2D and earlier release incidents.
  */
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -22,18 +21,66 @@ const workflow = readFileSync(new URL('.github/workflows/desktop-release.yml', r
 const ci = readFileSync(new URL('.github/workflows/desktop.yml', root), 'utf8');
 const config = JSON.parse(
   readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.conf.json', root), 'utf8'));
+const infoPlist = readFileSync(
+  new URL('src/praisonai-desktop/src-tauri/Info.plist', root), 'utf8');
+const nsisHooks = readFileSync(
+  new URL('src/praisonai-desktop/src-tauri/nsis/hooks.nsh', root), 'utf8');
 const install = readFileSync(new URL('src/praisonai-desktop/INSTALL.md', root), 'utf8');
 const ui = readFileSync(new URL('src/praisonai-desktop/ui/index.html', root), 'utf8');
 
-test('the release tag becomes the desktop product version before bundling', () => {
-  const runnable = workflow
+function stripComments(text) {
+  return text
     .split('\n')
     .filter((line) => !/^\s*#/.test(line))
     .join('\n');
+}
+
+/**
+ * All primary release deliverables across `build` (macOS + Windows matrix)
+ * and `build-linux` (Debian 12 container emitting .deb and .rpm).
+ */
+function deliverables() {
+  const found = [];
+  for (const block of workflow.split(/-\s+runner:/).slice(1)) {
+    const bundles = /bundles:\s*(\S+)/.exec(block);
+    const asset = /asset:\s*(\S+)/.exec(block);
+    const ext = /ext:\s*(\S+)/.exec(block);
+    if (bundles && asset && ext) {
+      found.push({
+        bundles: bundles[1].split(','),
+        asset: asset[1],
+        ext: ext[1],
+        filename: `${asset[1]}.${ext[1]}`,
+      });
+    }
+  }
+  const linuxBundles = /--target x86_64-unknown-linux-gnu --bundles ([\w,]+)/.exec(workflow);
+  if (linuxBundles) {
+    for (const b of linuxBundles[1].split(',')) {
+      found.push({
+        bundles: [b],
+        asset: 'linux-x64',
+        ext: b,
+        filename: `linux-x64.${b}`,
+      });
+    }
+  }
+  return found;
+}
+
+test('the release tag becomes the desktop product version before bundling', () => {
+  const runnable = stripComments(workflow);
   const sync = runnable.indexOf('node src/praisonai-desktop/tools/set-release-version.mjs');
   const build = runnable.indexOf('cargo tauri build');
   assert.notEqual(sync, -1, 'the release never writes its tag into tauri.conf.json');
   assert.ok(sync < build, 'the desktop version is updated after the bundle is built');
+
+  const linuxSection = runnable.slice(runnable.indexOf('build-linux:'));
+  const linuxSync = linuxSection.indexOf('node src/praisonai-desktop/tools/set-release-version.mjs');
+  const linuxBuild = linuxSection.indexOf('cargo tauri build');
+  assert.notEqual(linuxSync, -1, 'build-linux never writes its tag into tauri.conf.json');
+  assert.ok(linuxSync < linuxBuild, 'build-linux updates version after building');
+
   assert.equal(releaseVersion('v4.7.3'), '4.7.3');
   assert.equal(releaseVersion('4.8.0-rc.1'), '4.8.0-rc.1');
   assert.throws(() => releaseVersion('latest'), /not a semantic version/);
@@ -63,13 +110,6 @@ test('the Windows release fails if its embedded version drifts', () => {
   assert.match(gate, /FileVersion/, 'the release does not verify FileVersion');
   assert.match(gate, /\$version\.ProductVersion\s+-ne\s+\$expected/,
                'ProductVersion is not compared with the release version');
-  // FileVersion is compared by component, not as a string.
-  //
-  // This assertion used to require `$version.FileVersion -ne $numeric`, where
-  // $numeric was the tag plus a literal ".0" -- so it pinned the very bug that
-  // blocked the v4.7.4 Windows build: a binary correctly stamped 4.7.4 was
-  // rejected for not reading "4.7.4.0". A test that requires the broken
-  // comparison stops anyone fixing it, which is worse than no test.
   assert.match(gate, /\[version\]\$version\.FileVersion|\$got\s*=\s*\[version\]/,
                'FileVersion is not parsed as a version before comparison');
   assert.ok(!/\+\s*'\.0'/.test(gate),
@@ -78,111 +118,111 @@ test('the Windows release fails if its embedded version drifts', () => {
   assert.ok(start < workflow.indexOf('gh release upload'), 'the binary is checked after upload');
 });
 
-/** The matrix legs, as (bundles, asset, ext) triples. */
-function legs() {
-  const found = [];
-  const re = /-\s*runner:[\s\S]*?asset:\s*([\w-]+)/g;
-  for (const block of workflow.split(/-\s+runner:/).slice(1)) {
-    const bundles = /bundles:\s*(\S+)/.exec(block);
-    const asset = /asset:\s*(\S+)/.exec(block);
-    const ext = /ext:\s*(\S+)/.exec(block);
-    if (bundles && asset && ext) {
-      found.push({ bundles: bundles[1], asset: asset[1], ext: ext[1] });
-    }
-  }
-  void re;
-  return found;
-}
-
-test('every platform anyone can run this on is built', () => {
-  const assets = legs().map((l) => l.asset);
-  for (const required of ['macos-apple-silicon', 'macos-intel', 'windows-x64-setup', 'linux-x64']) {
-    assert.ok(assets.includes(required), `the release does not build ${required}: ${assets}`);
+test('every primary platform asset anyone can run this on is built', () => {
+  const filenames = deliverables().map((d) => d.filename);
+  for (const required of [
+    'macos-apple-silicon.dmg',
+    'macos-intel.dmg',
+    'windows-x64-setup.exe',
+    'linux-x64.deb',
+    'linux-x64.rpm',
+  ]) {
+    assert.ok(filenames.includes(required), `the release does not build ${required}: ${filenames}`);
   }
 });
 
 test('every bundle the workflow asks for is one the config declares', () => {
-  // The bundler exits zero after writing nothing when handed a target it does
-  // not know, so this mismatch produces a green build with no artifacts.
   const declared = config.bundle.targets;
-  for (const { bundles, asset } of legs()) {
-    for (const bundle of bundles.split(',')) {
+  for (const { bundles, filename } of deliverables()) {
+    for (const bundle of bundles) {
       assert.ok(declared.includes(bundle),
-                `${asset} builds "${bundle}", which tauri.conf.json does not list: ${declared}`);
+                `${filename} builds "${bundle}", which tauri.conf.json does not list: ${declared}`);
     }
   }
 });
 
-test('the config still declares the macOS targets it always had', () => {
-  for (const bundle of ['app', 'dmg']) {
+test('the config declares all required desktop bundle targets including macOS and rpm', () => {
+  for (const bundle of ['app', 'dmg', 'nsis', 'deb', 'rpm']) {
     assert.ok(config.bundle.targets.includes(bundle), `lost the ${bundle} target`);
   }
+  assert.ok(Array.isArray(config.bundle.linux?.rpm?.depends) &&
+            config.bundle.linux.rpm.depends.length > 0,
+            'tauri.conf.json must declare bundle.linux.rpm.depends');
 });
 
 test('an icon exists for every platform that needs a distinct format', () => {
   const icons = config.bundle.icon.join(' ');
-  // Windows is the one that fails hardest: tauri-build does not warn about a
-  // missing .ico, it refuses to compile at all.
   assert.match(icons, /\.ico/, 'no Windows icon; the Windows build cannot compile');
   assert.match(icons, /\.icns/, 'no macOS icon');
   assert.match(icons, /\.png/, 'no PNG set; Linux installs those into hicolor');
 });
 
-test('the install instructions name the filenames the workflow produces', () => {
-  for (const { asset, ext } of legs()) {
-    assert.ok(install.includes(`${asset}.${ext}`),
-              `INSTALL.md never mentions ${asset}.${ext}, so nobody knows to download it`);
+test('the install instructions name every primary filename the workflow produces', () => {
+  for (const { filename } of deliverables()) {
+    assert.ok(install.includes(filename),
+              `INSTALL.md never mentions ${filename}, so nobody knows to download it`);
   }
 });
 
-test('the completeness check covers exactly what the matrix builds', () => {
-  // The verify job is the backstop for a silently-missing platform; if it
-  // checks a different list than the matrix builds, it is theatre.
+test('the completeness check covers exactly what the workflow builds', () => {
   const checked = /for want in ([^\n;]+); do/.exec(workflow);
   assert.ok(checked, 'the release no longer verifies that assets were attached');
   const names = checked[1].trim().split(/\s+/);
-  assert.deepEqual(names.sort(), legs().map((l) => l.asset).sort());
+  assert.deepEqual(names.sort(), deliverables().map((d) => d.filename).sort());
 });
 
 test('a build that produces no bundle fails instead of uploading nothing', () => {
-  // The original failure this pipeline exists for was a release with zero
-  // assets. Exiting zero on an empty bundle directory recreates it exactly.
-  //
-  // Scoped to the naming step rather than grepping the whole file: `exit 1`
-  // appears in the verify job too, so a file-wide search passed even with this
-  // step's guard removed.
   const start = workflow.indexOf('Name the artifact for the platform');
   assert.notEqual(start, -1, 'the artifact-naming step is gone');
   const step = workflow.slice(start, workflow.indexOf('Attach it to the release'));
   assert.match(step, /if \[ -z "\$found" \]/, 'nothing checks whether a bundle was produced');
   assert.match(step, /exit 1/, 'an empty bundle directory does not fail the job');
+
+  const linuxStart = workflow.indexOf('Name the Linux artifacts');
+  assert.notEqual(linuxStart, -1, 'the Linux artifact-naming step is gone');
+  const linuxStep = workflow.slice(linuxStart, workflow.indexOf('Attach Linux artifacts to the release'));
+  assert.match(linuxStep, /if \[ -z "\$found" \]/, 'Linux naming does not check whether a bundle was produced');
+  assert.match(linuxStep, /exit 1/, 'an empty Linux bundle directory does not fail the job');
 });
 
-test('the Linux leg installs the webkit and tray libraries the app links against', () => {
-  const linux = workflow.slice(workflow.indexOf('Install the Linux build dependencies'));
-  for (const pkg of ['libwebkit2gtk-4.1-dev', 'libappindicator3-dev', 'librsvg2-dev']) {
-    assert.ok(linux.includes(pkg), `Linux build is missing ${pkg}`);
+test('both Linux CI and Linux release install webkit, ayatana tray, and ALSA audio libraries', () => {
+  const runnableRelease = stripComments(workflow);
+  const linuxRelease = runnableRelease.slice(
+    runnableRelease.indexOf('build-linux:'),
+    runnableRelease.indexOf('verify:'),
+  );
+  for (const pkg of [
+    'libwebkit2gtk-4.1-dev',
+    'libayatana-appindicator3-dev',
+    'libasound2-dev',
+    'pkg-config',
+    'librsvg2-dev',
+    'rpm',
+  ]) {
+    assert.ok(linuxRelease.includes(pkg), `Linux release build is missing ${pkg}`);
   }
-  assert.ok(!linux.includes('libayatana-appindicator3-dev'),
-            'mixing ayatana and libappindicator changes the .deb\'s generated Depends');
+  assert.doesNotMatch(linuxRelease, /\bsudo\s+apt-get\b/,
+                      'debian:12 container runs as root and must not invoke sudo apt-get');
+
+  const runnableCi = stripComments(ci);
+  const linuxCi = runnableCi.slice(runnableCi.indexOf('Install the Linux build dependencies'));
+  for (const pkg of [
+    'libwebkit2gtk-4.1-dev',
+    'libayatana-appindicator3-dev',
+    'libasound2-dev',
+    'pkg-config',
+    'librsvg2-dev',
+  ]) {
+    assert.ok(linuxCi.includes(pkg), `desktop.yml shell job is missing ${pkg}`);
+  }
 });
 
 test('no build runs on a retired or deprecating runner image', () => {
-  // This has bitten twice. macos-13 was retired on 2026-12-04, so the Intel
-  // leg would never have scheduled and the completeness check below would have
-  // failed every release, forever, correctly. macos-14 then entered its own
-  // deprecation, with brownouts that fail jobs before the final date -- and it
-  // was the only Apple-silicon leg, so losing it means no arm64 DMG at all.
-  //
-  // A list of names, not a date check: the point is to fail here, next to the
-  // reason, rather than at midnight on release day.
   const RETIRED = ['macos-11', 'macos-12', 'macos-13', 'macos-14',
-                   'ubuntu-18.04', 'ubuntu-20.04', 'windows-2019'];
-  for (const file of [workflow, ci]) {
+                   'ubuntu-18.04', 'ubuntu-20.04', 'ubuntu-22.04', 'windows-2019'];
+  for (const file of [stripComments(workflow), stripComments(ci)]) {
     for (const image of RETIRED) {
-      // Word boundary: macos-15-intel must not match macos-15, and macos-13
-      // must not match macos-13-large.
-      const used = new RegExp(`(?:runner|os):\\s*\\[?[^\\n]*\\b${image}\\b`);
+      const used = new RegExp(`(?:runner|runs-on|os):\\s*\\[?[^\\n]*\\b${image}\\b`);
       assert.ok(!used.test(file),
                 `${image} is retired or deprecating; jobs on it fail or never schedule`);
     }
@@ -190,30 +230,23 @@ test('no build runs on a retired or deprecating runner image', () => {
 });
 
 test('every platform the app ships on is still built', () => {
-  // Bumping a runner must not quietly drop a leg.
-  assert.match(workflow, /runner:\s*macos-15\b/, 'no Apple-silicon build');
-  assert.match(workflow, /runner:\s*macos-15-intel\b/, 'no Intel Mac build');
-  assert.match(workflow, /runner:\s*windows-latest\b/, 'no Windows build');
-  assert.match(workflow, /runner:\s*ubuntu-22\.04\b/, 'no Linux build');
+  const runnable = stripComments(workflow);
+  assert.match(runnable, /runner:\s*macos-15\b/, 'no Apple-silicon build');
+  assert.match(runnable, /runner:\s*macos-15-intel\b/, 'no Intel Mac build');
+  assert.match(runnable, /runner:\s*windows-latest\b/, 'no Windows build');
+  assert.match(runnable, /runs-on:\s*ubuntu-latest\b[\s\S]*?container:\s*debian:12\b/,
+               'no Debian 12 containerized Linux build');
 });
 
-test('the Linux build host is old enough for the glibc floor it promises', () => {
-  // glibc is forward-compatible only: the build host decides the oldest
-  // distribution the .deb can start on, and no runtime flag can widen it.
-  assert.match(workflow, /runner:\s*ubuntu-22\.04/,
-               'building Linux on a newer image silently drops older distributions');
-  assert.ok(install.includes('22.04'), 'INSTALL.md does not say which distributions are supported');
+test('the Linux build container enforces the Debian 12 (glibc 2.36) floor', () => {
+  const runnable = stripComments(workflow);
+  assert.match(runnable, /container:\s*debian:12\b/,
+               'Linux release must build inside debian:12 to guarantee glibc 2.36 floor');
+  assert.ok(install.includes('Debian 12') && install.includes('2.36'),
+            'INSTALL.md must document the Debian 12 / glibc 2.36 compatibility floor');
 });
 
 test('the macOS window overlay repeats the base window faithfully', () => {
-  // tauri.macos.conf.json has to restate the whole window object, because
-  // Tauri merges with RFC 7386 and that replaces arrays wholesale rather than
-  // merging their elements. An overlay carrying only the two macOS keys
-  // deleted title, width, height and both minimums, and the app became an
-  // 800x600 "Tauri App" that could be dragged down to nothing.
-  //
-  // Restating it means it can now drift instead. Nothing else would notice,
-  // because the result is a window that is merely the wrong size.
   const overlay = JSON.parse(
     readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.macos.conf.json', root), 'utf8'));
   const base = config.app.windows[0];
@@ -222,53 +255,24 @@ test('the macOS window overlay repeats the base window faithfully', () => {
     assert.deepEqual(mac[key], base[key],
                      `tauri.macos.conf.json disagrees about "${key}"`);
   }
-  // And the two keys that are the whole reason the overlay exists.
   assert.equal(mac.titleBarStyle, 'Overlay');
   assert.equal(mac.hiddenTitle, true);
 });
 
-test('the macOS bundle is configured to be signed', () => {
-  // Without an identity Tauri never runs codesign on the bundle, and the only
-  // signature left is the one rustc's linker applies to the bare executable.
-  // That signature's CodeDirectory declares a resource seal the unsigned
-  // bundle does not have, so macOS calls the app "damaged and can't be
-  // opened" -- not "unidentified developer" -- and right-click -> Open cannot
-  // bypass it. v4.7.2 shipped exactly that.
-  //
-  // "-" is the ad-hoc identity. It is not a Developer ID and does not make the
-  // app trusted; it makes the signature *valid*, which is the difference
-  // between "damaged" and a warning the user can click past.
+test('the macOS bundle is configured to be signed with ad-hoc fallback "-"', () => {
   const mac = config.bundle.macOS;
   assert.ok(mac, 'no macOS bundle config at all');
-  // Pinned to "-", not merely truthy: any other value is either a Developer ID
-  // we do not have (the build has no keychain to satisfy it, so codesign
-  // fails) or a typo Tauri passes straight to codesign. Only "-" is the ad-hoc
-  // identity that turns the shipped "damaged" bundle into a valid signature.
   assert.equal(mac.signingIdentity, '-',
-               'the macOS bundle must use the ad-hoc signing identity "-"');
+               'the macOS bundle must keep the ad-hoc signing identity "-" for local/unsigned builds');
 });
 
 test('the release build verifies the signature before uploading', () => {
-  // The config alone is not enough -- if Tauri ever stops honouring it, the
-  // build must fail rather than attach another unopenable DMG.
-  //
-  // Comments are stripped first. The first version of this matched the phrase
-  // "codesign --verify" inside the comment that explains the gate, so deleting
-  // the actual command changed nothing and the test still passed.
-  const runnable = workflow
-    .split('\n')
-    .filter((line) => !/^\s*#/.test(line))
-    .join('\n');
+  const runnable = stripComments(workflow);
   assert.match(runnable, /codesign\s+--verify\s+--deep\s+--strict/,
                'nothing checks the signature before the bundle is attached');
   assert.ok(runnable.indexOf('codesign --verify') < runnable.indexOf('gh release upload'),
             'the signature is verified after upload, which is too late');
 
-  // The gate is worthless if it never runs. Its step is the only place the
-  // codesign command lives, so pin that step to macOS: flipping the `if` to
-  // skip macOS -- or dropping the condition so it runs on Linux where codesign
-  // does not exist and the step is silently skipped -- would otherwise still
-  // pass every assertion above.
   const stepStart = runnable.lastIndexOf('- name:',
                                          runnable.indexOf('codesign --verify'));
   const nextStep = runnable.indexOf('\n      - name:', stepStart + 1);
@@ -278,32 +282,81 @@ test('the release build verifies the signature before uploading', () => {
 });
 
 test('the signature gate reads the DMG, not the app beside it', () => {
-  // Tauri deletes the app bundle once the DMG is built -- the build log says
-  // so: "Cleaning .../bundle/macos/PraisonAI.app". A gate that looked for the
-  // .app therefore found nothing and failed every macOS leg of v4.7.3, which
-  // is why that release shipped with no Mac downloads at all.
-  //
-  // Reading the DMG is also the better check: it is the artifact people
-  // download, and the one that was broken.
-  const runnable = workflow
-    .split('\n')
-    .filter((line) => !/^\s*#/.test(line))
-    .join('\n');
+  const runnable = stripComments(workflow);
   const gate = runnable.slice(runnable.indexOf('must carry a valid signature'),
-                              runnable.indexOf('Name the artifact'));
+                              runnable.indexOf('Notarize, staple, and sign'));
   assert.ok(gate, 'the signature gate is gone');
   assert.match(gate, /hdiutil attach/, 'the gate does not open the DMG');
   assert.match(gate, /-name '\*\.dmg'/, 'the gate does not look for a .dmg');
   assert.ok(!/-name '\*\.app' -print -quit"?\s*\)?\s*$/m.test(
               gate.split('hdiutil attach')[0]),
-            'the gate looks for a .app before mounting; Tauri has deleted it by then');
+            'the gate looks for a .app before mounting');
   assert.match(gate, /hdiutil detach/, 'the gate never unmounts the DMG');
 });
 
+test('macOS notarization staples before repacking and signing the updater archive', () => {
+  const runnable = stripComments(workflow);
+  const start = runnable.indexOf('Notarize, staple, and sign post-staple macOS updater archive');
+  const end = runnable.indexOf('Clean up ephemeral macOS keychain', start);
+  const step = runnable.slice(start, end);
+  assert.ok(start !== -1 && end > start, 'post-staple notarization step is missing');
+
+  const notary = step.indexOf('xcrun notarytool submit');
+  const staple = step.indexOf('xcrun stapler staple');
+  const assess = step.indexOf('spctl --assess');
+  const repack = step.indexOf('.app.tar.gz');
+  const signer = step.indexOf('cargo tauri signer sign');
+
+  assert.notEqual(notary, -1, 'missing xcrun notarytool submit');
+  assert.notEqual(staple, -1, 'missing xcrun stapler staple');
+  assert.notEqual(assess, -1, 'missing spctl --assess');
+  assert.notEqual(repack, -1, 'missing post-staple .app.tar.gz repack');
+  assert.notEqual(signer, -1, 'missing cargo tauri signer sign');
+  assert.ok(notary < staple, 'stapling must run after notarytool submit --wait');
+  assert.ok(staple < repack, 'updater .app.tar.gz must be repacked AFTER xcrun stapler staple');
+  assert.ok(repack < signer, 'tauri signer sign must run on the post-staple .app.tar.gz');
+});
+
+test('Windows NSIS clean uninstall hook is wired and silent-safe', () => {
+  assert.equal(config.bundle.windows?.nsis?.installerHooks, 'nsis/hooks.nsh',
+               'tauri.conf.json must wire bundle.windows.nsis.installerHooks');
+  assert.match(nsisHooks, /!macro\s+NSIS_HOOK_POSTUNINSTALL/, 'missing NSIS_HOOK_POSTUNINSTALL macro');
+  assert.match(nsisHooks, /\bIfSilent\b/, 'uninstall hook must skip prompts in silent (/S) mode');
+  assert.match(nsisHooks, /MessageBox\s+MB_YESNO\|MB_ICONQUESTION/, 'missing optional MessageBox prompt');
+  assert.match(nsisHooks, /\$APPDATA\\PraisonAI/, 'uninstall hook must target $APPDATA\\PraisonAI');
+});
+
+test('macOS Info.plist carries all five required usage descriptions', () => {
+  for (const key of [
+    'NSScreenCaptureUsageDescription',
+    'NSAccessibilityUsageDescription',
+    'NSAudioCaptureUsageDescription',
+    'NSMicrophoneUsageDescription',
+    'NSAppleEventsUsageDescription',
+  ]) {
+    assert.ok(infoPlist.includes(`<key>${key}</key>`), `Info.plist missing ${key}`);
+  }
+});
+
+test('release workflow enforces channel input, binary size gate, Azure signing, atomic latest.json, and taps', () => {
+  const runnable = stripComments(workflow);
+  assert.match(runnable, /channel:\s*[\s\S]*?options:\s*[\s\S]*?- stable[\s\S]*?- beta[\s\S]*?- canary/,
+               'workflow_dispatch must offer stable/beta/canary channel choice');
+  assert.match(runnable, /limit=7864320/, 'missing 7.5 MB stripped binary size gate');
+  assert.match(runnable, /trusted-signing-cli/, 'missing conditional Azure Artifact Signing step');
+  assert.match(runnable, /latest\.json\.tmp[\s\S]*?renameSync\(tmp,\s*out\)/,
+               'verify must write latest.json atomically');
+  assert.match(runnable, /homebrew-cask:\s*[\s\S]*?needs:\s*verify/,
+               'missing conditional post-verify homebrew-cask job');
+  assert.match(runnable, /winget:\s*[\s\S]*?needs:\s*verify/,
+               'missing conditional post-verify winget job');
+  assert.ok(install.includes('Smart App Control'),
+            'INSTALL.md must document Windows 11 Smart App Control status');
+  assert.ok(install.includes('AppImage') && install.includes('Wayland'),
+            'INSTALL.md must document opt-in AppImage and GNOME Wayland Tier-2 notes');
+});
+
 test('the macOS overlay does not drop the bundle configuration', () => {
-  // Tauri merges the overlay with RFC 7386, which replaces rather than merges.
-  // An overlay that grew a "bundle" key would silently discard the signing
-  // identity along with everything else under it.
   const overlay = JSON.parse(
     readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.macos.conf.json', root), 'utf8'));
   if (overlay.bundle) {
@@ -313,14 +366,7 @@ test('the macOS overlay does not drop the bundle configuration', () => {
 });
 
 test('the Windows version gate compares components, not the literal string', () => {
-  // It appended ".0" and compared literally, so a binary correctly stamped
-  // 4.7.4 was rejected against "4.7.4.0" and the v4.7.4 release shipped with
-  // no Windows installer -- the one platform it was cut to fix. The stamping
-  // was right; the check was not.
-  const runnable = workflow
-    .split('\n')
-    .filter((line) => !/^\s*#/.test(line))
-    .join('\n');
+  const runnable = stripComments(workflow);
   const gate = runnable.slice(runnable.indexOf('must carry the release version'),
                               runnable.indexOf('must carry a valid signature'));
   assert.ok(gate, 'the Windows version gate is gone');
@@ -328,8 +374,66 @@ test('the Windows version gate compares components, not the literal string', () 
             'the gate still appends ".0" and compares the string literally');
   assert.match(gate, /\$got\.Major|\[version\]/,
                'the gate does not compare version components');
-  // The half that was always right must stay: a binary stamped 0.1.0 is the
-  // bug this gate exists for.
   assert.match(gate, /ProductVersion/,
                'the gate no longer checks ProductVersion');
+});
+
+test('build-linux sets defaults.run.shell to bash for the Debian 12 container', () => {
+  const runnable = stripComments(workflow);
+  const linuxJob = runnable.slice(
+    runnable.indexOf('build-linux:'),
+    runnable.indexOf('verify:'),
+  );
+  const header = linuxJob.slice(0, linuxJob.indexOf('steps:'));
+  assert.match(
+    header,
+    /defaults:\s*\n\s+run:\s*\n\s+shell:\s*bash\b/,
+    'build-linux must set defaults.run.shell: bash so Debian 12 does not run pipefail/arrays under dash',
+  );
+});
+
+test('Windows signing runs via Tauri signCommand before NSIS packing and verifies both binaries', () => {
+  const runnable = stripComments(workflow);
+  const buildJob = runnable.slice(
+    runnable.indexOf('jobs:'),
+    runnable.indexOf('build-linux:'),
+  );
+
+  const configStep = buildJob.indexOf('Configure Windows Azure Artifact Signing');
+  const buildStep = buildJob.indexOf('Build the bundle');
+  const verifyStep = buildJob.indexOf('Verify Windows Authenticode signatures');
+  const uploadStep = buildJob.indexOf('Attach it to the release');
+
+  assert.notEqual(configStep, -1, 'missing pre-build Windows signing configuration step');
+  assert.notEqual(buildStep, -1, 'missing Build the bundle step');
+  assert.notEqual(verifyStep, -1, 'missing post-build Windows Authenticode verification step');
+  assert.ok(configStep < buildStep, 'Windows signing must be configured before cargo tauri build');
+  assert.ok(buildStep < verifyStep, 'Windows Authenticode verification must run after build');
+  assert.ok(verifyStep < uploadStep, 'Windows Authenticode verification must run before release upload');
+
+  const configBlock = buildJob.slice(configStep, buildStep);
+  assert.match(configBlock, /signCommand/,
+               'Windows signing must configure Tauri bundle.windows.signCommand');
+  assert.match(configBlock, /trusted-signing-cli/,
+               'Windows signing wrapper must invoke trusted-signing-cli');
+  assert.match(configBlock, /%1/,
+               'Windows signCommand must pass %1 placeholder for each Tauri artifact');
+  assert.match(configBlock, /WINDOWS_TAURI_SIGN_CONFIG/,
+               'pre-build step must export WINDOWS_TAURI_SIGN_CONFIG');
+
+  const buildBlock = buildJob.slice(buildStep, buildJob.indexOf('Check stripped release binary size'));
+  assert.match(buildBlock, /--config "\$WINDOWS_TAURI_SIGN_CONFIG"/,
+               'cargo tauri build must pass --config "$WINDOWS_TAURI_SIGN_CONFIG" when signing is enabled');
+  assert.match(buildBlock, /AZURE_SIGNING_ENDPOINT:/,
+               'Build the bundle must expose Azure signing env vars to Tauri signCommand');
+
+  const verifyBlock = buildJob.slice(verifyStep, buildJob.indexOf('The macOS bundle must carry a valid signature'));
+  assert.match(verifyBlock, /Get-AuthenticodeSignature/,
+               'Windows verification step must check Authenticode signatures');
+  assert.match(verifyBlock, /praisonai-desktop\.exe/,
+               'Windows verification must check the application executable');
+  assert.match(verifyBlock, /bundle\/nsis/,
+               'Windows verification must check the NSIS setup installer');
+  assert.match(verifyBlock, /Status\s+-ne\s+'Valid'/,
+               'Windows verification must fail if Authenticode Status is not Valid');
 });

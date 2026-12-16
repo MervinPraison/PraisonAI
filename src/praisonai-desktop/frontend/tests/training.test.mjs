@@ -517,7 +517,6 @@ test('every method the engine accepts is offered', async () => {
   assert.deepEqual(offered, ['cpo', 'cpt', 'distill', 'dpo', 'grpo', 'kto', 'orpo', 'reward', 'rloo', 'sft'],
                    'the picker and the trainer registry disagree');
 });
-
 test('/train/progress authenticates with Bearer token and Accept: text/event-stream via ReadableStream', async () => {
   const { doc, calls, streams } = await boot({ token: 'secret-train-token-999' });
   click(doc.getElementById('viewTrain'));
@@ -533,7 +532,12 @@ test('/train/progress authenticates with Bearer token and Accept: text/event-str
   assert.ok(stream, 'expected ReadableStream handle for /train/progress');
   assert.equal(stream.headers.Authorization, 'Bearer secret-train-token-999');
   assert.equal(stream.headers.Accept, 'text/event-stream');
-  stream.emit('end', { cursor: 1, state: 'done', elapsed: 5 });
+  stream.emit('state', { cursor: 1, state: 'running' });
+  stream.emit('progress', { cursor: 2, step: 15, total: 30 });
+  await settle();
+  assert.equal(doc.getElementById('tStep').textContent, '15 / 30');
+  assert.equal(doc.getElementById('tState').textContent, 'running');
+  stream.emit('end', { cursor: 3, state: 'done', elapsed: 5 });
   await settle();
   assert.ok(stream.closed, 'AbortController must close the stream on end');
 });

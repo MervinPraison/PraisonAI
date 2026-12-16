@@ -125,15 +125,31 @@ pub fn write_engine_token(data_dir: &Path, token: &str) -> std::io::Result<PathB
             return Err(err);
         }
     }
-    if let Err(err) = file.write_all(trimmed.as_bytes()).and_then(|()| file.flush()) {
+    if let Err(err) = file
+        .write_all(trimmed.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
     drop(file);
     if let Err(err) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+        // On Windows, `rename` fails if the destination already exists.
+        let _ = std::fs::remove_file(&target);
+        if let Err(err2) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(if err2.kind() == std::io::ErrorKind::NotFound {
+                err
+            } else {
+                err2
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
     }
     Ok(target)
 }
@@ -205,7 +221,6 @@ pub fn adopt_engine_token(
     remove_engine_token(data_dir);
     None
 }
-
 /// FNV-1a over the raw `ps -o lstart=` line.
 ///
 /// Not a parsed timestamp. `ps` prints a locale-dependent date -- on this
@@ -248,6 +263,7 @@ fn observe_windows(pid: u32) -> Observed {
         low: u32,
         high: u32,
     }
+    use windows_sys::Win32::Foundation::CloseHandle;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -258,7 +274,6 @@ fn observe_windows(pid: u32) -> Observed {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -273,7 +288,7 @@ fn observe_windows(pid: u32) -> Observed {
             &mut spare,
             &mut spare,
         );
-        CloseHandle(handle);
+        CloseHandle(handle as *mut std::ffi::c_void);
         if ok == 0 {
             return Observed::NoSuchProcess;
         }
@@ -497,7 +512,6 @@ mod tests {
         assert!(matches!(decision, Decision::KillAndRespawn(_)), "{decision:?}");
         assert_eq!(killed.get(), Some(me));
     }
-
     #[test]
     fn write_read_remove_engine_token_enforces_0600_on_unix() {
         let d = tmp("token-io");
@@ -512,6 +526,10 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "engine.token must be 0600, got {mode:o}");
         }
+
+        // Overwrite atomically.
+        write_engine_token(&d, "tok-rotated-456").expect("overwrite token");
+        assert_eq!(read_engine_token(&d).as_deref(), Some("tok-rotated-456"));
 
         remove_engine_token(&d);
         assert!(!path.exists());
@@ -620,12 +638,52 @@ mod spawn_hygiene {
     //! -- including the engine itself, which left a console window open beside
     //! the app for the entire session.
 
-    const SOURCES: &[(&str, &str)] = &[
-        ("main.rs", include_str!("main.rs")),
-        ("supervisor.rs", include_str!("supervisor.rs")),
-        ("reclaim.rs", include_str!("reclaim.rs")),
-        ("provision.rs", include_str!("provision.rs")),
-    ];
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn workspace_sources() -> Vec<(String, String)> {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let roots = [
+            manifest_dir.join("src"),
+            manifest_dir.join("crates/praisonai-computer-core/src"),
+        ];
+        let mut files = Vec::new();
+        for root in &roots {
+            assert!(
+                root.is_dir(),
+                "expected workspace source directory to exist: {}",
+                root.display()
+            );
+            collect_rs_files(root, &mut files);
+        }
+        files
+            .into_iter()
+            .map(|p| {
+                let rel = p
+                    .strip_prefix(&manifest_dir)
+                    .unwrap_or(&p)
+                    .display()
+                    .to_string();
+                let content = std::fs::read_to_string(&p)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", p.display()));
+                (rel, content)
+            })
+            .collect()
+    }
 
     /// Lines that start a process, excluding tests and Unix-only paths.
     fn spawn_sites(source: &str) -> Vec<(usize, String)> {
@@ -647,8 +705,9 @@ mod spawn_hygiene {
 
     #[test]
     fn every_process_we_start_suppresses_the_console_window() {
+        let sources = workspace_sources();
         let mut missing = Vec::new();
-        for (name, source) in SOURCES {
+        for (name, source) in &sources {
             for (line_no, line) in spawn_sites(source) {
                 // The one exception: a command only ever built on Unix cannot
                 // open a Windows console, and is guarded by cfg already.
@@ -682,7 +741,13 @@ mod spawn_hygiene {
     fn the_lint_can_actually_fail() {
         // A positive control: without it, a change that stops finding any
         // spawn site at all would make the test above vacuously pass.
-        let sites: usize = SOURCES.iter().map(|(_, s)| spawn_sites(s).len()).sum();
+        let sources = workspace_sources();
+        assert!(
+            sources.len() >= 10,
+            "expected workspace walker to scan both crates, found only {} files",
+            sources.len()
+        );
+        let sites: usize = sources.iter().map(|(_, s)| spawn_sites(s).len()).sum();
         assert!(sites >= 4, "the spawn-site scanner found almost nothing ({sites})");
         let unguarded = "fn x() { std::process::Command::new(\"uv\").spawn(); }";
         assert_eq!(spawn_sites(unguarded).len(), 1, "the scanner missed a plain spawn");

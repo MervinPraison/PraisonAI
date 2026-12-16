@@ -3,12 +3,17 @@
 /**
  * PraisonAI Computer Use — Full-screen click-through Canvas2D overlay.
  *
- * Security invariants:
+ * Security & performance invariants:
  * - External script only (zero 'unsafe-inline').
  * - Renders exclusively via Canvas2D APIs (zero innerHTML / DOM injection).
+ * - Zero inline `style=` attributes or style mutations.
  * - Authenticated WebSocket handshake sends `{"type":"auth","token":...}`
  *   as the mandatory first frame (never places tokens in query strings).
  * - Mirrors document RTL direction into `ctx.direction` for bidirectional labels.
+ * - Frame-rate-independent dt-normalized cursor damping (1 - Math.exp(-18 * dt))
+ *   with complete idle rAF stop once cursor converges and annotations are empty.
+ * - Per-display filtering via ?display_id=... or init payload.
+ * - 4-state visual trust perimeter border (guide / confirm / drive / paused).
  */
 (() => {
   const canvas = document.getElementById('canvas');
@@ -16,7 +21,17 @@
 
   const DEFAULT_TTL_MS = 2600;
   const MAX_ANNOTATIONS = 64;
+  const CURSOR_DAMPING_RATE = 18;
+  const MAX_DT_SECONDS = 0.1;
+  const CURSOR_CONVERGE_EPSILON = 0.25;
   const RTL_LOCALES = new Set(['ar', 'he', 'fa', 'ur']);
+
+  const TRUST_STATE_COLORS = {
+    guide: '#38bdf8',
+    confirm: '#6366f1',
+    drive: '#22c55e',
+    paused: '#f59e0b',
+  };
 
   const annotations = [];
   const cursor = {
@@ -29,9 +44,17 @@
     color: '#60a5fa',
   };
 
+  const params = new URLSearchParams(window.location.search || '');
+  const initialDisplayParam = params.get('display_id');
+  let myDisplayId = initialDisplayParam !== null && initialDisplayParam !== ''
+    ? String(initialDisplayParam)
+    : null;
+
+  let trustState = 'idle';
   let ws = null;
   let wsAuthenticated = false;
   let rafId = null;
+  let lastFrameTime = null;
 
   function initDirection() {
     if (!document.documentElement) return 'ltr';
@@ -53,6 +76,51 @@
       ctx.direction = dir;
     }
     return dir;
+  }
+
+  function isReducedMotion() {
+    try {
+      return Boolean(
+        window.matchMedia &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function normalizeTrustState(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'guide' || s === 'observing') return 'guide';
+    if (s === 'confirm' || s === 'waiting') return 'confirm';
+    if (s === 'drive' || s === 'acting' || s === 'active') return 'drive';
+    if (s === 'paused') return 'paused';
+    return 'idle';
+  }
+
+  function setTrustState(raw) {
+    const next = normalizeTrustState(raw);
+    if (next !== trustState) {
+      trustState = next;
+      ensureLoop();
+    }
+    return trustState;
+  }
+
+  function setDisplayId(displayId) {
+    myDisplayId = displayId !== undefined && displayId !== null && String(displayId) !== ''
+      ? String(displayId)
+      : null;
+    return myDisplayId;
+  }
+
+  function matchesDisplay(msg) {
+    if (myDisplayId === null) return true;
+    if (!msg || typeof msg !== 'object') return true;
+    if (msg.display_id === undefined || msg.display_id === null || String(msg.display_id) === '') {
+      return true;
+    }
+    return String(msg.display_id) === myDisplayId;
   }
 
   function norm1000ToPx(nx, ny, width, height) {
@@ -126,6 +194,9 @@
     canvas.height = Math.round(height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     syncCanvasDirection();
+    if (trustState !== 'idle' || annotations.length > 0 || cursor.visible) {
+      ensureLoop();
+    }
   }
 
   function pushAnnotation(item) {
@@ -136,14 +207,75 @@
     ensureLoop();
   }
 
+  function clear(annotationId) {
+    if (annotationId !== undefined && annotationId !== null && String(annotationId) !== '') {
+      const target = String(annotationId);
+      for (let i = annotations.length - 1; i >= 0; i -= 1) {
+        if (annotations[i].id === target) {
+          annotations.splice(i, 1);
+        }
+      }
+      ensureLoop();
+      return;
+    }
+    annotations.length = 0;
+    cursor.visible = false;
+    ensureLoop();
+  }
+
+  function extractAnnotationId(msg) {
+    if (msg.annotation_id !== undefined && msg.annotation_id !== null && String(msg.annotation_id) !== '') {
+      return String(msg.annotation_id);
+    }
+    if (msg.id !== undefined && msg.id !== null && String(msg.id) !== '') {
+      return String(msg.id);
+    }
+    return null;
+  }
+
   function applyAnnotation(msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (Array.isArray(msg.annotations)) {
+      const inheritedDisplay = msg.display_id;
+      for (const item of msg.annotations) {
+        if (!item || typeof item !== 'object') continue;
+        if (inheritedDisplay !== undefined && item.display_id === undefined) {
+          applyAnnotation({ ...item, display_id: inheritedDisplay });
+        } else {
+          applyAnnotation(item);
+        }
+      }
+      return;
+    }
     const now = performance.now();
     const kind = String(msg.type || msg.kind || '');
 
+    if (kind === 'init') {
+      if (msg.display_id !== undefined) {
+        setDisplayId(msg.display_id);
+      }
+      if (msg.trust_state !== undefined || msg.state !== undefined) {
+        setTrustState(msg.trust_state !== undefined ? msg.trust_state : msg.state);
+      }
+      return;
+    }
+
+    if (!matchesDisplay(msg)) {
+      return;
+    }
+
+    if (kind === 'state' || kind === 'trust_state' || kind === 'mode') {
+      setTrustState(msg.trust_state !== undefined ? msg.trust_state : (msg.state !== undefined ? msg.state : msg.mode));
+      return;
+    }
+
+    if (msg.trust_state !== undefined) {
+      trustState = normalizeTrustState(msg.trust_state);
+    }
+
     if (kind === 'clear') {
-      annotations.length = 0;
-      cursor.visible = false;
+      const targetId = msg.annotation_id !== undefined ? msg.annotation_id : msg.id;
+      clear(targetId);
       return;
     }
 
@@ -152,7 +284,7 @@
       const pt = msg.point && typeof msg.point === 'object' ? msg.point : msg;
       if (pt.x !== undefined) cursor.targetX = Number(pt.x) || 0;
       if (pt.y !== undefined) cursor.targetY = Number(pt.y) || 0;
-      if (msg.snap) {
+      if (msg.snap || isReducedMotion()) {
         cursor.x = cursor.targetX;
         cursor.y = cursor.targetY;
       }
@@ -162,10 +294,12 @@
       return;
     }
 
+    const annotationId = extractAnnotationId(msg);
     const rawTtl = Number(msg.ttl_ms);
     const ttlMs = Number.isFinite(rawTtl)
       ? Math.max(200, Math.min(30000, rawTtl))
       : DEFAULT_TTL_MS;
+
     if (kind === 'box') {
       const rect = msg.rect && typeof msg.rect === 'object' ? msg.rect : msg;
       const hasCorners =
@@ -187,6 +321,7 @@
         y2 = y1 + Math.max(0, Number(rect.height) || 0);
       }
       pushAnnotation({
+        id: annotationId,
         type: 'box',
         x1,
         y1,
@@ -229,6 +364,7 @@
         ry = Number.isFinite(rawRy) && rawRy > 0 ? rawRy : (kind === 'circle' ? rx : safeR);
       }
       pushAnnotation({
+        id: annotationId,
         type: kind,
         x: cx,
         y: cy,
@@ -244,6 +380,7 @@
       const rawR = Number(msg.radius !== undefined ? msg.radius : msg.r);
       const radiusPx = Number.isFinite(rawR) ? Math.max(4, Math.min(36, rawR)) : 8;
       pushAnnotation({
+        id: annotationId,
         type: 'point',
         x: Number(pt.x) || 0,
         y: Number(pt.y) || 0,
@@ -257,6 +394,7 @@
       const p1 = msg.point && typeof msg.point === 'object' ? msg.point : null;
       const p2 = msg.end_point && typeof msg.end_point === 'object' ? msg.end_point : null;
       pushAnnotation({
+        id: annotationId,
         type: 'arrow',
         x1: Number(msg.x1 !== undefined ? msg.x1 : (p1 ? p1.x : 0)) || 0,
         y1: Number(msg.y1 !== undefined ? msg.y1 : (p1 ? p1.y : 0)) || 0,
@@ -273,6 +411,7 @@
         ? Math.max(400, Math.min(6000, rawPulseTtl))
         : 1100;
       pushAnnotation({
+        id: annotationId,
         type: 'pulse',
         x: Number(pt.x) || 0,
         y: Number(pt.y) || 0,
@@ -298,6 +437,7 @@
           ? Math.max(1.5, Math.min(12, rawWidth))
           : 3;
         pushAnnotation({
+          id: annotationId,
           type: 'stroke',
           points: cleanPts,
           color: typeof msg.color === 'string' ? msg.color : '#a78bfa',
@@ -314,6 +454,7 @@
       if (cleanText) {
         const position = msg.position === 'top' ? 'top' : 'bottom';
         pushAnnotation({
+          id: annotationId,
           type: 'caption',
           text: cleanText,
           position,
@@ -334,6 +475,35 @@
     ctx.arcTo(x, y + h, x, y, radius);
     ctx.arcTo(x, y, x + w, y, radius);
     ctx.closePath();
+  }
+
+  function drawStateBorder(width, height, now, isAnimating) {
+    const color = TRUST_STATE_COLORS[trustState];
+    if (!color || width <= 2 || height <= 2) return;
+    const reduced = isReducedMotion();
+    const borderAlpha = reduced || !isAnimating
+      ? 0.85
+      : 0.72 + 0.18 * Math.sin((now || 0) * 0.003);
+
+    ctx.save();
+    ctx.globalAlpha = borderAlpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.5;
+    const inset = 0.75;
+    const w = Math.max(0, width - 1.5);
+    const h = Math.max(0, height - 1.5);
+    if (typeof ctx.strokeRect === 'function') {
+      ctx.strokeRect(inset, inset, w, h);
+    } else if (typeof ctx.beginPath === 'function' && typeof ctx.moveTo === 'function') {
+      ctx.beginPath();
+      ctx.moveTo(inset, inset);
+      ctx.lineTo(inset + w, inset);
+      ctx.lineTo(inset + w, inset + h);
+      ctx.lineTo(inset, inset + h);
+      ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function drawLabelPill(label, anchorX, anchorY, width) {
@@ -415,14 +585,12 @@
 
     ctx.save();
     ctx.globalAlpha = alpha;
-    // Outer translucent halo ring.
     ctx.strokeStyle = item.color;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
     ctx.arc(center.x, center.y, r + 6, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Solid target dot.
     ctx.fillStyle = item.color;
     ctx.beginPath();
     ctx.arc(center.x, center.y, r, 0, Math.PI * 2);
@@ -455,11 +623,11 @@
     ctx.moveTo(end.x, end.y);
     ctx.lineTo(
       end.x - headLen * Math.cos(angle - Math.PI / 6),
-      end.y - headLen * Math.sin(angle - Math.PI / 6)
+      end.y - headLen * Math.sin(angle - Math.PI / 6),
     );
     ctx.lineTo(
       end.x - headLen * Math.cos(angle + Math.PI / 6),
-      end.y - headLen * Math.sin(angle + Math.PI / 6)
+      end.y - headLen * Math.sin(angle + Math.PI / 6),
     );
     ctx.closePath();
     ctx.fill();
@@ -469,6 +637,18 @@
   function drawPulse(item, width, height, progress) {
     const center = norm1000ToPx(item.x, item.y, width, height);
     ctx.save();
+    if (isReducedMotion()) {
+      // Static highlight ring under prefers-reduced-motion: reduce.
+      const alpha = progress > 0.75 ? Math.max(0, (1 - progress) / 0.25) : 0.9;
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = item.color;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(center.x, center.y, 22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
     for (let ring = 0; ring < 2; ring += 1) {
       const p = Math.max(0, Math.min(1, progress - ring * 0.22));
       if (p <= 0) continue;
@@ -541,10 +721,24 @@
     ctx.restore();
   }
 
-  function drawAiCursor(width, height) {
-    if (!cursor.visible) return;
-    cursor.x += (cursor.targetX - cursor.x) * 0.28;
-    cursor.y += (cursor.targetY - cursor.y) * 0.28;
+  function drawAiCursor(width, height, dt) {
+    if (!cursor.visible) return false;
+    if (isReducedMotion()) {
+      cursor.x = cursor.targetX;
+      cursor.y = cursor.targetY;
+    } else {
+      const alpha = 1 - Math.exp(-CURSOR_DAMPING_RATE * dt);
+      cursor.x += (cursor.targetX - cursor.x) * alpha;
+      cursor.y += (cursor.targetY - cursor.y) * alpha;
+    }
+
+    let remainingDist = Math.hypot(cursor.targetX - cursor.x, cursor.targetY - cursor.y);
+    if (remainingDist <= CURSOR_CONVERGE_EPSILON) {
+      cursor.x = cursor.targetX;
+      cursor.y = cursor.targetY;
+      remainingDist = 0;
+    }
+
     const pos = norm1000ToPx(cursor.x, cursor.y, width, height);
 
     ctx.save();
@@ -578,13 +772,20 @@
       ctx.fillText(cursor.label, textX, 26);
     }
     ctx.restore();
+    return remainingDist > CURSOR_CONVERGE_EPSILON;
   }
 
   function render(now) {
     if (!canvas || !ctx) {
       rafId = null;
+      lastFrameTime = null;
       return;
     }
+    const ts = Number.isFinite(now) ? now : performance.now();
+    const rawDt = lastFrameTime === null ? (1 / 60) : Math.max(0, (ts - lastFrameTime) / 1000);
+    const dt = Math.min(MAX_DT_SECONDS, rawDt);
+    lastFrameTime = ts;
+
     const width = window.innerWidth;
     const height = window.innerHeight;
     syncCanvasDirection();
@@ -592,7 +793,7 @@
 
     for (let i = annotations.length - 1; i >= 0; i -= 1) {
       const item = annotations[i];
-      const elapsed = now - item.createdAt;
+      const elapsed = ts - item.createdAt;
       if (elapsed >= item.ttlMs) {
         annotations.splice(i, 1);
         continue;
@@ -608,17 +809,22 @@
       else if (item.type === 'caption') drawCaption(item, width, height, alpha);
     }
 
-    drawAiCursor(width, height);
+    const cursorStillMoving = drawAiCursor(width, height, dt);
+    const needsNextFrame = annotations.length > 0 || cursorStillMoving;
 
-    if (annotations.length > 0 || cursor.visible) {
+    drawStateBorder(width, height, ts, needsNextFrame);
+
+    if (needsNextFrame && typeof window.requestAnimationFrame === 'function') {
       rafId = window.requestAnimationFrame(render);
     } else {
       rafId = null;
+      lastFrameTime = null;
     }
   }
 
   function ensureLoop() {
     if (rafId === null && typeof window.requestAnimationFrame === 'function') {
+      lastFrameTime = null;
       rafId = window.requestAnimationFrame(render);
     }
   }
@@ -678,18 +884,51 @@
     });
     window.__TAURI__.event.listen('computer-canvas-connect', (event) => {
       const payload = event.payload || {};
+      if (payload.display_id !== undefined) {
+        setDisplayId(payload.display_id);
+      }
       if (payload.ws_url && payload.token) {
         connect(payload.ws_url, payload.token);
+      }
+    });
+    window.__TAURI__.event.listen('computer-canvas-init', (event) => {
+      const payload = event.payload || {};
+      if (payload.display_id !== undefined) {
+        setDisplayId(payload.display_id);
+      }
+      if (payload.trust_state !== undefined || payload.state !== undefined) {
+        setTrustState(payload.trust_state !== undefined ? payload.trust_state : payload.state);
+      }
+    });
+    window.__TAURI__.event.listen('computer-canvas-state', (event) => {
+      const payload = event.payload || {};
+      setTrustState(payload.trust_state !== undefined ? payload.trust_state : (payload.state !== undefined ? payload.state : payload.mode));
+    });
+    window.__TAURI__.event.listen('computer-hud-status', (event) => {
+      const payload = event.payload || {};
+      if (payload.trust_state !== undefined || payload.state !== undefined || payload.mode !== undefined) {
+        setTrustState(payload.trust_state !== undefined ? payload.trust_state : (payload.state !== undefined ? payload.state : payload.mode));
       }
     });
   }
 
   window.__PRAISONAI_OVERLAY_CANVAS__ = {
+    TRUST_STATE_COLORS,
+    CURSOR_DAMPING_RATE,
+    CURSOR_CONVERGE_EPSILON,
     norm1000ToPx,
     catmullRomPoints,
     applyAnnotation,
+    clear,
     connect,
     syncCanvasDirection,
+    setTrustState,
+    getTrustState: () => trustState,
+    setDisplayId,
+    getDisplayId: () => myDisplayId,
+    isReducedMotion,
+    isLoopRunning: () => rafId !== null,
+    getCursor: () => ({ ...cursor }),
     getAnnotations: () => annotations.slice(),
     renderFrame: (now) => render(now === undefined ? performance.now() : now),
   };

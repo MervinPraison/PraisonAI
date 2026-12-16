@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for suite in engine/test_*.py; do
+          for suite in engine/test_*.py engine/tests/test_security_hardening.py; do
             echo "::group::$suite"
             python "$suite" -v || failed=1
             echo "::endgroup::"
@@ -55,7 +55,7 @@ jobs:
 
   frontend:
     name: frontend
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -84,7 +84,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     defaults:
       run:
         working-directory: src/praisonai-desktop/src-tauri
@@ -104,12 +104,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libasound2-dev pkg-config \
             libxdo-dev libssl-dev patchelf
       - name: Test
         # Debug info is the bulk of a Tauri target directory and nothing here
         # reads a backtrace, so building without it keeps the runner's disk
         # from filling on the Windows leg.
-        run: cargo test --config 'profile.test.debug=false' --config 'profile.dev.debug=false'
+        run: cargo test --workspace --config 'profile.test.debug=false' --config 'profile.dev.debug=false'
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
