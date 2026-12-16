@@ -171,7 +171,10 @@ def kanban_show_cmd(
             if dependencies:
                 output.print_info(f"Unfinished dependencies ({len(unfinished)}):")
                 for parent in unfinished:
-                    output.print(f"  {parent['id']} [{parent['status']}] {parent['title']}")
+                    output.print(
+                        f"  {parent['id']} [{parent['status']}] {parent['title']}",
+                        markup=False,
+                    )
             
             if task.body:
                 output.print("")
