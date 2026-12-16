@@ -87,15 +87,6 @@ class ModelRouter:
         
         # Mid-tier models for moderate complexity
         ModelProfile(
-            name="gpt-4o-mini",
-            provider="openai",
-            complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
-            cost_per_1k_tokens=0.0075,  # Average of $0.0025 input, $0.01 output
-            strengths=["reasoning", "code-generation", "general-purpose"],
-            capabilities=["text", "vision", "function-calling"],
-            context_window=128000
-        ),
-        ModelProfile(
             name="claude-sonnet-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.VERY_COMPLEX),
@@ -228,13 +219,49 @@ class ModelRouter:
         # Default to moderate
         return TaskComplexity.MODERATE
     
+    @staticmethod
+    def _neutral_profile(model_name: str) -> ModelProfile:
+        """Build a neutral default profile for a configured model not in the catalogue."""
+        provider = model_name.split("/", 1)[0] if "/" in model_name else "openai"
+        return ModelProfile(
+            name=model_name,
+            provider=provider,
+            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.VERY_COMPLEX),
+            cost_per_1k_tokens=0.003,
+            strengths=["general-purpose"],
+            capabilities=["text", "function-calling"],
+            context_window=128000,
+        )
+
+    def _filter_candidates(
+        self,
+        pool: List[ModelProfile],
+        required_capabilities: Optional[List[str]] = None,
+        tools_required: Optional[List[str]] = None,
+        context_size: Optional[int] = None,
+    ) -> List[ModelProfile]:
+        candidates = list(pool)
+        if required_capabilities:
+            candidates = [
+                m for m in candidates
+                if all(cap in m.capabilities for cap in required_capabilities)
+            ]
+        if tools_required:
+            candidates = [m for m in candidates if m.supports_tools]
+        if context_size:
+            candidates = [m for m in candidates if m.context_window >= context_size]
+        if self.cost_threshold:
+            candidates = [m for m in candidates if m.cost_per_1k_tokens <= self.cost_threshold]
+        return candidates
+
     def select_model(
         self,
         task_description: str,
         required_capabilities: Optional[List[str]] = None,
         tools_required: Optional[List[str]] = None,
         context_size: Optional[int] = None,
-        budget_conscious: bool = True
+        budget_conscious: bool = True,
+        allowed_models: Optional[List[str]] = None,
     ) -> str:
         """
         Select the most appropriate model for a given task.
@@ -245,43 +272,67 @@ class ModelRouter:
             tools_required: List of tools that will be used
             context_size: Estimated context size needed
             budget_conscious: Whether to optimize for cost
+            allowed_models: Optional list of model names to restrict selection to
             
         Returns:
             Model name string to use
         """
         # Analyze task complexity
         complexity = self.analyze_task_complexity(task_description, tools_required, context_size)
-        
-        # Get candidate models for this complexity level
-        candidates = self._models_by_complexity.get(complexity, [])
-        
-        if not candidates:
-            logger.warning(f"No models found for complexity {complexity}, using default")
-            return self.default_model
-        
-        # Filter by required capabilities
-        if required_capabilities:
-            candidates = [
-                m for m in candidates
-                if all(cap in m.capabilities for cap in required_capabilities)
+
+        if allowed_models is not None:
+            allowed_names = list(dict.fromkeys(allowed_models))
+            if not allowed_names:
+                logger.warning("No allowed models configured, using default")
+                return self.default_model
+
+            allowed_profiles = [
+                self._model_by_name.get(name) or self._neutral_profile(name)
+                for name in allowed_names
             ]
-        
-        # Filter by tool support if needed
-        if tools_required:
-            candidates = [m for m in candidates if m.supports_tools]
-        
-        # Filter by context window if specified
-        if context_size:
-            candidates = [m for m in candidates if m.context_window >= context_size]
-        
-        # Filter by cost threshold if specified
-        if self.cost_threshold:
-            candidates = [m for m in candidates if m.cost_per_1k_tokens <= self.cost_threshold]
-        
-        if not candidates:
-            logger.warning("No models meet all criteria, using default")
-            return self.default_model
-        
+            tier_matches = [
+                m for m in allowed_profiles
+                if m.complexity_range[0].value <= complexity.value <= m.complexity_range[1].value
+            ]
+            candidates = self._filter_candidates(
+                tier_matches, required_capabilities, tools_required, context_size
+            )
+            if not candidates:
+                # No configured model covers this exact tier (or passed filters):
+                # pick the nearest configured tier rather than an unconfigured model.
+                fallback_pool = (
+                    self._filter_candidates(
+                        allowed_profiles, required_capabilities, tools_required, context_size
+                    )
+                    or allowed_profiles
+                )
+
+                def _complexity_distance(profile: ModelProfile) -> int:
+                    lo, hi = profile.complexity_range
+                    if complexity.value < lo.value:
+                        return lo.value - complexity.value
+                    if complexity.value > hi.value:
+                        return complexity.value - hi.value
+                    return 0
+
+                min_dist = min(_complexity_distance(m) for m in fallback_pool)
+                candidates = [m for m in fallback_pool if _complexity_distance(m) == min_dist]
+        else:
+            # Get candidate models for this complexity level
+            candidates = self._models_by_complexity.get(complexity, [])
+
+            if not candidates:
+                logger.warning(f"No models found for complexity {complexity}, using default")
+                return self.default_model
+
+            candidates = self._filter_candidates(
+                candidates, required_capabilities, tools_required, context_size
+            )
+
+            if not candidates:
+                logger.warning("No models meet all criteria, using default")
+                return self.default_model
+
         # Sort by selection criteria
         if budget_conscious:
             # Sort by cost (ascending)
@@ -289,7 +340,7 @@ class ModelRouter:
         else:
             # Sort by capability (descending complexity)
             candidates.sort(key=lambda m: m.complexity_range[1].value, reverse=True)
-        
+
         # Apply provider preferences
         if self.preferred_providers:
             for provider in self.preferred_providers:
@@ -297,7 +348,7 @@ class ModelRouter:
                     if model.provider == provider:
                         logger.info(f"Selected model: {model.name} (complexity: {complexity}, cost: ${model.cost_per_1k_tokens}/1k tokens)")
                         return model.name
-        
+
         # Return the best candidate
         selected = candidates[0]
         logger.info(f"Selected model: {selected.name} (complexity: {complexity}, cost: ${selected.cost_per_1k_tokens}/1k tokens)")
