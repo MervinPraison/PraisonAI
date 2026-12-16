@@ -708,8 +708,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -771,8 +771,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -834,8 +834,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -897,8 +897,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -960,8 +960,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -1023,8 +1023,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -1086,8 +1086,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -1149,8 +1149,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
@@ -1240,8 +1240,8 @@ jobs:
 
           while true; do
             # Installers read the simple index, which can lag the JSON API.
-            if curl -fsSL "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
-               curl -fsSL -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
+            if curl -fsSL --max-time 30 "https://pypi.org/pypi/${PACKAGE}/${VERSION}/json" >/dev/null &&
+               curl -fsSL --max-time 30 -H "Accept: application/vnd.pypi.simple.v1+json" "https://pypi.org/simple/${PACKAGE}/" |
                  jq -e --arg v "$VERSION" '.versions | index($v)' >/dev/null; then
               echo "✅ ${PACKAGE}==${VERSION} is available on PyPI"
               exit 0
