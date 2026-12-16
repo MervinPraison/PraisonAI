@@ -15,6 +15,7 @@ Examples:
 """
 
 import asyncio
+import json
 import os
 from typing import Optional
 
@@ -102,10 +103,13 @@ def save(
 def list_checkpoints(
     limit: int = typer.Option(20, "--limit", "-n", help="Maximum checkpoints to show"),
     workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
+    json_output: bool = typer.Option(False, "--json", help="Print checkpoint metadata as JSON"),
 ):
     """List checkpoints for the workspace (newest first)."""
     handler = _handler(workspace)
-    asyncio.run(handler.list_checkpoints(limit=limit))
+    checkpoints = asyncio.run(handler.list_checkpoints(limit=limit, display=not json_output))
+    if json_output:
+        typer.echo(json.dumps(checkpoints))
 
 
 @app.command("restore")
@@ -155,6 +159,7 @@ def diff(
     from_id: Optional[str] = typer.Argument(None, help="Starting checkpoint (default: previous)"),
     to_id: Optional[str] = typer.Argument(None, help="Ending checkpoint (default: working directory)"),
     workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
+    json_output: bool = typer.Option(False, "--json", help="Print the file change summary as JSON"),
 ):
     """Show the diff between checkpoints (or against the working directory)."""
     handler = _handler(workspace)
@@ -169,12 +174,22 @@ def diff(
             await _resolve_checkpoint_id(handler, to_id) if to_id else None
         )
         if from_id and resolved_from is None:
+            if json_output:
+                typer.echo(f"No checkpoint found for: {from_id}", err=True)
+                raise typer.Exit(1)
             handler._print_error(f"No checkpoint found for: {from_id}")
             return
         if to_id and resolved_to is None:
+            if json_output:
+                typer.echo(f"No checkpoint found for: {to_id}", err=True)
+                raise typer.Exit(1)
             handler._print_error(f"No checkpoint found for: {to_id}")
             return
-        await handler.diff(resolved_from, resolved_to)
+        summary = await handler.diff(resolved_from, resolved_to, display=not json_output)
+        if json_output:
+            for file in summary["files"]:
+                del file["absolute_path"]
+            typer.echo(json.dumps(summary))
 
     asyncio.run(_run())
 

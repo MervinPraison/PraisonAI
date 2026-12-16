@@ -125,12 +125,13 @@ class CheckpointsHandler:
             self._print_error(f"Failed to rewind: {result.error}")
             return False
 
-    async def list_checkpoints(self, limit: int = 20) -> List[dict]:
+    async def list_checkpoints(self, limit: int = 20, *, display: bool = True) -> List[dict]:
         """
         List all checkpoints.
         
         Args:
             limit: Maximum number to show
+            display: Print the human-readable list
             
         Returns:
             List of checkpoint dictionaries
@@ -138,11 +139,11 @@ class CheckpointsHandler:
         service = await self._get_service()
         checkpoints = await service.list_checkpoints(limit=limit)
         
-        if not checkpoints:
-            self._print_info("No checkpoints found")
-            return []
-        
-        self._print_checkpoints_table(checkpoints)
+        if display:
+            if checkpoints:
+                self._print_checkpoints_table(checkpoints)
+            else:
+                self._print_info("No checkpoints found")
         return [cp.to_dict() for cp in checkpoints]
     
     def _print_checkpoints_table(self, checkpoints):
@@ -173,7 +174,9 @@ class CheckpointsHandler:
     async def diff(
         self,
         from_id: Optional[str] = None,
-        to_id: Optional[str] = None
+        to_id: Optional[str] = None,
+        *,
+        display: bool = True,
     ) -> dict:
         """
         Show diff between checkpoints.
@@ -181,6 +184,7 @@ class CheckpointsHandler:
         Args:
             from_id: Starting checkpoint (default: previous)
             to_id: Ending checkpoint (default: current)
+            display: Print the human-readable summary
             
         Returns:
             Diff dictionary
@@ -188,7 +192,8 @@ class CheckpointsHandler:
         service = await self._get_service()
         diff = await service.diff(from_id, to_id)
         
-        self._print_diff(diff)
+        if display:
+            self._print_diff(diff)
         return diff.to_dict()
     
     def _print_diff(self, diff):
