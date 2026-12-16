@@ -5,6 +5,7 @@ Provides kanban task management for multi-agent coordination.
 """
 
 import json
+import re
 from typing import Optional, List
 
 import typer
@@ -171,7 +172,8 @@ def kanban_show_cmd(
             if dependencies:
                 output.print_info(f"Unfinished dependencies ({len(unfinished)}):")
                 for parent in unfinished:
-                    title = " ".join(parent["title"].splitlines())
+                    # Keep terminal controls and line separators out of the display row.
+                    title = re.sub(r"\r\n|[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", parent["title"])
                     output.print(
                         f"  {parent['id']} [{parent['status']}] {title}",
                         markup=False,

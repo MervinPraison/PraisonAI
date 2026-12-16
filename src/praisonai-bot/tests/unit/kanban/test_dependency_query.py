@@ -12,7 +12,7 @@ def test_show_unfinished_dependencies(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
     store = SQLiteKanbanStore()
     child = store.create_task({"title": "Deploy", "status": "todo"})
-    title = "[docs] Review :warning:\r\nsecond line"
+    title = "[docs] Review :warning:\r\nsecond\tline\x08OK\x9f✓"
     parent = store.create_task({"title": title, "status": "ready"})
     completed = store.create_task({"title": "Build", "status": "done"})
     archived = store.create_task({"title": "Previous review", "status": "archived"})
@@ -31,7 +31,7 @@ def test_show_unfinished_dependencies(tmp_path, monkeypatch):
 
     human = runner.invoke(kanban.app, [*args, "--dependencies"])
     assert human.exit_code == 0, human.output
-    assert f"{parent.id} [ready] [docs] Review :warning: second line" in human.output
+    assert f"{parent.id} [ready] [docs] Review :warning: second line OK ✓" in human.output
 
     ordinary = runner.invoke(kanban.app, [*args, "--json"])
     assert ordinary.exit_code == 0, ordinary.output
