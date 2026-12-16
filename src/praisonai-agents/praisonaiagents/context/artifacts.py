@@ -29,6 +29,7 @@ Usage:
         def load(self, ref): ...
 """
 
+import json
 import re
 import time
 import hashlib
@@ -50,22 +51,77 @@ DEFAULT_SECRET_PATTERNS = (
 )
 
 
-def redact_secret_patterns(content: str, patterns: Iterable[str]) -> str:
-    """Replace every match of ``patterns`` in ``content`` with ``[REDACTED]``.
+def redact_secret_patterns(
+    content: str, patterns: Iterable[str], *, json_content: bool = False,
+) -> str:
+    """Mask matching secrets, preserving JSON when storing structured data.
+
+    Built-in rules redact each JSON field in place. Configurations containing
+    a custom regex run in their original order on the full serialized artifact
+    and raise ValueError if substitution would leave invalid JSON.
 
     Matching is case-insensitive. An invalid pattern is skipped with a
     warning so one bad user-supplied regex does not disable the others.
     """
-    redacted = content
+    compiled = []
     for pattern in patterns:
         try:
-            redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
+            compiled.append(re.compile(pattern, re.IGNORECASE))
         except re.error:
             from praisonaiagents._logging import get_logger
 
             get_logger(__name__).warning("Invalid secret regex pattern: %s", pattern)
-    return redacted
 
+    def redact_text(value: str) -> str:
+        for pattern in compiled:
+            value = pattern.sub("[REDACTED]", value)
+        return value
+
+    def redact_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            result = {}
+            next_suffix = {}
+            for key, item in value.items():
+                name = json.dumps(key)
+                sample = json.dumps("value" if isinstance(item, (dict, list)) else item)
+                pair = f"{name}: {sample}"
+                # A rule that spans a key and value masks the whole field value.
+                field_matches = redact_text(pair) != f"{redact_text(name)}: {redact_text(sample)}"
+                redacted_key = redact_text(key)
+                if redacted_key != key:
+                    stem = redacted_key
+                    suffix = next_suffix.get(stem, 2)
+                    while redacted_key in result or redacted_key in value:
+                        redacted_key = f"{stem}_{suffix}"
+                        suffix += 1
+                    next_suffix[stem] = suffix
+                result[redacted_key] = "[REDACTED]" if field_matches else redact_value(item)
+            return result
+        if isinstance(value, list):
+            result = []
+            for item in value:
+                result.append(redact_value(item))
+            return result
+        if isinstance(value, str):
+            return redact_text(value)
+        scalar = json.dumps(value)
+        return "[REDACTED]" if redact_text(scalar) != scalar else value
+
+    if not json_content or not compiled:
+        return redact_text(content)
+
+    defaults = DEFAULT_SECRET_PATTERNS
+    if all(pattern.pattern in defaults for pattern in compiled):
+        return json.dumps(redact_value(json.loads(content)), indent=2)
+
+    # Keep custom regexes in their original order over the entire document.
+    # Structure-aware defaults are used only when all enabled rules are built in.
+    result = redact_text(content)
+    try:
+        json.loads(result)
+    except json.JSONDecodeError:
+        raise ValueError("Custom artifact redaction patterns must produce valid JSON") from None
+    return result
 
 @dataclass
 class ArtifactRef:

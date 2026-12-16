@@ -45,3 +45,29 @@ def test_core_store_redaction_can_be_disabled(tmp_path):
     store = FileSystemArtifactStore(base_dir=str(tmp_path), redact_secrets=False)
     ref = store.store("api_key=abc123", ArtifactMetadata(agent_id="a", run_id="r"))
     assert store.load(ref) == "api_key=abc123"
+
+
+def test_core_store_redacts_nested_json_and_keeps_it_loadable(tmp_path):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path))
+    value = {
+        "auth": "Bearer example.value with spaces",
+        "data": [{"note": "example text", "password": "word! with spaces"}, 3],
+        "ready": True,
+    }
+    ref = store.store(value, ArtifactMetadata(agent_id="a", run_id="r"))
+
+    assert store.load(ref) == {
+        "auth": "[REDACTED]",
+        "data": [{"note": "example text", "password": "[REDACTED]"}, 3],
+        "ready": True,
+    }
+    assert "example.value" not in ref.summary
+    assert "word!" not in ref.summary
+    assert value["auth"] == "Bearer example.value with spaces"
+
+
+def test_core_store_does_not_copy_binary_content_to_summary(tmp_path):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path))
+    ref = store.store(b"fixture bytes", ArtifactMetadata(agent_id="a", run_id="r"))
+    assert store.load(ref) == "fixture bytes"
+    assert ref.summary == "Binary artifact (13 bytes)"

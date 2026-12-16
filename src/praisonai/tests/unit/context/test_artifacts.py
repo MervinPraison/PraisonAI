@@ -299,9 +299,9 @@ class TestFileSystemArtifactStore:
         calls = []
         real = wrapper_store.redact_secret_patterns
 
-        def spy(content, patterns):
+        def spy(content, patterns, **kwargs):
             calls.append(list(patterns))
-            return real(content, patterns)
+            return real(content, patterns, **kwargs)
 
         monkeypatch.setattr(wrapper_store, "redact_secret_patterns", spy)
         config = QueueConfig(secret_patterns=["(", r"custom-[0-9]+"])
@@ -310,6 +310,75 @@ class TestFileSystemArtifactStore:
 
         assert calls == [["(", r"custom-[0-9]+"]]
         assert store.load(ref) == "token [REDACTED] ok"
+        assert ref.summary == "token [REDACTED] ok"
+
+    @pytest.mark.parametrize("legacy_core", [False, True])
+    def test_secret_redaction_preserves_structured_artifacts(
+        self, tmp_path, monkeypatch, legacy_core,
+    ):
+        import praisonai.context.artifact_store as wrapper_store
+        from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
+
+        if legacy_core:
+            monkeypatch.setattr(
+                wrapper_store, "redact_secret_patterns", wrapper_store._legacy_redact_secret_patterns,
+            )
+        config = QueueConfig()
+        store = wrapper_store.FileSystemArtifactStore(base_dir=str(tmp_path), config=config)
+        content = {
+            "authorization": "Bearer fixture.token",
+            "rows": [{"note": "value xoxb-fixture end", "name": "ordinary"}, None, 7412],
+            "xoxb-fixture-key-one": "first",
+            "xoxb-fixture-key-two": "second",
+            "[REDACTED]": "ordinary key",
+        }
+        ref = store.store(content, ArtifactMetadata(agent_id="a", run_id="r"))
+
+        assert store.load(ref) == {
+            "authorization": "[REDACTED]",
+            "rows": [{"note": "value [REDACTED] end", "name": "ordinary"}, None, 7412],
+            "[REDACTED]_2": "first",
+            "[REDACTED]_3": "second",
+            "[REDACTED]": "ordinary key",
+        }
+        assert "fixture.token" not in ref.summary
+        assert content["authorization"] == "Bearer fixture.token"
+
+
+
+    @pytest.mark.parametrize("legacy_core", [False, True])
+    def test_document_patterns_keep_legacy_order_and_validate_json(
+        self, tmp_path, monkeypatch, legacy_core,
+    ):
+        import praisonai.context.artifact_store as wrapper_store
+        from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
+
+        if legacy_core:
+            monkeypatch.setattr(
+                wrapper_store, "redact_secret_patterns", wrapper_store._legacy_redact_secret_patterns,
+            )
+        config = QueueConfig()
+        config.secret_patterns.append(r'first": "xoxb-fixture",\s*"second": "fixture"')
+        store = wrapper_store.FileSystemArtifactStore(base_dir=str(tmp_path), config=config)
+        metadata = ArtifactMetadata(agent_id="a", run_id="r")
+        content = {"first": "xoxb-fixture", "second": "fixture", "plain": "keep"}
+        config.secret_patterns.insert(0, config.secret_patterns.pop())
+        with pytest.raises(ValueError, match="must produce valid JSON"):
+            store.store(content, metadata)
+        assert list(tmp_path.rglob("*")) == []
+
+        config.secret_patterns[0] = r'\[REDACTED\]",\s*"second": "fixture'
+        config.secret_patterns.append(config.secret_patterns.pop(0))
+        ref = store.store(content, metadata)
+        assert store.load(ref) == {"first": "[REDACTED]", "plain": "keep"}
+        assert "fixture" not in ref.summary
+
+    def test_binary_content_is_not_copied_to_summary(self, temp_store):
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        ref = temp_store.store(b"fixture bytes", ArtifactMetadata(agent_id="a", run_id="r"))
+        assert temp_store.load(ref) == b"fixture bytes"
+        assert ref.summary == "Binary artifact (13 bytes)"
 
 
 class TestOutputQueue:

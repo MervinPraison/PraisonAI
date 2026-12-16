@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 from typing import Any, List, Optional
 
+from praisonaiagents.context import artifacts as _core_artifacts
 from praisonaiagents.context.artifacts import (
     ArtifactRef,
     ArtifactMetadata,
@@ -23,10 +24,77 @@ from praisonaiagents.context.artifacts import (
     QueueConfig,
     compute_checksum,
     generate_summary,
-    redact_secret_patterns,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _legacy_redact_secret_patterns(
+    content: str, patterns: List[str], *, json_content: bool = False,
+) -> str:
+    """Compatibility path until the shared helper is in the minimum Core release."""
+    compiled = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error:
+            logger.warning("Invalid secret regex pattern: %s", pattern)
+
+    def redact_text(value: str) -> str:
+        for pattern in compiled:
+            value = pattern.sub("[REDACTED]", value)
+        return value
+
+    def redact_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            result = {}
+            next_suffix = {}
+            for key, item in value.items():
+                name = json.dumps(key)
+                sample = json.dumps("value" if isinstance(item, (dict, list)) else item)
+                pair = f"{name}: {sample}"
+                # A rule that spans a key and value masks the whole field value.
+                field_matches = redact_text(pair) != f"{redact_text(name)}: {redact_text(sample)}"
+                redacted_key = redact_text(key)
+                if redacted_key != key:
+                    stem = redacted_key
+                    suffix = next_suffix.get(stem, 2)
+                    while redacted_key in result or redacted_key in value:
+                        redacted_key = f"{stem}_{suffix}"
+                        suffix += 1
+                    next_suffix[stem] = suffix
+                result[redacted_key] = "[REDACTED]" if field_matches else redact_value(item)
+            return result
+        if isinstance(value, list):
+            result = []
+            for item in value:
+                result.append(redact_value(item))
+            return result
+        if isinstance(value, str):
+            return redact_text(value)
+        scalar = json.dumps(value)
+        return "[REDACTED]" if redact_text(scalar) != scalar else value
+
+    if not json_content or not compiled:
+        return redact_text(content)
+
+    defaults = QueueConfig().secret_patterns
+    if all(pattern.pattern in defaults for pattern in compiled):
+        return json.dumps(redact_value(json.loads(content)), indent=2)
+
+    # Keep custom regexes in their original order over the entire document.
+    # Structure-aware defaults are used only when all enabled rules are built in.
+    result = redact_text(content)
+    try:
+        json.loads(result)
+    except json.JSONDecodeError:
+        raise ValueError("Custom artifact redaction patterns must produce valid JSON") from None
+    return result
+
+
+redact_secret_patterns = getattr(
+    _core_artifacts, "redact_secret_patterns", _legacy_redact_secret_patterns,
+)
 
 
 class FileSystemArtifactStore:
@@ -134,11 +202,13 @@ class FileSystemArtifactStore:
         else:
             return data.decode("utf-8")
     
-    def _redact_secrets(self, content: str) -> str:
+    def _redact_secrets(self, content: str, *, json_content: bool = False) -> str:
         """Redact secrets from content."""
         if not self.config.redact_secrets:
             return content
-        return redact_secret_patterns(content, self.config.secret_patterns)
+        return redact_secret_patterns(
+            content, self.config.secret_patterns, json_content=json_content,
+        )
     
     def store(
         self,
@@ -164,17 +234,22 @@ class FileSystemArtifactStore:
         # Serialize content
         data = self._serialize_content(content, mime_type)
         
-        # Redact secrets if text-based
-        if mime_type != "application/octet-stream":
-            data_str = data.decode("utf-8")
-            data_str = self._redact_secrets(data_str)
+        # Derive the summary from the persisted content when redaction is enabled.
+        summary_source = content
+        if self.config.redact_secrets and mime_type != "application/octet-stream":
+            data_str = self._redact_secrets(
+                data.decode("utf-8"), json_content=(mime_type == "application/json"),
+            )
             data = data_str.encode("utf-8")
+            summary_source = json.loads(data_str) if mime_type == "application/json" else data_str
+        elif self.config.redact_secrets:
+            summary_source = f"Binary artifact ({len(data)} bytes)"
         
         # Compute checksum
         checksum = compute_checksum(data, self.config.checksum_algorithm)
         
         # Generate summary
-        summary = generate_summary(content, self.config.summary_max_chars)
+        summary = generate_summary(summary_source, self.config.summary_max_chars)
         
         # Determine file path
         run_id = metadata.run_id or "default"

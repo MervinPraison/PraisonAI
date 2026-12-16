@@ -98,7 +98,9 @@ class FileSystemArtifactStore:
         
         # Redact secrets if enabled (for text and JSON content)
         if self.redact_secrets and content_str:
-            content_str = redact_secret_patterns(content_str, self._secret_patterns)
+            content_str = redact_secret_patterns(
+                content_str, self._secret_patterns, json_content=(mime_type == "application/json"),
+            )
             content_bytes = content_str.encode("utf-8")
         
         # Compute checksum
@@ -125,7 +127,9 @@ class FileSystemArtifactStore:
         meta_path.write_text(json.dumps(meta_data, indent=2))
         
         # Generate summary (use redacted content if available)
-        summary_source = content_str if content_str else str(content)
+        summary_source = content_str if content_str is not None else str(content)
+        if isinstance(content, bytes) and self.redact_secrets:
+            summary_source = f"Binary artifact ({len(content_bytes)} bytes)"
         summary = generate_summary(summary_source, max_chars=200)
         
         # Create and return reference
