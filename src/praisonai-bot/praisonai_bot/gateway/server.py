@@ -540,7 +540,7 @@ class _ClientConn:
         returned so the client stays connected. Its sequence number is never
         delivered, so the client's gap detection triggers a resync.
         """
-        if droppable and not self._closed and not self._admits(data):
+        if droppable and not self._closed and not self._admits(self._frame_size(data)):
             self.shed_frames += 1
             logger.debug(
                 "Shed droppable frame for slow client %s (total shed=%d)",
@@ -550,17 +550,23 @@ class _ClientConn:
             return True
         return self._offer(data)
 
-    def _admits(self, data: Any) -> bool:
-        """Return whether ``data`` fits within the configured ceilings."""
+    def _admits(self, size: int) -> bool:
+        """Return whether a frame of ``size`` bytes fits within the ceilings.
+
+        Allows at least one in-flight frame so a single payload that fits the
+        byte ceiling is never spuriously rejected, but rejects a single frame
+        that already exceeds the ceiling on its own.
+        """
         if self.max_queued_frames > 0 and self._queue.qsize() >= self.max_queued_frames:
             return False
-        if self.max_buffered_bytes > 0:
-            size = self._frame_size(data)
-            if size > self.max_buffered_bytes or (
+        if self.max_buffered_bytes > 0 and (
+            size > self.max_buffered_bytes
+            or (
                 self.buffered_bytes + size > self.max_buffered_bytes
                 and self._queue.qsize() > 0
-            ):
-                return False
+            )
+        ):
+            return False
         return True
 
     def _offer(self, data: Any) -> bool:
@@ -575,18 +581,7 @@ class _ClientConn:
         if self._task is None:
             self.start()
         size = self._frame_size(data)
-        if self.max_queued_frames > 0 and self._queue.qsize() >= self.max_queued_frames:
-            return False
-        if self.max_buffered_bytes > 0 and (
-            size > self.max_buffered_bytes
-            or (
-                self.buffered_bytes + size > self.max_buffered_bytes
-                and self._queue.qsize() > 0
-            )
-        ):
-            # Allow at least one in-flight frame so a single payload that fits
-            # within the byte ceiling is never spuriously rejected, but reject a
-            # single frame that already exceeds the ceiling on its own.
+        if not self._admits(size):
             return False
         self._queue.put_nowait((data, size))
         self.buffered_bytes += size
@@ -8050,7 +8045,11 @@ class WebSocketGateway:
         """
         exclude_set = set(exclude or [])
         data = event.to_dict()
-        droppable = _is_droppable(event.type)
+        # Only a frame with a sequence number can be shed: the client detects
+        # the gap and resyncs. Unsequenced broadcast deltas stay reliable.
+        droppable = _is_droppable(event.type) and (
+            event.sequence is not None or data.get("seq") is not None
+        )
 
         # Per-connection send isolation: offer to each client's bounded queue
         # so one slow/stalled consumer cannot head-of-line block delivery to

@@ -275,8 +275,9 @@ async def test_broadcast_keeps_slow_client_for_token_deltas_but_evicts_on_reliab
     gateway.add_client("slow", slow_ws)
     gateway._client_conns["slow"].offer({"prime": True})
 
+    # A sequenced delta is shed: the client sees the gap and resyncs.
     await gateway.broadcast(
-        GatewayEvent(type=EventType.TOKEN_STREAM, data={"content": "hi"})
+        GatewayEvent(type=EventType.TOKEN_STREAM, data={"content": "hi"}, sequence=1)
     )
     assert "slow" in gateway._clients
     assert slow_ws.closed is False
@@ -321,3 +322,23 @@ def test_config_rejects_negative_queued_frames():
 
 def test_close_code_enum_value():
     assert GatewayCloseCode.SLOW_CONSUMER.value == "slow_consumer"
+
+
+@pytest.mark.asyncio
+async def test_broadcast_keeps_unsequenced_token_delta_reliable():
+    from praisonaiagents.gateway import GatewayEvent, EventType
+
+    gateway = WebSocketGateway(
+        config=GatewayConfig(max_buffered_bytes=0, max_queued_frames=1)
+    )
+    slow_ws = _StallingWS()
+    gateway.add_client("slow", slow_ws)
+    gateway._client_conns["slow"].offer({"prime": True})
+
+    # No sequence number, so a lost delta could not be detected: evict instead.
+    await gateway.broadcast(
+        GatewayEvent(type=EventType.TOKEN_STREAM, data={"content": "hi"})
+    )
+    assert "slow" not in gateway._clients
+    assert slow_ws.close_code == SLOW_CONSUMER_CLOSE_CODE
+    slow_ws.release()

@@ -927,20 +927,16 @@ async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
             target="owner",
         )
 
-        t1 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev1))
-        await asyncio.wait_for(eviction_close_started.wait(), timeout=2.0)
-
-        t2 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev2))
-        await asyncio.wait_for(t2, timeout=2.0)
-
+        # Issue #7727: token deltas are shed for the full owner, not evicted.
+        await asyncio.wait_for(gw._deliver_stream_event(session, "owner", ev1), timeout=2.0)
         f1 = await observer_ws.next_frame()
+        await asyncio.wait_for(gw._deliver_stream_event(session, "owner", ev2), timeout=2.0)
         f2 = await observer_ws.next_frame()
+        assert owner_conn.shed_frames == 2 and "owner" in gw._clients
+        assert not eviction_close_started.is_set()
         assert [_extract_token(f1), _extract_token(f2)] == ["tok-1", "tok-2"]
         assert f1["seq"] < f2["seq"]
 
-        release_eviction_close.set()
-        owner_ws.send_gate.set()
-        await asyncio.wait_for(t1, timeout=2.0)
     finally:
         release_eviction_close.set()
         owner_ws.send_gate.set()
