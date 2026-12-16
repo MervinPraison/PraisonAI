@@ -174,6 +174,7 @@ def kanban_show_cmd(
                     output.print(
                         f"  {parent['id']} [{parent['status']}] {parent['title']}",
                         markup=False,
+                        emoji=False,
                     )
             
             if task.body:
