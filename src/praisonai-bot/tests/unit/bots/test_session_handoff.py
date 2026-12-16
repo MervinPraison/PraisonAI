@@ -282,7 +282,9 @@ def test_handoff_command_is_admin_only_once_policy_configured():
     policy = CommandAccessPolicy(admin_users={"admin"})
     assert policy.can_run("admin", "handoff") is True
     assert policy.can_run("user", "handoff") is False
-    assert CommandAccessPolicy().can_run("anyone", "handoff") is False
+    # The shared policy leaves an unconfigured /handoff open, so a user's own
+    # handler keeps working; only the built-in handler refuses (tested above).
+    assert CommandAccessPolicy().can_run("anyone", "handoff") is True
 
 
 def test_handoff_chat_command_reads_slack_argument_only_text():
@@ -348,6 +350,26 @@ def test_handoff_chat_command_reads_policy_from_config_when_adapter_has_none():
 
     assert _replies(bot) == ["You are not permitted to run /handoff."]
     assert adapter.created == []
+
+
+def test_handoff_command_reaches_an_already_built_adapter():
+    from praisonai_bot.bots import Bot
+
+    class _CmdAdapter:
+        def __init__(self):
+            self._command_handlers = {}
+
+        def on_command(self, name):
+            def deco(func):
+                self._command_handlers[name] = func
+                return func
+            return deco
+
+    bot = Bot("telegram", token="x")
+    bot._adapter = _CmdAdapter()  # as after BotOS has started the bot
+    BotOS(bots=[bot])._wire_handoff_command()
+
+    assert "handoff" in bot._adapter._command_handlers
 
 
 if __name__ == "__main__":

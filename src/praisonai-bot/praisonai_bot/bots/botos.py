@@ -1578,14 +1578,13 @@ class BotOS:
             from ._commands import build_command_access_policy
 
             policy = build_command_access_policy(getattr(adapter, "config", None))
-        if not policy.can_run(user_id, "handoff"):
-            # Off until the operator names who may run it (see
-            # CommandAccessPolicy.OFF_UNTIL_CONFIGURED).
-            reply = (
-                "You are not permitted to run /handoff."
-                if policy.is_configured
-                else "/handoff is off. Set admin_users in the bot config to enable it."
-            )
+        if not policy.is_configured:
+            # The built-in handler copies a conversation elsewhere, so it is
+            # off until the operator names who may run it. Only this handler
+            # is gated: a user's own /handoff handler keeps working.
+            reply = "/handoff is off. Set admin_users in the bot config to enable it."
+        elif not policy.can_run(user_id, "handoff"):
+            reply = "You are not permitted to run /handoff."
         elif not target:
             reply = "Usage: /handoff <platform | platform:channel | alias>"
         else:
