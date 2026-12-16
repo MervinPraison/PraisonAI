@@ -213,6 +213,15 @@ def test_timeout_after_submit_does_not_replay_input(chrome, monkeypatch, cli):
     socket.close.assert_awaited_once()
 
 
+def test_run_reports_an_empty_backend_timeout(monkeypatch):
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(side_effect=asyncio.TimeoutError()))
+
+    result = CliRunner().invoke(app, ["run", "inspect", "--engine", "cdp", "--no-record"])
+
+    assert result.exit_code == 3, result.output
+    assert "Browser automation timed out" in result.output
+
+
 def test_one_document_per_observation(chrome):
     _, socket, _ = chrome
     browser = CDPBrowserAgent(record_session=False)

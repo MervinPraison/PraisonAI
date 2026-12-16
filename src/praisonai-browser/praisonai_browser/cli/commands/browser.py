@@ -473,7 +473,7 @@ def _run_alternative_engine(
     try:
         asyncio.run(run())
     except (asyncio.TimeoutError, TimeoutError) as exc:
-        console.print(f"[red]Error:[/red] {exc or 'Browser automation timed out'}")
+        console.print(f"[red]Error:[/red] {str(exc) or 'Browser automation timed out'}")
         raise typer.Exit(3) from None
 
 
