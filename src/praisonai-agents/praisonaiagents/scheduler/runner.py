@@ -101,13 +101,15 @@ class ScheduleRunner:
             duration: Wall-clock seconds for execution.
             delivered: Whether result was delivered to a channel bot.
         """
+        counted = getattr(job, "_run_counted", False)
+        claimed_at = job.last_run_at if counted else None
         job.last_run_at = time.time()
         # Count this fire exactly once. An atomic ``claim_due`` already
         # incremented ``run_count`` when it reserved the job (so
         # ``should_retire()`` can mark a spent job as retiring); it flags the
         # job with ``_run_counted`` so we do not double-count here. The non-atomic ``get_due_jobs`` path never sets that flag, so
         # ``mark_run`` remains the single incrementer there.
-        if getattr(job, "_run_counted", False):
+        if counted:
             job._run_counted = False
         else:
             job.run_count += 1
@@ -130,7 +132,11 @@ class ScheduleRunner:
             if not job.should_retire(job.last_run_at, getattr(self._store, "_default_timezone", None)):
                 self._store.update(job)
             elif status != "failed":
-                self._store.remove(job.id)
+                retire_claim = getattr(self._store, "retire_claim", None)
+                if claimed_at is not None and callable(retire_claim):
+                    retire_claim(job, claimed_at)
+                else:
+                    self._store.remove(job.id)
             else:
                 # Keep a failed spent job visible (disabled) instead of
                 # deleting it, so the user can see and re-run it. Undo the

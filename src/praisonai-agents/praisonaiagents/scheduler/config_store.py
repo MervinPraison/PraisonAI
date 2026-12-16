@@ -93,16 +93,47 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             self._save()
 
     def remove(self, job_id: str) -> bool:
-        removed = None
+        return self._remove(job_id)
+
+    def retire_claim(self, job: ScheduleJob, claimed_at: float) -> bool:
+        """Retire only the completed claim, using the latest schedule and zone."""
+        return self._remove(job.id, completed=job, claimed_at=claimed_at)
+
+    def _remove(
+        self, job_id: str, *, completed: Optional[ScheduleJob] = None,
+        claimed_at: Optional[float] = None,
+    ) -> bool:
         with self._lock, self._file_lock():
             self._reload_locked()
-            if job_id in self._jobs:
-                removed = self._jobs.pop(job_id)
-                # Drop any per-job scratchpad so a deleted job leaves no state.
-                self._job_state.pop(job_id, None)
-                self._save()
-        if removed is None:
-            return False
+            current = self._jobs.get(job_id)
+            if current is None:
+                return False
+            if completed is not None:
+                # BotOS may already have released the lease. The persisted fire
+                # and retry number still distinguish a later claim or retry.
+                if (
+                    current.created_at != completed.created_at
+                    or current.last_run_at != claimed_at
+                    or current.run_count != completed.run_count
+                    or current._retiring != completed._retiring
+                ):
+                    return False
+                if current._lease_owner is not None and (
+                    current._lease_owner != completed._lease_owner
+                    or current._lease_until != completed._lease_until
+                ):
+                    return False
+                if not current.should_retire(completed.last_run_at, self._default_timezone):
+                    current._retiring = 0
+                    current.last_run_at = completed.last_run_at
+                    if not self._save():
+                        self._reload_locked()
+                    return False
+            removed = self._jobs.pop(job_id)
+            self._job_state.pop(job_id, None)
+            if not self._save():
+                self._reload_locked()
+                return False
         emit_schedule_remove(removed)
         return True
 

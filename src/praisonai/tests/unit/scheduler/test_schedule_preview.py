@@ -34,6 +34,62 @@ def test_naive_until_uses_config_zone_for_preview_claim_and_completion(tmp_path,
     assert store.get(job.id) is None
 
 
+def test_completion_preserves_edited_deadline_and_state_after_release(tmp_path, monkeypatch):
+    import yaml
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setenv("PRAISONAI_SCHEDULE_TIMEZONE", "UTC")
+    job = ScheduleJob(name="hourly", schedule=Schedule(kind="every", every_seconds=3600),
+                      last_run_at=start, until="2026-01-01T10:00:00")
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"scheduler": {"timezone": "Asia/Singapore"},
+                                      "schedules": {job.id: job.to_dict()}}))
+    store = ConfigYamlScheduleStore(config_path=str(config))
+    claimed, = store.claim_due(start + 3600, "worker")
+    editor = ConfigYamlScheduleStore(config_path=str(config))
+    edited = editor.get(job.id)
+    edited.schedule.tz = "UTC"
+    editor.update(edited)
+    editor.set_state(job.id, {"cursor": 17})
+
+    # BotOS releases the lease before marking the run.
+    runner = ScheduleRunner(store)
+    runner.complete_run(job.id, "worker")
+    claimed._lease_owner = None
+    claimed._lease_until = 0.0
+    monkeypatch.setattr("time.time", lambda: start + 7200)
+    runner.mark_run(claimed)
+    current = ConfigYamlScheduleStore(config_path=str(config))
+    assert current.get(job.id).schedule.tz == "UTC"
+    assert current.get_state(job.id) == {"cursor": 17}
+
+
+def test_late_completion_cannot_delete_a_reclaimed_final_run(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    first = ConfigYamlScheduleStore(config_path=path)
+    job = ScheduleJob(name="once", schedule=Schedule(kind="every", every_seconds=60),
+                      max_runs=1, last_run_at=100)
+    first.add(job)
+    original, = first.claim_due(160, "first", lease_seconds=1)
+    second = ConfigYamlScheduleStore(config_path=path)
+    retry, = second.claim_due(165, "second")
+    second.set_state(job.id, {"cursor": 2})
+    ScheduleRunner(first).mark_run(original)
+    current = ConfigYamlScheduleStore(config_path=path)
+    assert current.get(job.id)._lease_owner == "second"
+    assert current.get(job.id).to_dict() == retry.to_dict()
+    assert current.get_state(job.id) == {"cursor": 2}
+    ScheduleRunner(second).mark_run(retry)
+    current = ConfigYamlScheduleStore(config_path=path)
+    assert current.get(job.id) is None
+    assert current.get_state(job.id) == {}
+
+
 def test_preview_respects_bounds_and_does_not_mutate():
     job = ScheduleJob(schedule=Schedule(kind="every", every_seconds=60),
                       last_run_at=100, max_runs=3, run_count=1, hold_until=180)
