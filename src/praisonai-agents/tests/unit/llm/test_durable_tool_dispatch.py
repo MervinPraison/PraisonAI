@@ -48,6 +48,16 @@ async def test_sync_tool_callback_runs_off_loop_with_context():
     )
 
 
+def test_llm_uses_canonical_durable_iteration_helper():
+    from praisonaiagents.llm import llm as llm_module
+    from praisonaiagents.llm import openai_client
+    from praisonaiagents.tools import call_executor
+
+    canonical = call_executor._durable_iteration_kwargs
+    assert llm_module._durable_iteration_kwargs is canonical
+    assert openai_client._durable_iteration_kwargs is canonical
+
+
 @pytest.mark.asyncio
 async def test_async_tool_callback_is_awaited():
     async def execute(_name, _arguments, *, tool_call_id=None):
