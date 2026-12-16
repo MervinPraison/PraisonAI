@@ -33,6 +33,51 @@ class TestBackgroundTask:
         assert not task.is_running
         assert not task.is_completed
     
+    def test_detached_task_copy_and_pickle_keep_independent_state(self):
+        import copy
+        import pickle
+
+        task = BackgroundTask(name="detached", metadata={"labels": ["original"]})
+        task.start()
+        task.complete({"rows": [1]})
+
+        for restored in (copy.deepcopy(task), pickle.loads(pickle.dumps(task))):
+            assert restored.snapshot() == task.snapshot()
+            restored.result["rows"].append(2)
+            restored.metadata["labels"].append("copied")
+            assert task.snapshot()["result"] == {"rows": [1]}
+            assert task.snapshot()["metadata"] == {"labels": ["original"]}
+
+    def test_pickle_loads_detached_task_state_without_a_lock(self, monkeypatch):
+        import pickle
+
+        task = BackgroundTask(name="legacy", metadata={"source": "fixture"})
+        task.complete("previous result")
+        legacy = BackgroundTask.__new__(BackgroundTask)
+        legacy.__dict__.update(task.__getstate__())
+        with monkeypatch.context() as legacy_implementation:
+            # A version without the lock used Python's default instance state.
+            legacy_implementation.delattr(BackgroundTask, "__getstate__")
+            saved = pickle.dumps(legacy)
+
+        restored = pickle.loads(saved)
+        assert restored.to_dict() == task.to_dict()
+        restored.update_progress(1.0, "restored")
+        assert restored.snapshot()["metadata"]["last_message"] == "restored"
+
+    @pytest.mark.asyncio
+    async def test_task_state_keeps_the_existing_future_and_event(self):
+        task = BackgroundTask()
+        task._future = asyncio.get_running_loop().create_future()
+        event = task._get_cancel_event()
+
+        state = task.__getstate__()
+
+        assert state["_future"] is task._future
+        assert state["_cancel_event"] is event
+        assert "_state_lock" not in state
+        task._future.cancel()
+
     def test_task_start(self):
         """Test starting a task."""
         task = BackgroundTask(name="test")

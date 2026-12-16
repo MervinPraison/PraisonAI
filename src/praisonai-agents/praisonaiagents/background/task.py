@@ -59,6 +59,17 @@ class BackgroundTask:
         # Simple flag for sync cancellation check (doesn't require event loop)
         self._cancelled = False
     
+    def __getstate__(self) -> Dict[str, Any]:
+        # The lock coordinates live readers and writers and is not task data.
+        with self._state_lock:
+            state = self.__dict__.copy()
+        del state["_state_lock"]
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._state_lock = threading.Lock()
+
     def _get_cancel_event(self) -> asyncio.Event:
         """Get or create the cancel event lazily (Python 3.9 compatible)."""
         if self._cancel_event is None:
