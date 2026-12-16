@@ -580,6 +580,8 @@ pub enum CaptureError {
     DisplayNotFound(String),
     /// Private-mode target process exited or its PID was recycled (start time mismatch).
     PrivateTargetLost { pid: u32 },
+    /// Interactive desktop is unavailable (e.g. Windows UAC secure desktop, lock screen, or disconnected RDP).
+    DesktopUnavailable(String),
     /// Pixel conversion or JPEG encoding failed.
     EncodingFailed(String),
     /// Encoded JPEG exceeded [`MAX_VIDEO_FRAME_BYTES`].
@@ -603,6 +605,9 @@ impl fmt::Display for CaptureError {
             Self::PrivateTargetLost { pid } => {
                 write!(f, "private capture target pid {pid} exited or was recycled")
             }
+            Self::DesktopUnavailable(msg) => {
+                write!(f, "interactive desktop unavailable: {msg}")
+            }
             Self::EncodingFailed(msg) => write!(f, "frame encoding failed: {msg}"),
             Self::OversizedFrame { actual, max } => {
                 write!(f, "encoded JPEG frame ({actual} B) exceeds {max} B cap")
@@ -621,6 +626,8 @@ pub enum DriverError {
     PermissionDenied(String),
     DisabledByFlag(&'static str),
     SecureInputActive,
+    /// Target window runs at a higher UIPI privilege level (e.g. elevated Admin process).
+    ElevatedTargetBlocked(String),
     InvalidInput(String),
     Unsupported(String),
     Backend(String),
@@ -636,6 +643,9 @@ impl fmt::Display for DriverError {
                     f,
                     "blocked: OS Secure Event Input is active (password field)"
                 )
+            }
+            Self::ElevatedTargetBlocked(msg) => {
+                write!(f, "blocked by UIPI: elevated target window ({msg})")
             }
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported platform operation: {msg}"),

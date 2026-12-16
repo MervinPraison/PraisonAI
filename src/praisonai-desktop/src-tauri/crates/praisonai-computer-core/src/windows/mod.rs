@@ -1,56 +1,82 @@
-//! Windows native driver module stub (implemented in PR 2C.2).
+//! Windows native Computer Use driver and Direct2D/layered overlay canvas (PR 2C.2).
 //!
-//! Will provide DXGI Desktop Duplication capture, `SendInput` tagged HID dispatch,
-//! `WH_KEYBOARD_LL`/`WH_MOUSE_LL` preemption hooks, UIAutomation password masking,
-//! and Direct2D/DirectComposition overlay canvas.
+//! Modules:
+//! - [`dpi`]: RAII Per-Monitor V2 DPI awareness guard + exact virtual-desktop pixel-center math.
+//! - [`capture`]: Per-output `IDXGIAdapter` binding, DXGI → GDI fallback state machine,
+//!   `OpenInputDesktop` UAC/Lock/RDP pause, and Private WGC owner verification.
+//! - [`input`]: Tagged `SendInput` (`MOUSEEVENTF_VIRTUALDESK`), partial UTF-16 UIPI recovery,
+//!   15 ms Win11 Notepad pacing, UIPI `TokenElevation` pre-check, extended scancodes, and UWP routing.
+//! - [`uia`]: Dedicated MTA COM `CUIAutomation` descriptor, fail-closed `CachedIsPassword`
+//!   classifier, and pre-JPEG password rectangle masking.
+//! - [`hooks`]: `WH_KEYBOARD_LL`/`WH_MOUSE_LL` preemption monitor with `GetMessageW == -1`
+//!   fail-safe, 5-second hook rotation, and CJK IME / Gamepad filters.
+//! - [`canvas_d2d`]: Native layered click-through overlay canvas with `UpdateLayeredWindowIndirect`
+//!   dirty bands, `GetWindowDisplayAffinity` verification, 1.5px 4-state border, and reduced motion.
+
+pub mod canvas_d2d;
+pub mod capture;
+pub mod dpi;
+pub mod hooks;
+pub mod input;
+pub mod uia;
+
+pub use canvas_d2d::WinOverlayCanvas;
+pub use capture::{
+    select_adapter_for_output, AdapterOutputBinding, WinCaptureConfig, WinCaptureDriver,
+    WinCaptureStateMachine, WinPrivateWgcConfig, WinProcessIdentity,
+};
+pub use dpi::{virtual_desk_normalized_coord, PerMonitorDpiGuard, VirtualDesktopBounds};
+pub use hooks::{should_rotate_hook, WinHookMonitor, WinHookStateMachine};
+pub use input::{
+    is_extended_scancode, notepad_pacing_delay_ms, should_block_uipi, utf16_recovery_keyups,
+    WinInputDriver,
+};
+pub use uia::{is_password_uia_node, mask_uia_password_rects, UiaAutomationDescriptor};
 
 use crate::driver::{
     CaptureError, CapturedFrame, DisplayInfo, DriverError, InputAction, NativeCaptureDriver,
     NativeInputDriver, PermissionState,
 };
 
-/// Placeholder Windows capture/input driver stub until PR 2C.2 lands.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct WindowsDriverStub;
+/// Backwards-compatible wrapper delegating to [`WinCaptureDriver`] and [`WinInputDriver`].
+#[derive(Default)]
+pub struct WindowsDriverStub {
+    capture: WinCaptureDriver,
+    input: WinInputDriver,
+}
 
 impl NativeCaptureDriver for WindowsDriverStub {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
-        Err(CaptureError::Unsupported(
-            "Windows native capture driver lands in PR 2C.2".to_string(),
-        ))
+        self.capture.list_displays()
     }
 
-    fn capture_display(&self, _display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
-        Err(CaptureError::Unsupported(
-            "Windows native capture driver lands in PR 2C.2".to_string(),
-        ))
+    fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
+        self.capture.capture_display(display_id)
     }
 
     fn stop_idle_stream(&self) -> Result<(), CaptureError> {
-        Ok(())
+        self.capture.stop_idle_stream()
     }
 
     fn screen_capture_permission(&self) -> PermissionState {
-        PermissionState::Unknown
+        self.capture.screen_capture_permission()
     }
 }
 
 impl NativeInputDriver for WindowsDriverStub {
     fn dispatch(
         &self,
-        _action: &InputAction,
-        _displays: &[DisplayInfo],
+        action: &InputAction,
+        displays: &[DisplayInfo],
     ) -> Result<(), DriverError> {
-        Err(DriverError::Unsupported(
-            "Windows native input driver lands in PR 2C.2".to_string(),
-        ))
+        self.input.dispatch(action, displays)
     }
 
     fn accessibility_permission(&self) -> PermissionState {
-        PermissionState::Unknown
+        self.input.accessibility_permission()
     }
 
     fn is_secure_input_active(&self) -> bool {
-        false
+        self.input.is_secure_input_active()
     }
 }
