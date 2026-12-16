@@ -1,5 +1,6 @@
 """Both artifact stores share one secret-redaction primitive and pattern list."""
 
+import json
 import logging
 
 from praisonaiagents.context.artifact_store import FileSystemArtifactStore
@@ -8,6 +9,7 @@ from praisonaiagents.context.artifacts import (
     ArtifactMetadata,
     QueueConfig,
     redact_secret_patterns,
+    compute_checksum,
 )
 
 
@@ -71,3 +73,31 @@ def test_core_store_does_not_copy_binary_content_to_summary(tmp_path):
     ref = store.store(b"fixture bytes", ArtifactMetadata(agent_id="a", run_id="r"))
     assert store.load(ref) == "fixture bytes"
     assert ref.summary == "Binary artifact (13 bytes)"
+
+
+def test_builtin_redaction_matches_complete_scalar_keys_and_preserves_containers(tmp_path):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path))
+    value = {
+        "oauth": {"token": "fixture credential", "scope": ["read"]},
+        "auth": {"display_url": "https://example.org"},
+        "token": ["entry", {"authorization": "example credential"}],
+        "custom": "xoxb-fixture",
+    }
+    ref = store.store(value, ArtifactMetadata(agent_id="a", run_id="r"))
+
+    assert store.load(ref) == {
+        "oauth": {"token": "[REDACTED]", "scope": ["read"]},
+        "auth": {"display_url": "https://example.org"},
+        "token": ["entry", {"authorization": "[REDACTED]"}],
+        "custom": "[REDACTED]",
+    }
+
+
+def test_builtin_redaction_preserves_checksum_and_non_ascii_without_matches(tmp_path):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path))
+    value = {"oauth": "café", "payload": ["東京", "🙂"]}
+    expected = json.dumps(value, indent=2).encode("utf-8")
+    ref = store.store(value, ArtifactMetadata(agent_id="a", run_id="r"))
+
+    assert store.load(ref) == value
+    assert ref.checksum == compute_checksum(expected)

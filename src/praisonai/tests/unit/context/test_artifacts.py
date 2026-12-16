@@ -294,10 +294,12 @@ class TestFileSystemArtifactStore:
         """Wrapper store delegates to core's redaction primitive with its config patterns."""
         import praisonai.context.artifact_store as wrapper_store
         from praisonai.context import FileSystemArtifactStore
+        from praisonaiagents.context import artifacts as core_artifacts
         from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
 
         calls = []
         real = wrapper_store.redact_secret_patterns
+        assert real is core_artifacts.redact_secret_patterns
 
         def spy(content, patterns, **kwargs):
             calls.append(list(patterns))
@@ -312,17 +314,10 @@ class TestFileSystemArtifactStore:
         assert store.load(ref) == "token [REDACTED] ok"
         assert ref.summary == "token [REDACTED] ok"
 
-    @pytest.mark.parametrize("legacy_core", [False, True])
-    def test_secret_redaction_preserves_structured_artifacts(
-        self, tmp_path, monkeypatch, legacy_core,
-    ):
+    def test_secret_redaction_preserves_structured_artifacts(self, tmp_path):
         import praisonai.context.artifact_store as wrapper_store
         from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
 
-        if legacy_core:
-            monkeypatch.setattr(
-                wrapper_store, "redact_secret_patterns", wrapper_store._legacy_redact_secret_patterns,
-            )
         config = QueueConfig()
         store = wrapper_store.FileSystemArtifactStore(base_dir=str(tmp_path), config=config)
         content = {
@@ -372,6 +367,23 @@ class TestFileSystemArtifactStore:
         ref = store.store(content, metadata)
         assert store.load(ref) == {"first": "[REDACTED]", "plain": "keep"}
         assert "fixture" not in ref.summary
+
+
+    def test_legacy_core_redaction_validates_before_writing(self, tmp_path, monkeypatch):
+        import praisonai.context.artifact_store as wrapper_store
+        from praisonaiagents.context.artifacts import ArtifactMetadata
+
+        monkeypatch.setattr(
+            wrapper_store, "redact_secret_patterns", wrapper_store._legacy_redact_secret_patterns,
+        )
+        store = wrapper_store.FileSystemArtifactStore(base_dir=str(tmp_path))
+        metadata = ArtifactMetadata(agent_id="a", run_id="r")
+        with pytest.raises(ValueError, match="must produce valid JSON"):
+            store.store({"authorization": "example"}, metadata)
+        assert list(tmp_path.rglob("*")) == []
+
+        ref = store.store({"note": "café xoxb-fixture"}, metadata)
+        assert store.load(ref) == {"note": "café [REDACTED]"}
 
     def test_binary_content_is_not_copied_to_summary(self, temp_store):
         from praisonaiagents.context.artifacts import ArtifactMetadata

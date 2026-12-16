@@ -32,64 +32,19 @@ logger = logging.getLogger(__name__)
 def _legacy_redact_secret_patterns(
     content: str, patterns: List[str], *, json_content: bool = False,
 ) -> str:
-    """Compatibility path until the shared helper is in the minimum Core release."""
-    compiled = []
+    """Keep the legacy regex behavior until the supported Core ships the helper."""
     for pattern in patterns:
         try:
-            compiled.append(re.compile(pattern, re.IGNORECASE))
+            content = re.sub(pattern, "[REDACTED]", content, flags=re.IGNORECASE)
         except re.error:
             logger.warning("Invalid secret regex pattern: %s", pattern)
 
-    def redact_text(value: str) -> str:
-        for pattern in compiled:
-            value = pattern.sub("[REDACTED]", value)
-        return value
-
-    def redact_value(value: Any) -> Any:
-        if isinstance(value, dict):
-            result = {}
-            next_suffix = {}
-            for key, item in value.items():
-                name = json.dumps(key)
-                sample = json.dumps("value" if isinstance(item, (dict, list)) else item)
-                pair = f"{name}: {sample}"
-                # A rule that spans a key and value masks the whole field value.
-                field_matches = redact_text(pair) != f"{redact_text(name)}: {redact_text(sample)}"
-                redacted_key = redact_text(key)
-                if redacted_key != key:
-                    stem = redacted_key
-                    suffix = next_suffix.get(stem, 2)
-                    while redacted_key in result or redacted_key in value:
-                        redacted_key = f"{stem}_{suffix}"
-                        suffix += 1
-                    next_suffix[stem] = suffix
-                result[redacted_key] = "[REDACTED]" if field_matches else redact_value(item)
-            return result
-        if isinstance(value, list):
-            result = []
-            for item in value:
-                result.append(redact_value(item))
-            return result
-        if isinstance(value, str):
-            return redact_text(value)
-        scalar = json.dumps(value)
-        return "[REDACTED]" if redact_text(scalar) != scalar else value
-
-    if not json_content or not compiled:
-        return redact_text(content)
-
-    defaults = QueueConfig().secret_patterns
-    if all(pattern.pattern in defaults for pattern in compiled):
-        return json.dumps(redact_value(json.loads(content)), indent=2)
-
-    # Keep custom regexes in their original order over the entire document.
-    # Structure-aware defaults are used only when all enabled rules are built in.
-    result = redact_text(content)
-    try:
-        json.loads(result)
-    except json.JSONDecodeError:
-        raise ValueError("Custom artifact redaction patterns must produce valid JSON") from None
-    return result
+    if json_content:
+        try:
+            json.loads(content)
+        except json.JSONDecodeError:
+            raise ValueError("Artifact redaction patterns must produce valid JSON") from None
+    return content
 
 
 redact_secret_patterns = getattr(

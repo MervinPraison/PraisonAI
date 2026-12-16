@@ -83,10 +83,12 @@ def redact_secret_patterns(
             next_suffix = {}
             for key, item in value.items():
                 name = json.dumps(key)
-                sample = json.dumps("value" if isinstance(item, (dict, list)) else item)
-                pair = f"{name}: {sample}"
-                # A rule that spans a key and value masks the whole field value.
-                field_matches = redact_text(pair) != f"{redact_text(name)}: {redact_text(sample)}"
+                # Match a complete field name. Descend into containers so
+                # nested non-credential values retain their structure.
+                field_matches = not isinstance(item, (dict, list)) and any(
+                    (match := pattern.match(f'{name}: "value"', 1)) and match.end() > len(name)
+                    for pattern in compiled
+                )
                 redacted_key = redact_text(key)
                 if redacted_key != key:
                     stem = redacted_key
