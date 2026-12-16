@@ -27,6 +27,7 @@ import inspect
 from pathlib import Path
 
 from ..errors import ToolExecutionError
+from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
@@ -2289,7 +2290,7 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2313,7 +2314,7 @@ class OpenAIClient:
         try:
             return self.sync_client.chat.completions.create(**_normalize_chat_params(params))
         except Exception as e:
-            self.logger.error(f"Error creating completion: {e}")
+            self.logger.error("Error creating completion: %s", redact_outbound(str(e)))
             raise
     
     async def acreate_completion(
@@ -2361,7 +2362,7 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2389,7 +2390,7 @@ class OpenAIClient:
         except InterruptedError:
             raise
         except Exception as e:
-            self.logger.error(f"Error creating async completion: {e}")
+            self.logger.error("Error creating async completion: %s", redact_outbound(str(e)))
             raise
     
     def chat_completion_with_tools(
@@ -2581,6 +2582,13 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
+            # Charge the previous round before acquiring more tokens. Do this
+            # outside the transport fallback so a budget stop ends the turn.
+            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
+                    and usage_callback is not None and _unreported_usage is not None):
+                preceding, _unreported_usage = _unreported_usage, None
+                usage_callback(preceding)
+
             # G2: Mid-run steering - inject pending steering notes before next call.
             _inject_steering(messages)
             # Trigger LLM callback for status/trace output (mirrors the sync

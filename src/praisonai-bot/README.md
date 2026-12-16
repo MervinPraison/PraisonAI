@@ -3,14 +3,15 @@
 Bots, gateway, and channel CLI for PraisonAI.
 
 ```bash
-pip install praisonai-bot[gateway,bot]
+pip install praisonai-bot                  # gateway + Telegram (polling)
+pip install "praisonai-bot[bot]"           # + Discord, Slack, Telegram webhooks
 praisonai-bot gateway start --config gateway.yaml
 praisonai-bot bot start --config bot.yaml
 ```
 
 Protocols live in `praisonaiagents`; this package holds platform adapters and the WebSocket gateway server.
 
-This package requires `praisonaiagents>=1.8.13`. With `allow_bots: true`,
+This package requires `praisonaiagents>=1.9.3`. With `allow_bots: true`,
 the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
@@ -72,3 +73,33 @@ the selected agent IDs in session metadata alongside the transcript. After a
 restart, an automatic room using the default disk store can replay that
 completed turn without another selection call. Each assistant reply keeps its
 usual `speaker: text` format.
+
+
+### Run a schedule with conversation context and no notification
+
+In `gateway.yaml`, name the conversation on the job itself and omit
+`deliver` to keep the run silent. The agent must already be configured for
+that session or support selecting it at call time.
+
+```yaml
+schedules:
+  recheck:
+    agent: personal
+    every: 30m
+    prompt: Check the open decisions.
+    session_target: main
+    session_id: decisions
+```
+
+Schedules default to an isolated turn. For an existing main-session job,
+`deliver.session_id` remains the fallback when the agent supports selecting
+a session and the job has no explicit session ID. Use `idle_only: true` for
+sessions whose activity can be observed by the gateway. An explicitly bound
+schedule skips the slot when the gateway cannot verify inactivity.
+
+### List claimable kanban tasks
+
+Use `praisonai-bot kanban list --claimable --json` to find ready tasks without
+a claim lock. Add `--board` or `--assignee` to narrow the results.
+Another worker may claim a listed task before you do. Use the store's
+`claim_task` operation to acquire it atomically.

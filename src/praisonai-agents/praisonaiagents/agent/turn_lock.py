@@ -11,9 +11,27 @@ import contextvars
 import functools
 import threading
 import weakref
+from contextlib import contextmanager
+from uuid import uuid4
 
 _create_guard = threading.Lock()
 _held = contextvars.ContextVar("praisonai_agent_turn_held", default=frozenset())
+_turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
+
+
+def _current_turn_id(agent):
+    return _turn_ids.get().get(id(agent))
+
+
+@contextmanager
+def _bind_turn_id(agent, run_id=None):
+    active = _turn_ids.get()
+    run_id = run_id or active.get(id(agent)) or uuid4().hex
+    token = _turn_ids.set({**active, id(agent): run_id})
+    try:
+        yield
+    finally:
+        _turn_ids.reset(token)
 
 
 def _thread_lock(agent) -> threading.Lock:
@@ -44,8 +62,9 @@ def serial_turn(method):
     def wrapper(self, *args, **kwargs):
         held = _held.get()
         if id(self) in held:
-            return method(self, *args, **kwargs)
-        with _thread_lock(self):
+            with _bind_turn_id(self):
+                return method(self, *args, **kwargs)
+        with _thread_lock(self), _bind_turn_id(self):
             token = _held.set(held | {id(self)})
             try:
                 return method(self, *args, **kwargs)
@@ -60,11 +79,13 @@ def serial_aturn(method):
     async def wrapper(self, *args, **kwargs):
         held = _held.get()
         if id(self) in held:
-            return await method(self, *args, **kwargs)
+            with _bind_turn_id(self):
+                return await method(self, *args, **kwargs)
         async with _loop_lock(self):
             token = _held.set(held | {id(self)})
             try:
-                return await method(self, *args, **kwargs)
+                with _bind_turn_id(self):
+                    return await method(self, *args, **kwargs)
             finally:
                 _held.reset(token)
 
@@ -77,6 +98,7 @@ def serial_stream_turn(method):
         held = _held.get()
         if id(self) in held:
             return (yield from method(self, *args, **kwargs))
+        run_id = uuid4().hex
         lock = _thread_lock(self)
         lock.acquire()
         gen = method(self, *args, **kwargs)
@@ -87,12 +109,14 @@ def serial_stream_turn(method):
                 # (thread pool), where a nested chat() would wait on itself.
                 _held.set(_held.get() | {id(self)})
                 try:
-                    chunk = gen.send(sent)
+                    with _bind_turn_id(self, run_id):
+                        chunk = gen.send(sent)
                 except StopIteration as stop:
                     return stop.value
                 sent = yield chunk
         finally:
-            gen.close()
+            with _bind_turn_id(self, run_id):
+                gen.close()
             # Not reset(token): streams can end out of order, and a token
             # restore would drop or revive another agent's mark.
             _held.set(_held.get() - {id(self)})

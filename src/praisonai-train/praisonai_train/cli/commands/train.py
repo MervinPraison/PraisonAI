@@ -218,7 +218,7 @@ def train_llm(
     except TrainingDepsMissing:
         get_output_controller().print_error(
             "LLM fine-tuning dependencies not installed",
-            remediation='pip install "praisonai-train[llm]"',
+            remediation='pip install "praisonai-train[cuda]"',
         )
         raise typer.Exit(1)
     except ValueError as exc:
@@ -915,7 +915,7 @@ def train_export(
     except ImportError as exc:
         output.print_error(
             f"LLM export dependencies not installed: {exc}",
-            remediation='pip install "praisonai-train[llm]"',
+            remediation='pip install "praisonai-train[cuda]"',
         )
         raise typer.Exit(1)
 

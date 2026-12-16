@@ -873,8 +873,22 @@ class ChatMixin:
             # edit-hint decision too; otherwise a cached prefix would keep (or
             # miss) the hint after the agent's tools change.
             persona_key = (self.system_template, self.role, self.goal, hash(self.backstory))
-            cache_key = (persona_key, tools_key, self._offers_edit_tool(tools))
-            
+            # Key on the rules/skills revisions so an explicit reload (or other
+            # change) reaches the next request instead of a stale prefix. The
+            # managers are resolved under the same conditions as the build
+            # below, so this triggers no discovery the build would not.
+            rules_mgr = (
+                self.rules_manager if getattr(self, "_rules_enabled", True) else None
+            )
+            skill_mgr = self.skill_manager if (
+                self._skills or self._skills_dirs or getattr(self, "_skills_auto_discover", False)
+            ) else None
+            sources_key = (
+                getattr(rules_mgr, "_revision", None),
+                getattr(skill_mgr, "_revision", None),
+            )
+            cache_key = (persona_key, tools_key, self._offers_edit_tool(tools), sources_key)
+
             cached_prompt = self._cache_get(self._system_prompt_cache, cache_key)
             if cached_prompt is not None:
                 return self._append_system_prompt_turn_context(
@@ -960,7 +974,7 @@ class ChatMixin:
             system_prompt += f"\n\n## Recalled memories\n{memory_prefetch_context}"
         
         # Add skills prompt if skills are configured
-        if self._skills or self._skills_dirs:
+        if self._skills or self._skills_dirs or getattr(self, "_skills_auto_discover", False):
             skills_prompt = self.get_skills_prompt()
             if skills_prompt:
                 system_prompt += f"\n\n## Available Skills\n{skills_prompt}"
@@ -3071,6 +3085,11 @@ class ChatMixin:
             budget_exceeded = self._max_budget and self._total_cost >= self._max_budget
             current_cost = self._total_cost
 
+        # Debit real usage so a ``tokens_per_minute`` limiter delays the next request.
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None and hasattr(limiter, "record_tokens"):
+            limiter.record_tokens((prompt_tokens or 0) + (completion_tokens or 0))
+
         if budget_exceeded:
             if self._on_budget_exceeded == "stop":
                 raise BudgetExceededError(
@@ -3872,7 +3891,8 @@ class ChatMixin:
             return final_response
             
         except Exception as e:
-            logger.error(f"Unified chat completion failed: {e}")
+            from ..secrets import redact_outbound
+            logger.error("Unified chat completion failed: %s", redact_outbound(str(e)))
             raise
 
     async def _execute_unified_achat_completion(
@@ -5438,6 +5458,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """Sync counterpart of ``_aprepare_before_agent_prompt``."""
         from ..hooks import HookEvent
 
+        # Load skills before tools are snapshotted for this turn.
+        if getattr(self, "_skills_pending", None) and self._skills_pending():
+            self._ensure_skills_ready()
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
             return True, prompt
         results = self._hook_runner.execute_sync(
@@ -5448,6 +5471,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     async def _aprepare_before_agent_prompt(self, prompt, tools=None):
         from ..hooks import HookEvent
 
+        # Load skills (disk discovery) off-loop before tools are snapshotted.
+        if getattr(self, "_skills_pending", None) and self._skills_pending():
+            await asyncio.to_thread(self._ensure_skills_ready)
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
             return True, prompt
         results = await self._hook_runner.execute(

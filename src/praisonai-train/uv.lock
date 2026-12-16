@@ -5953,7 +5953,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-train"
-version = "0.3.1"
+version = "0.3.3"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -6012,6 +6012,23 @@ classification = [
     { name = "torch", version = "2.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and python_full_version < '3.14' or python_full_version >= '3.14' and (sys_platform == 'emscripten' or sys_platform == 'win32') or platform_machine != 's390x'" },
     { name = "transformers", version = "5.5.0", source = { registry = "https://pypi.org/simple" }, extra = ["sentencepiece"], marker = "(python_full_version < '3.11' and platform_machine == 's390x') or (python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
     { name = "transformers", version = "5.17.0", source = { registry = "https://pypi.org/simple" }, extra = ["sentencepiece"], marker = "python_full_version >= '3.11' and python_full_version < '3.14' or python_full_version >= '3.14' and (sys_platform == 'emscripten' or sys_platform == 'win32') or platform_machine != 's390x'" },
+]
+cuda = [
+    { name = "accelerate" },
+    { name = "bitsandbytes" },
+    { name = "datasets" },
+    { name = "gguf" },
+    { name = "huggingface-hub" },
+    { name = "peft" },
+    { name = "protobuf" },
+    { name = "sentencepiece" },
+    { name = "torch", version = "2.8.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine == 's390x') or (python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
+    { name = "torch", version = "2.11.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and python_full_version < '3.14' or python_full_version >= '3.14' and (sys_platform == 'emscripten' or sys_platform == 'win32') or platform_machine != 's390x'" },
+    { name = "transformers", version = "5.5.0", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine == 's390x') or (python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform != 'emscripten' and sys_platform != 'win32')" },
+    { name = "transformers", version = "5.17.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and python_full_version < '3.14' or python_full_version >= '3.14' and (sys_platform == 'emscripten' or sys_platform == 'win32') or platform_machine != 's390x'" },
+    { name = "trl" },
+    { name = "unsloth" },
+    { name = "unsloth-zoo" },
 ]
 docs = [
     { name = "pypdf" },
@@ -6105,36 +6122,37 @@ vllm = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'audio'", specifier = ">=0.34.1" },
     { name = "accelerate", marker = "extra == 'classification'", specifier = ">=0.34.1" },
-    { name = "accelerate", marker = "extra == 'llm'", specifier = ">=0.34.1" },
+    { name = "accelerate", marker = "extra == 'cuda'", specifier = ">=0.34.1" },
     { name = "accelerate", marker = "extra == 'tts'", specifier = ">=0.34.1" },
-    { name = "bitsandbytes", marker = "extra == 'llm'", specifier = ">=0.45.5,!=0.46.0,!=0.48.0" },
+    { name = "bitsandbytes", marker = "extra == 'cuda'", specifier = ">=0.45.5,!=0.46.0,!=0.48.0" },
     { name = "click", specifier = ">=8.4.2" },
     { name = "datasets", marker = "extra == 'audio'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'classification'", specifier = ">=3.4.1" },
+    { name = "datasets", marker = "extra == 'cuda'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'embedding'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'image'", specifier = ">=3.4.1" },
-    { name = "datasets", marker = "extra == 'llm'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'mlx'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'reranker'", specifier = ">=3.4.1" },
     { name = "datasets", marker = "extra == 'tts'", specifier = ">=3.4.1" },
     { name = "diffusers", marker = "extra == 'image'", specifier = ">=0.32.0" },
-    { name = "gguf", marker = "extra == 'llm'", specifier = ">=0.10.0" },
+    { name = "gguf", marker = "extra == 'cuda'", specifier = ">=0.10.0" },
     { name = "httpx", specifier = ">=0.27.0" },
-    { name = "huggingface-hub", marker = "extra == 'llm'", specifier = ">=0.34.0" },
+    { name = "huggingface-hub", marker = "extra == 'cuda'", specifier = ">=0.34.0" },
     { name = "huggingface-hub", marker = "extra == 'mlx'", specifier = ">=0.34.0" },
     { name = "litellm", specifier = ">=1.101.0,<1.114" },
     { name = "peft", marker = "extra == 'audio'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'classification'", specifier = ">=0.18.0" },
+    { name = "peft", marker = "extra == 'cuda'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'embedding'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'image'", specifier = ">=0.18.0" },
-    { name = "peft", marker = "extra == 'llm'", specifier = ">=0.18.0" },
     { name = "peft", marker = "extra == 'reranker'", specifier = ">=0.19.1" },
     { name = "peft", marker = "extra == 'tts'", specifier = ">=0.18.0" },
     { name = "pillow", marker = "extra == 'image'", specifier = ">=10.0" },
-    { name = "praisonai-train", extras = ["llm"], marker = "extra == 'vision'" },
-    { name = "praisonai-train", extras = ["llm", "vision", "embedding", "reranker", "classification", "image", "audio", "tts", "docs"], marker = "extra == 'all'" },
+    { name = "praisonai-train", extras = ["cuda"], marker = "extra == 'llm'" },
+    { name = "praisonai-train", extras = ["cuda"], marker = "extra == 'vision'" },
+    { name = "praisonai-train", extras = ["cuda", "vision", "embedding", "reranker", "classification", "image", "audio", "tts", "docs"], marker = "extra == 'all'" },
     { name = "praisonaiagents", directory = "../praisonai-agents" },
-    { name = "protobuf", marker = "extra == 'llm'" },
+    { name = "protobuf", marker = "extra == 'cuda'" },
     { name = "pypdf", marker = "extra == 'docs'", specifier = ">=4.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.7" },
@@ -6143,34 +6161,34 @@ requires-dist = [
     { name = "scipy", marker = "extra == 'tts'", specifier = ">=1.10" },
     { name = "sentence-transformers", marker = "extra == 'embedding'", specifier = ">=5.0.0" },
     { name = "sentence-transformers", marker = "extra == 'reranker'", specifier = ">=6.3.0" },
-    { name = "sentencepiece", marker = "extra == 'llm'", specifier = ">=0.2.0" },
+    { name = "sentencepiece", marker = "extra == 'cuda'", specifier = ">=0.2.0" },
     { name = "sentencepiece", marker = "extra == 'mlx'", specifier = ">=0.2.0" },
     { name = "sglang", extras = ["all"], marker = "extra == 'sglang'" },
     { name = "snac", marker = "extra == 'tts'", specifier = ">=1.2.1" },
     { name = "soundfile", marker = "extra == 'audio'", specifier = ">=0.12.1" },
     { name = "soundfile", marker = "extra == 'tts'", specifier = ">=0.12.1" },
     { name = "torch", marker = "extra == 'classification'", specifier = ">=2.6.0" },
+    { name = "torch", marker = "extra == 'cuda'", specifier = ">=2.6.0" },
     { name = "torch", marker = "extra == 'image'", specifier = ">=2.6.0" },
-    { name = "torch", marker = "extra == 'llm'", specifier = ">=2.6.0" },
     { name = "torch", marker = "extra == 'tts'", specifier = ">=2.6.0" },
     { name = "transformers", marker = "extra == 'audio'", specifier = ">=4.52.4" },
+    { name = "transformers", marker = "extra == 'cuda'", specifier = ">=4.52.4" },
     { name = "transformers", marker = "extra == 'image'", specifier = ">=4.52.4" },
-    { name = "transformers", marker = "extra == 'llm'", specifier = ">=4.52.4" },
     { name = "transformers", marker = "extra == 'tts'", specifier = ">=4.52.4" },
     { name = "transformers", extras = ["sentencepiece"], marker = "extra == 'classification'", specifier = ">=4.52.4" },
-    { name = "trl", marker = "extra == 'llm'", specifier = ">=0.18.2" },
+    { name = "trl", marker = "extra == 'cuda'", specifier = ">=0.18.2" },
     { name = "typer", specifier = ">=0.12.0" },
     { name = "unsloth", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=2026.12.5" },
-    { name = "unsloth", marker = "extra == 'llm'", specifier = ">=2026.12.5" },
-    { name = "unsloth-zoo", marker = "extra == 'llm'", specifier = ">=2026.12.4" },
+    { name = "unsloth", marker = "extra == 'cuda'", specifier = ">=2026.12.5" },
+    { name = "unsloth-zoo", marker = "extra == 'cuda'", specifier = ">=2026.12.4" },
     { name = "unsloth-zoo", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=2026.12.4" },
     { name = "vllm", marker = "extra == 'vllm'" },
 ]
-provides-extras = ["llm", "vision", "mlx", "vllm", "sglang", "embedding", "audio", "reranker", "image", "classification", "tts", "docs", "all"]
+provides-extras = ["cuda", "llm", "vision", "mlx", "vllm", "sglang", "embedding", "audio", "reranker", "image", "classification", "tts", "docs", "all"]
 
 [[package]]
 name = "praisonaiagents"
-version = "1.9.1"
+version = "1.9.3"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },

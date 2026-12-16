@@ -153,7 +153,7 @@ def read_rows(name, *, data_files=None, split="train", fmt=None, limit=None, _ro
         from datasets import load_dataset
     except ImportError as exc:
         raise ImportError(f"Reading '{name}' needs the datasets package: "
-                          f'pip install "praisonai-train[llm]"') from exc
+                          f'pip install "praisonai-train[cuda]"') from exc
     if data_files:
         dataset = load_dataset(fmt or "json", data_files=data_files, split=split)
     elif local:

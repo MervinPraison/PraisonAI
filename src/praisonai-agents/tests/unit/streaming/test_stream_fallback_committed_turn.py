@@ -16,6 +16,7 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.streaming.events import StreamEventType
+from praisonaiagents.tools.injected import AgentState, Injected
 
 
 def _chunk(content=None, tool_calls=None):
@@ -119,6 +120,34 @@ def test_streamed_tool_sends_structured_result_as_json(monkeypatch, tmp_path):
 
     tool_message = next(message for message in transport.messages[1] if message["role"] == "tool")
     assert json.loads(tool_message["content"]) == result
+
+
+def test_streamed_tool_receives_turn_id_and_retry_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    seen = []
+
+    def lookup(idempotency_key: str = "", state: Injected[AgentState] = None) -> str:
+        """Look up a value."""
+        seen.append((state.run_id, idempotency_key))
+        return "42"
+
+    def tool_stream():
+        return iter([_chunk(tool_calls=[_tool_call_delta("call_1", "lookup", "{}")])])
+
+    streams = [tool_stream(), iter([_chunk(content="Found it.")]),
+               tool_stream(), iter([_chunk(content="Found it again.")])]
+    agent, _, _ = _agent(monkeypatch, streams, tools=[lookup])
+
+    stream = agent.iter_stream("Find the value")
+    assert next(stream) == "Found it."
+    assert agent.execute_tool("lookup", {"idempotency_key": "provided-key"}) == "42"
+    list(stream)
+    assert "".join(agent.iter_stream("Find it again")) == "Found it again."
+    first, outside_turn, second = seen
+    assert first[0] and second[0] and first[0] != second[0]
+    assert first[1] and second[1] and first[1] != second[1]
+    assert outside_turn == (None, "provided-key")
 
 
 def test_post_tool_stream_emits_answer_chunks(monkeypatch, tmp_path):

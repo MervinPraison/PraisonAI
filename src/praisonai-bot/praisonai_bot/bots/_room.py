@@ -20,6 +20,12 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
   supergroup caller that opens :func:`reply_target` gets this. A turn that is
   not fully posted (and every turn after it, to keep the order) goes into the
   primary reply, minus any part a voice already delivered.
+* **Turn callback (optional, async only)** — ``achat(..., on_turn=fn)`` awaits
+  ``fn(member, text)`` inline as each member finishes a non-blank turn (before
+  any voice post), so a caller such as the browser team chat can show the
+  turns one by one. Keep it quick. Without a group target, if a member fails
+  after a turn was shown, the shown turns are kept in ``chat_history`` and the
+  error is re-raised, so do not resend the same prompt on retry.
 """
 
 from __future__ import annotations
@@ -53,6 +59,10 @@ class VoicePost:
 
 # ``(channel, chat_id, thread_id, text) -> VoicePost`` — supplied by the gateway.
 VoiceSender = Callable[[str, str, str, str], Awaitable[VoicePost]]
+
+# ``(member, text) -> None`` — awaited as each member finishes a non-blank turn.
+# Async path only: ``achat(..., on_turn=fn)``.
+TurnCallback = Callable[[str, str], Awaitable[None]]
 
 # Room voices post as separate bots, which only makes sense in a shared chat.
 VOICE_CHAT_TYPES = frozenset({"group", "supergroup"})
@@ -363,34 +373,61 @@ class GatewayRoom:
         prompt: str,
         attachments: Optional[List[str]] = None,
         cancel_token: Any = None,
+        on_turn: Optional[TurnCallback] = None,
         **_: Any,
     ) -> str:
-        return await self._run(prompt, False, attachments, cancel_token)
+        return await self._run(prompt, False, attachments, cancel_token, on_turn)
 
     async def _run(
-        self, prompt: str, blocking: bool, attachments: Any, cancel_token: Any
+        self,
+        prompt: str,
+        blocking: bool,
+        attachments: Any,
+        cancel_token: Any,
+        on_turn: Optional[TurnCallback] = None,
     ) -> str:
         opts = {k: v for k, v in (("attachments", attachments), ("cancel_token", cancel_token)) if v}
         if cancel_token is not None and cancel_token.is_set():
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
         target = REPLY_TARGET.get() if self.voices else None
-        said: List[RoomEvent] = []  # every finished turn, in order
         # One ``(speaker, rest)`` per non-blank turn, in turn order; ``rest`` is
         # what the primary reply still carries ("" = handled by the voice).
         outcomes: List[tuple] = []
         shown = False  # any part of any turn reached the chat
+        viewed = False  # an on_turn callback showed a turn to its viewer
         pending_reply = False
+        # A finished turn the room has not recorded yet: the room appends a
+        # turn only after its reply returns, so a stop while the turn is being
+        # shown would otherwise drop it from history.
+        inflight: RoomEvent | None = None
 
         def voiced(aid: str, speak: Any) -> Any:
-            if target is None:
+            if target is None and on_turn is None:
                 return speak
 
             async def reply(transcript: str) -> str:
-                nonlocal shown, pending_reply
+                nonlocal shown, viewed, pending_reply, inflight
+                rnd = room._scheduled_round(aid)  # the round the room tags this turn with
                 content = await speak(transcript) or ""
-                said.append(RoomEvent(speaker=aid, content=content, passed=not content.strip()))
                 if not content.strip():
                     return content  # a blank turn has nothing to show
+                inflight = RoomEvent(speaker=aid, content=content, round=rnd)
+                out = await show(content)
+                inflight = None  # returned normally: the room records it now
+                return out
+
+            async def show(content: str) -> str:
+                nonlocal shown, viewed, pending_reply
+                if on_turn is not None:
+                    try:
+                        await on_turn(aid, content)
+                        viewed = True
+                    except Exception:  # a viewer's error must not stop the team
+                        logger.warning("Room %r on_turn failed for %r", self.config.name, aid, exc_info=True)
+                if target is None:
+                    # No voice posted this turn: ``shown`` stays False, so the
+                    # reply below is the full combined text as before.
+                    return content
                 if pending_reply:
                     # An earlier turn is waiting for the primary reply; posting
                     # this one now would show the group the turns out of order.
@@ -412,18 +449,28 @@ class GatewayRoom:
         room.transcript = self._to_events(self.chat_history)
         opener = await self._opener(prompt, cancel_token)
         stopped = False
+        failure: Optional[BaseException] = None
+        start = len(room.transcript) + 1  # first reply, after the opener
         try:
             turns = await room.on_message(opener)
-        except Exception:  # includes a cancel (InterruptedError)
-            if not shown:
-                raise  # nothing reached the group: the turn stays retryable
-            # The group already saw some turns: keep them in history and end
-            # the turn here instead of reposting them on a retry.
-            logger.warning(
+        except (Exception, asyncio.CancelledError) as exc:  # incl. InterruptedError
+            # A group run counts only what reached the group; a callback-only
+            # run (no target) counts what the viewer saw.
+            if not (shown or (viewed and target is None)):
+                raise  # nothing reached anyone: the turn stays retryable
+            # Someone already saw some turns: keep them (with their rounds) in
+            # history so a retry does not redo them.
+            turns = list(room.transcript[start:])
+            if inflight is not None:
+                turns.append(inflight)  # stopped while it was being shown
+            # A user's stop is normal: no traceback. A real error keeps one.
+            user_stop = isinstance(exc, (asyncio.CancelledError, InterruptedError))
+            logger.log(
+                logging.INFO if user_stop else logging.WARNING,
                 "Room %r stopped early; keeping %d finished turn(s)",
-                self.config.name, len(said), exc_info=True,
+                self.config.name, len(turns), exc_info=not user_stop,
             )
-            turns, stopped = list(said), True
+            stopped, failure = True, exc
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
@@ -441,6 +488,10 @@ class GatewayRoom:
                 routing.setdefault("silent_turns", []).append([t.speaker, t.round, t.passed])
         self.chat_history = history
         combined = "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
+        # Turns are saved; the caller still sees the error. A task cancel is
+        # always passed on, on the group path too.
+        if failure is not None and (target is None or isinstance(failure, asyncio.CancelledError)):
+            raise failure
         if target is None:
             return combined
         # Per-turn outcomes, in turn order: only what no voice delivered
@@ -461,9 +512,11 @@ class GatewayRoom:
         prompt: str,
         attachments: Optional[List[str]] = None,
         cancel_token: Any = None,
-        **_: Any,
+        **kwargs: Any,
     ) -> str:
         """Sync entry point (the session runs this in an executor thread)."""
+        if kwargs.get("on_turn") is not None:
+            raise TypeError("on_turn is supported by achat() only")
         return asyncio.run(self._run(prompt, True, attachments, cancel_token))
 
     def start(self, prompt: str, **kwargs: Any) -> str:

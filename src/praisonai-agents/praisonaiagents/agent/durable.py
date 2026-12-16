@@ -49,15 +49,17 @@ def _tool_result_content(result: Any) -> str:
         return json.dumps({"result": str(result)})
 
 
-def _accepts_idempotency_key(execute_tool_fn: Callable) -> bool:
-    """Return whether an executor accepts the optional durable key contract."""
+def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:
+    """Return whether an executor accepts an idempotency key as a keyword."""
     try:
         parameters = inspect.signature(execute_tool_fn).parameters.values()
     except (TypeError, ValueError):
         return False
     return any(
-        parameter.name == "idempotency_key"
-        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        (parameter.name == "idempotency_key" and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+        ))
+        or (allow_kwargs and parameter.kind == inspect.Parameter.VAR_KEYWORD)
         for parameter in parameters
     )
 

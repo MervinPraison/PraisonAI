@@ -1030,13 +1030,15 @@ class GatewayHandler:
             idle_only = getattr(args, "idle_only", False)
             threshold = getattr(args, "idle_threshold", None)
             if session_id or session_target or idle_only or threshold is not None:
-                from ...bots._config_schema import ScheduleConfigSchema
+                from ...scheduler.config_loader import schedule_job_from_config
 
                 if session_id:
                     if not channel:
                         print("Error: --session-id requires --channel")
                         return 1
                     deliver["session_id"] = session_id
+                    if session_target == "main":
+                        entry["session_id"] = session_id
                 if session_target:
                     entry["session_target"] = session_target
                 if idle_only:
@@ -1044,7 +1046,7 @@ class GatewayHandler:
                 if threshold is not None:
                     entry["idle_threshold_seconds"] = threshold
                 try:
-                    ScheduleConfigSchema(**entry)
+                    schedule_job_from_config(name, entry)
                 except ValueError as exc:
                     print(f"Error: {exc}")
                     return 1

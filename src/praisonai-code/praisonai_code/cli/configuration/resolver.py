@@ -151,6 +151,8 @@ KNOWN_TOP_LEVEL_KEYS = {
     "instructions",
     # Interactive TUI chord overrides ({action_id: key | [keys] | null}).
     "keybindings",
+    # Git commit attribution ({style, include_model}); read by git_attribution.
+    "attribution",
 }
 
 # Reserved keys in the plugins section; any other key is a per-plugin option map.

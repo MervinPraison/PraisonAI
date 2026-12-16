@@ -432,25 +432,26 @@ class ScheduledAgentExecutor:
         return None
 
     def _session_is_idle(self, job: "ScheduleJob") -> bool:
-        """Apply the core idle-only rule; fail open when it cannot be evaluated."""
-        if self._session_activity is None or not getattr(job, "idle_only", False):
+        """Apply the core idle-only rule, requiring evidence for explicit targets."""
+        if not getattr(job, "idle_only", False):
             return True
+        bound = getattr(job, "session_target", None) == "main" and bool(getattr(job, "session_id", None))
         try:
             from praisonaiagents.scheduler.due import is_session_idle
         except ImportError:
             logger.warning(
                 "Job '%s' sets idle_only but praisonaiagents is too old to "
-                "enforce it; running anyway", job.id,
+                "enforce it", job.id,
             )
-            return True
+            return not bound
         try:
             return is_session_idle(job, self._session_activity)
         except Exception as e:
             logger.warning(
-                "Session activity probe failed for job '%s': %s; running anyway",
+                "Session activity probe failed for job '%s': %s",
                 job.id, e,
             )
-            return True
+            return not bound
 
     async def _run_pinned(
         self, job: "ScheduleJob", agent: Any, message: str, started: float,
@@ -584,10 +585,14 @@ class ScheduledAgentExecutor:
         try:
             session_target = getattr(job, "session_target", "isolated")
             delivery = getattr(job, "delivery", None)
-            session_id = (
-                getattr(delivery, "session_id", None)
-                if delivery else None
-            )
+            # Older core releases store a main session on the delivery target.
+            session_id = None
+            explicit_session = None
+            if session_target == "main":
+                explicit_session = getattr(job, "session_id", None)
+                session_id = getattr(
+                    job, "execution_session_id", getattr(delivery, "session_id", None),
+                )
 
             # Build chat kwargs — only pass session_id if the agent
             # actually accepts it (Core SDK's Agent.chat signature does
@@ -598,16 +603,29 @@ class ScheduledAgentExecutor:
                 chat_params = inspect.signature(agent.chat).parameters
             except (TypeError, ValueError):  # C-callable or builtin
                 chat_params = {}
-            supports_session_id = (
-                "session_id" in chat_params
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD
-                       for p in chat_params.values())
+            # Generic kwargs do not establish that an adapter can switch sessions.
+            supports_session_id = "session_id" in chat_params or (
+                not explicit_session and any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in chat_params.values()
+                )
             )
             if supports_session_id:
-                if session_target == "main" and session_id:
-                    chat_kwargs["session_id"] = session_id
-                else:
-                    chat_kwargs["session_id"] = f"cron_{job.id}"
+                chat_kwargs["session_id"] = session_id or f"cron_{job.id}"
+            elif explicit_session:
+                current_session = getattr(agent, "session_id", None)
+                if callable(current_session):
+                    current_session = current_session()
+                elif current_session is None:
+                    current_session = getattr(agent, "_session_id", None)
+                if session_id != current_session:
+                    raise RuntimeError(
+                        f"Session '{session_id}' is unavailable: agent "
+                        f"'{getattr(job, 'agent_id', None) or 'default'}' cannot switch "
+                        "sessions. Use an agent configured with "
+                        "memory=MemoryConfig(session_id=...) for that session, or "
+                        "set session_target='isolated'."
+                    )
 
             chat = agent.chat
             if session_target == "main":
