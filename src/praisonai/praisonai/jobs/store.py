@@ -177,15 +177,22 @@ class InMemoryJobStore(JobStore):
     async def save(self, job: Job) -> None:
         """Save or update a job."""
         async with self._get_lock():
-            self._jobs[job.id] = job
-            
-            # Track idempotency key
-            if job.idempotency_key:
-                self._idempotency_keys[job.idempotency_key] = job.id
-            
-            # Enforce max jobs limit by removing oldest completed
-            if len(self._jobs) > self._max_jobs:
-                await self._evict_oldest_completed()
+            await self._save_locked(job)
+
+    async def _save_locked(self, job: Job) -> None:
+        self._jobs[job.id] = job
+        if job.idempotency_key:
+            self._idempotency_keys[job.idempotency_key] = job.id
+        if len(self._jobs) > self._max_jobs:
+            await self._evict_oldest_completed()
+
+    async def _save_from(self, job: Job, *states: JobStatus, create: bool = False) -> bool:
+        async with self._get_lock():
+            current = self._jobs.get(job.id)
+            if not (create if current is None else current.status in states):
+                return False
+            await self._save_locked(job.model_copy())
+            return True
     
     async def _evict_oldest_completed(self) -> None:
         """Remove oldest completed jobs to stay under limit."""
@@ -381,30 +388,32 @@ class SqliteJobStore(JobStore):
         try:
             with self._lock:
                 rows = [
-                    (data,)
+                    (data, owner)
                     for data, owner in self._conn.execute(
                         f"SELECT data, owner FROM jobs WHERE status IN ({placeholders})",
                         nonterminal,
                     ).fetchall()
                     if not _owner_alive(owner)
                 ]
-                for (data,) in rows:
+                reconciled = 0
+                for data, owner in rows:
                     job = self._row_to_job(data)
                     job.status = JobStatus.FAILED
                     if job.error is None:
                         job.error = "Interrupted by service restart"
                     if job.completed_at is None:
                         job.completed_at = datetime.utcnow()
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         "UPDATE jobs SET status = ?, completed_at = ?, data = ? "
-                        "WHERE id = ?",
-                        (job.status.value, now, job.model_dump_json(), job.id),
+                        f"WHERE id = ? AND status IN ({placeholders}) AND owner IS ?",
+                        (job.status.value, now, job.model_dump_json(), job.id, *nonterminal, owner),
                     )
+                    reconciled += cursor.rowcount
                 self._conn.commit()
-            if rows:
+            if reconciled:
                 logger.warning(
                     "Reconciled %d interrupted job(s) to FAILED after restart",
-                    len(rows),
+                    reconciled,
                 )
         except sqlite3.Error as exc:  # pragma: no cover - defensive
             logger.error("Failed to reconcile interrupted jobs: %s", exc)
@@ -433,6 +442,35 @@ class SqliteJobStore(JobStore):
                 self._conn.commit()
 
         await asyncio.to_thread(_save)
+
+    async def _save_from(self, job: Job, *states: JobStatus, create: bool = False) -> bool:
+        """Commit only if the persisted status permits the transition."""
+        def _save() -> bool:
+            accepted = tuple(state.value for state in states)
+            placeholders = ", ".join("?" for _ in accepted)
+            data = job.model_dump_json()
+            # Restart recovery tracks the worker that actually started the turn.
+            start = states == (JobStatus.QUEUED,) and job.status == JobStatus.RUNNING
+            owner = _owner_id() if start else None
+            with self._lock, self._conn:
+                if create:
+                    inserted = self._conn.execute(
+                        "INSERT INTO jobs (id, status, session_id, idempotency_key, created_at, data, owner) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                        (job.id, job.status.value, job.session_id, job.idempotency_key,
+                         job.created_at.isoformat(), data, _owner_id()),
+                    )
+                    if inserted.rowcount == 1:
+                        return True
+                updated = self._conn.execute(
+                    "UPDATE jobs SET status = ?, completed_at = ?, data = ?, owner = COALESCE(?, owner) "
+                    f"WHERE id = ? AND status IN ({placeholders})",
+                    (job.status.value, job.completed_at.isoformat() if job.completed_at else None,
+                     data, owner, job.id, *accepted),
+                )
+                return updated.rowcount == 1
+
+        return await asyncio.to_thread(_save)
 
     async def save_if_absent(self, job: Job) -> Job:
         """Atomically insert ``job`` unless its idempotency key already exists.

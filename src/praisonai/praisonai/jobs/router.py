@@ -231,19 +231,19 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
         job = await store.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
-        
-        if job.is_terminal:
+        success = False
+        if not job.is_terminal:
+            success = await executor.cancel(job_id)
+            job = await store.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        if not success and job.is_terminal:
             raise HTTPException(
                 status_code=409,
-                detail=f"Job is already complete. Status: {job.status.value}"
+                detail=f"Job is already complete. Status: {job.status.value}",
             )
-        
-        success = await executor.cancel(job_id)
         if not success:
             raise HTTPException(status_code=500, detail="Failed to cancel job")
-        
-        # Refresh job state
-        job = await store.get(job_id)
         return job.to_status_response()
     
     @router.delete("/{job_id}", status_code=204)

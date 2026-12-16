@@ -337,6 +337,20 @@ class TestCancelEndpoint:
         assert response.status_code == 404
 
 
+    def test_cancel_reports_conflict_when_completion_wins(self, client, executor, store, monkeypatch):
+        async def finish_instead(job_id):
+            job = (await store.get(job_id)).model_copy()
+            job.succeed("Finished")
+            await store.save(job)
+            return False
+
+        monkeypatch.setattr(executor, "cancel", finish_instead)
+        submitted = client.post("/api/v1/runs", json={"prompt": "Test prompt"})
+        response = client.post(f"/api/v1/runs/{submitted.json()['job_id']}/cancel")
+        assert response.status_code == 409
+        assert "succeeded" in response.json()["detail"]
+
+
 class TestDeleteEndpoint:
     """Tests for job deletion."""
     
