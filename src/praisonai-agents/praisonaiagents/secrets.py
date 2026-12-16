@@ -317,6 +317,11 @@ def redact_secrets(text: str) -> str:
 # echoed by the model or embedded in a tool result is caught even when never
 # registered. Kept deliberately narrow to avoid over-redacting ordinary text.
 _CREDENTIAL_SHAPE_PATTERNS = (
+    # A partly masked key echoed back by a provider error, e.g. OpenAI's
+    # "Incorrect API key provided: sk-proj-abcd****wxyz" — visible characters
+    # either side of the ``*`` run are still key material. Listed before the
+    # plain key shape so a long visible prefix does not leave the tail behind.
+    r"\bsk-[A-Za-z0-9_-]*\*[A-Za-z0-9_*.-]*[A-Za-z0-9_*]",
     # OpenAI-style keys (sk-..., sk-proj-...), Anthropic (sk-ant-...)
     r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b",
     # AWS access key id

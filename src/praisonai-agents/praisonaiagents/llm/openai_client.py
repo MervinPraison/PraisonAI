@@ -27,6 +27,7 @@ import inspect
 from pathlib import Path
 
 from ..errors import ToolExecutionError
+from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
 from .model_providers import DEFAULT_MODEL
@@ -2289,7 +2290,7 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2313,7 +2314,7 @@ class OpenAIClient:
         try:
             return self.sync_client.chat.completions.create(**_normalize_chat_params(params))
         except Exception as e:
-            self.logger.error(f"Error creating completion: {e}")
+            self.logger.error("Error creating completion: %s", redact_outbound(str(e)))
             raise
     
     async def acreate_completion(
@@ -2361,7 +2362,7 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2389,7 +2390,7 @@ class OpenAIClient:
         except InterruptedError:
             raise
         except Exception as e:
-            self.logger.error(f"Error creating async completion: {e}")
+            self.logger.error("Error creating async completion: %s", redact_outbound(str(e)))
             raise
     
     def chat_completion_with_tools(
