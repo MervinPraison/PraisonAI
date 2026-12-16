@@ -332,7 +332,7 @@ describe('Parse Utilities (Python Parity)', () => {
 
   describe('get_default', () => {
     it('should return default values', () => {
-      expect(get_default('llm')).toBe('gpt-4o-mini');
+      expect(get_default('llm')).toBe('gpt-6-luna');
       expect(get_default('temperature')).toBe(0.7);
     });
   });

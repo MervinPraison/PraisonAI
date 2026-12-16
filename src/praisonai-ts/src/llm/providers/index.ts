@@ -41,6 +41,7 @@ import type { LLMProvider, ProviderConfig } from './types';
 import { getDefaultRegistry } from './registry';
 import type { ProviderConstructor, ProviderRegistry } from './registry';
 import { getEnv } from '../openaiClientOptions';
+import { FALLBACK_DEFAULT_MODEL } from '../default-model';
 
 /**
  * Parse model string into provider and model ID
@@ -166,10 +167,10 @@ function isProviderInstance(value: unknown): value is LLMProvider {
 }
 
 /**
- * Get the default provider (OpenAI with gpt-4o-mini)
+ * Get the default provider (OpenAI with gpt-6-luna)
  */
 export function getDefaultProvider(config?: ProviderConfig): LLMProvider {
-  return createProvider('openai/gpt-4o-mini', config);
+  return createProvider(`openai/${FALLBACK_DEFAULT_MODEL}`, config);
 }
 
 /**

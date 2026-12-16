@@ -28,7 +28,7 @@ class CompletionResult:
 def chat_completion(
     messages: List[Dict[str, Any]],
     model: str = "gpt-4o-mini",
-    temperature: float = 1.0,
+    temperature: Optional[float] = 1.0,
     max_tokens: Optional[int] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     tool_choice: Optional[str] = None,
@@ -67,10 +67,11 @@ def chat_completion(
     call_kwargs = {
         'model': model,
         'messages': messages,
-        'temperature': temperature,
         'stream': stream,
         'timeout': timeout,
     }
+    if temperature is not None:
+        call_kwargs['temperature'] = temperature
     
     if max_tokens:
         call_kwargs['max_tokens'] = max_tokens
@@ -129,7 +130,7 @@ def chat_completion(
 async def achat_completion(
     messages: List[Dict[str, Any]],
     model: str = "gpt-4o-mini",
-    temperature: float = 1.0,
+    temperature: Optional[float] = 1.0,
     max_tokens: Optional[int] = None,
     tools: Optional[List[Dict[str, Any]]] = None,
     tool_choice: Optional[str] = None,
@@ -150,10 +151,11 @@ async def achat_completion(
     call_kwargs = {
         'model': model,
         'messages': messages,
-        'temperature': temperature,
         'stream': stream,
         'timeout': timeout,
     }
+    if temperature is not None:
+        call_kwargs['temperature'] = temperature
     
     if max_tokens:
         call_kwargs['max_tokens'] = max_tokens

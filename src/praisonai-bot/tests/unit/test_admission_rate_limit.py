@@ -123,8 +123,12 @@ def test_prune_runs_at_bounded_interval(monkeypatch):
         AdmissionGate, "_prune_rate_limit_state",
         staticmethod(lambda pol, now, cap=4096: calls.append(now)),
     )
-    for i in range(50):
-        gate._check_rate_limit(f"user-{i}")
+    async def run():
+        for i in range(50):
+            async with gate.admit(session_id=f"user-{i}"):
+                pass
+
+    asyncio.run(run())
     assert len(calls) == 1
 
 

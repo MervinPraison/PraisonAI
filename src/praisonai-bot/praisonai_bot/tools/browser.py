@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 def create_browser_tool(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     headless: bool = True,
     profile: str = "default",
 ):

@@ -221,6 +221,7 @@ class Task:
             self.callback = on_task_complete
         self.status = TaskStatus(status) if status in TaskStatus._value2member_map_ else status
         self.result = result
+        self._last_agent_error: Optional[Exception] = None
         self.create_directory = create_directory
         self.images = images if images else []
         self.next_tasks = next_tasks if next_tasks else []

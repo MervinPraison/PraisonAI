@@ -58,6 +58,7 @@ pub mod gateway;
 pub mod guardrails;
 pub mod handoff;
 pub mod hooks;
+pub mod jobs;
 pub mod knowledge;
 pub mod llm;
 pub mod mcp;

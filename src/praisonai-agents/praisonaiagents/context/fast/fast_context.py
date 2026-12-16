@@ -27,6 +27,7 @@ import hashlib
 import json
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any
+from ...llm.model_providers import DEFAULT_MODEL
 
 from praisonaiagents.context.fast.result import FastContextResult, FileMatch, LineRange
 from praisonaiagents.context.fast.fast_context_agent import FastContextAgent
@@ -81,7 +82,7 @@ class FastContext:
         Parameters take precedence over environment variables.
         
         Environment variables:
-            FAST_CONTEXT_MODEL: LLM model name (default: gpt-4o-mini)
+            FAST_CONTEXT_MODEL: LLM model name (default: gpt-6-luna)
             FAST_CONTEXT_MAX_TURNS: Maximum search turns (default: 4)
             FAST_CONTEXT_PARALLELISM: Max parallel calls (default: 8)
             FAST_CONTEXT_TIMEOUT: Timeout in seconds (default: 30.0)
@@ -106,7 +107,7 @@ class FastContext:
         self.workspace_path = os.path.abspath(workspace_path or os.getcwd())
         
         # Apply environment variable overrides with defaults
-        self.model = model or os.environ.get(self.ENV_MODEL, "gpt-4o-mini")
+        self.model = model or os.environ.get(self.ENV_MODEL, DEFAULT_MODEL)
         self.max_turns = max_turns if max_turns is not None else int(os.environ.get(self.ENV_MAX_TURNS, "4"))
         self.max_parallel = max_parallel if max_parallel is not None else int(os.environ.get(self.ENV_MAX_PARALLEL, "8"))
         self.timeout = timeout if timeout is not None else float(os.environ.get(self.ENV_TIMEOUT, "30.0"))

@@ -30,17 +30,17 @@ def _detected_model() -> str:
     """Model for whichever provider credential is present (Issue #5609).
 
     Leads onboarding with the provider the operator already has
-    (Anthropic/Gemini/Ollama/…) instead of writing ``gpt-4o-mini``
+    (Anthropic/Gemini/Ollama/…) instead of writing ``gpt-6-luna``
     unconditionally. Reuses the gateway/bot config resolver (which itself
     bridges to the existing ``default_model_for_available_provider`` helper),
-    falling back to ``gpt-4o-mini`` only when nothing is detected.
+    falling back to ``gpt-6-luna`` only when nothing is detected.
     """
     try:
         from praisonai_bot.bots._config_schema import resolve_model_by_provider
 
         return resolve_model_by_provider()
     except Exception:  # pragma: no cover - detection is best-effort
-        return "gpt-4o-mini"
+        return "gpt-6-luna"
 
 
 def _provider_key_hint(model: str) -> str:
@@ -666,8 +666,9 @@ class OnboardWizard:
                 console.print("  [dim]Kept existing file[/dim]")
                 return
 
-        with open(self.config_path, "w") as f:
-            f.write(yaml_content)
+        from ...gateway.admin import _replace_gateway_config
+
+        _replace_gateway_config(self.config_path, yaml_content)
         console.print(f"  [green]✓[/green] Written to [cyan]{self.config_path}[/cyan]")
 
         # Step 5c: Verify a real agent turn (#4042). The channel probe above
@@ -748,7 +749,7 @@ class OnboardWizard:
             f"  [cyan]{_magic_link_url}[/cyan]\n"
             f"  [dim]Click to authenticate instantly (no token needed)[/dim]\n\n"
             f"[bold]🦅 Dashboard UI:[/bold]\n"
-            f"  [cyan]praisonai dashboard[/cyan]     [dim]→ http://127.0.0.1:8082 (or: praisonai claw)[/dim]\n\n"
+            f"  [cyan]praisonai dashboard[/cyan]     [dim]→ http://127.0.0.1:8082[/dim]\n\n"
             f"[bold]Gateway endpoints:[/bold]\n"
             f"  Health (public):  [cyan]{_health_url}[/cyan]\n"
             f"  Info (authed):    [cyan]{_info_url}[/cyan]\n"
@@ -1155,8 +1156,9 @@ class OnboardWizard:
         default_bot_config_path = import_code_module("praisonai_code.cli._paths").default_bot_config_path
         cfg_path = default_bot_config_path()
         os.makedirs(cfg_path.parent, exist_ok=True)
-        with open(cfg_path, "w") as f:
-            f.write(yaml_content)
+        from ...gateway.admin import _replace_gateway_config
+
+        _replace_gateway_config(cfg_path, yaml_content)
         print(f"\n✓ Written to {cfg_path}")
         if env_file:
             print(f"✓ Secrets saved to {env_file} (chmod 600)")

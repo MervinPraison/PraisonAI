@@ -60,7 +60,7 @@ def test_run_wrapper_command_exits_one_without_traceback(monkeypatch):
         ("workflow", ["list"]),
         ("registry", ["list"]),
         ("memory", ["show"]),
-        ("skills", ["list"]),
+        ("skills", ["validate", "example"]),
         ("hooks", ["list"]),
         ("eval", ["accuracy", "agent", "--input", "x", "--expected", "y"]),
         ("package", ["list"]),

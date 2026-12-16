@@ -49,17 +49,49 @@ _DEFAULT_SENSITIVE_KEYS = frozenset({
 _REDACTED = "***REDACTED***"
 
 
-def _default_redactor(obj: Any, sensitive: frozenset = _DEFAULT_SENSITIVE_KEYS) -> Any:
-    """Recursively redact values whose key matches a sensitive name."""
-    if isinstance(obj, dict):
-        return {
-            k: (_REDACTED if isinstance(k, str) and k.lower() in sensitive
-                else _default_redactor(v, sensitive))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, (list, tuple)):
-        return type(obj)(_default_redactor(v, sensitive) for v in obj)
-    return obj
+def _default_redactor(
+    obj: Any,
+    sensitive: frozenset = _DEFAULT_SENSITIVE_KEYS,
+    _active: Optional[set] = None,
+    redact_text: Optional[Callable[[str], str]] = None,
+) -> Any:
+    """Redact tool data and bound traversal of nested containers."""
+    if redact_text is not None and isinstance(obj, str):
+        return redact_text(obj)
+    if not isinstance(obj, (dict, list, tuple)):
+        return obj
+    active = set() if _active is None else _active
+    identity = id(obj)
+    if identity in active or len(active) >= 100:
+        return _REDACTED
+    active.add(identity)
+    try:
+        if isinstance(obj, dict):
+            redacted = {}
+            next_suffix = {}
+            for key, value in obj.items():
+                cleaned_key = key
+                if redact_text is not None and isinstance(key, str):
+                    cleaned_key = redact_text(key)
+                    if cleaned_key != key:
+                        suffix = next_suffix.get(cleaned_key, 2)
+                        candidate = cleaned_key
+                        while candidate in obj or candidate in redacted:
+                            candidate = f"{cleaned_key}_{suffix}"
+                            suffix += 1
+                        next_suffix[cleaned_key] = suffix
+                        cleaned_key = candidate
+                redacted[cleaned_key] = (
+                    _REDACTED if isinstance(key, str) and key.lower() in sensitive
+                    else _default_redactor(value, sensitive, active, redact_text)
+                )
+            return redacted
+        values = [_default_redactor(v, sensitive, active, redact_text) for v in obj]
+        if isinstance(obj, tuple):
+            return type(obj)._make(values) if hasattr(obj, "_fields") else tuple(values)
+        return values
+    finally:
+        active.remove(identity)
 
 
 class AuditLogHook:

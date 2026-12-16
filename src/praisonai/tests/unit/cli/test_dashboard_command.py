@@ -32,7 +32,7 @@ def test_run_aiui_dashboard_returns_false_on_subprocess_failure():
             assert _run_aiui_dashboard(3000, "127.0.0.1", console) is False
 
 
-# `praisonai dashboard` is the same app as `praisonai claw`; --unified keeps the older launcher.
+# `praisonai dashboard` opens the full dashboard; --unified keeps the older launcher.
 def _run(args, monkeypatch):
     from typer.testing import CliRunner
 
@@ -53,14 +53,14 @@ def _run(args, monkeypatch):
 def test_dashboard_defaults_to_claw(monkeypatch):
     result, calls = _run([], monkeypatch)
     assert result.exit_code == 0, result.output
-    assert calls["claw"] == [{"port": 8082, "host": "127.0.0.1", "app_file": None, "reload": False}]
+    assert calls["claw"] == [{"port": 8082, "host": "127.0.0.1", "app_file": None, "reload": False, "config": None}]
     assert calls["auto_start"] == []
 
 
 def test_dashboard_passes_claw_flags(monkeypatch):
     result, calls = _run(["--port", "9000", "--app", "my.py", "--reload"], monkeypatch)
     assert result.exit_code == 0, result.output
-    assert calls["claw"] == [{"port": 9000, "host": "127.0.0.1", "app_file": "my.py", "reload": True}]
+    assert calls["claw"] == [{"port": 9000, "host": "127.0.0.1", "app_file": "my.py", "reload": True, "config": None}]
 
 
 def test_unified_flag_keeps_the_older_launcher(monkeypatch):
@@ -71,4 +71,16 @@ def test_unified_flag_keeps_the_older_launcher(monkeypatch):
 
 def test_old_flags_still_select_the_unified_launcher(monkeypatch):
     _, calls = _run(["--aiui", "--no-auto-start"], monkeypatch)
+    assert calls["claw"] == [] and calls["auto_start"] == []
+
+
+def test_dashboard_passes_team_config(monkeypatch):
+    result, calls = _run(["--config", "team-chat.yaml"], monkeypatch)
+    assert result.exit_code == 0, result.output
+    assert calls["claw"][0]["config"] == "team-chat.yaml"
+
+
+def test_team_config_is_refused_with_the_unified_launcher(monkeypatch):
+    result, calls = _run(["--config", "team-chat.yaml", "--unified"], monkeypatch)
+    assert result.exit_code == 1
     assert calls["claw"] == [] and calls["auto_start"] == []

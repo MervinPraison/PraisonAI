@@ -16,14 +16,19 @@ _BOT_COMMANDS = {
     "identity": ("praisonai_bot.cli.commands.identity", "app"),
     "onboard": ("praisonai_bot.cli.commands.onboard", "app"),
     "kanban": ("praisonai_bot.cli.commands.kanban", "app"),
+    "dashboard": ("praisonai_bot.cli.commands.claw", "app"),
+    # Deprecated alias of ``dashboard``: still runs (with a notice), not listed.
     "claw": ("praisonai_bot.cli.commands.claw", "app"),
     "mint_link": ("praisonai_bot.cli.commands.mint_link", "app"),
 }
 
 
+_DEPRECATED = frozenset({"claw"})
+
+
 class _BotCommandGroup(TyperGroup):
     def list_commands(self, ctx: click.Context) -> List[str]:
-        return sorted(key.replace("_", "-") for key in _BOT_COMMANDS)
+        return sorted(key.replace("_", "-") for key in _BOT_COMMANDS if key not in _DEPRECATED)
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> Optional[click.Command]:
         key = cmd_name

@@ -10,12 +10,14 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
@@ -752,6 +754,54 @@ class DeliveryRouter:
         # If nothing matches, it might be an undefined alias
         raise ValueError(f"Cannot resolve target '{target}': not a platform, alias, or platform:channel format")
     
+    async def _outbox_chunks(self, bot, text, payload, checkpoint):
+        from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
+
+        text_hash = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+        if "chunks" in payload:
+            if payload["chunk_text_hash"] != text_hash:
+                raise ValueError("Outbound text policy changed after planning")
+            return payload["chunks"]
+
+        caps = getattr(bot, "platform_capabilities", None)
+        limit = getattr(caps, "max_message_length", None)
+        if not isinstance(limit, int) or limit <= 0:
+            return [text]
+        configured = getattr(getattr(bot, "config", None), "max_message_length", None)
+        if isinstance(configured, int) and configured > 0:
+            limit = min(limit, configured)
+        unit = getattr(caps, "length_unit", "codepoints")
+        if _calculate_length(text, unit) <= limit:
+            return [text]
+
+        chunks = chunk_message(text, max_length=limit, preserve_fences=True, length_unit=unit)
+        payload["chunks"] = enforce_hard_cap(chunks, limit, length_unit=unit)
+        payload["chunk_text_hash"] = text_hash
+        await checkpoint(payload)
+        return payload["chunks"]
+
+    async def _send_outbox(self, bot, limiter, progress, channel_id, text, **kwargs):
+        from ._resilience import _outbox_managed_send
+
+        payload, checkpoint = progress
+        chunks = await self._outbox_chunks(bot, text, payload, checkpoint)
+        if len(chunks) <= 1:
+            return await bot.send_message(channel_id, text, **kwargs)
+
+        sent = payload.get("chunks_sent", 0)
+        token = _outbox_managed_send.set(True)
+        try:
+            for index in range(sent, len(chunks)):
+                if index > sent and limiter is not None:
+                    await limiter.acquire(channel_id)
+                result = await bot.send_message(channel_id, chunks[index], **kwargs)
+                if result is False or getattr(result, "status", None) == "failed":
+                    return result
+                payload["chunks_sent"] = index + 1
+                await checkpoint(payload)
+        finally:
+            _outbox_managed_send.reset(token)
+
     async def deliver(
         self,
         target: str,
@@ -762,6 +812,7 @@ class DeliveryRouter:
         category: Optional[str] = None,
         identity: Optional[str] = None,
         _on_delivered: Optional[Callable[[Any, SessionSource, str], None]] = None,
+        _outbox_progress=None,
     ) -> bool:
         """
         Deliver a message to a target.
@@ -893,16 +944,19 @@ class DeliveryRouter:
                     )
 
             try:
+                send = bot.send_message
+                if _outbox_progress is not None:
+                    send = partial(self._send_outbox, bot, limiter, _outbox_progress)
                 # Thread the resolved thread_id through so a target that names a
                 # thread (Slack thread_ts, Telegram forum topic, Discord thread)
                 # is delivered into that thread. Passed only when present and
                 # only if the adapter accepts it, so adapters without a
                 # ``thread_id`` parameter are completely unaffected.
                 if thread_id is not None and _accepts_thread_id(bot):
-                    result = await bot.send_message(channel_id, text, thread_id=thread_id)
+                    result = await send(channel_id, text, thread_id=thread_id)
                 else:
                     thread_id = None
-                    result = await bot.send_message(channel_id, text)
+                    result = await send(channel_id, text)
                 # An adapter that explicitly returns ``False`` is signalling a
                 # failed send without raising. Treat that as a failure so we do
                 # not cache the idempotency key or clear a dead target for a

@@ -87,7 +87,7 @@ jobs:
       env:
         PRAISONAI_TEST_TIER: smoke
         PRAISONAI_ALLOW_NETWORK: '0'
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
       shell: bash
       run: |
         set -euo pipefail
@@ -121,7 +121,7 @@ jobs:
       env:
         PRAISONAI_TEST_TIER: smoke
         PRAISONAI_ALLOW_NETWORK: '0'
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
         OPENAI_API_KEY: 'test-key'
       shell: bash
       run: |
@@ -383,7 +383,7 @@ jobs:
       env:
         PRAISONAI_TEST_TIER: main
         PRAISONAI_ALLOW_NETWORK: '0'
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
         OPENAI_API_KEY: 'test-key'
         ANTHROPIC_API_KEY: 'test-key'
         GOOGLE_API_KEY: 'test-key'
@@ -487,7 +487,7 @@ jobs:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         # Pinned like the other jobs: the OPENAI_MODEL_NAME secret names a model
         # this key's project cannot use (403 model_not_found).
-        OPENAI_MODEL_NAME: gpt-4o-mini
+        OPENAI_MODEL_NAME: gpt-6-luna
       run: |
         cd src/praisonai
         python -m pytest tests/ \

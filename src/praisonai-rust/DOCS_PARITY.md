@@ -1,6 +1,6 @@
 # Documentation Parity Tracker (Rust)
 
-> **Categories:** 68 | **Documented:** 68 | **Parity:** 100.0%
+> **Categories:** 69 | **Documented:** 69 | **Parity:** 100.0%
 
 This report compares **Rust SDK feature categories** against **Rust documentation** (docs/rust/).
 
@@ -8,8 +8,8 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 | Metric | Count |
 |--------|-------|
-| Feature Categories | 68 |
-| **Documented Categories** | **68** |
+| Feature Categories | 69 |
+| **Documented Categories** | **69** |
 | **Undocumented Categories** | **0** |
 | **Parity** | **100.0%** |
 
@@ -18,7 +18,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 6 | 1 | 53 |
-| ✅ Agent | 39 | 5 | 635 |
+| ✅ Agent | 39 | 5 | 636 |
 | ✅ Agent-to-Agent (A2A) | 6 | 1 | 85 |
 | ✅ Approval | 2 | 1 | 163 |
 | ✅ Audio | 3 | 1 | 101 |
@@ -31,13 +31,13 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Citations | 2 | 1 | 71 |
 | ✅ Code Execution | 5 | 1 | 104 |
 | ✅ Conditions | 1 | 1 | 132 |
-| ✅ Configuration | 2 | 1 | 128 |
-| ✅ Context Management | 21 | 1 | 83 |
+| ✅ Configuration | 2 | 1 | 142 |
+| ✅ Context Management | 21 | 1 | 96 |
 | ✅ Criteria | 4 | 1 | 70 |
 | ✅ Database | 2 | 1 | 198 |
 | ✅ Display | 12 | 1 | 64 |
 | ✅ Documents | 1 | 1 | 71 |
-| ✅ Embeddings | 8 | 2 | 143 |
+| ✅ Embeddings | 8 | 2 | 145 |
 | ✅ Evaluation | 5 | 1 | 100 |
 | ✅ Events | 3 | 1 | 114 |
 | ✅ Execution | 3 | 1 | 105 |
@@ -49,8 +49,9 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Handoffs | 13 | 1 | 276 |
 | ✅ Hooks | 12 | 1 | 339 |
 | ✅ Image | 4 | 1 | 85 |
+| ✅ Jobs | 11 | 1 | 233 |
 | ✅ Knowledge | 12 | 1 | 150 |
-| ✅ LLM | 10 | 1 | 151 |
+| ✅ LLM | 10 | 1 | 241 |
 | ✅ Loops | 7 | 1 | 134 |
 | ✅ MCP | 11 | 1 | 200 |
 | ✅ Memory | 11 | 1 | 273 |
@@ -62,10 +63,10 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Plugins | 11 | 1 | 62 |
 | ✅ Process | 2 | 1 | 257 |
 | ✅ Prompts | 4 | 1 | 80 |
-| ✅ Providers | 3 | 1 | 74 |
+| ✅ Providers | 3 | 1 | 87 |
 | ✅ Query | 5 | 1 | 57 |
 | ✅ RAG | 6 | 1 | 78 |
-| ✅ Realtime | 3 | 1 | 66 |
+| ✅ Realtime | 3 | 1 | 87 |
 | ✅ Reflection | 4 | 1 | 129 |
 | ✅ Retrieval | 4 | 1 | 72 |
 | ✅ Routing | 1 | 1 | 78 |
@@ -82,7 +83,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 60 |
-| ✅ Vision | 3 | 1 | 65 |
+| ✅ Vision | 3 | 1 | 66 |
 | ✅ Web | 5 | 2 | 185 |
 | ✅ Workflows | 5 | 1 | 69 |
 
@@ -90,7 +91,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ CLI (1 docs, 122 lines)
+- ℹ️ CLI (1 docs, 162 lines)
 
 ---
 

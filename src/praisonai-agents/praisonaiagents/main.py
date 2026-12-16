@@ -497,7 +497,9 @@ def display_error(message: str, console=None):
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
+    from .secrets import redact_outbound
+    # Provider errors can echo the API key (e.g. a 401 body); never render it.
+    message = redact_outbound(_clean_display_content(str(message)))
 
     # Execute synchronous callbacks
     execute_sync_callback('error', message=message)

@@ -40,6 +40,40 @@ describe('KnowledgeBase', () => {
       expect(kb.size).toBe(2);
     });
 
+    it.each([{ vectors: [[1, 0]] }, { vectors: [[1, 0], [0, 1], [1, 1]] }])(
+      'rejects a mismatched batch ($vectors) without publishing partial documents',
+      async ({ vectors }) => {
+        const indexed = createKnowledgeBase({
+          embeddingProvider: {
+            embed: async () => [1, 0],
+            embedBatch: async () => vectors,
+          },
+        });
+        const previous = await indexed.add({ id: 'existing', content: 'old content' });
+
+        await expect(indexed.addBatch([
+          { id: 'existing', content: 'replacement' },
+          { id: 'new', content: 'new content' },
+        ])).rejects.toThrow('Expected 2 embeddings');
+        expect(indexed.list()).toEqual([previous]);
+      },
+    );
+
+    it('keeps each embedding aligned with its document', async () => {
+      const indexed = createKnowledgeBase({
+        embeddingProvider: {
+          embed: async () => [1, 0],
+          embedBatch: async () => [[1, 0], [0, 1]],
+        },
+      });
+      const batch = await indexed.addBatch([
+        { id: 'first', content: 'first content' },
+        { id: 'second', content: 'second content' },
+      ]);
+      expect(batch.map(document => document.embedding)).toEqual([[1, 0], [0, 1]]);
+      expect((await indexed.search('query')).map(result => result.document.id)).toEqual(['first']);
+    });
+
     it('should list all documents', async () => {
       await kb.add({ id: 'doc1', content: 'First' });
       await kb.add({ id: 'doc2', content: 'Second' });

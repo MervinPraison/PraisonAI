@@ -119,9 +119,19 @@ def test_narrow_terminal_keeps_cost_visible(collector):
 
 
 
-def test_unset_model_uses_context_manager_default_limit(collector):
-    # _get_context_manager falls back to gpt-4o-mini; its limit is known.
+def test_unset_model_uses_context_manager_default_limit(collector, monkeypatch):
+    # _get_context_manager falls back to gpt-6-luna; its limit is known (922k).
+    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
     tui = AsyncTUI(config=AsyncTUIConfig(model=None))
     tui._conversation_history = [{"role": "user", "content": "hello " * 200}]
     tui._refresh_usage_status()
+    assert "/922.0k (" in tui._usage_status
+
+
+def test_unset_model_respects_openai_model_name_env(collector, monkeypatch):
+    monkeypatch.setenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+    tui = AsyncTUI(config=AsyncTUIConfig(model=None))
+    tui._conversation_history = [{"role": "user", "content": "hello " * 200}]
+    tui._refresh_usage_status()
+    assert tui._get_context_manager().model == "gpt-4o-mini"
     assert "/128.0k (" in tui._usage_status

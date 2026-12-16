@@ -21,6 +21,7 @@ received]"``) instead of silently dropping the user's message.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -39,7 +40,10 @@ class SttConfig:
         enabled: Transcribe inbound audio. On by default (Issue #2721).
         echo_transcripts: Echo the recognised text back to the user.
         language: Optional forced language code (``"en"``, ``"es"`` …).
-        model: Optional STT model override (default: ``openai/whisper-1``).
+        model: Optional STT model override. Its provider prefix picks the
+            provider (``openai/whisper-1``, ``groq/whisper-large-v3`` …). When
+            unset, the first provider with a credential in the environment is
+            used.
     """
 
     enabled: bool = True
@@ -124,6 +128,77 @@ def resolve_stt_config(config: Any) -> SttConfig:
     )
 
 
+# Cloud STT providers tried, in order, when no ``stt.model`` is configured
+# (Issue #7628): the first one whose credential is present wins.
+_STT_MODELS_BY_KEY = (
+    ("OPENAI_API_KEY", "openai/whisper-1"),
+    ("GROQ_API_KEY", "groq/whisper-large-v3"),
+)
+
+# Process-local status of automatic routing. Explicit model calls do not
+# affect the default path, which other channels may still be using.
+_STT_OWNER = ("capability", "stt/default")
+
+
+def _resolve_stt_model(model: Optional[str] = None) -> Optional[str]:
+    """Return the STT model to use, or ``None`` when no provider is available.
+
+    An explicit ``model`` always wins. Otherwise the first provider in
+    ``_STT_MODELS_BY_KEY`` whose API key is set is chosen, so a gateway with
+    only a Groq key transcribes without extra configuration.
+    """
+    if model:
+        return model
+    for env_var, candidate in _STT_MODELS_BY_KEY:
+        if os.environ.get(env_var):
+            return candidate
+    return None
+
+
+def _stt_registry() -> Any:
+    """The process-local degraded registry merged into gateway ``health()``."""
+    try:
+        from ._session import _DURABILITY_REGISTRY
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("Degraded registry unavailable: %s", e)
+        return None
+    return _DURABILITY_REGISTRY
+
+
+def _mark_stt_degraded(model: Optional[str]) -> None:
+    registry = _stt_registry()
+    if registry is None:
+        return
+    try:
+        from praisonaiagents.gateway import DegradedOwner
+
+        if model:
+            hint = f"Check credentials and availability for {model}, and verify the audio."
+        else:
+            hint = "Check OPENAI_API_KEY, GROQ_API_KEY or stt.model."
+        registry.mark(
+            DegradedOwner(
+                owner_kind=_STT_OWNER[0],
+                owner_id=_STT_OWNER[1],
+                state="cold",
+                reason="last automatic speech-to-text transcription failed",
+                retry_hint=f"{hint} Then run: praisonai gateway status --json",
+            )
+        )
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("Could not record STT degradation: %s", e)
+
+
+def _clear_stt_degraded() -> None:
+    registry = _stt_registry()
+    if registry is None:
+        return
+    try:
+        registry.clear(*_STT_OWNER)
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("Could not clear STT degradation: %s", e)
+
+
 def transcribe_media_path(
     audio_path: str,
     *,
@@ -137,28 +212,32 @@ def transcribe_media_path(
     tools. Returns the transcript, or ``None`` when transcription is
     unavailable or fails — callers should fall back to a placeholder rather than
     drop the message.
+
+    If no provider is detected, the tool still gets to resolve its default.
+    Automatic attempts report their last outcome in ``gateway status --json``.
+    A channel with an explicit model leaves the shared default status alone.
     """
     if not audio_path:
         return None
+    resolved = _resolve_stt_model(model)
     try:
         from praisonai_bot.tools.audio import stt_tool
-    except Exception as e:  # pragma: no cover — optional heavy deps
-        logger.warning("STT tool unavailable: %s", e)
-        return None
 
-    try:
-        result = stt_tool(audio_path, language=language, model=model)
-    except Exception as e:
-        logger.error("Audio transcription error: %s", e)
-        return None
+        result = stt_tool(audio_path, language=language, model=resolved)
+    except Exception as exc:
+        result = {"success": False, "error": str(exc)}
 
     if result.get("success"):
+        if not model:
+            _clear_stt_degraded()
         text = (result.get("text") or "").strip()
         if text:
             logger.info("Transcribed voice message: %s...", text[:50])
             return text
         return None
 
+    if not model:
+        _mark_stt_degraded(resolved)
     logger.warning("STT failed: %s", result.get("error"))
     return None
 
@@ -178,7 +257,6 @@ async def transcribe_audio_bytes(
     voice note is never silently dropped.
     """
     import asyncio
-    import os
 
     from ._media import cache_inbound_media, resolve_max_inbound_media_bytes
 

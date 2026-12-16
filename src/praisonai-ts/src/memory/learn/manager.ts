@@ -18,6 +18,7 @@
 
 import { LearnBackend, LearnMode, LearnScope, type LearnConfig } from '../../config/index';
 import { BaseLLM } from '../../llm/index';
+import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 import { Logger } from '../../utils/logger';
 import {
   toLearnEntryDict,
@@ -551,7 +552,7 @@ Return empty arrays if nothing is found for a category.`;
     if (typeof llm === 'function') {
       response = await llm(prompt);
     } else {
-      const model = llm || this.config.llm || 'gpt-4o-mini';
+      const model = llm || this.config.llm || FALLBACK_DEFAULT_MODEL;
       const client = new BaseLLM({ model, responseFormat: { type: 'json_object' } });
       response = (await client.generate(prompt)).text;
     }
@@ -569,7 +570,7 @@ Return empty arrays if nothing is found for a category.`;
    * Process a conversation to extract learnings automatically (manager.py:494-608).
    *
    * @param messages    `{ role, content }` messages.
-   * @param llm         Model name (default `gpt-4o-mini`, manager.py:558) or a {@link LearnExtractor}.
+   * @param llm         Model name (default `gpt-6-luna`, manager.py:558) or a {@link LearnExtractor}.
    * @param extractOnly Extract without storing (used by PROPOSE mode, memory_mixin.py:731-735).
    */
   async processConversation(

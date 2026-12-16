@@ -10,37 +10,73 @@ base="${POLICY_SHA:-${GITHUB_SHA:?missing main commit}}"
 [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive issue or PR number" >&2; exit 1; }
 [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a main commit SHA" >&2; exit 1; }
 
+skip_automatic_run() {
+  printf '::notice::%s\n' "$1"
+  printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+  echo 'skip=true' >> "$GITHUB_OUTPUT"
+}
+
+daily_usage() {
+  local event="$1" today="$2" limit="$3" ids id status started count=0 remaining filter
+  local url="repos/$repo/actions/workflows/claude.yml/runs?event=$event&created=%3E%3D${today}T00:00:00Z&per_page=100"
+  filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\")"
+  if [[ "$event" == issues ]]; then
+    gh api --paginate "$url" --jq "$filter | select(.conclusion != \"cancelled\") | .id" | awk 'END {print NR}'
+    return
+  fi
+
+  # A green workflow can skip Claude entirely. Filter out forks and check
+  # actual step execution only while these runs could still exhaust the cap.
+  # GitHub caps a filtered workflow search at 1,000 rows even with pagination.
+  filter='if .total_count >= 1000 then error("Incomplete Claude review history") else . end | '"$filter"
+  ids=$(gh api --paginate "$url" --jq "$filter | select(.head_repository.full_name == \"$repo\") | [.id, .status] | @tsv" |
+    sort -u -k1,1) || return 1
+  remaining=$(grep -c . <<< "$ids" || true)
+  while read -r id status; do
+    (( count + remaining >= limit )) || break
+    # Order simultaneous requests by run ID. Earlier live runs reserve a
+    # slot during setup. On completion only actual launches still count.
+    # A rerun keeps its old ID, so it must also respect newer reservations.
+    if [[ "$status" == queued || "$status" == in_progress ]] &&
+        (( id < GITHUB_RUN_ID || ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
+      started=reserved
+    else
+      started=$(gh api --paginate "repos/$repo/actions/runs/$id/jobs?filter=all&per_page=100" --jq '
+        .jobs[] | select(.name == "prepare") | .steps[]?
+        | select(.name == "Run Claude" and .started_at != null and .conclusion != "skipped")
+        | .name') || return 1
+    fi
+    # Count each run at most once, including attempts cancelled after launch.
+    if [[ -n "$started" ]]; then
+      count=$((count + 1))
+      (( count < limit )) || break
+    fi
+    remaining=$((remaining - 1))
+  done <<< "$ids"
+  echo "$count"
+}
+
 check_daily_limit() {
-  local event="${GITHUB_EVENT_NAME:-}" max_daily
+  local event="${GITHUB_EVENT_NAME:-}" max_daily default_limit today count
   if [[ "$event" == 'issues' ]]; then
-    max_daily="${CLAUDE_MAX_DAILY_RUNS:-20}"
+    default_limit=20
+    max_daily="${CLAUDE_MAX_DAILY_RUNS:-}"
   elif [[ "$event" == 'pull_request' ]]; then
-    max_daily="${CLAUDE_MAX_DAILY_PR_REVIEWS:-20}"
+    default_limit=75
+    max_daily="${CLAUDE_MAX_DAILY_PR_REVIEWS:-}"
   else
     return 0
   fi
-  [[ "$max_daily" =~ ^[0-9]{1,9}$ ]] || max_daily=20
+  [[ "$max_daily" =~ ^[0-9]{1,9}$ ]] || max_daily=$default_limit
   max_daily=$((10#$max_daily))
   (( max_daily > 0 )) || return 0
-  local today ids count jq_filter
   today=$(date -u +%Y-%m-%d)
-  if [[ "$event" == 'pull_request' ]]; then
-    jq_filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"pull_request\" and .conclusion != \"skipped\") | .id"
-  else
-    jq_filter=".workflow_runs[] | select((.id | tostring) != \"${GITHUB_RUN_ID:-0}\" and .event == \"$event\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\") | .id"
-  fi
-  if ! ids=$(gh api --paginate "repos/$repo/actions/workflows/claude.yml/runs?created=%3E%3D${today}T00:00:00Z&per_page=100" \
-    --jq "$jq_filter"); then
-    printf 'Could not verify the daily automatic Claude limit. Skipping #%s; use workflow_dispatch to override.\n' \
-      "$number" >> "$GITHUB_STEP_SUMMARY"
-    echo 'skip=true' >> "$GITHUB_OUTPUT"
+  if ! count=$(daily_usage "$event" "$today" "$max_daily"); then
+    skip_automatic_run "Could not verify the daily automatic Claude limit. Skipping #$number. Use workflow_dispatch to override."
     return 1
   fi
-  count=$(grep -c . <<< "$ids" || true)
   if (( count >= max_daily )); then
-    printf 'Daily automatic Claude limit reached (%s/%s %s runs on %s UTC). Skipping #%s; use workflow_dispatch to override.\n' \
-      "$count" "$max_daily" "$event" "$today" "$number" >> "$GITHUB_STEP_SUMMARY"
-    echo 'skip=true' >> "$GITHUB_OUTPUT"
+    skip_automatic_run "Daily automatic Claude limit reached ($count/$max_daily $event runs on $today UTC). Skipping #$number. Use workflow_dispatch to override."
     return 1
   fi
   return 0
@@ -100,6 +136,8 @@ Summarize the change, affected packages and exact recommended test commands.
 Keep GitHub and agent instructions outside the patch. Route security reports
 through SECURITY.md. If no in-repo change is justified or human intervention is
 required, explain why. Start with exactly Status: PATCH_READY or Status: NO_CHANGE.
+When PATCH_READY, put a concise conventional-commit PR title on line 2 as:
+Title: <type>(<scope>): <concise summary>
 Workflow jobs handle test execution and PR publication.
 
 --- Issue context ---
@@ -116,9 +154,7 @@ PROMPT
         reviews=$(gh api --paginate "repos/$repo/pulls/$number/reviews?per_page=100" \
           --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
         if grep -F ":$head_sha -->" <<< "$reviews" > /dev/null; then
-          printf "PR #%s commit \`%s\` was already reviewed. Skipping duplicate review.\n" \
-            "$number" "$head_sha" >> "$GITHUB_STEP_SUMMARY"
-          echo 'skip=true' >> "$GITHUB_OUTPUT"
+          skip_automatic_run "PR #$number commit $head_sha was already reviewed. Skipping duplicate review."
           return
         fi
       fi
@@ -198,7 +234,21 @@ validate_grade() {
   local first_line
   first_line=$(head -n 1 "$1")
   [[ "$first_line" =~ ^SDK\ value:\ (Strong|Marginal|Insufficient)$ ]] ||
-    { echo "Claude did not return a valid SDK value grade" >&2; return 1; }
+    {
+      echo "Claude did not return a valid SDK value grade" >&2
+      # Show what came back so the cause (empty output, usage limit, preamble) is visible.
+      # Model output is untrusted: pause workflow-command parsing with a random token.
+      local stop_token
+      stop_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+      echo "::stop-commands::$stop_token" >&2
+      # Diagnostics are best effort: under set -e a failure here must not skip the resume.
+      printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1" || true)" >&2
+      head -n 5 "$1" | cut -c1-200 | sed 's/^/| /' >&2 || true
+      # cat -v -e -t reveals a BOM, CR or trailing spaces that would fail the match.
+      printf 'First line, escaped: %s\n' "$(head -n 1 "$1" | cat -v -e -t | cut -c1-200 || true)" >&2
+      echo "::$stop_token::" >&2
+      return 1
+    }
 }
 
 read_pr_meta() {
@@ -224,6 +274,7 @@ run_claude() {
   if [[ "$mode" == fix-issue ]]; then
     tools="Read,Edit,Write,Glob,Grep"
     workdir="$handoff/source"
+    rm -rf "$workdir"
     mkdir -p "$workdir"
     git checkout-index --all --prefix="$workdir/"
   elif [[ "$mode" == fix-pr ]]; then
@@ -378,6 +429,24 @@ verify_fix() {
   fi
 }
 
+resolve_pr_title() {
+  local fix_md="$1" issue_title="$2" candidate=""
+  candidate=$(head -n 5 "$fix_md" | sed -n 's/^Title:[[:space:]]*//p' | head -n 1 || true)
+  if [[ -z "$candidate" ]]; then
+    candidate="$issue_title"
+  fi
+  candidate=$(printf '%s' "$candidate" | tr '\r\n\t' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+  if (( ${#candidate} > 120 )); then
+    candidate="${candidate:0:117}..."
+  fi
+  if [[ -z "$candidate" ]]; then
+    candidate="Fix #$number"
+  elif [[ "$candidate" == -* ]]; then
+    candidate="Fix #$number: $candidate"
+  fi
+  printf '%s' "$candidate"
+}
+
 publish_fix() {
   if [[ "$mode" == fix-pr ]]; then
     local HEAD_SHA="" HEAD_REF="" pr cur_sha cur_ref cur_repo workdir
@@ -409,18 +478,21 @@ publish_fix() {
       -F "body=@$handoff/fix-comment.md" --jq .html_url
     return
   fi
-  local branch="claude/issue-$number-$GITHUB_RUN_ID" existing remote_head
+  local branch="claude/issue-$number-$GITHUB_RUN_ID" existing remote_head issue_json issue_title pr_title
   existing=$(gh pr list --repo "$repo" --head "$branch" --state all --json url --jq '.[0].url // empty')
   if [[ -n "$existing" ]]; then
     printf '%s\n' "$existing"
     return
   fi
-  gh api "repos/$repo/issues/$number" --jq .state | grep -x open > /dev/null
+  issue_json=$(gh api "repos/$repo/issues/$number")
+  [[ "$(jq -r .state <<< "$issue_json")" == 'open' ]]
+  issue_title=$(jq -r '.title // ""' <<< "$issue_json")
+  pr_title=$(resolve_pr_title "$publish/fix.md" "$issue_title")
   git switch -c "$branch"
   stage_fix_patch
   git -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' \
     -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-    commit -m "fix: address issue #$number"
+    commit -m "$pr_title"
   gh auth setup-git
   remote_head=$(git ls-remote --heads origin "refs/heads/$branch")
   if [[ -z "$remote_head" ]]; then
@@ -432,7 +504,7 @@ publish_fix() {
   fi
   {
     printf 'Fixes #%s\n\n' "$number"
-    cat "$publish/fix.md"
+    awk 'NR<=5 && /^Title:[[:space:]]*/ {next} {print}' "$publish/fix.md"
     if [[ "${PACKAGE_VALIDATION_RAN:-false}" == true ]]; then
       printf '\n\nValidation: patch checks and the maintainer-provided command passed in the Actions run.\n'
     else
@@ -440,7 +512,7 @@ publish_fix() {
     fi
   } > "$handoff/fix-body.md"
   gh pr create --repo "$repo" --base main --head "$branch" \
-    --title "Fix #$number" --body-file "$handoff/fix-body.md"
+    --title "$pr_title" --body-file "$handoff/fix-body.md"
 }
 
 case "${1:-}" in

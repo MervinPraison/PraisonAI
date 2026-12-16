@@ -30,8 +30,9 @@ def kanban_list_cmd(
     status: Optional[str] = typer.Option(None, "--status", "-s", help="Filter by status (todo, ready, running, blocked, done)"),
     assignee: Optional[str] = typer.Option(None, "--assignee", "-a", help="Filter by assignee"),
     board: str = typer.Option("default", "--board", "-b", help="Board name"),
-    limit: int = typer.Option(50, "--limit", "-l", help="Maximum number of tasks to show"),
+    limit: int = typer.Option(50, "--limit", "-l", min=0, help="Maximum number of tasks to show"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+    claimable: bool = typer.Option(False, "--claimable", help="Show ready tasks without a claim (a snapshot, not a reservation)"),
 ):
     """List kanban tasks with optional filtering."""
     output = get_output_controller()
@@ -45,27 +46,36 @@ def kanban_list_cmd(
             filters['status'] = status
         if assignee:
             filters['assignee'] = assignee
+        if claimable:
+            filters['claimable'] = True
         
         tasks = store.list_tasks(filters)
-        
-        if len(tasks) > limit:
+
+        total = len(tasks)
+        limited = total > limit
+        if limited:
             tasks = tasks[:limit]
-        
+
         if json_output:
             result = {
                 'tasks': [task.to_dict() for task in tasks],
                 'count': len(tasks),
                 'filters': filters,
-                'limited': len(tasks) == limit
+                'limited': limited
             }
             output.print_json(result)
         else:
             # Pretty print table
-            if not tasks:
+            if not total:
                 output.print_info("No tasks found")
                 return
-            
-            output.print_info(f"Found {len(tasks)} tasks{' (limited)' if len(tasks) == limit else ''}")
+
+            if limited:
+                output.print_info(f"Found {total} tasks, showing {len(tasks)} (limited)")
+            else:
+                output.print_info(f"Found {len(tasks)} tasks")
+            if not tasks:
+                return
             output.print("")
             
             # Table header

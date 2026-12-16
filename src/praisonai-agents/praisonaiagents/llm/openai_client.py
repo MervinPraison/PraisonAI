@@ -19,14 +19,18 @@ import json
 import asyncio
 import threading
 from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
-from pydantic import BaseModel
-from dataclasses import dataclass
+from pydantic import BaseModel, ConfigDict
+from dataclasses import dataclass, fields, is_dataclass
+from types import SimpleNamespace
+from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
 
 from ..errors import ToolExecutionError
+from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
+from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -145,8 +149,178 @@ def _get_openai_classes():
 
 
 from ..agent.tool_execution import (
+    _content_part_to_data_uri,
+    _coerce_parts,
     try_append_multimodal_tool_result as _try_append_multimodal_tool_result,
 )
+
+def _encode_structured_tool_result(value: Any, *, media: bool = False) -> Any:
+    if isinstance(value, (date, datetime_time)):
+        return value.isoformat()
+    if not isinstance(value, BaseModel) and not (is_dataclass(value) and not isinstance(value, type)):
+        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+    content = getattr(value, "content", None) if media else None
+    if isinstance(value, BaseModel):
+        if not isinstance(content, list) or not any(_is_binary_image(p) for p in content):
+            return value.model_dump(mode="json")
+        model_type = type(value)
+        if "content" not in model_type.model_fields and not model_type.__pydantic_decorators__.model_serializers:
+            if value.model_extra and "content" in value.model_extra:
+                value = value.model_copy(update={"content": [_json_media_part(p) for p in content]})
+            return value.model_dump(mode="json")
+        return _dump_media_model(value)
+    result = {field.name: getattr(value, field.name) for field in fields(value)
+              if hasattr(value, field.name)}
+    if media and isinstance(result.get("content"), list):
+        result = {**result, "content": [_json_media_part(p) for p in result["content"]]}
+    return result
+
+
+def _contains_image_parts(parts: Any) -> bool:
+    return isinstance(parts, (list, tuple)) and any(
+        isinstance(part, dict) and part.get("type") in ("image", "image_url")
+        for part in parts
+    )
+
+
+def _media_content_key(model_type: type, serialized: dict) -> str:
+    if issubclass(model_type, BaseModel) and model_type.model_config.get("serialize_by_alias"):
+        field = model_type.model_fields.get("content")
+        if field is not None and field.serialization_alias and field.serialization_alias in serialized:
+            alias = field.serialization_alias
+            # Custom serializers can return both keys. Keep the configured
+            # alias unless only the canonical field carries the image.
+            if (
+                model_type.__pydantic_decorators__.model_serializers
+                and _contains_image_parts(serialized.get("content"))
+                and not _contains_image_parts(serialized[alias])
+            ):
+                return "content"
+            return alias
+    return "content"
+
+
+def _dump_media_model(value: BaseModel) -> Any:
+    from pydantic_core import core_schema
+
+    model_type = type(value)
+    content_field = model_type.model_fields.get("content")
+    media_keys = {"content"}
+    if content_field is not None and model_type.model_config.get("serialize_by_alias"):
+        alias = content_field.serialization_alias
+        if alias:
+            media_keys.add(alias)
+
+    def encode_images(parts):
+        if isinstance(parts, (list, tuple)):
+            return [_json_media_part(part) for part in parts]
+        return parts
+
+    def encode_extra_content(candidate):
+        if isinstance(candidate, BaseModel) and candidate.model_extra and "content" in candidate.model_extra:
+            return candidate.model_copy(update={"content": encode_images(candidate.model_extra["content"])})
+        return candidate
+
+    # Adapt content before JSON encoding, including when a model serializer
+    # supplies its own result instead of delegating to the field serializer.
+    class MediaResult(model_type):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+            model_serializer = schema.get("serialization", {})
+            render_model = model_serializer.get("function")
+            if render_model is not None:
+                def serialize_model(*args):
+                    if content_field is None and model_serializer["type"] == "function-wrap":
+                        instance, delegate, *rest = args
+                        # Adapt only the handler input so the custom serializer sees its original bytes.
+
+                        def encode_handler_input(candidate, *tail):
+                            return delegate(encode_extra_content(candidate), *tail)
+
+                        args = (instance, encode_handler_input, *rest)
+                    result = render_model(*args)
+                    if isinstance(result, dict):
+                        return {key: encode_images(part) if key in media_keys else part
+                                for key, part in result.items()}
+                    return result
+
+                schema["serialization"] = {**model_serializer, "function": serialize_model}
+            if content_field is None:
+                return schema
+
+            model = schema["schema"]
+            while "schema" in model and model["type"] != "model-fields":
+                model = model["schema"]
+            field = model["fields"]["content"]["schema"]
+            serializer = field.get("serialization", {})
+            original = serializer.get("function")
+            if original is not None:
+                # Custom serializers see the raw bytes and choose the final order.
+                def serialize(*args):
+                    if serializer["type"] == "function-wrap":
+                        # The delegate encodes bytes before the wrapper returns.
+                        # Keep raw input available to the wrapper itself.
+                        args = list(args)
+                        index = -2 if serializer.get("info_arg") else -1
+                        delegate = args[index]
+                        args[index] = lambda parts, *rest: delegate(encode_images(parts), *rest)
+                    return encode_images(original(*args))
+
+                field["serialization"] = {**serializer, "function": serialize}
+            else:
+                field["serialization"] = core_schema.wrap_serializer_function_ser_schema(
+                    lambda parts, render: render(encode_images(parts)), when_used="json"
+                )
+            return schema
+
+    # Match model_dump() on Pydantic versions that predate serialize_by_alias.
+    by_alias = None if "serialize_by_alias" in ConfigDict.__annotations__ else False
+    return MediaResult.__pydantic_serializer__.to_python(value, mode="json", by_alias=by_alias)
+
+
+def _is_binary_image(part):
+    return (isinstance(part, dict) and part.get("type") == "image"
+            and isinstance(part.get("data"), (bytes, bytearray)))
+
+
+def _json_media_part(part):
+    if not _is_binary_image(part):
+        return part
+    image = _content_part_to_data_uri(_coerce_parts([part])[0])
+    return {**part, "data": image["image_url"]["url"] if image else None}
+
+
+def _serialize_tool_result(value: Any) -> str:
+    # Only the top-level result gets a separate media follow-up.
+    if isinstance(value, BaseModel) or is_dataclass(value):
+        value = _encode_structured_tool_result(value, media=True)
+    return json.dumps(value, default=_encode_structured_tool_result)
+
+def _with_media_metadata(value: Any, serialized: str) -> Any:
+    """Keep sibling fields and non-media entries alongside recognized parts."""
+    if not (is_dataclass(value) or isinstance(value, BaseModel)):
+        return value
+    content = getattr(value, "content", None)
+    if not isinstance(content, list) or not content:
+        return value
+    metadata = json.loads(serialized)
+    if not isinstance(metadata, dict):
+        return None
+    key = _media_content_key(type(value), metadata)
+    parts = metadata.pop(key, None)
+    if not isinstance(parts, list):
+        return None
+    # The media formatter skips unrecognized entries once it finds an image and
+    # renders file/resource entries as a name/MIME placeholder only.
+    remaining = [part for part in parts
+                 if not any(p["type"] in ("text", "image", "image_url") for p in _coerce_parts([part]))]
+    if remaining:
+        metadata[key] = remaining
+    if not metadata:
+        return SimpleNamespace(content=parts)
+    return SimpleNamespace(content=[{"type": "text", "text": json.dumps(metadata)}, *parts])
+
 
 def _get_rich_console():
     """Lazy import rich Console."""
@@ -176,7 +350,9 @@ def _get_display_tool_call():
 # Sampling params reasoning models reject (same set as ``llm.py``).
 _REASONING_UNSUPPORTED_PARAMS = (
     "temperature", "top_p", "presence_penalty", "frequency_penalty", "logit_bias",
+    "logprobs", "top_logprobs",
 )
+_LUNA_NONE_EFFORT_ALLOWED_PARAMS = frozenset({"temperature", "top_p", "logprobs", "top_logprobs"})
 
 def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     """Make Chat Completions params acceptable to reasoning models (#5909).
@@ -189,9 +365,39 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("temperature", "max_tokens"):
         if key in params and params[key] is None:
             del params[key]
-    if any(key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS):
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params.get("model") or ""):
+    model = params.get("model") or ""
+    has_reasoning_params = any(
+        key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
+    )
+    if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
+        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        if is_gpt6_luna_model(model):
+            effort = params.get("reasoning_effort")
+            if isinstance(effort, str):
+                effort_lower = effort.strip().lower()
+                if effort_lower == "off":
+                    params["reasoning_effort"] = "none"
+                    effort = "none"
+                elif effort_lower == "minimal":
+                    params["reasoning_effort"] = "low"
+                    effort = "low"
+            has_non_default_sampling = (
+                ("temperature" in params and params["temperature"] != 1.0)
+                or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
+                or bool(params.get("logprobs"))
+                or params.get("top_logprobs") is not None
+            )
+            if (bool(params.get("tools")) or has_non_default_sampling) and (
+                effort is None or effort == "none"
+            ):
+                params["reasoning_effort"] = "none"
+            if "max_tokens" in params:
+                params.setdefault("max_completion_tokens", params.pop("max_tokens"))
+            keep = _LUNA_NONE_EFFORT_ALLOWED_PARAMS if params.get("reasoning_effort") == "none" else ()
+            for key in _REASONING_UNSUPPORTED_PARAMS:
+                if key not in keep:
+                    params.pop(key, None)
+        elif has_reasoning_params and is_reasoning_model(model):
             if "max_tokens" in params:
                 params.setdefault("max_completion_tokens", params.pop("max_tokens"))
             for key in _REASONING_UNSUPPORTED_PARAMS:
@@ -325,6 +531,32 @@ def _native_batch_parallel_ok(parallel: bool, specs) -> bool:
     ])
 
 
+def _completion_to_stream_chunk(response: Any) -> Any:
+    """Wrap a non-streaming completion response as a single streaming chunk."""
+    from types import SimpleNamespace
+    g = lambda o, k, d=None: o.get(k, d) if isinstance(o, dict) else getattr(o, k, d)
+    choices = [
+        SimpleNamespace(
+            index=g(ch, "index", i), finish_reason=g(ch, "finish_reason"),
+            delta=SimpleNamespace(
+                content=g(msg, "content"), refusal=g(msg, "refusal"), reasoning_content=g(msg, "reasoning_content"),
+                tool_calls=[
+                    SimpleNamespace(index=j, id=g(tc, "id"), type=g(tc, "type", "function"),
+                                    function=SimpleNamespace(name=g(g(tc, "function"), "name", ""), arguments=g(g(tc, "function"), "arguments", "")))
+                    for j, tc in enumerate(g(msg, "tool_calls") or [])
+                ] or None,
+            ),
+        )
+        for i, ch in enumerate(g(response, "choices") or []) if (msg := g(ch, "message")) is not None
+    ]
+    return SimpleNamespace(id=g(response, "id"), created=g(response, "created"), model=g(response, "model"),
+                           system_fingerprint=g(response, "system_fingerprint"), choices=choices, usage=g(response, "usage"))
+
+
+async def _async_single_chunk(response: Any):
+    yield _completion_to_stream_chunk(response)
+
+
 def process_stream_chunks(chunks):
     """Process streaming chunks into combined response"""
     if not chunks:
@@ -347,6 +579,7 @@ def process_stream_chunks(chunks):
         
         content_list = []
         reasoning_list = []
+        refusal_list = []
         stream_tool_calls = _StreamToolCalls()
         finish_reason = None
 
@@ -377,9 +610,14 @@ def process_stream_chunks(chunks):
             if not delta:
                 continue
 
-            # Handle content and reasoning
+            # Handle content, refusal and reasoning. A safety refusal arrives
+            # on delta.refusal with content left null (including the synthetic
+            # chunk from a non-streaming completion).
             if hasattr(delta, "content") and delta.content:
                 content_list.append(delta.content)
+            refusal_delta = getattr(delta, "refusal", None)
+            if refusal_delta:
+                refusal_list.append(refusal_delta)
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 reasoning_list.append(delta.reasoning_content)
             
@@ -390,6 +628,7 @@ def process_stream_chunks(chunks):
 
         combined_content = "".join(content_list) if content_list else ""
         combined_reasoning = "".join(reasoning_list) if reasoning_list else None
+        combined_refusal = "".join(refusal_list) if refusal_list else None
 
         # Create ToolCall objects
         processed_tool_calls = []
@@ -411,6 +650,7 @@ def process_stream_chunks(chunks):
         message = ChatCompletionMessage(
             content=combined_content,
             role="assistant",
+            refusal=combined_refusal,
             reasoning_content=combined_reasoning,
             tool_calls=processed_tool_calls if processed_tool_calls else None
         )
@@ -852,11 +1092,11 @@ class OpenAIClient:
 
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
-            "gpt-5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
-            "azure/gpt-5",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         for prefix in _openai_prefixes:
@@ -1010,10 +1250,26 @@ class OpenAIClient:
             if not is_reasoning_model(model):
                 params["temperature"] = temperature
 
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
+
         # Chat Completions takes ``reasoning_effort``; the Responses API takes
         # the same level as ``reasoning: {"effort": ...}``.
         reasoning_effort = kwargs.get("reasoning_effort")
         if reasoning_effort:
+            if isinstance(reasoning_effort, str):
+                from .model_capabilities import is_gpt6_luna_model
+                if is_gpt6_luna_model(model):
+                    effort_lower = reasoning_effort.strip().lower()
+                    if effort_lower == "off":
+                        reasoning_effort = "none"
+                    elif effort_lower == "minimal":
+                        reasoning_effort = "low"
             params["reasoning"] = {"effort": reasoning_effort}
 
         # Chat Completions takes ``response_format``; the Responses API takes it
@@ -1322,6 +1578,39 @@ class OpenAIClient:
             )
             return None
     
+    def _stream_or_fallback(self, fn: Callable, params: Dict[str, Any], model: str, wrap: bool = True):
+        try:
+            return fn(**params)
+        except Exception as e:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
+            if fb is None:
+                raise
+            resp = fn(**fb)
+            return [_completion_to_stream_chunk(resp)] if wrap else resp
+
+    async def _astream_or_fallback(
+        self,
+        fn: Callable,
+        params: Dict[str, Any],
+        model: str,
+        wrap: bool = True,
+        before_request: Optional[Callable] = None,
+    ):
+        if before_request is not None:
+            await before_request()
+        try:
+            return await fn(**params)
+        except Exception as e:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = _unverified_stream_fallback_params(e, self.logger, model, self, params)
+            if fb is None:
+                raise
+            if before_request is not None:
+                await before_request()
+            resp = await fn(**fb)
+            return _async_single_chunk(resp) if wrap else resp
+
     def process_stream_response(
         self,
         messages: List[Dict],
@@ -1383,7 +1672,7 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    raw = self.sync_client.responses.create(**resp_params)
+                    raw = self._stream_or_fallback(self.sync_client.responses.create, resp_params, model, wrap=False)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1428,7 +1717,7 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
+            response_stream = self._stream_or_fallback(self.sync_client.chat.completions.create, _normalize_chat_params(dict(
                 model=model,
                 messages=messages,
                 temperature=temperature,
@@ -1436,7 +1725,7 @@ class OpenAIClient:
                 stream=True,
                 stream_options=stream_options,
                 **kwargs
-            )))
+            )), model)
             
             # Emit HEADERS_RECEIVED event (stream object created means headers received)
             if _emit:
@@ -1639,6 +1928,7 @@ class OpenAIClient:
             ChatCompletion object or None if error
         """
         before_request = kwargs.pop("_before_request", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         raw = None
         # Lazy import StreamEvent types only when needed
         _emit = emit_events and stream_callback is not None
@@ -1671,9 +1961,13 @@ class OpenAIClient:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
-                    if before_request is not None:
-                        await before_request()
-                    raw = await self.async_client.responses.create(**resp_params)
+                    raw = await self._astream_or_fallback(
+                        wrap_create(self.async_client.responses.create),
+                        resp_params,
+                        model,
+                        wrap=False,
+                        before_request=before_request,
+                    )
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -1723,17 +2017,20 @@ class OpenAIClient:
             # stream_options so we never clobber an explicit choice.
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
             # Create the response stream
-            if before_request is not None:
-                await before_request()
-            response_stream = await self.async_client.chat.completions.create(**_normalize_chat_params(dict(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                tools=tools if tools else None,
-                stream=True,
-                stream_options=stream_options,
-                **kwargs
-            )))
+            response_stream = await self._astream_or_fallback(
+                wrap_create(self.async_client.chat.completions.create),
+                _normalize_chat_params(dict(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    tools=tools if tools else None,
+                    stream=True,
+                    stream_options=stream_options,
+                    **kwargs
+                )),
+                model,
+                before_request=before_request,
+            )
             
             # Emit HEADERS_RECEIVED event
             if _emit:
@@ -1955,7 +2252,7 @@ class OpenAIClient:
     def create_completion(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -1993,7 +2290,7 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2017,13 +2314,13 @@ class OpenAIClient:
         try:
             return self.sync_client.chat.completions.create(**_normalize_chat_params(params))
         except Exception as e:
-            self.logger.error(f"Error creating completion: {e}")
+            self.logger.error("Error creating completion: %s", redact_outbound(str(e)))
             raise
     
     async def acreate_completion(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         stream: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -2046,6 +2343,7 @@ class OpenAIClient:
             ChatCompletion object or async stream iterator
         """
         before_request = kwargs.pop("_before_request", None)
+        wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         # ── Responses API path (non-streaming only) ────────────────────
         if not stream and self._use_responses_api(model):
             raw = None
@@ -2056,7 +2354,7 @@ class OpenAIClient:
                 )
                 if before_request is not None:
                     await before_request()
-                raw = await self.async_client.responses.create(**resp_params)
+                raw = await wrap_create(self.async_client.responses.create)(**resp_params)
                 return self._responses_to_chat_completion(raw)
             except (FileNotFoundError, InterruptedError, ValueError):
                 raise
@@ -2064,7 +2362,7 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
-                self.logger.warning(f"Responses API failed, falling back to Chat Completions: {e}")
+                self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
@@ -2088,17 +2386,17 @@ class OpenAIClient:
         try:
             if before_request is not None:
                 await before_request()
-            return await self.async_client.chat.completions.create(**_normalize_chat_params(params))
+            return await wrap_create(self.async_client.chat.completions.create)(**_normalize_chat_params(params))
         except InterruptedError:
             raise
         except Exception as e:
-            self.logger.error(f"Error creating async completion: {e}")
+            self.logger.error("Error creating async completion: %s", redact_outbound(str(e)))
             raise
     
     def chat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2137,7 +2435,7 @@ class OpenAIClient:
     async def achat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2191,6 +2489,22 @@ class OpenAIClient:
         usage_callback = kwargs.pop("usage_callback", None)
         rate_limiter = kwargs.pop("rate_limiter", None)
         use_sync_rate_limiter = kwargs.pop("_use_sync_rate_limiter", False)
+        followup_backoff = kwargs.pop("_followup_backoff", None)
+
+        def _wrap_followup(create):
+            # Only retry opening the request. Never replay tools or a partial stream.
+            async def send(**params):
+                attempt = 0
+                while True:
+                    try:
+                        return await create(**params)
+                    except Exception as exc:
+                        if not await followup_backoff(exc, attempt, cancel_token):
+                            raise
+                        if rate_limiter is not None:
+                            await _before_request()
+                        attempt += 1
+            return send
 
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
@@ -2268,6 +2582,13 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
+            # Charge the previous round before acquiring more tokens. Do this
+            # outside the transport fallback so a budget stop ends the turn.
+            if (getattr(rate_limiter, "tokens_per_minute", None) is not None
+                    and usage_callback is not None and _unreported_usage is not None):
+                preceding, _unreported_usage = _unreported_usage, None
+                usage_callback(preceding)
+
             # G2: Mid-run steering - inject pending steering notes before next call.
             _inject_steering(messages)
             # Trigger LLM callback for status/trace output (mirrors the sync
@@ -2304,7 +2625,9 @@ class OpenAIClient:
                 )
             else:
                 # Process as regular non-streaming response
-                if display_fn and console:
+                # An explicit non-streaming request has its own request budget.
+                # A display fallback must not open a second retry loop.
+                if display_fn and console and not followup_backoff:
                     # When verbose (display_fn provided), use streaming for better UX
                     try:
                         Live = _get_rich_live()
@@ -2534,7 +2857,10 @@ class OpenAIClient:
                         history_sink=deferred_history_sink,
                     )
                     try:
-                        results_str = json.dumps(tool_result) if tool_result is not None else "Function returned an empty output"
+                        results_str = (
+                            _serialize_tool_result(tool_result)
+                            if tool_result is not None else "Function returned an empty output"
+                        )
                     except (TypeError, ValueError):
                         tool_result = {"result": str(tool_result)}
                         results_str = json.dumps(tool_result)
@@ -2544,7 +2870,7 @@ class OpenAIClient:
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
                     if not _try_append_multimodal_tool_result(
-                        messages, tool_result, _tc_id,
+                        messages, _with_media_metadata(tool_result, results_str), _tc_id,
                         function_name=function_name,
                         deferred_followups=_deferred_media_followups,
                     ):
@@ -2567,6 +2893,8 @@ class OpenAIClient:
                 if kwargs.get("tool_choice") not in (None, "auto", "none"):
                     kwargs["tool_choice"] = "auto"
 
+                if followup_backoff:
+                    kwargs["_wrap_create"] = _wrap_followup
                 iteration_count += 1
                 if iteration_count >= max_iterations:
                     self._last_stop_reason = "max_steps"
@@ -2597,7 +2925,7 @@ class OpenAIClient:
     def chat_completion_with_tools_stream(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         tools: Optional[List[Any]] = None,
         execute_tool_fn: Optional[Callable] = None,
@@ -2652,14 +2980,14 @@ class OpenAIClient:
         while iteration_count < max_iterations:
             try:
                 # Create streaming response
-                response_stream = self.sync_client.chat.completions.create(**_normalize_chat_params(dict(
+                response_stream = self._stream_or_fallback(self.sync_client.chat.completions.create, _normalize_chat_params(dict(
                     model=model,
                     messages=messages,
                     temperature=temperature,
                     tools=formatted_tools if formatted_tools else None,
                     stream=True,
                     **kwargs
-                )))
+                )), model)
                 
                 full_response_text = ""
                 reasoning_content = ""
@@ -2777,12 +3105,15 @@ class OpenAIClient:
                                 yield f"\n[Function error: {str(e)}]"
                         # Serialize the result separately from execution so a tool
                         # that SUCCEEDS but returns a non-JSON-serializable value
-                        # (datetime, set, bytes, DataFrame, custom object) is not
+                        # (such as bytes or a custom object) is not
                         # misreported as an execution error -- parity with the
                         # sync/async non-streaming loops' (TypeError, ValueError)
                         # fallback.
                         try:
-                            results_str = json.dumps(tool_result) if tool_result is not None else "Function returned an empty output"
+                            results_str = (
+                                _serialize_tool_result(tool_result)
+                                if tool_result is not None else "Function returned an empty output"
+                            )
                         except (TypeError, ValueError):
                             tool_result = {"result": str(tool_result)}
                             results_str = json.dumps(tool_result)
@@ -2794,7 +3125,7 @@ class OpenAIClient:
                             yield f"\n[Function result: {results_str}]"
                         
                         _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                        _tool_result_for_mm = locals().get('tool_result')
+                        _tool_result_for_mm = _with_media_metadata(tool_result, results_str)
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,
@@ -2825,7 +3156,7 @@ class OpenAIClient:
         self,
         messages: List[Dict[str, Any]],
         response_format: BaseModel,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
     ) -> Any:
@@ -2843,13 +3174,14 @@ class OpenAIClient:
             Parsed response according to the response_format
         """
         try:
-            response = self.sync_client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                response_format=response_format,
-                **kwargs
-            )
+            params = _normalize_chat_params({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_format": response_format,
+                **kwargs,
+            })
+            response = self.sync_client.beta.chat.completions.parse(**params)
             return response.choices[0].message.parsed
         except Exception as e:
             self.logger.error(f"Error parsing structured output: {e}")
@@ -2859,7 +3191,7 @@ class OpenAIClient:
         self,
         messages: List[Dict[str, Any]],
         response_format: BaseModel,
-        model: str = "gpt-4o-mini",
+        model: str = DEFAULT_MODEL,
         temperature: float = 1.0,
         **kwargs
     ) -> Any:
@@ -2877,13 +3209,14 @@ class OpenAIClient:
             Parsed response according to the response_format
         """
         try:
-            response = await self.async_client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                response_format=response_format,
-                **kwargs
-            )
+            params = _normalize_chat_params({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_format": response_format,
+                **kwargs,
+            })
+            response = await self.async_client.beta.chat.completions.parse(**params)
             return response.choices[0].message.parsed
         except Exception as e:
             self.logger.error(f"Error parsing async structured output: {e}")

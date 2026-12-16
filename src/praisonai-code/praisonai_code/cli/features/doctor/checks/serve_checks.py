@@ -54,7 +54,7 @@ def check_serve_module(config: DoctorConfig) -> CheckResult:
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.WARN,
             message=f"Serve module not available: {e}",
-            remediation="pip install praisonai[serve]",
+            remediation="pip install praisonai[api]",
         )
     except Exception as e:
         return CheckResult(
@@ -103,7 +103,7 @@ def check_endpoints_module(config: DoctorConfig) -> CheckResult:
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.WARN,
             message=f"Endpoints module not available: {e}",
-            remediation="pip install praisonai[serve]",
+            remediation="pip install praisonai[api]",
         )
     except Exception as e:
         return CheckResult(
@@ -314,7 +314,7 @@ def check_a2u_module(config: DoctorConfig) -> CheckResult:
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.WARN,
             message=f"A2U module not available: {e}",
-            remediation="pip install praisonai[serve]",
+            remediation="pip install praisonai[api]",
         )
     except Exception as e:
         return CheckResult(
@@ -383,7 +383,7 @@ def check_provider_adapters(config: DoctorConfig) -> CheckResult:
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.WARN,
             message=f"Some provider adapters not available: {e}",
-            remediation="pip install praisonai[serve]",
+            remediation="pip install praisonai[api]",
         )
     except Exception as e:
         return CheckResult(

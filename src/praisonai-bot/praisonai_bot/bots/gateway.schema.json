@@ -80,6 +80,32 @@
           "default": false,
           "title": "Auto Approve",
           "type": "boolean"
+        },
+        "max_budget": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget"
+        },
+        "max_execution_time": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Execution Time"
         }
       },
       "title": "AgentConfigSchema",
@@ -1026,6 +1052,18 @@
           "description": "Show transient task text for Telegram, Discord, or Slack bot start.",
           "title": "Show Todos",
           "type": "boolean"
+        },
+        "stream_min_initial_chars": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Stream Min Initial Chars",
+          "type": "integer"
+        },
+        "stream_min_preview_dwell_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Stream Min Preview Dwell Ms",
+          "type": "integer"
         }
       },
       "title": "StreamingConfigSchema",
@@ -1834,6 +1872,20 @@
           ],
           "default": null,
           "title": "Per User Per Minute"
+        },
+        "admission": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+          "title": "Admission"
         },
         "preauth_max_connections_per_ip": {
           "anyOf": [

@@ -26,6 +26,90 @@ def test_compaction_keeps_newest_message(strategy, with_system, preserve_recent)
     assert out[-1] == {"role": "user", "content": big}
 
 
+
+async def _fake_summary(_text):
+    return "earlier turns were small talk"
+
+
+@pytest.fixture
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.parametrize("strategy", [CompactionStrategy.SUMMARIZE, CompactionStrategy.LLM_SUMMARIZE])
+@pytest.mark.parametrize("llm_fn", [None, _fake_summary])
+@pytest.mark.parametrize("preserve_recent", [0, 2])
+def test_summarizing_compaction_keeps_newest_message(
+    strategy, llm_fn, preserve_recent, isolated_home
+):
+    c = ContextCompactor(
+        max_tokens=200,
+        strategy=strategy,
+        preserve_recent=preserve_recent,
+        llm_summarize_fn=llm_fn,
+    )
+    current = {"role": "user", "content": "what is 2 + 2?"}
+    msgs = [{"role": "system", "content": "You are helpful."}]
+    for _ in range(3):
+        msgs += [
+            {"role": "user", "content": "hi " * 100},
+            {"role": "assistant", "content": "ok " * 100},
+        ]
+    msgs.append(current)
+    out, _ = c.compact(msgs)
+    assert out[-1] == current
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("preserve_recent", [0, 1, 2])
+def test_iterative_summary_covers_previously_kept_messages(
+    use_async, preserve_recent, isolated_home
+):
+    """Messages kept in the recent tail by one pass must be summarized, not
+    dropped, once a later pass pushes them out of the tail."""
+    import asyncio
+
+    prompts = []
+
+    async def recording_summary(prompt):
+        prompts.append(prompt)
+        return "summary"
+
+    c = ContextCompactor(
+        max_tokens=50,
+        strategy=CompactionStrategy.LLM_SUMMARIZE,
+        preserve_recent=preserve_recent,
+        llm_summarize_fn=recording_summary,
+    )
+
+    def run(msgs):
+        if use_async:
+            return asyncio.run(c.compact_async(msgs))[0]
+        return c.compact(msgs)[0]
+
+    filler = " pad" * 60
+    msgs = [{"role": "system", "content": "You are helpful."}]
+    for i in range(6):
+        role = "user" if i % 2 == 0 else "assistant"
+        msgs.append({"role": role, "content": f"first-{i}{filler}"})
+    out = run(msgs)
+    kept = [m["content"] for m in out if m.get("role") != "system"]
+    assert kept
+
+    out += [
+        {"role": "assistant", "content": f"second-{i}{filler}"}
+        if i % 2 == 0
+        else {"role": "user", "content": f"second-{i}{filler}"}
+        for i in range(4)
+    ]
+    prompts.clear()
+    out = run(out)
+    seen = " ".join(str(m.get("content")) for m in out) + " ".join(prompts)
+    for content in kept:
+        assert content.split()[0] in seen
+
+
 def test_artifact_store_stays_inside_root(tmp_path):
     root = tmp_path / "store"
     store = FileSystemArtifactStore(base_dir=str(root))

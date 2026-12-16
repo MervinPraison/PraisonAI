@@ -24,6 +24,7 @@ __all__ = [
     "should_retry", 
     "is_replay_unsafe",
     "is_replay_unsafe_chain",
+    "is_unverified_stream_error",
     "get_retry_delay",
     "extract_retry_after",
     "get_error_context",
@@ -131,6 +132,31 @@ def is_shutdown_error(error: object) -> bool:
     Retrying fails the same way, and it is not a model failure worth a panel.
     """
     return "cannot schedule new futures after" in str(error)
+
+
+def is_unverified_stream_error(exc: BaseException) -> bool:
+    """True when OpenAI rejects ``stream=True`` for an unverified organization."""
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if "must be verified to stream" in msg or ("verified" in msg and "stream" in msg and "organization" in msg):
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
+    if not is_unverified_stream_error(exc):
+        return None
+    seen = getattr(owner, "_unverified_stream_logged", None)
+    if seen is None:
+        seen = set()
+        setattr(owner, "_unverified_stream_logged", seen)
+    if model not in seen:
+        seen.add(model)
+        log.info("OpenAI organization is not verified for streaming on %s; falling back to non-streaming response. To enable streaming, verify at https://platform.openai.com/settings/organization/general", model)
+    return {**{k: v for k, v in params.items() if k != "stream_options"}, "stream": False}
 
 
 def _is_connection_refused(exc: BaseException, _depth: int = 0) -> bool:

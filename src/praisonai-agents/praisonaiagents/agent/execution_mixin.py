@@ -14,13 +14,15 @@ import os
 import asyncio
 import contextvars
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from uuid import uuid4
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .turn_lock import serial_aturn
+from .turn_lock import _loop_lock, serial_aturn
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 
 logger = logging.getLogger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -38,6 +40,7 @@ class _PlannedTurn:
 # full result: the sync path's order. A mutable holder, so it survives the
 # context copies of the tool-middleware worker thread.
 _model_facing_holder = contextvars.ContextVar("praisonai_model_facing", default=None)
+_tool_retry_key = contextvars.ContextVar("praisonai_async_tool_retry_key", default=None)
 
 
 def _swap_in_model_facing(result, holder):
@@ -333,7 +336,67 @@ class ExecutionMixin:
                 stream_requested = sys.stdout.isatty()
         
         kwargs['stream'] = stream_requested
+        if (
+            getattr(self, '_output_file', None)
+            and not stream_requested
+            and getattr(self, 'backend', None) is None
+            and getattr(self, '_cli_backend', None) is None
+        ):
+            return await self._astart_with_output(prompt, **kwargs)
         return await self._aexecute_run_prompt(prompt, **kwargs)
+
+    @serial_aturn
+    async def _astart_with_output(self, prompt, **kwargs):
+        async def finish_cancelled(work):
+            done = asyncio.gather(work, return_exceptions=True)
+            while not done.done():
+                try:
+                    await asyncio.shield(done)
+                except asyncio.CancelledError:
+                    continue
+            (error,) = done.result()
+            if isinstance(error, Exception):
+                logger.warning("Async output turn failed after cancellation", exc_info=error)
+
+        # Keep observing caller cancellation even if the provider suppresses it.
+        model = asyncio.create_task(self._aexecute_run_prompt(prompt, **kwargs))
+        try:
+            result = await asyncio.shield(model)
+        except asyncio.CancelledError:
+            model.cancel()
+            await finish_cancelled(model)
+            raise
+        if not result:
+            return result
+
+        # A nested hard timeout can release its turn during a write. Wait for
+        # that write before submitting another worker to the executor.
+        async with _loop_lock(self, "_output_write_loop_locks"):
+            gate = threading.Lock()
+            cancelled = started = False
+
+            def write_output():
+                nonlocal started
+                with gate:
+                    if cancelled:
+                        return
+                    started = True
+                self._save_output_to_file(str(result))
+
+            loop = asyncio.get_running_loop()
+            write = loop.run_in_executor(None, contextvars.copy_context().run, write_output)
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                with gate:
+                    cancelled = True
+                    in_flight = started
+                if in_flight:
+                    await finish_cancelled(write)
+                else:
+                    write.cancel()
+                raise
+        return result
 
     async def _aexecute_run_prompt(self, prompt, **kwargs):
         # Initial async parity covers planning with the Agent's native model.
@@ -501,7 +564,7 @@ class ExecutionMixin:
 
         def _execute():
             if self.planning:
-                _result = self._start_with_planning(prompt, **kwargs)
+                _result = self._start_with_planning(prompt, show_progress=False, **kwargs)
             else:
                 _result = self.chat(prompt, **kwargs)
             # Auto-save session if enabled
@@ -742,20 +805,59 @@ class ExecutionMixin:
             logger.warning(f"Backend streaming failed, falling back to non-streaming: {e}")
             return self._execute_backend_sync(prompt, **kwargs)
 
+    def _planning_model_name(self):
+        config = getattr(self, "_planning_config", None)
+        model = getattr(config, "llm", None) if config is not None else None
+        if model:
+            return model
+        return self.llm if hasattr(self, "llm") else (
+            self.llm_instance.model if hasattr(self, "llm_instance") else DEFAULT_MODEL
+        )
+
+    def _planning_text(self, prompt):
+        """Plan through the same native client as a normal turn."""
+        completion = self._chat_completion_with_retry(
+            messages=[{"role": "user", "content": prompt}],
+            tools=[],
+            stream=False,
+            emit_events=False,
+        )
+        if isinstance(completion, str):
+            return completion
+        return self._extract_llm_response_content(completion) or ""
+
+    def _planning_model_options(self, model):
+        options = dict(self._llm_init_params or {})
+        primary = options.pop("model", None) or self.llm
+        # The planner emits steps, independent of the answer schema.
+        options.pop("response_format", None)
+        if model != primary:
+            provider = resolve_provider(primary)
+            # Unqualified models with no known provider can share an explicit server.
+            if resolve_provider(model) != provider or (
+                provider is None and not options.get("base_url")
+            ):
+                return {}
+        if self._llm_init_params:
+            return options
+        return {key: value for key in ("base_url", "api_key", "auth") if (value := getattr(self, key, None))}
+
     def _get_planning_agent(self):
         """Lazy load PlanningAgent for planning mode."""
         if self._planning_agent is None and self.planning:
             from ..planning import PlanningAgent
-            config = getattr(self, "_planning_config", None)
-            model = getattr(config, "llm", None)
-            if not model:
-                model = self.llm if hasattr(self, 'llm') else (self.llm_instance.model if hasattr(self, 'llm_instance') else "gpt-4o-mini")
-            self._planning_agent = PlanningAgent(
+
+            model = self._planning_model_name()
+            planner = PlanningAgent(
                 llm=model,
                 tools=self.planning_tools,
                 reasoning=self.planning_reasoning,
-                verbose=1 if self.verbose else 0
+                verbose=1 if self.verbose else 0,
             )
+            planner._model_options = self._planning_model_options(model)
+            if not self._using_custom_llm and model == self.llm:
+                planner._completer = self._planning_text
+            self._planning_agent = planner
         return self._planning_agent
 
     @serial_aturn
@@ -788,6 +890,21 @@ class ExecutionMixin:
         finally:
             _planned_turn_block.reset(token)
 
+    def _fail_planning(self, result, message):
+        self._last_stop_reason = _PLANNING_FAILED
+        self._last_error = self._last_error or RuntimeError(message)
+        return result
+
+    def _finish_planned_turn(self, result, turn):
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+            if turn.blocked:
+                return self._fail_planning(result, "A planned turn was blocked by a guardrail or hook")
+            if result is None:
+                return self._fail_planning(result, "A planned turn did not complete")
+        return result
+
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
         from .run_outcome import PROVIDER_BLOCK_REASONS, classify_finish_reason
 
@@ -795,22 +912,14 @@ class ExecutionMixin:
             if cancel is not None:
                 cancel.check()
 
-        def failed(result, message):
-            self._last_stop_reason = _PLANNING_FAILED
-            self._last_error = self._last_error or RuntimeError(message)
-            return result
+        failed = self._fail_planning
 
         async def execute_prompt(step_prompt):
             self._last_error = None
             with self._track_planned_turn() as turn:
                 result = await self.achat(step_prompt, **kwargs)
             check_cancelled()
-            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
-                if turn.blocked:
-                    return failed(result, "A planned turn was blocked by a guardrail or hook")
-                if result is None:
-                    return failed(result, "A planned turn did not complete")
-            return result
+            return self._finish_planned_turn(result, turn)
 
         check_cancelled()
         self._last_stop_reason = "completed"
@@ -869,34 +978,49 @@ class ExecutionMixin:
             return results[0]["result"]
         return await execute_prompt(self._planning_compilation_prompt(results))
 
-    def _start_with_planning(self, prompt: str, **kwargs):
+    def _start_with_planning(self, prompt: str, *, show_progress: bool = True, **kwargs):
         """Execute with planning mode - creates plan then executes each step."""
-        from rich.console import Console
-        from rich.panel import Panel
-        from rich.markdown import Markdown
-        
-        console = _get_console()()
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        console = _get_console()() if show_progress else None
+
+        def show(message):
+            if console is not None:
+                console.print(message)
+
+        def execute_prompt(step_prompt):
+            self._last_error = None
+            with self._track_planned_turn() as turn:
+                result = self.chat(step_prompt, **kwargs)
+            return self._finish_planned_turn(result, turn)
+
+        self._last_stop_reason = "completed"
+        self._last_error = None
         
         # Step 1: Create the plan
-        console.print("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
-        console.print("[dim]Creating implementation plan...[/dim]\n")
+        show("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
+        show("[dim]Creating implementation plan...[/dim]\n")
         
         planner = self._get_planning_agent()
         plan = planner.create_plan_sync(request=prompt, agents=[self])
         
         if not plan or not plan.steps:
-            console.print("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
-            return self.chat(prompt, **kwargs)
+            show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
+            return execute_prompt(prompt)
         
         # Display the plan
-        console.print(Panel(
-            Markdown(plan.to_markdown()),
-            title="[bold green]Generated Plan[/bold green]",
-            border_style="green"
-        ))
+        if console is not None:
+            from rich.markdown import Markdown
+            from rich.panel import Panel
+
+            console.print(Panel(
+                Markdown(plan.to_markdown()),
+                title="[bold green]Generated Plan[/bold green]",
+                border_style="green",
+            ))
         
         # Step 2: Execute each step
-        console.print("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
+        show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
         
         results = []
         context = ""
@@ -907,8 +1031,8 @@ class ExecutionMixin:
             filled = int(bar_length * progress)
             bar = "█" * filled + "░" * (bar_length - filled)
             
-            console.print(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
-            console.print(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
+            show(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
+            show(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
             
             # Build prompt with context from previous steps
             step_prompt = step.description
@@ -916,23 +1040,26 @@ class ExecutionMixin:
                 step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
             
             # Execute the step
-            result = self.chat(step_prompt, **kwargs)
+            result = execute_prompt(step_prompt)
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+                show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
+                return result
             results.append({"step": i + 1, "description": step.description, "result": result})
             
             # Update context for next step (use full result, not truncated)
             context += f"\n\nStep {i + 1} result: {result if result else 'No result'}"
             
-            console.print(f"   [green]✅ Completed[/green]")
+            show("   [green]✅ Completed[/green]")
         
-        console.print(f"\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
-        console.print(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
-        console.print(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
+        show("\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
+        show(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
+        show(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
         
         # Compile all results into a comprehensive final output
         if len(results) > 1:
-            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
-            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
-            return self.chat(self._planning_compilation_prompt(results), **kwargs)
+            show("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
+            show("[dim]Creating comprehensive output from all steps...[/dim]\n")
+            return execute_prompt(self._planning_compilation_prompt(results))
 
         # Return the single result if only one step
         return results[0]["result"] if results else None
@@ -1593,9 +1720,12 @@ Write the complete compiled report:"""
         """
         holder = {}
         token = _model_facing_holder.set(holder)
+        # Middleware can call its downstream handler more than once per dispatch.
+        key_token = _tool_retry_key.set(uuid4().hex)
         try:
             result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
         finally:
+            _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
         return _swap_in_model_facing(result, holder)
 
@@ -1709,12 +1839,14 @@ Write the complete compiled report:"""
                     if res.output and res.output.modified_input:
                         arguments.update(res.output.modified_input)
 
+            started = time.monotonic()
             result = await self._execute_tool_async_dispatch(
                 function_name, arguments, tool_call_id, tools_override
             )
 
             if hook_runner.registry.has_hooks(HookEvent.AFTER_TOOL):
                 from ..hooks import AfterToolInput
+                error = result.get("error") if isinstance(result, dict) else None
                 after_tool_input = AfterToolInput(
                     session_id=getattr(self, '_session_id', 'default'),
                     cwd=os.getcwd(),
@@ -1724,6 +1856,8 @@ Write the complete compiled report:"""
                     tool_name=function_name,
                     tool_input=arguments,
                     tool_output=result,
+                    tool_error=str(error) if error else None,
+                    execution_time_ms=(time.monotonic() - started) * 1000,
                 )
                 after_results = await hook_runner.execute(
                     HookEvent.AFTER_TOOL, after_tool_input, target=function_name
@@ -2005,6 +2139,7 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from .tool_execution import (
             _CALLER_ERROR_TYPES, _class_tool_arguments, _class_tool_method, _raised_retry_verdict,
+            _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2204,6 +2339,7 @@ Write the complete compiled report:"""
             # An exception in that window would otherwise raise NameError here
             # and mask the original failure.
             breaker_saw_outcome = {"done": False}
+            breaker = None
 
             try:
                 method_name = _class_tool_method(func)
@@ -2213,22 +2349,7 @@ Write the complete compiled report:"""
                     call_target = func.run
                 else:
                     call_target = func
-                try:
-                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
-
-                    durable_key = get_durable_idempotency_key()
-                except ImportError:
-                    durable_key = None
                 call_arguments = _class_tool_arguments(call_target, arguments) if method_name else arguments
-                if hasattr(self, "_cast_arguments"):  # sync-path parity
-                    call_arguments = self._cast_arguments(call_target, call_arguments)
-                if durable_key:
-                    sig_target = (
-                        func._signature_target() if isinstance(func, BaseTool) else call_target
-                    )
-                    if _accepts_idempotency_key(sig_target):
-                        call_arguments = dict(call_arguments)
-                        call_arguments["idempotency_key"] = durable_key
 
                 # Establish the injection context (Injected[T] params, including
                 # the cooperative cancel_event) around dispatch so the async path
@@ -2240,9 +2361,20 @@ Write the complete compiled report:"""
                 _inject_state = None
                 if hasattr(self, "_build_agent_state"):
                     try:
-                        _inject_state = self._build_agent_state()
+                        _inject_state = self._build_agent_state(_tool_retry_key.get())
                     except Exception:
                         _inject_state = None
+                sig_target = func._signature_target() if isinstance(func, BaseTool) else call_target
+                if hasattr(self, "_cast_arguments"):
+                    injection = (
+                        with_injection_context(_inject_state) if _inject_state is not None else nullcontext()
+                    )
+                    with injection:
+                        call_arguments = self._cast_arguments(
+                            sig_target, call_arguments, bind_idempotency_key=True,
+                        )
+                else:
+                    call_arguments = _with_tool_idempotency_key(sig_target, call_arguments, _inject_state)
                 if not isinstance(func, BaseTool):
                     from ..tools.injected import inject_into_plain_callable
                     call_arguments = inject_into_plain_callable(call_target, call_arguments, _inject_state)
@@ -2328,7 +2460,6 @@ Write the complete compiled report:"""
                 # CircuitBreakerException is surfaced as an error dict carrying
                 # circuit_open=True, which the retry loop in
                 # _execute_tool_async_with_retry already treats as terminal.
-                breaker = None
                 # Sentinel exception type so the `except` clause below is always a
                 # valid type even when the circuit_breaker module is unavailable
                 # (a never-raised local class never matches a real exception).
@@ -2488,6 +2619,10 @@ Write the complete compiled report:"""
                     )
                     breaker_record(function_name, not is_breaker_failure)
 
+                # A tool can complete successfully without a return value. Capture
+                # that before a guardrail can redact a result to None.
+                tool_returned_none = result is None
+
                 # Tool-result guardrail gate (protocol-driven) — parity with the
                 # sync path in tool_execution.py. Runs on the raw result before it
                 # re-enters the LLM context so a guardrail can inspect or redact
@@ -2545,7 +2680,9 @@ Write the complete compiled report:"""
                 # the sync path in tool_execution.py so repeated failures accumulate
                 # toward the BLOCK/HALT thresholds instead of retrying unbounded.
                 if loop_guard is not None:
-                    is_success = result is not None and not (isinstance(result, dict) and result.get('error'))
+                    is_success = (tool_returned_none or result is not None) and not (
+                        isinstance(result, dict) and result.get("error")
+                    )
                     loop_guard.record(function_name, arguments, is_success, result=result)
                     decision = loop_guard.check(function_name, arguments, is_pre_execution=False)
                     if decision.action.value in ("warn", "block", "halt"):
@@ -2583,19 +2720,11 @@ Write the complete compiled report:"""
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)
-                # Circuit breaker (failure on raised exception) — a raised tool
-                # exception is a failure just like an error-dict result, and the
-                # sync path's ``breaker.call`` counts it. Approval/permission/
-                # policy/guardrail denials surface as error dicts (handled
-                # above), not raises, so this path only ever sees genuine tool
-                # failures.
-                #
-                # Again only when the breaker wrapper did not run: ``acall``
-                # records the failure and re-raises, so the exception arriving
-                # here has already been counted once.
+                # The breaker counts failures from acall itself. Caller
+                # errors such as invalid arguments never count against a tool.
                 breaker_record = (
                     getattr(self, '_circuit_breaker_record', None)
-                    if breaker is None else None
+                    if breaker is None and not isinstance(e, _CALLER_ERROR_TYPES) else None
                 )
                 if breaker_record is not None:
                     breaker_record(function_name, False)

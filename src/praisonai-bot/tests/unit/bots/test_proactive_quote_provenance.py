@@ -86,12 +86,15 @@ def test_peer_quote_of_same_text_is_not_tagged():
     assert ref is not None and ref.author == "user" and ref.source == ""
 
 
-def test_gateway_scheduled_delivery_is_tagged(tmp_path):
+@pytest.mark.parametrize("channel_name", ["telegram", "work_tg"])
+def test_gateway_scheduled_delivery_is_tagged(tmp_path, channel_name):
     from praisonai_bot.bots import OutboundQueue
     from praisonai_bot.bots._resilience import BackoffPolicy
     from praisonai_bot.gateway.server import WebSocketGateway
 
     class _Bot:
+        platform = "telegram"
+
         def __init__(self):
             self.sends = []
 
@@ -101,13 +104,13 @@ def test_gateway_scheduled_delivery_is_tagged(tmp_path):
 
     bot = _Bot()
     gw = WebSocketGateway()
-    gw._channel_bots["telegram"] = bot
+    gw._channel_bots[channel_name] = bot
     gw._scheduled_outbox = OutboundQueue(
         tmp_path / "outbox.sqlite",
         backoff=BackoffPolicy(initial_ms=0),
     )
     delivery = SimpleNamespace(
-        channel="telegram", channel_id="555", thread_id=None,
+        channel=channel_name, channel_id="555", thread_id=None,
         session_id="cron_job1", continuable=False,
     )
 

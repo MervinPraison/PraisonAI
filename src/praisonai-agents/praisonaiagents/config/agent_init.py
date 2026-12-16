@@ -11,6 +11,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from .._logging import get_logger
+from ..errors import PraisonAIError
 from .feature_configs import (
     CachingConfig, ExecutionConfig, GuardrailConfig, HooksConfig, KnowledgeConfig, LearnConfig, LLMConfig,
     MemoryConfig, OutputConfig, PlanningConfig, ReflectionConfig, SkillsConfig, TemplateConfig, WebConfig,
@@ -1056,8 +1057,29 @@ def provider_llm_params(model: str, api_key: Any, auth: Any, options: Dict[str, 
     return params
 
 
+# Options the built-in client cannot honor. Keep in sync with resolve_agent_llm_options.
+_LLM_ROUTE_ONLY_OPTIONS = ("reasoning_effort", "web_search", "web_fetch", "prompt_caching", "claude_memory")
+
+
+def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any], default_model: Any) -> bool:
+    """Use the built-in client only for compatible bare models on a base install."""
+    if llm is not None and not isinstance(llm, str):
+        return False
+    if auth or any(options.get(k) for k in _LLM_ROUTE_ONLY_OPTIONS):
+        return False
+    import importlib.util
+    if importlib.util.find_spec("litellm") is not None:
+        return False
+    model = llm or default_model()
+    if not isinstance(model, str) or "/" in model:
+        return False
+    logger.debug("base_url= with model %r and no litellm installed: using the built-in OpenAI-compatible client", model)
+    return True
+
+
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
+    *, has_failover: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
     settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
@@ -1067,6 +1089,7 @@ def resolve_agent_llm_init_params(
     ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
     dict's ``max_retries``. *default_model* is called only when no model is named.
+    *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
 
@@ -1078,6 +1101,9 @@ def resolve_agent_llm_init_params(
         return config
 
     if base_url:
+        # Profile rotation requires the LLM route, including on channel clones.
+        if not has_failover and _plain_endpoint_without_litellm(llm, auth, options, default_model):
+            return None  # the built-in OpenAI-compatible client serves it
         if isinstance(llm, dict):
             config = llm.copy()
             config['base_url'] = base_url
@@ -1100,6 +1126,34 @@ def resolve_agent_llm_init_params(
     if isinstance(llm, str) and "/" in llm:
         return llm, provider_llm_params(llm, api_key, auth, options)
     return None
+
+
+class DuplicateToolNameError(ValueError, PraisonAIError):
+    """Raised when distinct Python callables share an advertised tool name."""
+
+
+def _deduplicate_python_tools(tools, agent_name):
+    """Check names that both the native and LiteLLM formatters advertise."""
+    from inspect import isfunction, ismethod
+
+    names = {}
+    unique = []
+    for tool in tools:
+        if isfunction(tool) or ismethod(tool):
+            name = tool.__name__
+            if getattr(tool, "name", None) in (None, "", name):
+                identity = (id(tool.__func__), id(tool.__self__)) if ismethod(tool) else (id(tool),)
+                previous = names.get(name)
+                if previous is not None:
+                    if previous != identity:
+                        raise DuplicateToolNameError(
+                            f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                            "Rename one of the tools before registering both."
+                        )
+                    continue
+                names[name] = identity
+        unique.append(tool)
+    return unique
 
 
 def resolve_agent_tools(
@@ -1125,6 +1179,8 @@ def resolve_agent_tools(
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
         resolved = resolve_list(tools)
+        if len(resolved) > 1:
+            resolved = _deduplicate_python_tools(resolved, agent_name)
     else:
         resolved = tools or []
 

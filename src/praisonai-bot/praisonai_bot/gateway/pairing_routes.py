@@ -9,6 +9,7 @@ Provides REST endpoints for approving pairing requests:
 
 from __future__ import annotations
 
+from inspect import isawaitable
 import logging
 import time
 from typing import Any, Dict, List
@@ -30,7 +31,7 @@ def create_pairing_routes(
     
     Args:
         pairing_store: PairingStore instance
-        auth_checker: Function that checks authentication and returns error response or None
+        auth_checker: Sync or async function returning an error response or None
         rate_limiter: Optional rate limiter instance
         scope_checker: Optional callable ``(request) -> error response or None`` that
             enforces the operator ``pairing`` scope on mutating routes. When None
@@ -40,12 +41,16 @@ def create_pairing_routes(
         Dictionary of route handlers
     """
 
+    async def _check_auth(request):
+        response = auth_checker(request)
+        return await response if isawaitable(response) else response
+
     def _check_scope(request):
         return scope_checker(request) if scope_checker is not None else None
     
     async def pending(request):
         """GET /api/pairing/pending — list pending pairing requests."""
-        auth_err = auth_checker(request)
+        auth_err = await _check_auth(request)
         if auth_err:
             return auth_err
 
@@ -66,7 +71,7 @@ def create_pairing_routes(
         
         Body: {"channel": "telegram", "code": "ABCD1234"}
         """
-        auth_err = auth_checker(request)
+        auth_err = await _check_auth(request)
         if auth_err:
             return auth_err
 
@@ -121,7 +126,7 @@ def create_pairing_routes(
         
         Body: {"channel": "telegram", "user_id": "12345"}
         """
-        auth_err = auth_checker(request)
+        auth_err = await _check_auth(request)
         if auth_err:
             return auth_err
 

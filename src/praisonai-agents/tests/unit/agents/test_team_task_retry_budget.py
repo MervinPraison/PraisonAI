@@ -91,3 +91,43 @@ def test_rejected_zero_retry_task_is_failed(monkeypatch, entry, validation):
 
     assert len(model.requests) == 1
     assert task.status == "failed"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_task_keeps_its_agent_failure_and_clears_it_on_success(monkeypatch, entry):
+    model = ScriptedModel(["Stock counted"])
+    agent = Agent(instructions="Count stock", llm=model, output="silent")
+    task = Task(
+        description="Count stock",
+        agent=agent,
+        max_retries=0,
+        async_execution=(entry == "astart"),
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+    failure = RuntimeError("Provider unavailable")
+
+    def fail_chat(*args, **kwargs):
+        return agent._none_after_failed_turn(failure)
+
+    async def fail_achat(*args, **kwargs):
+        return await agent._anone_after_failed_turn(failure)
+
+    def run():
+        if entry == "astart":
+            asyncio.run(team.astart())
+        else:
+            team.start()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent, "chat", fail_chat)
+        patch.setattr(agent, "achat", fail_achat)
+        with pytest.warns(FutureWarning, match="returning None"):
+            run()
+
+    assert task.status == "failed"
+    assert task._last_agent_error is failure
+    task.status = "not started"
+    run()
+
+    assert task.status == "completed"
+    assert task._last_agent_error is None

@@ -35,7 +35,7 @@ describe('BaseFrameworkAdapter', () => {
     expect(a.SUPPORTS_WORKFLOW).toBe(false);
     expect(a.SUPPORTS_RUNTIME_FEATURES).toBe(false);
     expect(a.THREAD_OFFLOAD_MAX_WORKERS).toBe(4);
-    expect(a.DEFAULT_MODEL).toBe('openai/gpt-4o-mini');
+    expect(a.DEFAULT_MODEL).toBe('openai/gpt-6-luna');
     expect(a.resolveAlias()).toBe('echo');
     expect(a.resolve()).toBe(a);
     expect(() => a.setup({ frameworkTag: 'echo' })).not.toThrow();
@@ -50,7 +50,7 @@ describe('BaseFrameworkAdapter', () => {
     try {
       expect(a.llm(' gpt-x ', null)).toBe('gpt-x');
       expect(a.llm({ model: 'm1' }, [])).toBe('m1');
-      expect(a.llm({}, [])).toBe('openai/gpt-4o-mini');
+      expect(a.llm({}, [])).toBe('openai/gpt-6-luna');
       process.env.MODEL_NAME = 'env-model';
       expect(a.llm('', [])).toBe('env-model');
     } finally {

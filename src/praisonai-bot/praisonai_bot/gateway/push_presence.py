@@ -198,9 +198,15 @@ class PresenceManager:
                 for cid in stale_ids:
                     with self._lock:
                         info = self._presence_store.get(cid)
-                        if info:
-                            info.status = "offline"
-                    if info and self._config.broadcast_changes:
+                        # An earlier leave broadcast may have yielded to a heartbeat.
+                        if (
+                            info is None
+                            or info.status == "offline"
+                            or now - info.last_seen <= self._config.offline_timeout
+                        ):
+                            continue
+                        info.status = "offline"
+                    if self._config.broadcast_changes:
                         await self._broadcast_presence_event(
                             cid, EventType.PRESENCE_LEAVE, "offline", info.channels,
                         )

@@ -10,7 +10,7 @@
 //! use praisonai::specialized_agents::{PromptExpanderAgent, ExpandStrategy};
 //!
 //! let expander = PromptExpanderAgent::new()
-//!     .model("gpt-4o-mini")
+//!     .model("gpt-6-luna")
 //!     .build();
 //!
 //! let result = expander.expand("Write a blog post", ExpandStrategy::Detailed, None).await?;
@@ -210,7 +210,7 @@ impl Default for PromptExpanderConfig {
     fn default() -> Self {
         Self {
             name: "PromptExpanderAgent".to_string(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             instructions: None,
             verbose: false,
             temperature: 0.7,
@@ -632,7 +632,7 @@ impl Default for QueryRewriterConfig {
     fn default() -> Self {
         Self {
             name: "QueryRewriterAgent".to_string(),
-            model: "gpt-4o-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             instructions: None,
             verbose: false,
             max_queries: 5,
@@ -1092,5 +1092,11 @@ mod tests {
 
         assert!(result.sub_queries.is_some());
         assert!(!result.sub_queries.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_specialized_agents_default_model() {
+        assert_eq!(PromptExpanderConfig::default().model, "gpt-6-luna");
+        assert_eq!(QueryRewriterConfig::default().model, "gpt-6-luna");
     }
 }

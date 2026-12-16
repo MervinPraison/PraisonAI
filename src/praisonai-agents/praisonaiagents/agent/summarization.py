@@ -20,6 +20,8 @@ class SummarizationManager:
     
     # Context window sizes for common models
     MODEL_CONTEXT_WINDOWS = {
+        "gpt-6": 922000,
+        "gpt-5": 272000,
         "gpt-4o": 128000,
         "gpt-4o-mini": 128000,
         "gpt-4-turbo": 128000,

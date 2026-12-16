@@ -183,6 +183,9 @@ class RulesManager:
         
         self._rules: Dict[str, Rule] = {}
         self._extra_rule_files: List[str] = []
+        # Bumped on every change to the loaded rules so callers that cache a
+        # prompt built from them (e.g. Agent) know when to rebuild it.
+        self._revision = 0
         self._load_all_rules()
     
     def _log(self, msg: str, level: int = logging.INFO):
@@ -486,11 +489,14 @@ class RulesManager:
     
     def _load_all_rules(self):
         """Load rules from all sources including git root and additional directories."""
+        previous_rules = self._rules
         self._rules = {}
         self._explicit_rule_keys = set()
         
         # Find git root for monorepo support
         git_root = self._find_git_root()
+        if git_root is not None:
+            git_root = git_root.resolve()
         
         # 1. Load global rules (lowest priority)
         global_rules = self._discover_rules_in_dir(self.global_rules_path)
@@ -498,21 +504,39 @@ class RulesManager:
             rule.priority = rule.priority - 1000  # Lower priority for global
             self._rules[f"global:{rule.name}"] = rule
         
-        # 2. Load root instruction files from git root (if different from workspace)
-        if git_root and git_root != self.workspace_path:
+        # 2-3. Load instruction files from the workspace through its Git root.
+        # For equal base priorities, nearer files render first and get the
+        # character budget first. The file type and frontmatter still supply
+        # the base priority. Stable insertion order breaks deep-path ties.
+        workspace = self.workspace_path.resolve()
+        project_chain = [workspace]
+        if git_root and git_root != workspace:
+            if workspace.is_relative_to(git_root):
+                while project_chain[-1] != git_root:
+                    project_chain.append(project_chain[-1].parent)
+            else:
+                # An explicitly selected Git worktree can live elsewhere.
+                # Preserve its root instructions without walking unrelated paths.
+                project_chain.append(git_root)
+        seen_instruction_files = set()
+        for depth, directory in enumerate(project_chain):
+            offset = (depth * 100) // max(1, len(project_chain) - 1)
+            if depth == 0:
+                scope = "root"
+            elif directory == git_root:
+                scope = "gitroot"
+            else:
+                scope = f"ancestor:{directory.relative_to(git_root).as_posix()}"
             for filename in self.ROOT_INSTRUCTION_FILES:
-                file_path = git_root / filename
-                rule = self._load_root_instruction_file(file_path)
-                if rule:
-                    rule.priority = rule.priority - 100  # Slightly lower than workspace
-                    self._rules[f"gitroot:{rule.name}"] = rule
-        
-        # 3. Load root instruction files from workspace (CLAUDE.md, AGENTS.md, etc.)
-        for filename in self.ROOT_INSTRUCTION_FILES:
-            file_path = self.workspace_path / filename
-            rule = self._load_root_instruction_file(file_path)
-            if rule:
-                self._rules[f"root:{rule.name}"] = rule
+                rule = self._load_root_instruction_file(directory / filename)
+                if rule is None:
+                    continue
+                source = os.path.normcase(rule.file_path)
+                if source in seen_instruction_files:
+                    continue
+                seen_instruction_files.add(source)
+                rule.priority -= offset
+                self._rules[f"{scope}:{rule.name}"] = rule
         
         # 4. Load workspace rules from .praisonai/rules/
         workspace_rules_dir = self.workspace_path / self.RULES_DIR_NAME.replace("/", os.sep)
@@ -567,6 +591,8 @@ class RulesManager:
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)
 
+        if previous_rules != self._rules:
+            self._revision += 1
         self._log(f"Loaded {len(self._rules)} rules total")
     
     def add_rule_file(self, path: str) -> int:
@@ -588,7 +614,10 @@ class RulesManager:
         if path in self._extra_rule_files:
             self._extra_rule_files.remove(path)
         self._extra_rule_files.append(path)
-        return self._load_extra_rule_file(path)
+        added = self._load_extra_rule_file(path)
+        if added:
+            self._revision += 1
+        return added
 
     def _load_extra_rule_file(self, path: str) -> int:
         """Load the current matches for a registered instruction file or glob."""
@@ -879,6 +908,7 @@ class RulesManager:
         )
         
         self._rules[f"{scope}:{name}"] = rule
+        self._revision += 1
         self._log(f"Created rule '{name}' at {file_path}")
         
         return rule
@@ -916,6 +946,7 @@ class RulesManager:
             Path(rule.file_path).unlink()
             del self._rules[key]
             self._explicit_rule_keys.discard(key)
+            self._revision += 1
             self._log(f"Deleted rule '{name}'")
             return True
         except Exception as e:

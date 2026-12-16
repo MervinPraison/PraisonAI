@@ -2,7 +2,7 @@
 
 from praisonaiagents.bots.protocols import BotMessage, QuotedRef
 
-REPORT = "Action items: 1) email Bob  2) file taxes"
+REPORT = "Action items: 1) email Bob 2) file taxes"
 
 
 def test_scheduled_quote_is_framed_as_past_delivery():

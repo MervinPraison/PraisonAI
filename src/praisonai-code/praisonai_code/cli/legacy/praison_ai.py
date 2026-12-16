@@ -1631,7 +1631,7 @@ class PraisonAI:
             
             
             elif args.command == 'claw':
-                # Claw command - PraisonAI Dashboard (same app as `praisonai dashboard`)
+                # Deprecated alias of `praisonai dashboard` (prints a notice)
                 # Routes to Typer CLI for claw command (launches AIUI dashboard)
                 from ..app import app as typer_app, register_commands
                 register_commands()
@@ -2303,7 +2303,7 @@ class PraisonAI:
                     goal=agent_config.get('goal', ''),
                     backstory=agent_config.get('backstory', ''),
                     instructions=agent_config.get('instructions', ''),
-                    llm=agent_config.get('llm', 'gpt-4o-mini'), output="minimal"
+                    llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)

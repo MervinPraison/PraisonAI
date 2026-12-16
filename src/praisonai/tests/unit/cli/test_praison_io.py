@@ -226,7 +226,7 @@ class TestREPLConfig:
         from praisonai.cli.interactive.repl import REPLConfig
         
         config = REPLConfig()
-        assert config.model == "gpt-4o-mini"
+        assert config.model == "gpt-6-luna"
         assert config.verbose is False
         assert config.memory is False
         assert config.tools is None

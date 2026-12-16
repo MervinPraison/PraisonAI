@@ -28,8 +28,10 @@ import itertools
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -623,6 +625,93 @@ def check_method_requirements(config):
                 "line instead") if cli_only else ""
         raise ValueError(f"{method} needs {', '.join(missing)}{hint}")
     return method
+
+
+def preflight(config, *, runs_dir=None):
+    """Check local datasets, output space and the trainer environment."""
+    problems, warnings = [], []
+    if config.get("remote"):
+        warnings.append("Dataset and GPU checks run on the remote training machine.")
+        return {"problems": problems, "warnings": warnings}
+
+    dataset = config.get("dataset")
+    for source in dataset if isinstance(dataset, list) else [dataset]:
+        if isinstance(source, dict):
+            if source.get("data_files"):
+                continue  # The trainer resolves explicit data_files.
+            source = source.get("name")
+        if not isinstance(source, str) or not source.strip():
+            continue
+        path = os.path.expanduser(source.strip())
+        if os.path.isabs(path):
+            if not os.path.isfile(path):
+                problems.append(f"dataset file not found: {path}")
+        elif path.startswith(("./", "../", ".\\", "..\\")) or os.path.isfile(path):
+            problems.append(f"Use the full path to the local dataset: {path}")
+
+    if os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
+        warnings.append("GPU checks skipped: the trainer runs in another environment.")
+    else:
+        # Check that Train is installed on every host. Apple Silicon can use
+        # MLX, so it does not need an NVIDIA driver probe.
+        problem = _driver_probe(check_cuda=sys.platform != "darwin" and config.get("train") is not False)
+        if problem:
+            problems.append(problem)
+    if runs_dir is not None:
+        # Relative output directories sit beneath a new run folder.
+        output = os.path.expanduser(str(config.get("output_dir") or "outputs"))
+        free_gib = _free_gib(os.path.join(runs_dir, output))
+        if free_gib is not None and free_gib < 10:  # LLM trainer's minimum
+            warnings.append(
+                f"Low disk: {free_gib:.1f} GiB free for {output}. "
+                "Free up space or choose an output folder with at least 10 GiB free.")
+    return {"problems": problems, "warnings": warnings}
+
+
+def _free_gib(path):
+    """Measure the nearest existing directory on the output volume."""
+    path = os.path.abspath(path)
+    while not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+    try:
+        return shutil.disk_usage(path).free / 2 ** 30
+    except OSError:
+        return None
+
+
+# Run in a child so the engine stays stdlib-only: the probe imports torch.
+_PROBE = """\
+import sys
+from contextlib import redirect_stdout
+
+with redirect_stdout(sys.stderr):
+    try:
+        import praisonai_train.preflight as preflight
+    except ImportError:
+        sys.exit(3)
+    probe = getattr(preflight, "torch_driver_problem", None)
+    problem = probe() if sys.argv[1] == "cuda" and probe else None
+print(problem or "")
+"""
+
+
+def _driver_probe(python=None, run=subprocess.run, *, check_cuda=True):
+    """Report a missing Train installation or a confirmed CUDA mismatch."""
+    mode = "cuda" if check_cuda else "package"
+    try:
+        out = run([python or sys.executable, "-c", _PROBE, mode], capture_output=True,
+                  text=True, encoding="utf-8", errors="replace", timeout=60,
+                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode == 3:
+        return "Install praisonai-train in the Desktop engine's Python environment."
+    if out.returncode != 0:
+        return None
+    return (out.stdout or "").strip() or None
 
 
 def _new_process_group():

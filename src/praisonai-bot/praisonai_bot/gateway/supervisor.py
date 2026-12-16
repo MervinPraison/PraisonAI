@@ -122,6 +122,7 @@ class ChannelSupervisor:
         if status.state == ChannelState.RUNNING:
             status.state = ChannelState.PAUSED
             status.manual_pause = True
+            self._health_monitor.suspend_channel(name)
             
             # Signal abort to stop current operations
             if name in self._abort_signals:
@@ -148,6 +149,7 @@ class ChannelSupervisor:
         if status.state == ChannelState.PAUSED and status.manual_pause:
             status.state = ChannelState.STOPPED  # Will be restarted by supervision
             status.manual_pause = False
+            self._health_monitor.resume_channel(name)
             
             # SET abort signal to wake the paused supervision loop
             if name in self._abort_signals:
@@ -178,7 +180,9 @@ class ChannelSupervisor:
             
         status = self._channels[name]
         status.state = ChannelState.STOPPED
-        status.manual_pause = False  # Clear manual pause flag
+        if status.manual_pause:
+            self._health_monitor.resume_channel(name)
+        status.manual_pause = False
         status.last_error = None
         status.last_error_time = None
         status.next_retry_at = None
