@@ -637,15 +637,30 @@ mod tests {
         drop(held);
 
         // Case 2: permit released before timeout -> succeeds cleanly.
-        let held2 = driver
+        // Use a generous timeout and barrier-sync thread startup so CI scheduler
+        // jitter on shared macOS runners cannot trip a false timeout.
+        let cfg2 = MacCaptureConfig {
+            replayd_timeout_ms: 2_000,
+            max_concurrent_captures: 1,
+            ..MacCaptureConfig::default()
+        };
+        let driver2 = Arc::new(MacCaptureDriver::with_flags(
+            cfg2,
+            RuntimeFeatureFlags::default(),
+        ));
+        let held2 = driver2
             .concurrency_semaphore()
             .try_acquire_owned()
             .expect("hold sole permit 2");
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let ready_worker = Arc::clone(&ready);
         let releaser = std::thread::spawn(move || {
+            ready_worker.wait();
             std::thread::sleep(Duration::from_millis(20));
             drop(held2);
         });
-        let acquired = driver
+        ready.wait();
+        let acquired = driver2
             .acquire_capture_permit_blocking()
             .expect("permit acquired after release");
         drop(acquired);
