@@ -794,21 +794,6 @@ class BotOS:
                         self._running_turns = max(0, self._running_turns - 1)
                     # A cancelled run skips completion so the store can
                     # recover the abandoned lease after expiry.
-                    if atomic_claim:
-                        try:
-                            runner.complete_run(job.id, owner_id)
-                            # complete_run clears the lease on disk; also
-                            # clear it in-memory so the mark_run ->
-                            # store.update(job) below does not re-write the
-                            # stale lease and block crash-recovery for
-                            # sub-lease-interval jobs.
-                            job._lease_until = 0.0
-                            job._lease_owner = None
-                        except Exception as e:
-                            logger.warning(
-                                f"BotOS: failed to release lease for job "
-                                f"{job.name}: {e}"
-                            )
                     _duration = _time.time() - _start
                     # Provider-quota hold: park a job past a 429/quota reset
                     # window so this loop stops re-firing and re-failing every
@@ -827,6 +812,16 @@ class BotOS:
                         duration=_duration,
                         delivered=_delivered,
                     )
+                    # A competing poll may retire an expired job as soon as
+                    # its lease clears. Record failure recovery first.
+                    if atomic_claim:
+                        try:
+                            runner.complete_run(job.id, owner_id)
+                        except Exception as e:
+                            logger.warning(
+                                f"BotOS: failed to release lease for job "
+                                f"{job.name}: {e}"
+                            )
                     # Keep the append pending without holding the run's lease
                     # or waiting for unrelated jobs in the same tick.
                     for followup in followups:

@@ -124,6 +124,121 @@ def test_loop_completion_preserves_successor_claim(tmp_path, monkeypatch, status
     assert current.get_state(job.id) == {"cursor": 2}
 
 
+def test_message_edit_during_final_claim_does_not_reopen_it(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="final", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100, max_runs=1)
+    store.add(job)
+    editor = ConfigYamlScheduleStore(path)
+    stale = editor.get(job.id)
+    claimed, = store.claim_due(160, "worker")
+    stale.message = "edited"
+    editor.update(stale)
+    ScheduleRunner(store).mark_run(claimed)
+    store.complete(job.id, "worker")
+    assert ConfigYamlScheduleStore(path).get(job.id) is None
+
+
+def test_cadence_edit_resets_clock_during_claim(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="hourly", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100)
+    store.add(job)
+    editor = ConfigYamlScheduleStore(path)
+    stale = editor.get(job.id)
+    claimed, = store.claim_due(160, "worker")
+    stale.schedule = Schedule(kind="every", every_seconds=3600)
+    stale.last_run_at = None
+    editor.update(stale)
+    ScheduleRunner(store).mark_run(claimed)
+    store.complete(job.id, "worker")
+    current = ConfigYamlScheduleStore(path).get(job.id)
+    assert current.schedule.every_seconds == 3600
+    assert current.last_run_at is None and current.run_count == 1
+
+
+def test_callback_changes_merge_with_concurrent_edit(tmp_path, monkeypatch):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.loop import ScheduleLoop
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="active", schedule=Schedule(kind="every", every_seconds=60), last_run_at=100)
+    store.add(job)
+    monkeypatch.setattr("time.time", lambda: 160)
+
+    def trigger(claimed):
+        editor = ConfigYamlScheduleStore(path)
+        edited = editor.get(job.id)
+        edited.message = "new message"
+        editor.update(edited)
+        claimed.enabled = False
+        claimed.name = "paused"
+        claimed.message = "callback message"
+
+    ScheduleLoop(trigger, store=store).fire_due()
+    saved = ConfigYamlScheduleStore(path).get(job.id)
+    assert not saved.enabled and saved.name == "paused"
+    assert saved.message == "new message"
+    assert store.claim_due(220, "next") == []
+
+
+def test_failed_final_run_survives_transient_completion_write_error(tmp_path, monkeypatch):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.loop import ScheduleLoop
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="once", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100, max_runs=1)
+    store.add(job)
+    store.set_state(job.id, {"cursor": 42})
+    monkeypatch.setattr("time.time", lambda: 160)
+
+    def trigger(claimed):
+        with monkeypatch.context() as m:
+            m.setattr(store, "_save", lambda: False)
+            ScheduleRunner(store).mark_run(claimed, status="failed")
+
+    ScheduleLoop(trigger, store=store).fire_due()
+    current = ConfigYamlScheduleStore(path)
+    assert current.claim_due(220, "next") == []
+    saved = current.get(job.id)
+    assert saved is not None and not saved.enabled and saved.run_count == 0
+    assert saved._lease_owner is None
+    assert current.get_state(job.id) == {"cursor": 42}
+
+
+def test_persistent_completion_error_leaves_lease_for_recovery(tmp_path, monkeypatch):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="once", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100, max_runs=1)
+    store.add(job)
+    claimed, = store.claim_due(160, "worker", lease_seconds=300)
+    monkeypatch.setattr(store, "_save", lambda: False)
+    ScheduleRunner(store).mark_run(claimed, status="failed")
+    with pytest.raises(OSError, match="save completion"):
+        store.complete(job.id, "worker")
+    current = ConfigYamlScheduleStore(path)
+    assert current.claim_due(220, "next") == []
+    assert current.get(job.id)._lease_owner == "worker"
+    retry, = current.claim_due(461, "next")
+    assert retry.id == job.id
+
+
 def test_preview_respects_bounds_and_does_not_mutate():
     job = ScheduleJob(schedule=Schedule(kind="every", every_seconds=60),
                       last_run_at=100, max_runs=3, run_count=1, hold_until=180)
