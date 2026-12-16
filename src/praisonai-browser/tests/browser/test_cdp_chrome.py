@@ -64,6 +64,12 @@ async def serve_page(reader, writer):
             await asyncio.wait_for(reader.read(), timeout=3)
         except asyncio.TimeoutError:
             pass
+    elif request.startswith(b"GET /iframe-redirect "):
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                     b"<script>location.replace('/iframe-heavy')</script>")
+    elif request.startswith(b"GET /iframe-heavy "):
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                     b"<title>Ready</title>" + b"<iframe src='/iframe-child'></iframe>" * 24)
     elif request.startswith(b"GET /waiting-on-image "):
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
                      b"<title>Ready</title><img src='/pending-asset'>")
@@ -131,6 +137,7 @@ async def test_real_chrome_redirect_click_and_separate_tab(chrome_port, monkeypa
 @pytest.mark.parametrize(("path", "destination"), [
     ("/client-redirect", "/ready"),
     ("/waiting-on-image", "/waiting-on-image"),
+    ("/iframe-redirect", "/iframe-heavy"),
 ])
 async def test_real_chrome_observes_interactive_document(chrome_port, monkeypatch, path, destination):
     monkeypatch.setattr(cdp_agent, "_CDP_TIMEOUT", 2)
