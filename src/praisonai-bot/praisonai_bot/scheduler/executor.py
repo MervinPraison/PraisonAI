@@ -1286,6 +1286,8 @@ class ScheduledAgentExecutor:
 
     def _get_job_state(self, job: "ScheduleJob") -> Dict[str, Any]:
         """Load the job's persisted scratchpad (``{}`` when unsupported/empty)."""
+        if hasattr(job, "_retired_state"):
+            return job._retired_state
         store = self._state_store()
         if store is None:
             return {}
@@ -1295,6 +1297,13 @@ class ScheduledAgentExecutor:
             logger.warning("Could not read state for job '%s': %s", job.id, e)
             return {}
         return dict(state) if isinstance(state, dict) else {}
+
+    @staticmethod
+    def _write_job_state(store: Any, job: "ScheduleJob", state: Dict[str, Any]) -> None:
+        if hasattr(job, "_claimed_count"):
+            store.set_state(job.id, state, claim=job)
+        else:
+            store.set_state(job.id, state)
 
     def _persist_job_state(
         self,
@@ -1326,7 +1335,7 @@ class ScheduledAgentExecutor:
         if merged == prior:
             return
         try:
-            store.set_state(job.id, merged)
+            self._write_job_state(store, job, merged)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Could not persist state for job '%s': %s", job.id, e)
 
@@ -1873,7 +1882,7 @@ class ScheduledAgentExecutor:
         if merged == current:
             return
         try:
-            store.set_state(job.id, merged)
+            self._write_job_state(store, job, merged)
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(
                 "Could not persist incident state for job '%s': %s",

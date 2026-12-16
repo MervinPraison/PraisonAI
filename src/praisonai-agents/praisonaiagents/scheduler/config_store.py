@@ -8,7 +8,6 @@ other config.yaml content.
 
 import contextlib
 import copy
-from dataclasses import fields
 from praisonaiagents._logging import get_logger
 import os
 import threading
@@ -90,7 +89,11 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             if existing is not None and existing._lease_owner is not None:
                 # An editor may have read the job before this fire. Only a
                 # deliberate cadence change may reset the schedule clock.
-                reset = job.schedule != existing.schedule and job.last_run_at is None
+                job.created_at = existing.created_at
+                changed = job.schedule != existing.schedule
+                if job.schedule.kind == existing.schedule.kind == "every":
+                    changed = job.schedule.every_seconds != existing.schedule.every_seconds
+                reset = changed and job.last_run_at is None
                 if not reset:
                     job.last_run_at = existing.last_run_at
                 job.run_count = existing.run_count
@@ -107,87 +110,12 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
     def remove(self, job_id: str) -> bool:
         return self._persist_completion(job_id)
 
-    def finish_claim(self, job: ScheduleJob, claimed_at: float, *, failed: bool) -> None:
-        """Apply the outcome only to the current occurrence under the file lock."""
-        try:
-            self._persist_completion(job.id, completed=job, claimed_at=claimed_at, failed=failed)
-        except OSError:
-            # Lease cleanup must persist this outcome before releasing the
-            # claim. A different worker's claim must never inherit it.
-            if job._lease_owner is not None:
-                with self._lock:
-                    self._pending_outcomes[job.id, job._lease_owner] = (
-                        copy.deepcopy(job), claimed_at, failed
-                    )
-            raise
-
-    def complete(self, job_id: str, owner_id: str) -> None:
-        with self._lock:
-            pending = self._pending_outcomes.pop((job_id, owner_id), None)
-        if pending is not None:
-            job, claimed_at, failed = pending
-            try:
-                self._persist_completion(job_id, completed=job, claimed_at=claimed_at, failed=failed)
-            except OSError:
-                # Leave the durable lease for normal crash recovery on expiry.
-                with self._lock:
-                    self._held_leases.pop(job_id, None)
-                raise
-        super().complete(job_id, owner_id)
-
-    def _persist_completion(
-        self, job_id: str, *, completed: Optional[ScheduleJob] = None,
-        claimed_at: Optional[float] = None, failed: bool = False,
-    ) -> bool:
-        """Return whether the job was removed (unconditionally for explicit remove)."""
-        with self._lock, self._file_lock():
-            self._reload_locked()
-            current = self._jobs.get(job_id)
-            if current is None:
-                return False
-            if completed is not None:
-                # The persisted fire and retry number distinguish a later claim
-                # or retry even when the lease has already been released.
-                if (
-                    current.created_at != completed.created_at
-                    or current.last_run_at != claimed_at
-                    or current.run_count != completed.run_count
-                    or current._retiring != completed._retiring
-                ):
-                    return False
-                if current._lease_owner is not None and (
-                    current._lease_owner != completed._lease_owner
-                    or current._lease_until != completed._lease_until
-                ):
-                    return False
-                # Merge callback changes only where the operator has not
-                # changed the same field since the claim was taken.
-                for name, before in completed._claimed_config.items():
-                    after = getattr(completed, name)
-                    if after != before and getattr(current, name) == before:
-                        setattr(current, name, after)
-                spent = current.should_retire(completed.last_run_at, self._default_timezone)
-                if not spent or failed:
-                    # Merge run state only, preserving edits made during execution.
-                    current._retiring = 0
-                    current.last_run_at = completed.last_run_at
-                    if spent:
-                        current.enabled = False
-                        current.run_count -= 1
-                        current.last_run_at = None
-                    if not self._save():
-                        self._reload_locked()
-                        raise OSError(f"Could not save completion for {job_id}")
-                    return False
-            removed = self._jobs.pop(job_id)
-            self._job_state.pop(job_id, None)
-            if not self._save():
-                self._reload_locked()
-                if completed is not None:
-                    raise OSError(f"Could not retire {job_id}")
-                return False
-        emit_schedule_remove(removed)
-        return True
+    def _retire_state(self, job_id: str, completed: Optional[ScheduleJob]) -> None:
+        state = self._job_state.pop(job_id, {})
+        if completed is not None:
+            # Gateway recovery runs after mark_run. Keep its incident local
+            # to the retiring run, never visible to a replacement schedule.
+            completed._retired_state = state
 
     def remove_by_name(self, name: str, principal: Optional[str] = None) -> bool:
         """Remove a job by name, optionally scoped to ``principal``.
@@ -242,6 +170,10 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         next runs at its following slot. Losers of the race simply do not see
         the job in their returned list.
         """
+        with self._lock:
+            retries = list(self._pending_outcomes)
+        for key in retries:
+            self.complete(*key)
         claimed: List[ScheduleJob] = []
         # Spent jobs retired by this claim. Emitted after the lock below.
         auto_removed: List[ScheduleJob] = []
@@ -256,11 +188,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             # ``run_count`` is counted at claim; flag it so ``mark_run`` does
             # not double-count the same fire.
             job._run_counted = True
-            job._claimed_config = {
-                field.name: copy.deepcopy(getattr(job, field.name))
-                for field in fields(job)
-                if field.name not in {"id", "created_at", "last_run_at", "run_count"}
-            }
+            self._snapshot_claim(job)
             self._held_leases[job.id] = owner_id
             claimed.append(job)
 
@@ -458,14 +386,14 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             state = self._job_state.get(job_id)
             return copy.deepcopy(state) if isinstance(state, dict) else {}
 
-    def set_state(self, job_id: str, state: Dict) -> None:
+    def set_state(self, job_id: str, state: Dict, *, claim: Optional[ScheduleJob] = None) -> None:
         """Persist ``state`` for ``job_id`` under the ``job_state`` key.
 
         Size-capped: a serialised state larger than ``_MAX_STATE_BYTES`` is
         rejected (prior state kept) so a runaway write cannot grow config.yaml
         unbounded. An empty/falsy ``state`` clears the entry.
         """
-        if not state:
+        if not state and claim is None:
             self.clear_state(job_id)
             return
         if not isinstance(state, dict):
@@ -487,7 +415,16 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             return
         with self._lock, self._file_lock():
             self._reload_locked()
-            self._job_state[job_id] = copy.deepcopy(state)
+            if claim is not None:
+                current = self._jobs.get(job_id)
+                if (current is None or current.created_at != claim.created_at
+                        or current._lease_owner != claim._lease_owner
+                        or current._lease_until != claim._lease_until):
+                    return
+            if state:
+                self._job_state[job_id] = copy.deepcopy(state)
+            else:
+                self._job_state.pop(job_id, None)
             self._save()
 
     def clear_state(self, job_id: str) -> None:

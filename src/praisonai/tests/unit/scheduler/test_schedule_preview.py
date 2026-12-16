@@ -214,12 +214,14 @@ def test_callback_changes_merge_with_concurrent_edit(tmp_path, monkeypatch):
         edited.message = "new message"
         editor.update(edited)
         claimed.enabled = False
+        claimed.run_count = 42
         claimed.name = "paused"
         claimed.message = "callback message"
 
     ScheduleLoop(trigger, store=store).fire_due()
     saved = ConfigYamlScheduleStore(path).get(job.id)
     assert not saved.enabled and saved.name == "paused"
+    assert saved.run_count == 1
     assert saved.message == "new message"
     assert store.claim_due(220, "next") == []
 
@@ -270,6 +272,80 @@ def test_persistent_completion_error_leaves_lease_for_recovery(tmp_path, monkeyp
     assert current.get(job.id)._lease_owner == "worker"
     retry, = current.claim_due(461, "next")
     assert retry.id == job.id
+
+
+def test_timezone_edit_preserves_final_interval(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="final", schedule=Schedule(kind="every", every_seconds=60),
+                      max_runs=1, last_run_at=100)
+    store.add(job)
+    store.claim_due(160, "worker")
+    job.schedule.tz = "Asia/Singapore"
+    job.last_run_at = None
+    store.update(job)
+    store.complete(job.id, "worker")
+    assert store.claim_due(220, "next") == []
+    assert store.get(job.id) is None
+
+
+@pytest.mark.parametrize("retry", ["poll", "complete"])
+def test_completion_survives_two_write_failures(tmp_path, monkeypatch, retry):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="final", schedule=Schedule(kind="every", every_seconds=60),
+                      max_runs=1, last_run_at=100)
+    store.add(job)
+    claimed, = store.claim_due(160, "worker")
+    with monkeypatch.context() as m:
+        m.setattr(store, "_save", lambda: False)
+        ScheduleRunner(store).mark_run(claimed, status="failed")
+        with pytest.raises(OSError):
+            store.complete(job.id, "worker")
+    if retry == "complete":
+        store.complete(job.id, "worker")
+    assert store.claim_due(220, "worker") == []
+    saved = ConfigYamlScheduleStore(path).get(job.id)
+    assert not saved.enabled and saved.run_count == 0 and saved._lease_owner is None
+
+
+def test_reload_preserves_inflight_cooldown(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="active", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100, created_at=1)
+    store.add(job)
+    claimed, = store.claim_due(160, "worker")
+    store.update(ScheduleJob(id=job.id, name=job.name, schedule=job.schedule, created_at=200))
+    claimed.hold_until = 999
+    ScheduleRunner(store).mark_run(claimed, status="failed")
+    assert ConfigYamlScheduleStore(path).get(job.id).hold_until == 999
+
+
+def test_json_late_run_preserves_successor(tmp_path):
+    from praisonaiagents.scheduler.store import FileScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    store = FileScheduleStore(str(tmp_path))
+    job = ScheduleJob(name="active", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100)
+    store.add(job)
+    claimed, = store.claim_due(160, "a", lease_seconds=30)
+    other = FileScheduleStore(str(tmp_path))
+    other.claim_due(220, "b")
+    runner = ScheduleRunner(store)
+    runner.mark_run(claimed)
+    runner.complete_run(job.id, "a")
+    saved = FileScheduleStore(str(tmp_path)).get(job.id)
+    assert saved._lease_owner == "b" and saved.last_run_at == 220 and saved.run_count == 2
 
 
 def test_preview_respects_bounds_and_does_not_mutate():
