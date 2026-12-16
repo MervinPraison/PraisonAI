@@ -384,6 +384,7 @@ class GeminiLiveSession:
         self._safe_release_modifiers()
         if self._owns_transport:
             await self._close_transport()
+        if self._transport is None:
             await self._open_websocket()
         self.reconnect_count += 1
         await self._send_json(self.build_setup_envelope())

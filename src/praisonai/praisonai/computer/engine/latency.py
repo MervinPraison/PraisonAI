@@ -547,12 +547,20 @@ class LatencyEngine:
             if planned is not None:
                 if planned.generation_id is None and frame is not None:
                     planned.generation_id = frame.generation_id
-                if getattr(planned, "display_id", None) is None and frame is not None:
-                    frame_disp = frame.display_id or (
-                        frame.geometry.display_id if frame.geometry is not None else None
+                if getattr(planned, "display_id", None) is None:
+                    meta_disp = (
+                        planned.metadata.get("display_id")
+                        if isinstance(planned.metadata, dict)
+                        else None
                     )
-                    if frame_disp:
-                        planned.display_id = frame_disp
+                    if meta_disp is not None and str(meta_disp).strip():
+                        planned.display_id = str(meta_disp)
+                    elif frame is not None:
+                        frame_disp = frame.display_id or (
+                            frame.geometry.display_id if frame.geometry is not None else None
+                        )
+                        if frame_disp:
+                            planned.display_id = frame_disp
                 planned.metadata.setdefault("tier", "T3")
                 return planned, "T3"
 
@@ -1427,6 +1435,10 @@ class LatencyEngine:
 
         if self.mode is ExecutionMode.BACKGROUND:
             action.metadata["background"] = True
+
+        resolved_display_id = self._resolve_action_display_id(action, frame)
+        if resolved_display_id is not None and getattr(action, "display_id", None) is None:
+            action.display_id = resolved_display_id
 
         res = self.driver.execute_action(action)
         if not res.action_id:
