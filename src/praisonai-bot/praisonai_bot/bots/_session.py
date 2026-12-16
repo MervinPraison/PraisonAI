@@ -1207,11 +1207,13 @@ class BotSessionManager:
     def _readmit_tool_policy(
         self, journal_key: str, agent: Any, tool_policy: Optional[Any]
     ) -> Optional[Any]:
-        """Return the tool policy frozen with ``journal_key`` at admission.
+        """Return the tool policy for a recovered ``journal_key`` turn.
 
-        A redelivered/recovered entry runs under the scope it was admitted with,
-        not the live config (Issue #7159); drift is logged. Entries without a
-        frozen grant keep today's behaviour (the live ``tool_policy``).
+        A redelivered/recovered entry runs under the stricter of the scope it
+        was admitted with and the live config (Issue #7159), so a recovered
+        turn never gains tools that either one withholds; drift is logged.
+        Entries without a frozen grant keep today's behaviour (the live
+        ``tool_policy``).
         """
         getter = getattr(self._ingress_journal, "get_authority", None)
         if not callable(getter):
@@ -1234,7 +1236,7 @@ class BotSessionManager:
                 journal_key,
                 grant.agent,
             )
-        return grant.tool_policy
+        return _stricter_tool_policy(grant.tool_policy, tool_policy)
 
     def _admission_context(self, user_id: str):
         """Return an async context manager admitting one inbound turn.
@@ -2940,4 +2942,20 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
         attribution=attribution,
         timestamps=timestamps,
         timestamp_template=timestamp_template,
+    )
+
+
+def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optional[Any]:
+    """Combine two tool policies so a tool must pass both (``None`` = no limit)."""
+    if frozen is None or live is None:
+        return live if frozen is None else frozen
+    allow = (
+        live.allow_tools if frozen.allow_tools is None
+        else frozen.allow_tools if live.allow_tools is None
+        else set(frozen.allow_tools) & set(live.allow_tools)
+    )
+    return type(frozen)(
+        allow_tools=allow,
+        deny_tools=set(frozen.deny_tools) | set(live.deny_tools),
+        deny_substrings=list(dict.fromkeys([*frozen.deny_substrings, *live.deny_substrings])),
     )

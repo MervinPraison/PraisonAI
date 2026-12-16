@@ -166,3 +166,38 @@ def test_legacy_dlq_row_replays_without_a_core_admission_record(tmp_path, monkey
     assert result.exit_code == 0, result.output
     assert replayed == [("u1", "hello")]
     assert dlq.size() == 0
+
+
+@pytest.mark.asyncio
+async def test_redelivery_applies_a_route_tightened_after_admission(tmp_path):
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+    agent = FlakyAgent([_named("run_shell"), _named("web_search")])
+    journal = InboundJournal(path=tmp_path / "ingress.sqlite")
+    mgr = BotSessionManager(platform="telegram", ingress_journal=journal)
+
+    # Admitted on a trusted route (no policy); the turn fails and stays pending.
+    with pytest.raises(RuntimeError):
+        await mgr.chat(agent, "u1", "hi", message_id="m1", tool_policy=None)
+
+    # Operator tightens the route before the platform redelivers.
+    await mgr.chat(
+        agent, "u1", "hi", message_id="m1",
+        tool_policy=ToolPolicy(deny_tools={"run_shell"}),
+    )
+
+    assert agent.seen == ["web_search"]
+
+
+def test_stricter_tool_policy_combines_both_limits():
+    from praisonaiagents.gateway.protocols import ToolPolicy
+    from praisonai_bot.bots._session import _stricter_tool_policy
+
+    combined = _stricter_tool_policy(
+        ToolPolicy(allow_tools={"a", "b"}, deny_substrings=["x"]),
+        ToolPolicy(allow_tools={"b", "c"}, deny_tools={"d"}, deny_substrings=["x", "y"]),
+    )
+    assert combined.allow_tools == {"b"}
+    assert combined.deny_tools == {"d"}
+    assert combined.deny_substrings == ["x", "y"]
+    assert _stricter_tool_policy(None, None) is None
