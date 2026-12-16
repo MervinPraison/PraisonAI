@@ -8724,7 +8724,7 @@ class WebSocketGateway:
             authored_by: ``"agent"`` or ``"external"`` (non-agent text such as
                 command stdout); decides the seeded mirror role (#5928).
         """
-        from praisonai_bot.bots._provenance import record_proactive_delivery
+        from praisonai_bot.bots._provenance import delivery_sender
 
         channel = getattr(delivery, "channel", "") or ""
         channel_id = getattr(delivery, "channel_id", "") or ""
@@ -8769,21 +8769,15 @@ class WebSocketGateway:
             outbox = self.scheduled_outbox
             if outbox is not None:
                 delivered = await self._deliver_via_outbox(
-                    outbox, router, route, text, idem, **notify,
+                    outbox, router, route, text, idem, source="scheduled", **notify,
                 )
             else:
                 delivered = await router.deliver(
-                    route, text, idempotency_key=idem, **notify,
+                    route, text, idempotency_key=idem, _delivery_source="scheduled", **notify,
                 )
             if delivered:
                 logger.info(
                     "Delivered scheduled result to %s:%s", channel, channel_id,
-                )
-                # Tag the delivery so a later reply/quote is framed as a past
-                # report, not a new instruction (#7163).
-                record_proactive_delivery(
-                    getattr(self.get_channel_bot(channel), "platform", channel),
-                    channel_id, text, "scheduled",
                 )
                 # Seed a resumable session so the user's reply in this chat
                 # resumes the job's conversation with full context (#3444).
@@ -8810,14 +8804,13 @@ class WebSocketGateway:
             return False
 
         try:
-            await bot.send_message(
+            message = await delivery_sender(bot, "scheduled")(
                 channel_id, text, thread_id=thread_id,
             )
+            if message is False or getattr(message, "status", None) == "failed":
+                return False
             logger.info(
                 "Delivered scheduled result to %s:%s", channel, channel_id,
-            )
-            record_proactive_delivery(
-                getattr(bot, "platform", channel), channel_id, text, "scheduled",
             )
             # Seed a resumable session so the user's reply resumes context (#3444).
             self._seed_continuable_session(delivery, text, authored_by)
@@ -8899,6 +8892,7 @@ class WebSocketGateway:
     async def _deliver_via_outbox(
         self, outbox: Any, router: Any, route: str, text: str, idem: str,
         category: Optional[str] = None, identity: Optional[str] = None,
+        *, source: Optional[str] = None,
     ) -> bool:
         """Deliver a scheduled result durably via the shared ``OutboundQueue``.
 
@@ -8917,7 +8911,7 @@ class WebSocketGateway:
                 target=route,
                 payload={
                     "text": text, "idempotency_key": idem,
-                    "category": category, "identity": identity,
+                    "category": category, "identity": identity, "source": source,
                 },
             )
         except Exception as e:  # pragma: no cover - defensive
@@ -8927,7 +8921,7 @@ class WebSocketGateway:
             )
             return await router.deliver(
                 route, text, idempotency_key=idem,
-                category=category, identity=identity,
+                category=category, identity=identity, _delivery_source=source,
             )
 
         # The ``scheduled_outbox`` is a single shared queue, so ``drain`` may
@@ -8945,6 +8939,7 @@ class WebSocketGateway:
                 category=payload.get("category"),
                 identity=payload.get("identity"),
                 _outbox_progress=(payload, checkpoint),
+                _delivery_source=payload.get("source"),
             )
 
         try:
