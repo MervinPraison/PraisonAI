@@ -281,6 +281,35 @@ def test_launch_preserves_result_status_after_cleanup(launch, monkeypatch, outco
     assert result.exit_code == code, result.output
 
 
+def test_launch_extension_task_timeout_exits_after_cleanup(launch, monkeypatch):
+    from unittest.mock import MagicMock
+
+    args, process = launch
+    args[args.index("cdp")] = "extension"
+    health = MagicMock(status=200, json=AsyncMock(return_value={"connections": 1}))
+    response = MagicMock()
+    response.__aenter__.return_value = health
+    client = MagicMock()
+    client.get.return_value = response
+    session = MagicMock()
+    session.__aenter__.return_value = client
+    monkeypatch.setattr("aiohttp.ClientSession", MagicMock(return_value=session))
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    monkeypatch.setenv("PRAISONAI_BROWSER_SKIP_EXTENSION_WAIT", "1")
+    socket = AsyncMock()
+    socket.recv.return_value = '{"type": "status", "status": "connected"}'
+    connection = MagicMock()
+    connection.__aenter__.return_value = socket
+    monkeypatch.setattr("websockets.connect", MagicMock(return_value=connection))
+
+    result = CliRunner().invoke(app, [*args, "--timeout", "0", "inspect"])
+
+    process.terminate.assert_called_once()
+    socket.send.assert_awaited_once()
+    assert "Timeout after 0.0s" in result.output
+    assert result.exit_code == 3, result.output
+
+
 def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):
     from praisonai_browser.cdp_utils import PageInfo
 

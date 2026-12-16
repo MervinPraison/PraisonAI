@@ -3113,7 +3113,7 @@ def launch_browser(
                     
                     try:
                         result = await run_with_extension()
-                        if not result.get("error"):
+                        if result.get("status") == "timeout" or not result.get("error"):
                             return result
                         console.print(f"[yellow]Extension mode failed: {result.get('error')}[/yellow]")
                         raise Exception(result.get("error", "Extension mode failed"))
