@@ -87,3 +87,32 @@ def test_run_does_not_render_plan_with_real_step_turns(monkeypatch, capsys):
     assert agent.run("do it") == "summary"
     assert model.request_count == 4
     assert capsys.readouterr().out == ""
+
+
+def test_start_keeps_legacy_planning_panels(monkeypatch, capsys):
+    from praisonaiagents.model_harness import ScriptedModel
+
+    model = ScriptedModel(["one", "two", "three", "summary"])
+    agent = Agent(instructions="Complete each step", model=model, planning=True, rules=False)
+    monkeypatch.setattr(agent, "_get_planning_agent", lambda: _FakePlanner())
+
+    assert agent.start("do it", stream=False) == "summary"
+    assert "Generated Plan" in capsys.readouterr().out
+
+
+def test_failed_direct_fallback_reports_failure(monkeypatch):
+    agent = _agent(lambda _prompt, **_kwargs: None)
+    monkeypatch.setattr(_FakePlanner, "create_plan_sync", lambda *_args, **_kwargs: None)
+
+    assert agent.run("do it", return_outcome=True).reason == "failed"
+
+
+def test_run_preserves_provider_content_filter(monkeypatch):
+    from praisonaiagents.model_harness import ScriptedModel
+
+    model = ScriptedModel([{"finish_reason": "content_filter"}])
+    agent = Agent(instructions="Complete each step", model=model, planning=True, rules=False)
+    monkeypatch.setattr(agent, "_get_planning_agent", lambda: _FakePlanner())
+
+    assert agent.run("do it", return_outcome=True).reason == "content_filtered"
+    assert model.request_count == 1

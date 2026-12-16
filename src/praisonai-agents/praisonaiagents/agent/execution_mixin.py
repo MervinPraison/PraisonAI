@@ -969,17 +969,14 @@ class ExecutionMixin:
             return results[0]["result"]
         return await execute_prompt(self._planning_compilation_prompt(results))
 
-    def _start_with_planning(self, prompt: str, *, show_progress=None, **kwargs):
+    def _start_with_planning(self, prompt: str, *, show_progress: bool = True, **kwargs):
         """Execute with planning mode - creates plan then executes each step.
-
-        Progress panels follow ``show_progress`` (default: ``self.verbose``).
-        The planning loop omits its own display in ``run()`` and stops when
-        a step fails or is blocked, as the async loop does.
+        
+        Preserve the interactive progress panels in ``start()``. Calls from
+        ``run()`` omit them. Stop on failed or blocked steps as the async loop does.
         """
         from .run_outcome import PROVIDER_BLOCK_REASONS
 
-        if show_progress is None:
-            show_progress = bool(getattr(self, "verbose", False))
         console = _get_console()() if show_progress else None
 
         def show(*args):
@@ -1001,18 +998,18 @@ class ExecutionMixin:
 
         self._last_stop_reason = "completed"
         self._last_error = None
-
+        
         # Step 1: Create the plan
         show("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
         show("[dim]Creating implementation plan...[/dim]\n")
-
+        
         planner = self._get_planning_agent()
         plan = planner.create_plan_sync(request=prompt, agents=[self])
-
+        
         if not plan or not plan.steps:
             show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
-            return self.chat(prompt, **kwargs)
-
+            return execute_prompt(prompt)
+        
         if console is not None:
             from rich.markdown import Markdown
             from rich.panel import Panel
@@ -1022,43 +1019,43 @@ class ExecutionMixin:
                 title="[bold green]Generated Plan[/bold green]",
                 border_style="green",
             ))
-
+        
         # Step 2: Execute each step
         show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
-
+        
         results = []
         context = ""
         bar_length = 30
-
+        
         for i, step in enumerate(plan.steps):
             progress = (i + 1) / len(plan.steps)
             filled = int(bar_length * progress)
             bar = "█" * filled + "░" * (bar_length - filled)
-
+            
             show(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
             show(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
-
+            
             # Build prompt with context from previous steps
             step_prompt = step.description
             if context:
                 step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
-
+            
             # Execute the step; stop at the first failed or blocked step
             result = execute_prompt(step_prompt)
             if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
                 show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
                 return result
             results.append({"step": i + 1, "description": step.description, "result": result})
-
+            
             # Update context for next step (use full result, not truncated)
             context += f"\n\nStep {i + 1} result: {result if result else 'No result'}"
-
+            
             show("   [green]✅ Completed[/green]")
-
+        
         show("\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
         show(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
         show(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
-
+        
         # Compile all results into a comprehensive final output
         if len(results) > 1:
             show("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
