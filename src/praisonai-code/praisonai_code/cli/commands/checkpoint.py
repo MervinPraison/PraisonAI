@@ -66,12 +66,13 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
     ambiguous) checkpoint reference is given. In JSON mode an ambiguous
     reference exits immediately with a single diagnostic on stderr.
     """
-    service = await handler._get_service()
     if json_output:
+        service = await handler._get_json_service()
         checkpoints = await service.list_checkpoints(
             limit=1 if ref in ("last", "latest") else None, strict=True
         )
     else:
+        service = await handler._get_service()
         checkpoints = await service.list_checkpoints(limit=100)
     if not checkpoints:
         return None

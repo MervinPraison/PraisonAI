@@ -14,6 +14,8 @@ first diff argument. `last` selects the newest checkpoint. The diff reports
 relative file paths and line counts. Both commands also support the default
 human-readable output when you omit `--json`.
 
+JSON output requires a version of `praisonaiagents` with strict checkpoint
+reads. Older SDKs still support the human-readable commands.
 Use the full ID if a prefix matches multiple checkpoints. JSON comparisons
 search the entire history. Moves appear as a deletion and an addition.
 If history cannot be read or the comparison fails, the JSON commands exit

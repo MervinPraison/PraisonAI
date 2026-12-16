@@ -50,6 +50,16 @@ class CheckpointsHandler:
             self._service = CheckpointService(**kwargs)
             await self._service.initialize()
         return self._service
+
+    async def _get_json_service(self):
+        """Older SDKs silently return empty results on Git errors."""
+        from inspect import signature
+
+        service = await self._get_service()
+        if any("strict" not in signature(method).parameters
+               for method in (service.list_checkpoints, service.diff)):
+            raise RuntimeError("For checkpoint JSON output, upgrade praisonaiagents to a version with strict checkpoint reads.")
+        return service
     
     async def save(self, message: str, allow_empty: bool = False, quiet: bool = False) -> bool:
         """
@@ -136,14 +146,16 @@ class CheckpointsHandler:
         Returns:
             List of checkpoint dictionaries
         """
-        service = await self._get_service()
-        checkpoints = await service.list_checkpoints(limit=limit, strict=not display)
-        
         if display:
+            service = await self._get_service()
+            checkpoints = await service.list_checkpoints(limit=limit)
             if checkpoints:
                 self._print_checkpoints_table(checkpoints)
             else:
                 self._print_info("No checkpoints found")
+        else:
+            service = await self._get_json_service()
+            checkpoints = await service.list_checkpoints(limit=limit, strict=True)
         return [cp.to_dict() for cp in checkpoints]
     
     def _print_checkpoints_table(self, checkpoints):
@@ -189,11 +201,13 @@ class CheckpointsHandler:
         Returns:
             Diff dictionary
         """
-        service = await self._get_service()
-        diff = await service.diff(from_id, to_id, strict=not display)
-        
         if display:
+            service = await self._get_service()
+            diff = await service.diff(from_id, to_id)
             self._print_diff(diff)
+        else:
+            service = await self._get_json_service()
+            diff = await service.diff(from_id, to_id, strict=True)
         return diff.to_dict()
     
     def _print_diff(self, diff):

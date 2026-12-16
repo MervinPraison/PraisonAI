@@ -1,18 +1,19 @@
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 from typer.testing import CliRunner
 
 from praisonai.cli.commands import checkpoint
+from praisonaiagents.checkpoints import CheckpointService
 
 
 @pytest.mark.parametrize("refs", [("abc", "last"), ("last", "abc")])
 def test_diff_json_ambiguous_prefix_uses_stderr(monkeypatch, tmp_path, refs):
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
-    service = AsyncMock()
+    service = create_autospec(CheckpointService, instance=True)
     service.list_checkpoints.return_value = [
         SimpleNamespace(id=value, short_id=value[:7])
         for value in ("abc1234567", "abc1234599")
@@ -26,6 +27,43 @@ def test_diff_json_ambiguous_prefix_uses_stderr(monkeypatch, tmp_path, refs):
     assert result.stdout == ""
     assert result.stderr.strip() == "Ambiguous checkpoint reference: abc"
     service.diff.assert_not_awaited()
+
+
+@pytest.mark.parametrize("command", [["list"], ["diff", "last"]])
+def test_older_sdk_keeps_text_commands_and_reports_json_requirement(monkeypatch, command):
+    from praisonai_code.cli.features.checkpoints import CheckpointsHandler
+
+    class OlderService:
+        async def list_checkpoints(self, limit=50):
+            return [SimpleNamespace(id="123456789", short_id="12345678", to_dict=lambda: {})]
+
+        async def diff(self, from_id, to_id):
+            return SimpleNamespace(to_dict=lambda: {"files": []})
+
+    monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=OlderService()))
+    monkeypatch.setattr(CheckpointsHandler, "_print_checkpoints_table", lambda *_: None)
+    monkeypatch.setattr(CheckpointsHandler, "_print_diff", lambda *_: None)
+    runner = CliRunner()
+    result = runner.invoke(checkpoint.app, command)
+    assert result.exit_code == 0, result.exception
+    result = runner.invoke(checkpoint.app, [*command, "--json"])
+    assert result.exit_code == 1
+    assert not result.stdout
+    assert "upgrade praisonaiagents" in result.stderr
+
+
+def test_json_preserves_unicode_line_separator_in_subject(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
+    (workspace / "example.txt").touch()
+    args = ["--workspace", str(workspace)]
+    runner = CliRunner()
+    message = "before\u2028refactor"
+    assert runner.invoke(checkpoint.app, ["save", message, *args]).exit_code == 0
+    result = runner.invoke(checkpoint.app, ["list", "--json", *args])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)[0]["message"] == message
 
 
 def test_json_list_unavailable_workspace(tmp_path, monkeypatch):
@@ -122,7 +160,7 @@ def test_diff_resolves_id_beyond_first_page(monkeypatch):
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
     history = [SimpleNamespace(id=f"{i:040x}", short_id="00000000") for i in range(101)]
-    service = AsyncMock()
+    service = create_autospec(CheckpointService, instance=True)
     service.list_checkpoints.side_effect = lambda limit, **kwargs: history[:limit]
     service.diff.return_value = SimpleNamespace(to_dict=lambda: {"files": []})
     monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=service))

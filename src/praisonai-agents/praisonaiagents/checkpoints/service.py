@@ -761,7 +761,8 @@ class CheckpointService:
             log_output = await self._run_git("log", *count, "--format=%H|%aI|%s")
             
             checkpoints = []
-            for line in log_output.splitlines():
+            # Only Git's LF separates records. Unicode line separators are subject text.
+            for line in log_output.split("\n") if log_output else ():
                 commit, timestamp, message = line.split("|", 2)
                 checkpoints.append(Checkpoint(
                     id=commit, short_id=commit[:8], message=message,
