@@ -127,7 +127,7 @@ class ScheduleRunner:
         # The run already happened (its claim was persisted), so a failed write
         # here is reported, not raised: one bad write must not stop the loop.
         try:
-            if not job.should_retire(job.last_run_at):
+            if not job.should_retire(job.last_run_at, getattr(self._store, "_default_timezone", None)):
                 self._store.update(job)
             elif status != "failed":
                 self._store.remove(job.id)
@@ -218,4 +218,4 @@ class ScheduleRunner:
     # ── internals ────────────────────────────────────────────────────
 
     def _is_due(self, job: ScheduleJob, now: float) -> bool:
-        return _is_due_shared(job, now)
+        return _is_due_shared(job, now, getattr(self._store, "_default_timezone", None))

@@ -214,7 +214,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                     # still be retired (not left lingering in listings) and
                     # never fired. It is removed here without being claimed so
                     # there is no final stale send.
-                    if job.should_retire(now):
+                    if job.should_retire(now, self._default_timezone):
                         auto_removed.append(self._jobs.pop(job.id))
                         self._job_state.pop(job.id, None)
                         changed = True
@@ -232,7 +232,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                 # Win the claim: pre-advance + lease atomically.
                 job.last_run_at = now
                 job.run_count += 1
-                if job.should_retire(now):
+                if job.should_retire(now, self._default_timezone):
                     # Spent: keep it (leased) so a crash cannot lose it.
                     job._retiring = 1
                 take(job)

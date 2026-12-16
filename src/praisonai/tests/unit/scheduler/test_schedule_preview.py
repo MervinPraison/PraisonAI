@@ -7,6 +7,33 @@ from praisonaiagents.scheduler.due import preview_fire_times
 from praisonaiagents.scheduler.models import Schedule, ScheduleJob
 
 
+def test_naive_until_uses_config_zone_for_preview_claim_and_completion(tmp_path, monkeypatch):
+    import yaml
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    monkeypatch.setenv("PRAISONAI_SCHEDULE_TIMEZONE", "Asia/Singapore")
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
+    now = start + 2 * 3600
+    monkeypatch.setattr("time.time", lambda: now)
+    job = ScheduleJob(id="hourly", name="hourly", last_run_at=start,
+                      schedule=Schedule(kind="every", every_seconds=3600),
+                      until="2026-01-01T10:00:00")
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"scheduler": {"timezone": "UTC"},
+                                      "schedules": {job.id: job.to_dict()}}))
+    store = ConfigYamlScheduleStore(config_path=str(config))
+    assert preview_fire_times(job, now, 10, "UTC") == [start + hour * 3600 for hour in range(2, 10)]
+    claimed, = store.claim_due(now, "worker")
+    assert not claimed._retiring
+    runner = ScheduleRunner(store)
+    runner.mark_run(claimed)
+    runner.complete_run(job.id, "worker")
+    assert store.get(job.id) is not None
+    assert store.claim_due(start + 10 * 3600, "worker") == []
+    assert store.get(job.id) is None
+
+
 def test_preview_respects_bounds_and_does_not_mutate():
     job = ScheduleJob(schedule=Schedule(kind="every", every_seconds=60),
                       last_run_at=100, max_runs=3, run_count=1, hold_until=180)
