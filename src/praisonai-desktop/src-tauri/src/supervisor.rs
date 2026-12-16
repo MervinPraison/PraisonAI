@@ -404,7 +404,8 @@ pub fn rebind_bridge(
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    if adopted_token.trim().is_empty() {
+    let trimmed = adopted_token.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
         return false;
     }
 
@@ -424,7 +425,7 @@ pub fn rebind_bridge(
         "POST /computer/bridge-rebind HTTP/1.1\r\n\
          Host: 127.0.0.1\r\n\
          Origin: tauri://localhost\r\n\
-         Authorization: Bearer {adopted_token}\r\n\
+         Authorization: Bearer {trimmed}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
@@ -655,8 +656,20 @@ mod stage2_tests {
         assert!(raw_req.contains("\"socket\":\"/tmp/c.sock\""), "{raw_req}");
         assert!(raw_req.contains("\"computer_token\":\"comp-tok-456\""), "{raw_req}");
 
-        // Empty token must fail fast without accepting.
+        // Empty or CRLF-containing tokens must fail fast without accepting.
         assert!(!rebind_bridge(port, "", "/tmp/c.sock", "comp-tok-456"));
+        assert!(!rebind_bridge(
+            port,
+            "tok\r\nX-Injected: 1",
+            "/tmp/c.sock",
+            "comp-tok-456"
+        ));
+        assert!(!rebind_bridge(
+            port,
+            "tok\nX-Injected: 1",
+            "/tmp/c.sock",
+            "comp-tok-456"
+        ));
     }
 
     #[test]

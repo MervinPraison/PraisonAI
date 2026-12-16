@@ -131,6 +131,7 @@ async function boot({
 } = {}) {
   const calls = [];
   const tauriCalls = [];
+  const tauriListeners = {};
   const createdUrls = [];
   const revokedUrls = [];
   const copiedTexts = [];
@@ -174,7 +175,12 @@ async function boot({
             return null;
           },
         },
-        event: { listen: async () => () => {} },
+        event: {
+          listen: async (name, cb) => {
+            (tauriListeners[name] ||= []).push(cb);
+            return () => {};
+          },
+        },
       };
 
       w.fetch = async (url, opts = {}) => {
@@ -393,6 +399,7 @@ async function boot({
     doc: window.document,
     calls,
     tauriCalls,
+    tauriListeners,
     createdUrls,
     revokedUrls,
     copiedTexts,
@@ -936,13 +943,15 @@ test('Retention policy, Delete All Recordings, and Export Diagnostic Bundle (Tau
   assert.ok(b.tauriCalls.some((c) => c.cmd === 'export_diagnostic_bundle'));
   assert.match(b.doc.getElementById('cp-storage-feedback').textContent, /praisonai-diag\.zip/);
 
-  // Export diagnostics HTTP fallback when Tauri throws
+  // Export diagnostics HTTP fallback when Tauri throws (revokes blob URL after 1s delay)
   failTauriDiag = true;
   const revokedBefore = b.revokedUrls.length;
   click(b.doc.getElementById('cp-export-diag-btn'));
   await settle();
   assert.ok(b.calls.some((c) => c.path === '/computer/diagnostics'));
-  assert.ok(b.revokedUrls.length > revokedBefore, 'diagnostic download did not revoke temporary blob URL');
+  assert.equal(b.revokedUrls.length, revokedBefore, 'diagnostic blob URL should not be revoked synchronously before download starts');
+  await settle(1050);
+  assert.ok(b.revokedUrls.length > revokedBefore, 'diagnostic download did not revoke temporary blob URL after delay');
 
   // Delete All Recordings -> uses in-app askConfirm, then DELETE /computer/runs?all=1
   click(b.doc.getElementById('cp-delete-runs-btn'));
@@ -1194,4 +1203,295 @@ test('handles stopped session state, retention pruned_count, and permissions/ope
     b.tauriCalls.some((c) => c.cmd === 'open_permission_settings' && c.args?.permission === 'screen_recording'),
     'failed /computer/permissions/open should fall back to Tauri open_permission_settings',
   );
+});
+
+// --- 10. QA Hardening Regressions ---
+
+test('Replay prefers payload.filename over extensionless frame_id, reads nested metadata, and sets aria-current', async (t) => {
+  const b = await boot({
+    runs: [
+      {
+        run_id: 'run-journal-real',
+        metadata: { mode: 'review', app_scope: ['Safari', 'Mail'], title: 'Real journal run' },
+        event_count: 2,
+      },
+    ],
+    replays: {
+      'run-journal-real': {
+        ok: true,
+        run_id: 'run-journal-real',
+        timeline: [
+          {
+            seq: 1,
+            kind: 'frame',
+            frame_id: 'f0001',
+            payload: { frame_id: 'f0001', filename: 'f0001.png' },
+          },
+          {
+            seq: 2,
+            kind: 'action',
+            payload: { verb: 'click', frame_id: 'f0002', filename: 'f0002.webp' },
+          },
+        ],
+      },
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Nested metadata.mode & metadata.app_scope are rendered and searchable
+  const runBtn = b.doc.querySelector('[data-run-id="run-journal-real"]');
+  assert.ok(runBtn);
+  assert.match(runBtn.textContent, /review/);
+  assert.match(runBtn.textContent, /Safari, Mail/);
+
+  const search = b.doc.getElementById('cp-runs-search');
+  search.value = 'safari';
+  search.dispatchEvent(new b.window.Event('input', { bubbles: true }));
+  assert.equal(b.doc.querySelectorAll('#cp-runs-list .cp-run-item').length, 1);
+
+  // Clicking run loads f0001.png (NOT extensionless f0001) and marks aria-current="true"
+  click(runBtn);
+  await settle();
+  assert.equal(b.doc.querySelector('[data-run-id="run-journal-real"]').getAttribute('aria-current'), 'true');
+  assert.equal(b.doc.querySelector('[data-step-index="0"]').getAttribute('aria-current'), 'true');
+  assert.equal(b.doc.querySelector('[data-step-index="1"]').getAttribute('aria-current'), null);
+  assert.ok(
+    b.calls.some((c) => c.path === '/computer/runs/run-journal-real/frames/f0001.png'),
+    'must prefer payload.filename over extensionless frame_id',
+  );
+  assert.ok(
+    !b.calls.some((c) => c.path === '/computer/runs/run-journal-real/frames/f0001'),
+    'must not request extensionless frame_id when payload.filename is present',
+  );
+});
+
+test('Ollama pull reads pct, surfaces mid-stream error without overwriting with ready, and refreshes doctor on success', async (t) => {
+  let doctorCalls = 0;
+  let modelReady = false;
+  const bErr = await boot({
+    doctor: () => {
+      doctorCalls += 1;
+      return {
+        ok: true,
+        ram_gb: 16,
+        recommended_vlm: 'qwen3-vl:4b',
+        ollama_status: modelReady ? 'ready' : 'missing_vision_model',
+        sandboxes: { docker: { available: false }, lume: { available: false } },
+      };
+    },
+    pullChunks: [
+      { delayMs: 10, data: { status: 'downloading', pct: 42 } },
+      { delayMs: 10, data: { status: 'error', error: 'disk full while pulling model' } },
+    ],
+  });
+  t.after(() => bErr.close());
+  click(bErr.doc.getElementById('tab-computer'));
+  await settle();
+
+  click(bErr.doc.getElementById('cp-ollama-pull-btn'));
+  await settle(120);
+  const errStatus = bErr.doc.getElementById('cp-ollama-pull-status');
+  assert.match(errStatus.textContent, /disk full/i);
+  assert.doesNotMatch(errStatus.textContent, /ready/i);
+  assert.ok(errStatus.classList.contains('is-err') || errStatus.classList.contains('is-error'));
+  assert.equal(bErr.doc.getElementById('cp-ollama-progress').value, 42);
+
+  // Clean success reads pct and triggers refreshDoctor() so VLM Needed clears
+  doctorCalls = 0;
+  modelReady = false;
+  const bOk = await boot({
+    doctor: () => {
+      doctorCalls += 1;
+      return {
+        ok: true,
+        ram_gb: 16,
+        recommended_vlm: 'qwen3-vl:4b',
+        ollama_status: modelReady ? 'ready' : 'missing_vision_model',
+        sandboxes: { docker: { available: false }, lume: { available: false } },
+      };
+    },
+    pullChunks: [
+      { delayMs: 10, data: { status: 'downloading', pct: 65 } },
+      { delayMs: 10, data: { status: 'success', pct: 100 } },
+    ],
+  });
+  t.after(() => bOk.close());
+  click(bOk.doc.getElementById('tab-computer'));
+  await settle();
+  assert.match(bOk.doc.getElementById('cp-ollama-status').textContent, /VLM Needed/i);
+
+  const callsBeforePull = doctorCalls;
+  modelReady = true;
+  click(bOk.doc.getElementById('cp-ollama-pull-btn'));
+  await settle(150);
+  assert.equal(bOk.doc.getElementById('cp-ollama-progress').value, 100);
+  assert.ok(doctorCalls > callsBeforePull, 'clean pull success must call refreshDoctor()');
+  assert.equal(bOk.doc.getElementById('cp-ollama-status').textContent, 'Ollama Running');
+});
+
+test('Wayland tier2 is not clobbered by /computer/doctor, prompt renders neutral pill, and Tauri events sync session', async (t) => {
+  const b = await boot({
+    doctor: {
+      ok: true,
+      ram_gb: 16,
+      recommended_vlm: 'qwen3-vl:4b',
+      ollama_status: 'ready',
+      sandboxes: {
+        docker: { available: true },
+        lume: { available: false },
+      },
+    },
+    permissionsResponses: [
+      {
+        ok: true,
+        screen_recording: 'prompt',
+        accessibility: 'denied',
+        wayland_tier: 'tier2_gnome',
+        needs_restart: false,
+      },
+    ],
+    tauriHandler: async (cmd) => {
+      if (cmd === 'relaunch_app') throw new Error('not available');
+      return null;
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Re-running refreshDoctor() without wayland fields must NOT clobber tier2_gnome
+  await b.window.__PRAISONAI_COMPUTER_PANEL__.refreshDoctor();
+  assert.equal(b.doc.getElementById('cp-wayland-pill').classList.contains('is-hidden'), false);
+
+  // Wayland "prompt" renders neutral "Prompt on Connect" pill (not red error)
+  const srPill = b.doc.querySelector('[data-permission="screen_recording"] [data-perm-state]');
+  assert.ok(srPill);
+  assert.equal(srPill.getAttribute('data-perm-state'), 'prompt');
+  assert.equal(srPill.textContent, 'Prompt on Connect');
+  assert.equal(srPill.classList.contains('is-error'), false);
+
+  // Tauri event listeners registered for emergency stop, toggle guide, toggle pause, stop, confirm decision
+  for (const evName of [
+    'computer-emergency-stop',
+    'computer-toggle-guide',
+    'computer-toggle-pause',
+    'computer-stop',
+    'computer-confirm-decision',
+  ]) {
+    assert.ok(
+      Array.isArray(b.tauriListeners[evName]) && b.tauriListeners[evName].length >= 1,
+      `missing Tauri event listener for ${evName}`,
+    );
+  }
+
+  // Trigger computer-emergency-stop -> stops session UI and refreshes session
+  const sessCallsBefore = b.calls.filter((c) => c.path === '/computer/session' && c.method === 'GET').length;
+  b.tauriListeners['computer-emergency-stop'][0]({ payload: { reason: 'hotkey' } });
+  await settle();
+  const sessCallsAfter = b.calls.filter((c) => c.path === '/computer/session' && c.method === 'GET').length;
+  assert.ok(sessCallsAfter > sessCallsBefore, 'computer-emergency-stop must call refreshSession()');
+
+  // Local-only toggle & retention revert cleanly when engine rejects POST
+  const origFetch = b.window.fetch;
+  b.window.fetch = async (url, opts) => {
+    if (String(url).endsWith('/computer/session') && opts?.method === 'POST') {
+      return { ok: false, status: 500, json: async () => ({ ok: false, error: 'write failed' }) };
+    }
+    if (String(url).endsWith('/computer/retention') && opts?.method === 'POST') {
+      return { ok: false, status: 500, json: async () => ({ ok: false, error: 'retention failed' }) };
+    }
+    if (String(url).endsWith('/computer/relaunch') && opts?.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: false,
+          requires_shell_relaunch: true,
+          error: 'Relaunch must be triggered by the desktop shell.',
+        }),
+      };
+    }
+    return origFetch(url, opts);
+  };
+
+  const localToggle = b.doc.getElementById('cp-local-only-toggle');
+  const prevLocal = localToggle.getAttribute('aria-checked');
+  click(localToggle);
+  await settle();
+  assert.equal(localToggle.getAttribute('aria-checked'), prevLocal, 'failed local_only POST must revert toggle');
+
+  const retentionSel = b.doc.getElementById('cp-retention-select');
+  const prevRet = retentionSel.value;
+  retentionSel.value = 'off';
+  retentionSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.equal(retentionSel.value, prevRet, 'failed retention POST must revert select');
+
+  // Relaunch fallback surfaces honest error instead of staying stuck on "Relaunching..."
+  click(b.doc.getElementById('cp-relaunch-btn'));
+  await settle();
+  assert.match(b.doc.getElementById('cp-perm-feedback').textContent, /desktop shell/i);
+});
+
+test('localOnly defaults to false before sync and pendingExecutionTarget survives session-before-doctor race', async (t) => {
+  let resolveDoctor = null;
+  const b = await boot({
+    doctor: {
+      ok: true,
+      ram_gb: 32,
+      recommended_vlm: 'qwen3-vl:8b',
+      ollama_status: 'ready',
+      sandboxes: {
+        docker: { available: true },
+        lume: { available: false },
+      },
+    },
+  });
+  t.after(() => b.close());
+
+  // Before opening Computer tab, default state.localOnly matches engine/computer.py (false)
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().localOnly, false);
+
+  // Intercept /computer/doctor so /computer/session resolves first with execution_target: 'docker'
+  const origFetch = b.window.fetch;
+  b.window.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.endsWith('/computer/doctor')) {
+      return new Promise((res) => {
+        resolveDoctor = () => res(origFetch(url, opts));
+      });
+    }
+    if (u.endsWith('/computer/session') && (!opts || !opts.method || opts.method === 'GET')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          mode: 'guide',
+          app_scope: [],
+          local_only: false,
+          execution_target: 'docker',
+          state: 'running',
+          session_id: 'sess-race-1',
+          redaction_count: 5,
+        }),
+      };
+    }
+    return origFetch(url, opts);
+  };
+
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().sessionId, 'sess-race-1');
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().scrubbedSecrets, 5);
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().pendingExecutionTarget, 'docker');
+
+  // Now doctor resolves with docker.available = true -> persisted docker target is restored!
+  assert.ok(resolveDoctor, 'expected /computer/doctor call');
+  resolveDoctor();
+  await settle();
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().executionTarget, 'docker');
+  assert.equal(b.doc.getElementById('cp-target-docker').checked, true);
 });

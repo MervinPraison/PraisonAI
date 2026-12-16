@@ -105,6 +105,16 @@ pub enum PortalReconsentReason {
     SessionClosedByUser,
 }
 
+/// Negotiated metadata for a single PipeWire ScreenCast stream returned by `xdg-desktop-portal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PortalStreamInfo {
+    pub node_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
 /// Lifecycle state of a combined `ScreenCast` + `RemoteDesktop` portal session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -114,6 +124,8 @@ pub enum PortalSessionState {
     Active {
         restore_token: Option<String>,
         pipewire_node_id: Option<u32>,
+        #[serde(default)]
+        streams: Vec<PortalStreamInfo>,
         eis_connected: bool,
     },
     NeedsReconsent {
@@ -403,6 +415,7 @@ impl GnomeIdleTakeoverTracker {
 #[cfg(target_os = "linux")]
 pub struct PortalLiveSession {
     pub pipewire_node_id: Option<u32>,
+    pub streams: Vec<PortalStreamInfo>,
     pub restore_token: Option<String>,
     pub ei_context: reis::ei::Context,
 }
@@ -466,17 +479,41 @@ impl PortalDriver {
         pipewire_node_id: Option<u32>,
         eis_connected: bool,
     ) -> Result<(), DriverError> {
+        let streams = pipewire_node_id
+            .map(|node_id| {
+                vec![PortalStreamInfo {
+                    node_id,
+                    width: 0,
+                    height: 0,
+                    x: 0,
+                    y: 0,
+                }]
+            })
+            .unwrap_or_default();
+        self.activate_session_with_streams(new_restore_token, streams, eis_connected)
+    }
+
+    /// Record a freshly started multi-stream portal session with negotiated PipeWire stream
+    /// geometries and atomically rotate its `restore_token` onto disk (`0600` perms).
+    pub fn activate_session_with_streams(
+        &self,
+        new_restore_token: Option<&str>,
+        streams: Vec<PortalStreamInfo>,
+        eis_connected: bool,
+    ) -> Result<(), DriverError> {
         let stored_token = if let Some(tok) = new_restore_token {
             self.token_store.rotate(tok)?;
             Some(tok.trim().to_string())
         } else {
             self.token_store.load()?
         };
+        let pipewire_node_id = streams.first().map(|s| s.node_id);
 
         if let Ok(mut guard) = self.state.lock() {
             *guard = PortalSessionState::Active {
                 restore_token: stored_token,
                 pipewire_node_id,
+                streams,
                 eis_connected,
             };
         }
@@ -598,10 +635,22 @@ impl PortalDriver {
                 DriverError::PermissionDenied(format!("portal consent declined: {e}"))
             })?;
 
-        let pipewire_node_id = started
+        let streams: Vec<PortalStreamInfo> = started
             .streams()
-            .first()
-            .map(|s| s.pipe_wire_node_id());
+            .iter()
+            .map(|s| {
+                let (w, h) = s.size().unwrap_or((0, 0));
+                let (x, y) = s.position().unwrap_or((0, 0));
+                PortalStreamInfo {
+                    node_id: s.pipe_wire_node_id(),
+                    width: u32::try_from(w).unwrap_or(0),
+                    height: u32::try_from(h).unwrap_or(0),
+                    x,
+                    y,
+                }
+            })
+            .collect();
+        let pipewire_node_id = streams.first().map(|s| s.node_id);
         let rotated_token = started.restore_token().map(str::to_string);
 
         let eis_fd = match remote_desktop
@@ -634,13 +683,16 @@ impl PortalDriver {
             }
         };
 
-        if let Err(e) = self.activate_session(rotated_token.as_deref(), pipewire_node_id, true) {
+        if let Err(e) =
+            self.activate_session_with_streams(rotated_token.as_deref(), streams.clone(), true)
+        {
             let _ = session.close().await;
             return Err(e);
         }
 
         Ok(PortalLiveSession {
             pipewire_node_id,
+            streams,
             restore_token: rotated_token,
             ei_context,
         })
@@ -694,21 +746,52 @@ impl NativeCaptureDriver for PortalDriver {
                 "portal session requires re-consent ({reason:?})"
             ))),
             PortalSessionState::Active {
-                pipewire_node_id: Some(node_id),
+                pipewire_node_id,
+                streams,
                 ..
-            } => Ok(vec![DisplayInfo {
-                id: format!("pipewire-{node_id}"),
-                numeric_id: node_id,
-                name: format!("Portal ScreenCast {node_id}"),
-                origin_x: 0.0,
-                origin_y: 0.0,
-                width_pt: 0.0,
-                height_pt: 0.0,
-                pixel_width: 0,
-                pixel_height: 0,
-                scale_factor: 1.0,
-                is_primary: true,
-            }]),
+            } => {
+                if !streams.is_empty() {
+                    let primary_idx = streams
+                        .iter()
+                        .position(|s| s.x == 0 && s.y == 0)
+                        .unwrap_or(0);
+                    Ok(streams
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, s)| DisplayInfo {
+                            id: format!("pipewire-{}", s.node_id),
+                            numeric_id: s.node_id,
+                            name: format!("Portal ScreenCast {}", s.node_id),
+                            origin_x: f64::from(s.x),
+                            origin_y: f64::from(s.y),
+                            width_pt: f64::from(s.width),
+                            height_pt: f64::from(s.height),
+                            pixel_width: s.width,
+                            pixel_height: s.height,
+                            scale_factor: 1.0,
+                            is_primary: idx == primary_idx,
+                        })
+                        .collect())
+                } else if let Some(node_id) = pipewire_node_id {
+                    Ok(vec![DisplayInfo {
+                        id: format!("pipewire-{node_id}"),
+                        numeric_id: node_id,
+                        name: format!("Portal ScreenCast {node_id}"),
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        width_pt: 0.0,
+                        height_pt: 0.0,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                        scale_factor: 1.0,
+                        is_primary: true,
+                    }])
+                } else {
+                    Err(CaptureError::Unsupported(
+                        "xdg-desktop-portal ScreenCast session has no active streams".to_string(),
+                    ))
+                }
+            }
             _ => Err(CaptureError::Unsupported(
                 "xdg-desktop-portal ScreenCast session not started".to_string(),
             )),
@@ -956,5 +1039,102 @@ mod tests {
         assert_eq!(tracker.observe_preemption_event(2_000, 3_000), None);
         let ev = tracker.observe_preemption_event(2_040, 5);
         assert!(matches!(ev, Some(PreemptionEvent::PhysicalMouseTakeover { .. })));
+    }
+
+    #[test]
+    fn portal_driver_list_displays_enumerates_multi_monitor_streams_with_real_geometry() {
+        let token_path = unique_temp_token_path("multimon");
+        let cfg = PortalSessionConfig {
+            multiple_sources: true,
+            restore_token_path: token_path.clone(),
+            ..PortalSessionConfig::default()
+        };
+        let driver = PortalDriver::with_config_and_flags(cfg, RuntimeFeatureFlags::default());
+
+        let streams = vec![
+            PortalStreamInfo {
+                node_id: 101,
+                width: 1920,
+                height: 1080,
+                x: -1920,
+                y: 0,
+            },
+            PortalStreamInfo {
+                node_id: 102,
+                width: 2560,
+                height: 1440,
+                x: 0,
+                y: 0,
+            },
+            PortalStreamInfo {
+                node_id: 103,
+                width: 1920,
+                height: 1200,
+                x: 2560,
+                y: 120,
+            },
+        ];
+        driver
+            .activate_session_with_streams(Some("tok-multi"), streams.clone(), true)
+            .expect("activate multi-stream session");
+
+        // Backward-compat pipewire_node_id keeps first stream node_id while streams retains all.
+        match driver.session_state() {
+            PortalSessionState::Active {
+                pipewire_node_id,
+                streams: active_streams,
+                eis_connected,
+                ..
+            } => {
+                assert_eq!(pipewire_node_id, Some(101));
+                assert_eq!(active_streams, streams);
+                assert!(eis_connected);
+            }
+            other => panic!("expected Active portal state, got {other:?}"),
+        }
+
+        let displays = driver.list_displays().expect("list multi-monitor displays");
+        assert_eq!(displays.len(), 3);
+
+        assert_eq!(displays[0].id, "pipewire-101");
+        assert_eq!(displays[0].numeric_id, 101);
+        assert_eq!(displays[0].origin_x, -1920.0);
+        assert_eq!(displays[0].origin_y, 0.0);
+        assert_eq!(displays[0].width_pt, 1920.0);
+        assert_eq!(displays[0].height_pt, 1080.0);
+        assert_eq!(displays[0].pixel_width, 1920);
+        assert_eq!(displays[0].pixel_height, 1080);
+        assert!(!displays[0].is_primary);
+
+        assert_eq!(displays[1].id, "pipewire-102");
+        assert_eq!(displays[1].origin_x, 0.0);
+        assert_eq!(displays[1].origin_y, 0.0);
+        assert_eq!(displays[1].width_pt, 2560.0);
+        assert_eq!(displays[1].height_pt, 1440.0);
+        assert_eq!(displays[1].pixel_width, 2560);
+        assert_eq!(displays[1].pixel_height, 1440);
+        assert!(displays[1].is_primary);
+
+        assert_eq!(displays[2].id, "pipewire-103");
+        assert_eq!(displays[2].origin_x, 2560.0);
+        assert_eq!(displays[2].origin_y, 120.0);
+        assert_eq!(displays[2].width_pt, 1920.0);
+        assert_eq!(displays[2].height_pt, 1200.0);
+        assert_eq!(displays[2].pixel_width, 1920);
+        assert_eq!(displays[2].pixel_height, 1200);
+        assert!(!displays[2].is_primary);
+
+        // Empty active stream list fails cleanly rather than returning bogus 0x0 monitors.
+        driver
+            .activate_session_with_streams(None, Vec::new(), true)
+            .expect("activate empty");
+        assert!(matches!(
+            driver.list_displays(),
+            Err(CaptureError::Unsupported(_))
+        ));
+
+        if let Some(dir) = token_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

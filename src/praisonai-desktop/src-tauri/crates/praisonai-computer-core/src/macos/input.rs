@@ -187,6 +187,27 @@ impl NativeInputDriver for MacInputDriver {
     }
 }
 
+/// Pre-construct an entire press/intermediate/release event sequence BEFORE posting any event
+/// so a `CGEvent` constructor returning `None` can never leave a mouse button or key stuck down.
+#[cfg(any(target_os = "macos", test))]
+fn dispatch_preconstructed_events<E, FBuild, FPost>(
+    build_events: FBuild,
+    mut post: FPost,
+) -> Result<(), DriverError>
+where
+    FBuild: FnOnce() -> Result<Vec<(E, std::time::Duration)>, DriverError>,
+    FPost: FnMut(&E),
+{
+    let events = build_events()?;
+    for (ev, sleep_after) in &events {
+        post(ev);
+        if !sleep_after.is_zero() {
+            std::thread::sleep(*sleep_after);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn dispatch_macos_action(
     meta: SyntheticEventMeta,
@@ -290,30 +311,43 @@ fn dispatch_macos_action(
             let point = CGPoint::new(px, py);
             let click_count = (*clicks).max(1);
 
-            for click_idx in 1..=click_count {
-                let down = CGEvent::new_mouse_event(Some(&source), down_ty, point, cg_btn)
-                    .ok_or_else(|| {
-                        DriverError::Backend("failed to create mouse down CGEvent".to_string())
-                    })?;
-                CGEvent::set_integer_value_field(
-                    Some(&down),
-                    CGEventField::MouseEventClickState,
-                    i64::from(click_idx),
-                );
-                post_event(&down);
+            // Pre-construct every (down, up) pair before posting any down event so a
+            // CGEvent constructor returning None can never leave a mouse button stuck down.
+            dispatch_preconstructed_events(
+                || {
+                    let mut events = Vec::with_capacity(usize::from(click_count) * 2);
+                    for click_idx in 1..=click_count {
+                        let down =
+                            CGEvent::new_mouse_event(Some(&source), down_ty, point, cg_btn)
+                                .ok_or_else(|| {
+                                    DriverError::Backend(
+                                        "failed to create mouse down CGEvent".to_string(),
+                                    )
+                                })?;
+                        CGEvent::set_integer_value_field(
+                            Some(&down),
+                            CGEventField::MouseEventClickState,
+                            i64::from(click_idx),
+                        );
 
-                let up = CGEvent::new_mouse_event(Some(&source), up_ty, point, cg_btn)
-                    .ok_or_else(|| {
-                        DriverError::Backend("failed to create mouse up CGEvent".to_string())
-                    })?;
-                CGEvent::set_integer_value_field(
-                    Some(&up),
-                    CGEventField::MouseEventClickState,
-                    i64::from(click_idx),
-                );
-                post_event(&up);
-            }
-            Ok(())
+                        let up = CGEvent::new_mouse_event(Some(&source), up_ty, point, cg_btn)
+                            .ok_or_else(|| {
+                                DriverError::Backend(
+                                    "failed to create mouse up CGEvent".to_string(),
+                                )
+                            })?;
+                        CGEvent::set_integer_value_field(
+                            Some(&up),
+                            CGEventField::MouseEventClickState,
+                            i64::from(click_idx),
+                        );
+                        events.push((down, std::time::Duration::ZERO));
+                        events.push((up, std::time::Duration::ZERO));
+                    }
+                    Ok(events)
+                },
+                |ev| post_event(ev),
+            )
         }
         InputAction::MouseDrag {
             from_x,
@@ -336,13 +370,6 @@ fn dispatch_macos_action(
                 resolve_target_point(*to_x, *to_y, *normalized, display_id.as_deref(), displays)?;
             let (cg_btn, down_ty, up_ty, drag_ty) = map_button(*button);
 
-            let down =
-                CGEvent::new_mouse_event(Some(&source), down_ty, CGPoint::new(sx, sy), cg_btn)
-                    .ok_or_else(|| {
-                        DriverError::Backend("failed to create drag down CGEvent".to_string())
-                    })?;
-            post_event(&down);
-
             let steps = (*duration_ms / 16).clamp(1, 30);
             let step_sleep = if steps > 0 && *duration_ms > 0 {
                 std::time::Duration::from_millis((*duration_ms / steps).min(50))
@@ -350,31 +377,52 @@ fn dispatch_macos_action(
                 std::time::Duration::ZERO
             };
 
-            for step in 1..=steps {
-                let t = step as f64 / steps as f64;
-                let ix = sx + (ex - sx) * t;
-                let iy = sy + (ey - sy) * t;
-                let drag = CGEvent::new_mouse_event(
-                    Some(&source),
-                    drag_ty,
-                    CGPoint::new(ix, iy),
-                    cg_btn,
-                )
-                .ok_or_else(|| {
-                    DriverError::Backend("failed to create mouse drag CGEvent".to_string())
-                })?;
-                post_event(&drag);
-                if !step_sleep.is_zero() {
-                    std::thread::sleep(step_sleep);
-                }
-            }
+            // Pre-construct down, all bounded intermediate drag events, and up BEFORE posting
+            // down so a constructor failure can never leave the mouse button stuck down.
+            dispatch_preconstructed_events(
+                || {
+                    let mut events = Vec::with_capacity(steps as usize + 2);
+                    let down = CGEvent::new_mouse_event(
+                        Some(&source),
+                        down_ty,
+                        CGPoint::new(sx, sy),
+                        cg_btn,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create drag down CGEvent".to_string())
+                    })?;
+                    events.push((down, std::time::Duration::ZERO));
 
-            let up = CGEvent::new_mouse_event(Some(&source), up_ty, CGPoint::new(ex, ey), cg_btn)
-                .ok_or_else(|| {
-                    DriverError::Backend("failed to create drag up CGEvent".to_string())
-                })?;
-            post_event(&up);
-            Ok(())
+                    for step in 1..=steps {
+                        let t = step as f64 / steps as f64;
+                        let ix = sx + (ex - sx) * t;
+                        let iy = sy + (ey - sy) * t;
+                        let drag = CGEvent::new_mouse_event(
+                            Some(&source),
+                            drag_ty,
+                            CGPoint::new(ix, iy),
+                            cg_btn,
+                        )
+                        .ok_or_else(|| {
+                            DriverError::Backend("failed to create mouse drag CGEvent".to_string())
+                        })?;
+                        events.push((drag, step_sleep));
+                    }
+
+                    let up = CGEvent::new_mouse_event(
+                        Some(&source),
+                        up_ty,
+                        CGPoint::new(ex, ey),
+                        cg_btn,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create drag up CGEvent".to_string())
+                    })?;
+                    events.push((up, std::time::Duration::ZERO));
+                    Ok(events)
+                },
+                |ev| post_event(ev),
+            )
         }
         InputAction::MouseScroll {
             x,
@@ -393,8 +441,6 @@ fn dispatch_macos_action(
                 CGMouseButton::Left,
             )
             .ok_or_else(|| DriverError::Backend("failed to create scroll move CGEvent".to_string()))?;
-            post_event(&move_ev);
-
             let scroll = CGEvent::new_scroll_wheel_event2(
                 Some(&source),
                 CGScrollEventUnit::Pixel,
@@ -404,34 +450,55 @@ fn dispatch_macos_action(
                 0,
             )
             .ok_or_else(|| DriverError::Backend("failed to create scroll CGEvent".to_string()))?;
+            post_event(&move_ev);
             post_event(&scroll);
             Ok(())
         }
         InputAction::TypeText { text } => {
             for chunk in chunk_utf16_for_cgevent(text, DEFAULT_CGEVENT_MAX_UTF16_UNITS) {
-                let down = CGEvent::new_keyboard_event(Some(&source), 0, true).ok_or_else(|| {
-                    DriverError::Backend("failed to create unicode keydown CGEvent".to_string())
-                })?;
-                unsafe {
-                    CGEvent::keyboard_set_unicode_string(
-                        Some(&down),
-                        chunk.len() as _,
-                        chunk.as_ptr(),
-                    );
-                }
-                post_event(&down);
+                // Pre-construct both down and up events before posting down so keyup
+                // construction failure can never leave a key stuck down.
+                dispatch_preconstructed_events(
+                    || {
+                        let down =
+                            CGEvent::new_keyboard_event(Some(&source), 0, true).ok_or_else(
+                                || {
+                                    DriverError::Backend(
+                                        "failed to create unicode keydown CGEvent".to_string(),
+                                    )
+                                },
+                            )?;
+                        unsafe {
+                            CGEvent::keyboard_set_unicode_string(
+                                Some(&down),
+                                chunk.len() as _,
+                                chunk.as_ptr(),
+                            );
+                        }
 
-                let up = CGEvent::new_keyboard_event(Some(&source), 0, false).ok_or_else(|| {
-                    DriverError::Backend("failed to create unicode keyup CGEvent".to_string())
-                })?;
-                unsafe {
-                    CGEvent::keyboard_set_unicode_string(
-                        Some(&up),
-                        chunk.len() as _,
-                        chunk.as_ptr(),
-                    );
-                }
-                post_event(&up);
+                        let up =
+                            CGEvent::new_keyboard_event(Some(&source), 0, false).ok_or_else(
+                                || {
+                                    DriverError::Backend(
+                                        "failed to create unicode keyup CGEvent".to_string(),
+                                    )
+                                },
+                            )?;
+                        unsafe {
+                            CGEvent::keyboard_set_unicode_string(
+                                Some(&up),
+                                chunk.len() as _,
+                                chunk.as_ptr(),
+                            );
+                        }
+
+                        Ok(vec![
+                            (down, std::time::Duration::ZERO),
+                            (up, std::time::Duration::ZERO),
+                        ])
+                    },
+                    |ev| post_event(ev),
+                )?;
             }
             Ok(())
         }
@@ -452,20 +519,29 @@ fn dispatch_macos_action(
                 flags |= CGEventFlags::MaskShift;
             }
 
-            let down = CGEvent::new_keyboard_event(Some(&source), lookup.keycode, true)
-                .ok_or_else(|| {
-                    DriverError::Backend("failed to create keydown CGEvent".to_string())
-                })?;
-            CGEvent::set_flags(Some(&down), flags);
-            post_event(&down);
+            // Pre-construct both down and up before posting down so keyup failure cannot
+            // leave the key stuck down.
+            dispatch_preconstructed_events(
+                || {
+                    let down = CGEvent::new_keyboard_event(Some(&source), lookup.keycode, true)
+                        .ok_or_else(|| {
+                            DriverError::Backend("failed to create keydown CGEvent".to_string())
+                        })?;
+                    CGEvent::set_flags(Some(&down), flags);
 
-            let up = CGEvent::new_keyboard_event(Some(&source), lookup.keycode, false)
-                .ok_or_else(|| {
-                    DriverError::Backend("failed to create keyup CGEvent".to_string())
-                })?;
-            CGEvent::set_flags(Some(&up), flags);
-            post_event(&up);
-            Ok(())
+                    let up = CGEvent::new_keyboard_event(Some(&source), lookup.keycode, false)
+                        .ok_or_else(|| {
+                            DriverError::Backend("failed to create keyup CGEvent".to_string())
+                        })?;
+                    CGEvent::set_flags(Some(&up), flags);
+
+                    Ok(vec![
+                        (down, std::time::Duration::ZERO),
+                        (up, std::time::Duration::ZERO),
+                    ])
+                },
+                |ev| post_event(ev),
+            )
         }
     }
 }
@@ -556,5 +632,39 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, DriverError::DisabledByFlag(ENV_NATIVE_DRIVER));
+    }
+
+    #[test]
+    fn preconstructed_dispatch_posts_nothing_when_up_event_construction_fails() {
+        let mut posted: Vec<&'static str> = Vec::new();
+        let err = dispatch_preconstructed_events::<&'static str, _, _>(
+            || {
+                let _down = "down";
+                Err(DriverError::Backend(
+                    "failed to create mouse up CGEvent".to_string(),
+                ))
+            },
+            |ev| posted.push(*ev),
+        )
+        .unwrap_err();
+        assert!(matches!(err, DriverError::Backend(_)));
+        assert!(
+            posted.is_empty(),
+            "down event must never be posted when up construction fails"
+        );
+
+        let mut posted_ok: Vec<&'static str> = Vec::new();
+        dispatch_preconstructed_events(
+            || {
+                Ok(vec![
+                    ("down", std::time::Duration::ZERO),
+                    ("drag", std::time::Duration::ZERO),
+                    ("up", std::time::Duration::ZERO),
+                ])
+            },
+            |ev| posted_ok.push(*ev),
+        )
+        .expect("paired dispatch succeeds");
+        assert_eq!(posted_ok, vec!["down", "drag", "up"]);
     }
 }

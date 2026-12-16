@@ -317,11 +317,21 @@ test('macOS notarization staples before repacking and signing the updater archiv
   assert.ok(repack < signer, 'tauri signer sign must run on the post-staple .app.tar.gz');
 });
 
-test('Windows NSIS clean uninstall hook is wired and silent-safe', () => {
+test('Windows NSIS clean uninstall hook is wired, silent-safe, and upgrade-safe', () => {
   assert.equal(config.bundle.windows?.nsis?.installerHooks, 'nsis/hooks.nsh',
                'tauri.conf.json must wire bundle.windows.nsis.installerHooks');
   assert.match(nsisHooks, /!macro\s+NSIS_HOOK_POSTUNINSTALL/, 'missing NSIS_HOOK_POSTUNINSTALL macro');
-  assert.match(nsisHooks, /\bIfSilent\b/, 'uninstall hook must skip prompts in silent (/S) mode');
+  assert.match(nsisHooks, /\bIfSilent\s+praisonai_skip_data_cleanup\b/,
+               'uninstall hook must skip prompts in silent (/S) mode');
+  assert.match(nsisHooks, /StrCmp\s+\$UpdateMode\s+"1"\s+praisonai_skip_data_cleanup/,
+               'uninstall hook must skip data cleanup prompt during interactive upgrades ($UpdateMode == 1)');
+  assert.ok(
+    nsisHooks.indexOf('IfSilent praisonai_skip_data_cleanup') <
+      nsisHooks.indexOf('StrCmp $UpdateMode "1" praisonai_skip_data_cleanup') &&
+      nsisHooks.indexOf('StrCmp $UpdateMode "1" praisonai_skip_data_cleanup') <
+      nsisHooks.indexOf('MessageBox'),
+    '$UpdateMode guard must run after IfSilent and before the MessageBox prompt',
+  );
   assert.match(nsisHooks, /MessageBox\s+MB_YESNO\|MB_ICONQUESTION/, 'missing optional MessageBox prompt');
   assert.match(nsisHooks, /\$APPDATA\\PraisonAI/, 'uninstall hook must target $APPDATA\\PraisonAI');
 });
@@ -436,4 +446,104 @@ test('Windows signing runs via Tauri signCommand before NSIS packing and verifie
                'Windows verification must check the NSIS setup installer');
   assert.match(verifyBlock, /Status\s+-ne\s+'Valid'/,
                'Windows verification must fail if Authenticode Status is not Valid');
+});
+
+test('verify requires both build and build-linux to succeed instead of running with if: always()', () => {
+  const runnable = stripComments(workflow);
+  const verifyJob = runnable.slice(
+    runnable.indexOf('\n  verify:'),
+    runnable.indexOf('\n  homebrew-cask:'),
+  );
+  assert.ok(verifyJob.length > 0, 'verify job is missing');
+  const header = verifyJob.slice(0, verifyJob.indexOf('steps:'));
+  assert.doesNotMatch(header, /\bif:\s*always\(\)/,
+                      'verify must not use if: always() and risk publishing stale release assets');
+  assert.match(header, /needs\.build\.result\s*==\s*'success'/,
+               'verify job condition must require needs.build.result == success');
+  assert.match(header, /needs\.build-linux\.result\s*==\s*'success'/,
+               'verify job condition must require needs.build-linux.result == success');
+
+  const guardEnd = verifyJob.indexOf('Check every platform produced an asset');
+  assert.notEqual(guardEnd, -1, 'missing asset check step in verify');
+  const guardStep = verifyJob.slice(verifyJob.indexOf('steps:'), guardEnd);
+  assert.match(guardStep, /BUILD_RESULT:\s*\$\{\{\s*needs\.build\.result\s*\}\}/,
+               'verify must expose needs.build.result to the upstream guard step');
+  assert.match(guardStep, /BUILD_LINUX_RESULT:\s*\$\{\{\s*needs\.build-linux\.result\s*\}\}/,
+               'verify must expose needs.build-linux.result to the upstream guard step');
+  assert.match(guardStep, /"\$BUILD_RESULT"\s*!=\s*"success"/,
+               'verify guard step must fail when BUILD_RESULT is not success');
+  assert.match(guardStep, /"\$BUILD_LINUX_RESULT"\s*!=\s*"success"/,
+               'verify guard step must fail when BUILD_LINUX_RESULT is not success');
+});
+
+test('verify matches exact tag-qualified asset filenames so .sig or stale assets cannot satisfy checks', () => {
+  const runnable = stripComments(workflow);
+  const verifyJob = runnable.slice(
+    runnable.indexOf('\n  verify:'),
+    runnable.indexOf('\n  homebrew-cask:'),
+  );
+  const checkStep = verifyJob.slice(
+    verifyJob.indexOf('Check every platform produced an asset'),
+    verifyJob.indexOf('Emit atomic latest.json'),
+  );
+  assert.match(checkStep, /grep\s+-Fxq\s+--\s+"PraisonAI-\$\{TAG\}-\$\{want\}"/,
+               'verify must use line-anchored fixed-string grep -Fxq with PraisonAI-${TAG}-${want}');
+  assert.doesNotMatch(checkStep, /grep\s+-q\s+--\s+"\$want"/,
+                      'verify must not use unanchored grep -q -- "$want" which matches .sig and stale versions');
+});
+
+test('verify latest.json emits linux-x86_64-deb, linux-x86_64-rpm, and windows-x86_64-nsis entries', () => {
+  const runnable = stripComments(workflow);
+  const verifyJob = runnable.slice(
+    runnable.indexOf('\n  verify:'),
+    runnable.indexOf('\n  homebrew-cask:'),
+  );
+  const manifestStep = verifyJob.slice(verifyJob.indexOf('Emit atomic latest.json'));
+  assert.match(manifestStep, /\['linux-x86_64',\s*`PraisonAI-\$\{tag\}-linux-x64\.deb`\]/,
+               'latest.json must keep linux-x86_64 pointing to the .deb artifact');
+  assert.match(manifestStep, /\['linux-x86_64-deb',\s*`PraisonAI-\$\{tag\}-linux-x64\.deb`\]/,
+               'latest.json must emit linux-x86_64-deb pointing to the .deb artifact');
+  assert.match(manifestStep, /\['linux-x86_64-rpm',\s*`PraisonAI-\$\{tag\}-linux-x64\.rpm`\]/,
+               'latest.json must emit linux-x86_64-rpm pointing to the .rpm artifact');
+  assert.match(manifestStep, /\['windows-x86_64',\s*`PraisonAI-\$\{tag\}-windows-x64-setup\.exe`\]/,
+               'latest.json must keep windows-x86_64 pointing to the NSIS installer');
+  assert.match(manifestStep, /\['windows-x86_64-nsis',\s*`PraisonAI-\$\{tag\}-windows-x64-setup\.exe`\]/,
+               'latest.json must emit windows-x86_64-nsis pointing to the NSIS installer');
+  assert.match(manifestStep, /missingKeys\.length\s*>\s*0[\s\S]*?process\.exit\(1\)/,
+               'latest.json generation must fail if any expected signed platform signature is missing');
+});
+
+test('macOS post-staple updater tar sets COPYFILE_DISABLE=1', () => {
+  const runnable = stripComments(workflow);
+  const start = runnable.indexOf('Notarize, staple, and sign post-staple macOS updater archive');
+  const end = runnable.indexOf('Clean up ephemeral macOS keychain', start);
+  const step = runnable.slice(start, end);
+  assert.match(step, /COPYFILE_DISABLE=1\s+tar\s+-C\s+"\$\(dirname "\$app"\)"\s+-czf\s+"\$updater_archive"/,
+               'macOS post-staple tar must set COPYFILE_DISABLE=1 to prevent AppleDouble ._ entries');
+});
+
+test('winget job installs wingetcreate before invoking wingetcreate update', () => {
+  const runnable = stripComments(workflow);
+  const wingetJob = runnable.slice(runnable.indexOf('\n  winget:'));
+  assert.ok(wingetJob.length > 0, 'winget job is missing');
+  const checkCmd = wingetJob.indexOf('Get-Command wingetcreate');
+  const downloadCmd = wingetJob.indexOf('https://aka.ms/wingetcreate/latest');
+  const invokeCmd = wingetJob.indexOf('& $wingetcreate update');
+  assert.notEqual(checkCmd, -1, 'winget job must check whether wingetcreate is installed');
+  assert.notEqual(downloadCmd, -1, 'winget job must download wingetcreate from https://aka.ms/wingetcreate/latest');
+  assert.match(wingetJob, /RUNNER_TEMP[\s\S]*?wingetcreate\.exe/,
+               'winget job must download wingetcreate.exe into RUNNER_TEMP');
+  assert.notEqual(invokeCmd, -1, 'winget job must invoke the resolved/downloaded wingetcreate executable');
+  assert.ok(checkCmd < downloadCmd && downloadCmd < invokeCmd,
+            'winget job must check and install wingetcreate before invoking update');
+});
+
+test('tauri.conf.json defines plugins.updater for release auto-updates', () => {
+  const updater = config.plugins?.updater;
+  assert.ok(updater && typeof updater === 'object',
+            'tauri.conf.json must define plugins.updater');
+  assert.ok(Array.isArray(updater.endpoints),
+            'tauri.conf.json plugins.updater.endpoints must be an array');
+  assert.equal(typeof updater.pubkey, 'string',
+               'tauri.conf.json plugins.updater.pubkey must be a string');
 });

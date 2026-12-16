@@ -637,8 +637,11 @@ impl AudioDuplexState {
     /// Pop the next live 24 kHz playback chunk matching the current generation,
     /// discarding any stale frames whose generation no longer matches.
     pub fn pop_playback_24k(&self) -> Option<Vec<i16>> {
-        let active_gen = self.current_generation();
         let mut queue = self.playback_queue.lock().ok()?;
+        // Read active generation INSIDE the queue lock so a concurrent `flush_barge_in()`
+        // followed by `enqueue_playback_24k(new_gen)` can never cause a fresh frame to be
+        // misclassified and dropped as stale.
+        let active_gen = self.current_generation();
         while let Some(front) = queue.pop_front() {
             if front.generation == active_gen {
                 return Some(front.samples_24k);
@@ -1079,6 +1082,53 @@ mod tests {
             .enqueue_playback_media_frame(new_gen, &late_frame)
             .expect("valid Pcm24kOut media frame"));
         assert_eq!(state.pop_playback_24k(), Some(vec![42_i16; 16]));
+    }
+
+    #[test]
+    fn pop_playback_reads_generation_under_lock_without_dropping_fresh_barge_in_frames() {
+        use std::sync::Arc;
+
+        let state = Arc::new(AudioDuplexState::new());
+        // Simulate a pop racing directly against flush_barge_in() + enqueue_playback_24k(new_gen):
+        // hold the playback_queue lock while a barge-in increments generation and queues a fresh
+        // frame once unlocked, then verify repeated concurrent cycles never drop a fresh frame.
+        for round in 1..=200u64 {
+            let g = state.flush_barge_in();
+            assert_eq!(g, round);
+            assert!(state.enqueue_playback_24k(g, vec![round as i16; 4]));
+            let popped = state.pop_playback_24k();
+            assert_eq!(popped, Some(vec![round as i16; 4]));
+        }
+        assert_eq!(state.dropped_stale_frames(), 0);
+
+        // Concurrent producer (flush + enqueue fresh) and consumer (pop) stress test:
+        // once producer finishes, every fresh frame from the final generation must be poppable
+        // and no frame from a newer generation may be counted as stale by an older snapshot.
+        let s_prod = Arc::clone(&state);
+        let producer = std::thread::spawn(move || {
+            for i in 1..=250u64 {
+                let g = s_prod.flush_barge_in();
+                assert!(s_prod.enqueue_playback_24k(g, vec![i as i16; 4]));
+                std::thread::yield_now();
+            }
+            let final_gen = s_prod.flush_barge_in();
+            assert!(s_prod.enqueue_playback_24k(final_gen, vec![7777; 4]));
+            final_gen
+        });
+
+        let mut saw_final = false;
+        while !producer.is_finished() {
+            if let Some(frame) = state.pop_playback_24k() {
+                if frame == vec![7777; 4] {
+                    saw_final = true;
+                }
+            }
+            std::thread::yield_now();
+        }
+        let _final_gen = producer.join().expect("join producer");
+        if !saw_final {
+            assert_eq!(state.pop_playback_24k(), Some(vec![7777; 4]));
+        }
     }
 
     #[test]

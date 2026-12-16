@@ -1469,7 +1469,7 @@ class SafetyFirewall:
                         reason=f"destructive_command:{line_hit}",
                         risk_level="critical",
                     )
-        elif verb in ("press", "hotkey"):
+        elif verb in ("press", "key", "key_press", "hotkey"):
             submitted = self.typed_line.on_key(action.key, action.keys)
             if submitted:
                 line_hit = _detect_destructive_shell(submitted)

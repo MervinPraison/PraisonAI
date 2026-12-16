@@ -266,8 +266,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         # Configure logging
         log_levels = {
@@ -454,8 +454,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -590,8 +590,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -653,8 +653,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -717,8 +717,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .adapters import register_all
@@ -806,8 +806,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         # Generate config based on client type
         if parsed.client == "claude-desktop":

@@ -64,6 +64,24 @@ pub const WHEEL_DELTA: i32 = 120;
 /// Per-unit pacing delay (in ms) for Windows 11 `notepad.exe` `VK_PACKET` stability.
 pub const NOTEPAD_VK_PACKET_PACING_MS: u64 = 15;
 
+/// Win32 `ERROR_ACCESS_DENIED` (`5`) returned by `OpenProcess` / `OpenProcessToken`
+/// when an unelevated process probes an elevated or Protected Process Light (PPL) target.
+pub const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+
+/// Fail-closed elevation classification for a Win32 error returned by `OpenProcess` /
+/// `OpenProcessToken` / `GetTokenInformation`.
+///
+/// When `win32_error == ERROR_ACCESS_DENIED (5)` on a target process, treat the target as
+/// elevated (`Some(true)`) so the UIPI pre-check fails closed with
+/// [`DriverError::ElevatedTargetBlocked`] instead of silently dropping `SendInput`.
+pub const fn elevation_from_win32_error(win32_error: u32) -> Option<bool> {
+    if win32_error == WIN32_ERROR_ACCESS_DENIED {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Return `true` when an unelevated process is attempting to inject input into an elevated
 /// (Admin) target window, which Windows UIPI would silently drop.
 pub const fn should_block_uipi(self_elevated: bool, target_elevated: bool) -> bool {
@@ -592,7 +610,7 @@ impl WinInputDriver {
 
 #[cfg(windows)]
 fn query_process_token_elevation(pid: u32) -> Option<bool> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
@@ -600,24 +618,31 @@ fn query_process_token_elevation(pid: u32) -> Option<bool> {
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    debug_assert_eq!(ERROR_ACCESS_DENIED, WIN32_ERROR_ACCESS_DENIED);
+
     let own = pid == std::process::id();
     let proc_handle = if own {
         unsafe { GetCurrentProcess() }
     } else {
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
-            return None;
+            return elevation_from_win32_error(unsafe { GetLastError() });
         }
         h
     };
 
     let mut token: HANDLE = std::ptr::null_mut();
     let opened = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) };
+    let open_token_err = if opened == 0 || token.is_null() {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
     if !own {
         unsafe { CloseHandle(proc_handle) };
     }
     if opened == 0 || token.is_null() {
-        return None;
+        return elevation_from_win32_error(open_token_err);
     }
 
     let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
@@ -631,9 +656,14 @@ fn query_process_token_elevation(pid: u32) -> Option<bool> {
             &mut ret_len,
         )
     };
+    let info_err = if ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
     unsafe { CloseHandle(token) };
     if ok == 0 {
-        return None;
+        return elevation_from_win32_error(info_err);
     }
     Some(elev.TokenIsElevated != 0)
 }
@@ -896,6 +926,28 @@ mod tests {
         );
         assert_eq!(check_uipi_elevation(true, true, Some("Taskmgr.exe")), Ok(()));
         assert_eq!(check_uipi_elevation(false, false, Some("chrome.exe")), Ok(()));
+    }
+
+    #[test]
+    fn uipi_access_denied_on_target_probe_fails_closed_as_elevated() {
+        // ERROR_ACCESS_DENIED (5) on OpenProcess / OpenProcessToken MUST treat the target
+        // as elevated (Some(true)) so unelevated callers fail closed with ElevatedTargetBlocked.
+        let elevated = elevation_from_win32_error(WIN32_ERROR_ACCESS_DENIED);
+        assert_eq!(elevated, Some(true));
+        assert_eq!(
+            check_uipi_elevation(false, elevated.unwrap_or(false), None),
+            Err(DriverError::ElevatedTargetBlocked(
+                "Administrator window".to_string()
+            ))
+        );
+
+        // Non-access-denied errors (e.g. ERROR_INVALID_PARAMETER = 87 when a process exited)
+        // return None rather than falsely claiming elevation.
+        assert_eq!(elevation_from_win32_error(87), None);
+        assert_eq!(
+            check_uipi_elevation(false, elevation_from_win32_error(87).unwrap_or(false), None),
+            Ok(())
+        );
     }
 
     #[test]

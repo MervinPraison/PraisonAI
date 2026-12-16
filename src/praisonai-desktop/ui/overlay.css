@@ -215,6 +215,10 @@ body {
   border-color: var(--trust-stopped);
 }
 
+.hud-capsule.has-error {
+  border-color: var(--trust-stopped);
+}
+
 .hud-dot {
   inline-size: 9px;
   block-size: 9px;
@@ -251,6 +255,11 @@ body {
   max-inline-size: 185px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.hud-status.is-error {
+  color: var(--stop-text);
+  font-weight: 600;
 }
 
 .hud-chip {
@@ -323,6 +332,11 @@ body {
 
 .hud-pause:hover {
   background: var(--pause-hover-bg);
+}
+
+.hud-pause.is-paused {
+  background: var(--pause-hover-bg);
+  border-color: var(--trust-paused);
 }
 
 .hud-stop {
@@ -496,8 +510,13 @@ body {
   color: var(--btn-deny-text);
 }
 
-.btn-deny:hover {
+.btn-deny:hover:not(:disabled) {
   background: var(--btn-deny-hover-bg);
+}
+
+.btn-deny:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 @keyframes confirm-arm-fill {
@@ -639,6 +658,21 @@ body {
     background: ButtonFace;
     color: ButtonText;
     border: 2px solid ButtonText;
+  }
+
+  .hud-pause.is-paused {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .hud-capsule.has-error {
+    border-color: Highlight;
+  }
+
+  .hud-status.is-error {
+    color: CanvasText;
+    text-decoration: underline;
   }
 
   .btn-allow:not(:disabled) {

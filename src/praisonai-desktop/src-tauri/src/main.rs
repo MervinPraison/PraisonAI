@@ -107,14 +107,31 @@ fn runtime_or_compile_env(
     compile_val: Option<&'static str>,
     runtime_key: &str,
 ) -> Option<String> {
-    std::env::var(runtime_key)
-        .ok()
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Some(val) = std::env::var(runtime_key)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(val);
+        }
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        let _ = runtime_key;
+    }
+    compile_val
+        .map(str::to_string)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| compile_val.map(str::to_string).filter(|s| !s.trim().is_empty()))
 }
 
-/// Non-blocking check for signed updates. Always refuses ad-hoc signed macOS builds.
-async fn check_signed_update_inner(app: &tauri::AppHandle) -> Result<SignedUpdateStatus, String> {
+enum SignedUpdaterGate {
+    Disabled(String),
+    Ready(Box<tauri_plugin_updater::Updater>),
+}
+
+/// Apply the signed-build + pubkey gate and construct the configured updater.
+fn resolve_signed_updater(app: &tauri::AppHandle) -> Result<SignedUpdaterGate, String> {
     let pubkey_env =
         runtime_or_compile_env(option_env!("PRAISONAI_UPDATER_PUBKEY"), "PRAISONAI_UPDATER_PUBKEY");
     let signed_env = runtime_or_compile_env(
@@ -128,7 +145,7 @@ async fn check_signed_update_inner(app: &tauri::AppHandle) -> Result<SignedUpdat
         signed_env.as_deref(),
     ) {
         Ok(k) => k,
-        Err(reason) => return Ok(SignedUpdateStatus::Disabled { reason }),
+        Err(reason) => return Ok(SignedUpdaterGate::Disabled(reason)),
     };
 
     let endpoint_str = runtime_or_compile_env(
@@ -146,6 +163,16 @@ async fn check_signed_update_inner(app: &tauri::AppHandle) -> Result<SignedUpdat
         .map_err(|e| format!("failed to configure updater endpoints: {e}"))?
         .build()
         .map_err(|e| format!("failed to build updater: {e}"))?;
+
+    Ok(SignedUpdaterGate::Ready(Box::new(updater)))
+}
+
+/// Non-blocking check for signed updates. Always refuses ad-hoc signed macOS builds.
+async fn check_signed_update_inner(app: &tauri::AppHandle) -> Result<SignedUpdateStatus, String> {
+    let updater = match resolve_signed_updater(app)? {
+        SignedUpdaterGate::Disabled(reason) => return Ok(SignedUpdateStatus::Disabled { reason }),
+        SignedUpdaterGate::Ready(u) => u,
+    };
 
     match updater
         .check()
@@ -292,6 +319,24 @@ fn advance_layout_fence(tracker: &Mutex<(Option<String>, u64)>, displays: &[Disp
     }
 }
 
+/// Return the active layout fence generation if at least one layout has been captured,
+/// advancing it when the display layout changed since the last capture.
+fn current_layout_fence_if_captured(
+    tracker: &Mutex<(Option<String>, u64)>,
+    displays: &[DisplayInfo],
+) -> Option<u64> {
+    let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_fp = guard.0.as_deref()?;
+    if !displays.is_empty() {
+        let fp = display_layout_fingerprint(displays);
+        if prev_fp != fp {
+            guard.0 = Some(fp);
+            guard.1 = guard.1.saturating_add(1).max(1);
+        }
+    }
+    Some(guard.1.max(1))
+}
+
 /// Send a high-priority JSON-RPC notification to all authenticated IPC bridge peers.
 fn send_bridge_notification(state: &AppState, req: JsonRpcRequest) {
     if let Some(handle) = state
@@ -315,7 +360,7 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> Over
         // Gate native input dispatch immediately until an explicit restart clears it.
         state.emergency_stopped.store(true, Ordering::SeqCst);
         let _ = release_all_modifiers_native();
-        let st = overlay::close_overlay(app, &state.overlay)
+        let st = overlay::close_overlay_stopped(app, &state.overlay)
             .unwrap_or_else(|_| overlay::status(app, &state.overlay));
         send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
         let port = state
@@ -388,6 +433,7 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                 eprintln!("[praisonai] live guide disabled in Safe Mode");
                 return;
             }
+            state.emergency_stopped.store(false, Ordering::SeqCst);
             if let Err(e) = overlay::open_overlay(app, &state.overlay) {
                 eprintln!("[praisonai] could not open overlay for live guide: {e}");
             }
@@ -822,7 +868,7 @@ fn parse_execute_action(params: &serde_json::Value) -> Result<InputAction, Strin
                 text: text.to_string(),
             })
         }
-        "key" | "key_press" | "hotkey" => {
+        "press" | "key" | "key_press" | "key_combo" | "hotkey" => {
             let mut modifiers: Vec<KeyModifier> = Vec::new();
             let mut primary_key: Option<String> = None;
 
@@ -971,6 +1017,9 @@ trait BridgeRpcBackend {
     fn current_generation_for_displays(&self, _displays: &[DisplayInfo]) -> u64 {
         1
     }
+    fn active_layout_generation(&self, _displays: &[DisplayInfo]) -> Option<u64> {
+        None
+    }
 }
 
 /// Dispatch Computer Use driver & HUD-state bridge RPCs against `backend`.
@@ -1116,6 +1165,38 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 .and_then(|p| u32::try_from(p).ok())
                 .filter(|&p| p > 0);
             let displays = backend.list_displays().unwrap_or_default();
+            let requested_generation = req
+                .params
+                .get("generation_id")
+                .or_else(|| {
+                    req.params
+                        .get("metadata")
+                        .and_then(|m| m.get("generation_id"))
+                })
+                .and_then(|v| v.as_u64())
+                .filter(|&g| g > 0);
+            if let (Some(req_gen), Some(cur_gen)) = (
+                requested_generation,
+                backend.active_layout_generation(&displays),
+            ) {
+                if req_gen != cur_gen {
+                    return JsonRpcResponse::ok(
+                        req.id,
+                        serde_json::json!({
+                            "success": false,
+                            "action_id": action_id,
+                            "message": "stale_generation_id",
+                            "delivered_via": "native_driver",
+                            "stale_fence": true,
+                            "blocked_reason": "stale_fence",
+                            "metadata": {
+                                "expected_generation_id": cur_gen,
+                                "received_generation_id": req_gen,
+                            },
+                        }),
+                    );
+                }
+            }
             match backend.dispatch_input(&action, &displays, target_pid) {
                 Ok(()) => JsonRpcResponse::ok(
                     req.id,
@@ -1182,24 +1263,74 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
     }
 }
 
+/// Serialize a [`ConfirmDecision`] into the JSON-RPC `confirm_request` response shape.
+fn confirm_decision_to_json(decision: &ConfirmDecision) -> serde_json::Value {
+    let timed_out = decision.reason == "timeout";
+    let decision_str = if decision.approved {
+        "allow"
+    } else if timed_out {
+        "timeout"
+    } else {
+        "deny"
+    };
+    serde_json::json!({
+        "action_id": decision.action_id,
+        "request_id": decision.action_id,
+        "approved": decision.approved,
+        "decision": decision_str,
+        "timed_out": timed_out,
+        "physical_verified": decision.approved,
+        "reason": decision.reason,
+    })
+}
+
 /// Default bridge handler wired to the live Tokio `BridgeServer`.
+/// Holds long-lived platform capture/input drivers initialized once at startup.
 struct DesktopBridgeHandler {
     app: tauri::AppHandle,
+    #[cfg(target_os = "macos")]
+    capture: praisonai_computer_core::macos::capture::MacCaptureDriver,
+    #[cfg(target_os = "macos")]
+    input: praisonai_computer_core::macos::input::MacInputDriver,
+    #[cfg(windows)]
+    capture: praisonai_computer_core::windows::WinCaptureDriver,
+    #[cfg(windows)]
+    input: praisonai_computer_core::windows::WinInputDriver,
+    #[cfg(target_os = "linux")]
+    driver: praisonai_computer_core::linux::LinuxDriver,
+}
+
+impl DesktopBridgeHandler {
+    fn new(app: tauri::AppHandle) -> Self {
+        Self {
+            app,
+            #[cfg(target_os = "macos")]
+            capture: praisonai_computer_core::macos::capture::MacCaptureDriver::default(),
+            #[cfg(target_os = "macos")]
+            input: praisonai_computer_core::macos::input::MacInputDriver::default(),
+            #[cfg(windows)]
+            capture: praisonai_computer_core::windows::WinCaptureDriver::default(),
+            #[cfg(windows)]
+            input: praisonai_computer_core::windows::WinInputDriver::default(),
+            #[cfg(target_os = "linux")]
+            driver: praisonai_computer_core::linux::LinuxDriver::default(),
+        }
+    }
 }
 
 impl BridgeRpcBackend for DesktopBridgeHandler {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
-            praisonai_computer_core::macos::capture::MacCaptureDriver::default().list_displays()
+            self.capture.list_displays()
         }
         #[cfg(windows)]
         {
-            praisonai_computer_core::windows::WinCaptureDriver::default().list_displays()
+            self.capture.list_displays()
         }
         #[cfg(target_os = "linux")]
         {
-            praisonai_computer_core::linux::LinuxDriver::default().list_displays()
+            self.driver.list_displays()
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
@@ -1212,17 +1343,15 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
         #[cfg(target_os = "macos")]
         {
-            praisonai_computer_core::macos::capture::MacCaptureDriver::default()
-                .capture_display(display_id)
+            self.capture.capture_display(display_id)
         }
         #[cfg(windows)]
         {
-            praisonai_computer_core::windows::WinCaptureDriver::default()
-                .capture_display(display_id)
+            self.capture.capture_display(display_id)
         }
         #[cfg(target_os = "linux")]
         {
-            praisonai_computer_core::linux::LinuxDriver::default().capture_display(display_id)
+            self.driver.capture_display(display_id)
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
@@ -1241,21 +1370,24 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     ) -> Result<(), DriverError> {
         #[cfg(target_os = "macos")]
         {
-            let mut driver = praisonai_computer_core::macos::input::MacInputDriver::default();
             if let Some(pid) = target_pid {
-                driver = driver.with_private_target(pid, None);
+                self.input
+                    .clone()
+                    .with_private_target(pid, None)
+                    .dispatch(action, displays)
+            } else {
+                self.input.dispatch(action, displays)
             }
-            driver.dispatch(action, displays)
         }
         #[cfg(windows)]
         {
             let _ = target_pid;
-            praisonai_computer_core::windows::WinInputDriver::default().dispatch(action, displays)
+            self.input.dispatch(action, displays)
         }
         #[cfg(target_os = "linux")]
         {
             let _ = target_pid;
-            praisonai_computer_core::linux::LinuxDriver::default().dispatch(action, displays)
+            self.driver.dispatch(action, displays)
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
@@ -1273,16 +1405,15 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     fn is_secure_input_active(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            praisonai_computer_core::macos::input::MacInputDriver::default()
-                .is_secure_input_active()
+            self.input.is_secure_input_active()
         }
         #[cfg(windows)]
         {
-            praisonai_computer_core::windows::WinInputDriver::default().is_secure_input_active()
+            self.input.is_secure_input_active()
         }
         #[cfg(target_os = "linux")]
         {
-            praisonai_computer_core::linux::LinuxDriver::default().is_secure_input_active()
+            self.driver.is_secure_input_active()
         }
         #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
@@ -1308,9 +1439,8 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
             return Err((-32000, "app state unavailable".into()));
         };
         let hud = overlay::emit_hud_state(&self.app, &state.overlay, params);
-        if matches!(hud.state.as_str(), "running" | "drive" | "guide" | "assist") {
-            state.emergency_stopped.store(false, Ordering::SeqCst);
-        } else if hud.state == "stopped" {
+        // Never clear `emergency_stopped` from untrusted bridge RPCs; only latch it on stop.
+        if hud.state == "stopped" {
             state.emergency_stopped.store(true, Ordering::SeqCst);
         }
         tray::set_computer_status(&self.app, tray_status_for_hud_state(&hud.state));
@@ -1328,6 +1458,12 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
             .try_state::<AppState>()
             .map(|s| advance_layout_fence(&s.layout_fence, displays))
             .unwrap_or(1)
+    }
+
+    fn active_layout_generation(&self, displays: &[DisplayInfo]) -> Option<u64> {
+        self.app
+            .try_state::<AppState>()
+            .and_then(|s| current_layout_fence_if_captured(&s.layout_fence, displays))
     }
 }
 
@@ -1355,7 +1491,6 @@ impl BridgeHandler for DesktopBridgeHandler {
                 if state.safe_mode {
                     return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
                 }
-                state.emergency_stopped.store(false, Ordering::SeqCst);
                 match overlay::open_overlay(&self.app, &state.overlay) {
                     Ok(st) => {
                         if tray::current_computer_status() == ComputerTrayStatus::Idle {
@@ -1480,16 +1615,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                         }
                     }
                 };
-                JsonRpcResponse::ok(
-                    req.id,
-                    serde_json::json!({
-                        "action_id": decision.action_id,
-                        "request_id": decision.action_id,
-                        "approved": decision.approved,
-                        "decision": if decision.approved { "allow" } else { "deny" },
-                        "reason": decision.reason,
-                    }),
-                )
+                JsonRpcResponse::ok(req.id, confirm_decision_to_json(&decision))
             }
             "dismiss_confirm" => {
                 let Some(state) = self.app.try_state::<AppState>() else {
@@ -1557,7 +1683,11 @@ impl BridgeHandler for DesktopBridgeHandler {
 
     fn on_stop(&self, session_id: &str, reason: &str) {
         if let Some(state) = self.app.try_state::<AppState>() {
-            let _ = overlay::close_overlay(&self.app, &state.overlay);
+            state.emergency_stopped.store(true, Ordering::SeqCst);
+            let _ = release_all_modifiers_native();
+            let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
+        } else {
+            let _ = release_all_modifiers_native();
         }
         tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
         let _ = self.app.emit_to(
@@ -2228,6 +2358,42 @@ async fn check_signed_update(
     check_signed_update_inner(&app).await
 }
 
+/// Main-window-guarded signed update downloader & installer running the exact same
+/// signed-build + pubkey gate as [`check_signed_update_inner`].
+#[tauri::command]
+async fn install_signed_update(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let updater = match resolve_signed_updater(&app)? {
+        SignedUpdaterGate::Disabled(reason) => return Err(reason),
+        SignedUpdaterGate::Ready(u) => u,
+    };
+
+    match updater
+        .check()
+        .await
+        .map_err(|e| format!("update check failed: {e}"))?
+    {
+        Some(update) => {
+            let version = update.version.clone();
+            update
+                .download_and_install(|_, _| {}, || {})
+                .await
+                .map_err(|e| format!("update install failed: {e}"))?;
+            Ok(serde_json::json!({
+                "installed": true,
+                "version": version,
+            }))
+        }
+        None => Ok(serde_json::json!({
+            "installed": false,
+            "available": false,
+        })),
+    }
+}
+
 /// Return the per-session engine Bearer token to the trusted `main` webview only.
 #[tauri::command]
 fn engine_auth_token(
@@ -2253,6 +2419,7 @@ fn computer_overlay_open(
     if state.safe_mode {
         return Err("Computer overlay is disabled in Safe Mode".into());
     }
+    state.emergency_stopped.store(false, Ordering::SeqCst);
     let st = overlay::open_overlay(&app, &state.overlay)?;
     if tray::current_computer_status() == ComputerTrayStatus::Idle {
         tray::set_computer_status(&app, ComputerTrayStatus::Observing);
@@ -2275,21 +2442,38 @@ fn computer_overlay_close(
     Ok(st)
 }
 
-/// Main-window-guarded emergency stop that tears down overlays, broadcasts `stop`
-/// over the IPC bridge, resets tray status, and emits `computer-emergency-stop`.
+/// Emergency stop (permitted from `main`, floating `HUD`, or `ConfirmPill` windows)
+/// that tears down overlays, releases modifiers, broadcasts `stop` over the IPC bridge,
+/// resets tray status, and emits `computer-emergency-stop`.
 #[tauri::command]
 fn computer_emergency_stop(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     reason: Option<String>,
 ) -> Result<OverlayStatus, String> {
-    require_main_window(&window)?;
+    if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
+        return Err("computer_emergency_stop is not permitted from this window".into());
+    }
     let src = reason
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("command");
     Ok(trigger_computer_emergency_stop(&app, src))
+}
+
+/// Main-window-guarded explicit user resume clearing an active Emergency Stop latch.
+#[tauri::command]
+fn computer_resume(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    state.emergency_stopped.store(false, Ordering::SeqCst);
+    Ok(serde_json::json!({
+        "ok": true,
+        "emergency_stopped": false,
+    }))
 }
 
 /// Report current overlay window and ConfirmPill status.
@@ -2984,6 +3168,7 @@ fn restart_engine(
     require_main_window(&window)?;
     state.restarting.store(true, Ordering::SeqCst);
     let _guard = RestartGuard(&state.restarting);
+    state.emergency_stopped.store(false, Ordering::SeqCst);
 
     state
         .watchdog_budget
@@ -3293,9 +3478,7 @@ fn main() {
                 let endpoint = current_ipc_endpoint();
                 let socket_str = endpoint_to_string(&endpoint);
                 let token = generate_token();
-                let handler = Arc::new(DesktopBridgeHandler {
-                    app: app.handle().clone(),
-                });
+                let handler = Arc::new(DesktopBridgeHandler::new(app.handle().clone()));
                 let cfg = BridgeServerConfig::new(endpoint, token.clone());
                 match tauri::async_runtime::block_on(async { BridgeServer::start(cfg, handler) }) {
                     Ok(handle) => (Some(handle), socket_str, token),
@@ -3384,6 +3567,7 @@ fn main() {
             computer_overlay_close,
             computer_overlay_status,
             computer_emergency_stop,
+            computer_resume,
             computer_hud_pause,
             computer_hud_resume,
             open_permission_settings,
@@ -3392,6 +3576,7 @@ fn main() {
             computer_confirm_respond,
             relaunch_app,
             check_signed_update,
+            install_signed_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the PraisonAI desktop shell")
@@ -3563,6 +3748,57 @@ mod hotkey_tests {
     }
 
     #[test]
+    fn tauri_conf_declares_updater_plugin_config_to_prevent_startup_panic() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json must parse as valid JSON");
+        let updater = conf
+            .get("plugins")
+            .and_then(|p| p.get("updater"))
+            .expect("tauri.conf.json must include plugins.updater object");
+        assert!(
+            updater.get("pubkey").is_some_and(|v| v.is_string()),
+            "plugins.updater.pubkey must be a string, got: {updater}"
+        );
+        assert!(
+            updater.get("endpoints").is_some_and(|v| v.is_array()),
+            "plugins.updater.endpoints must be an array, got: {updater}"
+        );
+    }
+
+    #[test]
+    fn confirm_decision_to_json_emits_timeout_and_physical_verified_fields() {
+        let allow_json = confirm_decision_to_json(&ConfirmDecision {
+            action_id: "act-1".into(),
+            approved: true,
+            reason: "user_allow".into(),
+        });
+        assert_eq!(allow_json["approved"], true);
+        assert_eq!(allow_json["decision"], "allow");
+        assert_eq!(allow_json["timed_out"], false);
+        assert_eq!(allow_json["physical_verified"], true);
+
+        let deny_json = confirm_decision_to_json(&ConfirmDecision {
+            action_id: "act-2".into(),
+            approved: false,
+            reason: "escape".into(),
+        });
+        assert_eq!(deny_json["approved"], false);
+        assert_eq!(deny_json["decision"], "deny");
+        assert_eq!(deny_json["timed_out"], false);
+        assert_eq!(deny_json["physical_verified"], false);
+
+        let timeout_json = confirm_decision_to_json(&ConfirmDecision {
+            action_id: "act-3".into(),
+            approved: false,
+            reason: "timeout".into(),
+        });
+        assert_eq!(timeout_json["approved"], false);
+        assert_eq!(timeout_json["decision"], "timeout");
+        assert_eq!(timeout_json["timed_out"], true);
+        assert_eq!(timeout_json["physical_verified"], false);
+    }
+
+    #[test]
     fn base64_encode_matches_rfc4648_vectors() {
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
@@ -3582,6 +3818,7 @@ mod hotkey_tests {
         secure_input: AtomicBool,
         overlay: OverlayState,
         status_updates: Mutex<Vec<serde_json::Value>>,
+        layout_fence: Mutex<(Option<String>, u64)>,
     }
 
     impl MockBridgeBackend {
@@ -3616,6 +3853,7 @@ mod hotkey_tests {
                 secure_input: AtomicBool::new(false),
                 overlay: OverlayState::default(),
                 status_updates: Mutex::new(Vec::new()),
+                layout_fence: Mutex::new((None, 1)),
             }
         }
 
@@ -3681,6 +3919,14 @@ mod hotkey_tests {
             let (hud, event_payload) = self.overlay.apply_hud_state_update(params);
             self.status_updates.lock().unwrap().push(event_payload);
             Ok((self.mock_overlay_status(), hud))
+        }
+
+        fn current_generation_for_displays(&self, displays: &[DisplayInfo]) -> u64 {
+            advance_layout_fence(&self.layout_fence, displays)
+        }
+
+        fn active_layout_generation(&self, displays: &[DisplayInfo]) -> Option<u64> {
+            current_layout_fence_if_captured(&self.layout_fence, displays)
         }
     }
 
@@ -3795,7 +4041,7 @@ mod hotkey_tests {
         );
         drop(dispatched);
 
-        // Hotkey parsing with modifiers.
+        // Hotkey / press / key_combo parsing with modifiers.
         let hk_resp = dispatch_bridge_rpc(
             &backend,
             JsonRpcRequest::new(
@@ -3810,6 +4056,40 @@ mod hotkey_tests {
             InputAction::KeyCombo {
                 key: "p".into(),
                 modifiers: vec![KeyModifier::CommandSuper, KeyModifier::Shift],
+            }
+        );
+
+        let press_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(70)),
+                "execute_action",
+                serde_json::json!({ "verb": "press", "key": "cmd+k" }),
+            ),
+        );
+        assert_eq!(press_resp.result.unwrap()["success"], true);
+        assert_eq!(
+            backend.dispatched.lock().unwrap().last().unwrap().0,
+            InputAction::KeyCombo {
+                key: "k".into(),
+                modifiers: vec![KeyModifier::CommandSuper],
+            }
+        );
+
+        let combo_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(71)),
+                "execute_action",
+                serde_json::json!({ "verb": "key_combo", "keys": ["ctrl", "c"] }),
+            ),
+        );
+        assert_eq!(combo_resp.result.unwrap()["success"], true);
+        assert_eq!(
+            backend.dispatched.lock().unwrap().last().unwrap().0,
+            InputAction::KeyCombo {
+                key: "c".into(),
+                modifiers: vec![KeyModifier::Control],
             }
         );
 
@@ -4000,6 +4280,65 @@ mod hotkey_tests {
         .unwrap();
         assert_eq!(blocked["success"], false);
         assert_eq!(blocked["blocked_reason"], "emergency_stop");
+
+        // 12. execute_action validates generation_id against captured layout fence.
+        let fence_backend = MockBridgeBackend::sample();
+        let cap1 = dispatch_bridge_rpc(
+            &fence_backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(19)),
+                "capture_frame",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        let gen1 = cap1["generation_id"].as_u64().unwrap();
+        assert_eq!(gen1, 1);
+
+        // Matching generation_id dispatches normally.
+        let ok_fence = dispatch_bridge_rpc(
+            &fence_backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(20)),
+                "execute_action",
+                serde_json::json!({
+                    "verb": "click",
+                    "point": { "x": 100.0, "y": 100.0 },
+                    "generation_id": gen1,
+                }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(ok_fence["success"], true);
+        assert_eq!(ok_fence["stale_fence"], false);
+        assert_eq!(fence_backend.dispatched.lock().unwrap().len(), 1);
+
+        // Mismatched generation_id fails closed with stale_fence without dispatching.
+        let stale_resp = dispatch_bridge_rpc(
+            &fence_backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(21)),
+                "execute_action",
+                serde_json::json!({
+                    "verb": "click",
+                    "point": { "x": 100.0, "y": 100.0 },
+                    "generation_id": gen1 + 99,
+                }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(stale_resp["success"], false);
+        assert_eq!(stale_resp["stale_fence"], true);
+        assert_eq!(stale_resp["blocked_reason"], "stale_fence");
+        assert_eq!(stale_resp["message"], "stale_generation_id");
+        assert_eq!(
+            fence_backend.dispatched.lock().unwrap().len(),
+            1,
+            "stale_fence must not dispatch input"
+        );
     }
 
     #[test]

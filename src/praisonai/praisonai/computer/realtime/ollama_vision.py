@@ -44,6 +44,7 @@ from praisonaiagents.computer.protocols import (
     ActionChunk,
     ComputerAction,
     ComputerDriverProtocol,
+    DisplayGeometry,
     FrameEnvelope,
     RealtimeEvent,
 )
@@ -94,6 +95,7 @@ _RAW_MIME_FORMATS = {
     "raw/rgb": ("rgb", 3),
     "image/x-raw-rgb": ("rgb", 3),
     "raw/bgr": ("bgr", 3),
+    "image/x-raw-bgr": ("bgr", 3),
     "raw/rgba": ("rgba", 4),
     "image/x-raw-rgba": ("rgba", 4),
     "raw/bgra": ("bgra", 4),
@@ -201,10 +203,11 @@ def ensure_ollama_image_bytes(
     if _is_encoded_image_bytes(raw):
         return raw
 
-    # Determine if this buffer is a raw pixel matrix matching w*h*3 or w*h*4.
+    # Determine if this buffer is a raw pixel matrix (tight or page-aligned padded).
     inferred_fmt: Optional[str] = pixel_format.strip().lower() if pixel_format else None
     if inferred_fmt is None and mime in _RAW_MIME_FORMATS:
         inferred_fmt = _RAW_MIME_FORMATS[mime][0]
+    is_raw_mime = mime.startswith("image/x-raw") or mime.startswith("raw/")
     if w > 0 and h > 0:
         if len(raw) == w * h * 4:
             if inferred_fmt not in ("rgba", "bgra"):
@@ -212,6 +215,23 @@ def ensure_ollama_image_bytes(
         elif len(raw) == w * h * 3:
             if inferred_fmt not in ("rgb", "bgr"):
                 inferred_fmt = "bgr" if "bgr" in mime else "rgb"
+        elif is_raw_mime or pixel_format is not None:
+            if inferred_fmt in ("rgba", "bgra") and len(raw) >= w * h * 4:
+                raw = raw[: w * h * 4]
+            elif (
+                inferred_fmt in ("rgb", "bgr")
+                and mime != "image/x-raw"
+                and len(raw) >= w * h * 3
+            ):
+                raw = raw[: w * h * 3]
+            elif len(raw) >= w * h * 4:
+                inferred_fmt = "bgra" if "bgra" in mime else "rgba"
+                raw = raw[: w * h * 4]
+            elif len(raw) >= w * h * 3:
+                inferred_fmt = "bgr" if "bgr" in mime else "rgb"
+                raw = raw[: w * h * 3]
+            else:
+                return raw
         else:
             # Not a raw pixel buffer (e.g. opaque mock bytes in unit tests).
             return raw
@@ -222,7 +242,45 @@ def ensure_ollama_image_bytes(
     try:
         from ..perception.image_codec import ensure_png_or_jpeg  # type: ignore[import-not-found]
 
-        encoded = ensure_png_or_jpeg(raw, width=w, height=h, pixel_format=inferred_fmt)
+        codec_mime = f"image/x-raw-{inferred_fmt}" if inferred_fmt else (mime or "image/x-raw-rgb")
+        if isinstance(frame, FrameEnvelope):
+            if (
+                frame.image_bytes == raw
+                and frame.width == w
+                and frame.height == h
+                and (frame.mime_type or "").strip().lower() == codec_mime
+            ):
+                codec_frame = frame
+            else:
+                codec_frame = FrameEnvelope(
+                    image_bytes=raw,
+                    mime_type=codec_mime,
+                    width=w,
+                    height=h,
+                    generation_id=frame.generation_id,
+                    capture_ntp_ms=frame.capture_ntp_ms,
+                    geometry=frame.geometry,
+                    display_id=frame.display_id,
+                )
+        else:
+            codec_frame = FrameEnvelope(
+                image_bytes=raw,
+                mime_type=codec_mime,
+                width=w,
+                height=h,
+                generation_id=0,
+                capture_ntp_ms=0,
+                geometry=DisplayGeometry(
+                    display_id="0",
+                    x=0.0,
+                    y=0.0,
+                    width_pt=float(w),
+                    height_pt=float(h),
+                    width_px=w,
+                    height_px=h,
+                ),
+            )
+        encoded = ensure_png_or_jpeg(codec_frame)
         if isinstance(encoded, tuple):
             encoded_bytes = bytes(encoded[0])
         else:

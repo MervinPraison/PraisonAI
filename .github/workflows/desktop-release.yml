@@ -341,9 +341,11 @@ jobs:
 
           # Post-staple updater archive: repack .app.tar.gz AFTER xcrun stapler staple
           # so the updater signature matches the stapled bundle (avoiding invalid
-          # signature mismatches on auto-update).
+          # signature mismatches on auto-update). Set COPYFILE_DISABLE=1 so macOS BSD
+          # tar does not emit AppleDouble ._PraisonAI.app entries that break
+          # tauri-plugin-updater's skip(1) archive extractor.
           updater_archive="../PraisonAI-${RELEASE_TAG}-${{ matrix.asset }}.app.tar.gz"
-          tar -C "$(dirname "$app")" -czf "$updater_archive" "$(basename "$app")"
+          COPYFILE_DISABLE=1 tar -C "$(dirname "$app")" -czf "$updater_archive" "$(basename "$app")"
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             cargo tauri signer sign "$updater_archive"
             echo "updater_archive=src/praisonai-desktop/PraisonAI-${RELEASE_TAG}-${{ matrix.asset }}.app.tar.gz" >> "$GITHUB_ENV"
@@ -521,12 +523,25 @@ jobs:
 
   verify:
     # A release with a missing platform is worse than an obviously failed
-    # build, because nobody notices. This verifies all five primary assets and
-    # emits one atomic latest.json when updater signatures are present.
+    # build, because nobody notices. This requires both upstream build jobs to
+    # succeed, verifies all five primary assets by exact filename, and emits one
+    # atomic latest.json when updater signatures are present.
     needs: [build, build-linux]
-    if: always()
+    if: needs.build.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - name: Verify upstream build jobs succeeded
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_RESULT" != "success" ] || [ "$BUILD_LINUX_RESULT" != "success" ]; then
+            echo "::error::Upstream build jobs did not all succeed (build=${BUILD_RESULT}, build-linux=${BUILD_LINUX_RESULT})"
+            exit 1
+          fi
+          echo "Upstream build jobs succeeded (build=${BUILD_RESULT}, build-linux=${BUILD_LINUX_RESULT})"
+
       - name: Check every platform produced an asset
         env:
           GH_TOKEN: ${{ github.token }}
@@ -538,7 +553,7 @@ jobs:
           echo "$assets"
           missing=""
           for want in macos-apple-silicon.dmg macos-intel.dmg windows-x64-setup.exe linux-x64.deb linux-x64.rpm; do
-            echo "$assets" | grep -q -- "$want" || missing="$missing $want"
+            echo "$assets" | grep -Fxq -- "PraisonAI-${TAG}-${want}" || missing="$missing PraisonAI-${TAG}-${want}"
           done
           if [ -n "$missing" ]; then
             echo "::error::the release is missing:$missing"
@@ -555,7 +570,7 @@ jobs:
           set -euo pipefail
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.sig' --dir "$work" || true
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "PraisonAI-${TAG}-*.sig" --dir "$work" || true
           sig_count="$(find "$work" -maxdepth 1 -name '*.sig' | wc -l | tr -d '[:space:]')"
           if [ "$sig_count" -eq 0 ]; then
             echo "No updater .sig assets present; skipping latest.json emission."
@@ -578,20 +593,45 @@ jobs:
             ['darwin-aarch64', `PraisonAI-${tag}-macos-apple-silicon.app.tar.gz`],
             ['darwin-x86_64', `PraisonAI-${tag}-macos-intel.app.tar.gz`],
             ['windows-x86_64', `PraisonAI-${tag}-windows-x64-setup.exe`],
+            ['windows-x86_64-nsis', `PraisonAI-${tag}-windows-x64-setup.exe`],
             ['linux-x86_64', `PraisonAI-${tag}-linux-x64.deb`],
+            ['linux-x86_64-deb', `PraisonAI-${tag}-linux-x64.deb`],
+            ['linux-x86_64-rpm', `PraisonAI-${tag}-linux-x64.rpm`],
           ];
           const platforms = {};
           for (const [key, filename] of candidates) {
             const sigPath = path.join(dir, `${filename}.sig`);
             if (fs.existsSync(sigPath)) {
+              const signature = fs.readFileSync(sigPath, 'utf8').trim();
+              if (!signature) {
+                console.error(`::error::Empty updater signature for ${key} (${filename}.sig)`);
+                process.exit(1);
+              }
               platforms[key] = {
-                signature: fs.readFileSync(sigPath, 'utf8').trim(),
+                signature,
                 url: `${base}/${filename}`,
               };
             }
           }
-          if (Object.keys(platforms).length === 0) {
-            process.exit(0);
+          // If any updater signature is present for this tag, require every expected
+          // signed platform entry (Windows NSIS + Linux .deb & .rpm; and both macOS
+          // architectures whenever either macOS updater archive is signed).
+          const requiredKeys = [
+            'windows-x86_64',
+            'windows-x86_64-nsis',
+            'linux-x86_64',
+            'linux-x86_64-deb',
+            'linux-x86_64-rpm',
+          ];
+          const missingKeys = requiredKeys.filter((key) => !platforms[key]);
+          const hasMacArm = Boolean(platforms['darwin-aarch64']);
+          const hasMacIntel = Boolean(platforms['darwin-x86_64']);
+          if (hasMacArm !== hasMacIntel) {
+            missingKeys.push(hasMacArm ? 'darwin-x86_64' : 'darwin-aarch64');
+          }
+          if (missingKeys.length > 0) {
+            console.error(`::error::Incomplete updater signatures for ${tag}; missing: ${missingKeys.join(', ')}`);
+            process.exit(1);
           }
           const manifest = {
             version: process.env.VERSION,
@@ -649,7 +689,17 @@ jobs:
             Write-Host "WINGET_TOKEN not configured; skipping Winget manifest submission."
             exit 0
           }
+          $ErrorActionPreference = 'Stop'
+          $wingetcreate = "wingetcreate"
+          if (-not (Get-Command wingetcreate -ErrorAction SilentlyContinue)) {
+            $wingetcreate = Join-Path $env:RUNNER_TEMP "wingetcreate.exe"
+            Write-Host "Downloading wingetcreate.exe into $wingetcreate"
+            Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile $wingetcreate
+          }
           $ver = $env:TAG -replace '^v', ''
           $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG/PraisonAI-$env:TAG-windows-x64-setup.exe"
           Write-Host "Prepared Winget manifest update for $ver ($url)"
-          wingetcreate update PraisonAI.PraisonAI --version $ver --urls $url --token $env:WINGET_TOKEN --submit
+          & $wingetcreate update PraisonAI.PraisonAI --version $ver --urls $url --token $env:WINGET_TOKEN --submit
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }

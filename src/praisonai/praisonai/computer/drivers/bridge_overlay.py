@@ -179,7 +179,11 @@ def parse_confirm_pill_result(request_id: str, raw: Any) -> ConfirmPillResult:
 
     decision_str = str(raw.get("decision") or "").strip().lower()
     raw_reason = str(raw.get("reason") or "")
-    timed_out = bool(raw.get("timed_out", False)) or decision_str == "timeout"
+    timed_out = (
+        bool(raw.get("timed_out", False))
+        or decision_str == "timeout"
+        or raw_reason.strip().lower() in {"timeout", "timed_out"}
+    )
 
     if "approved" in raw:
         approved = raw.get("approved") is True

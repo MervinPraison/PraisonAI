@@ -76,6 +76,24 @@ _WAIT_TIMEOUT: int = 0x00000102
 _INFINITE: int = 0xFFFFFFFF
 _INVALID_HANDLE_VALUES = frozenset({0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF})
 
+_BRIDGE_ENV_LOCK = threading.RLock()
+
+
+def get_bridge_env_pair() -> Tuple[str, str]:
+    """Atomically read ``(PRAISONAI_COMPUTER_SOCKET, PRAISONAI_COMPUTER_TOKEN)``."""
+    with _BRIDGE_ENV_LOCK:
+        return (
+            os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip(),
+            os.environ.get("PRAISONAI_COMPUTER_TOKEN", ""),
+        )
+
+
+def set_bridge_env_pair(socket_path: str, token: str) -> None:
+    """Atomically write ``PRAISONAI_COMPUTER_SOCKET`` and ``PRAISONAI_COMPUTER_TOKEN``."""
+    with _BRIDGE_ENV_LOCK:
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(socket_path)
+        os.environ["PRAISONAI_COMPUTER_TOKEN"] = str(token)
+
 
 class WireChannel(IntEnum):
     """Multiplexed IPC wire channel discriminator byte (``B`` in ``>BI``)."""
@@ -953,7 +971,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        env_endpoint = os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip()
+        env_endpoint, env_token = get_bridge_env_pair()
         if endpoint is not None:
             self.transport = "named_pipe" if endpoint.startswith(_NAMED_PIPE_PREFIX) else "unix"
             self.endpoint = endpoint
@@ -965,7 +983,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
         else:
             self.transport, self.endpoint = resolve_ipc_endpoint()
 
-        self.token = token if token is not None else os.environ.get("PRAISONAI_COMPUTER_TOKEN", "")
+        self.token = token if token is not None else env_token
         self.session_id = session_id
         self.timeout_s = float(timeout_s)
         self.framed = bool(framed)
@@ -1619,6 +1637,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
             "target_ref": action.target_ref,
             "target_pid": action.target_pid,
             "app_name": action.app_name,
+            "display_id": action.display_id,
             "generation_id": action.generation_id,
             "duration_ms": action.duration_ms,
             "metadata": action.metadata,
@@ -1728,6 +1747,8 @@ __all__ = [
     "resolve_ipc_endpoint",
     "bind_secure_unix_socket",
     "owner_dacl_sddl",
+    "get_bridge_env_pair",
+    "set_bridge_env_pair",
     "install_exit_with_parent",
     "DesktopBridgeDriver",
 ]

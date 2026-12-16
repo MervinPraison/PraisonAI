@@ -179,7 +179,7 @@ pub fn probe_authenticated(port: u16, token: &str) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
     let request = format!(
-        "GET /settings HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {trimmed}\r\nConnection: close\r\n\r\n"
+        "GET /computer/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {trimmed}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
@@ -593,7 +593,8 @@ mod tests {
                 let mut buf = [0u8; 1024];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let ok = req.contains(&format!("Authorization: Bearer {expected}"));
+                let ok = req.starts_with("GET /computer/status HTTP/1.1\r\n")
+                    && req.contains(&format!("Authorization: Bearer {expected}"));
                 let resp = if ok {
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                 } else {

@@ -244,6 +244,10 @@ def _format_action_instruction(
     verb: str,
     x: Optional[float] = None,
     y: Optional[float] = None,
+    end_x: Optional[float] = None,
+    end_y: Optional[float] = None,
+    delta_x: Optional[int] = None,
+    delta_y: Optional[int] = None,
     text: Optional[str] = None,
     key: Optional[str] = None,
     keys: Optional[List[str]] = None,
@@ -251,8 +255,15 @@ def _format_action_instruction(
 ) -> str:
     """Format structured MCP action arguments into a compact ``ComputerTools.perform_action`` line."""
     verb_norm = (verb or "").strip().lower()
-    if verb_norm == "key":
+    if verb_norm in ("key", "key_press"):
         verb_norm = "press"
+
+    if verb_norm == "drag":
+        if x is not None and y is not None and end_x is not None and end_y is not None:
+            return f"drag {x} {y} {end_x} {end_y}"
+        if x is not None and y is not None:
+            return f"drag {x} {y}"
+        return "drag"
 
     if verb_norm in {"click", "double_click", "right_click", "move"}:
         if x is not None and y is not None:
@@ -281,6 +292,13 @@ def _format_action_instruction(
         return "hotkey"
 
     if verb_norm == "scroll":
+        if delta_x is not None or delta_y is not None:
+            dx = int(delta_x or 0)
+            dy = int(delta_y or 0)
+            if abs(dy) >= abs(dx) and dy != 0:
+                return f"scroll {'down' if dy > 0 else 'up'} {abs(dy)}"
+            if dx != 0:
+                return f"scroll {'right' if dx > 0 else 'left'} {abs(dx)}"
         if x is not None and y is not None:
             return f"scroll {int(x)} {int(y)}"
         if text:
@@ -479,6 +497,10 @@ def register_computer_mcp_tools(
         verb: str,
         x: Optional[float] = None,
         y: Optional[float] = None,
+        end_x: Optional[float] = None,
+        end_y: Optional[float] = None,
+        delta_x: Optional[int] = None,
+        delta_y: Optional[int] = None,
         text: Optional[str] = None,
         key: Optional[str] = None,
         keys: Optional[List[str]] = None,
@@ -486,15 +508,22 @@ def register_computer_mcp_tools(
         generation_id: Optional[int] = None,
     ) -> Any:
         """Execute a gated mouse or keyboard action on the desktop."""
+        verb_norm = (verb or "").strip().lower()
+        if verb_norm in ("key", "key_press"):
+            verb_norm = "press"
         return _dispatch(
             ("act", "computer_act"),
             fallback=(
                 "perform_action",
                 lambda: {
                     "instruction": _format_action_instruction(
-                        verb=verb,
+                        verb=verb_norm,
                         x=x,
                         y=y,
+                        end_x=end_x,
+                        end_y=end_y,
+                        delta_x=delta_x,
+                        delta_y=delta_y,
                         text=text,
                         key=key,
                         keys=keys,
@@ -503,9 +532,13 @@ def register_computer_mcp_tools(
                     "target_ref": target_ref,
                 },
             ),
-            verb=verb,
+            verb=verb_norm,
             x=x,
             y=y,
+            end_x=end_x,
+            end_y=end_y,
+            delta_x=delta_x,
+            delta_y=delta_y,
             text=text,
             key=key,
             keys=keys,
@@ -694,7 +727,16 @@ def register_computer_mcp_tools(
         for candidate in ("set_mode", "computer_set_mode"):
             fn = getattr(backend, candidate, None)
             if callable(fn):
-                return _serialize_result(_invoke_matching(fn, {"mode": mode}))
+                res = _invoke_matching(fn, {"mode": norm})
+                if isinstance(res, dict):
+                    return _serialize_result(res)
+                resolved_mode = _normalize_mode(res) if res is not None else norm
+                return {
+                    "ok": True,
+                    "previous_mode": previous_mode,
+                    "mode": resolved_mode,
+                    "stopped": bool(getattr(backend, "stopped", False)),
+                }
 
         if isinstance(current, Enum):
             new_mode_obj: Any = type(current)(norm)
@@ -767,12 +809,16 @@ def register_computer_mcp_tools(
             "properties": {
                 "verb": {
                     "type": "string",
-                    "description": "Action verb (click, double_click, type, key, hotkey, scroll, drag).",
+                    "description": "Action verb (click, double_click, right_click, type, press, key, hotkey, scroll, drag).",
                 },
                 "x": {"type": "number", "description": "Normalized X coordinate (0..1000)."},
                 "y": {"type": "number", "description": "Normalized Y coordinate (0..1000)."},
+                "end_x": {"type": "number", "description": "Normalized end X coordinate (0..1000) for verb='drag'."},
+                "end_y": {"type": "number", "description": "Normalized end Y coordinate (0..1000) for verb='drag'."},
+                "delta_x": {"type": "integer", "description": "Horizontal scroll delta for verb='scroll'."},
+                "delta_y": {"type": "integer", "description": "Vertical scroll delta for verb='scroll'."},
                 "text": {"type": "string", "description": "Text to type for verb='type'."},
-                "key": {"type": "string", "description": "Single key name for verb='key'."},
+                "key": {"type": "string", "description": "Single key name for verb='press'/'key'."},
                 "keys": {
                     "type": "array",
                     "items": {"type": "string"},

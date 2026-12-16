@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -71,11 +73,32 @@ def _write_secure_bytes(path: Path, data: bytes) -> None:
         os.chmod(path.parent, 0o700)
     except OSError as exc:
         logger.debug("Could not chmod parent dir %s: %s", path.parent, exc)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    fd_handed_off = False
     try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError as exc:
+            logger.debug("Could not chmod temp file %s to 0600: %s", tmp_path, exc)
+        fd_handed_off = True
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if not fd_handed_off:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(path, 0o600)
     except OSError as exc:
@@ -86,10 +109,9 @@ def _append_secure_line(path: Path, line: str) -> None:
     """Append a UTF-8 JSONL line to ``path`` ensuring ``0600`` file permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.write(fd, (line + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb") as f:
+        f.write((line + "\n").encode("utf-8"))
+        f.flush()
     try:
         os.chmod(path, 0o600)
     except OSError as exc:
@@ -187,6 +209,7 @@ class ComputerRunJournal:
         self.journal_path = self.run_dir / "journal.jsonl"
         self.frame_store = ComputerFrameStore(self.run_dir / "frames")
 
+        self._lock = threading.Lock()
         self._seq: int = 0
         self._meta: Dict[str, Any] = {
             "run_id": self.run_id,
@@ -205,17 +228,19 @@ class ComputerRunJournal:
 
     def record_event(self, kind: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         """Scrub and append a structured event line to ``journal.jsonl``."""
-        self._seq += 1
-        entry: Dict[str, Any] = {
-            "seq": self._seq,
-            "ts_ms": int(time.time() * 1000),
-            "run_id": self.run_id,
-            "kind": str(kind),
-            "payload": _scrub_recursive(dict(payload)),
-        }
-        line = json.dumps(entry, sort_keys=True, separators=(",", ":"))
-        _append_secure_line(self.journal_path, line)
-        self._meta["event_count"] = self._seq
+        scrubbed_payload = _scrub_recursive(dict(payload))
+        with self._lock:
+            self._seq += 1
+            entry: Dict[str, Any] = {
+                "seq": self._seq,
+                "ts_ms": int(time.time() * 1000),
+                "run_id": self.run_id,
+                "kind": str(kind),
+                "payload": scrubbed_payload,
+            }
+            line = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+            _append_secure_line(self.journal_path, line)
+            self._meta["event_count"] = self._seq
         return entry
 
     def record_frame(
@@ -284,13 +309,17 @@ class ComputerRunJournal:
         summary: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Finalize ``run.json`` with scrubbed status and summary."""
-        self._meta["ended_at_ms"] = int(time.time() * 1000)
-        self._meta["status"] = str(status)
-        self._meta["event_count"] = self._seq
-        if summary is not None:
-            self._meta["summary"] = _scrub_recursive(dict(summary))
-        self._write_run_meta()
-        return dict(self._meta)
+        scrubbed_summary = (
+            _scrub_recursive(dict(summary)) if summary is not None else None
+        )
+        with self._lock:
+            self._meta["ended_at_ms"] = int(time.time() * 1000)
+            self._meta["status"] = str(status)
+            self._meta["event_count"] = self._seq
+            if scrubbed_summary is not None:
+                self._meta["summary"] = scrubbed_summary
+            self._write_run_meta()
+            return dict(self._meta)
 
     @classmethod
     def list_runs(

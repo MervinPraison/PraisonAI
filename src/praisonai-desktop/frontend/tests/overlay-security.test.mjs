@@ -1065,3 +1065,179 @@ test('HUD Pause/Resume awaits invoke, disables button while in flight, and keeps
 
   dom.window.close();
 });
+
+test('HUD red Stop button invokes computer_emergency_stop first and only falls back to computer_overlay_close', async () => {
+  // 1) Primary path: computer_emergency_stop succeeds -> computer_overlay_close is NOT called
+  const invokedPrimary = [];
+  const emittedPrimary = [];
+  const dom1 = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  dom1.window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async (name, payload) => { emittedPrimary.push({ name, payload }); },
+    },
+    core: {
+      invoke: async (cmd, args) => {
+        invokedPrimary.push({ cmd, args });
+        return { ok: true };
+      },
+    },
+  };
+  dom1.window.eval(HUD_JS);
+  dom1.window.document.getElementById('hudStop').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(invokedPrimary.length, 1);
+  assert.equal(invokedPrimary[0].cmd, 'computer_emergency_stop');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(invokedPrimary[0].args)),
+    { reason: 'hud_stop' },
+  );
+  assert.ok(emittedPrimary.some((e) => e.name === 'computer-overlay-stop'));
+  dom1.window.close();
+
+  // 2) Fallback path: computer_emergency_stop rejects -> falls back to computer_overlay_close
+  const invokedFallback = [];
+  const dom2 = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  dom2.window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async () => {},
+    },
+    core: {
+      invoke: async (cmd, args) => {
+        invokedFallback.push({ cmd, args });
+        if (cmd === 'computer_emergency_stop') {
+          throw new Error('command unavailable');
+        }
+        return {};
+      },
+    },
+  };
+  dom2.window.eval(HUD_JS);
+  dom2.window.document.getElementById('hudStop').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(
+    invokedFallback.map((c) => c.cmd),
+    ['computer_emergency_stop', 'computer_overlay_close'],
+  );
+  dom2.window.close();
+});
+
+test('ConfirmPill stops countdown on computer-confirm-reset and guards Deny double-click', async () => {
+  const listeners = {};
+  const invoked = [];
+  const emitted = [];
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html?mode=confirm',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async (name, cb) => {
+        (listeners[name] ||= []).push(cb);
+        return () => {};
+      },
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: async (cmd, args) => {
+        invoked.push({ cmd, args });
+        return {};
+      },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  const denyBtn = window.document.getElementById('confirmDeny');
+
+  // 1) computer-confirm-reset stops 50ms countdownInterval immediately and prevents auto-deny
+  assert.ok(listeners['computer-confirm-reset']?.length >= 1, 'must listen for computer-confirm-reset');
+  hud.showConfirm({
+    action_id: 'act-reset-1',
+    summary: 'Delete temp file',
+    target_app: 'Finder',
+    session_sigil: 'RST1',
+    grace_ms: 300,
+    timeout_s: 0.15,
+  });
+  assert.equal(hud.isCountdownRunning(), true);
+  listeners['computer-confirm-reset'][0]({ payload: {} });
+  assert.equal(hud.isCountdownRunning(), false, 'computer-confirm-reset must stop countdownInterval immediately');
+
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(emitted.length, 0, 'reset confirm must never auto-deny');
+
+  // 2) Double-clicking Deny disables button and emits ONLY ONE decision (never actionId: null)
+  hud.showConfirm({
+    action_id: 'act-dbl-1',
+    summary: 'Run command',
+    target_app: 'Terminal',
+    session_sigil: 'DBL1',
+    grace_ms: 300,
+    timeout_s: 30,
+  });
+  assert.equal(denyBtn.disabled, false);
+  denyBtn.click();
+  assert.equal(denyBtn.disabled, true, 'Deny button must disable immediately on click');
+  denyBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const responds = invoked.filter((c) => c.cmd === 'computer_confirm_respond');
+  assert.equal(responds.length, 1, 'double-clicking Deny must send exactly one response');
+  assert.equal(responds[0].args.actionId, 'act-dbl-1');
+  assert.equal(emitted.length, 1);
+  dom.window.close();
+});
+
+test('overlay-canvas stale socket close does not reset newer socket auth and overlay.css defines HUD error/paused styles', () => {
+  assert.match(OVERLAY_CSS, /\.hud-pause\.is-paused\b/);
+  assert.match(OVERLAY_CSS, /\.hud-status\.is-error\b/);
+  assert.match(OVERLAY_CSS, /\.hud-capsule\.has-error\b/);
+
+  const dom = new JSDOM(CANVAS_HTML, {
+    url: 'http://tauri.localhost/overlay-canvas.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.HTMLCanvasElement.prototype.getContext = () => ({
+    setTransform() {},
+    clearRect() {},
+  });
+  window.requestAnimationFrame = () => 1;
+  window.WebSocket = class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.listeners = {};
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    send() {}
+    close() {}
+    trigger(type, ev) {
+      for (const fn of this.listeners[type] || []) fn(ev || {});
+    }
+  };
+  window.eval(CANVAS_JS);
+
+  const api = window.__PRAISONAI_OVERLAY_CANVAS__;
+  const sock1 = api.connect('ws://127.0.0.1:9999/computer/overlay', 'tok-1');
+  const sock2 = api.connect('ws://127.0.0.1:9999/computer/overlay', 'tok-2');
+  sock2.trigger('open');
+  sock2.trigger('message', { data: JSON.stringify({ type: 'auth_ok' }) });
+  // Late close from stale sock1 must NOT de-authenticate active sock2
+  sock1.trigger('close');
+  sock2.trigger('message', { data: JSON.stringify({ kind: 'point', x: 500, y: 500 }) });
+  assert.equal(api.getAnnotations().length, 1, 'stale socket close must not de-authenticate active socket');
+  dom.window.close();
+});

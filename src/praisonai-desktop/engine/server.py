@@ -302,8 +302,58 @@ def write_lock(port: int) -> pathlib.Path:
     return write_lock_text(LOCK_PATH, body)
 
 
+_BRIDGE_ENV_LOCK = threading.RLock()
+
+
+def _set_bridge_env_pair(sock: str, tok: str) -> None:
+    """Atomically update (PRAISONAI_COMPUTER_SOCKET, PRAISONAI_COMPUTER_TOKEN)."""
+    try:
+        from praisonai.computer.drivers.bridge import set_bridge_env_pair as _sdk_set
+    except Exception:
+        _sdk_set = None
+    if callable(_sdk_set):
+        _sdk_set(sock, tok)
+        return
+    with _BRIDGE_ENV_LOCK:
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = sock
+        os.environ["PRAISONAI_COMPUTER_TOKEN"] = tok
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _read_lock_pid(path: pathlib.Path) -> "int | None":
+    """Extract owner PID from LOCK_PATH (supports key=value and JSON formats)."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and "pid" in data:
+                return int(data["pid"])
+        except (ValueError, TypeError):
+            return None
+        return None
+    for line in raw.splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key.strip() == "pid":
+            try:
+                return int(val.strip())
+            except ValueError:
+                return None
+    return None
+
+
 def clear_lock() -> None:
     try:
+        owner_pid = _read_lock_pid(LOCK_PATH)
+        if owner_pid != os.getpid():
+            return
         LOCK_PATH.unlink()
     except FileNotFoundError:
         pass
@@ -2649,29 +2699,6 @@ class Handler(BaseHTTPRequestHandler):
         route = urlparse(self.path).path
         if self.path != "/health" and not self._auth_ok():
             return
-        if route == "/computer/bridge-rebind":
-            payload = self._body()
-            socket_path = payload.get("socket")
-            computer_token = payload.get("computer_token")
-            if (
-                not isinstance(socket_path, str)
-                or not socket_path.strip()
-                or not isinstance(computer_token, str)
-                or not computer_token.strip()
-            ):
-                self._json(
-                    {
-                        "ok": False,
-                        "error": "socket and computer_token must be non-empty strings",
-                    },
-                    400,
-                )
-                return
-            os.environ["PRAISONAI_COMPUTER_SOCKET"] = socket_path.strip()
-            os.environ["PRAISONAI_COMPUTER_TOKEN"] = computer_token.strip()
-            log("rebound computer bridge endpoint")
-            self._json({"ok": True})
-            return
         if route.startswith("/computer/"):
             self._computer_dispatch("GET", route)
             return
@@ -2937,8 +2964,16 @@ class Handler(BaseHTTPRequestHandler):
                     400,
                 )
                 return
-            os.environ["PRAISONAI_COMPUTER_SOCKET"] = socket_path.strip()
-            os.environ["PRAISONAI_COMPUTER_TOKEN"] = computer_token.strip()
+            if _has_control_chars(socket_path) or _has_control_chars(computer_token):
+                self._json(
+                    {
+                        "ok": False,
+                        "error": "socket and computer_token must not contain control characters",
+                    },
+                    400,
+                )
+                return
+            _set_bridge_env_pair(socket_path.strip(), computer_token.strip())
             log("rebound computer bridge endpoint")
             self._json({"ok": True})
             return

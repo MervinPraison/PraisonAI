@@ -183,6 +183,77 @@ mod imp {
         }
     }
 
+    extern "C" fn filtered_window_send_event(this: &AnyObject, _sel: Sel, event: &NSEvent) {
+        let mouse_or_key = is_mouse_or_key_event(event.r#type());
+        let user_data = event_user_data_tag(event);
+        if should_drop_synthetic_panel_event(mouse_or_key, user_data) {
+            return;
+        }
+        unsafe {
+            let mut cls_ptr = ffi::object_getClass(this as *const AnyObject);
+            let mut target_super: &AnyClass = NSWindow::class();
+            while !cls_ptr.is_null() {
+                let cls = &*cls_ptr;
+                let super_ptr = ffi::class_getSuperclass(cls_ptr);
+                if cls
+                    .name()
+                    .to_str()
+                    .is_ok_and(|n| n.starts_with("PraisonAIFilteredWindow_"))
+                {
+                    if !super_ptr.is_null() {
+                        target_super = &*super_ptr;
+                    }
+                    break;
+                }
+                cls_ptr = super_ptr;
+            }
+            let _: () = msg_send![super(this, target_super), sendEvent: event];
+        }
+    }
+
+    /// Create or fetch a zero-ivar dynamic subclass of `orig_cls` overriding
+    /// `sendEvent:` with the synthetic-input anti-self-click filter so ConfirmPill
+    /// and HUD retain synthetic-input filtering even if `NSPanel` swizzling is
+    /// skipped due to an instance-size mismatch.
+    fn filtered_window_subclass_for(orig_cls: &'static AnyClass) -> Option<&'static AnyClass> {
+        static CACHE: OnceLock<Mutex<HashMap<usize, SendClass>>> = OnceLock::new();
+        let orig_name = orig_cls.name().to_str().ok()?;
+        if orig_name.starts_with("PraisonAIFilteredWindow_")
+            || orig_name == "PraisonAIOverlayPanel"
+            || orig_name.starts_with("NSKVONotifying_")
+        {
+            return None;
+        }
+
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (orig_cls as *const AnyClass) as usize;
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                return Some(entry.0);
+            }
+        }
+
+        let sub_name_str = format!("PraisonAIFilteredWindow_{orig_name}");
+        let sub_name = CString::new(sub_name_str).ok()?;
+        let registered = if let Some(existing) = AnyClass::get(sub_name.as_c_str()) {
+            existing
+        } else {
+            let mut builder = ClassBuilder::new(sub_name.as_c_str(), orig_cls)?;
+            unsafe {
+                builder.add_method(
+                    sel!(sendEvent:),
+                    filtered_window_send_event as extern "C" fn(_, _, _),
+                );
+            }
+            builder.register()
+        };
+
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, SendClass(registered));
+        Some(registered)
+    }
+
     extern "C" fn view_accepts_first_mouse(
         _this: &AnyObject,
         _sel: Sel,
@@ -282,8 +353,16 @@ mod imp {
         } else {
             eprintln!(
                 "[praisonai] macOS NSPanel instance size ({panel_size}) > NSWindow ({orig_size}); \
-                 falling back to standard floating window configuration"
+                 falling back to synthetic-event-filtered floating window configuration"
             );
+            let orig_cls_ref: &'static AnyClass = &*orig_cls;
+            if let Some(filtered_cls) = filtered_window_subclass_for(orig_cls_ref) {
+                let filtered_ptr: *const AnyClass = filtered_cls;
+                let filtered_size = ffi::class_getInstanceSize(filtered_ptr);
+                if is_safe_class_swizzle_size(filtered_size, orig_size) {
+                    ffi::object_setClass(obj_ptr, filtered_ptr);
+                }
+            }
             false
         };
 
@@ -410,6 +489,55 @@ mod imp {
             .unwrap_or(0.0)
     }
 
+    #[repr(C)]
+    struct DispatchQueueOpaque {
+        _private: [u8; 0],
+    }
+
+    extern "C" {
+        static _dispatch_main_q: DispatchQueueOpaque;
+        fn dispatch_async_f(
+            queue: *const DispatchQueueOpaque,
+            context: *mut std::ffi::c_void,
+            work: extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+
+    extern "C" fn remove_monitor_on_main(ctx: *mut std::ffi::c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        unsafe {
+            let ptr = ctx.cast::<AnyObject>();
+            let obj = &*ptr;
+            NSEvent::removeMonitor(obj);
+            ffi::objc_release(ptr);
+        }
+    }
+
+    extern "C" fn run_boxed_closure_on_main(ctx: *mut std::ffi::c_void) {
+        if ctx.is_null() {
+            return;
+        }
+        let work = unsafe { Box::from_raw(ctx.cast::<Box<dyn FnOnce() + Send>>()) };
+        work();
+    }
+
+    fn dispatch_to_main_queue<F>(f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
+        let raw = Box::into_raw(boxed).cast::<std::ffi::c_void>();
+        unsafe {
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                raw,
+                run_boxed_closure_on_main,
+            );
+        }
+    }
+
     /// Raw retained `NSEvent` monitor token wrapped for cross-thread cleanup on `Drop`.
     struct MonitorToken(*mut AnyObject);
     unsafe impl Send for MonitorToken {}
@@ -417,13 +545,20 @@ mod imp {
 
     impl Drop for MonitorToken {
         fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let obj = &*self.0;
-                    NSEvent::removeMonitor(obj);
-                    ffi::objc_release(self.0);
-                }
+            let ptr = self.0;
+            if !ptr.is_null() {
                 self.0 = std::ptr::null_mut();
+                if MainThreadMarker::new().is_some() {
+                    remove_monitor_on_main(ptr.cast::<std::ffi::c_void>());
+                } else {
+                    unsafe {
+                        dispatch_async_f(
+                            std::ptr::addr_of!(_dispatch_main_q),
+                            ptr.cast::<std::ffi::c_void>(),
+                            remove_monitor_on_main,
+                        );
+                    }
+                }
             }
         }
     }
@@ -431,7 +566,8 @@ mod imp {
     /// RAII drop-guard for ConfirmPill-scoped passive macOS `Escape` monitoring.
     ///
     /// Dropping this guard immediately removes both the global and local `NSEvent`
-    /// monitors so no background keyboard listener persists after ConfirmPill closes.
+    /// monitors on the macOS main thread so no background keyboard listener persists
+    /// after ConfirmPill closes.
     pub struct MacosEscapeMonitorGuard {
         _global: Option<MonitorToken>,
         _local: Option<MonitorToken>,
@@ -446,14 +582,7 @@ mod imp {
         }
     }
 
-    /// Start ConfirmPill-scoped passive `Escape` (`keyCode == 53`) monitors using both
-    /// `addGlobalMonitorForEventsMatchingMask` and `addLocalMonitorForEventsMatchingMask`.
-    ///
-    /// - Fires `on_escape` ONLY while `confirm_pill_active` is `true` and the event is
-    ///   not tagged with `PRAISONAI_EVENT_TAG_PREFIX`.
-    /// - Zero key swallowing: the local monitor always returns the original event pointer.
-    /// - Both monitors are automatically removed when the returned guard is dropped.
-    pub fn start_macos_escape_monitor(
+    fn install_macos_escape_monitors_on_main(
         confirm_pill_active: Arc<AtomicBool>,
         on_escape: Arc<dyn Fn() + Send + Sync + 'static>,
     ) -> MacosEscapeMonitorGuard {
@@ -510,6 +639,60 @@ mod imp {
         }
     }
 
+    /// Start ConfirmPill-scoped passive `Escape` (`keyCode == 53`) monitors on the macOS
+    /// main thread using both `addGlobalMonitorForEventsMatchingMask` and
+    /// `addLocalMonitorForEventsMatchingMask`.
+    ///
+    /// - Fires `on_escape` ONLY while `confirm_pill_active` is `true` and the event is
+    ///   not tagged with `PRAISONAI_EVENT_TAG_PREFIX`.
+    /// - Zero key swallowing: the local monitor always returns the original event pointer.
+    /// - Both monitors are automatically removed on the main thread when dropped.
+    pub fn start_macos_escape_monitor(
+        confirm_pill_active: Arc<AtomicBool>,
+        on_escape: Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> MacosEscapeMonitorGuard {
+        if !confirm_pill_active.load(Ordering::SeqCst) {
+            return MacosEscapeMonitorGuard::inactive();
+        }
+        if MainThreadMarker::new().is_some() {
+            return install_macos_escape_monitors_on_main(confirm_pill_active, on_escape);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MacosEscapeMonitorGuard>(1);
+        dispatch_to_main_queue(move || {
+            let guard = install_macos_escape_monitors_on_main(confirm_pill_active, on_escape);
+            let _ = tx.send(guard);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| MacosEscapeMonitorGuard::inactive())
+    }
+
+    /// Start ConfirmPill-scoped passive `Escape` monitors via `AppHandle::run_on_main_thread`
+    /// so AppKit `NSEvent` monitors are always installed on the macOS main thread.
+    pub fn start_macos_escape_monitor_for_app<R: Runtime>(
+        app: &tauri::AppHandle<R>,
+        confirm_pill_active: Arc<AtomicBool>,
+        on_escape: Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> MacosEscapeMonitorGuard {
+        if !confirm_pill_active.load(Ordering::SeqCst) {
+            return MacosEscapeMonitorGuard::inactive();
+        }
+        if MainThreadMarker::new().is_some() {
+            return install_macos_escape_monitors_on_main(confirm_pill_active, on_escape);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MacosEscapeMonitorGuard>(1);
+        if app
+            .run_on_main_thread(move || {
+                let guard = install_macos_escape_monitors_on_main(confirm_pill_active, on_escape);
+                let _ = tx.send(guard);
+            })
+            .is_err()
+        {
+            return MacosEscapeMonitorGuard::inactive();
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| MacosEscapeMonitorGuard::inactive())
+    }
+
     /// Expose the registered panel class name for macOS runtime verification tests.
     #[cfg(test)]
     pub(super) fn registered_panel_class_name() -> &'static CStr {
@@ -521,6 +704,15 @@ mod imp {
         overlay_panel_class()
             .instance_variable(c"focusable")
             .is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn filtered_nswindow_fallback_info() -> Option<(&'static CStr, usize, usize)> {
+        let orig = NSWindow::class();
+        let sub = filtered_window_subclass_for(orig)?;
+        let orig_size = unsafe { ffi::class_getInstanceSize(orig as *const AnyClass) };
+        let sub_size = unsafe { ffi::class_getInstanceSize(sub as *const AnyClass) };
+        Some((sub.name(), sub_size, orig_size))
     }
 }
 
@@ -563,11 +755,19 @@ mod imp {
     ) -> MacosEscapeMonitorGuard {
         MacosEscapeMonitorGuard::inactive()
     }
+
+    pub fn start_macos_escape_monitor_for_app<R: Runtime>(
+        _app: &tauri::AppHandle<R>,
+        _confirm_pill_active: Arc<AtomicBool>,
+        _on_escape: Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> MacosEscapeMonitorGuard {
+        MacosEscapeMonitorGuard::inactive()
+    }
 }
 
 pub use imp::{
     configure_macos_overlay_panel, macos_notch_top_inset, macos_notch_top_inset_for_app,
-    start_macos_escape_monitor, MacosEscapeMonitorGuard,
+    start_macos_escape_monitor, start_macos_escape_monitor_for_app, MacosEscapeMonitorGuard,
 };
 
 #[cfg(test)]
@@ -623,5 +823,18 @@ mod tests {
             c"PraisonAIOverlayPanel"
         );
         assert!(imp::registered_panel_has_focusable_ivar());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_filtered_window_fallback_registers_zero_ivar_subclass_with_safe_size() {
+        let (name, sub_size, orig_size) = imp::filtered_nswindow_fallback_info()
+            .expect("filtered fallback subclass must register for NSWindow");
+        assert_eq!(name, c"PraisonAIFilteredWindow_NSWindow");
+        assert!(
+            is_safe_class_swizzle_size(sub_size, orig_size),
+            "zero-ivar fallback subclass size ({sub_size}) must fit in orig size ({orig_size})"
+        );
+        assert_eq!(sub_size, orig_size);
     }
 }
