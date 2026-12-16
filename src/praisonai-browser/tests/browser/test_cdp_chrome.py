@@ -73,6 +73,8 @@ async def test_real_chrome_redirect_click_and_separate_tab(chrome_port, monkeypa
             assert await browser._connect_to_page(base + "/start") == base + "/ready"
             state = await browser._get_page_state()
             assert (state.url, state.title) == (base + "/ready", "Ready")
+            assert state.viewport["width"] > 0
+            assert any(element["text"] == "OK" for element in state.elements)
             assert (await browser._execute_action({"action": "click", "selector": "#ack"}))["success"]
             assert (await browser._get_page_state()).title == "Acknowledged"
         finally:
@@ -89,6 +91,12 @@ async def test_real_chrome_redirect_click_and_separate_tab(chrome_port, monkeypa
         assert len(pages) == 2
         assert pages[original["id"]]["title"] == "Acknowledged"
         assert pages[original["id"]]["url"] == base + "/ready"
+
+        # Resume the original tab by ID without reloading its in-memory changes.
+        decision.reset_mock()
+        await browser.run("Resume", start_url=None, target_id=original["id"])
+        resumed = decision.await_args.args[0]
+        assert (resumed["url"], resumed["title"]) == (base + "/ready", "Acknowledged")
 
         # The CLI uses port 9222 by default. Route only this test to our private Chrome.
         monkeypatch.setattr(cdp_agent, "run_cdp_only", partial(cdp_agent.run_cdp_only, port=chrome_port))

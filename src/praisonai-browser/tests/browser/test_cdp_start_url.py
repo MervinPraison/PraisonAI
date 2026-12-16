@@ -29,6 +29,7 @@ def chrome(monkeypatch, tmp_path):
     socket.destination = FINAL
     socket.navigation = {"frameId": "main", "loaderId": "load"}
     socket.ready = True
+    socket.loader = "load"
 
     async def connect(address):
         socket.tab = next(t for t in targets if t["webSocketDebuggerUrl"] == address)
@@ -47,7 +48,7 @@ def chrome(monkeypatch, tmp_path):
             result = socket.navigation
             socket.url = socket.destination if params["url"] == START else params["url"]
         elif method == "Page.getFrameTree":
-            result = {"frameTree": {"frame": {"id": "main", "loaderId": "load", "url": socket.url}}}
+            result = {"frameTree": {"frame": {"id": "main", "loaderId": socket.loader, "url": socket.url}}}
         elif method == "Runtime.evaluate":
             value = json.dumps({"url": socket.url, "title": "Ready"})
             if "readyState" in params["expression"]:
@@ -95,12 +96,14 @@ def test_create_fresh_tab_when_no_unique_blank(chrome, pages, monkeypatch):
     targets, socket, _ = chrome
     targets[:] = pages
 
-    async def new_page():
-        targets.append(page("created"))
-        return targets[-1]
+    async def get_targets(*, create_blank=False):
+        if create_blank:
+            targets.append(page("created"))
+            return [targets[-1]]
+        return targets
 
     browser = CDPBrowserAgent(record_session=False)
-    monkeypatch.setattr(browser, "_new_page", new_page)
+    monkeypatch.setattr(browser, "_get_targets", get_targets)
     assert asyncio.run(browser._connect_to_page(START)) == FINAL
     assert socket.tab["id"] == "created"
 
@@ -181,3 +184,113 @@ def test_command_timeout_includes_unrelated_events(monkeypatch):
     monkeypatch.setattr(cdp_agent, "_CDP_TIMEOUT", 0.05)
     with pytest.raises(asyncio.TimeoutError, match="Page.enable"):
         asyncio.run(browser._send("Page.enable"))
+
+
+def test_timeout_after_submit_does_not_replay_input(chrome, monkeypatch):
+    _, socket, decision = chrome
+    decision.return_value = {"action": "submit", "done": False}
+    browser = CDPBrowserAgent(record_session=False, max_steps=1)
+    send = socket.send.side_effect
+
+    async def stall_after_keypress(message):
+        await send(message)
+        if json.loads(message)["method"] == "Input.dispatchKeyEvent":
+            await asyncio.Event().wait()
+
+    socket.send.side_effect = stall_after_keypress
+    monkeypatch.setattr(cdp_agent, "_CDP_TIMEOUT", 0.2)
+    with pytest.raises(asyncio.TimeoutError, match="Input.dispatchKeyEvent"):
+        asyncio.run(browser.run("submit", START))
+    assert [p["type"] for m, p in socket.calls if m == "Input.dispatchKeyEvent"] == ["keyDown"]
+    socket.close.assert_awaited_once()
+
+
+def test_one_document_per_observation(chrome):
+    _, socket, _ = chrome
+    browser = CDPBrowserAgent(record_session=False)
+    asyncio.run(browser.run("inspect", START))
+    captures = [p["expression"] for m, p in socket.calls
+                if m == "Runtime.evaluate" and "readyState" not in p["expression"]]
+    assert len(captures) == 1
+    for field in ("location.href", "document.title", "elements", "window.innerWidth"):
+        assert field in captures[0]
+
+
+@pytest.mark.parametrize("url", [START, None])
+def test_same_url_reload_during_screenshot_blocks_decision(chrome, url):
+    _, socket, decision = chrome
+    send = socket.send.side_effect
+
+    async def reload_page(message):
+        await send(message)
+        if json.loads(message)["method"] == "Page.captureScreenshot":
+            socket.loader = "reloaded"
+
+    socket.send.side_effect = reload_page
+    with pytest.raises(RuntimeError, match="before the first observation"):
+        asyncio.run(CDPBrowserAgent(record_session=False, enable_vision=True).run("inspect", url))
+    decision.assert_not_awaited()
+
+
+def test_selected_tab_cannot_fall_back_to_another_tab(chrome):
+    _, socket, decision = chrome
+    with pytest.raises(RuntimeError, match="no longer available"):
+        asyncio.run(cdp_agent.run_cdp_only("inspect", url=None, target_id="closed", record_session=False))
+    assert not socket.calls
+    decision.assert_not_awaited()
+
+
+@pytest.fixture
+def launch(chrome, monkeypatch, tmp_path):
+    import sys
+    from unittest.mock import MagicMock
+    from praisonai_browser.cli.commands import browser
+
+    process = MagicMock()
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("shutil.which", lambda name: sys.executable)
+    monkeypatch.setattr("subprocess.Popen", MagicMock(return_value=process))
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr("aiohttp.ClientSession", MagicMock(side_effect=ConnectionError))
+    monkeypatch.setattr(browser.console, "input", MagicMock(side_effect=["inspect", "2", "exit"]))
+    monkeypatch.setattr("praisonai_browser.sessions.SessionManager", MagicMock())
+    args = ["launch", "--no-server", "--engine", "cdp", "--extension", str(tmp_path), "--temp-profile"]
+    return args, process
+
+
+def test_launch_reports_failure_after_cleanup(launch, monkeypatch):
+    args, process = launch
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(side_effect=asyncio.TimeoutError("startup timed out")))
+    result = CliRunner().invoke(app, [*args, "inspect"])
+    assert "startup timed out" in result.output
+    process.terminate.assert_called_once()
+    assert result.exit_code == 3
+
+
+@pytest.mark.parametrize(("outcome", "code"), [
+    ({"success": True}, 0),
+    ({"success": False, "error": "Max steps reached"}, 1),
+    ({"success": False, "status": "error"}, 2),
+    ({"success": False, "status": "timeout"}, 3),
+])
+def test_launch_preserves_result_status_after_cleanup(launch, monkeypatch, outcome, code):
+    args, process = launch
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(return_value=outcome))
+    result = CliRunner().invoke(app, [*args, "inspect"])
+    process.terminate.assert_called_once()
+    assert result.exit_code == code, result.output
+
+
+def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):
+    from praisonai_browser.cdp_utils import PageInfo
+
+    targets, socket, decision = chrome
+    targets[:] = [page("b", FINAL), page("a", START)]
+    listed = [PageInfo("a", START, "A", "page"), PageInfo("b", FINAL, "B", "page")]
+    monkeypatch.setattr("praisonai_browser.cdp_utils.get_pages", AsyncMock(return_value=listed))
+    result = CliRunner().invoke(app, launch[0])
+    assert result.exit_code == 0, result.exception
+    decision.assert_awaited_once()
+    assert decision.await_args.args[0]["url"] == FINAL
+    assert socket.tab["id"] == "b"
+    assert all(method != "Page.navigate" for method, _ in socket.calls)
