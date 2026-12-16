@@ -212,6 +212,7 @@
   const confirmAllow = document.getElementById('confirmAllow');
 
   let activeActionId = null;
+  let decisionSent = false;
   let graceTimer = null;
   let armed = false;
 
@@ -498,9 +499,25 @@
     confirmAllow.classList.remove('is-arming');
   }
 
+  function clearConfirm() {
+    disarmAllow();
+    activeActionId = null;
+    decisionSent = false;
+    if (confirmDeny) {
+      confirmDeny.disabled = false;
+    }
+    if (!isConfirmWindow) {
+      showMode(false);
+    }
+  }
+
   function showConfirm(payload) {
     const data = payload && typeof payload === 'object' ? payload : {};
     activeActionId = data.action_id ? String(data.action_id) : null;
+    decisionSent = false;
+    if (confirmDeny) {
+      confirmDeny.disabled = false;
+    }
     confirmApp.textContent = String(data.target_app || t('unknownApp')).slice(0, 48);
     confirmSigil.textContent = String(data.session_sigil || '----').slice(0, 12);
     confirmSummary.textContent = String(data.summary || t('confirmDefault')).slice(0, 200);
@@ -537,7 +554,14 @@
 
   async function emitDecision(decision, reason) {
     const actionId = activeActionId;
+    if (!actionId || decisionSent) {
+      return;
+    }
+    decisionSent = true;
     disarmAllow();
+    if (confirmDeny) {
+      confirmDeny.disabled = true;
+    }
     activeActionId = null;
 
     const approved = decision === 'allow';
@@ -700,12 +724,19 @@
   }
 
   hudStop.addEventListener('click', async () => {
+    let emergencyStopped = false;
+    if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+      try {
+        await window.__TAURI__.core.invoke('computer_emergency_stop', { reason: 'hud_stop' });
+        emergencyStopped = true;
+      } catch (_) {}
+    }
     if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.emit === 'function') {
       try {
         await window.__TAURI__.event.emit('computer-overlay-stop', { reason: 'hud_stop' });
       } catch (_) {}
     }
-    if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+    if (!emergencyStopped && window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
       try {
         await window.__TAURI__.core.invoke('computer_overlay_close');
       } catch (_) {}
@@ -734,17 +765,26 @@
   showMode(isConfirmWindow);
 
   if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
-    window.__TAURI__.event.listen('computer-hud-status', (event) => {
+    const safeListen = (name, cb) => {
+      try {
+        const p = window.__TAURI__.event.listen(name, cb);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) {}
+    };
+    safeListen('computer-hud-status', (event) => {
       updateHud(event.payload);
     });
-    window.__TAURI__.event.listen('computer-hud-state', (event) => {
+    safeListen('computer-hud-state', (event) => {
       updateHud(event.payload);
     });
-    window.__TAURI__.event.listen('computer-overlay-state', (event) => {
+    safeListen('computer-overlay-state', (event) => {
       updateHud(event.payload);
     });
-    window.__TAURI__.event.listen('computer-confirm-show', (event) => {
+    safeListen('computer-confirm-show', (event) => {
       showConfirm(event.payload);
+    });
+    safeListen('computer-confirm-reset', () => {
+      clearConfirm();
     });
   }
 
@@ -759,12 +799,14 @@
     clampGraceMs,
     updateHud,
     showConfirm,
+    clearConfirm,
     pullPendingConfirm,
     pendingReady,
     isArmed: () => armed,
     isPaused: () => hudPaused,
     getTrustState: () => currentTrustState,
     isCountdownPaused: () => countdownPaused,
+    isCountdownRunning: () => countdownInterval !== null,
     getRemainingMs: () => countdownRemainingMs,
     setLocale: (lang) => applyLocale(lang),
     getLocale: () => currentLocale,

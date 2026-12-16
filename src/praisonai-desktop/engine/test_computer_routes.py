@@ -684,7 +684,17 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertEqual(body_get.get("execution_target"), "host")
         self.assertFalse(body_get.get("local_only"))
 
-        # Valid POST updating mode, execution_target, local_only, app_scope, state
+        # Direct state="paused" while idle must return 409 (matching action="pause")
+        st_idle_pause, body_idle_pause, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"state": "paused"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_idle_pause, 409)
+        self.assertFalse(body_idle_pause.get("ok"))
+
+        # Valid POST updating mode, execution_target, local_only, app_scope, state=running
         st_post, body_post, _ = self._call_json(
             "POST",
             "/computer/session",
@@ -694,7 +704,7 @@ class ComputerRoutesTests(unittest.TestCase):
                 "local_only": True,
                 "model_endpoint": "http://127.0.0.1:11434",
                 "app_scope": ["Safari", "Notes"],
-                "state": "paused",
+                "state": "running",
             },
             headers=self._auth_headers(),
         )
@@ -703,7 +713,17 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertEqual(body_post["execution_target"], "docker")
         self.assertTrue(body_post["local_only"])
         self.assertEqual(body_post["app_scope"], ["Safari", "Notes"])
-        self.assertEqual(body_post["state"], "paused")
+        self.assertEqual(body_post["state"], "running")
+
+        # Direct state="paused" while running routes through pause() -> 200
+        st_pause2, body_pause2, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"state": "paused"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_pause2, 200)
+        self.assertEqual(body_pause2["state"], "paused")
 
         # local_only rejects non-loopback model_endpoint
         st_remote, body_remote, _ = self._call_json(
@@ -1471,6 +1491,246 @@ class ComputerRoutesTests(unittest.TestCase):
         listed_ids = [r.get("run_id") for r in body_list.get("runs", [])]
         self.assertIn("run-fresh-now", listed_ids)
         self.assertNotIn("run-aged-10d", listed_ids)
+
+    # --- 16. QA Hardening regressions (bridge-rebind, lock PID, frames, redirects, macOS)
+
+    def test_bridge_rebind_rejects_get_and_control_chars(self):
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = "/tmp/orig.sock"
+        os.environ["PRAISONAI_COMPUTER_TOKEN"] = "orig-token"
+
+        # GET /computer/bridge-rebind must NOT mutate state (removed duplicate do_GET block)
+        st_get, body_get, _ = self._call_json(
+            "GET",
+            "/computer/bridge-rebind",
+            {"socket": "/tmp/hijack.sock", "computer_token": "hijack-tok"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_get, 404)
+        self.assertFalse(body_get.get("ok"))
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_SOCKET"), "/tmp/orig.sock")
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_TOKEN"), "orig-token")
+
+        # POST /computer/bridge-rebind rejects control chars (\r, \n, \x00)
+        for bad_sock, bad_tok in (
+            ("/tmp/evil\nsock", "tok-1"),
+            ("/tmp/evil\rsock", "tok-1"),
+            ("/tmp/evil\x00sock", "tok-1"),
+            ("/tmp/good.sock", "tok\n1"),
+            ("/tmp/good.sock", "tok\x001"),
+        ):
+            st_bad, body_bad, _ = self._call_json(
+                "POST",
+                "/computer/bridge-rebind",
+                {"socket": bad_sock, "computer_token": bad_tok},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertFalse(body_bad.get("ok"))
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_SOCKET"), "/tmp/orig.sock")
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_TOKEN"), "orig-token")
+
+    def test_clear_lock_only_unlinks_own_pid(self):
+        orig_lock = server.LOCK_PATH
+        lock_file = self.tmp_dir / "engine.lock"
+        server.LOCK_PATH = lock_file
+        try:
+            other_pid = os.getpid() + 99999
+            # 1) key=value lockfile belonging to another PID -> must NOT unlink
+            lock_file.write_text(f"format_version=1\npid={other_pid}\nport=9999\n", encoding="utf-8")
+            server.clear_lock()
+            self.assertTrue(lock_file.exists(), "clear_lock must not delete another PID's lockfile")
+
+            # 2) JSON lockfile belonging to another PID -> must NOT unlink
+            lock_file.write_text(json.dumps({"pid": other_pid, "port": 9999}), encoding="utf-8")
+            server.clear_lock()
+            self.assertTrue(lock_file.exists(), "clear_lock must not delete another PID's JSON lockfile")
+
+            # 3) key=value lockfile belonging to current PID -> unlinks cleanly
+            lock_file.write_text(f"format_version=1\npid={os.getpid()}\nport=9999\n", encoding="utf-8")
+            server.clear_lock()
+            self.assertFalse(lock_file.exists(), "clear_lock should remove own PID lockfile")
+
+            # 4) JSON lockfile belonging to current PID -> unlinks cleanly
+            lock_file.write_text(json.dumps({"pid": os.getpid(), "port": 9999}), encoding="utf-8")
+            server.clear_lock()
+            self.assertFalse(lock_file.exists(), "clear_lock should remove own PID JSON lockfile")
+        finally:
+            server.LOCK_PATH = orig_lock
+
+    def test_read_frame_extensionless_fallback_and_symlink_rejection(self):
+        now_ms = int(time.time() * 1000)
+        png_bytes = b"\x89PNG\r\n\x1a\nreal-journal-frame"
+        run_dir = self._seed_run(
+            "run-extless",
+            started_at_ms=now_ms,
+            frames={"frame_0001.png": png_bytes, "notes.txt": b"not-an-image"},
+        )
+        # Extensionless frame_id resolves safely to frame_0001.png
+        st_ok, raw_ok, hdrs_ok = self._call_raw(
+            "GET", "/computer/runs/run-extless/frames/frame_0001", headers=self._auth_headers()
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(raw_ok, png_bytes)
+        self.assertEqual(hdrs_ok.get("content-type"), "image/png")
+
+        # Missing extensionless frame returns 400
+        st_miss, _, _ = self._call_raw(
+            "GET", "/computer/runs/run-extless/frames/frame_9999", headers=self._auth_headers()
+        )
+        self.assertEqual(st_miss, 400)
+
+        # Disallowed extension returns 400
+        st_txt, _, _ = self._call_raw(
+            "GET", "/computer/runs/run-extless/frames/notes.txt", headers=self._auth_headers()
+        )
+        self.assertEqual(st_txt, 400)
+
+        # Symlink inside frames/ is strictly rejected (both explicit and extensionless)
+        outside = self.tmp_dir / "outside.png"
+        outside.write_bytes(b"SECRET-OUTSIDE-PNG")
+        sym_path = run_dir / "frames" / "frame_sym.png"
+        try:
+            sym_path.symlink_to(outside)
+        except OSError:
+            sym_path = None
+        if sym_path is not None:
+            for req_path in (
+                "/computer/runs/run-extless/frames/frame_sym.png",
+                "/computer/runs/run-extless/frames/frame_sym",
+            ):
+                st_sym, raw_sym, _ = self._call_raw("GET", req_path, headers=self._auth_headers())
+                self.assertEqual(st_sym, 400)
+                self.assertNotIn(b"SECRET-OUTSIDE-PNG", raw_sym)
+
+    def test_ollama_loopback_calls_reject_redirects(self):
+        redirect_hits = []
+
+        class _RedirectingOllamaHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                redirect_hits.append(("GET", self.path))
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 0:
+                    self.rfile.read(n)
+                redirect_hits.append(("POST", self.path))
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+
+        redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingOllamaHandler)
+        threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+        try:
+            loopback_url = f"http://127.0.0.1:{redir_srv.server_address[1]}"
+            os.environ["OLLAMA_HOST"] = loopback_url
+
+            # 1) _probe_ollama must not follow 302
+            probe = computer_mod._probe_ollama(timeout=1.0)
+            self.assertNotEqual(probe["ollama_status"], "ready")
+
+            # 2) POST /computer/provider/test (ollama) must not follow 302
+            st_prov, body_prov, _ = self._call_json(
+                "POST",
+                "/computer/provider/test",
+                {"provider": "ollama", "base_url": loopback_url},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_prov, 503)
+            self.assertFalse(body_prov.get("ok"))
+
+            # 3) POST /computer/ollama/pull must not follow 302
+            st_pull, body_pull, _ = self._call_json(
+                "POST",
+                "/computer/ollama/pull",
+                {"model": "qwen3-vl:8b"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_pull, 502)
+            self.assertFalse(body_pull.get("ok"))
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+
+        self.assertGreaterEqual(len(redirect_hits), 3)
+
+    def test_macos_permissions_needs_restart_not_set_when_simply_denied(self):
+        # Denied at launch -> needs_restart must be False
+        with (
+            mock.patch.object(platform, "system", return_value="Darwin"),
+            mock.patch.object(
+                computer_mod,
+                "_probe_macos_tcc_nonprompting",
+                return_value={"screen_recording": False, "accessibility": False},
+            ),
+            mock.patch.object(computer_mod, "_computer_sdk_available", return_value=False),
+        ):
+            st1, body1, _ = self._call_json(
+                "GET", "/computer/permissions", headers=self._auth_headers()
+            )
+        self.assertEqual(st1, 200)
+        self.assertEqual(body1.get("screen_recording"), "denied")
+        self.assertFalse(body1.get("needs_restart"))
+
+        # Granted after being denied at launch -> needs_restart becomes True
+        with (
+            mock.patch.object(platform, "system", return_value="Darwin"),
+            mock.patch.object(
+                computer_mod,
+                "_probe_macos_tcc_nonprompting",
+                return_value={"screen_recording": True, "accessibility": False},
+            ),
+            mock.patch.object(computer_mod, "_computer_sdk_available", return_value=False),
+        ):
+            st2, body2, _ = self._call_json(
+                "GET", "/computer/permissions", headers=self._auth_headers()
+            )
+        self.assertEqual(st2, 200)
+        self.assertEqual(body2.get("screen_recording"), "granted")
+        self.assertTrue(body2.get("needs_restart"))
+
+    def test_relaunch_route_and_delete_runs_symlink_safety(self):
+        # POST /computer/relaunch returns 200 with honest shell-required flag
+        st_rel, body_rel, _ = self._call_json(
+            "POST",
+            "/computer/relaunch",
+            {"reason": "macos_permission_apply"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_rel, 200)
+        self.assertFalse(body_rel.get("ok"))
+        self.assertTrue(body_rel.get("requires_shell_relaunch"))
+
+        # Symlink inside runs_dir must NEVER have its target deleted by DELETE /computer/runs?all=1
+        outside = self.tmp_dir / "outside-target"
+        outside.mkdir(parents=True, exist_ok=True)
+        sentinel = outside / "keep.txt"
+        sentinel.write_text("do-not-delete", encoding="utf-8")
+        sym_run = self.runs_dir / "symlink-run"
+        try:
+            sym_run.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            sym_run = None
+
+        st_del, body_del, _ = self._call_json(
+            "DELETE", "/computer/runs?all=1", headers=self._auth_headers()
+        )
+        self.assertEqual(st_del, 200)
+        self.assertTrue(body_del.get("ok"))
+        self.assertTrue(sentinel.is_file(), "DELETE /computer/runs must never rmtree symlink target")
+
+        # Verify _save_config writes 0o600 permissions on POSIX
+        if os.name == "posix":
+            self._call_json(
+                "POST", "/computer/retention", {"retention": "24h"}, headers=self._auth_headers()
+            )
+            cfg_mode = (server.DATA_DIR / "computer_config.json").stat().st_mode & 0o777
+            self.assertEqual(cfg_mode, 0o600)
 
 
 if __name__ == "__main__":

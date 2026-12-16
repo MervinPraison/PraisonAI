@@ -950,6 +950,119 @@ fn list_x11_displays_linux() -> Result<Vec<DisplayInfo>, CaptureError> {
     }])
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn execute_x11_mouse_drag<FMoveStart, FPress, FMoveEnd, FRelease, FFlush>(
+    move_start: FMoveStart,
+    press: FPress,
+    move_end: FMoveEnd,
+    release: FRelease,
+    flush_on_err: FFlush,
+) -> Result<(), DriverError>
+where
+    FMoveStart: FnOnce() -> Result<(), DriverError>,
+    FPress: FnOnce() -> Result<(), DriverError>,
+    FMoveEnd: FnOnce() -> Result<(), DriverError>,
+    FRelease: FnOnce(bool) -> Result<(), DriverError>,
+    FFlush: FnOnce(),
+{
+    move_start()?;
+    press()?;
+    let move_res = move_end();
+    // Always send BUTTON_RELEASE_EVENT even if moving to the end point failed after press.
+    let release_res = release(move_res.is_ok());
+    if move_res.is_err() || release_res.is_err() {
+        flush_on_err();
+    }
+    move_res?;
+    release_res?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn execute_x11_key_combo<FBind, FPress, FRelease, FClear, FFlush>(
+    temp_keys: &mut TemporaryKeys,
+    mapped_target_kc: Option<u8>,
+    fallback_char: Option<char>,
+    mod_codes: &[u8],
+    bind_temp: FBind,
+    mut press_key: FPress,
+    mut release_key: FRelease,
+    clear_temp: FClear,
+    flush_on_err: FFlush,
+) -> Result<(), DriverError>
+where
+    FBind: FnOnce(u8) -> Result<(), DriverError>,
+    FPress: FnMut(u8) -> Result<(), DriverError>,
+    FRelease: FnMut(u8) -> Result<(), DriverError>,
+    FClear: FnOnce(u8) -> Result<(), DriverError>,
+    FFlush: FnOnce(),
+{
+    // Resolve target keycode and allocate/bind any needed TemporaryKeys keycode BEFORE
+    // pressing modifiers so allocation or keymap errors can never leave modifiers stuck down.
+    let (target_kc, temp_kc) = if let Some(kc) = mapped_target_kc {
+        (kc, None)
+    } else if let Some(ch) = fallback_char {
+        let binding = temp_keys.allocate_vacant_keycode(ch)?;
+        if let Err(err) = bind_temp(binding.keycode) {
+            let _ = temp_keys.release_keycode(binding.keycode);
+            return Err(err);
+        }
+        (binding.keycode, Some(binding.keycode))
+    } else {
+        return Err(DriverError::InvalidInput(
+            "unable to resolve X11 keycode for key combo".to_string(),
+        ));
+    };
+
+    let mut pressed_mods = Vec::with_capacity(mod_codes.len());
+    let mut op_result: Result<(), DriverError> = Ok(());
+    for &kc in mod_codes {
+        if let Err(err) = press_key(kc) {
+            op_result = Err(err);
+            break;
+        }
+        pressed_mods.push(kc);
+    }
+
+    if op_result.is_ok() {
+        match press_key(target_kc) {
+            Ok(()) => {
+                if let Err(err) = release_key(target_kc) {
+                    op_result = Err(err);
+                }
+            }
+            Err(err) => {
+                op_result = Err(err);
+            }
+        }
+    }
+
+    // Always release every pressed modifier in reverse order even after intermediate errors.
+    for kc in pressed_mods.into_iter().rev() {
+        if let Err(err) = release_key(kc) {
+            if op_result.is_ok() {
+                op_result = Err(err);
+            }
+        }
+    }
+
+    // Always restore any temporary keymap binding and release its keycode lease.
+    if let Some(kc) = temp_kc {
+        if let Err(err) = clear_temp(kc) {
+            if op_result.is_ok() {
+                op_result = Err(err);
+            }
+        }
+        let _ = temp_keys.release_keycode(kc);
+    }
+
+    if op_result.is_err() {
+        flush_on_err();
+    }
+    op_result
+}
+
 #[cfg(target_os = "linux")]
 fn dispatch_x11_input_linux(
     action: &InputAction,
@@ -1034,46 +1147,46 @@ fn dispatch_x11_input_linux(
                 displays,
             )?;
             let btn = mouse_button_to_x11(*button);
-            conn.xtest_fake_input(
-                MOTION_NOTIFY_EVENT,
-                0,
-                0,
-                root,
-                sx.round() as i16,
-                sy.round() as i16,
-                0,
-            )
-            .map_err(|e| DriverError::Backend(format!("xtest drag move failed: {e}")))?;
-            conn.xtest_fake_input(
-                BUTTON_PRESS_EVENT,
-                btn,
-                0,
-                root,
-                sx.round() as i16,
-                sy.round() as i16,
-                0,
-            )
-            .map_err(|e| DriverError::Backend(format!("xtest drag press failed: {e}")))?;
-            conn.xtest_fake_input(
-                MOTION_NOTIFY_EVENT,
-                0,
-                0,
-                root,
-                ex.round() as i16,
-                ey.round() as i16,
-                0,
-            )
-            .map_err(|e| DriverError::Backend(format!("xtest drag move end failed: {e}")))?;
-            conn.xtest_fake_input(
-                BUTTON_RELEASE_EVENT,
-                btn,
-                0,
-                root,
-                ex.round() as i16,
-                ey.round() as i16,
-                0,
-            )
-            .map_err(|e| DriverError::Backend(format!("xtest drag release failed: {e}")))?;
+            let start_x = sx.round() as i16;
+            let start_y = sy.round() as i16;
+            let end_x = ex.round() as i16;
+            let end_y = ey.round() as i16;
+            execute_x11_mouse_drag(
+                || {
+                    conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, start_x, start_y, 0)
+                        .map_err(|e| DriverError::Backend(format!("xtest drag move failed: {e}")))?;
+                    Ok(())
+                },
+                || {
+                    conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, 0, root, start_x, start_y, 0)
+                        .map_err(|e| {
+                            DriverError::Backend(format!("xtest drag press failed: {e}"))
+                        })?;
+                    Ok(())
+                },
+                || {
+                    conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, end_x, end_y, 0)
+                        .map_err(|e| {
+                            DriverError::Backend(format!("xtest drag move end failed: {e}"))
+                        })?;
+                    Ok(())
+                },
+                |reached_end| {
+                    let (rel_x, rel_y) = if reached_end {
+                        (end_x, end_y)
+                    } else {
+                        (start_x, start_y)
+                    };
+                    conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn, 0, root, rel_x, rel_y, 0)
+                        .map_err(|e| {
+                            DriverError::Backend(format!("xtest drag release failed: {e}"))
+                        })?;
+                    Ok(())
+                },
+                || {
+                    let _ = conn.flush();
+                },
+            )?;
         }
         InputAction::MouseScroll {
             x,
@@ -1200,39 +1313,61 @@ fn dispatch_x11_input_linux(
                 DriverError::InvalidInput(format!("unknown X11 key name: {key}"))
             })?;
 
-            let mut mod_codes = Vec::new();
+            let mut mod_codes = Vec::with_capacity(modifiers.len());
             for &m in modifiers {
                 let sym = modifier_to_x11_keysym(m);
                 if let Some(idx) = mapping.keysyms.chunks(per_kc).position(|row| row.contains(&sym))
                 {
-                    let kc = min_kc + idx as u8;
-                    mod_codes.push(kc);
-                    let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0);
+                    mod_codes.push(min_kc + idx as u8);
                 }
             }
 
-            if let Some(idx) = mapping
+            let mapped_target_kc = mapping
                 .keysyms
                 .chunks(per_kc)
                 .position(|row| row.contains(&target_sym))
-            {
-                let kc = min_kc + idx as u8;
-                let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0);
-                let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0);
-            } else if let Some(ch) = key.chars().next() {
-                let binding = temp_keys.allocate_vacant_keycode(ch)?;
-                let syms = [target_sym];
-                let _ = xproto::change_keyboard_mapping(&conn, 1, binding.keycode, 1, &syms);
-                let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, binding.keycode, 0, root, 0, 0, 0);
-                let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, binding.keycode, 0, root, 0, 0, 0);
-                let clear_syms = [X11_KEYSYM_NO_SYMBOL];
-                let _ = xproto::change_keyboard_mapping(&conn, 1, binding.keycode, 1, &clear_syms);
-                let _ = temp_keys.release_keycode(binding.keycode);
-            }
+                .map(|idx| min_kc + idx as u8);
+            let fallback_char = key.chars().next();
 
-            for kc in mod_codes.into_iter().rev() {
-                let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0);
-            }
+            execute_x11_key_combo(
+                &mut temp_keys,
+                mapped_target_kc,
+                fallback_char,
+                &mod_codes,
+                |kc| {
+                    let syms = [target_sym];
+                    xproto::change_keyboard_mapping(&conn, 1, kc, 1, &syms).map_err(|e| {
+                        DriverError::Backend(format!("change_keyboard_mapping failed: {e}"))
+                    })?;
+                    conn.flush()
+                        .map_err(|e| DriverError::Backend(format!("x11rb flush failed: {e}")))?;
+                    Ok(())
+                },
+                |kc| {
+                    conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0)
+                        .map_err(|e| DriverError::Backend(format!("xtest key press failed: {e}")))?;
+                    Ok(())
+                },
+                |kc| {
+                    conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0)
+                        .map_err(|e| {
+                            DriverError::Backend(format!("xtest key release failed: {e}"))
+                        })?;
+                    Ok(())
+                },
+                |kc| {
+                    let clear_syms = [X11_KEYSYM_NO_SYMBOL];
+                    xproto::change_keyboard_mapping(&conn, 1, kc, 1, &clear_syms).map_err(|e| {
+                        DriverError::Backend(format!(
+                            "change_keyboard_mapping restore failed: {e}"
+                        ))
+                    })?;
+                    Ok(())
+                },
+                || {
+                    let _ = conn.flush();
+                },
+            )?;
         }
     }
 
@@ -1666,5 +1801,125 @@ mod tests {
             enabled.dispatch(&move_action, &[]),
             Err(DriverError::SecureInputActive)
         );
+    }
+
+    #[test]
+    fn x11_mouse_drag_always_releases_button_when_move_to_end_fails() {
+        let trace = std::cell::RefCell::new(Vec::new());
+        let flushed = std::cell::Cell::new(false);
+        let res = execute_x11_mouse_drag(
+            || {
+                trace.borrow_mut().push("move_start");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("press");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("move_end_err");
+                Err(DriverError::Backend("xtest drag move end failed".to_string()))
+            },
+            |reached_end| {
+                assert!(!reached_end);
+                trace.borrow_mut().push("release");
+                Ok(())
+            },
+            || {
+                flushed.set(true);
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            *trace.borrow(),
+            vec!["move_start", "press", "move_end_err", "release"]
+        );
+        assert!(flushed.get());
+    }
+
+    #[test]
+    fn x11_key_combo_allocates_before_pressing_modifiers_and_always_cleans_up() {
+        // Case 1: Exhausted TemporaryKeys pool -> allocation fails BEFORE any modifier is pressed.
+        let full_keysyms = vec![0x0061, 0x0041, 0xFFE3, 0x0000];
+        let mut exhausted_pool =
+            TemporaryKeys::from_keyboard_mapping(8, 9, 2, &full_keysyms).expect("valid pool");
+        let mut pressed = Vec::new();
+        let err = execute_x11_key_combo(
+            &mut exhausted_pool,
+            None,
+            Some('🚀'),
+            &[9],
+            |_| Ok(()),
+            |kc| {
+                pressed.push(kc);
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, DriverError::Backend(_)));
+        assert!(
+            pressed.is_empty(),
+            "no modifier may be pressed when key allocation fails"
+        );
+
+        // Case 2: Intermediate key press failure AFTER modifiers pressed & temp key mapped ->
+        // all pressed modifiers are released in reverse AND temporary keymap is restored.
+        let keysyms_with_vacant = vec![
+            0xFFE3, 0x0000, // kc 8: Control
+            0xFFE1, 0x0000, // kc 9: Shift
+            0x0000, 0x0000, // kc 10: vacant
+        ];
+        let mut pool =
+            TemporaryKeys::from_keyboard_mapping(8, 10, 2, &keysyms_with_vacant).expect("valid");
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let flushed = std::cell::Cell::new(false);
+        let err = execute_x11_key_combo(
+            &mut pool,
+            None,
+            Some('中'),
+            &[8, 9],
+            |kc| {
+                events.borrow_mut().push(format!("bind:{kc}"));
+                Ok(())
+            },
+            |kc| {
+                events.borrow_mut().push(format!("press:{kc}"));
+                if kc == 10 {
+                    return Err(DriverError::Backend("target press failed".to_string()));
+                }
+                Ok(())
+            },
+            |kc| {
+                events.borrow_mut().push(format!("release:{kc}"));
+                Ok(())
+            },
+            |kc| {
+                events.borrow_mut().push(format!("clear:{kc}"));
+                Ok(())
+            },
+            || {
+                flushed.set(true);
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DriverError::Backend(_)));
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "bind:10",
+                "press:8",
+                "press:9",
+                "press:10",
+                "release:9",
+                "release:8",
+                "clear:10",
+            ]
+        );
+        assert!(flushed.get());
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(pool.vacant_count(), 1);
     }
 }

@@ -284,7 +284,31 @@ _SECRET_ENV_TOKENS = (
 )
 
 _STATE_LOCK = threading.RLock()
+_BRIDGE_ENV_LOCK = threading.RLock()
 _MANAGERS: Dict[str, "ComputerManager"] = {}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable HTTP redirects during provider and loopback probes to prevent redirect SSRF."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _get_bridge_env_pair() -> Tuple[str, str]:
+    """Atomically read (PRAISONAI_COMPUTER_SOCKET, PRAISONAI_COMPUTER_TOKEN)."""
+    try:
+        from praisonai.computer.drivers.bridge import get_bridge_env_pair as _sdk_get
+    except Exception:
+        _sdk_get = None
+    if callable(_sdk_get):
+        sock, tok = _sdk_get()
+        return str(sock or "").strip(), str(tok or "").strip()
+    with _BRIDGE_ENV_LOCK:
+        return (
+            os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip(),
+            os.environ.get("PRAISONAI_COMPUTER_TOKEN", "").strip(),
+        )
 
 
 def _is_loopback_url(raw_url: str) -> bool:
@@ -446,8 +470,9 @@ def _probe_ollama(timeout: float = 0.6, *, local_only: bool = False) -> Dict[str
         }
 
     req = urllib.request.Request(f"{base}/api/tags", method="GET")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=min(float(timeout), 1.0)) as resp:
+        with opener.open(req, timeout=min(float(timeout), 1.0)) as resp:
             if getattr(resp, "status", 200) == 200:
                 raw = resp.read().decode("utf-8", errors="replace")
                 data = json.loads(raw or "{}")
@@ -874,7 +899,7 @@ def _capture_a11y_context(max_nodes: int = 50, pid: Optional[int] = None) -> Dic
     # Try praisonai.computer driver read-only A11y capture when available and configured.
     try:
         # Only query an active bridge socket if configured to avoid prompting OS dialogs.
-        socket_path = os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip()
+        socket_path, computer_token = _get_bridge_env_pair()
         if socket_path and (
             socket_path.startswith("\\\\.\\pipe\\") or os.path.exists(socket_path)
         ):
@@ -891,7 +916,7 @@ def _capture_a11y_context(max_nodes: int = 50, pid: Optional[int] = None) -> Dic
             except Exception:
                 pass
 
-            drv = _create_bridge_driver()
+            drv = _create_bridge_driver(endpoint=socket_path, token=computer_token)
             if drv is None:
                 return {
                     "app_name": "",
@@ -1212,13 +1237,6 @@ def prune_expired_runs(
     return pruned
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Disable HTTP redirects during provider probes to prevent redirect SSRF."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
-
-
 def _is_public_ip_address(raw_ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(raw_ip.strip("[]"))
@@ -1371,13 +1389,14 @@ class _ComputerSessionManager:
         message: str,
         send_stop_reason: Optional[str] = None,
     ) -> bool:
-        socket_path = os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip()
+        socket_path, computer_token = _get_bridge_env_pair()
         if not socket_path:
             self.bridge_notified = False
             return False
         try:
             drv = _create_bridge_driver(
                 endpoint=socket_path,
+                token=computer_token,
                 timeout_s=1.0,
                 session_id=self.session_id or "",
             )
@@ -1611,6 +1630,7 @@ class ComputerManager:
         self._retention = "7d"
         self._session = _default_session_state()
         self._session_mgr = _ComputerSessionManager()
+        self._initial_macos_sr_granted: Optional[bool] = None
         self._load_config()
         self._session_mgr.mode = self._session["mode"]
         self._session["state"] = self._session_mgr.state
@@ -1659,14 +1679,40 @@ class ComputerManager:
             "retention": self._retention,
             "session": self._session,
         }
-        tmp = self._config_path.with_name(f".{self._config_path.name}.{os.getpid()}.tmp")
-        raw = json.dumps(payload, indent=2, sort_keys=True)
-        tmp.write_text(raw, encoding="utf-8")
+        tmp = self._config_path.with_name(
+            f".{self._config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        raw = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp), flags, 0o600)
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self._config_path)
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(raw)
+                fh.flush()
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            os.replace(tmp, self._config_path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     # --- Route implementations -----------------------------------------
 
@@ -1747,7 +1793,19 @@ class ComputerManager:
             ax = tcc["accessibility"]
             screen_recording = "granted" if sr is True else ("denied" if sr is False else "unknown")
             accessibility = "granted" if ax is True else ("denied" if ax is False else "unknown")
-            needs_restart = screen_recording != "granted"
+            with self._lock:
+                if self._initial_macos_sr_granted is None and sr is not None:
+                    self._initial_macos_sr_granted = bool(sr)
+                granted_after_launch = self._initial_macos_sr_granted is False and sr is True
+            report_needs_restart = False
+            if isinstance(report, Mapping):
+                raw_sr_rep = str(report.get("screen_recording") or "").strip().lower()
+                report_needs_restart = bool(
+                    report.get("needs_restart") is True
+                    or report.get("granted_needs_restart") is True
+                    or raw_sr_rep in ("granted_needs_restart", "grantedneedsrestart", "needs_restart")
+                )
+            needs_restart = bool(granted_after_launch or report_needs_restart)
             if screen_recording != "granted":
                 notes.append(
                     "Grant Screen Recording in System Settings -> Privacy & Security -> "
@@ -1966,11 +2024,31 @@ class ComputerManager:
             return 400, None, "", "Invalid run_id."
 
         frames_dir = run_dir / "frames"
-        target = _resolve_child_inside(frames_dir, raw_filename)
+        ok_name, clean_name = _is_safe_segment(raw_filename)
+        if not ok_name:
+            return 400, None, "", "Invalid frame filename."
+
+        target = _resolve_child_inside(frames_dir, clean_name)
         if target is None:
             return 400, None, "", "Invalid frame filename."
 
+        raw_target = frames_dir / clean_name
+        if raw_target.is_symlink():
+            return 400, None, "", "Invalid frame filename."
+
         mime = _FRAME_MIME_TYPES.get(target.suffix.lower())
+        if not mime and not target.suffix and SAFE_ID_RE.fullmatch(clean_name):
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                cand_name = f"{clean_name}{ext}"
+                raw_cand = frames_dir / cand_name
+                if raw_cand.is_symlink():
+                    continue
+                resolved_cand = _resolve_child_inside(frames_dir, cand_name)
+                if resolved_cand is not None and resolved_cand.is_file():
+                    target = resolved_cand
+                    mime = _FRAME_MIME_TYPES[ext]
+                    break
+
         if not mime:
             return 400, None, "", "Unsupported frame file extension."
 
@@ -2010,9 +2088,14 @@ class ComputerManager:
         deleted = 0
         root_real = os.path.realpath(str(root))
         for entry in list(root.iterdir()):
+            if entry.is_symlink():
+                continue
             if not entry.is_dir():
                 continue
-            entry_real = os.path.realpath(str(entry))
+            resolved = _resolve_child_inside(root, entry.name)
+            if resolved is None:
+                continue
+            entry_real = os.path.realpath(str(resolved))
             try:
                 if os.path.commonpath([root_real, entry_real]) != root_real or entry_real == root_real:
                     continue
@@ -2023,19 +2106,26 @@ class ComputerManager:
             if not should_delete:
                 started_ms: Optional[int] = None
                 meta_path = entry / "run.json"
-                if meta_path.is_file():
+                if not meta_path.is_symlink() and meta_path.is_file():
                     try:
                         meta = json.loads(meta_path.read_text(encoding="utf-8"))
                         if isinstance(meta, dict) and meta.get("started_at_ms") is not None:
                             started_ms = int(meta["started_at_ms"])
                     except (OSError, ValueError, TypeError):
                         started_ms = None
-                if started_ms is None:
-                    try:
-                        started_ms = int(entry.stat().st_mtime * 1000)
-                    except OSError:
-                        started_ms = now_ms
-                should_delete = started_ms < cutoff_ms
+                latest_mtime_s = _latest_mtime_no_symlink(entry)
+                mtime_ms: Optional[int] = (
+                    int(latest_mtime_s * 1000) if latest_mtime_s is not None else None
+                )
+                if started_ms is not None and mtime_ms is not None:
+                    effective_ms = min(started_ms, mtime_ms)
+                elif started_ms is not None:
+                    effective_ms = started_ms
+                elif mtime_ms is not None:
+                    effective_ms = mtime_ms
+                else:
+                    effective_ms = now_ms
+                should_delete = effective_ms < cutoff_ms
 
             if should_delete:
                 try:
@@ -2064,8 +2154,8 @@ class ComputerManager:
         }
 
     def get_session(self) -> Dict[str, Any]:
-        live = self._session_mgr.snapshot()
         with self._lock:
+            live = self._session_mgr.snapshot()
             snap = {
                 "mode": self._session["mode"],
                 "app_scope": list(self._session["app_scope"]),
@@ -2108,8 +2198,8 @@ class ComputerManager:
                 }
             action = raw_action.strip().lower()
 
-        live_before = self._session_mgr.snapshot()
         with self._lock:
+            live_before = self._session_mgr.snapshot()
             updated = {
                 "mode": self._session["mode"],
                 "app_scope": list(self._session["app_scope"]),
@@ -2121,137 +2211,134 @@ class ComputerManager:
             }
             retention = self._retention
 
-        if "mode" in payload:
-            raw_mode = payload["mode"]
-            if isinstance(raw_mode, str):
-                norm_mode = raw_mode.strip().lower().replace("_", "-")
-            else:
-                norm_mode = ""
-            if norm_mode not in VALID_MODES:
-                return 400, {
-                    "ok": False,
-                    "error": f"mode must be one of: {', '.join(VALID_MODES)}",
-                }
-            updated["mode"] = norm_mode
-
-        if "app_scope" in payload:
-            raw_scope = payload["app_scope"]
-            if not isinstance(raw_scope, list) or not all(isinstance(x, str) for x in raw_scope):
-                return 400, {"ok": False, "error": "app_scope must be a list of strings."}
-            updated["app_scope"] = [x.strip() for x in raw_scope if x.strip()]
-
-        if "local_only" in payload:
-            if not isinstance(payload["local_only"], bool):
-                return 400, {"ok": False, "error": "local_only must be a boolean."}
-            updated["local_only"] = payload["local_only"]
-
-        if "execution_target" in payload:
-            target = payload["execution_target"]
-            if not isinstance(target, str) or target.strip().lower() not in VALID_EXECUTION_TARGETS:
-                return 400, {
-                    "ok": False,
-                    "error": f"execution_target must be one of: {', '.join(VALID_EXECUTION_TARGETS)}",
-                }
-            updated["execution_target"] = target.strip().lower()
-
-        requested_state: Optional[str] = None
-        if "state" in payload:
-            st = payload["state"]
-            if not isinstance(st, str) or st.strip().lower() not in VALID_STATES:
-                return 400, {
-                    "ok": False,
-                    "error": f"state must be one of: {', '.join(VALID_STATES)}",
-                }
-            requested_state = st.strip().lower()
-
-        if "smart_route_stats" in payload:
-            stats = payload["smart_route_stats"]
-            if not isinstance(stats, Mapping):
-                return 400, {"ok": False, "error": "smart_route_stats must be an object."}
-            for k, v in stats.items():
-                if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            if "mode" in payload:
+                raw_mode = payload["mode"]
+                if isinstance(raw_mode, str):
+                    norm_mode = raw_mode.strip().lower().replace("_", "-")
+                else:
+                    norm_mode = ""
+                if norm_mode not in VALID_MODES:
                     return 400, {
                         "ok": False,
-                        "error": "smart_route_stats values must be non-negative integers.",
+                        "error": f"mode must be one of: {', '.join(VALID_MODES)}",
                     }
-                updated["smart_route_stats"][str(k)] = v
+                updated["mode"] = norm_mode
 
-        if "redaction_count" in payload:
-            rc = payload["redaction_count"]
-            if not isinstance(rc, int) or isinstance(rc, bool) or rc < 0:
-                return 400, {
-                    "ok": False,
-                    "error": "redaction_count must be a non-negative integer.",
-                }
-            updated["redaction_count"] = rc
+            if "app_scope" in payload:
+                raw_scope = payload["app_scope"]
+                if not isinstance(raw_scope, list) or not all(isinstance(x, str) for x in raw_scope):
+                    return 400, {"ok": False, "error": "app_scope must be a list of strings."}
+                updated["app_scope"] = [x.strip() for x in raw_scope if x.strip()]
 
-        # Enforce loopback-only model endpoints whenever local_only is enabled.
-        if updated["local_only"]:
-            for ep_key in ("model_endpoint", "ollama_host", "api_base"):
-                ep_val = payload.get(ep_key)
-                if ep_val is not None:
-                    if not isinstance(ep_val, str) or not _is_loopback_url(ep_val):
+            if "local_only" in payload:
+                if not isinstance(payload["local_only"], bool):
+                    return 400, {"ok": False, "error": "local_only must be a boolean."}
+                updated["local_only"] = payload["local_only"]
+
+            if "execution_target" in payload:
+                target = payload["execution_target"]
+                if not isinstance(target, str) or target.strip().lower() not in VALID_EXECUTION_TARGETS:
+                    return 400, {
+                        "ok": False,
+                        "error": f"execution_target must be one of: {', '.join(VALID_EXECUTION_TARGETS)}",
+                    }
+                updated["execution_target"] = target.strip().lower()
+
+            requested_state: Optional[str] = None
+            if "state" in payload:
+                st = payload["state"]
+                if not isinstance(st, str) or st.strip().lower() not in VALID_STATES:
+                    return 400, {
+                        "ok": False,
+                        "error": f"state must be one of: {', '.join(VALID_STATES)}",
+                    }
+                requested_state = st.strip().lower()
+
+            if "smart_route_stats" in payload:
+                stats = payload["smart_route_stats"]
+                if not isinstance(stats, Mapping):
+                    return 400, {"ok": False, "error": "smart_route_stats must be an object."}
+                for k, v in stats.items():
+                    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
                         return 400, {
                             "ok": False,
-                            "error": (
-                                f"local_only requires {ep_key} to use a loopback host "
-                                "(127.0.0.1, localhost, or ::1)."
-                            ),
+                            "error": "smart_route_stats values must be non-negative integers.",
                         }
+                    updated["smart_route_stats"][str(k)] = v
 
-        # Apply live session lifecycle transitions when requested.
-        lifecycle_res: Optional[Dict[str, Any]] = None
-        if action == "start":
-            lifecycle_res = self._session_mgr.start(
-                mode=updated["mode"],
-                app_scope=updated["app_scope"],
-                local_only=updated["local_only"],
-                execution_target=updated["execution_target"],
-                recording_retention=retention,
-                runs_dir=self.runs_root(),
-            )
-        elif action == "pause":
-            lifecycle_res = self._session_mgr.pause()
-            if not lifecycle_res.get("ok"):
-                return 409, lifecycle_res
-        elif action == "resume":
-            lifecycle_res = self._session_mgr.resume()
-            if not lifecycle_res.get("ok"):
-                return 409, lifecycle_res
-        elif action == "stop":
-            lifecycle_res = self._session_mgr.stop(reason="user")
-        elif requested_state is not None:
-            cur_state = self._session_mgr.snapshot()["state"]
-            if requested_state == "running":
-                if cur_state == "paused":
-                    lifecycle_res = self._session_mgr.resume()
-                elif cur_state != "running":
-                    lifecycle_res = self._session_mgr.start(
-                        mode=updated["mode"],
-                        app_scope=updated["app_scope"],
-                        local_only=updated["local_only"],
-                        execution_target=updated["execution_target"],
-                        recording_retention=retention,
-                        runs_dir=self.runs_root(),
-                    )
-            elif requested_state in ("idle", "stopped"):
-                if cur_state in ("running", "paused"):
-                    lifecycle_res = self._session_mgr.stop(reason="user")
-                else:
-                    with self._session_mgr._lock:
-                        self._session_mgr.state = requested_state
-            elif requested_state == "paused":
-                if cur_state == "running":
+            if "redaction_count" in payload:
+                rc = payload["redaction_count"]
+                if not isinstance(rc, int) or isinstance(rc, bool) or rc < 0:
+                    return 400, {
+                        "ok": False,
+                        "error": "redaction_count must be a non-negative integer.",
+                    }
+                updated["redaction_count"] = rc
+
+            # Enforce loopback-only model endpoints whenever local_only is enabled.
+            if updated["local_only"]:
+                for ep_key in ("model_endpoint", "ollama_host", "api_base"):
+                    ep_val = payload.get(ep_key)
+                    if ep_val is not None:
+                        if not isinstance(ep_val, str) or not _is_loopback_url(ep_val):
+                            return 400, {
+                                "ok": False,
+                                "error": (
+                                    f"local_only requires {ep_key} to use a loopback host "
+                                    "(127.0.0.1, localhost, or ::1)."
+                                ),
+                            }
+
+            # Apply live session lifecycle transitions when requested.
+            lifecycle_res: Optional[Dict[str, Any]] = None
+            if action == "start":
+                lifecycle_res = self._session_mgr.start(
+                    mode=updated["mode"],
+                    app_scope=updated["app_scope"],
+                    local_only=updated["local_only"],
+                    execution_target=updated["execution_target"],
+                    recording_retention=retention,
+                    runs_dir=self.runs_root(),
+                )
+            elif action == "pause":
+                lifecycle_res = self._session_mgr.pause()
+                if not lifecycle_res.get("ok"):
+                    return 409, lifecycle_res
+            elif action == "resume":
+                lifecycle_res = self._session_mgr.resume()
+                if not lifecycle_res.get("ok"):
+                    return 409, lifecycle_res
+            elif action == "stop":
+                lifecycle_res = self._session_mgr.stop(reason="user")
+            elif requested_state is not None:
+                cur_state = self._session_mgr.snapshot()["state"]
+                if requested_state == "running":
+                    if cur_state == "paused":
+                        lifecycle_res = self._session_mgr.resume()
+                    elif cur_state != "running":
+                        lifecycle_res = self._session_mgr.start(
+                            mode=updated["mode"],
+                            app_scope=updated["app_scope"],
+                            local_only=updated["local_only"],
+                            execution_target=updated["execution_target"],
+                            recording_retention=retention,
+                            runs_dir=self.runs_root(),
+                        )
+                elif requested_state in ("idle", "stopped"):
+                    if cur_state in ("running", "paused"):
+                        lifecycle_res = self._session_mgr.stop(reason="user")
+                    else:
+                        with self._session_mgr._lock:
+                            self._session_mgr.state = requested_state
+                elif requested_state == "paused":
                     lifecycle_res = self._session_mgr.pause()
-                else:
-                    with self._session_mgr._lock:
-                        self._session_mgr.state = "paused"
+                    if not lifecycle_res.get("ok"):
+                        return 409, lifecycle_res
 
-        live_after = self._session_mgr.snapshot()
-        updated["state"] = live_after["state"]
-
-        with self._lock:
-            self._session_mgr.mode = updated["mode"]
+            with self._session_mgr._lock:
+                self._session_mgr.mode = updated["mode"]
+            live_after = self._session_mgr.snapshot()
+            updated["state"] = live_after["state"]
             self._session = updated
             self._save_config()
 
@@ -2324,8 +2411,9 @@ class ComputerManager:
 
             t0 = time.perf_counter()
             req = urllib.request.Request(f"{base}/api/tags", method="GET")
+            opener = urllib.request.build_opener(_NoRedirectHandler())
             try:
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                with opener.open(req, timeout=2.0) as resp:
                     latency_ms = int(round((time.perf_counter() - t0) * 1000.0))
                     raw = resp.read().decode("utf-8", errors="replace")
                     data = json.loads(raw or "{}")
@@ -2786,8 +2874,9 @@ class ComputerManager:
             method="POST",
         )
 
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            resp = urllib.request.urlopen(req, timeout=30)
+            resp = opener.open(req, timeout=30)
         except urllib.error.HTTPError as exc:
             status = 503 if exc.code >= 500 else 502
             handler._json(
@@ -3005,6 +3094,16 @@ def dispatch(
             return True
         if clean_route == "/computer/mcp-bridge/verify":
             handler._json(mgr.verify_mcp_bridge())
+            return True
+        if clean_route == "/computer/relaunch":
+            handler._json(
+                {
+                    "ok": False,
+                    "requires_shell_relaunch": True,
+                    "error": "Relaunch must be triggered by the desktop shell.",
+                },
+                200,
+            )
             return True
         handler._json({"ok": False, "error": "No such computer route."}, 404)
         return True

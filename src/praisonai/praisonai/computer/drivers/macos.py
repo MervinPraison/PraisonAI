@@ -608,6 +608,22 @@ class MacOSComputerDriver(BaseComputerDriver):
         data_provider = quartz.CGImageGetDataProvider(img)
         raw_cf = quartz.CGDataProviderCopyData(data_provider)
         raw_bytes = bytes(raw_cf)
+        expected_row = w * 4
+        bpr = 0
+        get_bpr = getattr(quartz, "CGImageGetBytesPerRow", None)
+        if callable(get_bpr):
+            try:
+                bpr = int(get_bpr(img))
+            except (TypeError, ValueError):
+                bpr = 0
+        if w > 0 and h > 0:
+            if bpr > expected_row and len(raw_bytes) >= bpr * h:
+                mv = memoryview(raw_bytes)
+                raw_bytes = b"".join(
+                    mv[r * bpr : r * bpr + expected_row] for r in range(h)
+                )
+            elif len(raw_bytes) > expected_row * h:
+                raw_bytes = raw_bytes[: expected_row * h]
         return FrameEnvelope(
             image_bytes=raw_bytes,
             mime_type="image/x-raw-bgra",

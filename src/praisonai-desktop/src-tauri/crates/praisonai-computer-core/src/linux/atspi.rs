@@ -2,8 +2,10 @@
 //!
 //! Features:
 //! - [`AtSpiNode`] tree representation with bounding boxes, states, and attributes.
-//! - Fail-closed [`scrub_atspi_nodes`] redacting any `ROLE_PASSWORD_TEXT`, `STATE_SENSITIVE`,
-//!   or `PRIVATE` node (and all descendants) before leaving the driver boundary.
+//! - Fail-closed [`scrub_atspi_nodes`] redacting any `ROLE_PASSWORD_TEXT`, `PRIVATE`,
+//!   or explicit password/pin/otp/secret attribute node (and all descendants) before leaving
+//!   the driver boundary (without falsely redacting `ATSPI_STATE_SENSITIVE`, which in
+//!   ATK/GTK/Qt/AT-SPI2 means "widget is enabled / interactive").
 //! - Secret bounding-box extraction ([`extract_secret_bounds`]) so captured frames can
 //!   mask credential fields in pixels.
 //! - Lazy `org.a11y.Status.IsEnabled = true` wake helper on `#[cfg(target_os = "linux")]`
@@ -96,14 +98,16 @@ fn normalize_token(raw: &str) -> String {
         .collect()
 }
 
-/// Fail-closed classifier returning `true` when an [`AtSpiNode`] represents a password,
-/// sensitive, or private surface that must be scrubbed before serialization or transmission.
+/// Fail-closed classifier returning `true` when an [`AtSpiNode`] represents a password
+/// or private surface that must be scrubbed before serialization or transmission.
 ///
 /// Matches:
 /// - `ROLE_PASSWORD_TEXT` / `password text` / `password_text` / numeric `"39"`
-/// - `STATE_SENSITIVE` / `sensitive`
-/// - `PRIVATE` / `STATE_PRIVATE`
-/// - HTML/GTK/ARIA attributes marking password, pin, sensitive, or private inputs
+/// - `PRIVATE` / `STATE_PRIVATE` / `ATSPI_STATE_PRIVATE`
+/// - Explicit HTML/GTK/ARIA attributes marking password, pin, otp, secret, or private inputs
+///
+/// NOTE: `ATSPI_STATE_SENSITIVE` (`STATE_SENSITIVE`) in ATK/GTK/Qt/AT-SPI2 means
+/// *"widget is enabled / interactive"*, NOT confidential, and is intentionally NOT matched.
 pub fn is_secret_atspi_node(node: &AtSpiNode) -> bool {
     let role_norm = normalize_token(&node.role);
     if matches!(
@@ -123,13 +127,7 @@ pub fn is_secret_atspi_node(node: &AtSpiNode) -> bool {
         let state_norm = normalize_token(state);
         if matches!(
             state_norm.as_str(),
-            "state_sensitive"
-                | "atspi_state_sensitive"
-                | "sensitive"
-                | "private"
-                | "state_private"
-                | "atspi_state_private"
-                | "password"
+            "private" | "state_private" | "atspi_state_private" | "password"
         ) {
             return true;
         }
@@ -140,7 +138,7 @@ pub fn is_secret_atspi_node(node: &AtSpiNode) -> bool {
         let val = normalize_token(raw_v);
         if matches!(
             key.as_str(),
-            "private" | "state_private" | "sensitive" | "state_sensitive" | "password"
+            "private" | "state_private" | "password" | "pin" | "otp" | "secret"
         ) && !matches!(val.as_str(), "false" | "0" | "no" | "off")
         {
             return true;
@@ -148,7 +146,7 @@ pub fn is_secret_atspi_node(node: &AtSpiNode) -> bool {
         if matches!(
             key.as_str(),
             "text_input_type" | "purpose" | "html:type" | "type" | "input_purpose"
-        ) && matches!(val.as_str(), "password" | "pin" | "secret" | "private")
+        ) && matches!(val.as_str(), "password" | "pin" | "otp" | "secret" | "private")
         {
             return true;
         }
@@ -159,11 +157,11 @@ pub fn is_secret_atspi_node(node: &AtSpiNode) -> bool {
 
 /// Fail-closed recursive scrubber for a slice of [`AtSpiNode`]s.
 ///
-/// Any node classified as secret (`ROLE_PASSWORD_TEXT`, `STATE_SENSITIVE`, `PRIVATE`, or
-/// password/private attributes) — as well as all of its descendants — has its `name`, `text`,
-/// `value`, and `attributes` redacted so secret contents can never leak into prompts, logs,
-/// or IPC payloads. Structural `id`, `role`, `states`, and `bounds` remain intact so callers
-/// can still mask the corresponding pixel regions.
+/// Any node classified as secret (`ROLE_PASSWORD_TEXT`, `PRIVATE`, or explicit
+/// password/pin/otp/secret attributes) — as well as all of its descendants — has its `name`,
+/// `text`, `value`, and `attributes` redacted so secret contents can never leak into prompts,
+/// logs, or IPC payloads. Structural `id`, `role`, `states`, and `bounds` remain intact so
+/// callers can still mask the corresponding pixel regions.
 pub fn scrub_atspi_nodes(nodes: &[AtSpiNode]) -> Vec<AtSpiNode> {
     nodes
         .iter()
@@ -316,17 +314,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrub_atspi_nodes_redacts_password_sensitive_and_private_fail_closed() {
+    fn scrub_atspi_nodes_redacts_password_and_private_without_false_redacting_state_sensitive() {
         let mut pwd = AtSpiNode::new("n1", "ROLE_PASSWORD_TEXT");
         pwd.name = Some("Vault Passphrase".to_string());
         pwd.text = Some("correct-horse-battery-staple".to_string());
         pwd.value = Some("correct-horse-battery-staple".to_string());
         pwd.bounds = Some(AtSpiRect::new(100, 200, 300, 36));
 
-        let mut sensitive = AtSpiNode::new("n2", "text");
-        sensitive.states = vec!["STATE_SENSITIVE".to_string(), "focused".to_string()];
-        sensitive.text = Some("sk-live-secret-token-999".to_string());
-        sensitive.bounds = Some(AtSpiRect::new(100, 260, 300, 36));
+        // Normal enabled text field carrying ATSPI_STATE_SENSITIVE (means enabled/interactive).
+        let mut enabled_text = AtSpiNode::new("n2", "text");
+        enabled_text.states = vec![
+            "STATE_SENSITIVE".to_string(),
+            "ATSPI_STATE_SENSITIVE".to_string(),
+            "sensitive".to_string(),
+            "focused".to_string(),
+        ];
+        enabled_text.text = Some("search query hello".to_string());
+        enabled_text.bounds = Some(AtSpiRect::new(100, 260, 300, 36));
 
         let mut private_parent = AtSpiNode::new("n3", "panel");
         private_parent.states = vec!["PRIVATE".to_string()];
@@ -338,13 +342,24 @@ mod tests {
         private_child.text = Some("482910".to_string());
         private_parent.children.push(private_child);
 
+        // Normal enabled push button carrying STATE_SENSITIVE must NOT be redacted.
         let mut benign = AtSpiNode::new("n4", "push button");
+        benign.states = vec!["STATE_SENSITIVE".to_string(), "enabled".to_string()];
         benign.name = Some("Sign In".to_string());
         benign.text = Some("Sign In".to_string());
         benign.bounds = Some(AtSpiRect::new(100, 320, 120, 40));
 
-        let scrubbed = scrub_atspi_nodes(&[pwd, sensitive, private_parent, benign]);
-        assert_eq!(scrubbed.len(), 4);
+        // Explicit OTP attribute IS redacted fail-closed.
+        let mut otp_input = AtSpiNode::new("n5", "entry");
+        otp_input
+            .attributes
+            .insert("input_purpose".to_string(), "otp".to_string());
+        otp_input.text = Some("918273".to_string());
+        otp_input.bounds = Some(AtSpiRect::new(100, 380, 160, 36));
+
+        let scrubbed =
+            scrub_atspi_nodes(&[pwd, enabled_text, private_parent, benign, otp_input]);
+        assert_eq!(scrubbed.len(), 5);
 
         // Password field redacted
         assert!(scrubbed[0].redacted);
@@ -356,9 +371,9 @@ mod tests {
         );
         assert_eq!(scrubbed[0].bounds, Some(AtSpiRect::new(100, 200, 300, 36)));
 
-        // STATE_SENSITIVE node redacted
-        assert!(scrubbed[1].redacted);
-        assert_eq!(scrubbed[1].text.as_deref(), Some(ATSPI_REDACTED_PLACEHOLDER));
+        // Normal enabled text field with STATE_SENSITIVE is NOT redacted
+        assert!(!scrubbed[1].redacted);
+        assert_eq!(scrubbed[1].text.as_deref(), Some("search query hello"));
 
         // PRIVATE container AND descendant redacted fail-closed
         assert!(scrubbed[2].redacted);
@@ -373,21 +388,27 @@ mod tests {
             Some(ATSPI_REDACTED_PLACEHOLDER)
         );
 
-        // Benign button untouched
+        // Benign enabled button with STATE_SENSITIVE untouched
         assert!(!scrubbed[3].redacted);
         assert_eq!(scrubbed[3].name.as_deref(), Some("Sign In"));
         assert_eq!(scrubbed[3].text.as_deref(), Some("Sign In"));
+
+        // Explicit OTP attribute redacted
+        assert!(scrubbed[4].redacted);
+        assert_eq!(scrubbed[4].text.as_deref(), Some(ATSPI_REDACTED_PLACEHOLDER));
 
         // Serialized payload must never leak any secret substring
         let json = serde_json::to_string(&scrubbed).expect("serialize scrubbed tree");
         for leaked in [
             "correct-horse-battery-staple",
-            "sk-live-secret-token-999",
             "one-time-recovery-code",
             "482910",
+            "918273",
         ] {
             assert!(!json.contains(leaked), "leaked secret `{leaked}` in output");
         }
+        assert!(json.contains("search query hello"));
+        assert!(json.contains("Sign In"));
     }
 
     #[test]

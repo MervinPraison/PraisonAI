@@ -153,6 +153,9 @@ impl BridgeServer {
 
         tokio::spawn(async move {
             let mut shutdown_rx = shared.shutdown_rx.clone();
+            if *shutdown_rx.borrow_and_update() {
+                return;
+            }
             // SAFETY: `geteuid` has no preconditions and always succeeds on POSIX.
             let expected_uid = unsafe { libc::geteuid() };
 
@@ -220,6 +223,9 @@ impl BridgeServer {
 
         tokio::spawn(async move {
             let mut shutdown_rx = shared.shutdown_rx.clone();
+            if *shutdown_rx.borrow_and_update() {
+                return;
+            }
             loop {
                 let connect_res = tokio::select! {
                     biased;
@@ -236,10 +242,26 @@ impl BridgeServer {
                 }
 
                 // Immediately create the next listening instance with `first = false`.
-                let next_server = match windows_pipe::create_pipe_instance(&pipe_name, &sddl, false)
-                {
-                    Ok(s) => s,
-                    Err(_) => break,
+                let next_server = loop {
+                    match windows_pipe::create_pipe_instance(&pipe_name, &sddl, false) {
+                        Ok(s) => break Some(s),
+                        Err(err) => {
+                            eprintln!(
+                                "[praisonai] transient Windows named pipe create_pipe_instance error: {err}"
+                            );
+                            if *shutdown_rx.borrow() {
+                                break None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if *shutdown_rx.borrow() {
+                                break None;
+                            }
+                            continue;
+                        }
+                    }
+                };
+                let Some(next_server) = next_server else {
+                    break;
                 };
                 let connected = std::mem::replace(&mut server, next_server);
 
@@ -374,6 +396,9 @@ where
     let mut writer_server_shutdown = state.shutdown_rx.clone();
 
     let writer_task = tokio::spawn(async move {
+        if *conn_stop_rx.borrow_and_update() || *writer_server_shutdown.borrow_and_update() {
+            return;
+        }
         loop {
             tokio::select! {
                 biased;
@@ -410,92 +435,96 @@ where
 
     // 3. Reader loop: inline `stop` fast-path + off-loop RPC dispatch + media cap enforcement.
     let mut reader_shutdown = state.shutdown_rx.clone();
-    loop {
-        let frame = tokio::select! {
-            biased;
-            _ = reader_shutdown.changed() => break,
-            res = read_wire_frame(&mut reader) => match res {
-                Ok(f) => f,
-                Err(_) => break,
-            },
-        };
+    if !*reader_shutdown.borrow_and_update() {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = reader_shutdown.changed() => break,
+                res = read_wire_frame(&mut reader) => match res {
+                    Ok(f) => f,
+                    Err(_) => break,
+                },
+            };
 
-        match frame.channel {
-            WireChannel::Rpc => {
-                let Ok(text) = std::str::from_utf8(&frame.body) else {
-                    send_error_nonblocking(&ctrl_tx, None, -32700, "invalid utf-8");
-                    continue;
-                };
-                let req = match JsonRpcRequest::decode_ndjson(text) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        send_error_nonblocking(&ctrl_tx, None, -32700, "parse error");
+            match frame.channel {
+                WireChannel::Rpc => {
+                    let Ok(text) = std::str::from_utf8(&frame.body) else {
+                        send_error_nonblocking(&ctrl_tx, None, -32700, "invalid utf-8");
                         continue;
-                    }
-                };
-
-                if req.is_stop() {
-                    // Inline fast-path (< 100 us): never waits on heavy RPC workers.
-                    let session_id = req
-                        .params
-                        .get("session_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let reason = req
-                        .params
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("user");
-                    state.handler.on_stop(session_id, reason);
-                    if req.id.is_some() {
-                        let resp =
-                            JsonRpcResponse::ok(req.id, serde_json::json!({ "stopped": true }));
-                        if let Ok(wire) = WireFrame::rpc_response(&resp) {
-                            let _ = ctrl_tx.try_send(wire);
+                    };
+                    let req = match JsonRpcRequest::decode_ndjson(text) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            send_error_nonblocking(&ctrl_tx, None, -32700, "parse error");
+                            continue;
                         }
-                    }
-                } else {
-                    let handler = Arc::clone(&state.handler);
-                    let tx = ctrl_tx.clone();
-                    let has_id = req.id.is_some();
-                    tokio::task::spawn_blocking(move || {
-                        let resp = handler.on_rpc(req);
-                        if has_id || resp.error.is_some() {
+                    };
+
+                    if req.is_stop() {
+                        // Inline fast-path (< 100 us): never waits on heavy RPC workers.
+                        let session_id = req
+                            .params
+                            .get("session_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let reason = req
+                            .params
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("user");
+                        state.handler.on_stop(session_id, reason);
+                        if req.id.is_some() {
+                            let resp = JsonRpcResponse::ok(
+                                req.id,
+                                serde_json::json!({ "stopped": true }),
+                            );
                             if let Ok(wire) = WireFrame::rpc_response(&resp) {
-                                let _ = tx.try_send(wire);
+                                let _ = ctrl_tx.try_send(wire);
                             }
                         }
-                    });
+                    } else {
+                        let handler = Arc::clone(&state.handler);
+                        let tx = ctrl_tx.clone();
+                        let has_id = req.id.is_some();
+                        tokio::task::spawn_blocking(move || {
+                            let resp = handler.on_rpc(req);
+                            if has_id || resp.error.is_some() {
+                                if let Ok(wire) = WireFrame::rpc_response(&resp) {
+                                    let _ = tx.try_send(wire);
+                                }
+                            }
+                        });
+                    }
                 }
-            }
-            WireChannel::Media => match MediaFrame::decode(&frame.body) {
-                Ok(media) => {
-                    if media.kind == MediaFrameKind::Jpeg
-                        && frame.body.len() > MAX_VIDEO_FRAME_BYTES
-                    {
+                WireChannel::Media => match MediaFrame::decode(&frame.body) {
+                    Ok(media) => {
+                        if media.kind == MediaFrameKind::Jpeg
+                            && frame.body.len() > MAX_VIDEO_FRAME_BYTES
+                        {
+                            send_error_nonblocking(
+                                &ctrl_tx,
+                                None,
+                                -32002,
+                                format!(
+                                    "video frame oversized: {} exceeds {} byte cap",
+                                    frame.body.len(),
+                                    MAX_VIDEO_FRAME_BYTES
+                                ),
+                            );
+                            continue;
+                        }
+                        state.handler.on_media(media);
+                    }
+                    Err(err) => {
                         send_error_nonblocking(
                             &ctrl_tx,
                             None,
                             -32002,
-                            format!(
-                                "video frame oversized: {} exceeds {} byte cap",
-                                frame.body.len(),
-                                MAX_VIDEO_FRAME_BYTES
-                            ),
+                            format!("invalid media frame: {err}"),
                         );
-                        continue;
                     }
-                    state.handler.on_media(media);
-                }
-                Err(err) => {
-                    send_error_nonblocking(
-                        &ctrl_tx,
-                        None,
-                        -32002,
-                        format!("invalid media frame: {err}"),
-                    );
-                }
-            },
+                },
+            }
         }
     }
 
@@ -945,8 +974,22 @@ mod tests {
         // Give the writer task a tick to subscribe to the watch channel and register outbound tx.
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // Stall the reader completely while flooding 500 video frames (32 KiB each = 16 MiB)
-        // plus high-priority control stop + medium-priority audio.
+        // Saturate the Unix socket kernel buffer while the reader is stalled so the
+        // writer task is genuinely backpressured when we queue video, audio, and stop.
+        for pad_seq in 1000u32..1024 {
+            handle
+                .send_audio(MediaFrame {
+                    kind: MediaFrameKind::Pcm24kOut,
+                    timestamp: 0.0,
+                    seq: pad_seq,
+                    payload: vec![0x55; 64 * 1024],
+                })
+                .expect("queue backpressure padding frame");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // While stalled under backpressure, flood 500 video frames (32 KiB each = 16 MiB)
+        // plus medium-priority audio seq 77 and high-priority control stop.
         let t0 = Instant::now();
         for seq in 0u32..500 {
             handle.publish_video(MediaFrame {
@@ -963,7 +1006,8 @@ mod tests {
             publish_elapsed
         );
 
-        // Queue control + audio after the burst; `biased;` ensures control preempts video.
+        // Queue audio then control stop while stalled; `biased;` must deliver
+        // `stop` strictly before `audio` seq 77 and strictly before latest video seq 499.
         handle
             .send_audio(MediaFrame {
                 kind: MediaFrameKind::Pcm24kOut,
@@ -976,40 +1020,66 @@ mod tests {
             .send_notification(JsonRpcRequest::stop("sess-bp", "preempt"))
             .expect("send control notification");
 
-        // Now drain client until we see control stop, audio seq 77, and latest video seq 499.
-        let mut saw_stop = false;
-        let mut saw_audio = false;
+        // Now drain client until we see control stop, audio seq 77, and latest video seq 499,
+        // recording exact arrival indices to verify strict priority ordering.
+        let mut frame_idx: usize = 0;
+        let mut stop_idx: Option<usize> = None;
+        let mut audio_idx: Option<usize> = None;
+        let mut latest_video_idx: Option<usize> = None;
         let mut video_seqs = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
 
-        while Instant::now() < deadline && !(saw_stop && saw_audio && video_seqs.last() == Some(&499))
+        while Instant::now() < deadline
+            && !(stop_idx.is_some() && audio_idx.is_some() && latest_video_idx.is_some())
         {
             let frame = tokio::time::timeout(Duration::from_secs(1), read_wire_frame(&mut client))
                 .await
                 .expect("timed out draining frames")
                 .expect("read frame");
+            let idx = frame_idx;
+            frame_idx += 1;
             match frame.channel {
                 WireChannel::Rpc => {
                     let req =
                         JsonRpcRequest::decode_ndjson(std::str::from_utf8(&frame.body).unwrap())
                             .unwrap();
-                    if req.is_stop() {
-                        saw_stop = true;
+                    if req.is_stop() && stop_idx.is_none() {
+                        stop_idx = Some(idx);
                     }
                 }
                 WireChannel::Media => {
                     let m = MediaFrame::decode(&frame.body).unwrap();
                     match m.kind {
-                        MediaFrameKind::Pcm24kOut if m.seq == 77 => saw_audio = true,
-                        MediaFrameKind::Jpeg => video_seqs.push(m.seq),
+                        MediaFrameKind::Pcm24kOut if m.seq == 77 && audio_idx.is_none() => {
+                            audio_idx = Some(idx);
+                        }
+                        MediaFrameKind::Jpeg => {
+                            if m.seq == 499 && latest_video_idx.is_none() {
+                                latest_video_idx = Some(idx);
+                            }
+                            video_seqs.push(m.seq);
+                        }
                         _ => {}
                     }
                 }
             }
         }
 
-        assert!(saw_stop, "expected control stop notification");
-        assert!(saw_audio, "expected audio frame");
+        let stop_pos = stop_idx.expect("expected control stop notification");
+        let audio_pos = audio_idx.expect("expected audio frame seq 77");
+        let video_pos = latest_video_idx.expect("expected latest video frame seq 499");
+        assert!(
+            stop_pos < audio_pos,
+            "control stop (idx {stop_pos}) must arrive strictly before audio seq 77 (idx {audio_pos})"
+        );
+        assert!(
+            stop_pos < video_pos,
+            "control stop (idx {stop_pos}) must arrive strictly before latest video seq 499 (idx {video_pos})"
+        );
+        assert!(
+            audio_pos < video_pos,
+            "audio seq 77 (idx {audio_pos}) must arrive strictly before latest video seq 499 (idx {video_pos})"
+        );
         assert_eq!(
             video_seqs.last(),
             Some(&499),

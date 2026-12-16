@@ -30,8 +30,8 @@ use tauri::{
 use tokio::sync::oneshot;
 
 use crate::computer::panel_macos::{
-    configure_macos_overlay_panel, macos_notch_top_inset_for_app, start_macos_escape_monitor,
-    MacosEscapeMonitorGuard,
+    configure_macos_overlay_panel, macos_notch_top_inset_for_app,
+    start_macos_escape_monitor_for_app, MacosEscapeMonitorGuard,
 };
 use crate::computer::panel_win32::{
     configure_win32_overlay_window, start_win32_escape_poller, Win32EscapePollerGuard,
@@ -55,6 +55,27 @@ pub const MIN_CONFIRM_GRACE_MS: u64 = 300;
 /// Format the window label for a per-display overlay canvas (`computer-canvas-{idx}`).
 pub fn canvas_label_for_index(idx: usize) -> String {
     format!("{CANVAS_LABEL_PREFIX}{idx}")
+}
+
+/// Percent-encode a query parameter value according to RFC 3986 unreserved characters.
+fn url_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Build the URL-safe `overlay-canvas.html?display_id=...` path for a monitor.
+pub fn canvas_url_for_display_id(display_id: &str) -> String {
+    format!(
+        "overlay-canvas.html?display_id={}",
+        url_encode_query_component(display_id)
+    )
 }
 
 /// Logical-coordinate rectangle in virtual desktop space.
@@ -129,6 +150,13 @@ struct ActiveEscapeMonitor {
     _win32: Win32EscapePollerGuard,
 }
 
+/// Atomically bundled active confirmation payload, oneshot waiter, and passive Escape monitor.
+struct ActiveConfirm {
+    payload: ConfirmPillPayload,
+    waiter: oneshot::Sender<ConfirmDecision>,
+    escape_monitor: Option<ActiveEscapeMonitor>,
+}
+
 /// Snapshot of the HUD/overlay visual trust state and status message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudTrustState {
@@ -196,9 +224,7 @@ pub struct OverlayState {
     pub hud_rect: Mutex<Option<LogicalRect>>,
     pub primary_work_area: Mutex<Option<LogicalRect>>,
     pub primary_bounds: Mutex<Option<LogicalRect>>,
-    pub pending_confirm: Mutex<Option<ConfirmPillPayload>>,
-    pub confirm_waiter: Mutex<Option<oneshot::Sender<ConfirmDecision>>>,
-    escape_monitor: Mutex<Option<ActiveEscapeMonitor>>,
+    active_confirm: Mutex<Option<ActiveConfirm>>,
     pub capture_excluded: AtomicBool,
     pub hud_state: Mutex<HudTrustState>,
     pub last_active_hud_state: Mutex<String>,
@@ -215,9 +241,7 @@ impl Default for OverlayState {
             hud_rect: Mutex::new(None),
             primary_work_area: Mutex::new(None),
             primary_bounds: Mutex::new(None),
-            pending_confirm: Mutex::new(None),
-            confirm_waiter: Mutex::new(None),
-            escape_monitor: Mutex::new(None),
+            active_confirm: Mutex::new(None),
             capture_excluded: AtomicBool::new(false),
             hud_state: Mutex::new(HudTrustState::default()),
             last_active_hud_state: Mutex::new("guide".into()),
@@ -401,65 +425,84 @@ impl OverlayState {
 
     /// Snapshot the currently pending `ConfirmPillPayload` for pull-on-mount hydration.
     pub fn pending_confirm(&self) -> Option<ConfirmPillPayload> {
-        self.pending_confirm
+        self.active_confirm
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|c| c.payload.clone())
     }
 
     /// Stop and drop any active ConfirmPill-scoped Escape monitor immediately.
     pub fn stop_escape_monitor(&self) {
-        let _old = self
-            .escape_monitor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let old = {
+            let mut guard = self
+                .active_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().and_then(|c| c.escape_monitor.take())
+        };
+        drop(old);
     }
 
-    /// Install a new pending confirm payload + oneshot waiter, superseding any prior waiter.
+    /// Attach a freshly started passive Escape monitor only if `expected_action_id` is still active.
+    /// Any superseded or unattached monitor is dropped strictly outside the mutex.
+    fn attach_escape_monitor(&self, expected_action_id: &str, monitor: ActiveEscapeMonitor) {
+        let to_drop = {
+            let mut guard = self
+                .active_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(active) if active.payload.effective_id() == expected_action_id => {
+                    active.escape_monitor.replace(monitor)
+                }
+                _ => Some(monitor),
+            }
+        };
+        drop(to_drop);
+    }
+
+    /// Install a new pending confirm payload + oneshot waiter atomically under one lock,
+    /// superseding any prior waiter and dropping/sending outside the lock.
     pub fn begin_confirm_waiter(
         &self,
         payload: ConfirmPillPayload,
     ) -> oneshot::Receiver<ConfirmDecision> {
         let normalized = payload.normalized();
-
-        // Supersede any prior pending waiter cleanly so no caller hangs forever.
-        self.stop_escape_monitor();
-        if let Some(prev_tx) = self
-            .confirm_waiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let prev_id = self
-                .pending_confirm
+        let (tx, rx) = oneshot::channel();
+        let prev = {
+            let mut guard = self
+                .active_confirm
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|p| p.effective_id().to_string())
-                .unwrap_or_default();
-            let _ = prev_tx.send(ConfirmDecision {
-                action_id: prev_id,
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = guard.replace(ActiveConfirm {
+                payload: normalized,
+                waiter: tx,
+                escape_monitor: None,
+            });
+            self.set_confirm_pill_active(true);
+            prev
+        };
+
+        if let Some(ActiveConfirm {
+            payload: old_payload,
+            waiter: old_tx,
+            escape_monitor: old_monitor,
+        }) = prev
+        {
+            drop(old_monitor);
+            let _ = old_tx.send(ConfirmDecision {
+                action_id: old_payload.effective_id().to_string(),
                 approved: false,
                 reason: "superseded".into(),
             });
         }
 
-        let (tx, rx) = oneshot::channel();
-        *self
-            .pending_confirm
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(normalized);
-        *self
-            .confirm_waiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
-        self.set_confirm_pill_active(true);
         rx
     }
 
-    /// Validate `action_id` against the pending confirmation, clear state, stop Escape
-    /// monitoring, and resolve the oneshot waiter.
+    /// Validate `action_id` against the pending confirmation, clear state atomically,
+    /// stop Escape monitoring, and resolve the oneshot waiter strictly outside the lock.
     pub fn resolve_confirm_waiter(
         &self,
         action_id: &str,
@@ -471,103 +514,105 @@ impl OverlayState {
             return Err("action_id must not be empty".into());
         }
 
-        let mut pending_guard = self
-            .pending_confirm
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(current) = pending_guard.as_ref() else {
-            return Err("no pending confirmation".into());
+        let taken = {
+            let mut guard = self
+                .active_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(current) = guard.as_ref() else {
+                return Err("no pending confirmation".into());
+            };
+            if current.payload.effective_id() != trimmed {
+                return Err(format!(
+                    "action_id mismatch: expected '{}', got '{trimmed}'",
+                    current.payload.effective_id()
+                ));
+            }
+            self.set_confirm_pill_active(false);
+            guard.take().expect("verified Some above")
         };
-        if current.effective_id() != trimmed {
-            return Err(format!(
-                "action_id mismatch: expected '{}', got '{trimmed}'",
-                current.effective_id()
-            ));
-        }
 
-        let resolved_id = current.effective_id().to_string();
-        *pending_guard = None;
-        drop(pending_guard);
-
-        self.set_confirm_pill_active(false);
-        self.stop_escape_monitor();
+        let ActiveConfirm {
+            payload,
+            waiter,
+            escape_monitor,
+        } = taken;
+        drop(escape_monitor);
 
         let decision = ConfirmDecision {
-            action_id: resolved_id,
+            action_id: payload.effective_id().to_string(),
             approved,
             reason: reason
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or_else(|| if approved { "approved" } else { "denied" }.into()),
         };
 
-        if let Some(tx) = self
-            .confirm_waiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = tx.send(decision.clone());
-        }
-
+        let _ = waiter.send(decision.clone());
         Ok(decision)
     }
 
-    /// Unconditionally cancel any active confirmation (e.g. timeout, close, stop).
     /// Cancel the active `ConfirmPill` waiter ONLY if its `action_id` matches `expected_action_id`.
-    /// Prevents a timed-out request from cancelling or hiding a newer overlapping confirmation.
+    /// Atomic under a single lock so a timed-out request can never cancel or hide a newer confirmation.
     pub fn cancel_confirm_waiter_if_matches(
         &self,
         expected_action_id: &str,
         reason: &str,
     ) -> Option<ConfirmDecision> {
-        let matches = {
-            let guard = self
-                .pending_confirm
+        let taken = {
+            let mut guard = self
+                .active_confirm
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard
+            if guard
                 .as_ref()
-                .is_some_and(|p| p.effective_id() == expected_action_id)
+                .is_none_or(|c| c.payload.effective_id() != expected_action_id)
+            {
+                return None;
+            }
+            self.set_confirm_pill_active(false);
+            guard.take()?
         };
-        if !matches {
-            return None;
-        }
-        self.cancel_confirm_waiter(reason)
-    }
 
-    pub fn cancel_confirm_waiter(&self, reason: &str) -> Option<ConfirmDecision> {
-        let pending = self
-            .pending_confirm
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-
-        self.set_confirm_pill_active(false);
-        self.stop_escape_monitor();
-
-        let tx = self
-            .confirm_waiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-
-        let action_id = pending
-            .as_ref()
-            .map(|p| p.effective_id().to_string())
-            .unwrap_or_default();
-
-        if pending.is_none() && tx.is_none() {
-            return None;
-        }
+        let ActiveConfirm {
+            payload,
+            waiter,
+            escape_monitor,
+        } = taken;
+        drop(escape_monitor);
 
         let decision = ConfirmDecision {
-            action_id,
+            action_id: payload.effective_id().to_string(),
             approved: false,
             reason: reason.to_string(),
         };
-        if let Some(sender) = tx {
-            let _ = sender.send(decision.clone());
-        }
+        let _ = waiter.send(decision.clone());
+        Some(decision)
+    }
+
+    /// Unconditionally cancel any active confirmation (e.g. timeout, close, stop).
+    pub fn cancel_confirm_waiter(&self, reason: &str) -> Option<ConfirmDecision> {
+        let taken = {
+            let mut guard = self
+                .active_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.set_confirm_pill_active(false);
+            guard.take()
+        };
+
+        let ActiveConfirm {
+            payload,
+            waiter,
+            escape_monitor,
+        } = taken?;
+        drop(escape_monitor);
+
+        let decision = ConfirmDecision {
+            action_id: payload.effective_id().to_string(),
+            approved: false,
+            reason: reason.to_string(),
+        };
+        let _ = waiter.send(decision.clone());
         Some(decision)
     }
 }
@@ -1024,10 +1069,11 @@ pub fn open_overlay<R: Runtime>(
             }
 
             if app.get_webview_window(&label).is_none() {
+                let canvas_url = canvas_url_for_display_id(&mon_rect.display_id);
                 let canvas = WebviewWindowBuilder::new(
                     app,
                     &label,
-                    WebviewUrl::App("overlay-canvas.html".into()),
+                    WebviewUrl::App(canvas_url.into()),
                 )
                 .title("PraisonAI Computer Canvas")
                 .transparent(true)
@@ -1058,6 +1104,11 @@ pub fn open_overlay<R: Runtime>(
                 let _ = canvas.set_content_protected(true);
                 apply_native_panel_config(&canvas, state, false);
             }
+            let _ = app.emit_to(
+                &label,
+                "computer-canvas-init",
+                serde_json::json!({ "display_id": mon_rect.display_id }),
+            );
         }
     }
 
@@ -1325,12 +1376,15 @@ pub fn show_confirm_pill<R: Runtime>(
             HUD_LABEL,
             "computer-hud-status",
             serde_json::json!({
-                "mode": "active",
+                "trust_state": "confirm",
+                "state": "confirm",
+                "confirm_elsewhere_display": display_num,
                 "status": format!("Confirm on Display {display_num}"),
             }),
         );
     }
 
+    let expected_action_id = normalized.effective_id().to_string();
     let rx = state.begin_confirm_waiter(normalized.clone());
 
     if let Some(existing) = app.get_webview_window(CONFIRM_LABEL) {
@@ -1364,17 +1418,20 @@ pub fn show_confirm_pill<R: Runtime>(
     }
 
     // Start ConfirmPill-scoped passive Escape monitor (active ONLY while confirm_pill_active).
-    let macos_guard =
-        start_macos_escape_monitor(Arc::clone(&state.confirm_pill_active), Arc::clone(&on_escape));
+    let macos_guard = start_macos_escape_monitor_for_app(
+        app,
+        Arc::clone(&state.confirm_pill_active),
+        Arc::clone(&on_escape),
+    );
     let win32_guard =
         start_win32_escape_poller(Arc::clone(&state.confirm_pill_active), on_escape);
-    *state
-        .escape_monitor
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(ActiveEscapeMonitor {
-        _macos: macos_guard,
-        _win32: win32_guard,
-    });
+    state.attach_escape_monitor(
+        &expected_action_id,
+        ActiveEscapeMonitor {
+            _macos: macos_guard,
+            _win32: win32_guard,
+        },
+    );
 
     // Push event for warm-mounted windows; cold-mounted windows pull via `computer_confirm_pending`.
     let _ = app.emit_to(CONFIRM_LABEL, "computer-confirm-show", &normalized);
@@ -1397,6 +1454,56 @@ pub fn pending_confirm(state: &OverlayState) -> Option<ConfirmPillPayload> {
     state.pending_confirm()
 }
 
+/// Notify `CONFIRM_LABEL` to clear its countdown interval immediately before hiding,
+/// and clear any `"Confirm on Display N"` chip on `HUD_LABEL`.
+fn emit_confirm_reset_and_clear_hud_chip<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+    reason: &str,
+) {
+    let _ = app.emit_to(
+        CONFIRM_LABEL,
+        "computer-confirm-reset",
+        serde_json::json!({ "reason": reason }),
+    );
+    let hud = state.hud_state();
+    let mut hud_payload = serde_json::Map::new();
+    hud_payload.insert("state".into(), serde_json::Value::String(hud.state.clone()));
+    hud_payload.insert(
+        "trust_state".into(),
+        serde_json::Value::String(hud.state.clone()),
+    );
+    hud_payload.insert("mode".into(), serde_json::Value::String(hud.state.clone()));
+    hud_payload.insert(
+        "message".into(),
+        serde_json::Value::String(hud.message.clone()),
+    );
+    hud_payload.insert(
+        "status".into(),
+        serde_json::Value::String(hud.message.clone()),
+    );
+    hud_payload.insert("paused".into(), serde_json::Value::Bool(hud.state == "paused"));
+    hud_payload.insert(
+        "privacy_masked".into(),
+        serde_json::Value::Bool(hud.privacy_masked),
+    );
+    if let Some(ref sigil) = hud.session_sigil {
+        hud_payload.insert(
+            "session_sigil".into(),
+            serde_json::Value::String(sigil.clone()),
+        );
+    }
+    hud_payload.insert(
+        "confirm_elsewhere_display".into(),
+        serde_json::Value::Null,
+    );
+    let _ = app.emit_to(
+        HUD_LABEL,
+        "computer-hud-status",
+        serde_json::Value::Object(hud_payload),
+    );
+}
+
 /// Resolve the active `ConfirmPill` waiter, stop passive Escape monitoring, hide
 /// `CONFIRM_LABEL`, and emit `computer-confirm-decision` to `main`.
 pub fn respond_confirm<R: Runtime>(
@@ -1407,6 +1514,7 @@ pub fn respond_confirm<R: Runtime>(
     reason: Option<String>,
 ) -> Result<ConfirmDecision, String> {
     let decision = state.resolve_confirm_waiter(action_id, approved, reason)?;
+    emit_confirm_reset_and_clear_hud_chip(app, state, &decision.reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
         let _ = win.hide();
     }
@@ -1422,6 +1530,7 @@ pub fn cancel_pending_confirm_if_matches<R: Runtime>(
     reason: &str,
 ) -> Option<ConfirmDecision> {
     let decision = state.cancel_confirm_waiter_if_matches(expected_action_id, reason)?;
+    emit_confirm_reset_and_clear_hud_chip(app, state, &decision.reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
         let _ = win.hide();
     }
@@ -1436,6 +1545,11 @@ pub fn cancel_pending_confirm<R: Runtime>(
     reason: &str,
 ) -> Option<ConfirmDecision> {
     let decision = state.cancel_confirm_waiter(reason);
+    let reset_reason = decision
+        .as_ref()
+        .map(|d| d.reason.as_str())
+        .unwrap_or(reason);
+    emit_confirm_reset_and_clear_hud_chip(app, state, reset_reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
         let _ = win.hide();
     }
@@ -1445,10 +1559,10 @@ pub fn cancel_pending_confirm<R: Runtime>(
     decision
 }
 
-/// Close ALL dynamically spawned computer overlay windows (`computer-*`) and clear state.
-pub fn close_overlay<R: Runtime>(
+fn close_overlay_with_final_state<R: Runtime>(
     app: &AppHandle<R>,
     state: &OverlayState,
+    final_hud_state: &str,
 ) -> Result<OverlayStatus, String> {
     let _ = state.cancel_confirm_waiter("overlay_closed");
 
@@ -1482,7 +1596,10 @@ pub fn close_overlay<R: Runtime>(
 
     state.set_confirm_pill_active(false);
     state.set_active(false);
-    *state.hud_state.lock().unwrap_or_else(|e| e.into_inner()) = HudTrustState::default();
+    *state.hud_state.lock().unwrap_or_else(|e| e.into_inner()) = HudTrustState {
+        state: normalize_hud_trust_state(final_hud_state),
+        ..HudTrustState::default()
+    };
     *state
         .last_active_hud_state
         .lock()
@@ -1496,6 +1613,29 @@ pub fn close_overlay<R: Runtime>(
         canvas_count: 0,
         generation_id: state.current_generation_id(),
     })
+}
+
+/// Close ALL dynamically spawned computer overlay windows (`computer-*`) and clear state.
+pub fn close_overlay<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+) -> Result<OverlayStatus, String> {
+    let current = state.hud_state().state;
+    let final_state = if current == "stopped" {
+        "stopped"
+    } else {
+        "guide"
+    };
+    close_overlay_with_final_state(app, state, final_state)
+}
+
+/// Close ALL dynamically spawned computer overlay windows due to an emergency stop,
+/// keeping `hud_state.state = "stopped"` (never resetting back to `"guide"`).
+pub fn close_overlay_stopped<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+) -> Result<OverlayStatus, String> {
+    close_overlay_with_final_state(app, state, "stopped")
 }
 
 #[cfg(test)]
@@ -1777,5 +1917,85 @@ mod tests {
 
         let d2 = rx2.await.expect("cancelled waiter resolves");
         assert_eq!(d2, cancelled);
+    }
+
+    #[tokio::test]
+    async fn confirm_waiter_stale_id_cannot_cancel_or_hijack_newer_confirmation() {
+        let st = OverlayState::default();
+
+        let old_payload = ConfirmPillPayload {
+            request_id: "old-id".into(),
+            reason: "Old action".into(),
+            app_name: "Safari".into(),
+            anchor_norm: None,
+            timeout_s: 30.0,
+            display_id: None,
+            action_id: String::new(),
+            summary: String::new(),
+            target_app: String::new(),
+            x: 100.0,
+            y: 100.0,
+            grace_ms: 300,
+            locale: None,
+            session_sigil: "AAAA".into(),
+        };
+        let new_payload = ConfirmPillPayload {
+            request_id: "new-id".into(),
+            reason: "New action".into(),
+            ..old_payload.clone()
+        };
+
+        let rx_old = st.begin_confirm_waiter(old_payload);
+        let mut rx_new = st.begin_confirm_waiter(new_payload);
+
+        // Old waiter was atomically superseded.
+        let old_dec = rx_old.await.expect("old waiter superseded");
+        assert_eq!(old_dec.action_id, "old-id");
+        assert!(!old_dec.approved);
+        assert_eq!(old_dec.reason, "superseded");
+
+        // A stale timeout for `old-id` MUST NOT cancel or clear `new-id`.
+        assert!(st
+            .cancel_confirm_waiter_if_matches("old-id", "timeout")
+            .is_none());
+        assert!(st.is_confirm_pill_active());
+        assert_eq!(
+            st.pending_confirm().expect("new-id still pending").effective_id(),
+            "new-id"
+        );
+        assert!(rx_new.try_recv().is_err(), "new-id waiter must still be pending");
+
+        // A stale resolve for `old-id` MUST NOT hijack `new-id`'s waiter.
+        assert!(st
+            .resolve_confirm_waiter("old-id", true, Some("stale_click".into()))
+            .is_err());
+        assert!(st.is_confirm_pill_active());
+        assert!(rx_new.try_recv().is_err(), "new-id waiter must not be hijacked");
+
+        // Resolving `new-id` itself succeeds cleanly.
+        let new_dec = st
+            .resolve_confirm_waiter("new-id", true, Some("user_allow".into()))
+            .expect("new-id resolves cleanly");
+        assert!(new_dec.approved);
+        assert_eq!(new_dec.action_id, "new-id");
+        assert!(!st.is_confirm_pill_active());
+        assert!(st.pending_confirm().is_none());
+        assert_eq!(rx_new.await.expect("new waiter delivers decision"), new_dec);
+    }
+
+    #[test]
+    fn canvas_url_for_display_id_percent_encodes_spaces_and_special_chars() {
+        assert_eq!(
+            canvas_url_for_display_id("display-0"),
+            "overlay-canvas.html?display_id=display-0"
+        );
+        assert_eq!(
+            canvas_url_for_display_id("Built-in Retina Display"),
+            "overlay-canvas.html?display_id=Built-in%20Retina%20Display"
+        );
+        assert_eq!(
+            canvas_url_for_display_id("LG 5K #1&2"),
+            "overlay-canvas.html?display_id=LG%205K%20%231%262"
+        );
     }
 }

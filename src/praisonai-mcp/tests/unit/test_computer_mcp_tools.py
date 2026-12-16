@@ -608,7 +608,7 @@ def test_computer_tools_live_integration_with_real_praisonai_computer():
         assert "delivered_via" in data
         assert data["success"] is True
 
-    assert [a.verb for a in driver.executed_actions] == ["click", "key", "hotkey"]
+    assert [a.verb for a in driver.executed_actions] == ["click", "press", "hotkey"]
     assert driver.executed_actions[0].point is not None
     assert (driver.executed_actions[0].point.x, driver.executed_actions[0].point.y) == (500.0, 400.0)
     assert driver.executed_actions[1].key == "return"
@@ -753,3 +753,130 @@ def test_computer_set_mode_drive_escalation_requires_host_policy_and_approval():
     assert res_allow["previous_mode"] == "guide"
     assert res_allow["mode"] == "drive"
     assert seen_approved == [("guide", "drive")]
+
+
+def test_computer_act_schema_and_dispatch_for_drag_scroll_and_key_press():
+    """computer_act exposes drag/scroll params and normalizes key/key_press -> press."""
+    pc = pytest.importorskip("praisonai.computer")
+
+    driver = pc.MockComputerDriver()
+    registry = MCPToolRegistry()
+    server = MCPServer(name="test-computer-drag-scroll", tool_registry=registry)
+    register_computer_mcp_tools(server, mode="drive", driver=driver)
+
+    schemas = {schema["name"]: schema for schema in registry.list_schemas()}
+    act_props = schemas["computer_act"]["inputSchema"]["properties"]
+    for field_name in ("end_x", "end_y", "delta_x", "delta_y"):
+        assert field_name in act_props
+
+    async def _run():
+        drag_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "computer_act",
+                    "arguments": {
+                        "verb": "drag",
+                        "x": 100,
+                        "y": 200,
+                        "end_x": 600,
+                        "end_y": 700,
+                    },
+                },
+            }
+        )
+        scroll_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "computer_act",
+                    "arguments": {
+                        "verb": "scroll",
+                        "x": 500,
+                        "y": 500,
+                        "delta_x": 10,
+                        "delta_y": -120,
+                    },
+                },
+            }
+        )
+        keypress_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "computer_act",
+                    "arguments": {"verb": "key_press", "key": "escape"},
+                },
+            }
+        )
+        return drag_resp, scroll_resp, keypress_resp
+
+    drag_resp, scroll_resp, keypress_resp = asyncio.run(_run())
+    for resp in (drag_resp, scroll_resp, keypress_resp):
+        assert resp["result"]["isError"] is False
+        assert json.loads(resp["result"]["content"][0]["text"])["success"] is True
+
+    assert [a.verb for a in driver.executed_actions] == ["drag", "scroll", "press"]
+    drag_act, scroll_act, press_act = driver.executed_actions
+    assert drag_act.point is not None and (drag_act.point.x, drag_act.point.y) == (100.0, 200.0)
+    assert drag_act.end_point is not None and (drag_act.end_point.x, drag_act.end_point.y) == (600.0, 700.0)
+    assert (scroll_act.delta_x, scroll_act.delta_y) == (10, -120)
+    assert press_act.key == "escape"
+
+
+def test_computer_set_mode_invokes_backend_set_mode_for_preemption_lifecycle():
+    """computer_set_mode calls ComputerTools.set_mode so preemption monitor starts/stops."""
+    pc = pytest.importorskip("praisonai.computer")
+
+    lifecycle: list[str] = []
+
+    class _HookDriver:
+        def register_physical_input_hook(self, cb):
+            lifecycle.append("started")
+            return lambda: lifecycle.append("stopped")
+
+        def release_all_modifiers(self):
+            pass
+
+        def frontmost_app(self):
+            return (1, "App")
+
+        def is_secure_input_active(self):
+            return False
+
+    registry = MCPToolRegistry()
+    server = MCPServer(name="test-mode-lifecycle", tool_registry=registry)
+    register_computer_mcp_tools(
+        server,
+        mode="guide",
+        driver=_HookDriver(),
+        max_mode="drive",
+        mode_approval_cb=lambda cur, nxt: True,
+    )
+
+    async def _set_mode(target: str, req_id: int) -> dict:
+        resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "computer_set_mode", "arguments": {"mode": target}},
+            }
+        )
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    up = asyncio.run(_set_mode("drive", 1))
+    assert up["ok"] is True
+    assert up["mode"] == "drive"
+    assert lifecycle == ["started"]
+
+    down = asyncio.run(_set_mode("guide", 2))
+    assert down["ok"] is True
+    assert down["mode"] == "guide"
+    assert lifecycle == ["started", "stopped"]

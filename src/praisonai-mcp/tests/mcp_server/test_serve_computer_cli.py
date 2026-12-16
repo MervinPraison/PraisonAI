@@ -228,3 +228,27 @@ def test_serve_computer_supports_http_stream_transport_and_help(
     out = capsys.readouterr().out
     assert "--computer" in out
     assert "--mode" in out
+
+
+def test_serve_and_subcommand_help_exit_zero_and_passthrough_typer(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = MCPServerCLI()
+    assert cli.handle(["serve", "--help"]) == MCPServerCLI.EXIT_SUCCESS
+    serve_help = capsys.readouterr().out
+    assert "--computer" in serve_help
+    assert "--mode" in serve_help
+
+    assert cli.handle(["list-tools", "--help"]) == MCPServerCLI.EXIT_SUCCESS
+    list_help = capsys.readouterr().out
+    assert "--json" in list_help
+
+    # Verify Typer `praisonai mcp serve --help` passes --help through to MCPServerCLI.
+    typer_testing = pytest.importorskip("typer.testing")
+    from praisonai_mcp.cli.commands import mcp as mcp_cmd
+
+    runner = typer_testing.CliRunner()
+    result = runner.invoke(mcp_cmd.app, ["serve", "--help"])
+    assert result.exit_code == 0
+    assert "--computer" in result.output
+    assert "--mode" in result.output

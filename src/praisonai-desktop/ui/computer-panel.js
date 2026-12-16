@@ -181,20 +181,36 @@
     if (s === 'granted' || s === 'authorized' || s === 'ok' || s === 'true') {
       return 'granted';
     }
+    if (s === 'prompt' || s === 'portal_prompt' || s === 'prompt_on_connect') {
+      return 'prompt';
+    }
     if (s === 'checking' || s === 'unknown' || s === 'pending') {
       return 'checking';
     }
     return 'denied';
   }
 
+  function hasWaylandFields(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    return (
+      'wayland_tier' in obj
+      || 'tier2_gnome' in obj
+      || 'gnome_wayland_tier2' in obj
+      || 'desktop_session' in obj
+      || 'display_server' in obj
+      || 'session_type' in obj
+      || 'platform_tier' in obj
+    );
+  }
+
   function detectGnomeWaylandTier2(doctor) {
     if (!doctor || typeof doctor !== 'object') return false;
-    if (doctor.gnome_wayland_tier2 === true) return true;
+    if (doctor.gnome_wayland_tier2 === true || doctor.tier2_gnome === true) return true;
     const wtStr = String(doctor.wayland_tier || '').toLowerCase();
     if (wtStr === 'tier2_gnome' || wtStr.includes('gnome')) return true;
     if (String(doctor.platform_tier || '').toLowerCase() === 'gnome_wayland_tier2') return true;
     const ds = String(doctor.display_server || doctor.session_type || '').toLowerCase();
-    const comp = String(doctor.compositor || doctor.desktop || '').toLowerCase();
+    const comp = String(doctor.compositor || doctor.desktop || doctor.desktop_session || '').toLowerCase();
     const tier = Number(doctor.wayland_tier || doctor.tier || 0);
     if (ds.includes('wayland') && (tier === 2 || comp.includes('gnome') || comp.includes('mutter'))) {
       return true;
@@ -268,7 +284,7 @@
         if (parsed.pathname.startsWith('/computer/')) return parsed.pathname + parsed.search;
       } catch {}
     }
-    const frameId = step.frame_id || step.frame || payload.frame_file || payload.frame_id || payload.filename || '';
+    const frameId = payload.filename || payload.frame_file || step.filename || step.frame || step.frame_id || payload.frame_id || '';
     if (runId && frameId) {
       return `/computer/runs/${encodeURIComponent(runId)}/frames/${encodeURIComponent(frameId)}`;
     }
@@ -283,12 +299,13 @@
       appScope: '',
       sessionStatus: 'idle',
       sessionId: null,
-      localOnly: true,
+      localOnly: false,
       maskedPasswords: 0,
       scrubbedSecrets: 0,
       routeTier: 'Native Tool',
       bypassPercent: 0,
       executionTarget: 'host',
+      pendingExecutionTarget: null,
       sandboxStatus: {
         docker: { available: false, reason: 'Docker GUI Sandbox unavailable until detected by /computer/doctor.' },
         lume: { available: false, reason: 'macOS Lume VM unavailable until detected by /computer/doctor.' },
@@ -573,10 +590,10 @@
     privacyHead.append(el('h3', { className: 'cp-card-title' }, 'Privacy Shield'));
     const localBadge = el('span', {
       id: 'cp-local-only-badge',
-      className: 'cp-pill is-local-locked',
+      className: 'cp-pill is-cloud-enabled',
       role: 'status',
       'aria-live': 'polite',
-    }, '100% Local · 0 KB Cloud Egress');
+    }, 'Cloud + Local · BYOK Enabled');
     privacyHead.append(localBadge);
 
     const switchRow = el('div', { className: 'cp-switch-row' });
@@ -585,7 +602,7 @@
       className: 'cp-switch',
       type: 'button',
       role: 'switch',
-      'aria-checked': 'true',
+      'aria-checked': 'false',
       'aria-label': 'Local-Only Privacy Lock',
     });
     const switchTrack = el('span', { className: 'cp-switch-track', 'aria-hidden': 'true' });
@@ -1182,9 +1199,11 @@
           ? 'Granted'
           : status === 'granted_needs_restart'
             ? 'Granted (Restart Required)'
-            : status === 'checking'
-              ? 'Checking…'
-              : 'Not Granted';
+            : status === 'prompt'
+              ? 'Prompt on Connect'
+              : status === 'checking'
+                ? 'Checking…'
+                : 'Not Granted';
         const pillClass = 'cp-pill' + (status === 'granted'
           ? ' is-ok'
           : status === 'granted_needs_restart'
@@ -1217,8 +1236,23 @@
       const q = state.runsQuery.trim().toLowerCase();
       const filtered = state.runs.filter((run) => {
         if (!q) return true;
-        const hay = [run.run_id, run.id, run.title, run.goal, run.app, run.mode, run.status]
-          .filter(Boolean).join(' ').toLowerCase();
+        const metaObj = (run.metadata && typeof run.metadata === 'object') ? run.metadata : {};
+        const runMode = run.mode || metaObj.mode || '';
+        const rawScope = Array.isArray(run.app_scope)
+          ? run.app_scope
+          : (Array.isArray(metaObj.app_scope) ? metaObj.app_scope : []);
+        const hay = [
+          run.run_id,
+          run.id,
+          run.title,
+          run.goal,
+          metaObj.title,
+          metaObj.goal,
+          run.app,
+          rawScope.join(' '),
+          runMode,
+          run.status,
+        ].filter(Boolean).join(' ').toLowerCase();
         return hay.includes(q);
       });
       const countEl = document.getElementById('cp-replay-count');
@@ -1233,15 +1267,23 @@
 
       for (const run of filtered) {
         const runId = String(run.run_id || run.id || '');
+        const metaObj = (run.metadata && typeof run.metadata === 'object') ? run.metadata : {};
+        const runMode = run.mode || metaObj.mode || '';
+        const runScope = Array.isArray(run.app_scope)
+          ? run.app_scope
+          : (Array.isArray(metaObj.app_scope) ? metaObj.app_scope : []);
+        const isSelected = state.selectedRunId === runId;
         const btn = el('button', {
           type: 'button',
-          className: 'cp-run-item' + (state.selectedRunId === runId ? ' is-selected' : ''),
+          className: 'cp-run-item' + (isSelected ? ' is-selected' : ''),
           'data-run-id': runId,
+          'aria-current': isSelected ? 'true' : undefined,
           role: 'listitem',
         });
-        btn.append(el('span', { className: 'cp-run-title' }, run.title || run.goal || runId));
+        btn.append(el('span', { className: 'cp-run-title' }, run.title || run.goal || metaObj.title || metaObj.goal || runId));
         const meta = el('span', { className: 'cp-run-meta' });
-        if (run.mode) meta.append(el('span', null, String(run.mode)));
+        if (runMode) meta.append(el('span', null, String(runMode)));
+        if (runScope.length > 0) meta.append(el('span', null, runScope.join(', ')));
         const cnt = run.steps_count ?? run.step_count ?? run.event_count ?? run.route_summary?.total_actions;
         if (typeof cnt === 'number') {
           meta.append(el('span', null, `${cnt} steps`));
@@ -1270,10 +1312,12 @@
       }
       state.selectedRunSteps.forEach((step, idx) => {
         const li = el('li');
+        const isSelected = state.selectedStepIndex === idx;
         const btn = el('button', {
           type: 'button',
-          className: 'cp-step-btn' + (state.selectedStepIndex === idx ? ' is-selected' : ''),
+          className: 'cp-step-btn' + (isSelected ? ' is-selected' : ''),
           'data-step-index': String(idx),
+          'aria-current': isSelected ? 'true' : undefined,
         });
         const head = el('div', { className: 'cp-step-head' });
         const stepPayload = (step.payload && typeof step.payload === 'object') ? step.payload : {};
@@ -1380,13 +1424,25 @@
       // Execution targets
       state.sandboxStatus.docker = extractSandboxAvailability(doc, 'docker');
       state.sandboxStatus.lume = extractSandboxAvailability(doc, 'lume');
+      if (
+        state.pendingExecutionTarget
+        && targetControls[state.pendingExecutionTarget]
+        && (state.pendingExecutionTarget === 'host'
+          || (state.sandboxStatus[state.pendingExecutionTarget]
+            && state.sandboxStatus[state.pendingExecutionTarget].available))
+      ) {
+        state.executionTarget = state.pendingExecutionTarget;
+        state.pendingExecutionTarget = null;
+      }
       renderExecutionTargets();
 
       // Permissions & Wayland Tier-2
       if (doc.permissions && typeof doc.permissions === 'object') {
         applyPermissionsPayload(doc.permissions);
       }
-      state.waylandTier2 = detectGnomeWaylandTier2(doc);
+      if (hasWaylandFields(doc)) {
+        state.waylandTier2 = detectGnomeWaylandTier2(doc);
+      }
       if (doc.retention && ['off', '24h', '7d'].includes(doc.retention)) {
         state.retention = doc.retention;
         retentionSelect.value = state.retention;
@@ -1408,13 +1464,18 @@
       } else if (typeof src.needs_restart === 'boolean') {
         state.needsRestart = src.needs_restart;
       }
-      if (detectGnomeWaylandTier2(perms)) {
+      if (hasWaylandFields(perms)) {
+        state.waylandTier2 = detectGnomeWaylandTier2(perms);
+      } else if (detectGnomeWaylandTier2(perms)) {
         state.waylandTier2 = true;
       }
     }
 
     function applySessionData(data) {
       if (!data || typeof data !== 'object') return;
+      if ('session_id' in data) {
+        state.sessionId = data.session_id ? String(data.session_id) : null;
+      }
       if (data.mode && ['guide', 'review', 'drive', 'dry-run'].includes(data.mode)) {
         state.mode = data.mode;
         modeSelect.value = state.mode;
@@ -1424,8 +1485,13 @@
         appScopeInput.value = state.appScope;
       }
       if (typeof data.local_only === 'boolean') state.localOnly = data.local_only;
-      if (data.execution_target && targetControls[data.execution_target] && !targetControls[data.execution_target].radio.disabled) {
-        state.executionTarget = data.execution_target;
+      if (data.execution_target && targetControls[data.execution_target]) {
+        if (!targetControls[data.execution_target].radio.disabled) {
+          state.executionTarget = data.execution_target;
+          state.pendingExecutionTarget = null;
+        } else {
+          state.pendingExecutionTarget = data.execution_target;
+        }
       }
       if (data.status || data.state) {
         state.sessionStatus = String(data.status || data.state).toLowerCase();
@@ -1443,8 +1509,12 @@
         if (pct !== null) state.bypassPercent = pct;
       }
       if (typeof data.masked_passwords === 'number') state.maskedPasswords = data.masked_passwords;
-      if (typeof data.scrubbed_secrets === 'number') state.scrubbedSecrets = data.scrubbed_secrets;
-      else if (typeof data.redaction_count === 'number' && state.scrubbedSecrets === 0 && state.maskedPasswords === 0) {
+      if (typeof data.scrubbed_secrets === 'number') {
+        state.scrubbedSecrets = data.scrubbed_secrets;
+      } else if (
+        typeof data.redaction_count === 'number'
+        && (data.redaction_count > 0 || (state.scrubbedSecrets === 0 && state.maskedPasswords === 0))
+      ) {
         state.scrubbedSecrets = data.redaction_count;
       }
       renderSessionState();
@@ -1534,6 +1604,7 @@
 
     async function handleRelaunch() {
       relaunchBtn.disabled = true;
+      permFeedback.classList.remove('is-error', 'is-ok');
       permFeedback.textContent = 'Relaunching PraisonAI to apply macOS permissions…';
       const host = getHost();
       let invoked = false;
@@ -1544,11 +1615,18 @@
         } catch {}
       }
       if (!invoked) {
-        await safeEngineJson('/computer/relaunch', {
+        const res = await safeEngineJson('/computer/relaunch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ reason: 'macos_permission_apply' }),
         });
+        if (!res.ok || !res.data || res.data.ok === false) {
+          permFeedback.classList.add('is-error');
+          permFeedback.textContent = sanitizePlainError(
+            res.data && (res.data.error || res.data.message),
+            'Automatic relaunch is unavailable here. Please quit and reopen PraisonAI Desktop to apply permissions.',
+          );
+        }
       }
       relaunchBtn.disabled = false;
     }
@@ -1564,6 +1642,18 @@
         .map((s) => s.trim())
         .filter(Boolean);
       const nextState = action === 'stop' ? 'idle' : (action === 'pause' ? 'paused' : 'running');
+      if (
+        (action === 'start' || action === 'resume')
+        && window.__TAURI__
+        && window.__TAURI__.core
+        && typeof window.__TAURI__.core.invoke === 'function'
+      ) {
+        try {
+          await window.__TAURI__.core.invoke('computer_resume');
+        } catch (_) {
+          // Non-fatal in non-Tauri test environments; engine POST remains authoritative.
+        }
+      }
       const payload = {
         action,
         state: nextState,
@@ -1602,22 +1692,44 @@
     }
 
     async function handleLocalOnlyToggle() {
-      state.localOnly = !state.localOnly;
+      const prev = state.localOnly;
+      state.localOnly = !prev;
       renderPrivacyState();
       if (isEngineReady()) {
-        await safeEngineJson('/computer/session', {
+        const res = await safeEngineJson('/computer/session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ local_only: state.localOnly }),
         });
+        if (!res.ok || (res.data && res.data.ok === false)) {
+          state.localOnly = prev;
+          renderPrivacyState();
+          sessionFeedback.classList.remove('is-ok');
+          sessionFeedback.classList.add('is-error');
+          sessionFeedback.textContent = sanitizePlainError(
+            res.data && (res.data.error || res.data.message),
+            'Could not update Local-Only Privacy Lock.',
+          );
+        }
       }
     }
 
     function applyPullChunk(chunk) {
-      if (!chunk || typeof chunk !== 'object') return;
+      if (!chunk || typeof chunk !== 'object') return { failed: false };
+      if (chunk.error || String(chunk.status || '').toLowerCase() === 'error') {
+        const errMsg = sanitizePlainError(
+          chunk.error || chunk.message,
+          `Failed to download ${state.recommendedModel}.`,
+        );
+        pullStatus.classList.remove('is-ok');
+        pullStatus.classList.add('is-error', 'is-err');
+        pullStatus.textContent = errMsg;
+        return { failed: true, error: errMsg };
+      }
       let pct = null;
-      if (typeof chunk.percent === 'number' && Number.isFinite(chunk.percent)) {
-        pct = chunk.percent;
+      const rawPct = chunk.pct !== undefined ? chunk.pct : chunk.percent;
+      if (typeof rawPct === 'number' && Number.isFinite(rawPct)) {
+        pct = rawPct;
       } else if (typeof chunk.completed === 'number' && typeof chunk.total === 'number' && chunk.total > 0) {
         pct = (chunk.completed / chunk.total) * 100;
       }
@@ -1630,6 +1742,7 @@
           ? `${statusText} (${Math.round(pct)}%)`
           : String(statusText);
       }
+      return { failed: false };
     }
 
     async function handleOllamaPull() {
@@ -1644,7 +1757,7 @@
       pullCancelBtn.classList.remove('is-hidden');
       progressWrap.classList.remove('is-hidden');
       pullProgress.value = 0;
-      pullStatus.classList.remove('is-error', 'is-ok');
+      pullStatus.classList.remove('is-error', 'is-err', 'is-ok');
       pullStatus.textContent = `Starting download of ${state.recommendedModel}…`;
 
       try {
@@ -1661,7 +1774,7 @@
             errPayload && (errPayload.error || errPayload.message),
             `Failed to download ${state.recommendedModel}. Ensure Ollama is running.`,
           );
-          pullStatus.classList.add('is-error');
+          pullStatus.classList.add('is-error', 'is-err');
           return;
         }
 
@@ -1670,6 +1783,7 @@
           state.pullReader = reader;
           const decoder = new TextDecoder();
           let buffer = '';
+          let pullFailed = false;
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
@@ -1686,7 +1800,12 @@
               if (!trimmed) continue;
               const jsonStr = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
               try {
-                applyPullChunk(JSON.parse(jsonStr));
+                if (!pullFailed) {
+                  const chunkRes = applyPullChunk(JSON.parse(jsonStr));
+                  if (chunkRes && chunkRes.failed) {
+                    pullFailed = true;
+                  }
+                }
               } catch {}
             }
           }
@@ -1695,20 +1814,33 @@
             abortErr.name = 'AbortError';
             throw abortErr;
           }
-          if (buffer.trim()) {
+          if (buffer.trim() && !pullFailed) {
             const trimmed = buffer.trim();
             const jsonStr = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
-            try { applyPullChunk(JSON.parse(jsonStr)); } catch {}
+            try {
+              const chunkRes = applyPullChunk(JSON.parse(jsonStr));
+              if (chunkRes && chunkRes.failed) {
+                pullFailed = true;
+              }
+            } catch {}
           }
-          pullProgress.value = 100;
-          pullStatus.textContent = `${state.recommendedModel} ready.`;
-          pullStatus.classList.add('is-ok');
+          if (!pullFailed) {
+            pullProgress.value = 100;
+            pullStatus.textContent = `${state.recommendedModel} ready.`;
+            pullStatus.classList.remove('is-error', 'is-err');
+            pullStatus.classList.add('is-ok');
+            refreshDoctor().catch(() => {});
+          }
         } else {
           const data = await res.json().catch(() => ({}));
-          applyPullChunk(data);
-          pullProgress.value = 100;
-          pullStatus.textContent = (data && data.status) || `${state.recommendedModel} ready.`;
-          pullStatus.classList.add('is-ok');
+          const chunkRes = applyPullChunk(data);
+          if (!chunkRes || !chunkRes.failed) {
+            pullProgress.value = 100;
+            pullStatus.textContent = (data && data.status) || `${state.recommendedModel} ready.`;
+            pullStatus.classList.remove('is-error', 'is-err');
+            pullStatus.classList.add('is-ok');
+            refreshDoctor().catch(() => {});
+          }
         }
       } catch (err) {
         if (err && err.name === 'AbortError') {
@@ -1718,7 +1850,7 @@
             err && err.message,
             'Model download interrupted. Check local Ollama service.',
           );
-          pullStatus.classList.add('is-error');
+          pullStatus.classList.add('is-error', 'is-err');
         }
       } finally {
         state.pulling = false;
@@ -1924,6 +2056,7 @@
     }
 
     async function handleRetentionChange() {
+      const prev = state.retention;
       const value = retentionSelect.value;
       state.retention = value;
       storageFeedback.classList.remove('is-error', 'is-ok');
@@ -1943,7 +2076,12 @@
           refreshRuns().catch(() => {});
         }
       } else {
-        storageFeedback.textContent = 'Could not update retention policy.';
+        state.retention = prev;
+        retentionSelect.value = prev;
+        storageFeedback.textContent = sanitizePlainError(
+          res.data && (res.data.error || res.data.message),
+          'Could not update retention policy.',
+        );
         storageFeedback.classList.add('is-error');
       }
     }
@@ -1998,18 +2136,21 @@
         }
         const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
-        try {
-          const a = el('a', {
-            href: url,
-            download: 'praisonai-computer-diagnostics.json',
-            className: 'is-hidden',
-          });
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-        } finally {
-          URL.revokeObjectURL(url);
-        }
+        const a = el('a', {
+          href: url,
+          download: 'praisonai-computer-diagnostics.json',
+          className: 'is-hidden',
+        });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => {
+          try {
+            if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+              URL.revokeObjectURL(url);
+            }
+          } catch {}
+        }, 1000);
         storageFeedback.textContent = 'Diagnostic bundle downloaded (praisonai-computer-diagnostics.json).';
         storageFeedback.classList.add('is-ok');
       } finally {
@@ -2051,6 +2192,7 @@
       ctrl.radio.addEventListener('change', () => {
         if (ctrl.radio.checked && !ctrl.radio.disabled) {
           state.executionTarget = id;
+          state.pendingExecutionTarget = null;
           renderExecutionTargets();
         }
       });
@@ -2083,6 +2225,58 @@
     window.addEventListener('blur', () => onFocusChange(false));
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('beforeunload', onBeforeUnload);
+
+    // Keep panel synchronized with global hotkeys, tray, and floating HUD events.
+    if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+      const safeListen = (eventName, handler) => {
+        try {
+          const p = window.__TAURI__.event.listen(eventName, handler);
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch {}
+      };
+      safeListen('computer-emergency-stop', () => {
+        state.sessionStatus = 'stopped';
+        state.sessionId = null;
+        renderSessionState();
+        sessionFeedback.classList.remove('is-error', 'is-ok');
+        sessionFeedback.textContent = 'Session stopped (emergency stop).';
+        refreshSession().catch(() => {});
+      });
+      safeListen('computer-stop', () => {
+        state.sessionStatus = 'stopped';
+        state.sessionId = null;
+        renderSessionState();
+        refreshSession().catch(() => {});
+      });
+      safeListen('computer-toggle-guide', (event) => {
+        const payload = (event && event.payload && typeof event.payload === 'object') ? event.payload : {};
+        if (payload.mode && ['guide', 'review', 'drive', 'dry-run'].includes(payload.mode)) {
+          state.mode = payload.mode;
+          modeSelect.value = state.mode;
+          renderPermissions();
+        }
+        if (payload.state || payload.status) {
+          applySessionData(payload);
+        }
+        refreshSession().catch(() => {});
+      });
+      safeListen('computer-toggle-pause', (event) => {
+        const payload = (event && event.payload && typeof event.payload === 'object') ? event.payload : {};
+        if (payload.state || payload.status) {
+          applySessionData(payload);
+        } else if (state.sessionStatus === 'running') {
+          state.sessionStatus = 'paused';
+          renderSessionState();
+        } else if (state.sessionStatus === 'paused') {
+          state.sessionStatus = 'running';
+          renderSessionState();
+        }
+        refreshSession().catch(() => {});
+      });
+      safeListen('computer-confirm-decision', () => {
+        refreshSession().catch(() => {});
+      });
+    }
 
     // Initial passive render (zero network calls until activated)
     renderSessionState();

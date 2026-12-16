@@ -562,6 +562,18 @@ class ComputerTools:
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.05, float(timeout_s)))
 
+    def set_mode(self, mode: Union[ExecutionMode, str]) -> ExecutionMode:
+        """Update execution mode and start/stop the preemption monitor accordingly."""
+        new_mode = _normalize_mode(mode)
+        self.mode = new_mode
+        if self.engine is not None and hasattr(self.engine, "mode"):
+            self.engine.mode = new_mode
+        if new_mode is ExecutionMode.DRIVE:
+            self._start_preemption_monitor()
+        else:
+            self._stop_preemption_monitor()
+        return new_mode
+
     def close(self) -> Dict[str, Any]:
         """Alias stopping the session and any background preemption monitor."""
         return self.stop_computer_session()
@@ -1329,6 +1341,9 @@ class ComputerTools:
                 "blocked_reason": "session_stopped",
                 "message": "Computer session is stopped",
             }
+        verb_norm = str(verb or "").strip().lower()
+        if verb_norm in ("key", "key_press"):
+            verb_norm = "press"
         point = (
             NormPoint(x=float(x), y=float(y)).clamped()
             if x is not None and y is not None
@@ -1359,7 +1374,7 @@ class ComputerTools:
         )
         display_id = kwargs.get("display_id") or frame_display_id
         action_kwargs: Dict[str, Any] = {
-            "verb": str(verb),
+            "verb": verb_norm,
             "point": point,
             "end_point": end_point,
             "text": str(text or ""),

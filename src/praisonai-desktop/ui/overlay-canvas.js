@@ -867,7 +867,9 @@
     });
 
     socket.addEventListener('close', () => {
-      wsAuthenticated = false;
+      if (ws === socket) {
+        wsAuthenticated = false;
+      }
     });
 
     return socket;
@@ -879,10 +881,16 @@
 
   // Listen for trusted Tauri events from the shell.
   if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
-    window.__TAURI__.event.listen('computer-canvas-frame', (event) => {
+    const safeListen = (name, cb) => {
+      try {
+        const p = window.__TAURI__.event.listen(name, cb);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) {}
+    };
+    safeListen('computer-canvas-frame', (event) => {
       applyAnnotation(event.payload);
     });
-    window.__TAURI__.event.listen('computer-canvas-connect', (event) => {
+    safeListen('computer-canvas-connect', (event) => {
       const payload = event.payload || {};
       if (payload.display_id !== undefined) {
         setDisplayId(payload.display_id);
@@ -891,7 +899,7 @@
         connect(payload.ws_url, payload.token);
       }
     });
-    window.__TAURI__.event.listen('computer-canvas-init', (event) => {
+    safeListen('computer-canvas-init', (event) => {
       const payload = event.payload || {};
       if (payload.display_id !== undefined) {
         setDisplayId(payload.display_id);
@@ -900,11 +908,11 @@
         setTrustState(payload.trust_state !== undefined ? payload.trust_state : payload.state);
       }
     });
-    window.__TAURI__.event.listen('computer-canvas-state', (event) => {
+    safeListen('computer-canvas-state', (event) => {
       const payload = event.payload || {};
       setTrustState(payload.trust_state !== undefined ? payload.trust_state : (payload.state !== undefined ? payload.state : payload.mode));
     });
-    window.__TAURI__.event.listen('computer-hud-status', (event) => {
+    safeListen('computer-hud-status', (event) => {
       const payload = event.payload || {};
       if (payload.trust_state !== undefined || payload.state !== undefined || payload.mode !== undefined) {
         setTrustState(payload.trust_state !== undefined ? payload.trust_state : (payload.state !== undefined ? payload.state : payload.mode));

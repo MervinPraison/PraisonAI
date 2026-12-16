@@ -9,7 +9,11 @@ use std::fmt;
 use jpeg_encoder::{ColorType, Encoder};
 use serde::{Deserialize, Serialize};
 
-use crate::ipc::MAX_VIDEO_FRAME_BYTES;
+use crate::ipc::{MAX_VIDEO_FRAME_BYTES, MEDIA_FRAME_HEADER_LEN};
+
+/// Maximum encoded JPEG payload size in bytes (`MAX_VIDEO_FRAME_BYTES - MEDIA_FRAME_HEADER_LEN`)
+/// so the 13-byte `MediaFrame` header + JPEG payload always fits within the 4 MiB wire cap.
+pub const MAX_VIDEO_JPEG_PAYLOAD_BYTES: usize = MAX_VIDEO_FRAME_BYTES - MEDIA_FRAME_HEADER_LEN;
 
 /// Environment variable disabling the native 2D overlay canvas (`0`/`false` → Stage 2A WebView).
 pub const ENV_NATIVE_OVERLAY: &str = "PRAISONAI_NATIVE_OVERLAY";
@@ -418,7 +422,8 @@ impl CapturedFrame {
     }
 
     /// Encode the frame as JPEG using pure-Rust SIMD `jpeg-encoder`, enforcing the
-    /// hard [`MAX_VIDEO_FRAME_BYTES`] (4 MiB) wire cap.
+    /// hard [`MAX_VIDEO_JPEG_PAYLOAD_BYTES`] (`MAX_VIDEO_FRAME_BYTES - 13`) payload cap so the
+    /// complete `MediaFrame` stays within the 4 MiB wire cap.
     pub fn encode_jpeg(&self, quality: u8) -> Result<Vec<u8>, CaptureError> {
         if self.width == 0 || self.height == 0 {
             return Err(CaptureError::EncodingFailed(
@@ -451,16 +456,17 @@ impl CapturedFrame {
             &owned_packed
         };
 
-        let mut encoded = Vec::with_capacity((data.len() / 8).clamp(4096, MAX_VIDEO_FRAME_BYTES));
+        let max_jpeg_bytes = MAX_VIDEO_JPEG_PAYLOAD_BYTES;
+        let mut encoded = Vec::with_capacity((data.len() / 8).clamp(4096, max_jpeg_bytes));
         let encoder = Encoder::new(&mut encoded, q);
         encoder
             .encode(data, width_u16, height_u16, color)
             .map_err(|e| CaptureError::EncodingFailed(e.to_string()))?;
 
-        if encoded.len() > MAX_VIDEO_FRAME_BYTES {
+        if encoded.len() > max_jpeg_bytes {
             return Err(CaptureError::OversizedFrame {
                 actual: encoded.len(),
-                max: MAX_VIDEO_FRAME_BYTES,
+                max: max_jpeg_bytes,
             });
         }
         Ok(encoded)
@@ -810,7 +816,11 @@ mod tests {
         };
         let jpg = frame_rgba.encode_jpeg(72).expect("encode RGBA JPEG");
         assert!(jpg.len() > 32);
-        assert!(jpg.len() <= MAX_VIDEO_FRAME_BYTES);
+        assert!(jpg.len() <= MAX_VIDEO_JPEG_PAYLOAD_BYTES);
+        assert_eq!(
+            MAX_VIDEO_JPEG_PAYLOAD_BYTES + MEDIA_FRAME_HEADER_LEN,
+            MAX_VIDEO_FRAME_BYTES
+        );
         // JPEG SOI (FF D8) and EOI (FF D9) markers.
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
         assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
@@ -859,6 +869,25 @@ mod tests {
         assert_eq!(scaled.stride, 400);
         assert_eq!(scaled.pixels.len(), 100 * 50 * 4);
         assert!((scaled.scale_factor - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn captured_frame_jpeg_cap_leaves_room_for_13_byte_media_frame_header() {
+        use crate::ipc::{MediaFrame, MediaFrameKind};
+
+        assert_eq!(MEDIA_FRAME_HEADER_LEN, 13);
+        assert_eq!(MAX_VIDEO_JPEG_PAYLOAD_BYTES, MAX_VIDEO_FRAME_BYTES - 13);
+
+        // A maximum-sized JPEG payload encoded as a MediaFrame fits within MAX_VIDEO_FRAME_BYTES.
+        let wire = MediaFrame {
+            kind: MediaFrameKind::Jpeg,
+            timestamp: 1.0,
+            seq: 1,
+            payload: vec![0xAA; MAX_VIDEO_JPEG_PAYLOAD_BYTES],
+        }
+        .encode()
+        .expect("encode max video media frame");
+        assert_eq!(wire.len(), MAX_VIDEO_FRAME_BYTES);
     }
 
     #[test]

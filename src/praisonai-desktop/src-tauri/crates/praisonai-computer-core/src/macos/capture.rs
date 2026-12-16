@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -223,6 +223,33 @@ impl MacCaptureDriver {
         .map_err(|_| CaptureError::Backend("capture semaphore closed".to_string()))
     }
 
+    /// Synchronously acquire a bounded capture permit, polling `try_acquire()` in short
+    /// bounded sleeps up to `config.replayd_timeout_ms` before reporting [`CaptureError::Timeout`].
+    fn acquire_capture_permit_blocking(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, CaptureError> {
+        let timeout = Duration::from_millis(self.config.replayd_timeout_ms);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.concurrency_semaphore.try_acquire() {
+                Ok(permit) => return Ok(permit),
+                Err(tokio::sync::TryAcquireError::Closed) => {
+                    return Err(CaptureError::Backend(
+                        "capture semaphore closed".to_string(),
+                    ));
+                }
+                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(CaptureError::Timeout(self.config.replayd_timeout_ms));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        }
+    }
+
     /// Bind Private Mode to a specific `(pid, start_time)` process identity.
     pub fn set_private_target(&self, target: Option<PrivateTargetIdentity>) {
         if let Ok(mut guard) = self.private_target.lock() {
@@ -289,13 +316,28 @@ impl NativeCaptureDriver for MacCaptureDriver {
         }
 
         // Enforce Private Mode (pid, start_time) ownership before touching framebuffers.
-        self.verify_private_target_with(query_process_identity)?;
+        let private_target_bound = {
+            let target = self
+                .private_target
+                .lock()
+                .map_err(|_| CaptureError::Backend("private target lock poisoned".to_string()))?
+                .to_owned();
+            if let Some(expected) = target {
+                expected.verify_ownership(query_process_identity(expected.pid))?;
+                true
+            } else {
+                false
+            }
+        };
+        if private_target_bound {
+            return Err(CaptureError::Unsupported(
+                "private window-scoped capture requires ScreenCaptureKit window filter; refusing full-display capture to prevent cross-app leakage".into(),
+            ));
+        }
 
-        // Guard against overlapping captures and wedged replayd pipelines.
-        let _permit = self
-            .concurrency_semaphore
-            .try_acquire()
-            .map_err(|_| CaptureError::Timeout(self.config.replayd_timeout_ms))?;
+        // Guard against overlapping captures and wedged replayd pipelines while enforcing
+        // `replayd_timeout_ms` instead of failing immediately at 0 ms.
+        let _permit = self.acquire_capture_permit_blocking()?;
         let _guard = self
             .capture_mutex
             .lock()
@@ -549,5 +591,79 @@ mod tests {
         assert_eq!(ident.pid, self_pid);
         assert!(ident.start_time_secs > 0);
         assert!(ident.verify_ownership(Some(ident)).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn private_mode_capture_refuses_full_display_fallback_fail_closed() {
+        let driver = MacCaptureDriver::with_flags(
+            MacCaptureConfig::default(),
+            RuntimeFeatureFlags::default(),
+        );
+        let self_ident = query_process_identity(std::process::id()).expect("self identity");
+        driver.set_private_target(Some(self_ident));
+
+        let err = driver.capture_display(None).unwrap_err();
+        assert_eq!(
+            err,
+            CaptureError::Unsupported(
+                "private window-scoped capture requires ScreenCaptureKit window filter; refusing full-display capture to prevent cross-app leakage".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn blocking_permit_waits_for_replayd_timeout_and_succeeds_on_release() {
+        let cfg = MacCaptureConfig {
+            replayd_timeout_ms: 80,
+            max_concurrent_captures: 1,
+            ..MacCaptureConfig::default()
+        };
+        let driver = Arc::new(MacCaptureDriver::with_flags(cfg, RuntimeFeatureFlags::default()));
+
+        // Case 1: permit stays held -> waits ~replayd_timeout_ms and returns Timeout(80).
+        let held = driver
+            .concurrency_semaphore()
+            .try_acquire_owned()
+            .expect("hold sole permit");
+        let start = Instant::now();
+        let err = driver.acquire_capture_permit_blocking().unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err, CaptureError::Timeout(80));
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "expected blocking acquire to wait for replayd_timeout_ms, returned after {elapsed:?}"
+        );
+        drop(held);
+
+        // Case 2: permit released before timeout -> succeeds cleanly.
+        // Use a generous timeout and barrier-sync thread startup so CI scheduler
+        // jitter on shared macOS runners cannot trip a false timeout.
+        let cfg2 = MacCaptureConfig {
+            replayd_timeout_ms: 2_000,
+            max_concurrent_captures: 1,
+            ..MacCaptureConfig::default()
+        };
+        let driver2 = Arc::new(MacCaptureDriver::with_flags(
+            cfg2,
+            RuntimeFeatureFlags::default(),
+        ));
+        let held2 = driver2
+            .concurrency_semaphore()
+            .try_acquire_owned()
+            .expect("hold sole permit 2");
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let ready_worker = Arc::clone(&ready);
+        let releaser = std::thread::spawn(move || {
+            ready_worker.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held2);
+        });
+        ready.wait();
+        let acquired = driver2
+            .acquire_capture_permit_blocking()
+            .expect("permit acquired after release");
+        drop(acquired);
+        releaser.join().expect("join releaser");
     }
 }
