@@ -651,6 +651,22 @@ class TestBackgroundRunner:
         assert not runner.tasks
 
     @pytest.mark.asyncio
+    async def test_queued_batch_observes_pre_start_cancellation(self, runner):
+        async def work():
+            pytest.fail("Cancelled task should not start")
+
+        callbacks = []
+        task = await runner.submit(work, on_complete=callbacks.append)
+        # Queue the reader ahead of the future's cancellation callback.
+        batch = asyncio.create_task(runner.wait_tasks([task.id]))
+        with pytest.raises(asyncio.TimeoutError):
+            await task.wait(timeout=0)
+        snapshot, = await batch
+        assert snapshot["status"] == "cancelled"
+        assert snapshot["completed_at"] is not None
+        assert callbacks == [task]
+
+    @pytest.mark.asyncio
     async def test_batch_does_not_render_results(self, runner):
         class Opaque:
             def __bool__(self):
@@ -737,21 +753,41 @@ class TestBackgroundRunnerSync:
 
         task = runner.submit_sync(work, on_complete=lambda _: finished.set())
         assert started.wait(5)
+        lock = task._state_lock
+        attempted = Event()
+        blocked = []
+
+        class ObservedLock:
+            def __enter__(self):
+                if current_thread() is reader:
+                    lock.acquire()
+                else:
+                    acquired = lock.acquire(blocking=False)
+                    blocked.append(not acquired)
+                    attempted.set()
+                    if not acquired:
+                        lock.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        monkeypatch.setattr(task, "_state_lock", ObservedLock())
         original_get = BackgroundTask.__getattribute__
 
         def read_field(self, name):
             value = original_get(self, name)
             if self is task and current_thread() is reader and name == "status" and not release.is_set():
-                # Finish between the filter/status read and the payload read.
-                # A synchronized writer must wait until the reader exits.
+                # Observe the writer's first attempt without waiting for completion.
                 release.set()
-                finished.wait(0.5)
+                assert attempted.wait(5)
             return value
 
         monkeypatch.setattr(BackgroundTask, "__getattribute__", read_field)
         status = TaskStatus.RUNNING if filtered else None
         snapshot, = runner.list_tasks(status, task_ids=[task.id])
         assert finished.wait(5)
+        assert blocked == [True]
         assert snapshot["status"] == "running"
         assert snapshot["result"] is None and snapshot["completed_at"] is None
         final, = runner.list_tasks(task_ids=[task.id])

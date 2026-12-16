@@ -439,7 +439,11 @@ class BackgroundRunner:
         futures = [
             task._future
             for task in tasks.values()
-            if task is not None and task._future is not None and not task._future.done()
+            if task is not None
+            and task._future is not None
+            # A pre-start cancellation publishes its status in the runner's
+            # done callback, queued before asyncio.wait's own callback.
+            and (not task._future.done() or not task.is_completed)
         ]
         if futures:
             loop = asyncio.get_running_loop()
