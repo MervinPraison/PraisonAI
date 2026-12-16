@@ -2949,6 +2949,8 @@ def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optiona
     """Combine two tool policies so a tool must pass both (``None`` = no limit)."""
     if frozen is None or live is None:
         return live if frozen is None else frozen
+    if not all(hasattr(live, a) for a in ("allow_tools", "deny_tools", "deny_substrings")):
+        return live  # a custom live filter cannot be merged; the live route applies
     allow = (
         live.allow_tools if frozen.allow_tools is None
         else frozen.allow_tools if live.allow_tools is None

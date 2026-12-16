@@ -135,14 +135,12 @@ def test_dlq_without_authority_kwarg_still_receives_entry(tmp_path):
     assert legacy.calls == [{"platform": "t", "user_id": "u", "prompt": "p", "error": "e"}]
 
 
-def test_legacy_dlq_row_replays_without_a_core_admission_record(tmp_path, monkeypatch):
+def test_legacy_dlq_row_replays_without_an_admission_record(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from praisonai_bot import bots
     from praisonai_bot.cli.commands.bot import app
     from praisonai_bot.cli.features.bots_cli import BotHandler
-    from praisonaiagents.gateway import protocols
-
     config = tmp_path / "bot.yaml"
     config.write_text("platform: telegram\n", encoding="utf-8")
     queue = tmp_path / "dlq.sqlite"
@@ -159,7 +157,6 @@ def test_legacy_dlq_row_replays_without_a_core_admission_record(tmp_path, monkey
 
     monkeypatch.setattr(BotHandler, "_load_agent", lambda *a, **kw: object())
     monkeypatch.setattr(bots, "BotSessionManager", RecordingSession)
-    monkeypatch.delattr(protocols, "AdmittedTurn", raising=False)
 
     result = CliRunner().invoke(app, ["dlq", "replay", "--config", str(config), "--path", str(queue)])
 
@@ -201,3 +198,15 @@ def test_stricter_tool_policy_combines_both_limits():
     assert combined.deny_tools == {"d"}
     assert combined.deny_substrings == ["x", "y"]
     assert _stricter_tool_policy(None, None) is None
+
+
+def test_stricter_tool_policy_keeps_a_custom_live_filter():
+    from praisonaiagents.gateway.protocols import ToolPolicy
+    from praisonai_bot.bots._session import _stricter_tool_policy
+
+    class CustomFilter:
+        def filter_tools(self, tools):
+            return []
+
+    live = CustomFilter()
+    assert _stricter_tool_policy(ToolPolicy(deny_tools={"x"}), live) is live
