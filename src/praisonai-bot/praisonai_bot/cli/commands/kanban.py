@@ -50,10 +50,12 @@ def kanban_list_cmd(
             filters['claimable'] = True
         
         tasks = store.list_tasks(filters)
-        
-        limited = len(tasks) > limit
-        tasks = tasks[:limit]
-        
+
+        total = len(tasks)
+        limited = total > limit
+        if limited:
+            tasks = tasks[:limit]
+
         if json_output:
             result = {
                 'tasks': [task.to_dict() for task in tasks],
@@ -64,11 +66,14 @@ def kanban_list_cmd(
             output.print_json(result)
         else:
             # Pretty print table
-            if not tasks and not limited:
+            if not total:
                 output.print_info("No tasks found")
                 return
-            
-            output.print_info(f"Found {len(tasks)} tasks{' (limited)' if limited else ''}")
+
+            if limited:
+                output.print_info(f"Found {total} tasks, showing {len(tasks)} (limited)")
+            else:
+                output.print_info(f"Found {len(tasks)} tasks")
             if not tasks:
                 return
             output.print("")
