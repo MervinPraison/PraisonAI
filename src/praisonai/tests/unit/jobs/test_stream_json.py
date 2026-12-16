@@ -11,11 +11,14 @@ from praisonai.jobs.router import create_router
 
 
 @pytest.mark.parametrize(
-    ("status", "event", "field"),
-    [(JobStatus.SUCCEEDED, "result", "result"), (JobStatus.FAILED, "error", "error")],
+    ("status", "event", "field", "text"),
+    [
+        (JobStatus.SUCCEEDED, "result", "result", 'First line\nQuoted "text" in C:\\reports'),
+        (JobStatus.FAILED, "error", "error", 'First line\nQuoted "text" in C:\\reports'),
+        (JobStatus.SUCCEEDED, "result", "result", "a" * 999 + "\\" + "tail"),
+    ],
 )
-def test_job_stream_encodes_text_as_json(status, event, field):
-    text = 'First line\nQuoted "text" in C:\\reports'
+def test_job_stream_encodes_text_as_json(status, event, field, text):
     job = SimpleNamespace(
         status=status,
         progress_percentage=100,
@@ -39,7 +42,7 @@ def test_job_stream_encodes_text_as_json(status, event, field):
         events[name] = json.loads(data)
     assert events["status"] == {"status": status.value, "job_id": "report"}
     assert events["progress"] == {"percentage": 100, "step": text}
-    assert events[event] == {field: text}
+    assert events[event] == {field: text[:1000] if event == "result" else text}
     executor.unregister_progress_callback.assert_called_once_with(
         *executor.register_progress_callback.call_args.args,
     )
