@@ -317,39 +317,40 @@ class JobsHandler:
             ) as response:
                 response.raise_for_status()
                 
+                event_type = ""
+                data_lines = []
                 for line in response.iter_lines():
-                    if not line:
-                        continue
-                    if line.startswith("data:"):
-                        data = line[5:].strip()
+                    field, _, value = line.partition(":")
+                    if field == "event":
+                        event_type = value.removeprefix(" ")
+                    elif field == "data":
+                        data_lines.append(value.removeprefix(" "))
+                    elif not line:
+                        name, event_type = event_type, ""
+                        if not data_lines:
+                            continue
+                        data = "\n".join(data_lines)
+                        data_lines.clear()
                         if data == "[DONE]":
                             if not output_json:
                                 self._print_success("Stream completed")
                             break
                         try:
-                            event = json.loads(data)
-                            if output_json:
-                                print(json.dumps(event))
-                            else:
-                                event_type = event.get("event", "unknown")
-                                if event_type == "progress":
-                                    pct = event.get("data", {}).get("percentage", 0)
-                                    step = event.get("data", {}).get("current_step", "")
-                                    self._print_progress(f"{step}", pct)
-                                elif event_type == "complete":
-                                    status = event.get("data", {}).get("status", "")
-                                    if status == "succeeded":
-                                        self._print_success(f"Job completed: {status}")
-                                    else:
-                                        self._print_error(f"Job ended: {status}")
-                                elif event_type == "error":
-                                    self._print_error(event.get("data", {}).get("error", "Unknown error"))
+                            payload = json.loads(data)
                         except json.JSONDecodeError:
                             if not output_json:
                                 print(data)
-                    elif line.startswith(":"):
-                        # Heartbeat comment, ignore
-                        pass
+                            continue
+                        if output_json:
+                            print(json.dumps(payload))
+                        elif name == "progress":
+                            self._print_progress(payload["step"], payload["percentage"])
+                        elif name == "result":
+                            self._print_success("Job completed: succeeded")
+                        elif name == "error":
+                            self._print_error(payload["error"])
+                        elif name == "cancelled":
+                            self._print_info(payload["message"])
                         
         except Exception as e:
             self._print_error(f"Stream error: {e}")
