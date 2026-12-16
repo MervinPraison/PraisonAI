@@ -54,6 +54,24 @@ async def serve_page(reader, writer):
         return
     if request.startswith(b"GET /start "):
         writer.write(b"HTTP/1.1 302 Found\r\nLocation: /ready\r\nContent-Length: 0\r\n\r\n")
+    elif request.startswith(b"GET /client-redirect "):
+        # Let the inline redirect run while the first document is still loading.
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                     b"Content-Length: 4096\r\nConnection: close\r\n\r\n"
+                     b"<script>location.replace('/ready')</script>" + b" " * 1024)
+        await writer.drain()
+        try:
+            await asyncio.wait_for(reader.read(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
+    elif request.startswith(b"GET /waiting-on-image "):
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                     b"<title>Ready</title><img src='/pending-asset'>")
+    elif request.startswith(b"GET /pending-asset "):
+        try:
+            await asyncio.wait_for(reader.read(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
     else:
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
                      b"<title>Ready</title><button id='ack' onclick=\"document.title='Acknowledged'\">OK</button>")
@@ -107,3 +125,51 @@ async def test_real_chrome_redirect_click_and_separate_tab(chrome_port, monkeypa
         )
         assert cli.exit_code == 0, cli.exception
         assert decision.await_args.args[0]["url"] == cli_url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "destination"), [
+    ("/client-redirect", "/ready"),
+    ("/waiting-on-image", "/waiting-on-image"),
+])
+async def test_real_chrome_observes_interactive_document(chrome_port, monkeypatch, path, destination):
+    monkeypatch.setattr(cdp_agent, "_CDP_TIMEOUT", 2)
+    decision = AsyncMock(return_value={"action": "done", "done": True})
+    monkeypatch.setattr(agent.BrowserAgent, "aprocess_observation", decision)
+    browser = CDPBrowserAgent(port=chrome_port, record_session=False)
+    server = await asyncio.start_server(serve_page, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+    async with server:
+        result = await browser.run("Inspect the destination", base + path)
+
+    assert result["final_url"] == base + destination
+    decision.assert_awaited_once()
+    observed = decision.await_args.args[0]
+    assert (observed["url"], observed["title"]) == (base + destination, "Ready")
+
+
+@pytest.mark.asyncio
+async def test_real_chrome_does_not_act_after_the_model_observed_a_replaced_page(chrome_port, monkeypatch):
+    browser = CDPBrowserAgent(port=chrome_port, record_session=False, max_steps=1)
+    server = await asyncio.start_server(serve_page, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    execute = AsyncMock(wraps=browser._execute_action)
+    monkeypatch.setattr(browser, "_execute_action", execute)
+
+    async def wait_for_replacement():
+        while (await browser._main_frame())["url"] != base + "/replacement":
+            await asyncio.sleep(0.01)
+
+    async def decide(observation, **_):
+        assert observation["url"] == base + "/ready"
+        await browser._send("Page.navigate", {"url": base + "/replacement"})
+        await asyncio.wait_for(wait_for_replacement(), 2)
+        return {"action": "click", "selector": "#ack"}
+
+    monkeypatch.setattr(agent.BrowserAgent, "aprocess_observation", AsyncMock(side_effect=decide))
+    async with server:
+        with pytest.raises(RuntimeError, match="before the first action"):
+            await browser.run("Click OK", base + "/ready")
+
+    execute.assert_not_awaited()

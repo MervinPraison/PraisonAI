@@ -470,7 +470,11 @@ def _run_alternative_engine(
             console.print(f"\n[red]❌ Task failed:[/red] {result.get('error', 'Unknown error')}")
             raise typer.Exit(1)
     
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        console.print(f"[red]Error:[/red] {str(exc) or 'Browser automation timed out'}")
+        raise typer.Exit(3) from None
 
 
 @app.command("run")
@@ -3221,7 +3225,7 @@ def launch_browser(
             exit_code = 130
             console.print("\n[yellow]Interrupted[/yellow]")
         except Exception as e:
-            exit_code = 3 if isinstance(e, asyncio.TimeoutError) else 2
+            exit_code = 3 if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else 2
             console.print(f"[red]Error:[/red] {e}")
         
         # Cleanup

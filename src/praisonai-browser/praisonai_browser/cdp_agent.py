@@ -153,7 +153,6 @@ class CDPBrowserAgent:
         self.video_fps = video_fps
         self.verify_actions = verify_actions
         self.ws = None
-        self._startup_tab: Optional[Dict] = None
         self._message_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
         self._session_manager = None
@@ -164,10 +163,8 @@ class CDPBrowserAgent:
         self._video_encoder = None  # FFmpegVideoEncoder instance
         self._screencast_active = False
     
-    async def _get_targets(
-        self, *, create_blank: Optional[str] = None, close_id: Optional[str] = None,
-    ) -> List[Dict]:
-        """List Chrome targets, create a blank tab, or close a startup tab."""
+    async def _get_targets(self, *, create_blank: Optional[str] = None) -> List[Dict]:
+        """List Chrome targets, or create a blank tab."""
         try:
             import aiohttp
         except ImportError:
@@ -175,11 +172,6 @@ class CDPBrowserAgent:
         
         endpoint = f"http://127.0.0.1:{self.port}/json"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_CDP_TIMEOUT)) as session:
-            if close_id:
-                async with session.get(endpoint + "/close/" + quote(close_id, safe=""), allow_redirects=False) as resp:
-                    if resp.status != 200:
-                        raise ConnectionError("Chrome could not close the startup tab")
-                    return []
             if create_blank:
                 async with session.put(endpoint + "/new?" + quote(create_blank, safe=":"), allow_redirects=False) as resp:
                     if resp.status != 200:
@@ -189,22 +181,6 @@ class CDPBrowserAgent:
                 if resp.status != 200:
                     raise ConnectionError(f"Chrome not responding on port {self.port}")
                 return await resp.json()
-
-    async def _discard_startup_tab(self) -> None:
-        """Close only the tab we created if startup failed before the first observation."""
-        tab, self._startup_tab = self._startup_tab, None
-        if not tab:
-            return
-        try:
-            tab_id = tab.get("id")
-            if not tab_id:
-                # Chrome may have created the tab even if the reply timed out.
-                pages = await self._get_targets()
-                tab_id = next((p["id"] for p in pages if p.get("url") == tab["url"]), None)
-            if tab_id:
-                await self._get_targets(close_id=tab_id)
-        except Exception as e:
-            logger.warning(f"Could not close the startup tab: {e}")
 
     async def _connect_to_page(self, url: Optional[str] = None, target_id: Optional[str] = None) -> str:
         """Attach without reloading a selected or sole page, or navigate a blank tab to url.
@@ -224,6 +200,7 @@ class CDPBrowserAgent:
             t for t in await self._get_targets()
             if t.get("type") == "page" and not t.get("url", "").startswith("chrome-extension://")
         ]
+        blank_url = None
         if target_id is not None:
             if url:
                 raise ValueError("An explicit target requires start_url=None")
@@ -237,14 +214,13 @@ class CDPBrowserAgent:
                 page = blanks[0]
             else:
                 blank_url = f"about:blank#{uuid4().hex}"
-                self._startup_tab = {"url": blank_url}
                 page = (await self._get_targets(create_blank=blank_url))[0]
         elif len(pages) == 1:
             page = pages[0]
         else:
             raise RuntimeError("Attach requires exactly one eligible page target")
 
-        expected_url = self._startup_tab["url"] if self._startup_tab else page["url"]
+        expected_url = blank_url or page["url"]
         self.ws = await websockets.connect(page["webSocketDebuggerUrl"])
         target = (await self._send("Target.getTargetInfo"))["targetInfo"]
         if (target["targetId"] != page["id"] or target["type"] != "page"
@@ -262,33 +238,48 @@ class CDPBrowserAgent:
         # Another controller can claim the blank tab while the domains are enabled.
         if frame["url"] + frame.get("urlFragment", "") != expected_url:
             raise RuntimeError("Chrome page changed before navigation")
-        if self._startup_tab:
-            # Until navigation starts, clean up only a tab still showing our marker.
-            self._startup_tab["id"] = page["id"]
 
         navigation = await self._send("Page.navigate", {"url": url})
         if navigation.get("errorText") or navigation.get("isDownload"):
             raise RuntimeError(f"Chrome navigation failed: {navigation.get('errorText') or 'download'}")
 
-        # A completed document may still be the old one until this loader commits.
+        self._initial_frame_id = navigation["frameId"]
+        return await self._wait_for_document(
+            self._initial_frame_id, url, frame["loaderId"] if navigation.get("loaderId") else None,
+        )
+
+    async def _wait_for_document(self, frame_id: str, url: str, previous_loader: Optional[str] = None) -> str:
         while True:
             frame = await self._main_frame()
-            if frame["id"] != navigation["frameId"] or frame.get("unreachableUrl"):
+            if frame["id"] != frame_id or frame.get("unreachableUrl"):
                 raise RuntimeError("Chrome navigation did not reach the requested page")
-            if not navigation.get("loaderId") or frame["loaderId"] == navigation["loaderId"]:
+            # A client-side redirect can replace the requested loader before it is ready.
+            if frame["loaderId"] != previous_loader:
                 final_url = frame["url"] + frame.get("urlFragment", "")
                 if final_url != url and not final_url.startswith(("https://", "http://")):
                     raise RuntimeError("Chrome redirected to a non-web destination")
                 ready = await self._send("Runtime.evaluate", {
-                    "expression": "document.readyState === 'complete'",
+                    "expression": "['interactive', 'complete'].includes(document.readyState)",
                 })
                 if ready["result"].get("value") is True:
-                    self._initial_loader = frame["loaderId"]
-                    return final_url
+                    # The frame may have navigated while Runtime.evaluate was in flight.
+                    confirmed = await self._main_frame()
+                    if (confirmed["id"] == frame_id and confirmed["loaderId"] == frame["loaderId"]
+                            and not confirmed.get("unreachableUrl")
+                            and confirmed["url"] + confirmed.get("urlFragment", "") == final_url):
+                        self._initial_loader = frame["loaderId"]
+                        return final_url
             await asyncio.sleep(0.05)
 
     async def _main_frame(self) -> Dict:
         return (await self._send("Page.getFrameTree"))["frameTree"]["frame"]
+
+    async def _require_initial_document(self, initial_url: str, *, before: str) -> None:
+        # A reload can replace the document without changing its URL.
+        frame = await self._main_frame()
+        if (frame["loaderId"] != self._initial_loader
+                or frame["url"] + frame.get("urlFragment", "") != initial_url):
+            raise RuntimeError(f"Chrome page changed before the first {before}")
 
     async def _send(self, method: str, params: Optional[Dict] = None) -> Dict:
         """Bound the whole exchange, including unrelated CDP events."""
@@ -1204,7 +1195,13 @@ Respond in this exact JSON format:
                 # Get page state
                 state = await self._get_page_state()
                 if step == 0 and state.url != initial_url:
-                    raise RuntimeError("Chrome page changed before the first observation")
+                    if start_url:
+                        initial_url = await asyncio.wait_for(
+                            self._wait_for_document(self._initial_frame_id, start_url), _CDP_TIMEOUT,
+                        )
+                        state = await self._get_page_state()
+                    if state.url != initial_url:
+                        raise RuntimeError("Chrome page changed before the first observation")
                 
                 if self.verbose or self.debug:
                     logger.info(f"Step {step}: {state.url}")
@@ -1242,12 +1239,7 @@ Respond in this exact JSON format:
                 screenshot_duration = _time.perf_counter() - screenshot_start
                 
                 if step == 0:
-                    # A reload can replace the document without changing its URL.
-                    frame = await self._main_frame()
-                    if (frame["loaderId"] != self._initial_loader
-                            or frame["url"] + frame.get("urlFragment", "") != initial_url):
-                        raise RuntimeError("Chrome page changed before the first observation")
-                    self._startup_tab = None
+                    await self._require_initial_document(initial_url, before="observation")
 
                 # Build observation with action history and overlay info
                 observation = {
@@ -1347,6 +1339,8 @@ Respond in this exact JSON format:
                     logger.info("[DEBUG] Skipping BEFORE screenshot (--no-verify)")
                 
                 for attempt in range(self.max_retries + 1):
+                    if step == 0 and attempt == 0:
+                        await self._require_initial_document(initial_url, before="action")
                     result = await self._execute_action(action)
                     
                     if result.get("success"):
@@ -1524,8 +1518,6 @@ Respond in this exact JSON format:
             if video_path:
                 logger.info(f"Video saved: {video_path}")
             
-            await self._discard_startup_tab()
-
             # Generate session report
             if self._action_history and self.debug:
                 try:
