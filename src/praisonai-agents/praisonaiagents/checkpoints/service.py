@@ -22,20 +22,86 @@ from .types import (
 logger = get_logger(__name__)
 
 
-async def _communicate_git(process):
+def _git_executable() -> str:
+    # Git for Windows' cmd/git.exe is a launcher. Killing it leaves the
+    # actual writer running with its index lock held.
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git and Path(git).parent.name.lower() in {"cmd", "bin"}:
+            for arch in ("mingw64", "mingw32", "clangarm64"):
+                binary = Path(git).parents[1] / arch / "bin" / "git.exe"
+                if binary.is_file():
+                    return str(binary)
+    return "git"
+
+
+def _new_lock_candidates(directory: Path, args: tuple) -> list[Path]:
+    """Only shadow paths this command may lock while we hold the writer."""
+    if args[0] not in {"add", "rm", "commit", "reset", "update-ref"}:
+        return []
+    names = []
+    if args[0] != "update-ref":
+        names.append("index")
+    if args[0] in {"reset", "commit"}:
+        names.extend(["HEAD", "ORIG_HEAD"])
+        head = directory / "HEAD"
+        if head.is_file():
+            ref = head.read_text(encoding="utf-8", errors="surrogateescape").strip()
+            if ref.startswith("ref: refs/heads/"):
+                names.append(ref[5:])
+    if args[0] == "update-ref":
+        names.append(args[2] if args[1] == "-d" else args[1])
+        if args[1] == "-d":
+            names.append("packed-refs")
+    candidates = []
+    for name in names:
+        path = directory / (name + ".lock")
+        if path.resolve().is_relative_to(directory.resolve()) and not os.path.lexists(path):
+            candidates.append(path)
+    return candidates
+
+
+async def _wait_for_git_exit(process, timeout: float) -> bool:
+    try:
+        await asyncio.wait_for(process.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        # A descendant may still hold the pipes after Git itself exited.
+        pass
+    return process.returncode is not None
+
+
+async def _communicate_git(process, candidates=()):
     """Bound both the command and cleanup if descendants keep pipes open."""
     try:
         return await asyncio.wait_for(process.communicate(), timeout=30)
     except (asyncio.CancelledError, asyncio.TimeoutError):
-        if process.returncode is None:
+        # Allow a short operation to finish and remove its own locks.
+        if process.returncode is None and not await _wait_for_git_exit(process, 0.25):
+            owned = {}
+            for path in candidates:
+                try:
+                    owned[path] = path.lstat()
+                except OSError:
+                    continue  # Never unlink a lock we could not identify.
             try:
-                process.kill()
+                if os.name != "nt":
+                    process.terminate()
+                    await _wait_for_git_exit(process, 0.25)
+                if process.returncode is None:
+                    process.kill()
+                    if not await _wait_for_git_exit(process, 1):
+                        logger.warning("Git cleanup timed out after termination")
             except ProcessLookupError:
-                pass  # Git exited between the returncode check and kill.
-            try:
-                await asyncio.wait_for(process.wait(), timeout=1)
-            except asyncio.TimeoutError:
-                logger.warning("Git cleanup timed out after termination")
+                pass
+            if process.returncode is not None:
+                for path, before in owned.items():
+                    try:
+                        if os.path.samestat(before, path.lstat()):
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass  # Git cleaned up during shutdown.
+                    except OSError as exc:
+                        logger.warning("Could not remove interrupted Git lock %s: %s", path, exc)
         raise
 
 
@@ -373,12 +439,13 @@ class CheckpointService:
         # makes commits try to sign, and a global core.hooksPath runs the
         # user's hooks. The hooks path points at a directory that never exists.
         cmd = [
-            "git", "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
+            _git_executable(), "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
             "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
             "-c", f"core.hooksPath={os.path.join(self.git_dir, 'no-hooks')}",
             f"--git-dir={self.git_dir}", f"--work-tree={self.config.workspace_dir}",
         ]
         cmd.extend(args)
+        candidates = _new_lock_candidates(Path(self.git_dir), args)
         
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -389,7 +456,7 @@ class CheckpointService:
         )
         
         try:
-            stdout, stderr = await _communicate_git(process)
+            stdout, stderr = await _communicate_git(process, candidates)
         except asyncio.TimeoutError:
             raise RuntimeError(f"Git command timed out after 30 seconds: {' '.join(args)}")
         

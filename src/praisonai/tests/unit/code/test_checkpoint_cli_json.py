@@ -331,7 +331,7 @@ def test_stalled_git_cleanup_is_bounded(tmp_path, monkeypatch, cancel):
         started.set()
         await asyncio.Event().wait()
 
-    process = SimpleNamespace(returncode=None, kill=Mock(), communicate=AsyncMock(side_effect=stalled),
+    process = SimpleNamespace(returncode=None, kill=Mock(), terminate=Mock(), communicate=AsyncMock(side_effect=stalled),
                               wait=AsyncMock(side_effect=stalled))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
     wait_for = asyncio.wait_for
@@ -347,10 +347,84 @@ def test_stalled_git_cleanup_is_bounded(tmp_path, monkeypatch, cancel):
         with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
             await task
         process.kill.assert_called_once()
-        process.wait.assert_awaited_once()
+        process.wait.assert_awaited()
         process.communicate.assert_awaited_once()
 
     asyncio.run(run())
+
+
+def test_cancelled_save_releases_git_index_for_next_writer(tmp_path):
+    import sys
+    from pathlib import Path
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    kwargs = dict(workspace_dir=str(workspace), storage_dir=str(tmp_path / "store"))
+    service = CheckpointService(**kwargs)
+    script = tmp_path / "delay.py"
+    script.write_text(
+        "import pathlib, time, sys\n"
+        "pathlib.Path('../started').touch()\n"
+        "for _ in range(500):\n"
+        "    if pathlib.Path('../release').exists(): break\n"
+        "    time.sleep(.01)\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
+    )
+
+    async def run():
+        assert await service.initialize()
+        await service._run_git("config", "filter.delay.clean",
+                               f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"')
+        (workspace / ".gitattributes").write_text("file filter=delay\n")
+        (workspace / "file").write_text("content")
+        save = asyncio.create_task(service.save("interrupted"))
+        try:
+            for _ in range(500):
+                if (tmp_path / "started").exists():
+                    break
+                await asyncio.sleep(.01)
+            assert (tmp_path / "started").exists()
+            lock = Path(service.git_dir) / "index.lock"
+            assert lock.exists()
+            save.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await save
+            assert not lock.exists()
+        finally:
+            (tmp_path / "release").touch()
+        await service._run_git("config", "--unset", "filter.delay.clean")
+        reopened = CheckpointService(**kwargs)
+        assert await reopened.initialize()
+        assert (await reopened.save("next")).success
+
+    asyncio.run(run())
+
+
+def test_forced_stop_preserves_existing_and_replaced_locks(tmp_path):
+    from praisonaiagents.checkpoints.service import _communicate_git, _new_lock_candidates
+
+    (tmp_path / "HEAD").write_text("ref: refs/heads/main\n")
+    branch = tmp_path / "refs/heads/main.lock"
+    branch.parent.mkdir(parents=True)
+    existing = tmp_path / "index.lock"
+    existing.write_text("prior")
+    candidates = _new_lock_candidates(tmp_path, ("commit",))
+    branch.touch()
+    head = tmp_path / "HEAD.lock"
+    head.touch()
+
+    def stop():
+        head.rename(tmp_path / "previous")
+        head.write_text("new")
+        process.returncode = 1
+
+    process = SimpleNamespace(returncode=None, communicate=AsyncMock(side_effect=asyncio.TimeoutError),
+                              wait=AsyncMock(), terminate=lambda: None, kill=stop)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(_communicate_git(process, candidates))
+    assert not branch.exists()
+    assert existing.read_text() == "prior"
+    assert head.read_text() == "new"
 
 
 def test_json_empty_diff_and_failed_git_operations(tmp_path, monkeypatch):
