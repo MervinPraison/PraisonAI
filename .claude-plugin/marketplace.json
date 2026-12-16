@@ -1,0 +1,28 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "praisonai",
+  "description": "Agent skills marketplace for PraisonAI",
+  "owner": {
+    "name": "MervinPraison",
+    "url": "https://github.com/MervinPraison"
+  },
+  "plugins": [
+    {
+      "name": "praisonai",
+      "source": "./plugins/praisonai",
+      "description": "Build single agents, multi-agent teams and workflows with PraisonAI in Python or YAML, and connect agents to MCP servers or expose them through the PraisonAI MCP server.",
+      "category": "development",
+      "keywords": [
+        "praisonai",
+        "ai-agents",
+        "multi-agent",
+        "agent-teams",
+        "workflows",
+        "mcp",
+        "yaml",
+        "python",
+        "agent-skills"
+      ]
+    }
+  ]
+}

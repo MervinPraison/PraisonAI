@@ -1,0 +1,20 @@
+{
+  "name": "praisonai",
+  "interface": {
+    "displayName": "PraisonAI"
+  },
+  "plugins": [
+    {
+      "name": "praisonai",
+      "source": {
+        "source": "local",
+        "path": "./plugins/praisonai"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Coding"
+    }
+  ]
+}

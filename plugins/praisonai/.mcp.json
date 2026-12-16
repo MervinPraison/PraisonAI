@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "praisonai": {
+      "command": "praisonai-mcp",
+      "args": [
+        "serve",
+        "--transport",
+        "stdio"
+      ]
+    }
+  }
+}

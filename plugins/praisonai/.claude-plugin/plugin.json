@@ -1,0 +1,25 @@
+{
+  "name": "praisonai",
+  "version": "1.0.0",
+  "description": "Build single agents, multi-agent teams and workflows with PraisonAI in Python or YAML, and connect agents to MCP servers or expose them through the PraisonAI MCP server.",
+  "author": {
+    "name": "MervinPraison",
+    "url": "https://github.com/MervinPraison"
+  },
+  "homepage": "https://praison.ai",
+  "repository": "https://github.com/MervinPraison/PraisonAI",
+  "license": "MIT",
+  "keywords": [
+    "praisonai",
+    "ai-agents",
+    "multi-agent",
+    "agent-teams",
+    "workflows",
+    "mcp",
+    "yaml",
+    "python",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

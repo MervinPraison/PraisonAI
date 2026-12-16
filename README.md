@@ -1281,6 +1281,26 @@ Learn PraisonAI through our comprehensive video series:
 
 ---
 
+## Agent Skills
+
+This repository ships an agent-agnostic skills marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The `praisonai` plugin lives under [`plugins/praisonai/`](plugins/praisonai/) and bundles three skills for AI coding agents: `praisonai-agents`, `praisonai-workflows` and `praisonai-mcp`. It also bundles the PraisonAI MCP server config (`praisonai-mcp serve --transport stdio`, which needs `pip install "praisonai-mcp[all]"`).
+
+```shell
+# Any agent that reads .agents marketplaces: point it at this repo and install praisonai@praisonai
+
+# Codex
+codex plugin marketplace add MervinPraison/PraisonAI
+codex plugin add praisonai@praisonai
+
+# Claude Code
+claude plugin marketplace add MervinPraison/PraisonAI
+claude plugin install praisonai@praisonai
+```
+
+Agents without a plugin system can read the skill files directly from [`plugins/praisonai/skills/`](plugins/praisonai/skills/).
+
+---
+
 ## Contributing
 
 We welcome contributions! Fork the repo, create a branch, and submit a PR → [Contributing Guide](https://github.com/MervinPraison/PraisonAI/blob/main/CONTRIBUTING.md).
