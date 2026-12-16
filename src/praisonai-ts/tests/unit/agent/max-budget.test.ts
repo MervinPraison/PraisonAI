@@ -190,3 +190,33 @@ describe('maxBudget with AI SDK providers and reflection', () => {
     })).rejects.toBe(err);
   });
 });
+
+describe('maxBudget on an AI SDK provider', () => {
+  it('meters generateText and streamText through the provider proxy', async () => {
+    const { AgentBudget } = require('../../../src/agent/features/budget');
+    const usage = { promptTokens: 1000, completionTokens: 1000, totalTokens: 2000 };
+    const provider = {
+      calls: 0,
+      async generateText() { this.calls++; return { text: 'ok', usage }; },
+      async streamText() {
+        this.calls++;
+        return (async function* () { yield { text: 'o' }; yield { text: 'k', usage }; })();
+      },
+    };
+    const budget = new AgentBudget('a', 0.001, 'stop');
+    const metered = budget.meter(provider, 'gpt-4o-mini');
+
+    await expect(metered.generateText({})).resolves.toMatchObject({ text: 'ok' });
+    expect(budget.totalCost).toBeCloseTo(CALL_COST, 10);
+
+    const stream = await metered.streamText({});
+    const chunks: any[] = [];
+    await expect((async () => { for await (const c of stream) chunks.push(c); })())
+      .rejects.toBeInstanceOf(BudgetExceededError);
+    expect(chunks).toHaveLength(2);
+    expect(budget.totalCost).toBeCloseTo(2 * CALL_COST, 10);
+
+    await expect(metered.generateText({})).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(provider.calls).toBe(2);
+  });
+});
