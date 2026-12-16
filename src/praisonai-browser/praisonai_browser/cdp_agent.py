@@ -20,6 +20,8 @@ from .cdp_utils import js_string
 
 logger = logging.getLogger("praisonai.browser.cdp_agent")
 
+_CDP_TIMEOUT = 30
+
 # Suppress verbose LiteLLM and HTTP client debug logs
 logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 logging.getLogger("litellm").setLevel(logging.WARNING)
@@ -167,70 +169,88 @@ class CDPBrowserAgent:
             raise ImportError("aiohttp required: pip install aiohttp")
         
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"http://localhost:{self.port}/json") as resp:
+            async with session.get(f"http://127.0.0.1:{self.port}/json") as resp:
                 if resp.status != 200:
                     raise ConnectionError(f"Chrome not responding on port {self.port}")
                 return await resp.json()
     
+    async def _new_page(self) -> Dict:
+        """Chrome returns the new target directly, independent of /json ordering."""
+        import aiohttp
+
+        async with aiohttp.ClientSession() as session:
+            async with session.put(f"http://127.0.0.1:{self.port}/json/new?about:blank") as resp:
+                resp.raise_for_status()
+                return await resp.json()
+
     async def _connect_to_page(self, url: Optional[str] = None) -> str:
-        """Connect to a page target or create new one."""
+        """Attach without reloading a sole page, or navigate a blank tab to url.
+
+        With a destination, reuse only an unambiguous about:blank target.
+        Otherwise create a new tab and use the ID returned by Chrome.
+        """
         try:
-            import websockets
-        except ImportError:
-            raise ImportError("websockets required: pip install websockets")
-        
-        targets = await self._get_targets()
-        
-        # Find an existing page target
-        # Accept even chrome:// pages like newtab since we'll navigate away
-        page = None
-        for t in targets:
-            if t.get("type") == "page":
-                url = t.get("url", "")
-                # Skip extension pages but allow newtab and other regular pages
-                if url.startswith("chrome-extension://"):
-                    continue
-                page = t
-                break
-        
-        if not page:
-            # No suitable page, need to create one via browser target
-            browser = next((t for t in targets if t.get("type") == "browser"), None)
-            if browser:
-                # Create new tab via Target.createTarget
-                async with websockets.connect(browser["webSocketDebuggerUrl"]) as ws:
-                    await ws.send(json.dumps({
-                        "id": 1,
-                        "method": "Target.createTarget",
-                        "params": {"url": url or "https://www.google.com"}
-                    }))
-                    response = json.loads(await ws.recv())
-                    target_id = response.get("result", {}).get("targetId")
-                    if target_id:
-                        targets = await self._get_targets()
-                        page = next((t for t in targets if t.get("id") == target_id), None)
-        
-        if not page:
-            raise RuntimeError("No page target available")
-        
-        # Connect to page
+            return await asyncio.wait_for(self._open_page(url), _CDP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise asyncio.TimeoutError("Timed out waiting for the Chrome page") from exc
+
+    async def _open_page(self, url: Optional[str]) -> str:
         import websockets
+
+        pages = [
+            t for t in await self._get_targets()
+            if t.get("type") == "page" and not t.get("url", "").startswith("chrome-extension://")
+        ]
+        if url:
+            # Only a single blank tab is safe to reuse. Never overwrite a live page.
+            blanks = [p for p in pages if p.get("url") == "about:blank"]
+            page = blanks[0] if len(blanks) == 1 else await self._new_page()
+        elif len(pages) == 1:
+            page = pages[0]
+        else:
+            raise RuntimeError("Attach requires exactly one eligible page target")
+
         self.ws = await websockets.connect(page["webSocketDebuggerUrl"])
-        
-        # Enable required domains
+        target = (await self._send("Target.getTargetInfo"))["targetInfo"]
+        expected_url = "about:blank" if url else page["url"]
+        if (target["targetId"] != page["id"] or target["type"] != "page"
+                or target["url"] != expected_url):
+            raise RuntimeError("Chrome page target changed before attachment")
+
         await self._send("Page.enable")
         await self._send("DOM.enable")
         await self._send("Runtime.enable")
-        
-        # Navigate if URL provided
-        if url:
-            await self._send("Page.navigate", {"url": url})
-            await asyncio.sleep(2)  # Wait for load
-        
-        return page.get("url", "")
-    
+        if not url:
+            return target["url"]
+
+        navigation = await self._send("Page.navigate", {"url": url})
+        if navigation.get("errorText") or navigation.get("isDownload"):
+            raise RuntimeError(f"Chrome navigation failed: {navigation.get('errorText') or 'download'}")
+
+        # A completed document may still be the old one until this loader commits.
+        while True:
+            frame = (await self._send("Page.getFrameTree"))["frameTree"]["frame"]
+            if frame["id"] != navigation["frameId"] or frame.get("unreachableUrl"):
+                raise RuntimeError("Chrome navigation did not reach the requested page")
+            if not navigation.get("loaderId") or frame["loaderId"] == navigation["loaderId"]:
+                final_url = frame["url"] + frame.get("urlFragment", "")
+                if final_url != url and not final_url.startswith(("https://", "http://")):
+                    raise RuntimeError("Chrome redirected to a non-web destination")
+                ready = await self._send("Runtime.evaluate", {
+                    "expression": "document.readyState === 'complete'",
+                })
+                if ready["result"].get("value") is True:
+                    return final_url
+            await asyncio.sleep(0.05)
+
     async def _send(self, method: str, params: Optional[Dict] = None) -> Dict:
-        """Send CDP command and wait for response."""
+        """Bound the whole exchange, including unrelated CDP events."""
+        try:
+            return await asyncio.wait_for(self._command(method, params), _CDP_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise asyncio.TimeoutError(f"Timed out waiting for {method}") from exc
+
+    async def _command(self, method: str, params: Optional[Dict]) -> Dict:
         self._message_id += 1
         msg_id = self._message_id
         
@@ -1066,12 +1086,12 @@ Respond in this exact JSON format:
         """
         return self._latest_screencast_frame
 
-    async def run(self, goal: str, start_url: str = "https://www.google.com") -> Dict[str, Any]:
+    async def run(self, goal: str, start_url: Optional[str] = "https://www.google.com") -> Dict[str, Any]:
         """Run browser automation to achieve goal.
         
         Args:
             goal: Task to accomplish
-            start_url: Starting URL
+            start_url: Starting URL, or None to attach to a single existing page without reloading.
             
         Returns:
             Result dict with success status and summary
@@ -1104,7 +1124,7 @@ Respond in this exact JSON format:
         try:
             # Connect to Chrome
             logger.info(f"Connecting to Chrome on port {self.port}")
-            await self._connect_to_page(start_url)
+            initial_url = await self._connect_to_page(start_url)
             
             # Create browser agent - use vision model if enabled
             agent_model = self.model
@@ -1137,6 +1157,8 @@ Respond in this exact JSON format:
                     await self._capture_screencast_frame()
                 # Get page state
                 state = await self._get_page_state()
+                if step == 0 and state.url != initial_url:
+                    raise RuntimeError("Chrome page changed before the first observation")
                 
                 if self.verbose or self.debug:
                     logger.info(f"Step {step}: {state.url}")
