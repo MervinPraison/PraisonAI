@@ -233,6 +233,7 @@ class JobExecutor:
         # synchronously and no longer saves, keeping the ceiling check atomic).
         await self.store.save(job)
         async with self._get_semaphore():
+            timeout = job.timeout or self.default_timeout
             try:
                 # Mark as running
                 job.start()
@@ -242,7 +243,6 @@ class JobExecutor:
                 logger.info(f"Job started: {job.id}")
                 
                 # Execute with timeout
-                timeout = job.timeout or self.default_timeout
                 result = await asyncio.wait_for(
                     self._run_agent(job),
                     timeout=timeout
@@ -256,7 +256,7 @@ class JobExecutor:
                 logger.info(f"Job succeeded: {job.id}")
                 
             except asyncio.TimeoutError:
-                job.fail(f"Job timed out after {job.timeout}s")
+                job.fail(f"Job timed out after {timeout}s")
                 await self.store.save(job)
                 await self._notify_progress(job)
                 logger.warning(f"Job timed out: {job.id}")
