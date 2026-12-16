@@ -749,7 +749,7 @@ class OnboardWizard:
             f"  [cyan]{_magic_link_url}[/cyan]\n"
             f"  [dim]Click to authenticate instantly (no token needed)[/dim]\n\n"
             f"[bold]🦅 Dashboard UI:[/bold]\n"
-            f"  [cyan]praisonai dashboard[/cyan]     [dim]→ http://127.0.0.1:8082 (or: praisonai claw)[/dim]\n\n"
+            f"  [cyan]praisonai dashboard[/cyan]     [dim]→ http://127.0.0.1:8082[/dim]\n\n"
             f"[bold]Gateway endpoints:[/bold]\n"
             f"  Health (public):  [cyan]{_health_url}[/cyan]\n"
             f"  Info (authed):    [cyan]{_info_url}[/cyan]\n"

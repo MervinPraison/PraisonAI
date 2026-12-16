@@ -1,7 +1,7 @@
 # AI team chat: four agents working as one team
 #
 # Try it in your browser first (no tokens needed):
-#   praisonai-bot claw --config team-chat.yaml
+#   praisonai-bot dashboard --config team-chat.yaml
 #
 # Then run it in a Telegram group. Each agent posts as its own bot, so you
 # watch the team work turn by turn instead of reading one combined reply.

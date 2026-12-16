@@ -26,7 +26,7 @@ Four agents work as one team, each taking its turn under its own name, with spen
 
 ```bash
 pip install "praisonai[dashboard]"
-praisonai-bot claw --config examples/yaml/team-chat.yaml
+praisonai-bot dashboard --config examples/yaml/team-chat.yaml
 ```
 
 Then run the same team in a Telegram group, each agent as its own bot, with a 07:00 local-time run: `praisonai-bot gateway start --config examples/yaml/team-chat.yaml`. Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
@@ -797,7 +797,7 @@ Connect your AI agents to **Telegram, Discord, Slack, WhatsApp** and more — al
 
 ```bash
 pip install "praisonai[dashboard]"   # or: "praisonai[claw]" (the same extra)
-praisonai dashboard                 # or: praisonai claw (the same app)
+praisonai dashboard
 ```
 
 #### Required Environment Variables

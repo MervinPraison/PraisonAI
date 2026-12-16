@@ -565,13 +565,17 @@ def _generate_dashboard_html(host: str = "localhost") -> str:
 def unified(
     ctx: typer.Context,
     port: Optional[int] = typer.Option(
-        None, "--port", "-p", help="Port (default 8082, the claw dashboard; 3000 with --unified)"
+        None, "--port", "-p", help="Port (default 8082; 3000 with --unified)"
     ),
     host: str = typer.Option("127.0.0.1", "--host", help="Host to bind to (use 0.0.0.0 to expose remotely)"),
     app_file: Optional[str] = typer.Option(
         None, "--app", "-a", help="Custom app.py file (default: ~/.praisonai/claw/app.py)"
     ),
     reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload"),
+    config: Optional[str] = typer.Option(
+        None, "--config", "-c",
+        help="Gateway YAML with a 'rooms:' team; opens a chat with that team",
+    ),
     unified_mode: bool = typer.Option(
         False, "--unified", help="The older launcher: Flow + Claw + Chat UI on one page at port 3000"
     ),
@@ -581,10 +585,10 @@ def unified(
     aiui: bool = typer.Option(False, "--aiui", help="With --unified: use the aiui dashboard interface"),
 ):
     """
-    Launch the PraisonAI Dashboard: the same app as ``praisonai claw``.
+    Launch the PraisonAI Dashboard.
 
-    ``praisonai dashboard`` and ``praisonai claw`` open the same full dashboard
-    (chat, agents, skills, memory, knowledge, cron, kanban, Connect and more).
+    Opens the full dashboard (chat, agents, skills, memory, knowledge, cron,
+    kanban, Connect and more). ``praisonai claw`` is a deprecated alias.
     ``--unified`` (or the older ``--aiui`` / ``--auto-start`` flags) keeps the
     older launcher described below.
 
@@ -608,8 +612,9 @@ def unified(
     6. Optionally uses aiui for enhanced dashboard experience
     
     Examples:
-        praisonai dashboard                           # Same as `praisonai claw` (port 8082)
+        praisonai dashboard                           # Full dashboard on port 8082
         praisonai dashboard --port 9000 --app my-dashboard.py
+        praisonai dashboard --config team-chat.yaml   # Chat with a gateway config's team
         praisonai dashboard --unified                 # Flow + Claw + UI, auto-starts services
         praisonai dashboard --unified --no-auto-start # Unified page only
         praisonai dashboard --unified --aiui          # Unified, aiui interface
@@ -617,11 +622,17 @@ def unified(
     if ctx.invoked_subcommand is not None:
         return
 
-    if not (unified_mode or aiui or auto_start is not None):
-        # Same as `praisonai claw` (praisonai_bot.cli.commands.claw).
+    if not isinstance(config, str):  # direct calls pass Typer's OptionInfo default
+        config = None
+    unified_requested = unified_mode or aiui or auto_start is not None
+    if config and unified_requested:
+        typer.echo("Error: --config opens the team chat; it can't be combined with --unified.", err=True)
+        raise typer.Exit(1)
+    if not unified_requested:
+        # The dashboard itself lives in praisonai_bot.cli.commands.claw.
         from praisonai_bot.cli.commands.claw import claw as _claw
 
-        _claw(ctx, port=port or 8082, host=host, app_file=app_file, reload=reload)
+        _claw(ctx, port=port or 8082, host=host, app_file=app_file, reload=reload, config=config)
         return
     port = port or 3000
     auto_start = True if auto_start is None else auto_start
