@@ -234,7 +234,13 @@ validate_grade() {
   local first_line
   first_line=$(head -n 1 "$1")
   [[ "$first_line" =~ ^SDK\ value:\ (Strong|Marginal|Insufficient)$ ]] ||
-    { echo "Claude did not return a valid SDK value grade" >&2; return 1; }
+    {
+      echo "Claude did not return a valid SDK value grade" >&2
+      # Show what came back so the cause (empty output, usage limit, preamble) is visible.
+      printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1")" >&2
+      head -n 5 "$1" | cut -c1-200 >&2
+      return 1
+    }
 }
 
 read_pr_meta() {
