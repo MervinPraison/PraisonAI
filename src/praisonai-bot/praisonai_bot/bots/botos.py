@@ -1570,12 +1570,11 @@ class BotOS:
             message_id=getattr(message, "message_id", None),
         )
         bot = self.get_bot(platform)
-        # Some adapters (Signal, WhatsApp) call handlers without the access
-        # check, so enforce the privileged-command policy here too.
+        # Check the privileged-command policy here as well as at dispatch.
         adapter = getattr(bot, "_adapter", None) or getattr(bot, "adapter", None)
         policy = getattr(adapter, "_command_policy", None)
         if policy is None:
-            # Signal and WhatsApp don't build a policy; read it from their config.
+            # No policy on the adapter: build one from its config.
             from ._commands import build_command_access_policy
 
             policy = build_command_access_policy(getattr(adapter, "config", None))

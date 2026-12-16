@@ -321,7 +321,7 @@ def test_handoff_chat_command_reads_policy_from_config_when_adapter_has_none():
 
     session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
     adapter = _FakeAdapter(thread_id="T-42")
-    del adapter._command_policy  # like Signal and WhatsApp
+    del adapter._command_policy  # adapter without a built policy
     adapter.config = types.SimpleNamespace(admin_users="someone-else")
     bot = _FakeBot("telegram", adapter=adapter, session=session)
     botos = _make_botos(bot)
