@@ -32,12 +32,17 @@ from praisonai.computer.drivers.bridge import (
     MAX_MEDIA_FRAME_BYTES,
     MEDIA_FRAME_HEADER_FORMAT,
     MEDIA_FRAME_HEADER_LEN,
+    WIRE_PREFIX_FORMAT,
+    WIRE_PREFIX_LEN,
     MediaFrame,
     MediaFrameError,
     MediaFrameKind,
+    WireChannel,
     bind_secure_unix_socket,
+    build_user_sid_sddl,
     decode_jsonrpc_line,
     encode_jsonrpc_stop,
+    encode_wire_frame,
     install_exit_with_parent,
     owner_dacl_sddl,
     resolve_ipc_endpoint,
@@ -246,7 +251,11 @@ def test_bridge_endpoints_and_exit_with_parent():
         "named_pipe",
         r"\\.\pipe\praisonai-computer-alice",
     )
-    assert "OW" in owner_dacl_sddl()
+    assert (
+        build_user_sid_sddl("S-1-5-21-100-200-300-1001")
+        == "D:P(A;;GA;;;SY)(A;;GA;;;S-1-5-21-100-200-300-1001)"
+    )
+    assert "OW" not in owner_dacl_sddl()
 
     # Simulated parent exit triggers callback
     ppid = [5000]
@@ -283,25 +292,40 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
     stop_arrived_before_release = [False]
     server_write_lock = threading.Lock()
 
+    def _recv_exact(conn, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return b""
+            buf.extend(chunk)
+        return bytes(buf)
+
     def server_loop() -> None:
         conn, _ = srv.accept()
         with conn:
-            f = conn.makefile("rwb", buffering=0)
-
             def _send_delayed_reply(reply_id: object) -> None:
                 release_rpc.wait(timeout=2.0)
                 resp = {"jsonrpc": "2.0", "id": reply_id, "result": {"delayed": True}}
+                wire = encode_wire_frame(
+                    WireChannel.RPC, (json.dumps(resp) + "\n").encode("utf-8")
+                )
                 with server_write_lock:
                     try:
-                        f.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        conn.sendall(wire)
                     except OSError:
                         pass
 
             while True:
-                line = f.readline()
-                if not line:
+                hdr = _recv_exact(conn, WIRE_PREFIX_LEN)
+                if not hdr:
                     break
-                req = decode_jsonrpc_line(line)
+                ch_byte, body_len = struct.unpack(WIRE_PREFIX_FORMAT, hdr)
+                assert ch_byte == int(WireChannel.RPC)
+                body = _recv_exact(conn, body_len)
+                if not body:
+                    break
+                req = decode_jsonrpc_line(body)
                 method = req["method"]
                 received_methods.append(method)
                 if method == "stop":
@@ -315,7 +339,10 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
                         target=_send_delayed_reply, args=(req_id,), daemon=True
                     ).start()
                     continue
-                if method == "list_displays":
+                if method == "auth":
+                    assert req["params"]["token"] == "tok-secret"
+                    result = {"ok": True}
+                elif method == "list_displays":
                     result = [
                         {
                             "display_id": "d0",
@@ -353,8 +380,11 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
                 else:
                     result = True
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+                wire = encode_wire_frame(
+                    WireChannel.RPC, (json.dumps(resp) + "\n").encode("utf-8")
+                )
                 with server_write_lock:
-                    f.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    conn.sendall(wire)
 
     t = threading.Thread(target=server_loop, daemon=True)
     t.start()
@@ -473,7 +503,7 @@ def test_bridge_dir_perms_conn_lock_id_validation_and_media_lock(
     t = threading.Thread(target=race_server, daemon=True)
     t.start()
     try:
-        driver = DesktopBridgeDriver(endpoint=str(sock_path), timeout_s=1.0)
+        driver = DesktopBridgeDriver(endpoint=str(sock_path), timeout_s=1.0, framed=False)
         barrier = threading.Barrier(2)
         rpc_out: list[object] = []
 
@@ -512,7 +542,7 @@ def test_bridge_dir_perms_conn_lock_id_validation_and_media_lock(
 
     s1, s2 = _sock.socketpair()
     try:
-        driver = DesktopBridgeDriver(endpoint="/tmp/unused.sock")
+        driver = DesktopBridgeDriver(endpoint="/tmp/unused.sock", framed=False)
         driver._sock = s2
         frame = MediaFrame(kind=MediaFrameKind.JPEG, timestamp=1.5, seq=7, payload=b"\xff\xd8")
         enc = frame.encode()
