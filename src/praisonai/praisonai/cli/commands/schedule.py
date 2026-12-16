@@ -487,6 +487,55 @@ def _resolve_store_job(ident: str):
     return store, (store.get(ident) or store.get_by_name(ident))
 
 
+@app.command("preview")
+def schedule_preview(
+    job_id: str = typer.Argument(..., help="Store job ID or name"),
+    count: int = typer.Option(5, "--count", min=1, max=100, help="Maximum number of estimated runs"),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
+):
+    """Estimate upcoming times without running or changing a schedule."""
+    import json
+    import os
+    import time
+    from datetime import datetime
+    from praisonaiagents.scheduler.due import preview_fire_times, resolve_schedule_timezone
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+
+    output = get_output_controller()
+    store = ConfigYamlScheduleStore()
+    job = store.get(job_id) or store.get_by_name(job_id)
+    if job is None:
+        output.print_error(f"Schedule '{job_id}' not found.")
+        raise typer.Exit(1)
+    try:
+        times = preview_fire_times(job, time.time(), count, store._default_timezone)
+        zone_name = job.schedule.tz or store._default_timezone or os.environ.get("PRAISONAI_SCHEDULE_TIMEZONE")
+        if not zone_name and job.schedule.kind == "at":
+            target = datetime.fromisoformat(job.schedule.at)
+            zone = target.tzinfo
+            zone_name = str(zone) if zone else "local"
+        else:
+            zone = resolve_schedule_timezone(zone_name)
+            zone_name = str(zone)
+        rendered = [datetime.fromtimestamp(t, zone).astimezone(zone).isoformat() for t in times]
+    except (ValueError, TypeError, ImportError) as exc:
+        output.print_error(f"Cannot preview schedule: {exc}")
+        raise typer.Exit(1)
+    payload = {"id": job.id, "name": job.name, "enabled": job.enabled,
+               "timezone": zone_name, "estimated_runs": rendered}
+    if json_output:
+        print(json.dumps(payload))
+    else:
+        status = "enabled" if job.enabled else "paused (assuming resume)"
+        output.print_info(f"{job.name} [{status}] — timezone: {zone_name}")
+        output.print_info("Estimated times; execution conditions and delays can change them:")
+        for item in rendered:
+            output.print_info(f"  {item}")
+        if not rendered:
+            output.print_info("  No upcoming runs")
+    raise typer.Exit(0)
+
+
 @app.command("pause")
 def schedule_pause(
     name: str = typer.Argument(..., help="Schedule name or id"),
