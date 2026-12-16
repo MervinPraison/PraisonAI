@@ -131,6 +131,7 @@ def kanban_create_cmd(
 def kanban_show_cmd(
     task_id: str = typer.Argument(..., help="Task ID to show"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+    dependencies: bool = typer.Option(False, "--dependencies", help="Show unfinished direct dependencies"),
 ):
     """Show detailed task information."""
     output = get_output_controller()
@@ -144,6 +145,7 @@ def kanban_show_cmd(
             raise typer.Exit(1)
         
         comments = store.get_comments(task_id)
+        unfinished = store.get_unfinished_dependencies(task_id) if dependencies else []
         
         if json_output:
             result = {
@@ -151,6 +153,8 @@ def kanban_show_cmd(
                 'comments': [comment.to_dict() for comment in comments],
                 'comment_count': len(comments)
             }
+            if dependencies:
+                result["unfinished_dependencies"] = unfinished
             output.print_json(result)
         else:
             # Pretty print task details
@@ -163,6 +167,11 @@ def kanban_show_cmd(
             output.print_info(f"Board: {task.board}")
             output.print_info(f"Created: {task.created_at.strftime('%Y-%m-%d %H:%M:%S')}")
             output.print_info(f"Updated: {task.updated_at.strftime('%Y-%m-%d %H:%M:%S')}")
+
+            if dependencies:
+                output.print_info(f"Unfinished dependencies ({len(unfinished)}):")
+                for parent in unfinished:
+                    output.print(f"  {parent['id']} [{parent['status']}] {parent['title']}")
             
             if task.body:
                 output.print("")

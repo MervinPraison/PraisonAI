@@ -97,6 +97,14 @@ a session and the job has no explicit session ID. Use `idle_only: true` for
 sessions whose activity can be observed by the gateway. An explicitly bound
 schedule skips the slot when the gateway cannot verify inactivity.
 
+### Inspect unfinished kanban dependencies
+
+Use `praisonai-bot kanban show TASK_ID --dependencies` to see which direct
+parent tasks are unfinished. Add `--json` to read their IDs, titles, and
+statuses from `unfinished_dependencies`. Parents marked done or archived
+are omitted. An empty list means there are no unfinished direct parents.
+The query does not promote or claim the task.
+
 ### List claimable kanban tasks
 
 Use `praisonai-bot kanban list --claimable --json` to find ready tasks without
