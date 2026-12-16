@@ -96,3 +96,10 @@ Schedules default to an isolated turn. For an existing main-session job,
 a session and the job has no explicit session ID. Use `idle_only: true` for
 sessions whose activity can be observed by the gateway. An explicitly bound
 schedule skips the slot when the gateway cannot verify inactivity.
+
+### List claimable kanban tasks
+
+Use `praisonai-bot kanban list --claimable --json` to find ready tasks without
+a claim lock. Add `--board` or `--assignee` to narrow the results.
+Another worker may claim a listed task before you do. Use the store's
+`claim_task` operation to acquire it atomically.

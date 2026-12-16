@@ -61,6 +61,95 @@ def _internal_error():
     )
 
 
+def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
+    """Map provider failures to fixed HTTP payloads without internal details."""
+    from praisonaiagents.errors import LLMError
+    from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
+
+    seen = set()
+    current = exc
+    while isinstance(current, Exception) and id(current) not in seen:
+        seen.add(id(current))
+        # Only consider explicit causes. A local error can have a provider
+        # exception as implicit context simply because it was raised later.
+        provider_error = (
+            isinstance(current, LLMError)
+            or (getattr(current, "status_code", None) is not None and hasattr(current, "response"))
+            or any(
+                cls.__name__ in {"AuthenticationError", "PermissionDeniedError", "RateLimitError", "NotFoundError"}
+                for cls in type(current).__mro__
+            )
+        )
+        if not provider_error:
+            current = current.__cause__
+            continue
+
+        message = str(current).lower()
+        context = current.__context__
+        if (
+            type(current).__module__.startswith("litellm.")
+            and type(context).__module__.startswith("litellm.")
+            and getattr(current, "status_code", None) == 404
+            and getattr(context, "status_code", None) == 404
+        ):
+            # LiteLLM can drop the provider code while wrapping a 404. Use the
+            # underlying 404 only to recover model-specific details, so a
+            # missing endpoint or other resource does not imply model gating.
+            message += " " + str(context).lower()
+        if (
+            getattr(current, "code", None) == "model_not_found"
+            or getattr(current, "error_category", None) == "model_not_found"
+            or "model_not_found" in message
+            or "does not have access to model" in message
+            or ("the model `" in message and "does not exist" in message)
+        ):
+            return {
+                "status": 502,
+                "code": "model_not_entitled",
+                "error": (
+                    "Configured LLM model is unavailable for this API key. "
+                    "Set llm: in agents.yaml or PRAISONAI_MODEL to a model your project can use."
+                ),
+            }
+
+        category = classify_error(current)
+        if category == ErrorCategory.AUTH:
+            return {
+                "status": 502,
+                "code": "auth",
+                "error": "Authentication failed for the configured LLM provider",
+            }
+        if category == ErrorCategory.RATE_LIMIT:
+            return {
+                "status": 503,
+                "code": "rate_limit",
+                "error": "LLM provider rate limit exceeded",
+            }
+        current = current.__cause__
+
+    return None
+
+
+def _agents_invoke_error(exc: Exception):
+    """HTTP response for ``POST /agents`` failures: classified when possible,
+    otherwise opaque 500. Always logs the real cause under ``error_id``."""
+    from fastapi.responses import JSONResponse
+
+    classified = _classify_agents_exception(exc)
+    if classified is None:
+        return _internal_error()
+
+    error_id = _log_error_id()
+    return JSONResponse(
+        {
+            "error": classified["error"],
+            "code": classified["code"],
+            "error_id": error_id,
+        },
+        status_code=classified["status"],
+    )
+
+
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Env var carrying the JSON-serialised {"builder": name, "config": {...}} used by
@@ -526,8 +615,8 @@ Launch PraisonAI servers with unified discovery support.
             try:
                 result = await _run_query(request, query)
                 return {"response": result}
-            except Exception:
-                return _internal_error()
+            except Exception as exc:
+                return _agents_invoke_error(exc)
 
         # Add simple /agents/{agent_name} endpoint for n8n compatibility. The
         # path segment is accepted as a compatibility alias only: it runs the
@@ -554,8 +643,8 @@ Launch PraisonAI servers with unified discovery support.
             try:
                 result = await _run_query(request, query)
                 return {"response": str(result)}
-            except Exception:
-                return _internal_error()
+            except Exception as exc:
+                return _agents_invoke_error(exc)
         
         # Add endpoint to discovery
         discovery.add_endpoint(EndpointInfo(
@@ -1089,8 +1178,8 @@ Launch PraisonAI servers with unified discovery support.
                 query = _query_from_body(body)
                 try:
                     return {"response": await run_query(query)}
-                except Exception:
-                    return _internal_error()
+                except Exception as exc:
+                    return _agents_invoke_error(exc)
 
             self._add_a2a_route(app, run_query)
             discovery.add_provider(ProviderInfo(

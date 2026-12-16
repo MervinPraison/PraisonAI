@@ -32,6 +32,7 @@ def kanban_list_cmd(
     board: str = typer.Option("default", "--board", "-b", help="Board name"),
     limit: int = typer.Option(50, "--limit", "-l", help="Maximum number of tasks to show"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+    claimable: bool = typer.Option(False, "--claimable", help="Show ready tasks without a claim (a snapshot, not a reservation)"),
 ):
     """List kanban tasks with optional filtering."""
     output = get_output_controller()
@@ -45,6 +46,8 @@ def kanban_list_cmd(
             filters['status'] = status
         if assignee:
             filters['assignee'] = assignee
+        if claimable:
+            filters['claimable'] = True
         
         tasks = store.list_tasks(filters)
         
