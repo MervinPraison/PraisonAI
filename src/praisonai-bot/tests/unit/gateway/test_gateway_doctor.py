@@ -7,6 +7,7 @@ Covers:
 """
 
 import asyncio
+from unittest.mock import patch
 
 import pytest
 
@@ -229,10 +230,12 @@ def test_apply_probe_ca_bundle_honors_env(monkeypatch, tmp_path):
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.setenv("PRAISONAI_SSL_CA_BUNDLE", str(ca))
 
-    _apply_probe_ca_bundle()
+    # The helper configures the process environment directly.
+    with patch.dict(os.environ):
+        _apply_probe_ca_bundle()
 
-    assert os.environ["SSL_CERT_FILE"] == str(ca)
-    assert os.environ["REQUESTS_CA_BUNDLE"] == str(ca)
+        assert os.environ["SSL_CERT_FILE"] == str(ca)
+        assert os.environ["REQUESTS_CA_BUNDLE"] == str(ca)
 
 
 def test_apply_probe_ca_bundle_prefers_praisonai_override(monkeypatch, tmp_path):
@@ -249,10 +252,11 @@ def test_apply_probe_ca_bundle_prefers_praisonai_override(monkeypatch, tmp_path)
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.setenv("PRAISONAI_SSL_CA_BUNDLE", str(corp_ca))
 
-    _apply_probe_ca_bundle()
+    with patch.dict(os.environ):
+        _apply_probe_ca_bundle()
 
-    assert os.environ["SSL_CERT_FILE"] == str(corp_ca)
-    assert os.environ["REQUESTS_CA_BUNDLE"] == str(corp_ca)
+        assert os.environ["SSL_CERT_FILE"] == str(corp_ca)
+        assert os.environ["REQUESTS_CA_BUNDLE"] == str(corp_ca)
 
 
 def test_apply_probe_ca_bundle_warns_on_missing_path(monkeypatch, tmp_path, capsys):
