@@ -2964,14 +2964,16 @@ def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optiona
     """Combine two tool policies so a tool must pass both (``None`` = no limit)."""
     if frozen is None or live is None:
         return live if frozen is None else frozen
-    if not all(hasattr(live, a) for a in ("allow_tools", "deny_tools", "deny_substrings")):
-        return _ChainedToolFilter(frozen, live)  # a custom live filter: apply both
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+    if type(live) is not ToolPolicy or type(frozen) is not ToolPolicy:
+        return _ChainedToolFilter(frozen, live)  # custom filter logic: apply both
     allow = (
         live.allow_tools if frozen.allow_tools is None
         else frozen.allow_tools if live.allow_tools is None
         else set(frozen.allow_tools) & set(live.allow_tools)
     )
-    return type(frozen)(
+    return ToolPolicy(
         allow_tools=allow,
         deny_tools=set(frozen.deny_tools) | set(live.deny_tools),
         deny_substrings=list(dict.fromkeys([*frozen.deny_substrings, *live.deny_substrings])),

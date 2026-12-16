@@ -262,3 +262,16 @@ async def test_failed_recovery_under_custom_live_filter_parks_the_saved_policy(t
     entry = max(entries, key=lambda e: e.id)
     grant = _AdmittedTurn.from_dict(json.loads(entry.authority))
     assert grant is not None and grant.tool_policy == UNTRUSTED
+
+
+def test_stricter_tool_policy_keeps_a_tool_policy_subclass_logic():
+    from praisonaiagents.gateway.protocols import ToolPolicy
+    from praisonai_bot.bots._session import _stricter_tool_policy
+
+    class NoReadFile(ToolPolicy):
+        def filter_tools(self, tools):
+            return [t for t in super().filter_tools(tools) if t.__name__ != "read_file"]
+
+    combined = _stricter_tool_policy(ToolPolicy(deny_tools={"run_shell"}), NoReadFile())
+    tools = [_named("run_shell"), _named("read_file"), _named("web_search")]
+    assert [t.__name__ for t in combined.filter_tools(tools)] == ["web_search"]
