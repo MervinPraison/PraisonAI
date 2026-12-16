@@ -466,24 +466,33 @@ class TestBackgroundRunner:
         assert "last_message" not in snapshots[0]["metadata"]
 
     @pytest.mark.asyncio
-    async def test_batch_distinguishes_tasks_with_same_uuid_prefix(self, runner, monkeypatch):
-        import uuid
+    async def test_batch_retries_short_id_collisions(self, runner, monkeypatch):
+        from types import SimpleNamespace
+        from uuid import UUID
 
-        first_id = uuid.UUID("12345678-0000-4000-8000-000000000001")
-        second_id = uuid.UUID("12345678-0000-4000-8000-000000000002")
-        ids = iter([first_id, second_id, first_id])
-        monkeypatch.setattr(uuid, "uuid4", lambda: next(ids))
+        from praisonaiagents.errors import PraisonAIError
+
+        first_id = UUID("12345678-0000-4000-8000-000000000001")
+        collision = UUID("12345678-0000-4000-8000-000000000002")
+        second_id = UUID("23456789-0000-4000-8000-000000000003")
+        ids = iter([first_id, collision, second_id] + [collision] * 4)
+        monkeypatch.setattr(
+            "praisonaiagents.background.task.uuid", SimpleNamespace(uuid4=lambda: next(ids))
+        )
 
         async def echo(value):
             return value
 
         first = await runner.submit(echo, args=("first",))
         second = await runner.submit(echo, args=("second",))
-        with pytest.raises(RuntimeError, match="Duplicate background task ID"):
+        assert first.id == "12345678"
+        assert second.id == "23456789"
+        with pytest.raises(PraisonAIError, match="Could not allocate a unique background task ID"):
             await runner.submit(echo, args=("duplicate",))
         snapshots = await runner.wait_tasks([first.id, second.id])
         assert [s["result"] for s in snapshots] == ["first", "second"]
         assert runner.get_task(first.id) is first
+        assert runner.get_task(second.id) is second
 
     @pytest.mark.asyncio
     async def test_batch_does_not_render_results(self, runner):

@@ -14,6 +14,11 @@ from datetime import datetime
 
 logger = get_logger(__name__)
 
+
+def _new_task_id() -> str:
+    return uuid.uuid4().hex[:8]
+
+
 class TaskStatus(str, Enum):
     """Status of a background task."""
     PENDING = "pending"
@@ -30,7 +35,7 @@ class BackgroundTask:
     Tracks the status, progress, and result of a task running
     in the background.
     """
-    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    id: str = field(default_factory=_new_task_id)
     name: str = ""
     status: TaskStatus = TaskStatus.PENDING
     progress: float = 0.0  # 0.0 to 1.0

@@ -11,7 +11,7 @@ from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from datetime import datetime
 
-from .task import BackgroundTask, TaskStatus
+from .task import BackgroundTask, TaskStatus, _new_task_id
 from .config import BackgroundConfig
 
 logger = get_logger(__name__)
@@ -158,7 +158,14 @@ class BackgroundRunner:
         
         with self._tasks_lock:
             if task.id in self._tasks:
-                raise RuntimeError(f"Duplicate background task ID: {task.id}")
+                for _ in range(3):
+                    task.id = _new_task_id()
+                    if task.id not in self._tasks:
+                        break
+                else:
+                    from ..errors import PraisonAIError
+
+                    raise PraisonAIError("Could not allocate a unique background task ID")
             self._tasks[task.id] = task
         
         # Create the execution coroutine
