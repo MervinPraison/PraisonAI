@@ -151,6 +151,107 @@ def test_handoff_of_empty_session_still_creates_thread():
     assert session.seeded == {}
 
 
+def _command_message(text, user_id="alice", channel_id="D-1"):
+    from praisonaiagents.bots import BotChannel, BotMessage, BotUser
+
+    return BotMessage(
+        content=text,
+        sender=BotUser(user_id=user_id),
+        channel=BotChannel(channel_id=channel_id, channel_type="dm"),
+    )
+
+
+def test_handoff_chat_command_moves_session_and_replies():
+    transcript = [{"role": "user", "content": "start on phone"}]
+    session = _FakeSession({"alice": transcript})
+    adapter = _FakeAdapter(thread_id="T-42")
+    bot = _FakeBot("telegram", adapter=adapter, session=session)
+    botos = _make_botos(bot)
+
+    reply = asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
+    )
+
+    assert reply == "Continued on telegram:C-home:T-42."
+    assert session.seeded["telegram:C-home:T-42"] == transcript
+    # The confirmation went back to the chat the command came from.
+    assert any(chan == "D-1" and text == reply for (chan, text, _t) in bot.sends)
+
+
+def test_handoff_chat_command_reports_why_it_failed():
+    session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
+    bot = _FakeBot("telegram", adapter=_FakeAdapter(threads=False), session=session)
+    botos = _make_botos(bot)
+
+    reply = asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
+    )
+
+    assert reply == "Couldn't hand off to telegram: unsupported."
+    assert session.seeded == {}
+
+
+def test_handoff_chat_command_without_target_shows_usage():
+    session = _FakeSession()
+    adapter = _FakeAdapter()
+    bot = _FakeBot("telegram", adapter=adapter, session=session)
+    botos = _make_botos(bot)
+
+    reply = asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff"))
+    )
+
+    assert reply.startswith("Usage: /handoff")
+    assert adapter.created == []
+
+
+def test_botos_registers_handoff_command_on_each_bot():
+    from praisonai_bot.bots import Bot
+
+    class _CmdAdapter:
+        def __init__(self):
+            self._command_handlers = {}
+
+        def on_command(self, name):
+            def deco(func):
+                self._command_handlers[name] = func
+                return func
+            return deco
+
+    bot = Bot("telegram", token="x")
+    botos = BotOS(bots=[bot])
+    botos._wire_handoff_command()
+
+    assert "handoff" in bot._pending_command_handlers
+    # Handlers queued before start reach the adapter once it is built.
+    adapter = _CmdAdapter()
+    bot._apply_pending_commands(adapter)
+    assert "handoff" in adapter._command_handlers
+
+
+def test_botos_keeps_user_registered_handoff_command():
+    from praisonai_bot.bots import Bot
+
+    bot = Bot("telegram", token="x")
+
+    @bot.on_command("handoff")
+    def mine(message):
+        return "custom"
+
+    BotOS(bots=[bot])._wire_handoff_command()
+
+    assert bot._pending_command_handlers["handoff"] is mine
+
+
+def test_handoff_command_is_admin_only_once_policy_configured():
+    from praisonai_bot.bots._commands import CommandAccessPolicy
+
+    policy = CommandAccessPolicy(admin_users={"admin"})
+    assert policy.can_run("admin", "handoff") is True
+    assert policy.can_run("user", "handoff") is False
+    assert CommandAccessPolicy().can_run("anyone", "handoff") is True
+
+
 if __name__ == "__main__":
     test_handoff_creates_thread_and_seeds_session()
     test_handoff_posts_seed_text_into_new_thread()

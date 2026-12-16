@@ -433,6 +433,9 @@ class BotOS:
         # identity resolver. No-op without a resolver (single-adapter behaviour).
         self._wire_turn_locks()
 
+        # Issue #7730: expose ``handoff()`` as a ``/handoff <target>`` chat command.
+        self._wire_handoff_command()
+
         # Start health monitoring if enabled
         if self._enable_supervision and self._supervisor:
             await self._supervisor.start_health_monitoring()
@@ -1524,6 +1527,68 @@ class BotOS:
             session_key=dest_session_key,
             status="ok",
         )
+
+    def _wire_handoff_command(self) -> None:
+        """Register ``/handoff <target>`` on every managed bot (Issue #7730).
+
+        A handler the user already registered under ``handoff`` is kept.
+        """
+        for platform, bot in self._bots.items():
+            pending = getattr(bot, "_pending_command_handlers", None) or {}
+            adapter = getattr(bot, "_adapter", None)
+            existing = getattr(adapter, "_command_handlers", None) or {}
+            if "handoff" in pending or "handoff" in existing:
+                continue
+            on_command = getattr(bot, "on_command", None)
+            if callable(on_command):
+                on_command("handoff")(partial(self._handle_handoff_command, platform))
+
+    async def _handle_handoff_command(self, platform: str, message: Any) -> str:
+        """Move the sender's conversation to the target named after ``/handoff``.
+
+        Replies in the origin chat with where the conversation continued, or
+        why it could not move (the :class:`ThreadRef` status). Returns the reply.
+        """
+        parts = (getattr(message, "text", "") or "").split(maxsplit=1)
+        target = parts[1].strip() if len(parts) > 1 else ""
+        sender = getattr(message, "sender", None)
+        channel = getattr(message, "channel", None)
+        user_id = str(getattr(sender, "user_id", "") or "")
+        channel_id = str(getattr(channel, "channel_id", "") or "")
+        thread_id = getattr(message, "thread_id", None)
+        origin = SessionSource(
+            platform=platform,
+            channel_id=channel_id,
+            user_id=user_id or None,
+            thread_id=thread_id,
+            message_id=getattr(message, "message_id", None),
+        )
+        if not target:
+            reply = "Usage: /handoff <platform | platform:channel | alias>"
+        else:
+            bot = self.get_bot(platform)
+            session = self._find_session_manager(bot) if bot else None
+            session_key = user_id
+            if session is not None and hasattr(session, "_storage_key"):
+                session_key = session._storage_key(
+                    user_id,
+                    chat_id=channel_id,
+                    thread_id=thread_id or "",
+                    chat_type=getattr(channel, "channel_type", "") or "",
+                )
+            ref = await self.handoff(
+                session_key, target, announce=False, origin=origin
+            )
+            reply = (
+                f"Continued on {ref.target}."
+                if ref.ok
+                else f"Couldn't hand off to {target}: {ref.status}."
+            )
+        try:
+            await self._delivery_router.deliver("origin", reply, origin)
+        except Exception as e:  # pragma: no cover — defensive
+            logger.debug("handoff reply delivery failed: %s", e)
+        return reply
 
     def _export_session_history(self, session_key: str) -> List[Dict[str, Any]]:
         """Read a session's transcript from whichever bot owns *session_key*.
