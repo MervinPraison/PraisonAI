@@ -137,7 +137,20 @@ describe('Agent maxBudget', () => {
     }) as unknown as typeof fetch;
     const a = agent({ maxBudget: 1, stream: true }, strictFetch);
     await expect(a.chat('one')).resolves.toBe('ok');
-    expect(bodies.map((b) => Boolean(b.stream_options))).toEqual([true, false]);
+    // The rejection is remembered: the next stream goes straight through.
+    await expect(a.chat('two')).resolves.toBe('ok');
+    expect(bodies.map((b) => Boolean(b.stream_options))).toEqual([true, false, false]);
+  });
+
+  it('does not retry an unrelated 400 from a streamed call', async () => {
+    const badFetch = jest.fn(async (_url: any, init: any) => {
+      bodies.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ error: { message: 'context length exceeded' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const a = agent({ maxBudget: 1, stream: true }, badFetch);
+    await expect(a.chat('one')).rejects.toThrow();
+    expect(bodies).toHaveLength(1);
   });
 
   it('refuses planning once the budget is spent', async () => {

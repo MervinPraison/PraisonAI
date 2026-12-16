@@ -283,18 +283,26 @@ export class OpenAIService {
         return this.options.onUsage ? { stream_options: { include_usage: true } } : {};
     }
 
+    /** Set once the server has rejected `stream_options`; later streams skip it. */
+    private streamUsageRejected = false;
+
     /**
      * Open a chat stream, asking for usage when metered. Some OpenAI-compatible
-     * servers reject `stream_options` with a 400/422; retry once without it,
-     * so a budget never breaks streaming (that call is then not metered).
+     * servers reject `stream_options`; then stream without it (unmetered) for
+     * the rest of this service's life, and warn once.
      */
     private async createChatStream(client: OpenAI, params: any, signal?: AbortSignal): Promise<any> {
-        const usage = this.streamUsageParams();
+        const usage = this.streamUsageRejected ? {} : this.streamUsageParams();
         try {
             return await client.chat.completions.create({ ...params, ...usage, stream: true }, { signal });
         } catch (err) {
             const status = (err as { status?: number } | null)?.status;
-            if (!usage.stream_options || (status !== 400 && status !== 422)) throw err;
+            const message = String((err as { message?: unknown } | null)?.message ?? '');
+            if (!usage.stream_options || (status !== 400 && status !== 422) || !/stream_options|include_usage/i.test(message)) {
+                throw err;
+            }
+            this.streamUsageRejected = true;
+            void Logger.warn(`[budget] ${this.model}: the server rejected stream_options; streamed calls are not counted toward maxBudget`);
             return await client.chat.completions.create({ ...params, stream: true }, { signal });
         }
     }
