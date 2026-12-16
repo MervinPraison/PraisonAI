@@ -274,8 +274,11 @@ impl WinHookMonitor {
     }
 
     /// Mark an HWND as belonging to PraisonAI's pill/HUD via `SetPropW(hwnd, "PraisonAI.Pill", 1)`.
+    ///
+    /// # Safety
+    /// `hwnd` must be a valid live Win32 window handle.
     #[cfg(windows)]
-    pub fn tag_pill_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    pub unsafe fn tag_pill_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
         let prop: Vec<u16> = PRAISONAI_PILL_WINDOW_PROP
             .encode_utf16()
@@ -285,8 +288,11 @@ impl WinHookMonitor {
     }
 
     /// Check whether an HWND carries the `"PraisonAI.Pill"` window property via `GetPropW`.
+    ///
+    /// # Safety
+    /// `hwnd` must be null or a valid live Win32 window handle.
     #[cfg(windows)]
-    pub fn hwnd_has_pill_prop(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    pub unsafe fn hwnd_has_pill_prop(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetPropW;
         if hwnd.is_null() {
             return false;

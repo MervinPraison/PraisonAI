@@ -1136,3 +1136,62 @@ test('1-Click MCP Bridge card renders safe modes, switches clients/modes, copies
   assert.equal(statusPill.classList.contains('is-ok'), false);
   assert.match(statusPill.textContent, /Setup Needed/);
 });
+
+test('handles stopped session state, retention pruned_count, and permissions/open fallback cleanly', async (t) => {
+  const b = await boot({
+    sessionHandler: (body) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        session_id: body.action === 'stop' ? null : 'sess-live-1',
+        state: body.action === 'stop' ? 'stopped' : 'running',
+        mode: body.mode || 'guide',
+      }),
+    }),
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Start then stop with engine returning state="stopped" clears sessionId cleanly
+  click(b.doc.getElementById('cp-btn-start'));
+  await settle();
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().sessionId, 'sess-live-1');
+
+  click(b.doc.getElementById('cp-btn-stop'));
+  await settle();
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Stopped');
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().sessionId, null);
+
+  // Retention update returning pruned_count surfaces count and refreshes /computer/runs
+  const origFetch = b.window.fetch;
+  b.window.fetch = async (url, opts) => {
+    if (String(url).endsWith('/computer/retention') && opts?.method === 'POST') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, retention: '24h', pruned_count: 2 }) };
+    }
+    if (String(url).endsWith('/computer/permissions/open') && opts?.method === 'POST') {
+      return { ok: false, status: 500, json: async () => ({ ok: false, opened: false, error: 'failed' }) };
+    }
+    return origFetch(url, opts);
+  };
+
+  const runsBefore = b.calls.filter((c) => c.path === '/computer/runs' && c.method === 'GET').length;
+  const retention = b.doc.getElementById('cp-retention-select');
+  retention.value = '24h';
+  retention.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.match(b.doc.getElementById('cp-storage-feedback').textContent, /Pruned 2 expired recordings/i);
+  const runsAfter = b.calls.filter((c) => c.path === '/computer/runs' && c.method === 'GET').length;
+  assert.ok(runsAfter > runsBefore, 'pruned retention update should refresh runs list');
+
+  // Permissions open failure falls back to Tauri open_permission_settings
+  const openBtn = b.doc.querySelector('[data-open-perm="screen_recording"]');
+  assert.ok(openBtn);
+  click(openBtn);
+  await settle();
+  assert.ok(
+    b.tauriCalls.some((c) => c.cmd === 'open_permission_settings' && c.args?.permission === 'screen_recording'),
+    'failed /computer/permissions/open should fall back to Tauri open_permission_settings',
+  );
+});

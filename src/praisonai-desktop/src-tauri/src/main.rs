@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use praisonai_computer_core::driver::{
+    CaptureError, CapturedFrame, DisplayInfo, DriverError, InputAction, KeyModifier, MouseButton,
+    NativeCaptureDriver, NativeInputDriver,
+};
 use praisonai_computer_core::schema::ConfirmPillPayload;
 use praisonai_desktop_core::adopt::{Decision, Observed};
 use praisonai_desktop_core::computer::bridge_server::{
@@ -21,8 +25,8 @@ use praisonai_desktop_core::computer::ipc::{
     current_ipc_endpoint, generate_token, IpcEndpoint, JsonRpcRequest, JsonRpcResponse, MediaFrame,
 };
 use praisonai_desktop_core::computer::overlay::{
-    self, ConfirmDecision, ConfirmPillRequest, OverlayState, OverlayStatus, CONFIRM_LABEL,
-    HUD_LABEL,
+    self, ConfirmDecision, ConfirmPillRequest, HudTrustState, OverlayState, OverlayStatus,
+    CONFIRM_LABEL, HUD_LABEL,
 };
 use praisonai_desktop_core::engine_paths::{
     app_bundle, data_dir, python_candidates, resolve_engine, RealFs as PathFs,
@@ -42,6 +46,7 @@ use praisonai_desktop_core::venv_resolve::{spawn_env, venv_root_for_python, Real
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
@@ -455,15 +460,739 @@ fn make_escape_cancel_callback(
     })
 }
 
+/// Default maximum longest edge (px) when JPEG-encoding bridge screenshots so 4K/5K
+/// displays stay well below the 4 MiB wire frame cap.
+const BRIDGE_CAPTURE_MAX_EDGE: u32 = 1280;
+/// Default JPEG quality for bridge screenshots.
+const BRIDGE_CAPTURE_JPEG_QUALITY: u8 = 72;
+
+/// Pure-Rust RFC 4648 standard base64 encoder matching Python `base64.b64decode`.
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Serialize a [`DisplayInfo`] into the wire JSON object consumed by `bridge.py`.
+fn display_info_to_json(d: &DisplayInfo) -> serde_json::Value {
+    serde_json::json!({
+        "display_id": d.id,
+        "x": d.origin_x,
+        "y": d.origin_y,
+        "width_pt": d.width_pt,
+        "height_pt": d.height_pt,
+        "width_px": d.pixel_width,
+        "height_px": d.pixel_height,
+        "scale_factor": d.scale_factor,
+        "is_primary": d.is_primary,
+    })
+}
+
+/// Map a [`CaptureError`] to a deterministic JSON-RPC error code.
+fn capture_error_code(err: &CaptureError) -> i32 {
+    match err {
+        CaptureError::PermissionDenied | CaptureError::PermissionExpired(_) => -32010,
+        CaptureError::Timeout(_) => -32011,
+        CaptureError::DisplayNotFound(_) => -32012,
+        CaptureError::DesktopUnavailable(_) => -32013,
+        CaptureError::OversizedFrame { .. } => -32014,
+        CaptureError::Unsupported(_) => -32015,
+        CaptureError::PrivateTargetLost { .. }
+        | CaptureError::EncodingFailed(_)
+        | CaptureError::Backend(_) => -32000,
+    }
+}
+
+/// Map a [`DriverError`] to a stable `blocked_reason` string for `bridge.py`'s `ActionResult`.
+fn driver_error_blocked_reason(err: &DriverError) -> &'static str {
+    match err {
+        DriverError::SecureInputActive => "secure_input_active",
+        DriverError::PermissionDenied(_) => "permission_denied",
+        DriverError::DisabledByFlag(_) => "disabled_by_flag",
+        DriverError::ElevatedTargetBlocked(_) => "elevated_target_blocked",
+        DriverError::InvalidInput(_) => "invalid_input",
+        DriverError::Unsupported(_) => "unsupported",
+        DriverError::Backend(_) => "driver_error",
+    }
+}
+
+/// Map a HUD trust state string to its corresponding [`ComputerTrayStatus`].
+fn tray_status_for_hud_state(state: &str) -> ComputerTrayStatus {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "paused" => ComputerTrayStatus::Paused,
+        "drive" | "acting" | "active" | "running" => ComputerTrayStatus::Acting,
+        "idle" | "stopped" => ComputerTrayStatus::Idle,
+        _ => ComputerTrayStatus::Observing,
+    }
+}
+
+/// Build the `overlay_status` JSON response combining window presence and live HUD trust state.
+fn overlay_status_response_json(st: &OverlayStatus, hud: &HudTrustState) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "active": st.active,
+        "canvas_open": st.canvas_open,
+        "hud_open": st.hud_open,
+        "hud_visible": st.hud_open,
+        "confirm_open": st.confirm_open,
+        "confirm_pill_active": st.confirm_pill_active,
+        "canvas_count": st.canvas_count,
+        "generation_id": st.generation_id,
+        "state": hud.state,
+        "message": hud.message,
+        "privacy_masked": hud.privacy_masked,
+    })
+}
+
+fn parse_key_modifier(token: &str) -> Option<KeyModifier> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => Some(KeyModifier::Shift),
+        "ctrl" | "control" | "lctrl" | "rctrl" | "control_l" | "control_r" => {
+            Some(KeyModifier::Control)
+        }
+        "alt" | "option" | "opt" | "lalt" | "ralt" | "alt_l" | "alt_r" => {
+            Some(KeyModifier::OptionAlt)
+        }
+        "cmd" | "command" | "super" | "meta" | "win" | "gui" | "super_l" | "super_r" => {
+            Some(KeyModifier::CommandSuper)
+        }
+        _ => None,
+    }
+}
+
+fn extract_xy(obj: &serde_json::Value) -> Option<(f64, f64)> {
+    let x = obj.get("x").and_then(|v| v.as_f64())?;
+    let y = obj.get("y").and_then(|v| v.as_f64())?;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+/// Parse an `execute_action` JSON-RPC parameter object (matching `bridge.py:1564`)
+/// into a strongly typed [`InputAction`].
+fn parse_execute_action(params: &serde_json::Value) -> Result<InputAction, String> {
+    let verb = params
+        .get("verb")
+        .or_else(|| params.get("action"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "execute_action requires a non-empty 'verb'".to_string())?;
+
+    let display_id = params
+        .get("display_id")
+        .or_else(|| params.get("metadata").and_then(|m| m.get("display_id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // `bridge.py` sends NORM1000 coordinates (`NormPoint`) by default.
+    let normalized = params
+        .get("normalized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let point = params
+        .get("point")
+        .and_then(extract_xy)
+        .or_else(|| extract_xy(params));
+
+    match verb.as_str() {
+        "click" | "left_click" => {
+            let (x, y) = point.ok_or_else(|| format!("{verb} requires 'point' {{x, y}}"))?;
+            Ok(InputAction::MouseClick {
+                x,
+                y,
+                button: MouseButton::Left,
+                clicks: 1,
+                display_id,
+                normalized,
+            })
+        }
+        "double_click" => {
+            let (x, y) = point.ok_or_else(|| "double_click requires 'point' {x, y}".to_string())?;
+            Ok(InputAction::MouseClick {
+                x,
+                y,
+                button: MouseButton::Left,
+                clicks: 2,
+                display_id,
+                normalized,
+            })
+        }
+        "triple_click" => {
+            let (x, y) = point.ok_or_else(|| "triple_click requires 'point' {x, y}".to_string())?;
+            Ok(InputAction::MouseClick {
+                x,
+                y,
+                button: MouseButton::Left,
+                clicks: 3,
+                display_id,
+                normalized,
+            })
+        }
+        "right_click" => {
+            let (x, y) = point.ok_or_else(|| "right_click requires 'point' {x, y}".to_string())?;
+            Ok(InputAction::MouseClick {
+                x,
+                y,
+                button: MouseButton::Right,
+                clicks: 1,
+                display_id,
+                normalized,
+            })
+        }
+        "middle_click" => {
+            let (x, y) = point.ok_or_else(|| "middle_click requires 'point' {x, y}".to_string())?;
+            Ok(InputAction::MouseClick {
+                x,
+                y,
+                button: MouseButton::Middle,
+                clicks: 1,
+                display_id,
+                normalized,
+            })
+        }
+        "move" | "mouse_move" | "hover" => {
+            let (x, y) = point.ok_or_else(|| format!("{verb} requires 'point' {{x, y}}"))?;
+            Ok(InputAction::MouseMove {
+                x,
+                y,
+                display_id,
+                normalized,
+            })
+        }
+        "drag" | "mouse_drag" => {
+            let (from_x, from_y) =
+                point.ok_or_else(|| format!("{verb} requires 'point' {{x, y}}"))?;
+            let (to_x, to_y) = params
+                .get("end_point")
+                .and_then(extract_xy)
+                .ok_or_else(|| format!("{verb} requires 'end_point' {{x, y}}"))?;
+            let duration_ms = params
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(180);
+            Ok(InputAction::MouseDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button: MouseButton::Left,
+                duration_ms,
+                display_id,
+                normalized,
+            })
+        }
+        "scroll" | "mouse_scroll" => {
+            let (x, y) = point.unwrap_or((500.0, 500.0));
+            let delta_x = params
+                .get("delta_x")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let delta_y = params
+                .get("delta_y")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            Ok(InputAction::MouseScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                display_id,
+                normalized,
+            })
+        }
+        "type" | "type_text" => {
+            let text = params
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("{verb} requires 'text' string"))?;
+            Ok(InputAction::TypeText {
+                text: text.to_string(),
+            })
+        }
+        "key" | "key_press" | "hotkey" => {
+            let mut modifiers: Vec<KeyModifier> = Vec::new();
+            let mut primary_key: Option<String> = None;
+
+            if let Some(keys) = params.get("keys").and_then(|v| v.as_array()) {
+                for raw in keys.iter().filter_map(|v| v.as_str()) {
+                    let tok = raw.trim();
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    if let Some(m) = parse_key_modifier(tok) {
+                        if !modifiers.contains(&m) {
+                            modifiers.push(m);
+                        }
+                    } else {
+                        primary_key = Some(tok.to_string());
+                    }
+                }
+            }
+
+            if let Some(raw_key) = params
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if raw_key.contains('+') && raw_key.len() > 1 {
+                    for part in raw_key.split('+') {
+                        let tok = part.trim();
+                        if tok.is_empty() {
+                            continue;
+                        }
+                        if let Some(m) = parse_key_modifier(tok) {
+                            if !modifiers.contains(&m) {
+                                modifiers.push(m);
+                            }
+                        } else {
+                            primary_key = Some(tok.to_string());
+                        }
+                    }
+                } else {
+                    primary_key = Some(raw_key.to_string());
+                }
+            }
+
+            let key = primary_key
+                .ok_or_else(|| format!("{verb} requires a non-empty 'key' or 'keys'"))?;
+            Ok(InputAction::KeyCombo { key, modifiers })
+        }
+        other => Err(format!("unsupported action verb: {other}")),
+    }
+}
+
+/// Release any held OS keyboard modifier keys so emergency stops never leave stuck modifiers.
+fn release_all_modifiers_native() -> Result<(), DriverError> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_graphics::{
+            CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+            CGEventTapLocation,
+        };
+        use praisonai_computer_core::schema::event_tag_for_pid;
+
+        let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+            return Ok(());
+        };
+        let tag = event_tag_for_pid(std::process::id());
+        CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
+        CGEventSource::set_user_data(Some(&source), tag);
+        // Command (L/R), Shift (L/R), Option (L/R), Control (L/R).
+        for keycode in [55u16, 54, 56, 60, 58, 61, 59, 62] {
+            if let Some(ev) = CGEvent::new_keyboard_event(Some(&source), keycode, false) {
+                CGEvent::set_flags(Some(&ev), CGEventFlags(0));
+                CGEvent::set_integer_value_field(
+                    Some(&ev),
+                    CGEventField::EventSourceUserData,
+                    tag,
+                );
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use praisonai_computer_core::schema::event_tag_for_pid;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+            VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        };
+
+        let tag = event_tag_for_pid(std::process::id()) as usize;
+        let vks = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+        let mut inputs: Vec<INPUT> = vks
+            .iter()
+            .map(|&vk| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: tag,
+                    },
+                },
+            })
+            .collect();
+        unsafe {
+            let _ = SendInput(
+                inputs.len() as u32,
+                inputs.as_mut_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Ok(())
+    }
+}
+
+/// Abstract bridge backend used by [`dispatch_bridge_rpc`] so all RPC routing logic is
+/// directly unit-testable without requiring a live GUI session or real display server.
+trait BridgeRpcBackend {
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError>;
+    fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError>;
+    fn dispatch_input(
+        &self,
+        action: &InputAction,
+        displays: &[DisplayInfo],
+        target_pid: Option<u32>,
+    ) -> Result<(), DriverError>;
+    fn release_all_modifiers(&self) -> Result<(), DriverError>;
+    fn is_secure_input_active(&self) -> bool;
+    fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)>;
+    fn overlay_status_update(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<(OverlayStatus, HudTrustState), (i32, String)>;
+}
+
+/// Dispatch Computer Use driver & HUD-state bridge RPCs against `backend`.
+///
+/// Unknown methods always fail closed with JSON-RPC `-32601` (`method not found`).
+fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
+    backend: &B,
+    req: JsonRpcRequest,
+) -> JsonRpcResponse {
+    match req.method.as_str() {
+        "ping" => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+        "list_displays" => match backend.list_displays() {
+            Ok(displays) => {
+                let items: Vec<serde_json::Value> =
+                    displays.iter().map(display_info_to_json).collect();
+                JsonRpcResponse::ok(req.id, serde_json::Value::Array(items))
+            }
+            Err(e) => JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string()),
+        },
+        "capture_frame" => {
+            let display_id = req
+                .params
+                .get("display_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let frame = match backend.capture_display(display_id) {
+                Ok(f) => f,
+                Err(e) => {
+                    return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+                }
+            };
+            let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
+                Ok(s) => s,
+                Err(e) => {
+                    return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+                }
+            };
+            let jpeg = match scaled.encode_jpeg(BRIDGE_CAPTURE_JPEG_QUALITY) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+                }
+            };
+            let displays = backend.list_displays().unwrap_or_default();
+            let geom_json = displays
+                .iter()
+                .find(|d| d.id == frame.display_id || d.numeric_id.to_string() == frame.display_id)
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first())
+                .map(display_info_to_json)
+                .unwrap_or_else(|| {
+                    let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.0 {
+                        frame.scale_factor
+                    } else {
+                        1.0
+                    };
+                    serde_json::json!({
+                        "display_id": frame.display_id,
+                        "x": 0.0,
+                        "y": 0.0,
+                        "width_pt": f64::from(frame.width) / scale,
+                        "height_pt": f64::from(frame.height) / scale,
+                        "width_px": frame.width,
+                        "height_px": frame.height,
+                        "scale_factor": scale,
+                        "is_primary": true,
+                    })
+                });
+            let image_b64 = base64_encode(&jpeg);
+            JsonRpcResponse::ok(
+                req.id,
+                serde_json::json!({
+                    "geometry": geom_json,
+                    "image_b64": image_b64,
+                    "mime_type": "image/jpeg",
+                    "width": scaled.width,
+                    "height": scaled.height,
+                    "generation_id": 0,
+                    "capture_ntp_ms": frame.timestamp_ms,
+                    "display_id": frame.display_id,
+                }),
+            )
+        }
+        "snapshot_a11y" => JsonRpcResponse::ok(
+            req.id,
+            serde_json::json!({
+                "nodes": [],
+                "app_name": "",
+                "bundle_id": "",
+                "pid": serde_json::Value::Null,
+                "truncated": false,
+            }),
+        ),
+        "execute_action" => {
+            let action = match parse_execute_action(&req.params) {
+                Ok(a) => a,
+                Err(e) => return JsonRpcResponse::err(req.id, -32602, e),
+            };
+            let action_id = req
+                .params
+                .get("action_id")
+                .or_else(|| req.params.get("metadata").and_then(|m| m.get("action_id")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let target_pid = req
+                .params
+                .get("target_pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 0);
+            let displays = backend.list_displays().unwrap_or_default();
+            match backend.dispatch_input(&action, &displays, target_pid) {
+                Ok(()) => JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "success": true,
+                        "action_id": action_id,
+                        "message": "ok",
+                        "delivered_via": "native_driver",
+                        "stale_fence": false,
+                        "blocked_reason": "",
+                        "metadata": {},
+                    }),
+                ),
+                Err(err) => JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "success": false,
+                        "action_id": action_id,
+                        "message": err.to_string(),
+                        "delivered_via": "native_driver",
+                        "stale_fence": false,
+                        "blocked_reason": driver_error_blocked_reason(&err),
+                        "metadata": {},
+                    }),
+                ),
+            }
+        }
+        "release_all_modifiers" => match backend.release_all_modifiers() {
+            Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+            Err(e) => JsonRpcResponse::err(req.id, -32000, e.to_string()),
+        },
+        "is_secure_input_active" => {
+            JsonRpcResponse::ok(req.id, serde_json::Value::Bool(backend.is_secure_input_active()))
+        }
+        "frontmost_app" | "window_at" => JsonRpcResponse::ok(
+            req.id,
+            serde_json::json!({
+                "pid": serde_json::Value::Null,
+                "app_name": "",
+            }),
+        ),
+        "overlay_status" | "overlay.status" => {
+            let res = if overlay::has_hud_state_update(&req.params) {
+                backend.overlay_status_update(&req.params)
+            } else {
+                backend.overlay_status_query()
+            };
+            match res {
+                Ok((st, hud)) => {
+                    JsonRpcResponse::ok(req.id, overlay_status_response_json(&st, &hud))
+                }
+                Err((code, msg)) => JsonRpcResponse::err(req.id, code, msg),
+            }
+        }
+        "overlay_set_state" | "overlay.set_state" | "hud_state" => {
+            match backend.overlay_status_update(&req.params) {
+                Ok((st, hud)) => {
+                    JsonRpcResponse::ok(req.id, overlay_status_response_json(&st, &hud))
+                }
+                Err((code, msg)) => JsonRpcResponse::err(req.id, code, msg),
+            }
+        }
+        other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {other}")),
+    }
+}
+
 /// Default bridge handler wired to the live Tokio `BridgeServer`.
 struct DesktopBridgeHandler {
     app: tauri::AppHandle,
 }
 
+impl BridgeRpcBackend for DesktopBridgeHandler {
+    fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
+        #[cfg(target_os = "macos")]
+        {
+            praisonai_computer_core::macos::capture::MacCaptureDriver::default().list_displays()
+        }
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::windows::WinCaptureDriver::default().list_displays()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            praisonai_computer_core::linux::LinuxDriver::default().list_displays()
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        {
+            Err(CaptureError::Unsupported(
+                "native capture driver unavailable on this platform".into(),
+            ))
+        }
+    }
+
+    fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
+        #[cfg(target_os = "macos")]
+        {
+            praisonai_computer_core::macos::capture::MacCaptureDriver::default()
+                .capture_display(display_id)
+        }
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::windows::WinCaptureDriver::default()
+                .capture_display(display_id)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            praisonai_computer_core::linux::LinuxDriver::default().capture_display(display_id)
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        {
+            let _ = display_id;
+            Err(CaptureError::Unsupported(
+                "native capture driver unavailable on this platform".into(),
+            ))
+        }
+    }
+
+    fn dispatch_input(
+        &self,
+        action: &InputAction,
+        displays: &[DisplayInfo],
+        target_pid: Option<u32>,
+    ) -> Result<(), DriverError> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut driver = praisonai_computer_core::macos::input::MacInputDriver::default();
+            if let Some(pid) = target_pid {
+                driver = driver.with_private_target(pid, None);
+            }
+            driver.dispatch(action, displays)
+        }
+        #[cfg(windows)]
+        {
+            let _ = target_pid;
+            praisonai_computer_core::windows::WinInputDriver::default().dispatch(action, displays)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = target_pid;
+            praisonai_computer_core::linux::LinuxDriver::default().dispatch(action, displays)
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        {
+            let _ = (action, displays, target_pid);
+            Err(DriverError::Unsupported(
+                "native input driver unavailable on this platform".into(),
+            ))
+        }
+    }
+
+    fn release_all_modifiers(&self) -> Result<(), DriverError> {
+        release_all_modifiers_native()
+    }
+
+    fn is_secure_input_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            praisonai_computer_core::macos::input::MacInputDriver::default()
+                .is_secure_input_active()
+        }
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::windows::WinInputDriver::default().is_secure_input_active()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            praisonai_computer_core::linux::LinuxDriver::default().is_secure_input_active()
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+        let Some(state) = self.app.try_state::<AppState>() else {
+            return Err((-32000, "app state unavailable".into()));
+        };
+        Ok((
+            overlay::status(&self.app, &state.overlay),
+            state.overlay.hud_state(),
+        ))
+    }
+
+    fn overlay_status_update(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+        let Some(state) = self.app.try_state::<AppState>() else {
+            return Err((-32000, "app state unavailable".into()));
+        };
+        let hud = overlay::emit_hud_state(&self.app, &state.overlay, params);
+        tray::set_computer_status(&self.app, tray_status_for_hud_state(&hud.state));
+        Ok((overlay::status(&self.app, &state.overlay), hud))
+    }
+}
+
 impl BridgeHandler for DesktopBridgeHandler {
     fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
         match req.method.as_str() {
-            "ping" => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
             "stop" => {
                 let session_id = req
                     .params
@@ -514,16 +1243,6 @@ impl BridgeHandler for DesktopBridgeHandler {
                     }
                     Err(e) => JsonRpcResponse::err(req.id, -32000, e),
                 }
-            }
-            "overlay_status" | "overlay.status" => {
-                let Some(state) = self.app.try_state::<AppState>() else {
-                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
-                };
-                let st = overlay::status(&self.app, &state.overlay);
-                JsonRpcResponse::ok(
-                    req.id,
-                    serde_json::to_value(st).unwrap_or_else(|_| serde_json::json!({ "ok": true })),
-                )
             }
             "overlay_annotate" | "overlay.annotate" => {
                 let Some(state) = self.app.try_state::<AppState>() else {
@@ -606,7 +1325,12 @@ impl BridgeHandler for DesktopBridgeHandler {
                         reason: "cancelled".into(),
                     },
                     Err(_elapsed) => {
-                        overlay::cancel_pending_confirm(&self.app, &state.overlay, "timeout");
+                        overlay::cancel_pending_confirm_if_matches(
+                            &self.app,
+                            &state.overlay,
+                            &action_id,
+                            "timeout",
+                        );
                         ConfirmDecision {
                             action_id,
                             approved: false,
@@ -623,6 +1347,34 @@ impl BridgeHandler for DesktopBridgeHandler {
                         "decision": if decision.approved { "allow" } else { "deny" },
                         "reason": decision.reason,
                     }),
+                )
+            }
+            "dismiss_confirm" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                let reason = req
+                    .params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dismissed");
+                let target_id = req
+                    .params
+                    .get("action_id")
+                    .or_else(|| req.params.get("request_id"))
+                    .and_then(|v| v.as_str());
+                let cancelled = match target_id {
+                    Some(id) if !id.is_empty() => overlay::cancel_pending_confirm_if_matches(
+                        &self.app,
+                        &state.overlay,
+                        id,
+                        reason,
+                    ),
+                    _ => overlay::cancel_pending_confirm(&self.app, &state.overlay, reason),
+                };
+                JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "dismissed": cancelled.is_some() }),
                 )
             }
             "overlay.confirm" => {
@@ -657,20 +1409,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                     }
                 }
             }
-            other => {
-                let _ = self.app.emit_to(
-                    "main",
-                    "computer-bridge-rpc",
-                    serde_json::json!({
-                        "method": other,
-                        "params": req.params,
-                    }),
-                );
-                JsonRpcResponse::ok(
-                    req.id,
-                    serde_json::json!({ "ok": true, "forwarded": true, "method": other }),
-                )
-            }
+            _ => dispatch_bridge_rpc(self, req),
         }
     }
 
@@ -1448,6 +2187,287 @@ fn computer_confirm_pending(
     Ok(overlay::pending_confirm(&state.overlay))
 }
 
+/// Loopback authenticated HTTP POST helper returning parsed JSON on 2xx responses.
+fn post_engine_json(
+    port: u16,
+    path: &str,
+    token: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("could not connect to local engine on :{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let body = payload.to_string();
+    let trimmed_token = token.trim();
+    let auth_headers = if trimmed_token.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Authorization: Bearer {trimmed_token}\r\nX-PraisonAI-Token: {trimmed_token}\r\n"
+        )
+    };
+    let request = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: tauri://localhost\r\n\
+         {auth_headers}\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("failed sending request to local engine: {e}"))?;
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|e| format!("failed reading response from local engine: {e}"))?;
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let raw_body = response.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    if !(200..300).contains(&status) {
+        return Err(format!("local engine returned HTTP {status}: {raw_body}"));
+    }
+    let parsed = if raw_body.is_empty() {
+        serde_json::json!({ "ok": true })
+    } else {
+        serde_json::from_str::<serde_json::Value>(raw_body)
+            .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": raw_body }))
+    };
+    if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let err_msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("engine rejected session update");
+        return Err(err_msg.to_string());
+    }
+    Ok(parsed)
+}
+
+async fn hud_set_session_paused(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    paused: bool,
+) -> Result<serde_json::Value, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
+        return Err("computer HUD pause/resume is not permitted from this window".into());
+    }
+    let (active_port, engine_token) = {
+        let state = app
+            .try_state::<AppState>()
+            .ok_or_else(|| "app state unavailable".to_string())?;
+        let port = state
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| e.port)
+            .or_else(|| {
+                *state
+                    .adopted_port
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+        let tok = state
+            .engine_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (port, tok)
+    };
+    let port = active_port.ok_or_else(|| "Computer engine is not running".to_string())?;
+    let action = if paused { "pause" } else { "resume" };
+    let target_session_state = if paused { "paused" } else { "running" };
+    let req_body = serde_json::json!({
+        "action": action,
+        "state": target_session_state,
+    });
+
+    let engine_resp = tauri::async_runtime::spawn_blocking(move || {
+        post_engine_json(
+            port,
+            "/computer/session",
+            &engine_token,
+            &req_body,
+            Duration::from_secs(3),
+        )
+    })
+    .await
+    .map_err(|e| format!("HUD {action} task failed: {e}"))??;
+
+    let mut hud_state_name = if paused { "paused" } else { "drive" }.to_string();
+    if let Some(state) = app.try_state::<AppState>() {
+        if paused {
+            overlay::cancel_pending_confirm(&app, &state.overlay, "paused");
+        }
+        let target_hud_state = if paused {
+            "paused".to_string()
+        } else {
+            let prev = state.overlay.last_active_hud_state();
+            if prev.is_empty() || prev == "paused" || prev == "stopped" {
+                "drive".to_string()
+            } else {
+                prev
+            }
+        };
+        let hud = overlay::emit_hud_state(
+            &app,
+            &state.overlay,
+            &serde_json::json!({
+                "state": target_hud_state,
+                "paused": paused,
+                "message": "",
+            }),
+        );
+        hud_state_name = hud.state.clone();
+        send_bridge_notification(
+            &state,
+            JsonRpcRequest::new(
+                None,
+                "computer.toggle_pause",
+                serde_json::json!({
+                    "action": action,
+                    "paused": paused,
+                    "source": "hud",
+                }),
+            ),
+        );
+    }
+
+    let tray_next = if paused {
+        ComputerTrayStatus::Paused
+    } else {
+        tray_status_for_hud_state(&hud_state_name)
+    };
+    tray::set_computer_status(&app, tray_next);
+    let _ = app.emit_to(
+        "main",
+        "computer-toggle-pause",
+        serde_json::json!({
+            "action": action,
+            "paused": paused,
+            "source": "hud",
+            "status": tray_next.as_str(),
+        }),
+    );
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "paused": paused,
+        "state": target_session_state,
+        "hud_state": hud_state_name,
+        "engine": engine_resp,
+    }))
+}
+
+/// Pause the active Computer Use session from the HUD capsule or main window.
+#[tauri::command]
+async fn computer_hud_pause(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    hud_set_session_paused(window, app, true).await
+}
+
+/// Resume the active Computer Use session from the HUD capsule or main window.
+#[tauri::command]
+async fn computer_hud_resume(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    hud_set_session_paused(window, app, false).await
+}
+
+/// Fixed OS target for opening system permission settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionSettingsTarget {
+    Uri(&'static str),
+    LinuxPanel(&'static str),
+}
+
+/// Strict allowlist mapping a Computer Use permission key to a fixed OS settings target.
+///
+/// Rejects arbitrary URLs, schemes, or unrecognized permission names.
+fn resolve_permission_settings_target(
+    permission: &str,
+    os: &str,
+) -> Result<PermissionSettingsTarget, String> {
+    let key = permission.trim();
+    match (key, os) {
+        ("screen_recording", "macos") => Ok(PermissionSettingsTarget::Uri(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        )),
+        ("accessibility", "macos") => Ok(PermissionSettingsTarget::Uri(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        )),
+        ("microphone", "macos") => Ok(PermissionSettingsTarget::Uri(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+        )),
+        ("screen_recording", "windows") => Ok(PermissionSettingsTarget::Uri("ms-settings:privacy")),
+        ("accessibility", "windows") => {
+            Ok(PermissionSettingsTarget::Uri("ms-settings:easeofaccess"))
+        }
+        ("microphone", "windows") => {
+            Ok(PermissionSettingsTarget::Uri("ms-settings:privacy-microphone"))
+        }
+        ("screen_recording", "linux") => Ok(PermissionSettingsTarget::LinuxPanel("privacy")),
+        ("accessibility", "linux") => Ok(PermissionSettingsTarget::LinuxPanel("universal-access")),
+        ("microphone", "linux") => Ok(PermissionSettingsTarget::LinuxPanel("sound")),
+        ("screen_recording" | "accessibility" | "microphone", other_os) => Err(format!(
+            "unsupported OS for opening permission settings: {other_os}"
+        )),
+        _ => Err(format!(
+            "unsupported permission '{key}': expected one of screen_recording, accessibility, microphone"
+        )),
+    }
+}
+
+/// Main-window-guarded command that opens the OS System Settings pane for an allowlisted
+/// Computer Use permission (`screen_recording`, `accessibility`, `microphone`).
+#[tauri::command]
+fn open_permission_settings(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    permission: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let trimmed = permission.trim().to_string();
+    let target = resolve_permission_settings_target(&trimmed, std::env::consts::OS)?;
+    match target {
+        PermissionSettingsTarget::Uri(uri) => {
+            app.opener()
+                .open_url(uri, None::<&str>)
+                .map_err(|e| format!("failed to open system settings for {trimmed}: {e}"))?;
+        }
+        PermissionSettingsTarget::LinuxPanel(panel) => {
+            let mut cmd = std::process::Command::new("gnome-control-center");
+            no_console(&mut cmd);
+            let launched = cmd.arg(panel).spawn().is_ok();
+            if !launched {
+                app.opener()
+                    .open_url("settings://privacy", None::<&str>)
+                    .map_err(|e| format!("failed to open Linux settings for {trimmed}: {e}"))?;
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "permission": trimmed,
+    }))
+}
+
 /// Resolve the active `ConfirmPill` waiter, stop Escape monitoring, and hide `computer-confirm`.
 #[tauri::command]
 fn computer_confirm_respond(
@@ -2218,6 +3238,9 @@ fn main() {
             computer_overlay_close,
             computer_overlay_status,
             computer_emergency_stop,
+            computer_hud_pause,
+            computer_hud_resume,
+            open_permission_settings,
             computer_confirm_show,
             computer_confirm_pending,
             computer_confirm_respond,
@@ -2391,5 +3414,501 @@ mod hotkey_tests {
             resolve_signed_updater_pubkey(false, Some("dW50cnVzdGVk"), None).unwrap(),
             "dW50cnVzdGVk"
         );
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    struct MockBridgeBackend {
+        displays: Mutex<Result<Vec<DisplayInfo>, CaptureError>>,
+        frame: Mutex<Option<Result<CapturedFrame, CaptureError>>>,
+        dispatched: Mutex<Vec<(InputAction, Option<u32>)>>,
+        dispatch_err: Mutex<Option<DriverError>>,
+        modifiers_released: AtomicBool,
+        secure_input: AtomicBool,
+        overlay: OverlayState,
+        status_updates: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl MockBridgeBackend {
+        fn sample() -> Self {
+            Self {
+                displays: Mutex::new(Ok(vec![DisplayInfo {
+                    id: "display-1".into(),
+                    numeric_id: 1,
+                    name: "Built-in Retina".into(),
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width_pt: 1512.0,
+                    height_pt: 982.0,
+                    pixel_width: 3024,
+                    pixel_height: 1964,
+                    scale_factor: 2.0,
+                    is_primary: true,
+                }])),
+                frame: Mutex::new(Some(Ok(CapturedFrame {
+                    display_id: "display-1".into(),
+                    width: 8,
+                    height: 8,
+                    stride: 32,
+                    format: praisonai_computer_core::driver::PixelFormat::Rgba8,
+                    pixels: vec![128u8; 8 * 8 * 4],
+                    timestamp_ms: 1_700_000_000_000,
+                    scale_factor: 2.0,
+                }))),
+                dispatched: Mutex::new(Vec::new()),
+                dispatch_err: Mutex::new(None),
+                modifiers_released: AtomicBool::new(false),
+                secure_input: AtomicBool::new(false),
+                overlay: OverlayState::default(),
+                status_updates: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn mock_overlay_status(&self) -> OverlayStatus {
+            OverlayStatus {
+                active: true,
+                canvas_open: true,
+                hud_open: true,
+                confirm_open: false,
+                confirm_pill_active: false,
+                canvas_count: 1,
+                generation_id: 3,
+            }
+        }
+    }
+
+    impl BridgeRpcBackend for MockBridgeBackend {
+        fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
+            self.displays.lock().unwrap().clone()
+        }
+
+        fn capture_display(&self, _display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
+            self.frame
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Err(CaptureError::PermissionDenied))
+        }
+
+        fn dispatch_input(
+            &self,
+            action: &InputAction,
+            _displays: &[DisplayInfo],
+            target_pid: Option<u32>,
+        ) -> Result<(), DriverError> {
+            self.dispatched
+                .lock()
+                .unwrap()
+                .push((action.clone(), target_pid));
+            if let Some(err) = self.dispatch_err.lock().unwrap().clone() {
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        fn release_all_modifiers(&self) -> Result<(), DriverError> {
+            self.modifiers_released.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_secure_input_active(&self) -> bool {
+            self.secure_input.load(Ordering::SeqCst)
+        }
+
+        fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+            Ok((self.mock_overlay_status(), self.overlay.hud_state()))
+        }
+
+        fn overlay_status_update(
+            &self,
+            params: &serde_json::Value,
+        ) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+            let (hud, event_payload) = self.overlay.apply_hud_state_update(params);
+            self.status_updates.lock().unwrap().push(event_payload);
+            Ok((self.mock_overlay_status(), hud))
+        }
+    }
+
+    #[test]
+    fn dispatch_bridge_rpc_routes_native_drivers_hud_state_and_rejects_unknown() {
+        let backend = MockBridgeBackend::sample();
+
+        // 1. list_displays returns JSON array matching bridge.py schema.
+        let disp_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(1)),
+                "list_displays",
+                serde_json::json!({}),
+            ),
+        );
+        assert!(disp_resp.error.is_none());
+        let arr = disp_resp.result.unwrap();
+        let displays = arr.as_array().expect("list_displays must return array");
+        assert_eq!(displays.len(), 1);
+        assert_eq!(displays[0]["display_id"], "display-1");
+        assert_eq!(displays[0]["width_pt"], 1512.0);
+        assert_eq!(displays[0]["width_px"], 3024);
+        assert_eq!(displays[0]["is_primary"], true);
+
+        // 2. capture_frame encodes JPEG + base64 and fails cleanly on error.
+        let cap_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(2)),
+                "capture_frame",
+                serde_json::json!({ "display_id": "display-1" }),
+            ),
+        );
+        assert!(cap_resp.error.is_none());
+        let cap_val = cap_resp.result.unwrap();
+        assert_eq!(cap_val["mime_type"], "image/jpeg");
+        assert_eq!(cap_val["width"], 8);
+        assert_eq!(cap_val["height"], 8);
+        assert_eq!(cap_val["display_id"], "display-1");
+        assert_eq!(cap_val["geometry"]["width_pt"], 1512.0);
+        assert!(
+            cap_val["image_b64"].as_str().unwrap().starts_with("/9j/"),
+            "JPEG base64 should start with /9j/"
+        );
+
+        *backend.frame.lock().unwrap() = Some(Err(CaptureError::PermissionDenied));
+        let cap_err = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(3)),
+                "capture_frame",
+                serde_json::json!({}),
+            ),
+        );
+        assert!(cap_err.result.is_none());
+        assert_eq!(cap_err.error.as_ref().unwrap().code, -32010);
+
+        // 3. is_secure_input_active returns JSON bool.
+        let sec_false = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(4)),
+                "is_secure_input_active",
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!(sec_false.result, Some(serde_json::Value::Bool(false)));
+        backend.secure_input.store(true, Ordering::SeqCst);
+        let sec_true = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(5)),
+                "is_secure_input_active",
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!(sec_true.result, Some(serde_json::Value::Bool(true)));
+
+        // 4. execute_action dispatches InputAction and reports DriverError as blocked_reason.
+        let act_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(6)),
+                "execute_action",
+                serde_json::json!({
+                    "verb": "double_click",
+                    "point": { "x": 500.0, "y": 250.0 },
+                    "target_pid": 4242,
+                    "metadata": { "action_id": "act-9" },
+                }),
+            ),
+        );
+        assert!(act_resp.error.is_none());
+        let act_val = act_resp.result.unwrap();
+        assert_eq!(act_val["success"], true);
+        assert_eq!(act_val["action_id"], "act-9");
+        assert_eq!(act_val["delivered_via"], "native_driver");
+        let dispatched = backend.dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].1, Some(4242));
+        assert_eq!(
+            dispatched[0].0,
+            InputAction::MouseClick {
+                x: 500.0,
+                y: 250.0,
+                button: MouseButton::Left,
+                clicks: 2,
+                display_id: None,
+                normalized: true,
+            }
+        );
+        drop(dispatched);
+
+        // Hotkey parsing with modifiers.
+        let hk_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(7)),
+                "execute_action",
+                serde_json::json!({ "verb": "hotkey", "keys": ["cmd", "shift", "p"] }),
+            ),
+        );
+        assert_eq!(hk_resp.result.unwrap()["success"], true);
+        assert_eq!(
+            backend.dispatched.lock().unwrap().last().unwrap().0,
+            InputAction::KeyCombo {
+                key: "p".into(),
+                modifiers: vec![KeyModifier::CommandSuper, KeyModifier::Shift],
+            }
+        );
+
+        // DriverError::SecureInputActive -> success=false, blocked_reason="secure_input_active".
+        *backend.dispatch_err.lock().unwrap() = Some(DriverError::SecureInputActive);
+        let blocked_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(8)),
+                "execute_action",
+                serde_json::json!({ "verb": "type", "text": "secret" }),
+            ),
+        );
+        let blocked_val = blocked_resp.result.unwrap();
+        assert_eq!(blocked_val["success"], false);
+        assert_eq!(blocked_val["blocked_reason"], "secure_input_active");
+
+        // 5. release_all_modifiers invokes backend release.
+        let rel_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(9)),
+                "release_all_modifiers",
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!(rel_resp.result.unwrap()["ok"], true);
+        assert!(backend.modifiers_released.load(Ordering::SeqCst));
+
+        // 6. snapshot_a11y / frontmost_app / window_at return real schemas (never accepted:true).
+        let a11y = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(10)),
+                "snapshot_a11y",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(a11y["nodes"], serde_json::json!([]));
+        assert!(a11y.get("accepted").is_none());
+
+        let fm = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(11)),
+                "frontmost_app",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(fm["pid"], serde_json::Value::Null);
+        assert_eq!(fm["app_name"], "");
+
+        // 7. overlay_status: query does not emit update; state payload updates & emits.
+        let query_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(12)),
+                "overlay_status",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(query_resp["ok"], true);
+        assert_eq!(query_resp["state"], "guide");
+        assert_eq!(query_resp["hud_visible"], true);
+        assert_eq!(query_resp["canvas_count"], 1);
+        assert_eq!(backend.status_updates.lock().unwrap().len(), 0);
+
+        let update_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(13)),
+                "overlay_status",
+                serde_json::json!({
+                    "state": "paused",
+                    "message": "Paused for password entry",
+                    "privacy_masked": true,
+                }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(update_resp["state"], "paused");
+        assert_eq!(update_resp["message"], "Paused for password entry");
+        assert_eq!(update_resp["privacy_masked"], true);
+        assert_eq!(backend.status_updates.lock().unwrap().len(), 1);
+        assert_eq!(
+            backend.status_updates.lock().unwrap()[0]["trust_state"],
+            "paused"
+        );
+
+        let alias_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(14)),
+                "overlay_set_state",
+                serde_json::json!({ "state": "drive", "privacy_masked": false }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(alias_resp["state"], "drive");
+        assert_eq!(alias_resp["privacy_masked"], false);
+        assert_eq!(backend.status_updates.lock().unwrap().len(), 2);
+
+        // 8. Unknown RPC method returns -32601 (never silently accepted).
+        let unknown = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(15)),
+                "does_not_exist",
+                serde_json::json!({}),
+            ),
+        );
+        assert!(unknown.result.is_none());
+        let err = unknown.error.expect("unknown method must return RPC error");
+        assert_eq!(err.code, -32601);
+        assert!(err.message.contains("does_not_exist"));
+    }
+
+    #[test]
+    fn open_permission_settings_allowlist_maps_valid_and_rejects_arbitrary_inputs() {
+        assert_eq!(
+            resolve_permission_settings_target("screen_recording", "macos").unwrap(),
+            PermissionSettingsTarget::Uri(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            )
+        );
+        assert_eq!(
+            resolve_permission_settings_target("accessibility", "macos").unwrap(),
+            PermissionSettingsTarget::Uri(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            )
+        );
+        assert_eq!(
+            resolve_permission_settings_target("microphone", "macos").unwrap(),
+            PermissionSettingsTarget::Uri(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            )
+        );
+
+        assert_eq!(
+            resolve_permission_settings_target("screen_recording", "windows").unwrap(),
+            PermissionSettingsTarget::Uri("ms-settings:privacy")
+        );
+        assert_eq!(
+            resolve_permission_settings_target("accessibility", "windows").unwrap(),
+            PermissionSettingsTarget::Uri("ms-settings:easeofaccess")
+        );
+        assert_eq!(
+            resolve_permission_settings_target("microphone", "windows").unwrap(),
+            PermissionSettingsTarget::Uri("ms-settings:privacy-microphone")
+        );
+
+        assert_eq!(
+            resolve_permission_settings_target("screen_recording", "linux").unwrap(),
+            PermissionSettingsTarget::LinuxPanel("privacy")
+        );
+        assert_eq!(
+            resolve_permission_settings_target("accessibility", "linux").unwrap(),
+            PermissionSettingsTarget::LinuxPanel("universal-access")
+        );
+        assert_eq!(
+            resolve_permission_settings_target("microphone", "linux").unwrap(),
+            PermissionSettingsTarget::LinuxPanel("sound")
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "https://evil.example.com",
+            "file:///etc/passwd",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            "screen_recording; rm -rf /",
+            "camera",
+            "SCREEN_RECORDING",
+        ] {
+            assert!(
+                resolve_permission_settings_target(invalid, "macos").is_err(),
+                "allowlist must reject '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn post_engine_json_sends_auth_headers_and_fails_closed_on_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).unwrap();
+            let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"ok":true,"state":"paused"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            raw_req
+        });
+
+        let res = post_engine_json(
+            port,
+            "/computer/session",
+            "tok-secret-123",
+            &serde_json::json!({ "action": "pause", "state": "paused" }),
+            Duration::from_secs(2),
+        )
+        .expect("200 OK session pause succeeds");
+        assert_eq!(res["state"], "paused");
+
+        let raw_req = server.join().unwrap();
+        assert!(raw_req.starts_with("POST /computer/session HTTP/1.1\r\n"));
+        assert!(raw_req.contains("Authorization: Bearer tok-secret-123\r\n"));
+        assert!(raw_req.contains("X-PraisonAI-Token: tok-secret-123\r\n"));
+
+        // 500 error must return Err (never fake success).
+        let err_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let err_port = err_listener.local_addr().unwrap().port();
+        let err_server = std::thread::spawn(move || {
+            let (mut conn, _) = err_listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 17\r\n\r\n{\"error\":\"boom\"}",
+            );
+        });
+        assert!(post_engine_json(
+            err_port,
+            "/computer/session",
+            "tok",
+            &serde_json::json!({ "action": "pause", "state": "paused" }),
+            Duration::from_secs(2),
+        )
+        .is_err());
+        err_server.join().unwrap();
     }
 }

@@ -95,6 +95,8 @@ class ComputerRoutesTests(unittest.TestCase):
                 "PRAISONAI_ENGINE_TOKEN",
                 "PRAISONAI_DEV_CORS",
                 "PRAISONAI_COMPUTER_RUNS_DIR",
+                "PRAISONAI_COMPUTER_RECORDING",
+                "PRAISONAI_COMPUTER_RETENTION_HOURS",
                 "PRAISONAI_ALLOW_REMOTE_OLLAMA",
                 "OLLAMA_HOST",
                 "OLLAMA_API_BASE",
@@ -209,9 +211,12 @@ class ComputerRoutesTests(unittest.TestCase):
             ("GET", "/computer/runs", None),
             ("GET", "/computer/diagnostics", None),
             ("GET", "/computer/session", None),
+            ("GET", "/computer/status", None),
             ("GET", "/computer/mcp-bridge", None),
             ("POST", "/computer/retention", {"retention": "24h"}),
             ("POST", "/computer/session", {"mode": "guide"}),
+            ("POST", "/computer/provider/test", {"provider": "ollama"}),
+            ("POST", "/computer/permissions/open", {"permission": "accessibility"}),
             ("POST", "/computer/work-with-apps", {}),
             ("POST", "/computer/ollama/pull", {"model": "qwen3-vl:8b"}),
             ("POST", "/computer/mcp-bridge/verify", {}),
@@ -917,6 +922,555 @@ class ComputerRoutesTests(unittest.TestCase):
                 body_inc.get("computer_tools"),
                 list(computer_mod.COMPUTER_BRIDGE_TOOLS),
             )
+
+    # --- 11. Finding #2: Live _ComputerSessionManager lifecycle ---------
+
+    def test_live_session_manager_lifecycle_journal_and_bridge_notifications(self):
+        # Initial live state via GET /computer/session and GET /computer/status
+        st_init, body_init, _ = self._call_json(
+            "GET", "/computer/status", headers=self._auth_headers()
+        )
+        self.assertEqual(st_init, 200)
+        self.assertEqual(body_init.get("state"), "idle")
+        self.assertIsNone(body_init.get("session_id"))
+        self.assertFalse(body_init.get("recording"))
+
+        # Pause or resume while idle -> HTTP 409
+        st_p409, body_p409, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"action": "pause"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_p409, 409)
+        self.assertFalse(body_p409.get("ok"))
+        self.assertEqual(body_p409.get("state"), "idle")
+
+        st_r409, body_r409, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"action": "resume"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_r409, 409)
+        self.assertFalse(body_r409.get("ok"))
+
+        rpc_calls = []
+        stop_reasons = []
+
+        class _FakeBridgeDriver:
+            def __init__(self, **_kwargs):
+                pass
+
+            def call_rpc(self, method, params=None):
+                rpc_calls.append((method, dict(params or {})))
+                return {"ok": True}
+
+            def send_stop(self, reason="user"):
+                stop_reasons.append(reason)
+
+            def close(self):
+                pass
+
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "bridge.sock")
+
+        with mock.patch.object(
+            computer_mod,
+            "_create_bridge_driver",
+            side_effect=lambda **kw: _FakeBridgeDriver(**kw),
+        ):
+            # Start session -> running, fresh session_id, journal created, overlay notified
+            st_start, body_start, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "review", "app_scope": ["Safari"]},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_start, 200)
+            self.assertTrue(body_start.get("ok"))
+            self.assertEqual(body_start.get("state"), "running")
+            sid = body_start.get("session_id")
+            self.assertIsInstance(sid, str)
+            self.assertTrue(sid.startswith("sess-"))
+            self.assertIsNotNone(body_start.get("started_at"))
+            self.assertTrue(body_start.get("bridge_notified"))
+            self.assertTrue(body_start.get("recording"))
+            self.assertTrue((self.runs_dir / sid / "run.json").is_file())
+            self.assertEqual(rpc_calls[-1][0], "overlay_status")
+            self.assertEqual(rpc_calls[-1][1]["state"], "running")
+            self.assertEqual(rpc_calls[-1][1]["mode"], "review")
+
+            # GET /computer/status returns live running session
+            st_stat, body_stat, _ = self._call_json(
+                "GET", "/computer/status", headers=self._auth_headers()
+            )
+            self.assertEqual(st_stat, 200)
+            self.assertEqual(body_stat.get("state"), "running")
+            self.assertEqual(body_stat.get("session_id"), sid)
+
+            # Pause -> paused + overlay notified
+            st_pause, body_pause, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "pause"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_pause, 200)
+            self.assertEqual(body_pause.get("state"), "paused")
+            self.assertIsNotNone(body_pause.get("paused_at"))
+            self.assertEqual(rpc_calls[-1][0], "overlay_status")
+            self.assertEqual(rpc_calls[-1][1]["state"], "paused")
+
+            # Resume -> running + paused_at cleared
+            st_res, body_res, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "resume"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_res, 200)
+            self.assertEqual(body_res.get("state"), "running")
+            self.assertIsNone(body_res.get("paused_at"))
+            self.assertEqual(rpc_calls[-1][0], "overlay_status")
+            self.assertEqual(rpc_calls[-1][1]["state"], "running")
+
+            # Attach mock active_tools with stop_computer_session and stop session
+            tools_stopped = []
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            mgr._session_mgr.active_tools = mock.SimpleNamespace(
+                stop_computer_session=lambda: tools_stopped.append(True)
+            ) if hasattr(mock, "SimpleNamespace") else type(
+                "_Tools", (), {"stop_computer_session": lambda _s: tools_stopped.append(True)}
+            )()
+
+            st_stop, body_stop, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "stop"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_stop, 200)
+            self.assertEqual(body_stop.get("state"), "stopped")
+            self.assertIsNone(body_stop.get("session_id"))
+            self.assertFalse(body_stop.get("recording"))
+            self.assertEqual(tools_stopped, [True])
+            self.assertEqual(stop_reasons, ["user"])
+            self.assertEqual(rpc_calls[-1][0], "overlay_status")
+            self.assertEqual(rpc_calls[-1][1]["state"], "idle")
+
+            # Journal run.json finalized cleanly as stopped
+            meta = json.loads((self.runs_dir / sid / "run.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta.get("status"), "stopped")
+            self.assertIsNotNone(meta.get("ended_at_ms"))
+
+    # --- 12. Finding #6: _capture_a11y_context via snapshot_a11y --------
+
+    def test_capture_a11y_context_uses_snapshot_a11y_max_nodes_and_redaction(self):
+        from praisonaiagents.computer.protocols import A11yNode, A11yTree
+
+        fake_sock = self.tmp_dir / "live.sock"
+        fake_sock.write_text("", encoding="utf-8")
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(fake_sock)
+
+        synthetic_secret = "super-secret-" + "vault-pass-9876"
+        synthetic_tok = "tok-" + "1234567890abcdef"
+        tree = A11yTree(
+            app_name="Notes",
+            bundle_id="com.apple.Notes",
+            nodes=(
+                A11yNode(
+                    ref_id="n1",
+                    role="AXWindow",
+                    name="Main Window",
+                    children=(
+                        A11yNode(
+                            ref_id="n2",
+                            role="AXSecureTextField",
+                            name="Secret Input",
+                            value=synthetic_secret,
+                            secure=True,
+                        ),
+                        A11yNode(
+                            ref_id="n3",
+                            role="AXTextField",
+                            name="Memo",
+                            value=f"API_KEY={synthetic_tok}",
+                        ),
+                        A11yNode(
+                            ref_id="n4",
+                            role="AXButton",
+                            name="Save",
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        snapshot_calls = []
+
+        class _SnapshotDriver:
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                snapshot_calls.append((pid, redact_secrets))
+                return tree
+
+            def close(self):
+                pass
+
+        with mock.patch.object(
+            computer_mod,
+            "_create_bridge_driver",
+            return_value=_SnapshotDriver(),
+        ):
+            res = computer_mod._capture_a11y_context(max_nodes=3, pid=4242)
+
+        self.assertEqual(snapshot_calls, [(4242, True)])
+        self.assertEqual(res["app_name"], "Notes")
+        self.assertEqual(len(res["lines"]), 3)
+        self.assertEqual(len(res["nodes"]), 3)
+        joined = "\n".join(res["lines"])
+        self.assertNotIn(synthetic_secret, joined)
+        self.assertNotIn(synthetic_tok, joined)
+        self.assertIn("[REDACTED]", joined)
+        self.assertGreaterEqual(res["redacted_count"], 2)
+
+        # Also verify dict-shaped A11y trees and POST /computer/work-with-apps
+        dict_tree = {
+            "app_name": "Browser",
+            "nodes": [
+                {
+                    "ref_id": "d1",
+                    "role": "AXGroup",
+                    "name": "Form",
+                    "children": [
+                        {
+                            "ref_id": "d2",
+                            "role": "password",
+                            "name": "PIN",
+                            "value": synthetic_secret,
+                            "secure": True,
+                        },
+                        {
+                            "ref_id": "d3",
+                            "role": "AXButton",
+                            "name": "Submit",
+                        },
+                    ],
+                }
+            ],
+        }
+
+        class _DictDriver:
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return dict_tree
+
+            def close(self):
+                pass
+
+        with mock.patch.object(
+            computer_mod,
+            "_create_bridge_driver",
+            return_value=_DictDriver(),
+        ):
+            st_wwa, body_wwa, _ = self._call_json(
+                "POST",
+                "/computer/work-with-apps",
+                {"max_nodes": 10},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_wwa, 200)
+        self.assertEqual(body_wwa.get("app_name"), "Browser")
+        self.assertIn("Submit", body_wwa.get("context_text", ""))
+        self.assertNotIn(synthetic_secret, body_wwa.get("context_text", ""))
+        self.assertIn("[REDACTED]", body_wwa.get("context_text", ""))
+
+    # --- 13. Finding #7: POST /computer/provider/test & /permissions/open
+
+    def test_provider_test_route_ollama_and_cloud_byok_with_ssrf_guards(self):
+        # 1) Ollama reachable on loopback
+        ollama_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
+        threading.Thread(target=ollama_srv.serve_forever, daemon=True).start()
+        try:
+            loopback_url = f"http://127.0.0.1:{ollama_srv.server_address[1]}"
+            st_ol, body_ol, _ = self._call_json(
+                "POST",
+                "/computer/provider/test",
+                {"provider": "ollama", "model": "qwen3-vl:8b", "base_url": loopback_url},
+                headers=self._auth_headers(),
+            )
+        finally:
+            ollama_srv.shutdown()
+            ollama_srv.server_close()
+
+        self.assertEqual(st_ol, 200)
+        self.assertTrue(body_ol.get("ok"))
+        self.assertTrue(body_ol.get("reachable"))
+        self.assertIn("qwen3-vl:8b", body_ol.get("available_models", []))
+        self.assertIsInstance(body_ol.get("latency_ms"), int)
+
+        # 2) Ollama rejects non-loopback base_url (SSRF protection)
+        st_ol_ssrf, body_ol_ssrf, _ = self._call_json(
+            "POST",
+            "/computer/provider/test",
+            {"provider": "ollama", "base_url": "http://evil.example:11434"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_ol_ssrf, 400)
+        self.assertFalse(body_ol_ssrf.get("ok"))
+
+        # 3) Cloud BYOK missing api_key -> 400
+        st_nokey, body_nokey, _ = self._call_json(
+            "POST",
+            "/computer/provider/test",
+            {"provider": "openai", "api_key": "   "},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_nokey, 400)
+        self.assertFalse(body_nokey.get("ok"))
+        self.assertEqual(body_nokey.get("error"), "API key is required")
+
+        # 4) Cloud BYOK valid probe (never echoes api_key!)
+        synthetic_key = "test-" + "synthetic-provider-key-123456"
+        with mock.patch.object(
+            computer_mod, "_probe_provider_http", return_value=(200, None)
+        ) as probe_mock:
+            st_ok, body_ok, _ = self._call_json(
+                "POST",
+                "/computer/provider/test",
+                {"provider": "anthropic", "model": "claude-sonnet", "api_key": synthetic_key},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(body_ok.get("ok"))
+        self.assertEqual(body_ok.get("provider"), "anthropic")
+        self.assertNotIn(synthetic_key, json.dumps(body_ok))
+        probe_mock.assert_called_once()
+
+        # 5) Cloud BYOK 401 maps cleanly and never echoes key
+        with mock.patch.object(
+            computer_mod, "_probe_provider_http", return_value=(401, None)
+        ):
+            st_401, body_401, _ = self._call_json(
+                "POST",
+                "/computer/provider/test",
+                {"provider": "openai", "api_key": synthetic_key},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_401, 401)
+        self.assertFalse(body_401.get("ok"))
+        self.assertNotIn(synthetic_key, json.dumps(body_401))
+
+        # 6) Cloud BYOK rejects disallowed/SSRF base_url without probing
+        with mock.patch.object(computer_mod, "_probe_provider_http") as no_probe:
+            for bad_req in (
+                {"provider": "openai", "api_key": synthetic_key, "base_url": "http://169.254.169.254/latest"},
+                {"provider": "openai", "api_key": synthetic_key, "base_url": "https://evil.example/v1"},
+                {"provider": "custom", "api_key": synthetic_key, "base_url": "https://127.0.0.1:8443/v1"},
+                {"provider": "custom", "api_key": synthetic_key, "base_url": "http://example.com/v1"},
+            ):
+                st_ssrf, body_ssrf, _ = self._call_json(
+                    "POST",
+                    "/computer/provider/test",
+                    bad_req,
+                    headers=self._auth_headers(),
+                )
+                self.assertEqual(st_ssrf, 400, f"expected 400 for {bad_req}")
+                self.assertFalse(body_ssrf.get("ok"))
+            no_probe.assert_not_called()
+
+    def test_permissions_open_route_allowlist_and_os_commands(self):
+        # Reject non-allowlisted permissions
+        for bad_perm in ("", "camera", "accessibility; rm -rf /", "../etc"):
+            st_bad, body_bad, _ = self._call_json(
+                "POST",
+                "/computer/permissions/open",
+                {"permission": bad_perm},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_bad, 400, f"permission={bad_perm!r} must be rejected 400")
+            self.assertFalse(body_bad.get("ok"))
+
+        # macOS allowlisted permissions use open + x-apple.systempreferences with shell=False
+        with (
+            mock.patch.object(platform, "system", return_value="Darwin"),
+            mock.patch.object(computer_mod.subprocess, "Popen") as popen_mock,
+        ):
+            for perm in ("screen_recording", "accessibility", "microphone"):
+                st, body, _ = self._call_json(
+                    "POST",
+                    "/computer/permissions/open",
+                    {"permission": perm},
+                    headers=self._auth_headers(),
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(body.get("ok"))
+                self.assertTrue(body.get("opened"))
+                self.assertEqual(body.get("permission"), perm)
+            self.assertEqual(popen_mock.call_count, 3)
+            for call_args, call_kwargs in popen_mock.call_args_list:
+                self.assertEqual(call_args[0][0], "open")
+                self.assertTrue(call_args[0][1].startswith("x-apple.systempreferences:"))
+                self.assertIs(call_kwargs.get("shell"), False)
+
+        # Windows uses cmd /c start "" ms-settings:...
+        with (
+            mock.patch.object(platform, "system", return_value="Windows"),
+            mock.patch.object(computer_mod.subprocess, "Popen") as popen_win,
+        ):
+            st_w, body_w, _ = self._call_json(
+                "POST",
+                "/computer/permissions/open",
+                {"permission": "accessibility"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_w, 200)
+            self.assertTrue(body_w.get("opened"))
+            argv = popen_win.call_args[0][0]
+            self.assertEqual(argv[:4], ["cmd", "/c", "start", ""])
+            self.assertTrue(argv[4].startswith("ms-settings:"))
+            self.assertIs(popen_win.call_args[1].get("shell"), False)
+
+    # --- 14. Finding #11: Shared ComputerRunJournal runs directory ------
+
+    def test_runs_dir_matches_computer_run_journal_default_and_sets_env(self):
+        fake_home = self.tmp_dir / "fakehome"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        os.environ.pop("PRAISONAI_COMPUTER_RUNS_DIR", None)
+
+        # If monorepo src/praisonai is available beside src/praisonai-desktop, also assert
+        # exact agreement with ComputerRunJournal.default_runs_root().
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        added_wrapper = False
+        if (monorepo_wrapper / "praisonai" / "computer" / "journal.py").is_file():
+            if str(monorepo_wrapper) not in sys.path:
+                sys.path.insert(0, str(monorepo_wrapper))
+                added_wrapper = True
+
+        try:
+            with mock.patch.object(pathlib.Path, "home", return_value=fake_home):
+                expected = fake_home / ".local" / "state" / "praisonai" / "computer_runs"
+                resolved = computer_mod._runs_dir()
+                self.assertEqual(resolved, expected)
+                self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_RUNS_DIR"), str(resolved))
+
+                try:
+                    from praisonai.computer.journal import ComputerRunJournal, default_runs_root
+
+                    self.assertEqual(resolved, default_runs_root())
+                    journal = ComputerRunJournal(run_id="run-shared-default")
+                except ImportError:
+                    journal = computer_mod._create_run_journal(
+                        run_id="run-shared-default", root_dir=resolved
+                    )
+                journal.finalize(status="completed")
+
+                st_runs, body_runs, _ = self._call_json(
+                    "GET", "/computer/runs", headers=self._auth_headers()
+                )
+                self.assertEqual(st_runs, 200)
+                run_ids = [r.get("run_id") for r in body_runs.get("runs", [])]
+                self.assertIn("run-shared-default", run_ids)
+        finally:
+            if added_wrapper:
+                try:
+                    sys.path.remove(str(monorepo_wrapper))
+                except ValueError:
+                    pass
+
+    # --- 15. Finding #12: Recording retention enforcement & pruning -----
+
+    def test_retention_enforced_off_disables_journal_and_ages_prune_runs(self):
+        # 1) "off" sets env vars and prevents ComputerRunJournal creation on session start
+        st_off, body_off, _ = self._call_json(
+            "POST",
+            "/computer/retention",
+            {"retention": "off"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_off, 200)
+        self.assertEqual(body_off.get("retention"), "off")
+        self.assertEqual(body_off.get("pruned_count"), 0)
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_RECORDING"), "0")
+
+        st_start, body_start, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"action": "start", "mode": "guide"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_start, 200)
+        self.assertFalse(body_start.get("recording"))
+        self.assertIsNone(body_start.get("run_id"))
+        self.assertEqual(list(self.runs_dir.iterdir()), [])
+        self._call_json(
+            "POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers()
+        )
+
+        # 2) Seed aged (48h) and fresh runs plus an external symlink that must NEVER be followed
+        now_s = time.time()
+        now_ms = int(now_s * 1000)
+        aged_dir = self._seed_run("run-aged-48h", started_at_ms=now_ms - 48 * 3600 * 1000)
+        fresh_dir = self._seed_run("run-fresh-now", started_at_ms=now_ms - 60_000)
+        old_mtime = now_s - (48 * 3600)
+        for root_p, dirs, files in os.walk(aged_dir, topdown=False):
+            for fname in files:
+                os.utime(os.path.join(root_p, fname), (old_mtime, old_mtime))
+            for dname in dirs:
+                os.utime(os.path.join(root_p, dname), (old_mtime, old_mtime))
+        os.utime(aged_dir, (old_mtime, old_mtime))
+
+        outside_dir = self.tmp_dir / "outside-keep"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        (outside_dir / "keep.txt").write_text("safe", encoding="utf-8")
+        os.utime(outside_dir / "keep.txt", (old_mtime, old_mtime))
+        os.utime(outside_dir, (old_mtime, old_mtime))
+        symlink_entry = self.runs_dir / "run-symlink-escape"
+        try:
+            symlink_entry.symlink_to(outside_dir, target_is_directory=True)
+        except OSError:
+            symlink_entry = None
+
+        # Updating retention to 24h prunes run-aged-48h and keeps run-fresh-now & outside_dir
+        st_24h, body_24h, _ = self._call_json(
+            "POST",
+            "/computer/retention",
+            {"retention": "24h"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_24h, 200)
+        self.assertEqual(body_24h.get("pruned_count"), 1)
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_RECORDING"), "1")
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_RETENTION_HOURS"), "24")
+        self.assertFalse(aged_dir.exists())
+        self.assertTrue(fresh_dir.exists())
+        self.assertTrue((outside_dir / "keep.txt").is_file())
+
+        # 3) Switching to 7d and aging a 10d run -> pruned automatically on GET /computer/runs
+        st_7d, body_7d, _ = self._call_json(
+            "POST",
+            "/computer/retention",
+            {"retention": "7d"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_7d, 200)
+        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_RETENTION_HOURS"), "168")
+
+        aged_10d = self._seed_run("run-aged-10d", started_at_ms=now_ms - 10 * 86400 * 1000)
+        old_10d_mtime = now_s - (10 * 86400)
+        for root_p, dirs, files in os.walk(aged_10d, topdown=False):
+            for fname in files:
+                os.utime(os.path.join(root_p, fname), (old_10d_mtime, old_10d_mtime))
+            for dname in dirs:
+                os.utime(os.path.join(root_p, dname), (old_10d_mtime, old_10d_mtime))
+        os.utime(aged_10d, (old_10d_mtime, old_10d_mtime))
+
+        st_list, body_list, _ = self._call_json(
+            "GET", "/computer/runs", headers=self._auth_headers()
+        )
+        self.assertEqual(st_list, 200)
+        self.assertFalse(aged_10d.exists())
+        listed_ids = [r.get("run_id") for r in body_list.get("runs", [])]
+        self.assertIn("run-fresh-now", listed_ids)
+        self.assertNotIn("run-aged-10d", listed_ids)
 
 
 if __name__ == "__main__":

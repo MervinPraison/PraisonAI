@@ -7,9 +7,10 @@
 #   when APPLE_CERTIFICATE & APPLE_SIGNING_IDENTITY (and Notary API key secrets)
 #   are configured; otherwise falls back to ad-hoc "-" signing (valid signature,
 #   auto-updater disabled in binary to preserve TCC grants).
-# - Windows: Azure Artifact Signing via trusted-signing-cli when
-#   AZURE_SIGNING_ENDPOINT is configured; otherwise unsigned fallback with
-#   VersionInfo verification.
+# - Windows: Azure Artifact Signing via Tauri bundle.windows.signCommand and
+#   trusted-signing-cli (signing the app binary before NSIS packing and the
+#   NSIS setup installer) + Authenticode verification when AZURE_SIGNING_ENDPOINT
+#   is configured; otherwise unsigned fallback with VersionInfo verification.
 # - Linux: Built inside a Debian 12 container (glibc 2.36 floor) on ubuntu-latest
 #   producing both .deb and .rpm packages.
 name: Desktop release
@@ -120,12 +121,78 @@ jobs:
             echo "No Developer ID secrets configured; falling back to ad-hoc '-' signing."
           fi
 
+      - name: Configure Windows Azure Artifact Signing (conditional)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT)) {
+            Write-Host "AZURE_SIGNING_ENDPOINT not configured; keeping unsigned Windows fallback."
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ACCOUNT) -or [string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_PROFILE)) {
+            throw "AZURE_SIGNING_ENDPOINT is set, but AZURE_SIGNING_ACCOUNT or AZURE_SIGNING_PROFILE is missing"
+          }
+          if (-not (Get-Command trusted-signing-cli -ErrorAction SilentlyContinue)) {
+            cargo install trusted-signing-cli --locked
+          }
+
+          $signScript = Join-Path $env:RUNNER_TEMP "sign-win.ps1"
+          $scriptBody = @'
+          param(
+            [Parameter(Mandatory = $true)]
+            [string]$FilePath
+          )
+          $ErrorActionPreference = 'Stop'
+          & trusted-signing-cli `
+            -e $env:AZURE_SIGNING_ENDPOINT `
+            -a $env:AZURE_SIGNING_ACCOUNT `
+            -c $env:AZURE_SIGNING_PROFILE `
+            -d "PraisonAI Desktop" `
+            $FilePath
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          '@
+          Set-Content -Path $signScript -Value $scriptBody -Encoding UTF8
+
+          $signConfig = Join-Path $env:RUNNER_TEMP "tauri.windows-signing.conf.json"
+          @{
+            bundle = @{
+              windows = @{
+                signCommand = @{
+                  cmd = "pwsh"
+                  args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $signScript, "%1")
+                }
+              }
+            }
+          } | ConvertTo-Json -Depth 5 | Set-Content -Path $signConfig -Encoding UTF8
+
+          "WINDOWS_TAURI_SIGN_CONFIG=$signConfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+          Write-Host "Configured Tauri bundle.windows.signCommand via $signConfig"
+
       - name: Build the bundle
+        shell: bash
         working-directory: src/praisonai-desktop/src-tauri
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
           PRAISONAI_UPDATER_PUBKEY: ${{ secrets.PRAISONAI_UPDATER_PUBKEY || '' }}
-        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          args=(--target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}")
+          if [ -n "${WINDOWS_TAURI_SIGN_CONFIG:-}" ]; then
+            args+=(--config "$WINDOWS_TAURI_SIGN_CONFIG")
+          fi
+          cargo tauri build "${args[@]}"
 
       - name: Check stripped release binary size (<= 7.5 MB)
         shell: bash
@@ -172,35 +239,29 @@ jobs:
             throw "FileVersion $($version.FileVersion) does not match $core"
           }
 
-      - name: Sign Windows binaries with Azure Artifact Signing (conditional)
+      - name: Verify Windows Authenticode signatures (conditional)
         if: runner.os == 'Windows'
         shell: pwsh
         working-directory: src/praisonai-desktop/src-tauri
         env:
           AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT)) {
-            Write-Host "AZURE_SIGNING_ENDPOINT not configured; keeping unsigned Windows fallback."
+            Write-Host "AZURE_SIGNING_ENDPOINT not configured; skipping Windows Authenticode verification."
             exit 0
           }
           $exe = "target/${{ matrix.target }}/release/praisonai-desktop.exe"
           $setup = Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $setup) { throw "NSIS setup installer not found for signing" }
+          if (-not (Test-Path $exe)) { throw "Windows application binary not found at $exe" }
+          if (-not $setup) { throw "NSIS setup installer not found for signature verification" }
 
-          if (-not (Get-Command trusted-signing-cli -ErrorAction SilentlyContinue)) {
-            cargo install trusted-signing-cli --locked
+          foreach ($artifact in @($exe, $setup)) {
+            $sig = Get-AuthenticodeSignature -FilePath $artifact
+            Write-Host "$artifact -> Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature for $artifact is not Valid (Status=$($sig.Status)): $($sig.StatusMessage)"
+            }
           }
-          trusted-signing-cli `
-            -e $env:AZURE_SIGNING_ENDPOINT `
-            -a $env:AZURE_SIGNING_ACCOUNT `
-            -c $env:AZURE_SIGNING_PROFILE `
-            -d "PraisonAI Desktop" `
-            $exe $setup
 
       - name: The macOS bundle must carry a valid signature
         if: runner.os == 'macOS'
@@ -345,6 +406,9 @@ jobs:
     # GitHub's runner image lifecycle. Produces both .deb and .rpm.
     runs-on: ubuntu-latest
     container: debian:12
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 

@@ -1302,9 +1302,14 @@ class DesktopBridgeDriver(BaseComputerDriver):
             self._read_buf.extend(chunk)
 
     def call_rpc(
-        self, method: str, params: Optional[Dict[str, Any]] = None
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout_s: Optional[float] = None,
     ) -> Any:
         """Send an authenticated JSON-RPC 2.0 request and await its response."""
+        wait_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         if self.framed:
             sock = self._ensure_connected()
             with self._id_lock:
@@ -1335,11 +1340,11 @@ class DesktopBridgeDriver(BaseComputerDriver):
                     self._pending_rpcs.pop(req_id, None)
                 raise
 
-            if not ev.wait(timeout=self.timeout_s):
+            if not ev.wait(timeout=wait_timeout):
                 with self._pending_lock:
                     self._pending_rpcs.pop(req_id, None)
                 raise TimeoutError(
-                    f"DesktopBridge RPC {method!r} timed out after {self.timeout_s}s"
+                    f"DesktopBridge RPC {method!r} timed out after {wait_timeout}s"
                 )
             if "error_exc" in box:
                 raise box["error_exc"]
@@ -1363,6 +1368,9 @@ class DesktopBridgeDriver(BaseComputerDriver):
             if self.session_id:
                 payload.setdefault("session_id", self.session_id)
             wire = encode_jsonrpc_request(method, payload, req_id=req_id)
+            restore_timeout = timeout_s is not None and hasattr(sock, "settimeout")
+            if restore_timeout:
+                sock.settimeout(wait_timeout)
             try:
                 with self._write_lock:
                     sock.sendall(wire)
@@ -1370,6 +1378,14 @@ class DesktopBridgeDriver(BaseComputerDriver):
             except Exception:
                 self._invalidate_connection(expected_sock=sock)
                 raise
+            finally:
+                if restore_timeout and self._sock is sock:
+                    try:
+                        sock.settimeout(self.timeout_s)
+                    except OSError as exc:
+                        logger.debug(
+                            "Ignoring socket settimeout restore error: %s", exc
+                        )
             if resp.get("id") != req_id:
                 self._invalidate_connection(expected_sock=sock)
                 raise RuntimeError(

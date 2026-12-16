@@ -1517,7 +1517,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ permission, os: currentOs() }),
       });
-      if (!res.ok) {
+      if (!res.ok || (res.data && (res.data.ok === false || res.data.opened === false))) {
         const host = getHost();
         if (typeof host.invokeTauri === 'function') {
           try {
@@ -1592,7 +1592,7 @@
       const data = res.data || {};
       if (data.session_id) state.sessionId = data.session_id;
       applySessionData(data);
-      if (action === 'stop' && state.sessionStatus === 'idle') {
+      if (action === 'stop' && (state.sessionStatus === 'idle' || state.sessionStatus === 'stopped')) {
         state.sessionStatus = 'stopped';
         state.sessionId = null;
         renderSessionState();
@@ -1932,11 +1932,16 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ retention: value }),
       });
-      if (res.ok) {
+      if (res.ok && (!res.data || res.data.ok !== false)) {
+        const pruned = res.data && typeof res.data.pruned_count === 'number' ? res.data.pruned_count : 0;
+        const suffix = pruned > 0 ? ` Pruned ${pruned} expired recording${pruned === 1 ? '' : 's'}.` : '';
         storageFeedback.textContent = value === 'off'
-          ? 'Recording retention disabled.'
-          : `Recording retention updated to ${value}.`;
+          ? `Recording retention disabled.${suffix}`
+          : `Recording retention updated to ${value}.${suffix}`;
         storageFeedback.classList.add('is-ok');
+        if (pruned > 0) {
+          refreshRuns().catch(() => {});
+        }
       } else {
         storageFeedback.textContent = 'Could not update retention policy.';
         storageFeedback.classList.add('is-error');

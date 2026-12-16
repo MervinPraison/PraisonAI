@@ -953,3 +953,115 @@ test('overlay.css includes prefers-reduced-motion, prefers-contrast: more, force
   assert.match(OVERLAY_CSS, /:focus-visible/);
   assert.match(OVERLAY_CSS, /\.btn-allow\.is-arming/);
 });
+
+test('HUD Pause/Resume awaits invoke, disables button while in flight, and keeps prior label intact on rejection', async () => {
+  const emitted = [];
+  const listeners = {};
+  let resolveInvoke = null;
+  let rejectInvoke = null;
+  const invokeCalls = [];
+
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async (name, cb) => {
+        (listeners[name] ||= []).push(cb);
+        return () => {};
+      },
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: (cmd) => {
+        invokeCalls.push(cmd);
+        return new Promise((res, rej) => {
+          resolveInvoke = res;
+          rejectInvoke = rej;
+        });
+      },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  const capsule = window.document.getElementById('hudCapsule');
+  const statusEl = window.document.getElementById('hudStatus');
+  const pauseBtn = window.document.getElementById('hud-pause');
+  const privacyChip = window.document.getElementById('hud-privacy');
+
+  hud.updateHud({ trust_state: 'drive' });
+  assert.equal(hud.isPaused(), false);
+  assert.equal(pauseBtn.textContent, 'Pause');
+
+  // 1. Click Pause: must disable button and NOT flip label while invoke is pending.
+  pauseBtn.click();
+  assert.equal(invokeCalls.length, 1);
+  assert.equal(invokeCalls[0], 'computer_hud_pause');
+  assert.equal(pauseBtn.disabled, true);
+  assert.equal(pauseBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(hud.isPaused(), false, 'must not flip paused state before invoke resolves');
+  assert.equal(pauseBtn.textContent, 'Pause', 'label must stay Pause while in flight');
+  assert.equal(emitted.length, 0);
+
+  // Double-click while in flight is ignored.
+  pauseBtn.click();
+  assert.equal(invokeCalls.length, 1);
+
+  // 2. Reject invoke: prior label & trust state remain intact, inline error surfaced safely.
+  rejectInvoke(new Error('<b>engine down</b>'));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pauseBtn.disabled, false);
+  assert.equal(pauseBtn.getAttribute('aria-busy'), null);
+  assert.equal(hud.isPaused(), false);
+  assert.equal(hud.getTrustState(), 'drive');
+  assert.equal(pauseBtn.textContent, 'Pause');
+  assert.equal(pauseBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(emitted.length, 0, 'must not emit pause event when invoke rejects');
+  assert.ok(statusEl.classList.contains('is-error'));
+  assert.ok(capsule.classList.contains('has-error'));
+  assert.ok(statusEl.textContent.includes('engine down'));
+  assert.equal(statusEl.querySelectorAll('*').length, 0, 'error must render via textContent only');
+
+  // 3. Resolve invoke with { ok: true }: now flips to Paused / Resume and clears error class.
+  pauseBtn.click();
+  assert.equal(invokeCalls.length, 2);
+  resolveInvoke({ ok: true, paused: true, state: 'paused' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pauseBtn.disabled, false);
+  assert.equal(hud.isPaused(), true);
+  assert.equal(hud.getTrustState(), 'paused');
+  assert.equal(pauseBtn.textContent, 'Resume');
+  assert.equal(pauseBtn.getAttribute('aria-pressed'), 'true');
+  assert.ok(!statusEl.classList.contains('is-error'));
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].name, 'computer-hud-pause');
+
+  // 4. Resume returning { ok: false, error } must keep Resume label intact and show error.
+  pauseBtn.click();
+  assert.equal(invokeCalls[2], 'computer_hud_resume');
+  resolveInvoke({ ok: false, error: 'session locked' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hud.isPaused(), true);
+  assert.equal(pauseBtn.textContent, 'Resume');
+  assert.ok(statusEl.textContent.includes('session locked'));
+
+  // 5. computer-hud-state event updates HUD trust state, message, and privacy shield immediately.
+  assert.ok(listeners['computer-hud-state']?.length >= 1);
+  listeners['computer-hud-state'][0]({
+    payload: {
+      state: 'drive',
+      message: 'Clicking Save',
+      privacy_masked: true,
+    },
+  });
+  assert.equal(hud.getTrustState(), 'drive');
+  assert.equal(hud.isPaused(), false);
+  assert.equal(statusEl.textContent, 'Clicking Save');
+  assert.ok(!statusEl.classList.contains('is-error'));
+  assert.ok(!privacyChip.classList.contains('is-hidden'));
+
+  dom.window.close();
+});

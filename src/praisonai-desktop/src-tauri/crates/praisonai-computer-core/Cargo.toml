@@ -52,7 +52,7 @@ x11rb = { version = "0.14", default-features = false, features = [
     "randr",
     "xfixes",
 ] }
-ashpd = { version = ">=0.12, <0.14", default-features = false, features = ["tokio"] }
+ashpd = { version = ">=0.12, <0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
 reis = "0.6"
 zbus = "5"
 libc = "0.2"

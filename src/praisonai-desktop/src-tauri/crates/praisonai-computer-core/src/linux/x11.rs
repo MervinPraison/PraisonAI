@@ -164,7 +164,7 @@ pub fn unpack_x11_zpixmap_to_frame(
 
     let mut pixels = raw_bytes[..expected].to_vec();
     // Ensure alpha channel is opaque (24-bit ZPixmap often leaves the padding byte zeroed).
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px[3] = 0xFF;
     }
 
@@ -597,7 +597,46 @@ pub fn resolve_x11_target_point(
                 )
             })?
     };
-    Ok(display.norm1000_to_point(x, y))
+    let (px, py) = display.norm1000_to_point(x, y);
+    let max_x = display.origin_x + (display.width_pt - 1.0).max(0.0);
+    let max_y = display.origin_y + (display.height_pt - 1.0).max(0.0);
+    Ok((
+        px.clamp(display.origin_x, max_x),
+        py.clamp(display.origin_y, max_y),
+    ))
+}
+
+/// Resolve a recognized named key (e.g. `"Escape"`, `"Enter"`, `"Tab"`) to its X11 KeySym.
+pub fn resolve_named_x11_keysym(name: &str) -> Option<u32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "escape" | "esc" => Some(0xFF1B),
+        "enter" | "return" => Some(0xFF0D),
+        "tab" => Some(0xFF09),
+        "backspace" => Some(0xFF08),
+        "space" => Some(0x0020),
+        "delete" | "del" => Some(0xFFFF),
+        "home" => Some(0xFF50),
+        "end" => Some(0xFF57),
+        "pageup" | "page_up" => Some(0xFF55),
+        "pagedown" | "page_down" => Some(0xFF56),
+        "left" | "arrowleft" => Some(0xFF51),
+        "up" | "arrowup" => Some(0xFF52),
+        "right" | "arrowright" => Some(0xFF53),
+        "down" | "arrowdown" => Some(0xFF54),
+        "f1" => Some(0xFFBE),
+        "f2" => Some(0xFFBF),
+        "f3" => Some(0xFFC0),
+        "f4" => Some(0xFFC1),
+        "f5" => Some(0xFFC2),
+        "f6" => Some(0xFFC3),
+        "f7" => Some(0xFFC4),
+        "f8" => Some(0xFFC5),
+        "f9" => Some(0xFFC6),
+        "f10" => Some(0xFFC7),
+        "f11" => Some(0xFFC8),
+        "f12" => Some(0xFFC9),
+        _ => None,
+    }
 }
 
 /// Map a cross-platform [`MouseButton`] to its X11 core button number (`1` = left, `2` = middle, `3` = right).
@@ -1148,6 +1187,19 @@ fn dispatch_x11_input_linux(
             let mut temp_keys =
                 TemporaryKeys::from_keyboard_mapping(min_kc, max_kc, per_kc, &mapping.keysyms)?;
 
+            let resolved_sym = if let Some(sym) = resolve_named_x11_keysym(key) {
+                Some(sym)
+            } else {
+                let mut chars = key.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => Some(unicode_to_x11_keysym(ch)),
+                    _ => None,
+                }
+            };
+            let target_sym = resolved_sym.ok_or_else(|| {
+                DriverError::InvalidInput(format!("unknown X11 key name: {key}"))
+            })?;
+
             let mut mod_codes = Vec::new();
             for &m in modifiers {
                 let sym = modifier_to_x11_keysym(m);
@@ -1159,9 +1211,17 @@ fn dispatch_x11_input_linux(
                 }
             }
 
-            if let Some(ch) = key.chars().next() {
+            if let Some(idx) = mapping
+                .keysyms
+                .chunks(per_kc)
+                .position(|row| row.contains(&target_sym))
+            {
+                let kc = min_kc + idx as u8;
+                let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0);
+            } else if let Some(ch) = key.chars().next() {
                 let binding = temp_keys.allocate_vacant_keycode(ch)?;
-                let syms = [binding.keysym];
+                let syms = [target_sym];
                 let _ = xproto::change_keyboard_mapping(&conn, 1, binding.keycode, 1, &syms);
                 let _ = conn.xtest_fake_input(KEY_PRESS_EVENT, binding.keycode, 0, root, 0, 0, 0);
                 let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, binding.keycode, 0, root, 0, 0, 0);

@@ -176,6 +176,8 @@ impl RestoreTokenStore {
 
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
+                #[cfg(unix)]
+                let parent_existed = parent.exists();
                 fs::create_dir_all(parent).map_err(|e| {
                     DriverError::Backend(format!(
                         "failed to create restore_token dir {}: {e}",
@@ -183,7 +185,7 @@ impl RestoreTokenStore {
                     ))
                 })?;
                 #[cfg(unix)]
-                {
+                if !parent_existed {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                 }
@@ -484,14 +486,16 @@ impl PortalDriver {
     /// Transition the session into `NeedsReconsent` when a monitor hotplug, portal daemon
     /// restart, or rejected token invalidates the active PipeWire/EIS grant.
     pub fn handle_reconsent_trigger(&self, reason: PortalReconsentReason) -> Result<(), DriverError> {
+        // Always record the invalidation before attempting disk cleanup so a read-only
+        // token directory cannot leave the cached permission state reporting Granted.
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = PortalSessionState::NeedsReconsent { reason };
+        }
         if matches!(
             reason,
             PortalReconsentReason::TokenRejected | PortalReconsentReason::SessionClosedByUser
         ) {
             self.token_store.clear()?;
-        }
-        if let Ok(mut guard) = self.state.lock() {
-            *guard = PortalSessionState::NeedsReconsent { reason };
         }
         Ok(())
     }
@@ -571,7 +575,7 @@ impl PortalDriver {
             })?;
 
         let mut source_opts = SelectSourcesOptions::default()
-            .set_sources(SourceType::Monitor.into())
+            .set_sources(ashpd::enumflags2::BitFlags::from(SourceType::Monitor))
             .set_multiple(self.config.multiple_sources)
             .set_cursor_mode(cursor_mode)
             .set_persist_mode(persist_mode);
@@ -596,25 +600,44 @@ impl PortalDriver {
 
         let pipewire_node_id = started
             .streams()
-            .and_then(|streams| streams.first().map(|s| s.pipe_wire_node_id()));
+            .first()
+            .map(|s| s.pipe_wire_node_id());
         let rotated_token = started.restore_token().map(str::to_string);
 
-        let eis_fd = remote_desktop
+        let eis_fd = match remote_desktop
             .connect_to_eis(&session, Default::default())
             .await
-            .map_err(|e| {
-                DriverError::Backend(format!("RemoteDesktop.ConnectToEIS failed: {e}"))
-            })?;
+        {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(DriverError::Backend(format!(
+                    "RemoteDesktop.ConnectToEIS failed: {e}"
+                )));
+            }
+        };
 
         let stream = UnixStream::from(eis_fd);
-        stream.set_nonblocking(true).map_err(|e| {
-            DriverError::Backend(format!("failed to set EIS UnixStream nonblocking: {e}"))
-        })?;
-        let ei_context = reis::ei::Context::new(stream).map_err(|e| {
-            DriverError::Backend(format!("failed to initialize reis::ei::Context: {e}"))
-        })?;
+        if let Err(e) = stream.set_nonblocking(true) {
+            let _ = session.close().await;
+            return Err(DriverError::Backend(format!(
+                "failed to set EIS UnixStream nonblocking: {e}"
+            )));
+        }
+        let ei_context = match reis::ei::Context::new(stream) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(DriverError::Backend(format!(
+                    "failed to initialize reis::ei::Context: {e}"
+                )));
+            }
+        };
 
-        self.activate_session(rotated_token.as_deref(), pipewire_node_id, true)?;
+        if let Err(e) = self.activate_session(rotated_token.as_deref(), pipewire_node_id, true) {
+            let _ = session.close().await;
+            return Err(e);
+        }
 
         Ok(PortalLiveSession {
             pipewire_node_id,

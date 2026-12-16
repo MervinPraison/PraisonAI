@@ -7,6 +7,7 @@ to the Tauri Desktop overlay windows, failing closed on any timeout or IPC error
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
@@ -27,6 +28,25 @@ logger = logging.getLogger(__name__)
 
 MIN_CONFIRM_GRACE_MS: int = 300
 DEFAULT_CONFIRM_TIMEOUT_S: float = 60.0
+MIN_CONFIRM_TIMEOUT_S: float = 0.1
+MAX_CONFIRM_TIMEOUT_S: float = 300.0
+CONFIRM_RPC_HEADROOM_S: float = 5.0
+MAX_CONFIRM_RPC_TIMEOUT_S: float = MAX_CONFIRM_TIMEOUT_S + CONFIRM_RPC_HEADROOM_S
+DISMISS_CONFIRM_TIMEOUT_S: float = 2.0
+
+
+def _compute_confirm_rpc_timeout(confirm_timeout_s: float) -> float:
+    """Return an RPC wait timeout with headroom above the Rust ConfirmPill timer."""
+    clamped = min(
+        max(float(confirm_timeout_s), MIN_CONFIRM_TIMEOUT_S),
+        MAX_CONFIRM_TIMEOUT_S,
+    )
+    headroom = (
+        CONFIRM_RPC_HEADROOM_S
+        if clamped >= CONFIRM_RPC_HEADROOM_S
+        else min(CONFIRM_RPC_HEADROOM_S, max(0.15, clamped * 0.5))
+    )
+    return min(clamped + headroom, MAX_CONFIRM_RPC_TIMEOUT_S)
 
 
 def serialize_annotation(annotation: OverlayAnnotation) -> Dict[str, Any]:
@@ -318,6 +338,50 @@ class DesktopBridgeOverlay:
             session_sigil=session_sigil,
         )
 
+    def _call_rpc_with_timeout(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> Any:
+        """Invoke ``driver.call_rpc`` forwarding ``timeout_s`` when supported."""
+        call_rpc = self.driver.call_rpc
+        if timeout_s is None:
+            return call_rpc(method, params)
+        try:
+            sig = inspect.signature(call_rpc)
+            accepts_timeout = "timeout_s" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = True
+        if accepts_timeout:
+            return call_rpc(method, params, timeout_s=timeout_s)
+        return call_rpc(method, params)
+
+    def _dismiss_confirm_best_effort(
+        self, request_id: str, *, reason: str = "timeout"
+    ) -> None:
+        """Best-effort dismiss so a timed-out ConfirmPill is not left stranded on screen."""
+        try:
+            self._call_rpc_with_timeout(
+                "dismiss_confirm",
+                {
+                    "request_id": request_id,
+                    "action_id": request_id,
+                    "reason": reason,
+                },
+                timeout_s=DISMISS_CONFIRM_TIMEOUT_S,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Best-effort dismiss_confirm failed for %s: %s",
+                request_id,
+                exc,
+            )
+
     def request_confirmation(
         self,
         request: ConfirmPillRequest,
@@ -337,6 +401,8 @@ class DesktopBridgeOverlay:
             session_sigil=self.session_sigil,
             display_geometry=display_geometry,
         )
+        confirm_timeout = float(payload["timeout_s"])
+        rpc_timeout = _compute_confirm_rpc_timeout(confirm_timeout)
 
         decision_event = threading.Event()
         decision_box: Dict[str, Any] = {}
@@ -362,12 +428,17 @@ class DesktopBridgeOverlay:
                 )
 
         try:
-            res = self.driver.call_rpc("confirm_request", payload)
+            res = self._call_rpc_with_timeout(
+                "confirm_request", payload, timeout_s=rpc_timeout
+            )
             if isinstance(res, Mapping) and (
                 res.get("pending") is True
                 or str(res.get("status") or "").strip().lower() == "pending"
             ):
-                if not decision_event.wait(timeout=float(payload["timeout_s"])):
+                if not decision_event.wait(timeout=confirm_timeout):
+                    self._dismiss_confirm_best_effort(
+                        request.request_id, reason="timeout"
+                    )
                     return ConfirmPillResult(
                         request_id=request.request_id,
                         approved=False,
@@ -385,6 +456,7 @@ class DesktopBridgeOverlay:
                 request.request_id,
                 exc,
             )
+            self._dismiss_confirm_best_effort(request.request_id, reason="timeout")
             return ConfirmPillResult(
                 request_id=request.request_id,
                 approved=False,

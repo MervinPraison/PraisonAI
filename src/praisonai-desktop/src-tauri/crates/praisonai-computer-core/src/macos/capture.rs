@@ -14,15 +14,19 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::driver::{
-    CaptureError, CapturedFrame, DisplayInfo, NativeCaptureDriver, PermissionState, PixelFormat,
+    CaptureError, CapturedFrame, DisplayInfo, NativeCaptureDriver, PermissionState,
     RuntimeFeatureFlags,
 };
+#[cfg(target_os = "macos")]
+use crate::driver::PixelFormat;
 use crate::macos::permissions::check_screen_capture_permission;
 use crate::macos::security::{mask_frame_secure_rects, SecureRect};
 

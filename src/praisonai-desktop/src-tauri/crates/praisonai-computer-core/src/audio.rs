@@ -252,7 +252,7 @@ impl Resampler24kTo16k {
         frame_24k: &[i16; SAMPLES_PER_10MS_24K],
         out_16k: &mut [i16; SAMPLES_PER_10MS_16K],
     ) {
-        for (idx, chunk) in frame_24k.chunks_exact(3).enumerate() {
+        for (idx, chunk) in frame_24k.as_chunks::<3>().0.iter().enumerate() {
             let (y0, y1) =
                 self.process_triplet(f64::from(chunk[0]), f64::from(chunk[1]), f64::from(chunk[2]));
             out_16k[idx * 2] = quantize_f64_to_i16(y0);
@@ -400,8 +400,8 @@ impl SoftwareAecProcessor {
         }
 
         let mut out = Vec::with_capacity(mic16k.len());
-        let mut chunks = mic16k.chunks_exact(SAMPLES_PER_10MS_16K);
-        for chunk in chunks.by_ref() {
+        let (chunks, rem) = mic16k.as_chunks::<SAMPLES_PER_10MS_16K>();
+        for chunk in chunks {
             let dest = self.capture_buffer.channel_mut(0);
             for (dst, &src) in dest.iter_mut().zip(chunk.iter()) {
                 *dst = f32::from(src);
@@ -413,7 +413,6 @@ impl SoftwareAecProcessor {
             }
         }
 
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let dest = self.capture_buffer.channel_mut(0);
             dest.fill(0.0);
@@ -779,8 +778,8 @@ fn decode_pcm16_le_payload(frame: &MediaFrame) -> Result<Vec<i16>, FrameError> {
         return Err(FrameError::TooShort(frame.payload.len()));
     }
     let mut out = Vec::with_capacity(frame.payload.len() / 2);
-    for chunk in frame.payload.chunks_exact(2) {
-        out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    for chunk in frame.payload.as_chunks::<2>().0 {
+        out.push(i16::from_le_bytes(*chunk));
     }
     Ok(out)
 }

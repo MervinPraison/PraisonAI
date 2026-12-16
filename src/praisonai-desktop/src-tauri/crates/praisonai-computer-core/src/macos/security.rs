@@ -214,7 +214,12 @@ mod tests {
         };
         let masked = mask_frame_secure_rects(&mut frame, &[SecureRect::new(0, 0, 16, 16)]);
         assert_eq!(masked, 256);
-        assert!(frame.pixels.chunks_exact(4).all(|px| px == [0, 0, 0, 255]));
+        assert!(frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [0, 0, 0, 255]));
         let jpeg = frame.encode_jpeg(72).expect("encode masked frame");
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
     }

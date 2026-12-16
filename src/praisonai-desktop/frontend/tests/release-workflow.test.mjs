@@ -377,3 +377,63 @@ test('the Windows version gate compares components, not the literal string', () 
   assert.match(gate, /ProductVersion/,
                'the gate no longer checks ProductVersion');
 });
+
+test('build-linux sets defaults.run.shell to bash for the Debian 12 container', () => {
+  const runnable = stripComments(workflow);
+  const linuxJob = runnable.slice(
+    runnable.indexOf('build-linux:'),
+    runnable.indexOf('verify:'),
+  );
+  const header = linuxJob.slice(0, linuxJob.indexOf('steps:'));
+  assert.match(
+    header,
+    /defaults:\s*\n\s+run:\s*\n\s+shell:\s*bash\b/,
+    'build-linux must set defaults.run.shell: bash so Debian 12 does not run pipefail/arrays under dash',
+  );
+});
+
+test('Windows signing runs via Tauri signCommand before NSIS packing and verifies both binaries', () => {
+  const runnable = stripComments(workflow);
+  const buildJob = runnable.slice(
+    runnable.indexOf('jobs:'),
+    runnable.indexOf('build-linux:'),
+  );
+
+  const configStep = buildJob.indexOf('Configure Windows Azure Artifact Signing');
+  const buildStep = buildJob.indexOf('Build the bundle');
+  const verifyStep = buildJob.indexOf('Verify Windows Authenticode signatures');
+  const uploadStep = buildJob.indexOf('Attach it to the release');
+
+  assert.notEqual(configStep, -1, 'missing pre-build Windows signing configuration step');
+  assert.notEqual(buildStep, -1, 'missing Build the bundle step');
+  assert.notEqual(verifyStep, -1, 'missing post-build Windows Authenticode verification step');
+  assert.ok(configStep < buildStep, 'Windows signing must be configured before cargo tauri build');
+  assert.ok(buildStep < verifyStep, 'Windows Authenticode verification must run after build');
+  assert.ok(verifyStep < uploadStep, 'Windows Authenticode verification must run before release upload');
+
+  const configBlock = buildJob.slice(configStep, buildStep);
+  assert.match(configBlock, /signCommand/,
+               'Windows signing must configure Tauri bundle.windows.signCommand');
+  assert.match(configBlock, /trusted-signing-cli/,
+               'Windows signing wrapper must invoke trusted-signing-cli');
+  assert.match(configBlock, /%1/,
+               'Windows signCommand must pass %1 placeholder for each Tauri artifact');
+  assert.match(configBlock, /WINDOWS_TAURI_SIGN_CONFIG/,
+               'pre-build step must export WINDOWS_TAURI_SIGN_CONFIG');
+
+  const buildBlock = buildJob.slice(buildStep, buildJob.indexOf('Check stripped release binary size'));
+  assert.match(buildBlock, /--config "\$WINDOWS_TAURI_SIGN_CONFIG"/,
+               'cargo tauri build must pass --config "$WINDOWS_TAURI_SIGN_CONFIG" when signing is enabled');
+  assert.match(buildBlock, /AZURE_SIGNING_ENDPOINT:/,
+               'Build the bundle must expose Azure signing env vars to Tauri signCommand');
+
+  const verifyBlock = buildJob.slice(verifyStep, buildJob.indexOf('The macOS bundle must carry a valid signature'));
+  assert.match(verifyBlock, /Get-AuthenticodeSignature/,
+               'Windows verification step must check Authenticode signatures');
+  assert.match(verifyBlock, /praisonai-desktop\.exe/,
+               'Windows verification must check the application executable');
+  assert.match(verifyBlock, /bundle\/nsis/,
+               'Windows verification must check the NSIS setup installer');
+  assert.match(verifyBlock, /Status\s+-ne\s+'Valid'/,
+               'Windows verification must fail if Authenticode Status is not Valid');
+});

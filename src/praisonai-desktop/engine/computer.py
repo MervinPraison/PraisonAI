@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import datetime
+import ipaddress
 import json
 import os
 import pathlib
@@ -18,6 +19,7 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -25,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -33,8 +36,50 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VALID_RETENTIONS = ("off", "24h", "7d")
 VALID_MODES = ("guide", "review", "drive", "dry-run")
 VALID_EXECUTION_TARGETS = ("host", "docker", "lume")
-VALID_STATES = ("idle", "running", "paused")
+VALID_STATES = ("idle", "running", "paused", "stopped")
+VALID_SESSION_ACTIONS = ("start", "pause", "resume", "stop")
+VALID_PERMISSION_PANES = frozenset({"screen_recording", "accessibility", "microphone"})
+VALID_TEST_PROVIDERS = frozenset(
+    {"ollama", "openai", "anthropic", "google", "gemini", "openrouter", "custom"}
+)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_RETENTION_SECONDS: Dict[str, int] = {
+    "24h": 86400,
+    "7d": 604800,
+}
+
+_PROVIDER_PROBE_ENDPOINTS: Dict[str, Tuple[str, str]] = {
+    "openai": ("https://api.openai.com/v1/models", "api.openai.com"),
+    "anthropic": ("https://api.anthropic.com/v1/models", "api.anthropic.com"),
+    "google": (
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        "generativelanguage.googleapis.com",
+    ),
+    "gemini": (
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        "generativelanguage.googleapis.com",
+    ),
+    "openrouter": ("https://openrouter.ai/api/v1/models", "openrouter.ai"),
+}
+
+_MACOS_PERMISSION_URLS: Dict[str, str] = {
+    "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    "microphone": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+}
+
+_WINDOWS_PERMISSION_URLS: Dict[str, str] = {
+    "screen_recording": "ms-settings:privacy-graphics",
+    "accessibility": "ms-settings:easeofaccess",
+    "microphone": "ms-settings:privacy-microphone",
+}
+
+_LINUX_PERMISSION_TARGETS: Dict[str, str] = {
+    "screen_recording": "gnome-control-center://privacy",
+    "accessibility": "gnome-control-center://universal-access",
+    "microphone": "gnome-control-center://privacy",
+}
 
 COMPUTER_BRIDGE_TOOLS: Tuple[str, ...] = (
     "computer_observe",
@@ -716,7 +761,111 @@ def _default_session_state() -> Dict[str, Any]:
     }
 
 
-def _capture_a11y_context(max_nodes: int = 50) -> Dict[str, Any]:
+def _create_bridge_driver(**kwargs: Any) -> Optional[Any]:
+    """Lazily instantiate the DesktopBridge driver when ``praisonai.computer`` is installed."""
+    try:
+        from praisonai.computer.drivers import create_driver
+
+        return create_driver("bridge", **kwargs)
+    except Exception:
+        return None
+
+
+class _StdlibRunJournal:
+    """Minimal stdlib-only run journal matching ``ComputerRunJournal``'s on-disk schema."""
+
+    def __init__(
+        self,
+        run_id: str,
+        *,
+        root_dir: pathlib.Path,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.root_dir = pathlib.Path(root_dir).expanduser()
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.run_id = run_id
+        resolved = _resolve_child_inside(self.root_dir, run_id)
+        if resolved is None:
+            raise ValueError(f"Unsafe run_id: {run_id!r}")
+        self.run_dir = resolved
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "frames").mkdir(parents=True, exist_ok=True)
+        self.run_meta_path = self.run_dir / "run.json"
+        self.journal_path = self.run_dir / "journal.jsonl"
+        self._seq = 0
+        self._meta: Dict[str, Any] = {
+            "run_id": self.run_id,
+            "started_at_ms": int(time.time() * 1000),
+            "ended_at_ms": None,
+            "status": "running",
+            "event_count": 0,
+            "metadata": scrub_recursive(dict(metadata or {})),
+        }
+        self._write_meta()
+
+    def _write_meta(self) -> None:
+        raw = json.dumps(scrub_recursive(self._meta), indent=2, sort_keys=True).encode("utf-8")
+        fd = os.open(str(self.run_meta_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+
+    def record_event(self, kind: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        self._seq += 1
+        entry: Dict[str, Any] = {
+            "seq": self._seq,
+            "ts_ms": int(time.time() * 1000),
+            "run_id": self.run_id,
+            "kind": str(kind),
+            "payload": scrub_recursive(dict(payload)),
+        }
+        line = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
+        fd = os.open(str(self.journal_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+        self._meta["event_count"] = self._seq
+        return entry
+
+    def finalize(
+        self,
+        status: str = "completed",
+        summary: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self._meta["ended_at_ms"] = int(time.time() * 1000)
+        self._meta["status"] = str(status)
+        self._meta["event_count"] = self._seq
+        if summary is not None:
+            self._meta["summary"] = scrub_recursive(dict(summary))
+        self._write_meta()
+        return dict(self._meta)
+
+
+def _create_run_journal(
+    run_id: str,
+    *,
+    root_dir: pathlib.Path,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Any:
+    """Create a real ``ComputerRunJournal`` when available, falling back to ``_StdlibRunJournal``."""
+    try:
+        from praisonai.computer.journal import ComputerRunJournal
+
+        return ComputerRunJournal(run_id=run_id, root_dir=root_dir, metadata=metadata)
+    except Exception:
+        return _StdlibRunJournal(run_id=run_id, root_dir=root_dir, metadata=metadata)
+
+
+def _node_field(obj: Any, key: str, default: Any = None) -> Any:
+    """Read an attribute or mapping key uniformly from dataclass or dict A11y nodes."""
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _capture_a11y_context(max_nodes: int = 50, pid: Optional[int] = None) -> Dict[str, Any]:
     """Read-only active-app A11y context capture (never moves cursor or types).
 
     Exposed as a module function so unit tests can mock it cleanly without
@@ -724,38 +873,80 @@ def _capture_a11y_context(max_nodes: int = 50) -> Dict[str, Any]:
     """
     # Try praisonai.computer driver read-only A11y capture when available and configured.
     try:
-        from praisonai.computer.privacy import (
-            PrivacyGuard,
-            redact_a11y_tree,
-        )
-
         # Only query an active bridge socket if configured to avoid prompting OS dialogs.
         socket_path = os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip()
-        if socket_path and os.path.exists(socket_path):
-            from praisonai.computer.drivers import create_driver
-
-            drv = create_driver("bridge")
+        if socket_path and (
+            socket_path.startswith("\\\\.\\pipe\\") or os.path.exists(socket_path)
+        ):
+            privacy_guard_cls: Any = None
+            redact_tree_fn: Any = None
             try:
-                tree = drv.get_a11y_tree(max_nodes=max_nodes)
-            finally:
-                try:
-                    drv.close()
-                except Exception:
-                    pass
-            if tree is not None:
-                guard = PrivacyGuard()
-                paused, reason = guard.should_pause_capture(
-                    app_name=getattr(tree, "app_name", "") or "",
-                    bundle_id=getattr(tree, "bundle_id", "") or "",
+                from praisonai.computer.privacy import (
+                    PrivacyGuard as _PrivacyGuard,
+                    redact_a11y_tree as _redact_a11y_tree,
                 )
+
+                privacy_guard_cls = _PrivacyGuard
+                redact_tree_fn = _redact_a11y_tree
+            except Exception:
+                pass
+
+            drv = _create_bridge_driver()
+            if drv is None:
+                return {
+                    "app_name": "",
+                    "lines": [],
+                    "nodes": [],
+                    "redacted_count": 0,
+                }
+            try:
+                snapshot_fn = getattr(drv, "snapshot_a11y", None)
+                if callable(snapshot_fn):
+                    tree = snapshot_fn(pid=pid, redact_secrets=True)
+                else:
+                    legacy_fn = getattr(drv, "get_a11y_tree", None)
+                    tree = legacy_fn(max_nodes=max_nodes) if callable(legacy_fn) else None
+            finally:
+                close_fn = getattr(drv, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+            if tree is not None:
+                raw_app_name = str(_node_field(tree, "app_name", "") or "")
+                raw_bundle_id = str(_node_field(tree, "bundle_id", "") or "")
+                paused = False
+                reason = ""
+                if privacy_guard_cls is not None:
+                    paused, reason = privacy_guard_cls().should_pause_capture(
+                        app_name=raw_app_name,
+                        bundle_id=raw_bundle_id,
+                    )
+                elif raw_app_name and any(
+                    s in raw_app_name.lower() for s in _SENSITIVE_APPS_FALLBACK
+                ):
+                    paused = True
+                    reason = "sensitive_app"
+
                 if paused:
                     return {
-                        "app_name": scrub_text(getattr(tree, "app_name", "") or "Sensitive App"),
+                        "app_name": scrub_text(raw_app_name or "Sensitive App"),
                         "lines": [f"[REDACTED: capture paused ({reason})]"],
+                        "nodes": [],
                         "redacted_count": 1,
                     }
-                redacted = redact_a11y_tree(tree)
+
+                target_tree = tree
+                if not isinstance(tree, Mapping) and callable(redact_tree_fn):
+                    try:
+                        target_tree = redact_tree_fn(tree)
+                    except Exception:
+                        target_tree = tree
+
                 lines: List[str] = []
+                collected_nodes: List[Dict[str, Any]] = []
                 redacted_count = 0
 
                 def _walk(nodes: Sequence[Any], depth: int = 0) -> None:
@@ -763,18 +954,25 @@ def _capture_a11y_context(max_nodes: int = 50) -> Dict[str, Any]:
                     for node in nodes:
                         if len(lines) >= max_nodes:
                             return
-                        is_sec = bool(getattr(node, "secure", False)) or (
-                            str(getattr(node, "role", "")).strip().lower() in _SECURE_ROLES_FALLBACK
+                        if node is None:
+                            continue
+                        role = str(_node_field(node, "role", "element") or "element")
+                        is_sec = bool(_node_field(node, "secure", False)) or (
+                            role.strip().lower() in _SECURE_ROLES_FALLBACK
                         )
-                        name = scrub_text(str(getattr(node, "name", "") or ""))
-                        val = "" if is_sec else scrub_text(str(getattr(node, "value", "") or ""))
+                        name = scrub_text(str(_node_field(node, "name", "") or ""))
+                        val = (
+                            ""
+                            if is_sec
+                            else scrub_text(str(_node_field(node, "value", "") or ""))
+                        )
                         if is_sec:
                             redacted_count += 1
                         if REDACTED_PLACEHOLDER in name or REDACTED_PLACEHOLDER in val:
                             redacted_count += (
-                                name.count(REDACTED_PLACEHOLDER) + val.count(REDACTED_PLACEHOLDER)
+                                name.count(REDACTED_PLACEHOLDER)
+                                + val.count(REDACTED_PLACEHOLDER)
                             )
-                        role = str(getattr(node, "role", "element") or "element")
                         indent = "  " * min(depth, 4)
                         entry = f"{indent}- [{role}] {name}"
                         if val:
@@ -782,14 +980,28 @@ def _capture_a11y_context(max_nodes: int = 50) -> Dict[str, Any]:
                         elif is_sec:
                             entry += f": {REDACTED_PLACEHOLDER}"
                         lines.append(entry)
-                        children = getattr(node, "children", ()) or ()
-                        if children:
+                        collected_nodes.append(
+                            {
+                                "ref_id": str(_node_field(node, "ref_id", "") or ""),
+                                "role": role,
+                                "name": name,
+                                "value": REDACTED_PLACEHOLDER if is_sec else val,
+                                "secure": is_sec,
+                                "depth": depth,
+                            }
+                        )
+                        children = _node_field(node, "children", ()) or ()
+                        if children and len(lines) < max_nodes:
                             _walk(children, depth + 1)
 
-                _walk(getattr(redacted, "nodes", ()) or ())
+                root_nodes = _node_field(target_tree, "nodes", ()) or ()
+                _walk(root_nodes)
                 return {
-                    "app_name": scrub_text(getattr(redacted, "app_name", "") or "Active App"),
+                    "app_name": scrub_text(
+                        str(_node_field(target_tree, "app_name", "") or "Active App")
+                    ),
                     "lines": lines,
+                    "nodes": collected_nodes,
                     "redacted_count": redacted_count,
                 }
     except Exception:
@@ -798,6 +1010,7 @@ def _capture_a11y_context(max_nodes: int = 50) -> Dict[str, Any]:
     return {
         "app_name": "",
         "lines": [],
+        "nodes": [],
         "redacted_count": 0,
     }
 
@@ -900,6 +1113,488 @@ def _load_computer_mcp_tools_module() -> Tuple[Optional[Any], str]:
         return None, f"praisonai-mcp computer tools not importable ({type(exc).__name__})."
 
 
+def _runs_dir() -> pathlib.Path:
+    """Return the shared Computer Use runs directory matching ``ComputerRunJournal``."""
+    env_dir = os.environ.get("PRAISONAI_COMPUTER_RUNS_DIR", "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir).expanduser()
+    try:
+        from praisonai.computer.journal import default_runs_root
+
+        runs_path = pathlib.Path(default_runs_root()).expanduser()
+    except Exception:
+        runs_path = pathlib.Path.home() / ".local" / "state" / "praisonai" / "computer_runs"
+    os.environ.setdefault("PRAISONAI_COMPUTER_RUNS_DIR", str(runs_path))
+    return runs_path
+
+
+def _apply_retention_env(retention: str) -> None:
+    """Sync process environment variables with the active recording retention policy."""
+    if retention == "off":
+        os.environ["PRAISONAI_COMPUTER_RECORDING"] = "0"
+        os.environ["PRAISONAI_COMPUTER_RETENTION_HOURS"] = "0"
+    elif retention == "24h":
+        os.environ["PRAISONAI_COMPUTER_RECORDING"] = "1"
+        os.environ["PRAISONAI_COMPUTER_RETENTION_HOURS"] = "24"
+    elif retention == "7d":
+        os.environ["PRAISONAI_COMPUTER_RECORDING"] = "1"
+        os.environ["PRAISONAI_COMPUTER_RETENTION_HOURS"] = "168"
+
+
+def _latest_mtime_no_symlink(dir_path: pathlib.Path) -> Optional[float]:
+    """Return the newest mtime in ``dir_path`` without following any symlinks."""
+    try:
+        root_st = os.lstat(dir_path)
+    except OSError:
+        return None
+    latest = float(root_st.st_mtime)
+    stack: List[pathlib.Path] = [dir_path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for child in it:
+                    try:
+                        if child.is_symlink():
+                            continue
+                        st = child.stat(follow_symlinks=False)
+                        if st.st_mtime > latest:
+                            latest = float(st.st_mtime)
+                        if child.is_dir(follow_symlinks=False):
+                            stack.append(pathlib.Path(child.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return latest
+
+
+def prune_expired_runs(
+    retention: str,
+    runs_dir: Optional[pathlib.Path] = None,
+    *,
+    now: Optional[float] = None,
+) -> int:
+    """Delete run subdirectories older than ``retention`` (``'24h'`` or ``'7d'``).
+
+    Enforces strict path containment inside ``runs_dir`` and never follows symlinks.
+    """
+    max_age_s = _RETENTION_SECONDS.get(retention)
+    if max_age_s is None:
+        return 0
+    root = pathlib.Path(runs_dir).expanduser() if runs_dir is not None else _runs_dir()
+    if root.is_symlink() or not root.is_dir():
+        return 0
+
+    root_real = os.path.realpath(str(root))
+    cutoff = (time.time() if now is None else float(now)) - float(max_age_s)
+    pruned = 0
+
+    for entry in list(root.iterdir()):
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            resolved = _resolve_child_inside(root, entry.name)
+            if resolved is None:
+                continue
+            entry_real = os.path.realpath(str(resolved))
+            if (
+                os.path.commonpath([root_real, entry_real]) != root_real
+                or entry_real == root_real
+            ):
+                continue
+            latest_mtime = _latest_mtime_no_symlink(entry)
+            if latest_mtime is not None and latest_mtime < cutoff:
+                shutil.rmtree(entry_real)
+                pruned += 1
+        except (OSError, ValueError):
+            continue
+    return pruned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable HTTP redirects during provider probes to prevent redirect SSRF."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _is_public_ip_address(raw_ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(raw_ip.strip("[]"))
+    except ValueError:
+        return False
+    return bool(addr.is_global)
+
+
+def _validate_cloud_provider_url(provider: str, base_url: str) -> Tuple[str, Optional[str]]:
+    """Validate and resolve a cloud provider probe URL under a strict HTTPS allowlist."""
+    cleaned = (base_url or "").strip()
+    if provider in _PROVIDER_PROBE_ENDPOINTS:
+        default_url, allowed_host = _PROVIDER_PROBE_ENDPOINTS[provider]
+        if not cleaned:
+            return default_url, None
+        try:
+            parsed = urllib.parse.urlparse(cleaned)
+        except ValueError:
+            return "", "Invalid base_url."
+        host = (parsed.hostname or "").strip().lower().strip("[]")
+        if (
+            parsed.scheme != "https"
+            or parsed.username
+            or parsed.password
+            or host != allowed_host
+        ):
+            return (
+                "",
+                f"base_url for {provider} must use https://{allowed_host}.",
+            )
+        return cleaned.rstrip("/"), None
+
+    if provider == "custom":
+        if not cleaned:
+            return "", "base_url is required for custom provider."
+        try:
+            parsed = urllib.parse.urlparse(cleaned)
+        except ValueError:
+            return "", "Invalid base_url."
+        host = (parsed.hostname or "").strip().lower().strip("[]")
+        if parsed.scheme != "https" or parsed.username or parsed.password or not host:
+            return "", "Custom provider base_url must be a valid https:// URL."
+        if host in LOOPBACK_HOSTS or host.endswith((".local", ".internal", ".localhost")):
+            return "", "Custom provider base_url must not target local or internal hosts."
+        try:
+            ipaddress.ip_address(host)
+            is_literal_ip = True
+        except ValueError:
+            is_literal_ip = False
+        if is_literal_ip:
+            if not _is_public_ip_address(host):
+                return "", "Custom provider base_url must target a public IP address."
+        else:
+            try:
+                infos = socket.getaddrinfo(
+                    host, parsed.port or 443, type=socket.SOCK_STREAM
+                )
+            except OSError:
+                return "", "Custom provider hostname could not be resolved."
+            if not infos:
+                return "", "Custom provider hostname could not be resolved."
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr or not _is_public_ip_address(str(sockaddr[0])):
+                    return (
+                        "",
+                        "Custom provider base_url resolved to a non-public address.",
+                    )
+        return cleaned.rstrip("/"), None
+
+    return "", f"Unsupported provider: {provider!r}."
+
+
+def _probe_provider_http(
+    url: str, headers: Mapping[str, str], timeout: float = 4.0
+) -> Tuple[int, Optional[str]]:
+    """Perform a bounded, no-redirect HTTPS probe against a validated provider endpoint."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(url, headers=dict(headers), method="GET")
+    try:
+        with opener.open(req, timeout=min(float(timeout), 6.0)) as resp:
+            return int(getattr(resp, "status", 200)), None
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, scrub_text(str(exc))
+
+
+def _open_os_permission_pane(permission: str) -> Tuple[bool, Optional[str]]:
+    """Open the OS-specific settings pane for an allowlisted permission (``shell=False``)."""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        argv = ["open", _MACOS_PERMISSION_URLS[permission]]
+    elif sys_name == "Windows":
+        argv = ["cmd", "/c", "start", "", _WINDOWS_PERMISSION_URLS[permission]]
+    elif sys_name == "Linux":
+        argv = ["xdg-open", _LINUX_PERMISSION_TARGETS[permission]]
+    else:
+        return False, f"Unsupported OS for opening settings pane: {sys_name}"
+
+    try:
+        subprocess.Popen(
+            argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=(sys_name != "Windows"),
+        )
+        return True, None
+    except OSError as exc:
+        return False, scrub_text(f"Failed to open system settings: {exc}")
+
+
+class _ComputerSessionManager:
+    """Thread-safe live runtime Computer Use session controller."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.state: str = "idle"
+        self.session_id: Optional[str] = None
+        self.mode: str = "guide"
+        self.started_at: Optional[float] = None
+        self.paused_at: Optional[float] = None
+        self.active_journal: Optional[Any] = None
+        self.active_tools: Optional[Any] = None
+        self.bridge_notified: bool = False
+        self.last_error: Optional[str] = None
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            run_id = getattr(self.active_journal, "run_id", None)
+            return {
+                "state": self.state,
+                "session_id": self.session_id,
+                "mode": self.mode,
+                "started_at": self.started_at,
+                "paused_at": self.paused_at,
+                "recording": self.active_journal is not None,
+                "run_id": run_id,
+                "bridge_notified": self.bridge_notified,
+                "last_error": self.last_error,
+            }
+
+    def _notify_bridge(
+        self,
+        *,
+        state: str,
+        mode: str,
+        message: str,
+        send_stop_reason: Optional[str] = None,
+    ) -> bool:
+        socket_path = os.environ.get("PRAISONAI_COMPUTER_SOCKET", "").strip()
+        if not socket_path:
+            self.bridge_notified = False
+            return False
+        try:
+            drv = _create_bridge_driver(
+                endpoint=socket_path,
+                timeout_s=1.0,
+                session_id=self.session_id or "",
+            )
+            if drv is None:
+                self.bridge_notified = False
+                return False
+        except Exception as exc:
+            self.bridge_notified = False
+            self.last_error = scrub_text(str(exc))
+            return False
+
+        try:
+            if send_stop_reason is not None:
+                stop_fn = getattr(drv, "send_stop", None)
+                if callable(stop_fn):
+                    stop_fn(send_stop_reason)
+            call_rpc = getattr(drv, "call_rpc", None)
+            if callable(call_rpc):
+                call_rpc(
+                    "overlay_status",
+                    {
+                        "state": state,
+                        "mode": mode,
+                        "message": message,
+                        "status": message,
+                        "session_id": self.session_id or "",
+                    },
+                )
+            self.bridge_notified = True
+            return True
+        except Exception as exc:
+            self.bridge_notified = False
+            self.last_error = scrub_text(str(exc))
+            return False
+        finally:
+            close_fn = getattr(drv, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _close_journal_locked(self, *, status: str, reason: str) -> None:
+        journal = self.active_journal
+        self.active_journal = None
+        if journal is None:
+            return
+        try:
+            rec_fn = getattr(journal, "record_event", None)
+            if callable(rec_fn):
+                rec_fn(
+                    "session_stop",
+                    {"session_id": self.session_id, "reason": reason, "status": status},
+                )
+        except Exception:
+            pass
+        try:
+            fin_fn = getattr(journal, "finalize", None)
+            if callable(fin_fn):
+                fin_fn(status=status, summary={"reason": reason})
+        except Exception as exc:
+            self.last_error = scrub_text(str(exc))
+
+    def start(
+        self,
+        *,
+        mode: str = "guide",
+        app_scope: Optional[Sequence[str]] = None,
+        local_only: bool = False,
+        execution_target: str = "host",
+        recording_retention: str = "7d",
+        runs_dir: Optional[pathlib.Path] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self.active_journal is not None:
+                self._close_journal_locked(status="superseded", reason="restarted")
+
+            target_runs = (
+                pathlib.Path(runs_dir).expanduser() if runs_dir is not None else _runs_dir()
+            )
+            _apply_retention_env(recording_retention)
+            prune_expired_runs(recording_retention, runs_dir=target_runs)
+
+            sid = f"sess-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+            self.state = "running"
+            self.session_id = sid
+            self.mode = mode
+            self.started_at = time.time()
+            self.paused_at = None
+            self.last_error = None
+            self.active_journal = None
+
+            if recording_retention != "off":
+                try:
+                    journal = _create_run_journal(
+                        run_id=sid,
+                        root_dir=target_runs,
+                        metadata={
+                            "mode": mode,
+                            "app_scope": list(app_scope or ()),
+                            "local_only": bool(local_only),
+                            "execution_target": execution_target,
+                        },
+                    )
+                    journal.record_event(
+                        "session_start",
+                        {
+                            "session_id": sid,
+                            "mode": mode,
+                            "execution_target": execution_target,
+                        },
+                    )
+                    self.active_journal = journal
+                except Exception as exc:
+                    self.active_journal = None
+                    self.last_error = scrub_text(str(exc))
+
+            self._notify_bridge(
+                state="running",
+                mode=mode,
+                message=f"Session running ({mode})",
+            )
+            return {
+                "ok": True,
+                "message": f"Session running ({mode}).",
+                **self.snapshot(),
+            }
+
+    def pause(self) -> Dict[str, Any]:
+        with self._lock:
+            if self.state != "running":
+                return {
+                    "ok": False,
+                    "error": f"Cannot pause session in state '{self.state}'.",
+                    **self.snapshot(),
+                }
+            self.state = "paused"
+            self.paused_at = time.time()
+            if self.active_journal is not None:
+                try:
+                    self.active_journal.record_event(
+                        "session_pause", {"session_id": self.session_id}
+                    )
+                except Exception:
+                    pass
+            self._notify_bridge(
+                state="paused",
+                mode=self.mode,
+                message="Paused",
+            )
+            return {
+                "ok": True,
+                "message": "Session paused.",
+                **self.snapshot(),
+            }
+
+    def resume(self) -> Dict[str, Any]:
+        with self._lock:
+            if self.state != "paused":
+                return {
+                    "ok": False,
+                    "error": f"Cannot resume session in state '{self.state}'.",
+                    **self.snapshot(),
+                }
+            self.state = "running"
+            self.paused_at = None
+            if self.active_journal is not None:
+                try:
+                    self.active_journal.record_event(
+                        "session_resume", {"session_id": self.session_id}
+                    )
+                except Exception:
+                    pass
+            self._notify_bridge(
+                state="running",
+                mode=self.mode,
+                message=f"Session running ({self.mode})",
+            )
+            return {
+                "ok": True,
+                "message": "Session resumed.",
+                **self.snapshot(),
+            }
+
+    def stop(self, reason: str = "user") -> Dict[str, Any]:
+        with self._lock:
+            prev_sid = self.session_id
+            tools = self.active_tools
+            self.active_tools = None
+            if tools is not None:
+                stop_fn = getattr(tools, "stop_computer_session", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception as exc:
+                        self.last_error = scrub_text(str(exc))
+
+            self._close_journal_locked(status="stopped", reason=reason)
+            self._notify_bridge(
+                state="idle",
+                mode=self.mode,
+                message="Stopped",
+                send_stop_reason=reason,
+            )
+            self.state = "stopped"
+            self.paused_at = None
+            self.started_at = None
+            self.session_id = None
+            return {
+                "ok": True,
+                "stopped": True,
+                "previous_session_id": prev_sid,
+                "message": "Session stopped.",
+                **self.snapshot(),
+            }
+
+
 class ComputerManager:
     """Holds desktop Computer Use configuration, session state, and route handlers."""
 
@@ -915,13 +1610,15 @@ class ComputerManager:
         self._config_path = self.data_dir / "computer_config.json"
         self._retention = "7d"
         self._session = _default_session_state()
+        self._session_mgr = _ComputerSessionManager()
         self._load_config()
+        self._session_mgr.mode = self._session["mode"]
+        self._session["state"] = self._session_mgr.state
+        _apply_retention_env(self._retention)
+        self.runs_root()
 
     def runs_root(self) -> pathlib.Path:
-        env_dir = os.environ.get("PRAISONAI_COMPUTER_RUNS_DIR", "").strip()
-        if env_dir:
-            return pathlib.Path(env_dir).expanduser()
-        return self.data_dir / "computer_runs"
+        return _runs_dir()
 
     def _load_config(self) -> None:
         if not self._config_path.is_file():
@@ -1112,6 +1809,9 @@ class ComputerManager:
 
     def list_runs(self, *, query: str = "", limit: int = 50) -> Dict[str, Any]:
         root = self.runs_root()
+        with self._lock:
+            retention = self._retention
+        prune_expired_runs(retention, runs_dir=root)
         q = (query or "").strip()
         lim = max(1, min(int(limit), 500))
 
@@ -1355,35 +2055,71 @@ class ComputerManager:
         with self._lock:
             self._retention = retention
             self._save_config()
-        return 200, {"ok": True, "retention": retention}
+            _apply_retention_env(retention)
+        pruned_count = prune_expired_runs(retention, runs_dir=self.runs_root())
+        return 200, {
+            "ok": True,
+            "retention": retention,
+            "pruned_count": pruned_count,
+        }
 
     def get_session(self) -> Dict[str, Any]:
+        live = self._session_mgr.snapshot()
         with self._lock:
             snap = {
                 "mode": self._session["mode"],
                 "app_scope": list(self._session["app_scope"]),
                 "local_only": bool(self._session["local_only"]),
                 "execution_target": self._session["execution_target"],
-                "state": self._session["state"],
+                "state": live["state"],
+                "session_id": live["session_id"],
+                "started_at": live["started_at"],
+                "paused_at": live["paused_at"],
+                "recording": live["recording"],
+                "run_id": live["run_id"],
+                "bridge_notified": live["bridge_notified"],
+                "last_error": live["last_error"],
                 "smart_route_stats": dict(self._session["smart_route_stats"]),
                 "redaction_count": int(self._session["redaction_count"]),
             }
         return {"ok": True, **snap}
 
+    def get_status(self) -> Dict[str, Any]:
+        sess = self.get_session()
+        with self._lock:
+            retention = self._retention
+        return {
+            **sess,
+            "retention": retention,
+            "available": _computer_sdk_available(),
+        }
+
     def update_session(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(payload, Mapping):
             return 400, {"ok": False, "error": "JSON object payload required."}
 
+        action: Optional[str] = None
+        if "action" in payload and payload["action"] is not None:
+            raw_action = payload["action"]
+            if not isinstance(raw_action, str) or raw_action.strip().lower() not in VALID_SESSION_ACTIONS:
+                return 400, {
+                    "ok": False,
+                    "error": f"action must be one of: {', '.join(VALID_SESSION_ACTIONS)}",
+                }
+            action = raw_action.strip().lower()
+
+        live_before = self._session_mgr.snapshot()
         with self._lock:
             updated = {
                 "mode": self._session["mode"],
                 "app_scope": list(self._session["app_scope"]),
                 "local_only": bool(self._session["local_only"]),
                 "execution_target": self._session["execution_target"],
-                "state": self._session["state"],
+                "state": live_before["state"],
                 "smart_route_stats": dict(self._session["smart_route_stats"]),
                 "redaction_count": int(self._session["redaction_count"]),
             }
+            retention = self._retention
 
         if "mode" in payload:
             raw_mode = payload["mode"]
@@ -1418,6 +2154,7 @@ class ComputerManager:
                 }
             updated["execution_target"] = target.strip().lower()
 
+        requested_state: Optional[str] = None
         if "state" in payload:
             st = payload["state"]
             if not isinstance(st, str) or st.strip().lower() not in VALID_STATES:
@@ -1425,7 +2162,7 @@ class ComputerManager:
                     "ok": False,
                     "error": f"state must be one of: {', '.join(VALID_STATES)}",
                 }
-            updated["state"] = st.strip().lower()
+            requested_state = st.strip().lower()
 
         if "smart_route_stats" in payload:
             stats = payload["smart_route_stats"]
@@ -1462,11 +2199,284 @@ class ComputerManager:
                             ),
                         }
 
+        # Apply live session lifecycle transitions when requested.
+        lifecycle_res: Optional[Dict[str, Any]] = None
+        if action == "start":
+            lifecycle_res = self._session_mgr.start(
+                mode=updated["mode"],
+                app_scope=updated["app_scope"],
+                local_only=updated["local_only"],
+                execution_target=updated["execution_target"],
+                recording_retention=retention,
+                runs_dir=self.runs_root(),
+            )
+        elif action == "pause":
+            lifecycle_res = self._session_mgr.pause()
+            if not lifecycle_res.get("ok"):
+                return 409, lifecycle_res
+        elif action == "resume":
+            lifecycle_res = self._session_mgr.resume()
+            if not lifecycle_res.get("ok"):
+                return 409, lifecycle_res
+        elif action == "stop":
+            lifecycle_res = self._session_mgr.stop(reason="user")
+        elif requested_state is not None:
+            cur_state = self._session_mgr.snapshot()["state"]
+            if requested_state == "running":
+                if cur_state == "paused":
+                    lifecycle_res = self._session_mgr.resume()
+                elif cur_state != "running":
+                    lifecycle_res = self._session_mgr.start(
+                        mode=updated["mode"],
+                        app_scope=updated["app_scope"],
+                        local_only=updated["local_only"],
+                        execution_target=updated["execution_target"],
+                        recording_retention=retention,
+                        runs_dir=self.runs_root(),
+                    )
+            elif requested_state in ("idle", "stopped"):
+                if cur_state in ("running", "paused"):
+                    lifecycle_res = self._session_mgr.stop(reason="user")
+                else:
+                    with self._session_mgr._lock:
+                        self._session_mgr.state = requested_state
+            elif requested_state == "paused":
+                if cur_state == "running":
+                    lifecycle_res = self._session_mgr.pause()
+                else:
+                    with self._session_mgr._lock:
+                        self._session_mgr.state = "paused"
+
+        live_after = self._session_mgr.snapshot()
+        updated["state"] = live_after["state"]
+
         with self._lock:
+            self._session_mgr.mode = updated["mode"]
             self._session = updated
             self._save_config()
 
-        return 200, {"ok": True, **updated}
+        resp: Dict[str, Any] = {
+            "ok": True,
+            **updated,
+            "session_id": live_after["session_id"],
+            "started_at": live_after["started_at"],
+            "paused_at": live_after["paused_at"],
+            "recording": live_after["recording"],
+            "run_id": live_after["run_id"],
+            "bridge_notified": live_after["bridge_notified"],
+            "last_error": live_after["last_error"],
+        }
+        if lifecycle_res:
+            for extra_key in ("message", "stopped", "previous_session_id"):
+                if extra_key in lifecycle_res:
+                    resp[extra_key] = lifecycle_res[extra_key]
+        return 200, resp
+
+    def test_provider(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Test connectivity for Ollama (loopback) or cloud BYOK providers."""
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON object payload required."}
+
+        raw_provider = payload.get("provider")
+        provider = raw_provider.strip().lower() if isinstance(raw_provider, str) else ""
+        if provider not in VALID_TEST_PROVIDERS:
+            return 400, {
+                "ok": False,
+                "provider": provider,
+                "error": (
+                    f"Unsupported provider {provider!r}. Expected one of: "
+                    f"{', '.join(sorted(VALID_TEST_PROVIDERS))}."
+                ),
+            }
+
+        model = str(payload.get("model") or "").strip()
+        base_url = str(payload.get("base_url") or "").strip()
+
+        if provider == "ollama":
+            if base_url:
+                if not _is_loopback_url(base_url):
+                    return 400, {
+                        "ok": False,
+                        "provider": "ollama",
+                        "model": model,
+                        "reachable": False,
+                        "available_models": [],
+                        "latency_ms": 0,
+                        "error": (
+                            "Ollama base_url must use a loopback host "
+                            "(127.0.0.1, localhost, or ::1)."
+                        ),
+                    }
+                norm_base = base_url if "://" in base_url else f"http://{base_url}"
+                base = norm_base.rstrip("/")
+            else:
+                base, err = _resolve_ollama_base(local_only=True, allow_remote_env=False)
+                if err or not base:
+                    return 400, {
+                        "ok": False,
+                        "provider": "ollama",
+                        "model": model,
+                        "reachable": False,
+                        "available_models": [],
+                        "latency_ms": 0,
+                        "error": err or "Invalid loopback Ollama URL.",
+                    }
+
+            t0 = time.perf_counter()
+            req = urllib.request.Request(f"{base}/api/tags", method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    latency_ms = int(round((time.perf_counter() - t0) * 1000.0))
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(raw or "{}")
+                    models = [
+                        str(m.get("name") or "")
+                        for m in (data.get("models") or [])
+                        if isinstance(m, Mapping) and m.get("name")
+                    ]
+                    return 200, {
+                        "ok": True,
+                        "provider": "ollama",
+                        "model": model,
+                        "reachable": True,
+                        "available_models": models,
+                        "latency_ms": latency_ms,
+                        "error": None,
+                    }
+            except Exception:
+                latency_ms = int(round((time.perf_counter() - t0) * 1000.0))
+                return 503, {
+                    "ok": False,
+                    "provider": "ollama",
+                    "model": model,
+                    "reachable": False,
+                    "available_models": [],
+                    "latency_ms": latency_ms,
+                    "error": "Ollama is not reachable on loopback.",
+                }
+
+        # Cloud BYOK providers: require non-empty API key (never echoed or logged).
+        raw_key = payload.get("api_key")
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            return 400, {
+                "ok": False,
+                "provider": provider,
+                "model": model,
+                "latency_ms": 0,
+                "error": "API key is required",
+            }
+        api_key = raw_key.strip()
+
+        probe_url, url_err = _validate_cloud_provider_url(provider, base_url)
+        if url_err or not probe_url:
+            return 400, {
+                "ok": False,
+                "provider": provider,
+                "model": model,
+                "latency_ms": 0,
+                "error": url_err or "Invalid provider base_url.",
+            }
+
+        if provider == "anthropic":
+            headers = {
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "Accept": "application/json",
+            }
+        elif provider in ("google", "gemini"):
+            headers = {
+                "x-goog-api-key": api_key,
+                "Accept": "application/json",
+            }
+        else:
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+            }
+
+        t0 = time.perf_counter()
+        status_code, net_err = _probe_provider_http(probe_url, headers, timeout=4.0)
+        latency_ms = int(round((time.perf_counter() - t0) * 1000.0))
+
+        if 200 <= status_code < 300:
+            return 200, {
+                "ok": True,
+                "provider": provider,
+                "model": model,
+                "latency_ms": latency_ms,
+                "error": None,
+            }
+        if status_code == 401:
+            return 401, {
+                "ok": False,
+                "provider": provider,
+                "model": model,
+                "latency_ms": latency_ms,
+                "error": "Invalid API key.",
+            }
+        if status_code == 403:
+            return 403, {
+                "ok": False,
+                "provider": provider,
+                "model": model,
+                "latency_ms": latency_ms,
+                "error": "Access denied by provider.",
+            }
+        if status_code == 429:
+            return 429, {
+                "ok": False,
+                "provider": provider,
+                "model": model,
+                "latency_ms": latency_ms,
+                "error": "Rate limit or quota exceeded.",
+            }
+        if status_code >= 500:
+            return 502, {
+                "ok": False,
+                "provider": provider,
+                "model": model,
+                "latency_ms": latency_ms,
+                "error": f"Provider service unavailable (HTTP {status_code}).",
+            }
+        return 502, {
+            "ok": False,
+            "provider": provider,
+            "model": model,
+            "latency_ms": latency_ms,
+            "error": (
+                "Could not reach provider endpoint."
+                if not net_err
+                else f"Could not reach provider endpoint ({net_err})."
+            ),
+        }
+
+    def open_permission_settings(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Open the OS-specific settings pane for an allowlisted permission."""
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON object payload required."}
+        raw_perm = payload.get("permission")
+        perm = raw_perm.strip().lower() if isinstance(raw_perm, str) else ""
+        if perm not in VALID_PERMISSION_PANES:
+            return 400, {
+                "ok": False,
+                "error": (
+                    f"permission must be one of: "
+                    f"{', '.join(sorted(VALID_PERMISSION_PANES))}"
+                ),
+            }
+        opened, err = _open_os_permission_pane(perm)
+        if not opened:
+            return 500, {
+                "ok": False,
+                "permission": perm,
+                "opened": False,
+                "error": err or "Could not open system settings.",
+            }
+        return 200, {
+            "ok": True,
+            "permission": perm,
+            "opened": True,
+        }
 
     def diagnostics(self) -> Dict[str, Any]:
         doc = self.doctor()
@@ -1533,14 +2543,25 @@ class ComputerManager:
         except (TypeError, ValueError):
             max_nodes = 50
 
-        captured = _capture_a11y_context(max_nodes=max_nodes)
+        raw_pid = payload.get("pid") if isinstance(payload, Mapping) else None
+        pid: Optional[int] = None
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+            pid = raw_pid
+
+        captured = (
+            _capture_a11y_context(max_nodes=max_nodes, pid=pid)
+            if pid is not None
+            else _capture_a11y_context(max_nodes=max_nodes)
+        )
         app_name = scrub_text(str(captured.get("app_name") or ""))
         redacted_count = max(0, int(captured.get("redacted_count") or 0))
         lines = [scrub_text(str(line)) for line in (captured.get("lines") or [])]
+        nodes = list(captured.get("nodes") or [])
 
         # Defense-in-depth sensitive app pause check even for fallback/mocked providers.
         if app_name and any(s in app_name.lower() for s in _SENSITIVE_APPS_FALLBACK):
             lines = [f"[REDACTED: sensitive app context withheld ({app_name})]"]
+            nodes = []
             redacted_count = max(1, redacted_count)
 
         header = DEFAULT_UNTRUSTED_A11Y_HEADER
@@ -1570,6 +2591,7 @@ class ComputerManager:
             "read_only": True,
             "app_name": app_name,
             "context_text": context_text,
+            "nodes": nodes,
             "redacted_count": redacted_count,
         }
 
@@ -1901,6 +2923,9 @@ def dispatch(
         if clean_route == "/computer/session":
             handler._json(mgr.get_session())
             return True
+        if clean_route == "/computer/status":
+            handler._json(mgr.get_status())
+            return True
         if clean_route == "/computer/mcp-bridge":
             raw_mode = (query.get("mode") or ["guide"])[0]
             allow_unsafe = (
@@ -1968,6 +2993,14 @@ def dispatch(
             return True
         if clean_route == "/computer/session":
             status, body = mgr.update_session(payload)
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/provider/test":
+            status, body = mgr.test_provider(payload)
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/permissions/open":
+            status, body = mgr.open_permission_settings(payload)
             handler._json(body, status)
             return True
         if clean_route == "/computer/mcp-bridge/verify":

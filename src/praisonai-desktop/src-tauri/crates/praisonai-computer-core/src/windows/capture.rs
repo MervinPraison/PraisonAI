@@ -383,6 +383,8 @@ pub struct WinCaptureDriver {
     flags: RuntimeFeatureFlags,
     state: Mutex<WinCaptureStateMachine>,
     private_target: Mutex<Option<WinProcessIdentity>>,
+    #[cfg(windows)]
+    desktop_probe: fn() -> bool,
 }
 
 impl Default for WinCaptureDriver {
@@ -402,6 +404,25 @@ impl WinCaptureDriver {
             flags,
             state: Mutex::new(WinCaptureStateMachine::new()),
             private_target: Mutex::new(None),
+            #[cfg(windows)]
+            desktop_probe: is_input_desktop_available,
+        }
+    }
+
+    /// Construct a driver with an explicit input-desktop accessibility probe (used in tests
+    /// to deterministically simulate UAC / lock-screen / RDP transitions on Windows).
+    #[cfg(windows)]
+    pub fn with_desktop_probe(
+        config: WinCaptureConfig,
+        flags: RuntimeFeatureFlags,
+        desktop_probe: fn() -> bool,
+    ) -> Self {
+        Self {
+            config,
+            flags,
+            state: Mutex::new(WinCaptureStateMachine::new()),
+            private_target: Mutex::new(None),
+            desktop_probe,
         }
     }
 
@@ -716,7 +737,7 @@ impl NativeCaptureDriver for WinCaptureDriver {
                 .map_err(|_| CaptureError::Backend("capture state lock poisoned".to_string()))?;
             #[cfg(windows)]
             {
-                let desktop_ok = is_input_desktop_available();
+                let desktop_ok = (self.desktop_probe)();
                 sm.on_input_desktop_check(
                     desktop_ok,
                     "OpenInputDesktop returned NULL (UAC prompt, lock screen, or RDP pause)",
@@ -953,10 +974,29 @@ mod tests {
             WinCaptureConfig::default(),
             RuntimeFeatureFlags::default(),
         );
-        let _ = driver.update_input_desktop_state(false, "lock screen");
         assert_eq!(
-            driver.capture_display(None),
+            driver.update_input_desktop_state(false, "lock screen"),
             Err(CaptureError::DesktopUnavailable("lock screen".to_string()))
         );
+
+        #[cfg(windows)]
+        {
+            let paused_driver = WinCaptureDriver::with_desktop_probe(
+                WinCaptureConfig::default(),
+                RuntimeFeatureFlags::default(),
+                || false,
+            );
+            assert!(matches!(
+                paused_driver.capture_display(None),
+                Err(CaptureError::DesktopUnavailable(_))
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                driver.capture_display(None),
+                Err(CaptureError::DesktopUnavailable("lock screen".to_string()))
+            );
+        }
     }
 }

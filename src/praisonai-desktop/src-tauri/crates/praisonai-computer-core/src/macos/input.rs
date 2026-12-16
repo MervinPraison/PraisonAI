@@ -12,11 +12,15 @@
 //! - Fail-closed block when OS Secure Event Input (`IsSecureEventInputEnabled`) is active.
 
 use crate::driver::{
-    DisplayInfo, DriverError, InputAction, KeyModifier, MouseButton, NativeInputDriver,
-    PermissionState, RuntimeFeatureFlags, ENV_NATIVE_DRIVER,
+    DisplayInfo, DriverError, InputAction, NativeInputDriver, PermissionState,
+    RuntimeFeatureFlags, ENV_NATIVE_DRIVER,
 };
+#[cfg(target_os = "macos")]
+use crate::driver::{KeyModifier, MouseButton};
+use crate::macos::keyboard::KeyLayout;
+#[cfg(target_os = "macos")]
 use crate::macos::keyboard::{
-    chunk_utf16_for_cgevent, lookup_virtual_keycode, KeyLayout, DEFAULT_CGEVENT_MAX_UTF16_UNITS,
+    chunk_utf16_for_cgevent, lookup_virtual_keycode, DEFAULT_CGEVENT_MAX_UTF16_UNITS,
 };
 use crate::macos::permissions::check_accessibility_permission;
 use crate::macos::security::is_secure_event_input_enabled;

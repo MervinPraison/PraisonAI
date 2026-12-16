@@ -225,6 +225,7 @@
   let currentTrustState = 'guide';
   let lastActiveTrustState = 'guide';
   let hudPaused = false;
+  let pauseInFlight = false;
   let customHudStatus = null;
   let privacyMasked = false;
   let privacyCustomLabel = null;
@@ -263,7 +264,7 @@
     const s = String(rawState || '').trim().toLowerCase();
     if (s === 'guide' || s === 'observing') return 'guide';
     if (s === 'confirm' || s === 'waiting') return 'confirm';
-    if (s === 'drive' || s === 'acting' || s === 'active') return 'drive';
+    if (s === 'drive' || s === 'acting' || s === 'active' || s === 'running') return 'drive';
     if (s === 'paused') return 'paused';
     if (s === 'stopped') return 'stopped';
     return 'guide';
@@ -395,7 +396,19 @@
     if (hudPaused) {
       currentTrustState = 'paused';
     }
-    customHudStatus = data.status ? String(data.status) : null;
+    const rawStatusMsg = data.status !== undefined && data.status !== null && String(data.status) !== ''
+      ? data.status
+      : (data.status_message !== undefined && data.status_message !== null && String(data.status_message) !== ''
+        ? data.status_message
+        : (data.message !== undefined && data.message !== null && String(data.message) !== '' ? data.message : null));
+    customHudStatus = rawStatusMsg !== null ? String(rawStatusMsg) : null;
+    if (hudStatus) {
+      hudStatus.classList.remove('is-error');
+    }
+    if (hudCapsule) {
+      hudCapsule.classList.remove('has-error');
+      delete hudCapsule.dataset.lastError;
+    }
 
     privacyMasked = data.privacy_masked === true;
     privacyCustomLabel = typeof data.privacy_label === 'string' && data.privacy_label.trim()
@@ -624,25 +637,64 @@
 
   if (hudPause) {
     hudPause.addEventListener('click', async () => {
+      if (pauseInFlight || hudPause.disabled) {
+        return;
+      }
       const nextPaused = !hudPaused;
-      hudPaused = nextPaused;
-      customHudStatus = null;
-      currentTrustState = nextPaused ? 'paused' : lastActiveTrustState;
-      renderHudControls();
-
       const eventName = nextPaused ? 'computer-hud-pause' : 'computer-hud-resume';
       const cmdName = nextPaused ? 'computer_hud_pause' : 'computer_hud_resume';
       const payload = { reason: nextPaused ? 'hud_pause' : 'hud_resume' };
 
-      if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.emit === 'function') {
-        try {
-          await window.__TAURI__.event.emit(eventName, payload);
-        } catch (_) {}
-      }
-      if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
-        try {
-          await window.__TAURI__.core.invoke(cmdName);
-        } catch (_) {}
+      pauseInFlight = true;
+      hudPause.disabled = true;
+      hudPause.setAttribute('aria-busy', 'true');
+
+      try {
+        const hasInvoke = Boolean(
+          window.__TAURI__ &&
+          window.__TAURI__.core &&
+          typeof window.__TAURI__.core.invoke === 'function',
+        );
+        if (!hasInvoke) {
+          throw new Error('Pause/resume command unavailable');
+        }
+        const res = await window.__TAURI__.core.invoke(cmdName);
+        if (res && typeof res === 'object' && res.ok === false) {
+          throw new Error(String(res.error || res.message || `${cmdName} failed`));
+        }
+
+        hudPaused = nextPaused;
+        customHudStatus = null;
+        currentTrustState = nextPaused ? 'paused' : lastActiveTrustState;
+        if (hudStatus) {
+          hudStatus.classList.remove('is-error');
+        }
+        if (hudCapsule) {
+          hudCapsule.classList.remove('has-error');
+          delete hudCapsule.dataset.lastError;
+        }
+        renderHudControls();
+
+        if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.emit === 'function') {
+          try {
+            await window.__TAURI__.event.emit(eventName, payload);
+          } catch (_) {}
+        }
+      } catch (err) {
+        const errMsg = err && err.message ? String(err.message) : String(err || 'Command failed');
+        const actionLabel = nextPaused ? t('pause') : t('resume');
+        if (hudStatus) {
+          hudStatus.textContent = `${actionLabel} failed: ${errMsg}`.slice(0, 120);
+          hudStatus.classList.add('is-error');
+        }
+        if (hudCapsule) {
+          hudCapsule.classList.add('has-error');
+          hudCapsule.dataset.lastError = errMsg.slice(0, 120);
+        }
+      } finally {
+        pauseInFlight = false;
+        hudPause.disabled = false;
+        hudPause.removeAttribute('aria-busy');
       }
     });
   }
@@ -683,6 +735,12 @@
 
   if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
     window.__TAURI__.event.listen('computer-hud-status', (event) => {
+      updateHud(event.payload);
+    });
+    window.__TAURI__.event.listen('computer-hud-state', (event) => {
+      updateHud(event.payload);
+    });
+    window.__TAURI__.event.listen('computer-overlay-state', (event) => {
       updateHud(event.payload);
     });
     window.__TAURI__.event.listen('computer-confirm-show', (event) => {

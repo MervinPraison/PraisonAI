@@ -113,6 +113,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
   --resumability          Enable SSE resumability (default: true)
   --log-level <level>     Log level: debug, info, warning, error
   --json                  Output in JSON format
+  --computer              Serve desktop computer-use tools (observe, guide, act, annotate, stop, decide, set_mode)
+  --mode <mode>           Computer-use mode: guide (default), assist, autonomous (or review, drive, auto, dry-run)
 
 [bold]Config Generate Options:[/bold]
   --client <name>       Client type: claude-desktop, cursor, vscode, windsurf
@@ -122,6 +124,9 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
 [bold]Examples:[/bold]
   # Start STDIO server (for Claude Desktop)
   praisonai mcp serve --transport stdio
+
+  # Start Computer-Use MCP server over STDIO (safe guide mode)
+  praisonai mcp serve --computer --mode guide
 
   # Start HTTP Stream server with authentication
   praisonai mcp serve --transport http-stream --port 8080 --api-key mykey
@@ -200,6 +205,16 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         except ImportError:
             print(f"{mark} {message}")
     
+    _COMPUTER_MODE_MAP = {
+        "dry-run": "dry-run",
+        "guide": "guide",
+        "assist": "review",
+        "review": "review",
+        "auto": "drive",
+        "autonomous": "drive",
+        "drive": "drive",
+    }
+
     def cmd_serve(self, args: List[str]) -> int:
         """Start the MCP server."""
         parser = argparse.ArgumentParser(prog="praisonai mcp serve")
@@ -233,6 +248,17 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             help="agents.yaml whose agents are exposed as ask_<agent> tools (instead of the built-in tools)",
         )
         parser.add_argument(
+            "--computer",
+            action="store_true",
+            help="Serve desktop computer-use MCP tools (requires the praisonai package)",
+        )
+        parser.add_argument(
+            "--mode",
+            default="guide",
+            choices=["guide", "assist", "autonomous", "review", "drive", "auto", "dry-run"],
+            help="Computer-use execution mode ceiling when --computer is set (default: guide)",
+        )
+        parser.add_argument(
             "--oauth", action="store_true",
             help="Sign clients in with OAuth 2.1 (on by default for a non-localhost --host without --api-key)",
         )
@@ -259,7 +285,32 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             from .server import MCPServer
             from .registry import MCPToolRegistry, get_tool_registry
 
-            if parsed.agents:
+            if parsed.computer and parsed.agents:
+                self._print_error("--computer and --agents cannot be used together")
+                return self.EXIT_ERROR
+
+            if parsed.computer:
+                import importlib
+
+                try:
+                    importlib.import_module("praisonai.computer")
+                except ImportError:
+                    self._print_error(
+                        "Computer-use MCP server requires the praisonai package. "
+                        "Install with: pip install praisonai"
+                    )
+                    return self.EXIT_ERROR
+
+                from ..computer_tools import register_computer_mcp_tools
+
+                canonical_mode = self._COMPUTER_MODE_MAP[parsed.mode]
+                registry = MCPToolRegistry()
+                register_computer_mcp_tools(
+                    registry,
+                    mode=canonical_mode,
+                    max_mode=canonical_mode,
+                )
+            elif parsed.agents:
                 # Only the user's agents: ask_<agent> + list_agents.
                 from .agent_adapter import load_agents_file, register_agents
 
@@ -278,15 +329,23 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                     return self.EXIT_ERROR
             
             # Create server
+            server_name = parsed.name
+            if parsed.computer and server_name == "praisonai":
+                server_name = "praisonai-computer"
+            instructions = (
+                f"PraisonAI Computer-Use MCP Server (mode={parsed.mode})."
+                if parsed.computer
+                else "PraisonAI MCP Server - AI agent capabilities exposed via MCP protocol."
+            )
             server = MCPServer(
-                name=parsed.name,
+                name=server_name,
                 tool_registry=registry,
-                instructions="PraisonAI MCP Server - AI agent capabilities exposed via MCP protocol.",
+                instructions=instructions,
             )
             
             if parsed.transport == "stdio":
                 # STDIO mode - minimal output to stderr
-                logger.info(f"Starting MCP server '{parsed.name}' on STDIO transport")
+                logger.info(f"Starting MCP server '{server_name}' on STDIO transport")
                 server.run_stdio()
             else:
                 # HTTP Stream mode
@@ -301,7 +360,7 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                 oauth = self._oauth_server(parsed) if not (parsed.api_key or api_key_auth) else None
 
                 if not parsed.json:
-                    self._print_success(f"Starting MCP server '{parsed.name}' on http://{parsed.host}:{parsed.port}{parsed.endpoint}")
+                    self._print_success(f"Starting MCP server '{server_name}' on http://{parsed.host}:{parsed.port}{parsed.endpoint}")
                 
                 server.run_http_stream(
                     host=parsed.host,

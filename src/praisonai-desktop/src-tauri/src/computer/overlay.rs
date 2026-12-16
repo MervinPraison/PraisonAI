@@ -129,6 +129,63 @@ struct ActiveEscapeMonitor {
     _win32: Win32EscapePollerGuard,
 }
 
+/// Snapshot of the HUD/overlay visual trust state and status message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudTrustState {
+    pub state: String,
+    pub message: String,
+    pub privacy_masked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_sigil: Option<String>,
+}
+
+impl Default for HudTrustState {
+    fn default() -> Self {
+        Self {
+            state: "guide".into(),
+            message: String::new(),
+            privacy_masked: false,
+            session_sigil: None,
+        }
+    }
+}
+
+/// Returns `true` when `params` carries any HUD/overlay trust-state update field.
+pub fn has_hud_state_update(params: &serde_json::Value) -> bool {
+    let Some(obj) = params.as_object() else {
+        return false;
+    };
+    [
+        "state",
+        "trust_state",
+        "mode",
+        "message",
+        "status",
+        "status_message",
+        "privacy_masked",
+        "privacy_label",
+        "paused",
+        "session_sigil",
+        "confirm_elsewhere_display",
+        "confirm_elsewhere",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key))
+}
+
+/// Normalize incoming trust state aliases to canonical HUD/canvas trust-state names.
+pub fn normalize_hud_trust_state(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "guide" | "observing" => "guide".into(),
+        "confirm" | "waiting" => "confirm".into(),
+        "drive" | "acting" | "active" | "running" => "drive".into(),
+        "paused" => "paused".into(),
+        "stopped" | "idle" => "stopped".into(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "guide".into(),
+    }
+}
+
 /// Shared atomic and synchronized overlay tracking state managed by Tauri.
 pub struct OverlayState {
     pub active: AtomicBool,
@@ -143,6 +200,8 @@ pub struct OverlayState {
     pub confirm_waiter: Mutex<Option<oneshot::Sender<ConfirmDecision>>>,
     escape_monitor: Mutex<Option<ActiveEscapeMonitor>>,
     pub capture_excluded: AtomicBool,
+    pub hud_state: Mutex<HudTrustState>,
+    pub last_active_hud_state: Mutex<String>,
 }
 
 impl Default for OverlayState {
@@ -160,6 +219,8 @@ impl Default for OverlayState {
             confirm_waiter: Mutex::new(None),
             escape_monitor: Mutex::new(None),
             capture_excluded: AtomicBool::new(false),
+            hud_state: Mutex::new(HudTrustState::default()),
+            last_active_hud_state: Mutex::new("guide".into()),
         }
     }
 }
@@ -187,6 +248,132 @@ impl OverlayState {
 
     pub fn bump_generation_id(&self) -> u64 {
         self.generation_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Snapshot the current HUD trust state.
+    pub fn hud_state(&self) -> HudTrustState {
+        self.hud_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Snapshot the most recent non-paused, non-stopped HUD trust state.
+    pub fn last_active_hud_state(&self) -> String {
+        self.last_active_hud_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Merge a JSON state update payload into `hud_state` and return both the updated
+    /// snapshot and the canonical event payload for HUD + canvas windows.
+    pub fn apply_hud_state_update(
+        &self,
+        params: &serde_json::Value,
+    ) -> (HudTrustState, serde_json::Value) {
+        let mut cur = self
+            .hud_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut last_active = self
+            .last_active_hud_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let explicit_paused = params.get("paused").and_then(|v| v.as_bool());
+        let raw_state = params
+            .get("trust_state")
+            .or_else(|| params.get("state"))
+            .or_else(|| params.get("mode"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if explicit_paused == Some(true) {
+            cur.state = "paused".into();
+        } else if let Some(raw) = raw_state {
+            let norm = normalize_hud_trust_state(raw);
+            if norm != "paused" && norm != "stopped" {
+                *last_active = norm.clone();
+            }
+            cur.state = norm;
+        } else if explicit_paused == Some(false) {
+            cur.state = if last_active.is_empty() {
+                "guide".into()
+            } else {
+                last_active.clone()
+            };
+        }
+
+        if let Some(msg) = params
+            .get("message")
+            .or_else(|| params.get("status_message"))
+            .or_else(|| params.get("status"))
+            .and_then(|v| v.as_str())
+        {
+            cur.message = msg.to_string();
+        }
+
+        if let Some(masked) = params.get("privacy_masked").and_then(|v| v.as_bool()) {
+            cur.privacy_masked = masked;
+        }
+
+        if let Some(sigil) = params
+            .get("session_sigil")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cur.session_sigil = Some(sigil.to_string());
+        }
+
+        let snapshot = cur.clone();
+        drop(last_active);
+        drop(cur);
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("state".into(), serde_json::Value::String(snapshot.state.clone()));
+        payload.insert(
+            "trust_state".into(),
+            serde_json::Value::String(snapshot.state.clone()),
+        );
+        payload.insert("mode".into(), serde_json::Value::String(snapshot.state.clone()));
+        payload.insert(
+            "message".into(),
+            serde_json::Value::String(snapshot.message.clone()),
+        );
+        payload.insert(
+            "status".into(),
+            serde_json::Value::String(snapshot.message.clone()),
+        );
+        payload.insert(
+            "paused".into(),
+            serde_json::Value::Bool(snapshot.state == "paused"),
+        );
+        payload.insert(
+            "privacy_masked".into(),
+            serde_json::Value::Bool(snapshot.privacy_masked),
+        );
+        if let Some(ref sigil) = snapshot.session_sigil {
+            payload.insert(
+                "session_sigil".into(),
+                serde_json::Value::String(sigil.clone()),
+            );
+        }
+        for passthrough in [
+            "privacy_label",
+            "confirm_elsewhere_display",
+            "confirm_elsewhere",
+            "confirm_display",
+            "confirm_on_other_display",
+        ] {
+            if let Some(v) = params.get(passthrough) {
+                payload.insert(passthrough.into(), v.clone());
+            }
+        }
+
+        (snapshot, serde_json::Value::Object(payload))
     }
 
     /// Return the canvas window label mapped to `display_id`, falling back to
@@ -326,6 +513,28 @@ impl OverlayState {
     }
 
     /// Unconditionally cancel any active confirmation (e.g. timeout, close, stop).
+    /// Cancel the active `ConfirmPill` waiter ONLY if its `action_id` matches `expected_action_id`.
+    /// Prevents a timed-out request from cancelling or hiding a newer overlapping confirmation.
+    pub fn cancel_confirm_waiter_if_matches(
+        &self,
+        expected_action_id: &str,
+        reason: &str,
+    ) -> Option<ConfirmDecision> {
+        let matches = {
+            let guard = self
+                .pending_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|p| p.effective_id() == expected_action_id)
+        };
+        if !matches {
+            return None;
+        }
+        self.cancel_confirm_waiter(reason)
+    }
+
     pub fn cancel_confirm_waiter(&self, reason: &str) -> Option<ConfirmDecision> {
         let pending = self
             .pending_confirm
@@ -770,6 +979,25 @@ pub fn status<R: Runtime>(app: &AppHandle<R>, state: &OverlayState) -> OverlaySt
     }
 }
 
+/// Whether fullscreen per-display overlay canvases should be spawned on this session.
+///
+/// On Linux GNOME Wayland (`WaylandTier2Gnome`), we strictly honor the Tier-2 degraded
+/// HUD-only policy and never spawn fullscreen monitor WebViews.
+pub fn should_spawn_fullscreen_canvases() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use praisonai_computer_core::linux::{detect_linux_session_from_env, LinuxSessionTier};
+        !matches!(
+            detect_linux_session_from_env().tier,
+            LinuxSessionTier::WaylandTier2Gnome
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Dynamically spawn the Multi-Monitor Overlay Split (`computer-canvas-{idx}` per display
 /// plus `computer-hud` on the primary display).
 pub fn open_overlay<R: Runtime>(
@@ -783,51 +1011,53 @@ pub fn open_overlay<R: Runtime>(
     let mut display_map: HashMap<String, String> = HashMap::new();
     let mut primary_canvas = canvas_label_for_index(primary_idx);
 
-    for (idx, mon_rect) in monitors.iter().enumerate() {
-        let label = canvas_label_for_index(idx);
-        display_map.insert(mon_rect.display_id.clone(), label.clone());
-        display_map.insert(format!("display-{idx}"), label.clone());
-        display_map.insert(idx.to_string(), label.clone());
-        if idx == primary_idx {
-            primary_canvas = label.clone();
-            display_map.insert("primary".into(), label.clone());
-            display_map.insert("display-main".into(), label.clone());
-        }
-
-        if app.get_webview_window(&label).is_none() {
-            let canvas = WebviewWindowBuilder::new(
-                app,
-                &label,
-                WebviewUrl::App("overlay-canvas.html".into()),
-            )
-            .title("PraisonAI Computer Canvas")
-            .transparent(true)
-            .decorations(false)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .focused(false)
-            .shadow(false)
-            .resizable(false)
-            .content_protected(true)
-            .position(mon_rect.bounds.x, mon_rect.bounds.y)
-            .inner_size(mon_rect.bounds.width, mon_rect.bounds.height)
-            .build()
-            .map_err(|e| format!("failed to spawn {label}: {e}"))?;
-
-            // Apply exact physical bounds when available for mixed-DPI multi-monitor accuracy.
-            if let Some(raw_mon) = available.get(idx) {
-                let p = raw_mon.position();
-                let s = raw_mon.size();
-                let _ = canvas.set_position(PhysicalPosition::new(p.x, p.y));
-                let _ = canvas.set_size(PhysicalSize::new(s.width, s.height));
+    if should_spawn_fullscreen_canvases() {
+        for (idx, mon_rect) in monitors.iter().enumerate() {
+            let label = canvas_label_for_index(idx);
+            display_map.insert(mon_rect.display_id.clone(), label.clone());
+            display_map.insert(format!("display-{idx}"), label.clone());
+            display_map.insert(idx.to_string(), label.clone());
+            if idx == primary_idx {
+                primary_canvas = label.clone();
+                display_map.insert("primary".into(), label.clone());
+                display_map.insert("display-main".into(), label.clone());
             }
 
-            // Permanently click-through and capture-excluded.
-            canvas
-                .set_ignore_cursor_events(true)
-                .map_err(|e| format!("failed to set click-through on {label}: {e}"))?;
-            let _ = canvas.set_content_protected(true);
-            apply_native_panel_config(&canvas, state, false);
+            if app.get_webview_window(&label).is_none() {
+                let canvas = WebviewWindowBuilder::new(
+                    app,
+                    &label,
+                    WebviewUrl::App("overlay-canvas.html".into()),
+                )
+                .title("PraisonAI Computer Canvas")
+                .transparent(true)
+                .decorations(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focused(false)
+                .shadow(false)
+                .resizable(false)
+                .content_protected(true)
+                .position(mon_rect.bounds.x, mon_rect.bounds.y)
+                .inner_size(mon_rect.bounds.width, mon_rect.bounds.height)
+                .build()
+                .map_err(|e| format!("failed to spawn {label}: {e}"))?;
+
+                // Apply exact physical bounds when available for mixed-DPI multi-monitor accuracy.
+                if let Some(raw_mon) = available.get(idx) {
+                    let p = raw_mon.position();
+                    let s = raw_mon.size();
+                    let _ = canvas.set_position(PhysicalPosition::new(p.x, p.y));
+                    let _ = canvas.set_size(PhysicalSize::new(s.width, s.height));
+                }
+
+                // Permanently click-through and capture-excluded.
+                canvas
+                    .set_ignore_cursor_events(true)
+                    .map_err(|e| format!("failed to set click-through on {label}: {e}"))?;
+                let _ = canvas.set_content_protected(true);
+                apply_native_panel_config(&canvas, state, false);
+            }
         }
     }
 
@@ -992,6 +1222,33 @@ pub fn emit_cursor<R: Runtime>(
     emit_annotation(app, state, payload)
 }
 
+/// Update stored HUD trust state and broadcast state events to the HUD and all open
+/// overlay canvas windows so the visible HUD capsule and perimeter border update immediately.
+pub fn emit_hud_state<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+    params: &serde_json::Value,
+) -> HudTrustState {
+    let (snapshot, event_payload) = state.apply_hud_state_update(params);
+
+    let _ = app.emit_to(HUD_LABEL, "computer-hud-status", &event_payload);
+    let _ = app.emit_to(HUD_LABEL, "computer-hud-state", &event_payload);
+    let _ = app.emit_to(HUD_LABEL, "computer-overlay-state", &event_payload);
+
+    let canvas_labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| *label == CANVAS_LABEL || label.starts_with(CANVAS_LABEL_PREFIX))
+        .cloned()
+        .collect();
+    for label in canvas_labels {
+        let _ = app.emit_to(&label, "computer-hud-status", &event_payload);
+        let _ = app.emit_to(&label, "computer-canvas-state", &event_payload);
+    }
+
+    snapshot
+}
+
 /// Clear all annotations (or a specific `annotation_id`) on one display or every open canvas.
 pub fn emit_clear<R: Runtime>(
     app: &AppHandle<R>,
@@ -1140,6 +1397,21 @@ pub fn respond_confirm<R: Runtime>(
     Ok(decision)
 }
 
+/// Cancel the active `ConfirmPill` waiter only if its `action_id` matches `expected_action_id`.
+pub fn cancel_pending_confirm_if_matches<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+    expected_action_id: &str,
+    reason: &str,
+) -> Option<ConfirmDecision> {
+    let decision = state.cancel_confirm_waiter_if_matches(expected_action_id, reason)?;
+    if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
+        let _ = win.hide();
+    }
+    let _ = app.emit_to("main", "computer-confirm-decision", &decision);
+    Some(decision)
+}
+
 /// Cancel any active `ConfirmPill` waiter (e.g. on timeout, window close, or stop) and hide the pill.
 pub fn cancel_pending_confirm<R: Runtime>(
     app: &AppHandle<R>,
@@ -1193,6 +1465,11 @@ pub fn close_overlay<R: Runtime>(
 
     state.set_confirm_pill_active(false);
     state.set_active(false);
+    *state.hud_state.lock().unwrap_or_else(|e| e.into_inner()) = HudTrustState::default();
+    *state
+        .last_active_hud_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = "guide".into();
     Ok(OverlayStatus {
         active: false,
         canvas_open: false,

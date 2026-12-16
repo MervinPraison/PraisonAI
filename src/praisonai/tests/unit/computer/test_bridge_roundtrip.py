@@ -860,3 +860,105 @@ def test_dynamic_windows_user_sid_sddl_validation():
     ]:
         with pytest.raises(ValueError, match="Invalid Windows user SID"):
             build_user_sid_sddl(bad_sid)
+
+
+def test_call_rpc_per_call_timeout_framed_and_unframed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("PRAISONAI_ALLOW_NETWORK", "1")
+    with tempfile.TemporaryDirectory(prefix="prai-rpc-to-") as tmpdir:
+        # 1. Framed mode: explicit timeout_s overrides short driver.timeout_s
+        framed_sock = Path(tmpdir) / "framed.sock"
+        srv_f = bind_secure_unix_socket(framed_sock)
+        srv_f.listen(1)
+
+        def _framed_worker() -> None:
+            conn, _ = srv_f.accept()
+            wlock = threading.Lock()
+            with conn:
+                while True:
+                    hdr = _recv_exact(conn, WIRE_PREFIX_LEN)
+                    if not hdr:
+                        break
+                    ch, length = struct.unpack(WIRE_PREFIX_FORMAT, hdr)
+                    body = _recv_exact(conn, length)
+                    if not body:
+                        break
+                    if ch != int(WireChannel.RPC):
+                        continue
+                    req = decode_jsonrpc_line(body)
+                    method = req.get("method")
+                    if method == "delayed_ok":
+                        time.sleep(0.12)
+                        _send_rpc_frame(
+                            conn,
+                            wlock,
+                            {"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}},
+                        )
+                    elif method == "never":
+                        continue
+
+        tf = threading.Thread(target=_framed_worker, daemon=True)
+        tf.start()
+        driver_f = DesktopBridgeDriver(
+            endpoint=str(framed_sock),
+            token="",
+            session_id="s-to-f",
+            timeout_s=0.05,
+            framed=True,
+        )
+        try:
+            assert driver_f.call_rpc("delayed_ok", timeout_s=0.5) == {"ok": True}
+            with pytest.raises(TimeoutError, match="0.08s"):
+                driver_f.call_rpc("never", timeout_s=0.08)
+        finally:
+            driver_f.close()
+            srv_f.close()
+            tf.join(timeout=2.0)
+
+        # 2. Legacy unframed mode: explicit timeout_s succeeds and restores socket timeout
+        raw_sock = Path(tmpdir) / "raw.sock"
+        srv_u = bind_secure_unix_socket(raw_sock)
+        srv_u.listen(1)
+
+        def _unframed_worker() -> None:
+            conn, _ = srv_u.accept()
+            buf = bytearray()
+            with conn:
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while b"\n" in buf:
+                        nl = buf.index(b"\n")
+                        line = bytes(buf[: nl + 1])
+                        del buf[: nl + 1]
+                        req = decode_jsonrpc_line(line)
+                        if req.get("method") == "delayed_ok":
+                            time.sleep(0.12)
+                            resp = (
+                                json.dumps(
+                                    {"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                            conn.sendall(resp)
+
+        tu = threading.Thread(target=_unframed_worker, daemon=True)
+        tu.start()
+        driver_u = DesktopBridgeDriver(
+            endpoint=str(raw_sock),
+            token="",
+            session_id="s-to-u",
+            timeout_s=0.05,
+            framed=False,
+        )
+        try:
+            assert driver_u.call_rpc("delayed_ok", timeout_s=0.5) == {"ok": True}
+            assert driver_u._sock is not None
+            assert driver_u._sock.gettimeout() == pytest.approx(0.05)
+        finally:
+            driver_u.close()
+            srv_u.close()
+            tu.join(timeout=2.0)

@@ -721,3 +721,198 @@ def test_computer_tools_auto_wires_desktop_bridge_overlay(
         finally:
             bridge_driver.close()
             srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. ConfirmPill Timeout Propagation & Best-Effort Dismiss (Finding #4)
+# ---------------------------------------------------------------------------
+
+
+def test_confirm_request_passes_extended_timeout_and_handles_legacy_mock_driver() -> None:
+    calls: List[Tuple[str, Dict[str, Any], Optional[float]]] = []
+
+    class _RecordingDriver:
+        def call_rpc(
+            self,
+            method: str,
+            params: Optional[Dict[str, Any]] = None,
+            *,
+            timeout_s: Optional[float] = None,
+        ) -> Any:
+            calls.append((method, dict(params or {}), timeout_s))
+            return {
+                "request_id": (params or {}).get("request_id"),
+                "approved": True,
+                "physical_verified": True,
+            }
+
+    overlay = DesktopBridgeOverlay(_RecordingDriver())  # type: ignore[arg-type]
+    action = ComputerAction(verb="click", point=NormPoint(100.0, 200.0), app_name="Safari")
+
+    res_60 = overlay.request_confirmation(
+        ConfirmPillRequest(
+            request_id="req-60s",
+            action=action,
+            reason="Confirm 60s",
+            timeout_s=60.0,
+        )
+    )
+    assert res_60.approved is True
+    assert len(calls) == 1
+    assert calls[0][0] == "confirm_request"
+    assert calls[0][2] is not None and calls[0][2] >= 65.0
+
+    res_cap = overlay.request_confirmation(
+        ConfirmPillRequest(
+            request_id="req-cap",
+            action=action,
+            reason="Confirm huge timeout",
+            timeout_s=999.0,
+        )
+    )
+    assert res_cap.approved is True
+    assert calls[1][2] == 305.0
+
+    # Legacy mock driver whose call_rpc does not accept timeout_s still works cleanly
+    legacy_calls: List[str] = []
+
+    class _LegacyMockDriver:
+        def call_rpc(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
+            legacy_calls.append(method)
+            return {"request_id": (params or {}).get("request_id"), "approved": True}
+
+    legacy_overlay = DesktopBridgeOverlay(_LegacyMockDriver())  # type: ignore[arg-type]
+    res_legacy = legacy_overlay.request_confirmation(
+        ConfirmPillRequest(
+            request_id="req-legacy",
+            action=action,
+            reason="Legacy driver",
+            timeout_s=60.0,
+        )
+    )
+    assert res_legacy.approved is True
+    assert legacy_calls == ["confirm_request"]
+
+
+def test_confirm_request_delayed_reply_exceeds_driver_default_and_timeout_dismisses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PRAISONAI_ALLOW_NETWORK", "1")
+    with tempfile.TemporaryDirectory(prefix="prai-cfm-to-") as tmpdir:
+        sock_path = Path(tmpdir) / "cfm_to.sock"
+        dismiss_seen = threading.Event()
+
+        def _handler(
+            req: Dict[str, Any], conn: socket.socket, wlock: threading.Lock
+        ) -> Optional[Dict[str, Any]]:
+            method = req.get("method")
+            params = req.get("params") or {}
+            if method == "dismiss_confirm":
+                dismiss_seen.set()
+                return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"ok": True}}
+            if method != "confirm_request":
+                return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"ok": True}}
+            rid = params.get("request_id")
+            if rid == "req-delayed-allow":
+                def _delayed_reply(req_id: Any) -> None:
+                    # Exceeds driver's default 0.05s timeout, well within confirm timeout 0.5s
+                    time.sleep(0.15)
+                    _send_rpc_frame(
+                        conn,
+                        wlock,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "request_id": rid,
+                                "approved": True,
+                                "physical_verified": True,
+                            },
+                        },
+                    )
+
+                threading.Thread(
+                    target=_delayed_reply, args=(req.get("id"),), daemon=True
+                ).start()
+                return None
+            if rid == "req-genuine-timeout":
+                return None
+            return None
+
+        srv = _MultiplexedMockBridgeServer(
+            sock_path, token="tok-to", handler=_handler
+        )
+        # Deliberately tiny driver default timeout (0.05s) to prove confirm_request overrides it
+        driver = DesktopBridgeDriver(
+            endpoint=str(sock_path),
+            token="tok-to",
+            session_id="sess-to",
+            timeout_s=0.05,
+            framed=True,
+        )
+        overlay = DesktopBridgeOverlay(driver, display_id="display-main")
+        action = ComputerAction(verb="click", point=NormPoint(200.0, 200.0), app_name="Safari")
+        try:
+            # Delayed reply (0.15s > 0.05s default) succeeds with explicit confirm timeout 0.5s
+            res_ok = overlay.request_confirmation(
+                ConfirmPillRequest(
+                    request_id="req-delayed-allow",
+                    action=action,
+                    reason="Delayed approval",
+                    timeout_s=0.5,
+                )
+            )
+            assert res_ok.approved is True
+            assert res_ok.timed_out is False
+
+            # Genuine timeout sends best-effort dismiss_confirm and fails closed
+            res_to = overlay.request_confirmation(
+                ConfirmPillRequest(
+                    request_id="req-genuine-timeout",
+                    action=action,
+                    reason="Never answered",
+                    timeout_s=0.15,
+                )
+            )
+            assert res_to.approved is False
+            assert res_to.timed_out is True
+            assert "confirmation_timed_out" in res_to.reason
+            assert dismiss_seen.wait(timeout=1.0) is True
+
+            dismiss_calls = [p for m, p in srv.received if m == "dismiss_confirm"]
+            assert len(dismiss_calls) == 1
+            assert dismiss_calls[0]["request_id"] == "req-genuine-timeout"
+        finally:
+            driver.close()
+            srv.close()
+
+
+def test_confirm_timeout_ignores_dismiss_transport_error() -> None:
+    seen_calls: List[Tuple[str, Optional[float]]] = []
+
+    class _FailingDismissDriver:
+        def call_rpc(
+            self,
+            method: str,
+            params: Optional[Dict[str, Any]] = None,
+            *,
+            timeout_s: Optional[float] = None,
+        ) -> Any:
+            seen_calls.append((method, timeout_s))
+            if method == "confirm_request":
+                raise TimeoutError("confirm timed out")
+            raise ConnectionError("bridge already closed")
+
+    overlay = DesktopBridgeOverlay(_FailingDismissDriver())  # type: ignore[arg-type]
+    action = ComputerAction(verb="click", point=NormPoint(50.0, 50.0))
+    res = overlay.request_confirmation(
+        ConfirmPillRequest(
+            request_id="req-fail-dismiss",
+            action=action,
+            reason="Test error tolerance",
+            timeout_s=60.0,
+        )
+    )
+    assert res.approved is False
+    assert res.timed_out is True
+    assert seen_calls == [("confirm_request", 65.0), ("dismiss_confirm", 2.0)]

@@ -325,8 +325,11 @@ pub fn system_prefers_reduced_motion() -> bool {
 
 /// Apply `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` and verify via
 /// `GetWindowDisplayAffinity`.
+///
+/// # Safety
+/// `hwnd` must be either null or a valid live Win32 window handle belonging to the current process.
 #[cfg(windows)]
-pub fn apply_and_verify_window_display_affinity(
+pub unsafe fn apply_and_verify_window_display_affinity(
     hwnd: windows_sys::Win32::Foundation::HWND,
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -342,8 +345,11 @@ pub fn apply_and_verify_window_display_affinity(
 }
 
 /// Present a premultiplied BGRA8 dirty band via `UpdateLayeredWindowIndirect`.
+///
+/// # Safety
+/// `hwnd` must be a valid live layered Win32 window handle (`WS_EX_LAYERED`).
 #[cfg(windows)]
-pub fn present_dirty_band_layered(
+pub unsafe fn present_dirty_band_layered(
     hwnd: windows_sys::Win32::Foundation::HWND,
     width: i32,
     height: i32,
