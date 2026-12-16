@@ -247,46 +247,6 @@ class EventType(str, Enum):
     HELLO_ERROR = "hello_error"
 
 
-class EventDeliveryClass(str, Enum):
-    """How an outbound event may be treated when a client's send buffer is full.
-
-    RELIABLE:  never dropped; overflow evicts the slow consumer.
-    DROPPABLE: a live delta that may be shed under buffer pressure. The client
-               sees a sequence gap and resyncs; the terminal frame carries the
-               final state.
-    """
-
-    RELIABLE = "reliable"
-    DROPPABLE = "droppable"
-
-
-@runtime_checkable
-class EventDeliveryPolicyProtocol(Protocol):
-    """Classify an outbound gateway event (by its wire ``type``) for delivery."""
-
-    def classify(self, event_type: Any) -> EventDeliveryClass:
-        ...
-
-
-class DefaultEventDeliveryPolicy:
-    """Text, reasoning and tool-progress deltas are droppable; all else reliable.
-
-    Tool-call argument deltas stay reliable because clients assemble them.
-    """
-
-    DROPPABLE_TYPES = frozenset({
-        EventType.TOKEN_STREAM.value,
-        EventType.REASONING_STREAM.value,
-        EventType.TOOL_PROGRESS_STREAM.value,
-    })
-
-    def classify(self, event_type: Any) -> EventDeliveryClass:
-        value = getattr(event_type, "value", event_type)
-        if value in self.DROPPABLE_TYPES:
-            return EventDeliveryClass.DROPPABLE
-        return EventDeliveryClass.RELIABLE
-
-
 class OperatorScope(str, Enum):
     """Operator authorisation scopes for multi-operator Gateway access control.
 

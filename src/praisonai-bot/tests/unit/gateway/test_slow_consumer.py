@@ -243,25 +243,21 @@ async def test_offer_sheds_droppable_frame_instead_of_rejecting():
         await conn.close()
 
 
-def test_default_delivery_policy_classification():
+def test_only_sequenced_live_deltas_are_droppable():
     from praisonaiagents.gateway import EventType
-    from praisonaiagents.gateway.protocols import (
-        DefaultEventDeliveryPolicy,
-        EventDeliveryClass,
-        EventDeliveryPolicyProtocol,
-    )
+    from praisonai_bot.gateway.server import _is_droppable
 
-    policy = DefaultEventDeliveryPolicy()
-    assert isinstance(policy, EventDeliveryPolicyProtocol)
     for t in (EventType.TOKEN_STREAM, EventType.REASONING_STREAM,
               EventType.TOOL_PROGRESS_STREAM):
-        assert policy.classify(t) is EventDeliveryClass.DROPPABLE
-        assert policy.classify(t.value) is EventDeliveryClass.DROPPABLE
+        assert _is_droppable({"type": t.value, "seq": 1}) is True
+        assert _is_droppable({"type": t, "sequence": 1}) is True
+        # Without a sequence number a lost delta can't be detected.
+        assert _is_droppable({"type": t.value}) is False
     for t in (EventType.MESSAGE, EventType.MESSAGE_ACK, EventType.STREAM_END,
               EventType.STREAM_ERROR, EventType.ERROR, EventType.TOOL_CALL_STREAM):
-        assert policy.classify(t) is EventDeliveryClass.RELIABLE
-    assert policy.classify("unknown") is EventDeliveryClass.RELIABLE
-    assert policy.classify(None) is EventDeliveryClass.RELIABLE
+        assert _is_droppable({"type": t.value, "seq": 1}) is False
+    assert _is_droppable({"type": "unknown", "seq": 1}) is False
+    assert _is_droppable({}) is False
 
 
 @pytest.mark.asyncio
@@ -300,7 +296,7 @@ async def test_session_frame_path_sheds_token_deltas():
     gateway.add_client("slow", slow_ws)
     gateway._client_conns["slow"].offer({"prime": True})
 
-    assert gateway._offer_or_coro("slow", {"type": "token_stream"}) is True
+    assert gateway._offer_or_coro("slow", {"type": "token_stream", "seq": 7}) is True
     assert "slow" in gateway._clients
     outcome = gateway._offer_or_coro("slow", {"type": "message"})
     assert not isinstance(outcome, bool)

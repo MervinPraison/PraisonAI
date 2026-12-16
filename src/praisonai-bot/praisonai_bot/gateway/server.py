@@ -51,23 +51,27 @@ from praisonaiagents.gateway.protocols import (
     evaluate_pressure,
 )
 
-try:  # Per-event delivery class for /ws fan-out (Issue #7727).
-    from praisonaiagents.gateway.protocols import (
-        DefaultEventDeliveryPolicy as _DefaultEventDeliveryPolicy,
-        EventDeliveryClass as _EventDeliveryClass,
-    )
-
-    _DELIVERY_POLICY: Any = _DefaultEventDeliveryPolicy()
-except ImportError:  # pragma: no cover - core predates delivery classes
-    _EventDeliveryClass = None  # type: ignore[assignment]
-    _DELIVERY_POLICY = None
+# Live deltas a full /ws client buffer may shed instead of evicting the
+# client (Issue #7727). Tool-call argument deltas stay reliable because
+# clients assemble them.
+_DROPPABLE_TYPES = frozenset({
+    EventType.TOKEN_STREAM.value,
+    EventType.REASONING_STREAM.value,
+    EventType.TOOL_PROGRESS_STREAM.value,
+})
 
 
-def _is_droppable(event_type: Any) -> bool:
-    """Return True when a frame of ``event_type`` may be shed under pressure."""
-    if _DELIVERY_POLICY is None:
+def _is_droppable(frame: Dict[str, Any]) -> bool:
+    """Return True when ``frame`` may be shed under buffer pressure.
+
+    Only a live delta that carries a sequence number qualifies: the client
+    sees the gap and resyncs. An unsequenced delta stays reliable.
+    """
+    event_type = frame.get("type")
+    event_type = getattr(event_type, "value", event_type)
+    if event_type not in _DROPPABLE_TYPES:
         return False
-    return _DELIVERY_POLICY.classify(event_type) is _EventDeliveryClass.DROPPABLE
+    return frame.get("seq") is not None or frame.get("sequence") is not None
 
 
 try:  # Trusted-proxy ingress attribution (Issue #5312); optional at import time.
@@ -6286,7 +6290,7 @@ class WebSocketGateway:
             return False
         conn = self._client_conns.get(client_id)
         if conn is not None:
-            if conn.offer(dict(data), droppable=_is_droppable(data.get("type"))):
+            if conn.offer(dict(data), droppable=_is_droppable(data)):
                 return True
             return self._evict_slow_consumer(client_id)
         return self._direct_send_to_client(client_id, ws, data)
@@ -8045,11 +8049,7 @@ class WebSocketGateway:
         """
         exclude_set = set(exclude or [])
         data = event.to_dict()
-        # Only a frame with a sequence number can be shed: the client detects
-        # the gap and resyncs. Unsequenced broadcast deltas stay reliable.
-        droppable = _is_droppable(event.type) and (
-            event.sequence is not None or data.get("seq") is not None
-        )
+        droppable = _is_droppable(data)
 
         # Per-connection send isolation: offer to each client's bounded queue
         # so one slow/stalled consumer cannot head-of-line block delivery to
