@@ -51,6 +51,25 @@ from praisonaiagents.gateway.protocols import (
     evaluate_pressure,
 )
 
+try:  # Per-event delivery class for /ws fan-out (Issue #7727).
+    from praisonaiagents.gateway.protocols import (
+        DefaultEventDeliveryPolicy as _DefaultEventDeliveryPolicy,
+        EventDeliveryClass as _EventDeliveryClass,
+    )
+
+    _DELIVERY_POLICY: Any = _DefaultEventDeliveryPolicy()
+except ImportError:  # pragma: no cover - core predates delivery classes
+    _EventDeliveryClass = None  # type: ignore[assignment]
+    _DELIVERY_POLICY = None
+
+
+def _is_droppable(event_type: Any) -> bool:
+    """Return True when a frame of ``event_type`` may be shed under pressure."""
+    if _DELIVERY_POLICY is None:
+        return False
+    return _DELIVERY_POLICY.classify(event_type) is _EventDeliveryClass.DROPPABLE
+
+
 try:  # Trusted-proxy ingress attribution (Issue #5312); optional at import time.
     from praisonaiagents.gateway.protocols import (
         resolve_ingress_attribution,
@@ -465,6 +484,7 @@ class _ClientConn:
         "buffered_bytes",
         "_task",
         "_closed",
+        "shed_frames",
     )
 
     def __init__(
@@ -484,6 +504,7 @@ class _ClientConn:
         self.buffered_bytes = 0
         self._task: Optional[asyncio.Task] = None
         self._closed = False
+        self.shed_frames = 0
 
     @staticmethod
     def _frame_size(data: Any) -> int:
@@ -508,12 +529,41 @@ class _ClientConn:
             return
         self._task = loop.create_task(self._drain())
 
-    def offer(self, data: Any) -> bool:
+    def offer(self, data: Any, *, droppable: bool = False) -> bool:
         """Try to enqueue a frame within the configured bounds.
 
         Returns ``True`` if the frame was admitted, ``False`` if admitting it
         would exceed a ceiling (the caller should evict this slow consumer).
+
+        A ``droppable`` frame (a live delta) that would exceed a ceiling is
+        shed instead: it is counted in ``shed_frames`` and ``True`` is
+        returned so the client stays connected. Its sequence number is never
+        delivered, so the client's gap detection triggers a resync.
         """
+        if droppable and not self._closed and not self._admits(data):
+            self.shed_frames += 1
+            logger.debug(
+                "Shed droppable frame for slow client %s (total shed=%d)",
+                self.client_id,
+                self.shed_frames,
+            )
+            return True
+        return self._offer(data)
+
+    def _admits(self, data: Any) -> bool:
+        """Return whether ``data`` fits within the configured ceilings."""
+        if self.max_queued_frames > 0 and self._queue.qsize() >= self.max_queued_frames:
+            return False
+        if self.max_buffered_bytes > 0:
+            size = self._frame_size(data)
+            if size > self.max_buffered_bytes or (
+                self.buffered_bytes + size > self.max_buffered_bytes
+                and self._queue.qsize() > 0
+            ):
+                return False
+        return True
+
+    def _offer(self, data: Any) -> bool:
         if self._closed:
             return False
         # Lazily start the drain task. When a client is registered from a
@@ -6241,7 +6291,7 @@ class WebSocketGateway:
             return False
         conn = self._client_conns.get(client_id)
         if conn is not None:
-            if conn.offer(dict(data)):
+            if conn.offer(dict(data), droppable=_is_droppable(data.get("type"))):
                 return True
             return self._evict_slow_consumer(client_id)
         return self._direct_send_to_client(client_id, ws, data)
@@ -8000,11 +8050,13 @@ class WebSocketGateway:
         """
         exclude_set = set(exclude or [])
         data = event.to_dict()
+        droppable = _is_droppable(event.type)
 
         # Per-connection send isolation: offer to each client's bounded queue
         # so one slow/stalled consumer cannot head-of-line block delivery to
-        # healthy clients. Clients whose buffer is exhausted are collected and
-        # evicted with a typed SLOW_CONSUMER reason after the fan-out.
+        # healthy clients. Clients whose buffer is exhausted by a reliable
+        # event are collected and evicted with a typed SLOW_CONSUMER reason
+        # after the fan-out; droppable live deltas are shed instead.
         slow: List[str] = []
         for client_id, ws in list(self._clients.items()):
             if client_id in exclude_set or not self._event_visible_to(event, client_id):
@@ -8013,7 +8065,7 @@ class WebSocketGateway:
             if conn is not None:
                 # Queue a per-client snapshot so a later mutation of ``data``
                 # cannot alter frames already buffered for other clients.
-                if not conn.offer(dict(data)):
+                if not conn.offer(dict(data), droppable=droppable):
                     slow.append(client_id)
             else:
                 # Compatibility fallback for directly-registered clients.
