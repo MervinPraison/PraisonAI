@@ -1,0 +1,47 @@
+"""Both artifact stores share one secret-redaction primitive and pattern list."""
+
+import logging
+
+from praisonaiagents.context.artifact_store import FileSystemArtifactStore
+from praisonaiagents.context.artifacts import (
+    DEFAULT_SECRET_PATTERNS,
+    ArtifactMetadata,
+    QueueConfig,
+    redact_secret_patterns,
+)
+
+
+def test_queue_config_defaults_match_shared_patterns():
+    assert QueueConfig().secret_patterns == list(DEFAULT_SECRET_PATTERNS)
+    # Each config gets its own list, so mutating one does not leak.
+    cfg = QueueConfig()
+    cfg.secret_patterns.append("x")
+    assert QueueConfig().secret_patterns == list(DEFAULT_SECRET_PATTERNS)
+
+
+def test_redact_secret_patterns_skips_invalid_regex(caplog):
+    with caplog.at_level(logging.WARNING):
+        out = redact_secret_patterns("api_key=abc123 ok", ["(", *DEFAULT_SECRET_PATTERNS])
+    assert "abc123" not in out
+    assert "[REDACTED]" in out
+    assert "ok" in out
+
+
+def test_core_store_redacts_patterns_previously_missing(tmp_path):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path))
+    slack = "xoxb-1234-abcd"
+    gho = "gho_" + "a" * 36
+    ref = store.store(
+        f"slack {slack}\noauth {gho}\nauthorization: s3cr3tvalue\n",
+        ArtifactMetadata(agent_id="a", run_id="r"),
+    )
+    content = store.load(ref)
+    for secret in (slack, gho, "s3cr3tvalue"):
+        assert secret not in content
+    assert store._secret_patterns == list(DEFAULT_SECRET_PATTERNS)
+
+
+def test_core_store_redaction_can_be_disabled(tmp_path):
+    store = FileSystemArtifactStore(base_dir=str(tmp_path), redact_secrets=False)
+    ref = store.store("api_key=abc123", ArtifactMetadata(agent_id="a", run_id="r"))
+    assert store.load(ref) == "api_key=abc123"

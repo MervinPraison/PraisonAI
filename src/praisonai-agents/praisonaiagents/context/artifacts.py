@@ -2,7 +2,10 @@
 Artifact Types and Protocols for Dynamic Context Discovery.
 
 This module provides lightweight types and protocols for artifact-based
-context management. Implementations live in the wrapper (praisonai).
+context management. The core filesystem store lives in
+``praisonaiagents.context.artifact_store``; the ``praisonai`` wrapper keeps
+its own run-scoped store for the CLI. Both share the default secret patterns
+and :func:`redact_secret_patterns` defined here.
 
 Zero Performance Impact:
 - Pure dataclasses and protocols
@@ -26,10 +29,42 @@ Usage:
         def load(self, ref): ...
 """
 
+import re
 import time
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Union, runtime_checkable
+
+
+# Default secret patterns (regex) redacted from stored artifacts. Single
+# source for every artifact store so a new pattern reaches all of them.
+DEFAULT_SECRET_PATTERNS = (
+    r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
+    r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
+    r'gho_[a-zA-Z0-9]{36}',  # GitHub OAuth
+    r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
+)
+
+
+def redact_secret_patterns(content: str, patterns: Iterable[str]) -> str:
+    """Replace every match of ``patterns`` in ``content`` with ``[REDACTED]``.
+
+    Matching is case-insensitive. An invalid pattern is skipped with a
+    warning so one bad user-supplied regex does not disable the others.
+    """
+    redacted = content
+    for pattern in patterns:
+        try:
+            redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
+        except re.error:
+            from praisonaiagents._logging import get_logger
+
+            get_logger(__name__).warning("Invalid secret regex pattern: %s", pattern)
+    return redacted
 
 
 @dataclass
@@ -493,16 +528,9 @@ class QueueConfig:
     checksum_algorithm: str = "sha256"
     
     # Secret patterns to redact (regex)
-    secret_patterns: List[str] = field(default_factory=lambda: [
-        r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-        r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
-        r'gho_[a-zA-Z0-9]{36}',  # GitHub OAuth
-        r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
-    ])
+    secret_patterns: List[str] = field(
+        default_factory=lambda: list(DEFAULT_SECRET_PATTERNS)
+    )
     
     def to_dict(self) -> Dict[str, Any]:
         return {

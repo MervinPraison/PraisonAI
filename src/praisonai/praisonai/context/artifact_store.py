@@ -23,6 +23,7 @@ from praisonaiagents.context.artifacts import (
     QueueConfig,
     compute_checksum,
     generate_summary,
+    redact_secret_patterns,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,15 +138,7 @@ class FileSystemArtifactStore:
         """Redact secrets from content."""
         if not self.config.redact_secrets:
             return content
-        
-        redacted = content
-        for pattern in self.config.secret_patterns:
-            try:
-                redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
-            except re.error:
-                logger.warning(f"Invalid regex pattern: {pattern}")
-        
-        return redacted
+        return redact_secret_patterns(content, self.config.secret_patterns)
     
     def store(
         self,

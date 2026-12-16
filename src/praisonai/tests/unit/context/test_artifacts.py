@@ -290,6 +290,27 @@ class TestFileSystemArtifactStore:
         assert "secret123" not in loaded
         assert "[REDACTED]" in loaded
 
+    def test_secret_redaction_uses_shared_core_helper(self, tmp_path, monkeypatch):
+        """Wrapper store delegates to core's redaction primitive with its config patterns."""
+        import praisonai.context.artifact_store as wrapper_store
+        from praisonai.context import FileSystemArtifactStore
+        from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
+
+        calls = []
+        real = wrapper_store.redact_secret_patterns
+
+        def spy(content, patterns):
+            calls.append(list(patterns))
+            return real(content, patterns)
+
+        monkeypatch.setattr(wrapper_store, "redact_secret_patterns", spy)
+        config = QueueConfig(secret_patterns=["(", r"custom-[0-9]+"])
+        store = FileSystemArtifactStore(base_dir=str(tmp_path), config=config)
+        ref = store.store("token custom-42 ok", ArtifactMetadata(agent_id="a", run_id="r"))
+
+        assert calls == [["(", r"custom-[0-9]+"]]
+        assert store.load(ref) == "token [REDACTED] ok"
+
 
 class TestOutputQueue:
     """Tests for OutputQueue."""
