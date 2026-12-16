@@ -186,6 +186,31 @@ def test_handoff_chat_command_moves_session_and_replies():
     assert _replies(bot) == ["Continued on telegram:C-home:T-42."]
 
 
+def test_handoff_chat_command_uses_session_storage_key():
+    """A real session manager derives the key from chat and thread, not user id."""
+
+    class _KeyedSession(_FakeSession):
+        def __init__(self, histories):
+            super().__init__(histories)
+            self.key_calls = []
+
+        def _storage_key(self, user_id, *, chat_id="", thread_id="", chat_type=""):
+            self.key_calls.append((user_id, chat_id, thread_id, chat_type))
+            return f"{user_id}:{chat_id}"
+
+    transcript = [{"role": "user", "content": "keyed"}]
+    session = _KeyedSession({"alice:D-1": transcript})
+    bot = _FakeBot("telegram", adapter=_FakeAdapter(thread_id="T-7"), session=session)
+    botos = _make_botos(bot)
+
+    asyncio.run(
+        botos._handle_handoff_command("telegram", _command_message("/handoff telegram"))
+    )
+
+    assert session.key_calls == [("alice", "D-1", "", "dm")]
+    assert session.seeded["telegram:C-home:T-7"] == transcript
+
+
 def test_handoff_chat_command_reports_why_it_failed():
     session = _FakeSession({"alice": [{"role": "user", "content": "hi"}]})
     bot = _FakeBot("telegram", adapter=_FakeAdapter(threads=False), session=session)
