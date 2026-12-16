@@ -28,7 +28,7 @@ import type {
 
 import { AISDKError, SAFE_DEFAULTS } from './types';
 import { parseModelString, createAISDKProvider, validateProviderApiKey, getMissingApiKeyMessage } from './provider-map';
-import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider } from './adapter';
+import { toAISDKPrompt, toAISDKTools, fromAISDKResult, fromAISDKStreamChunk, toAISDKToolChoice, mapFinishReasonToProvider, toPraisonUsage } from './adapter';
 import { createStandardMiddleware, createAttributionMiddleware, composeMiddleware, type AISDKMiddleware } from './middleware';
 
 /**
@@ -399,13 +399,10 @@ export class AISDKBackend implements LLMProvider {
           }
           
           // Yield final chunk with usage
+          // In AI SDK v5+ these are promises on the stream result.
           yield {
-            usage: finalResult.usage ? {
-              promptTokens: finalResult.usage.promptTokens,
-              completionTokens: finalResult.usage.completionTokens,
-              totalTokens: finalResult.usage.promptTokens + finalResult.usage.completionTokens
-            } : undefined,
-            finishReason: finalResult.finishReason
+            usage: toPraisonUsage(await finalResult.usage),
+            finishReason: await finalResult.finishReason
           };
           
         } catch (error) {
@@ -463,11 +460,7 @@ export class AISDKBackend implements LLMProvider {
       
       return {
         object: result.object as T,
-        usage: result.usage ? {
-          promptTokens: result.usage.promptTokens,
-          completionTokens: result.usage.completionTokens,
-          totalTokens: result.usage.promptTokens + result.usage.completionTokens
-        } : {
+        usage: toPraisonUsage(result.usage) ?? {
           promptTokens: 0,
           completionTokens: 0,
           totalTokens: 0

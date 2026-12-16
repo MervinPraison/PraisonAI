@@ -131,3 +131,27 @@ describe('Agent maxBudget', () => {
     expect(() => agent({ maxBudget: 1, onBudgetExceeded: 'explode' })).toThrow(TypeError);
   });
 });
+
+describe('maxBudget with AI SDK providers and reflection', () => {
+  it('reads AI SDK v5+ usage (inputTokens/outputTokens) as real token counts', () => {
+    const { toPraisonUsage } = require('../../../src/llm/providers/ai-sdk/adapter');
+    expect(toPraisonUsage({ inputTokens: 1000, outputTokens: 500 })).toEqual({
+      promptTokens: 1000, completionTokens: 500, totalTokens: 1500,
+    });
+    expect(toPraisonUsage({ promptTokens: 3, completionTokens: 4 })).toEqual({
+      promptTokens: 3, completionTokens: 4, totalTokens: 7,
+    });
+    expect(toPraisonUsage(undefined)).toBeUndefined();
+  });
+
+  it('lets a spent budget stop the reflection loop instead of counting a failed critique', async () => {
+    const { runReflectionLoop } = require('../../../src/agent/features/reflection');
+    const err = new BudgetExceededError('a', 2, 1);
+    await expect(runReflectionLoop({
+      response: 'draft',
+      messages: [],
+      config: { minIterations: 1, maxIterations: 3 },
+      complete: async () => { throw err; },
+    })).rejects.toBe(err);
+  });
+});
