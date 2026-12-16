@@ -105,6 +105,37 @@ def test_jobs_agent_file_defaults_to_cwd(box):
     assert validate_agent_file_path("inside.py") == "inside.py"
 
 
+def test_jobs_agent_file_uses_shared_resolve_inside(box, monkeypatch):
+    from praisonai.jobs import path_validation
+    from praisonaiagents.tools import path_safety
+
+    calls = []
+    real = path_safety.resolve_inside
+
+    def spy(root, path):
+        calls.append((root, path))
+        return real(root, path)
+
+    monkeypatch.setattr(path_safety, "resolve_inside", spy)
+    assert path_validation.validate_agent_file_path("inside.py") == "inside.py"
+    with pytest.raises(ValueError, match="PRAISONAI_JOBS_AGENT_ROOT"):
+        path_validation.validate_agent_file_path(str(box["dirs"]["sibling"]) + "/x.yaml")
+    assert len(calls) == 2
+
+
+def test_jobs_agent_file_relative_path_is_anchored_to_cwd_not_root(box, monkeypatch):
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    # The executor opens a relative agent_file from the cwd, so a relative
+    # name must not be accepted just because it would exist under the root.
+    monkeypatch.setenv("PRAISONAI_JOBS_AGENT_ROOT", str(box["outside"]))
+    with pytest.raises(ValueError):
+        validate_agent_file_path("inside.py")
+    assert validate_agent_file_path(str(box["outside"] / f"{MARKER}.py"))
+    with pytest.raises(ValueError):
+        validate_agent_file_path(str(box["ws"]) + "/../ws-sib/x.yaml")
+
+
 # --- grep / glob tools: the cwd is the default root ------------------------
 
 
