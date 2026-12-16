@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
@@ -247,6 +248,14 @@ class ComputerTools:
 
             driver = create_driver("mock" if self.mode is ExecutionMode.DRY_RUN else "auto")
         self.driver: ComputerDriverProtocol = driver
+        if overlay is None:
+            bridge_mod = sys.modules.get("praisonai.computer.drivers.bridge")
+            if bridge_mod is not None:
+                bridge_cls = getattr(bridge_mod, "DesktopBridgeDriver", None)
+                if bridge_cls is not None and isinstance(driver, bridge_cls):
+                    from .drivers.bridge_overlay import DesktopBridgeOverlay
+
+                    overlay = DesktopBridgeOverlay(driver)
         self.overlay: Optional[VisualOverlayProtocol] = overlay
 
         if safety is None:

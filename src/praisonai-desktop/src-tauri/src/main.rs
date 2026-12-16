@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use praisonai_computer_core::schema::ConfirmPillPayload;
 use praisonai_desktop_core::adopt::{Decision, Observed};
 use praisonai_desktop_core::computer::bridge_server::{
     BridgeHandler, BridgeServer, BridgeServerConfig, BridgeServerHandle,
@@ -19,7 +20,8 @@ use praisonai_desktop_core::computer::ipc::{
     current_ipc_endpoint, generate_token, IpcEndpoint, JsonRpcRequest, JsonRpcResponse, MediaFrame,
 };
 use praisonai_desktop_core::computer::overlay::{
-    self, ConfirmPillRequest, OverlayState, OverlayStatus, CONFIRM_LABEL, HUD_LABEL,
+    self, ConfirmDecision, ConfirmPillRequest, OverlayState, OverlayStatus, CONFIRM_LABEL,
+    HUD_LABEL,
 };
 use praisonai_desktop_core::engine_paths::{
     app_bundle, data_dir, python_candidates, resolve_engine, RealFs as PathFs,
@@ -91,6 +93,25 @@ struct AppState {
     watchdog_budget: Mutex<RestartBudget>,
 }
 
+/// Build the ConfirmPill-scoped passive Escape callback that routes through the
+/// exact same `respond_confirm` denial path as clicking Deny.
+fn make_escape_cancel_callback(
+    app: tauri::AppHandle,
+    action_id: String,
+) -> Arc<dyn Fn() + Send + Sync + 'static> {
+    Arc::new(move || {
+        if let Some(state) = app.try_state::<AppState>() {
+            let _ = overlay::respond_confirm(
+                &app,
+                &state.overlay,
+                &action_id,
+                false,
+                Some("escape".into()),
+            );
+        }
+    })
+}
+
 /// Default bridge handler wired to the live Tokio `BridgeServer`.
 struct DesktopBridgeHandler {
     app: tauri::AppHandle,
@@ -114,7 +135,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                 self.on_stop(session_id, reason);
                 JsonRpcResponse::ok(req.id, serde_json::json!({ "stopped": true }))
             }
-            "overlay.open" => {
+            "overlay_open" | "overlay.open" => {
                 let Some(state) = self.app.try_state::<AppState>() else {
                     return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
                 };
@@ -130,7 +151,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                     Err(e) => JsonRpcResponse::err(req.id, -32000, e),
                 }
             }
-            "overlay.close" => {
+            "overlay_close" | "overlay.close" => {
                 let Some(state) = self.app.try_state::<AppState>() else {
                     return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
                 };
@@ -143,6 +164,116 @@ impl BridgeHandler for DesktopBridgeHandler {
                     Err(e) => JsonRpcResponse::err(req.id, -32000, e),
                 }
             }
+            "overlay_status" | "overlay.status" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                let st = overlay::status(&self.app, &state.overlay);
+                JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(st).unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+                )
+            }
+            "overlay_annotate" | "overlay.annotate" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                match overlay::emit_annotation(&self.app, &state.overlay, req.params) {
+                    Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "overlay_cursor" | "overlay.cursor" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                match overlay::emit_cursor(&self.app, &state.overlay, req.params) {
+                    Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "overlay_clear" | "overlay.clear" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                let display_id = req.params.get("display_id").and_then(|v| v.as_str());
+                let annotation_id = req
+                    .params
+                    .get("annotation_id")
+                    .or_else(|| req.params.get("id"))
+                    .and_then(|v| v.as_str());
+                match overlay::emit_clear(&self.app, &state.overlay, display_id, annotation_id) {
+                    Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "confirm_request" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                let payload = match serde_json::from_value::<ConfirmPillPayload>(req.params.clone())
+                {
+                    Ok(p) => p.normalized(),
+                    Err(e) => {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            -32602,
+                            format!("invalid confirm_request params: {e}"),
+                        );
+                    }
+                };
+                let action_id = payload.effective_id().to_string();
+                let timeout = Duration::from_secs_f64(payload.timeout_s.clamp(0.1, 300.0));
+                let on_escape = make_escape_cancel_callback(self.app.clone(), action_id.clone());
+
+                let rx = match overlay::show_confirm_pill(
+                    &self.app,
+                    &state.overlay,
+                    payload,
+                    on_escape,
+                ) {
+                    Ok((_st, rx)) => rx,
+                    Err(e) => return JsonRpcResponse::err(req.id, -32000, e),
+                };
+
+                let waited =
+                    tauri::async_runtime::block_on(async move { tokio::time::timeout(timeout, rx).await });
+                let decision = match waited {
+                    Ok(Ok(dec)) => dec,
+                    Ok(Err(_)) => ConfirmDecision {
+                        action_id,
+                        approved: false,
+                        reason: "cancelled".into(),
+                    },
+                    Err(_elapsed) => {
+                        overlay::cancel_pending_confirm(&self.app, &state.overlay, "timeout");
+                        ConfirmDecision {
+                            action_id,
+                            approved: false,
+                            reason: "timeout".into(),
+                        }
+                    }
+                };
+                JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "action_id": decision.action_id,
+                        "request_id": decision.action_id,
+                        "approved": decision.approved,
+                        "decision": if decision.approved { "allow" } else { "deny" },
+                        "reason": decision.reason,
+                    }),
+                )
+            }
             "overlay.confirm" => {
                 let Some(state) = self.app.try_state::<AppState>() else {
                     return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
@@ -152,7 +283,16 @@ impl BridgeHandler for DesktopBridgeHandler {
                 }
                 match serde_json::from_value::<ConfirmPillRequest>(req.params.clone()) {
                     Ok(confirm_req) => {
-                        match overlay::show_confirm(&self.app, &state.overlay, confirm_req) {
+                        let on_escape = make_escape_cancel_callback(
+                            self.app.clone(),
+                            confirm_req.action_id.clone(),
+                        );
+                        match overlay::show_confirm(
+                            &self.app,
+                            &state.overlay,
+                            confirm_req,
+                            on_escape,
+                        ) {
                             Ok(st) => JsonRpcResponse::ok(
                                 req.id,
                                 serde_json::to_value(st)
@@ -871,7 +1011,36 @@ fn computer_confirm_show(
     if state.safe_mode {
         return Err("Computer overlay is disabled in Safe Mode".into());
     }
-    overlay::show_confirm(&app, &state.overlay, request)
+    let on_escape = make_escape_cancel_callback(app.clone(), request.action_id.clone());
+    overlay::show_confirm(&app, &state.overlay, request, on_escape)
+}
+
+/// Pull the active `ConfirmPillPayload` on cold mount so `overlay-hud.js` never misses it.
+#[tauri::command]
+fn computer_confirm_pending(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<ConfirmPillPayload>, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
+        return Err("computer_confirm_pending is not permitted from this window".into());
+    }
+    Ok(overlay::pending_confirm(&state.overlay))
+}
+
+/// Resolve the active `ConfirmPill` waiter, stop Escape monitoring, and hide `computer-confirm`.
+#[tauri::command]
+fn computer_confirm_respond(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    action_id: String,
+    approved: bool,
+    reason: Option<String>,
+) -> Result<ConfirmDecision, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
+        return Err("computer_confirm_respond is not permitted from this window".into());
+    }
+    overlay::respond_confirm(&app, &state.overlay, &action_id, approved, reason)
 }
 
 /// Export a scrubbed diagnostic bundle JSON file (works even when the engine is dead).
@@ -1489,6 +1658,8 @@ fn ensure_data_dir() {
 
 fn main() {
     breadcrumb(false);
+    // Apply defensive Linux NVIDIA/Wayland WebKitGTK environment before GTK init.
+    praisonai_desktop_core::computer::linux_webkit_env::configure_linux_webkit_env();
     // First, before anything can open an X connection. GTK will not do this
     // for us and the failure without it is a silent exit(1) with no message.
     praisonai_desktop_core::x11_threads::init();
@@ -1578,7 +1749,11 @@ fn main() {
                 )
             {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    state.overlay.set_confirm_pill_active(false);
+                    overlay::cancel_pending_confirm(
+                        window.app_handle(),
+                        &state.overlay,
+                        "window_closed",
+                    );
                 }
                 return;
             }
@@ -1616,6 +1791,8 @@ fn main() {
             computer_overlay_close,
             computer_overlay_status,
             computer_confirm_show,
+            computer_confirm_pending,
+            computer_confirm_respond,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the PraisonAI desktop shell")

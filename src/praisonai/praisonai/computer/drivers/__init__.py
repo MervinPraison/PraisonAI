@@ -8,6 +8,7 @@ from typing import Any
 
 from praisonai.computer.drivers.base import BaseComputerDriver, MockComputerDriver
 from praisonai.computer.drivers.bridge import DesktopBridgeDriver
+from praisonai.computer.drivers.bridge_overlay import DesktopBridgeOverlay
 from praisonai.computer.drivers.linux import LinuxComputerDriver
 from praisonai.computer.drivers.macos import MacOSComputerDriver
 from praisonai.computer.drivers.sandbox import SandboxComputerDriver
@@ -63,6 +64,7 @@ __all__ = [
     "BaseComputerDriver",
     "MockComputerDriver",
     "DesktopBridgeDriver",
+    "DesktopBridgeOverlay",
     "MacOSComputerDriver",
     "WindowsComputerDriver",
     "LinuxComputerDriver",

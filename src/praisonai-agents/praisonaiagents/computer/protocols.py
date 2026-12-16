@@ -248,6 +248,7 @@ class ConfirmPillRequest:
     app_name: str = ""
     session_sigil: str = ""
     timeout_s: float = 60.0
+    display_id: Optional[str] = None
 
 
 @dataclass
