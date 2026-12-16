@@ -7,30 +7,35 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
-
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use praisonai_desktop_core::adopt::{Decision, Observed};
-use tauri_plugin_window_state::{AppHandleExt, StateFlags};
-use praisonai_desktop_core::platform::Platform;
-use praisonai_desktop_core::lockfile::{parse, LockState};
-use praisonai_desktop_core::reclaim::{
-    adopt_engine_token, kill_pid, lock_path, no_console, observe, probe_authenticated, reclaim,
-    remove_engine_token, write_engine_token,
+use praisonai_desktop_core::computer::bridge_server::{
+    BridgeHandler, BridgeServer, BridgeServerConfig, BridgeServerHandle,
 };
-use praisonai_desktop_core::computer::ipc::generate_token;
+use praisonai_desktop_core::computer::ipc::{
+    current_ipc_endpoint, generate_token, IpcEndpoint, JsonRpcRequest, JsonRpcResponse, MediaFrame,
+};
 use praisonai_desktop_core::computer::overlay::{
-    self, ConfirmPillRequest, OverlayState, OverlayStatus, CANVAS_LABEL, CONFIRM_LABEL, HUD_LABEL,
+    self, ConfirmPillRequest, OverlayState, OverlayStatus, CONFIRM_LABEL, HUD_LABEL,
 };
 use praisonai_desktop_core::engine_paths::{
     app_bundle, data_dir, python_candidates, resolve_engine, RealFs as PathFs,
 };
-use praisonai_desktop_core::supervisor::{self, Engine, StartError};
+use praisonai_desktop_core::lockfile::{parse, LockState};
+use praisonai_desktop_core::platform::Platform;
+use praisonai_desktop_core::provision::PreflightResult;
+use praisonai_desktop_core::reclaim::{
+    adopt_engine_token, kill_pid, lock_path, no_console, observe, probe_authenticated, reclaim,
+    remove_engine_token, write_engine_token,
+};
+use praisonai_desktop_core::supervisor::{self, Engine, RestartBudget, StartError};
 use praisonai_desktop_core::venv_resolve::{spawn_env, venv_root_for_python, RealFs};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -41,10 +46,16 @@ enum EngineStatus {
         python: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        safe_mode: bool,
     },
     /// Distinguishable failures, each with the child's own output attached --
     /// a bare exit code is the least useful thing to show a user.
-    Failed { reason: String, detail: String, tail: String },
+    Failed {
+        reason: String,
+        detail: String,
+        tail: String,
+        safe_mode: bool,
+    },
 }
 
 struct AppState {
@@ -52,18 +63,208 @@ struct AppState {
     /// Python per launch: quitting the app dropped every handle to it without
     /// ever waiting on it, so `pgrep python` grew by one each time.
     engine: Mutex<Option<Engine>>,
+    /// Port of an adopted engine process not owned as a direct child.
+    adopted_port: Mutex<Option<u16>>,
     /// Per-session 256-bit Bearer token passed to the Python engine via env
     /// (`PRAISONAI_ENGINE_TOKEN`) and exposed only to the trusted `main` webview.
     /// Guarded by a Mutex so adopting an existing engine updates the active token.
     engine_token: Mutex<String>,
+    /// Per-session 256-bit token authenticating the Rust computer-use bridge.
+    computer_token: String,
+    /// Resolved socket path / Windows named pipe string for the live bridge.
+    computer_socket: String,
+    /// Running Tokio IPC bridge server handle (shut down cleanly on app exit).
+    bridge_server: Mutex<Option<BridgeServerHandle>>,
+    /// True when Startup Safe Mode was triggered by 2+ consecutive fast crashes.
+    safe_mode: bool,
     /// Tracks dynamically spawned computer overlay windows and ConfirmPill state.
     overlay: OverlayState,
+    /// Active provisioning child process PID so `provision_cancel` can stop it.
+    provision_child_pid: Mutex<Option<u32>>,
+    /// Flag set by `provision_cancel` to abort an in-flight provisioning run.
+    provision_cancelled: AtomicBool,
+    /// Suppresses watchdog auto-restart during intentional app shutdown.
+    shutting_down: AtomicBool,
+    /// Suppresses watchdog auto-restart during user-initiated `restart_engine`.
+    restarting: AtomicBool,
+    /// Sliding-window restart budget (3 attempts / 5 min, 1s -> 3s -> 5s).
+    watchdog_budget: Mutex<RestartBudget>,
+}
+
+/// Default bridge handler wired to the live Tokio `BridgeServer`.
+struct DesktopBridgeHandler {
+    app: tauri::AppHandle,
+}
+
+impl BridgeHandler for DesktopBridgeHandler {
+    fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+        match req.method.as_str() {
+            "ping" => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+            "stop" => {
+                let session_id = req
+                    .params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let reason = req
+                    .params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("rpc");
+                self.on_stop(session_id, reason);
+                JsonRpcResponse::ok(req.id, serde_json::json!({ "stopped": true }))
+            }
+            "overlay.open" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                match overlay::open_overlay(&self.app, &state.overlay) {
+                    Ok(st) => JsonRpcResponse::ok(
+                        req.id,
+                        serde_json::to_value(st)
+                            .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+                    ),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "overlay.close" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                match overlay::close_overlay(&self.app, &state.overlay) {
+                    Ok(st) => JsonRpcResponse::ok(
+                        req.id,
+                        serde_json::to_value(st)
+                            .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+                    ),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "overlay.confirm" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                match serde_json::from_value::<ConfirmPillRequest>(req.params.clone()) {
+                    Ok(confirm_req) => {
+                        match overlay::show_confirm(&self.app, &state.overlay, confirm_req) {
+                            Ok(st) => JsonRpcResponse::ok(
+                                req.id,
+                                serde_json::to_value(st)
+                                    .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+                            ),
+                            Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                        }
+                    }
+                    Err(e) => {
+                        JsonRpcResponse::err(req.id, -32602, format!("invalid confirm params: {e}"))
+                    }
+                }
+            }
+            other => {
+                let _ = self.app.emit_to(
+                    "main",
+                    "computer-bridge-rpc",
+                    serde_json::json!({
+                        "method": other,
+                        "params": req.params,
+                    }),
+                );
+                JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "ok": true, "forwarded": true, "method": other }),
+                )
+            }
+        }
+    }
+
+    fn on_stop(&self, session_id: &str, reason: &str) {
+        if let Some(state) = self.app.try_state::<AppState>() {
+            let _ = overlay::close_overlay(&self.app, &state.overlay);
+        }
+        let _ = self.app.emit_to(
+            "main",
+            "computer-stop",
+            serde_json::json!({
+                "session_id": session_id,
+                "reason": reason,
+            }),
+        );
+    }
+
+    fn on_media(&self, _frame: MediaFrame) {
+        // Binary media frames are accepted without blocking control RPCs.
+    }
+}
+
+fn endpoint_to_string(endpoint: &IpcEndpoint) -> String {
+    match endpoint {
+        IpcEndpoint::UnixSocket(path) => path.display().to_string(),
+        IpcEndpoint::WindowsNamedPipe(name) => name.clone(),
+    }
+}
+
+fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("forbidden: main window only".into());
+    }
+    Ok(())
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn launch_health_file() -> PathBuf {
+    let base = user_data_dir().unwrap_or_else(std::env::temp_dir);
+    praisonai_desktop_core::startup_log::launch_health_path(&base)
+}
+
+fn mark_launch_ready() {
+    use praisonai_desktop_core::startup_log::{
+        load_launch_health, record_ready, save_launch_health,
+    };
+    let path = launch_health_file();
+    let mut health = load_launch_health(&path);
+    record_ready(&mut health);
+    let _ = save_launch_health(&path, &health);
+}
+
+fn mark_launch_crash() {
+    use praisonai_desktop_core::startup_log::{
+        load_launch_health, record_crash, save_launch_health,
+    };
+    let path = launch_health_file();
+    let mut health = load_launch_health(&path);
+    record_crash(&mut health, now_unix_secs());
+    let _ = save_launch_health(&path, &health);
+}
+
+fn mark_clean_exit() {
+    use praisonai_desktop_core::startup_log::{
+        load_launch_health, record_clean_exit, save_launch_health,
+    };
+    let path = launch_health_file();
+    let mut health = load_launch_health(&path);
+    record_clean_exit(&mut health);
+    let _ = save_launch_health(&path, &health);
 }
 
 /// The checkout this binary was built in -- development fallback only, and
 /// only when it still exists. `resolve_engine` consults it last.
 fn checkout_root() -> Option<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3)?.to_path_buf();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)?
+        .to_path_buf();
     root.is_dir().then_some(root)
 }
 
@@ -74,14 +275,19 @@ fn log_decision(d: &Decision) {
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Pick the interpreter, and prove it owns its own site-packages before using it.
 fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
-    let candidates =
-        python_candidates(env_path("PRAISONAI_PYTHON").as_deref(), user_data,
-                          checkout_root().as_deref(), Platform::current());
+    let candidates = python_candidates(
+        env_path("PRAISONAI_PYTHON").as_deref(),
+        user_data,
+        checkout_root().as_deref(),
+        Platform::current(),
+    );
     let mut tried = Vec::new();
     for candidate in candidates {
         if !candidate.is_file() {
@@ -100,38 +306,19 @@ fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
             Err(e) => tried.push(format!("{} ({:?})", candidate.display(), e)),
         }
     }
-    Err(format!("no usable Python found. Tried: {}", tried.join("; ")))
+    Err(format!(
+        "no usable Python found. Tried: {}",
+        tried.join("; ")
+    ))
 }
 
 /// Bring an existing venv up to the current `ENGINE_PACKAGES` if it drifted.
 ///
-/// The venv is built once, on first run, and then left alone -- so a fix
-/// shipped in `praisonaiagents` after that never reaches the user, and raising
-/// the pin in `ENGINE_PACKAGES` changes only what *new* installs get. This
-/// compares a stamp written beside the venv against the current requirement
-/// and, when they differ, re-runs the single install step (uv is near-instant
-/// when nothing changed) and rewrites the stamp.
-///
-/// Returns whether an install was attempted, so the caller can label the tray.
-/// Best effort throughout: a failure here must not block starting the engine,
-/// because a stale-but-working engine is better than no engine, and the UI
-/// reports the truth of what version is actually running.
-///
-/// `python` is the interpreter startup resolved. Reconciliation only touches
-/// the venv that interpreter belongs to: `python_candidates` may resolve a
-/// `PRAISONAI_PYTHON` override or a checkout venv ahead of `data/venv`, and
-/// installing into `data/venv` in that case would modify an environment the
-/// engine is not running from -- or fail every launch against a `data/venv`
-/// that was never provisioned. The stamp lives beside that same venv, so a
-/// non-`data/venv` interpreter is left untouched: its owner manages its
-/// packages.
-/// Returns whether packages were actually installed. A `true` means the venv's
-/// code changed underneath any engine still running from it, so the caller must
-/// not adopt that stale process: it is still executing the old package code and
-/// only a restart picks up the new one.
+/// Emits non-blocking `reconcile-status` events while running so the UI can
+/// surface package updates without stalling startup.
 fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle) -> bool {
     use praisonai_desktop_core::provision::{
-        deps_step, locate_uv, needs_reprovision, stamp_contents, stamp_path, uv_candidates,
+        deps_step, locate_uv, needs_reprovision, stamp_contents, stamp_path, uv_candidates, uv_env,
         venv_python, Uv, ENGINE_PACKAGES,
     };
     // Only reconcile the venv we own and provisioned. If startup picked some
@@ -155,6 +342,16 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
     let step = deps_step(&uv, data, ENGINE_PACKAGES, platform);
     let mut command = std::process::Command::new(&step.program);
     no_console(&mut command);
+    for (k, v) in uv_env(data) {
+        command.env(k, v);
+    }
+    let _ = app.emit(
+        "reconcile-status",
+        serde_json::json!({
+            "state": "updating",
+            "detail": "Updating PraisonAI packages\u{2026}",
+        }),
+    );
     // "updating…" is shown only around the install that is actually running,
     // and "starting…" restored before returning -- so no path out of here
     // leaves the tray claiming an update that has finished or never ran.
@@ -164,17 +361,42 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
             // Only stamp on success: a failed install must be retried next
             // launch, not silently recorded as done.
             let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
+            let _ = app.emit(
+                "reconcile-status",
+                serde_json::json!({
+                    "state": "updated",
+                    "detail": "Packages up to date",
+                }),
+            );
             true
         }
         Ok(out) => {
+            let err_line = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .last()
+                .unwrap_or("")
+                .to_string();
             eprintln!(
-                "[praisonai] package update failed, starting with what is installed: {}",
-                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+                "[praisonai] package update failed, starting with what is installed: {err_line}"
+            );
+            let _ = app.emit(
+                "reconcile-status",
+                serde_json::json!({
+                    "state": "failed",
+                    "detail": err_line,
+                }),
             );
             false
         }
         Err(e) => {
             eprintln!("[praisonai] could not run package update: {e}");
+            let _ = app.emit(
+                "reconcile-status",
+                serde_json::json!({
+                    "state": "failed",
+                    "detail": e.to_string(),
+                }),
+            );
             false
         }
     };
@@ -182,25 +404,9 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
     installed
 }
 
-/// Build the engine's Python environment, reporting each step as it starts.
-///
-/// Emits `provision` events rather than returning a lump at the end: the whole
-/// run takes minutes on a cold machine, and a window that says nothing for
-/// three minutes is indistinguishable from one that has hung.
 /// The user's home directory, under whichever variable this platform uses.
-///
-/// `HOME` is normally unset on Windows -- it is `USERPROFILE` -- so a lookup
-/// that only knows the one name failed at the first step: no home, no data
-/// directory, no engine, and the orphan-reclaim path never ran at all.
 fn home_dir() -> Option<PathBuf> {
     let platform = Platform::current();
-    // Empty is unset. The engine treats it that way (`if override:`), and for
-    // XDG the spec requires it -- so without this filter the two sides pick
-    // different directories from the same environment: `XDG_DATA_HOME=""`
-    // makes Rust join onto an empty path and produce the *relative* path
-    // "PraisonAI", so the shell looks for the lockfile in the working
-    // directory while the engine writes it under the home directory. The
-    // shell then decides "no lock, spawn" on every single launch.
     non_empty(platform.home_var()).or_else(|| non_empty("HOME"))
 }
 
@@ -229,29 +435,265 @@ fn user_data_dir() -> Option<PathBuf> {
     )
 }
 
+/// Fast `<400 ms` first-run preflight check (disk space, network reachability,
+/// and whether `uv` / Python are already present).
 #[tauri::command]
-async fn provision_engine(app: tauri::AppHandle) -> Result<String, String> {
+async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightResult, String> {
+    require_main_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        use praisonai_desktop_core::provision::{
+            free_disk_mb, locate_uv, probe_network_status, uv_candidates, Uv, MIN_FREE_DISK_MB,
+        };
+
+        let platform = Platform::current();
+        let home = home_dir().unwrap_or_else(std::env::temp_dir);
+        let data = user_data_dir().unwrap_or_else(|| home.clone());
+
+        let free_mb = free_disk_mb(&data).unwrap_or(0);
+        let disk_ok = free_mb >= MIN_FREE_DISK_MB;
+        let has_uv = matches!(
+            locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()),
+            Uv::Found(_)
+        );
+        let has_python = resolve_python(Some(&data)).is_ok();
+        let network_status = probe_network_status(Duration::from_millis(320)).to_string();
+
+        PreflightResult {
+            disk_ok,
+            free_mb,
+            network_status,
+            has_uv,
+            has_python,
+        }
+    })
+    .await
+    .map_err(|e| format!("preflight task failed: {e}"))
+}
+
+/// Terminate an in-flight provisioning subprocess cleanly when the user clicks Cancel.
+#[tauri::command]
+fn provision_cancel(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    state.provision_cancelled.store(true, Ordering::SeqCst);
+    let killed = if let Some(pid) = state
+        .provision_child_pid
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        kill_pid(pid);
+        true
+    } else {
+        false
+    };
+    let _ = app.emit(
+        "provision",
+        serde_json::json!({
+            "id": "cancel",
+            "label": "Setup cancelled",
+            "state": "cancelled",
+            "pct": 0,
+            "detail": "Cancelled by user",
+        }),
+    );
+    Ok(killed)
+}
+
+/// Stream stdout + stderr from a provisioning command line-by-line, emitting
+/// backward-compatible `provision` events `{ id, label, state, pct, detail }`
+/// and tracking the active PID for `provision_cancel`.
+fn run_streaming_provision_command(
+    app: &tauri::AppHandle,
+    step_id: &str,
+    step_label: &str,
+    mut command: std::process::Command,
+    stdin_payload: Option<&[u8]>,
+    current_pct: &mut u8,
+) -> Result<(), String> {
+    use praisonai_desktop_core::provision::{parse_progress_line, step_pct_band};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| "app state unavailable".to_string())?;
+    if state.provision_cancelled.load(Ordering::SeqCst) {
+        return Err("Setup cancelled by user".into());
+    }
+
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_payload.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{step_label}: {e}"))?;
+    {
+        let mut pid_guard = state
+            .provision_child_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *pid_guard = Some(child.id());
+    }
+
+    if let Some(bytes) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(bytes) {
+                let _ = child.kill();
+                let _ = child.wait();
+                *state
+                    .provision_child_pid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(format!("{step_label}: failed writing input: {e}"));
+            }
+        }
+    }
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+
+    let tx_out = tx.clone();
+    let h_out = std::thread::spawn(move || {
+        for line in supervisor::read_lines_lossy(stdout) {
+            if tx_out.send((false, line)).is_err() {
+                break;
+            }
+        }
+    });
+    let h_err = std::thread::spawn(move || {
+        for line in supervisor::read_lines_lossy(stderr) {
+            if tx.send((true, line)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut last_stderr = String::new();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    for (is_stderr, line) in rx {
+        if is_stderr && !line.trim().is_empty() {
+            last_stderr = line.trim().to_string();
+        }
+        if let Some(update) = parse_progress_line(step_id, &line, *current_pct) {
+            let pct_changed = update.pct > *current_pct;
+            *current_pct = update.pct;
+            if pct_changed || last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                let _ = app.emit(
+                    "provision",
+                    serde_json::json!({
+                        "id": step_id,
+                        "label": step_label,
+                        "state": "running",
+                        "pct": *current_pct,
+                        "detail": update.detail,
+                    }),
+                );
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("{step_label}: {e}"))?;
+    let _ = h_out.join();
+    let _ = h_err.join();
+    *state
+        .provision_child_pid
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+
+    if state.provision_cancelled.load(Ordering::SeqCst) {
+        return Err("Setup cancelled by user".into());
+    }
+
+    if !status.success() {
+        let _ = app.emit(
+            "provision",
+            serde_json::json!({
+                "id": step_id,
+                "label": step_label,
+                "state": "failed",
+                "pct": *current_pct,
+                "detail": last_stderr,
+            }),
+        );
+        return Err(format!("{step_label} failed. {last_stderr}"));
+    }
+
+    *current_pct = (*current_pct).max(step_pct_band(step_id).1);
+    Ok(())
+}
+
+#[tauri::command]
+async fn provision_engine(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    if let Some(state) = app.try_state::<AppState>() {
+        state.provision_cancelled.store(false, Ordering::SeqCst);
+        *state
+            .provision_child_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    tauri::async_runtime::spawn_blocking(move || provision_engine_blocking(&app))
+        .await
+        .map_err(|e| format!("provisioning task failed: {e}"))?
+}
+
+fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     use praisonai_desktop_core::provision::{
-        locate_uv, plan, uv_candidates, uv_installer, venv_python, Uv, ENGINE_PACKAGES,
+        load_checkpoint, locate_uv, plan_with_clear, save_checkpoint, should_clear_venv,
+        stamp_contents, stamp_path, step_pct_band, uv_candidates, uv_env, uv_installer,
+        venv_python, Uv, ENGINE_PACKAGES,
     };
 
     let platform = Platform::current();
     let home = home_dir().ok_or_else(|| "no home directory".to_string())?;
     let data = user_data_dir().ok_or_else(|| "no data directory".to_string())?;
-    std::fs::create_dir_all(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
+    std::fs::create_dir_all(&data)
+        .map_err(|e| format!("cannot create {}: {e}", data.display()))?;
 
-    let say = |id: &str, label: &str, state: &str, detail: &str| {
-        let _ = app.emit("provision", serde_json::json!({
-            "id": id, "label": label, "state": state, "detail": detail,
-        }));
+    let say = |id: &str, label: &str, state: &str, pct: u8, detail: &str| {
+        let _ = app.emit(
+            "provision",
+            serde_json::json!({
+                "id": id,
+                "label": label,
+                "state": state,
+                "pct": pct,
+                "detail": detail,
+            }),
+        );
     };
 
+    let mut checkpoint = load_checkpoint(&data);
+    let mut current_pct: u8;
+
     let uv = match locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()) {
-        Uv::Found(p) => p,
+        Uv::Found(p) => {
+            checkpoint.uv_done = true;
+            let _ = save_checkpoint(&data, &checkpoint);
+            current_pct = step_pct_band("uv").1;
+            say("uv", "Fetching the installer", "done", current_pct, "");
+            p
+        }
         Uv::Fetch => {
-            // The official installer, run with an explicit target so it cannot
-            // land somewhere outside the directory we control.
-            say("uv", "Fetching the installer", "running", "");
+            current_pct = step_pct_band("uv").0;
+            say("uv", "Fetching the installer", "running", current_pct, "");
             let installer = uv_installer(platform, &data.join(platform.venv_bin_rel()));
             let mut command = std::process::Command::new(&installer.program);
             command.args(&installer.args);
@@ -259,15 +701,10 @@ async fn provision_engine(app: tauri::AppHandle) -> Result<String, String> {
                 command.env(key, value);
             }
             no_console(&mut command);
-            command
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
 
-            let out = if let Some(url) = &installer.script_on_stdin {
+            let fetched_script = if let Some(url) = &installer.script_on_stdin {
                 // Downloaded separately and piped in, so "could not reach
                 // astral.sh" is distinguishable from "the installer failed".
-                // `curl` by name, not /usr/bin/curl: it lives in /bin on some
-                // distributions and is absent from minimal images entirely.
                 let mut fetch = std::process::Command::new("curl");
                 fetch.args(["-fsSL", url]);
                 no_console(&mut fetch);
@@ -275,69 +712,100 @@ async fn provision_engine(app: tauri::AppHandle) -> Result<String, String> {
                     .output()
                     .map_err(|e| format!("could not reach astral.sh: {e}"))?;
                 if !script.status.success() {
+                    say(
+                        "uv",
+                        "Fetching the installer",
+                        "failed",
+                        current_pct,
+                        "could not download the installer",
+                    );
                     return Err("could not download the installer".into());
                 }
-                let mut child = command
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("could not run the installer: {e}"))?;
-                use std::io::Write;
-                child.stdin.take().unwrap().write_all(&script.stdout)
-                    .map_err(|e| format!("installer refused input: {e}"))?;
-                child.wait_with_output().map_err(|e| e.to_string())?
+                Some(script.stdout)
             } else {
-                command.output().map_err(|e| format!("could not run the installer: {e}"))?
+                None
             };
-            if !out.status.success() {
-                return Err(format!("installer failed: {}",
-                    String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")));
-            }
-            say("uv", "Fetching the installer", "done", "");
+
+            run_streaming_provision_command(
+                app,
+                "uv",
+                "Fetching the installer",
+                command,
+                fetched_script.as_deref(),
+                &mut current_pct,
+            )?;
+
             let installed = data.join(platform.venv_bin_rel()).join(platform.uv_exe());
-            // An exit code is not evidence. `powershell -Command "irm … | iex"`
-            // can exit 0 having installed nothing -- a non-terminating error
-            // does not set the exit status -- and the user then meets a
-            // confusing failure at "Installing Python" rather than being told
-            // the uv install is what went wrong.
             if !installed.is_file() {
                 return Err(format!(
                     "the uv installer reported success but left nothing at {}",
-                    installed.display()));
+                    installed.display()
+                ));
             }
+            checkpoint.uv_done = true;
+            let _ = save_checkpoint(&data, &checkpoint);
+            say("uv", "Fetching the installer", "done", current_pct, "");
             installed
         }
     };
 
-    for step in plan(&uv, &data, ENGINE_PACKAGES, platform) {
-        say(step.id, step.label, "running", "");
+    let existing_stamp = std::fs::read_to_string(stamp_path(&data)).ok();
+    let clear_venv = should_clear_venv(existing_stamp.as_deref(), ENGINE_PACKAGES);
+    let extra_uv_env = uv_env(&data);
+
+    for step in plan_with_clear(&uv, &data, ENGINE_PACKAGES, platform, clear_venv) {
+        if let Some(state) = app.try_state::<AppState>() {
+            if state.provision_cancelled.load(Ordering::SeqCst) {
+                return Err("Setup cancelled by user".into());
+            }
+        }
+
+        // Resume cleanly from `.provision-checkpoint.json` when previous steps completed.
+        if step.id == "python" && checkpoint.python_done {
+            current_pct = current_pct.max(step_pct_band("python").1);
+            say(step.id, step.label, "done", current_pct, "");
+            continue;
+        }
+        if step.id == "venv" && checkpoint.venv_done && venv_python(&data, platform).is_file() {
+            current_pct = current_pct.max(step_pct_band("venv").1);
+            say(step.id, step.label, "done", current_pct, "");
+            continue;
+        }
+
+        current_pct = current_pct.max(step_pct_band(step.id).0);
+        say(step.id, step.label, "running", current_pct, "");
+
         let mut step_command = std::process::Command::new(&step.program);
         no_console(&mut step_command);
-        let out = step_command
-            .args(&step.args)
-            .output()
-            .map_err(|e| format!("{}: {e}", step.label))?;
-        if !out.status.success() {
-            // The last stderr line is what a user can act on; the rest is noise.
-            let why = String::from_utf8_lossy(&out.stderr)
-                .lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-            say(step.id, step.label, "failed", &why);
-            return Err(format!("{} failed. {why}", step.label));
+        step_command.args(&step.args);
+        for (k, v) in &extra_uv_env {
+            step_command.env(k, v);
         }
-        say(step.id, step.label, "done", "");
+
+        run_streaming_provision_command(
+            app,
+            step.id,
+            step.label,
+            step_command,
+            None,
+            &mut current_pct,
+        )?;
+
+        if step.id == "python" {
+            checkpoint.python_done = true;
+            let _ = save_checkpoint(&data, &checkpoint);
+        } else if step.id == "venv" {
+            checkpoint.venv_done = true;
+            let _ = save_checkpoint(&data, &checkpoint);
+        }
+        say(step.id, step.label, "done", current_pct, "");
     }
 
     let py = venv_python(&data, platform);
     if !py.is_file() {
         return Err(format!("finished, but {} is not there", py.display()));
     }
-    // Record what was installed, so a later launch can tell whether the venv is
-    // still current or predates a raised requirement and needs re-applying.
-    // Best effort: a venv that provisioned correctly must not be reported as a
-    // failure because a note beside it could not be written.
-    let _ = std::fs::write(
-        praisonai_desktop_core::provision::stamp_path(&data),
-        praisonai_desktop_core::provision::stamp_contents(ENGINE_PACKAGES),
-    );
+    let _ = std::fs::write(stamp_path(&data), stamp_contents(ENGINE_PACKAGES));
     Ok(py.display().to_string())
 }
 
@@ -347,10 +815,12 @@ fn engine_auth_token(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    if window.label() != "main" {
-        return Err("engine_auth_token is restricted to the main window".into());
-    }
-    Ok(state.engine_token.lock().unwrap().clone())
+    require_main_window(&window)?;
+    Ok(state
+        .engine_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone())
 }
 
 /// Dynamically open the two-window computer-use overlay split (`computer-canvas` + `computer-hud`).
@@ -360,8 +830,9 @@ fn computer_overlay_open(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<OverlayStatus, String> {
-    if window.label() != "main" {
-        return Err("computer_overlay_open is restricted to the main window".into());
+    require_main_window(&window)?;
+    if state.safe_mode {
+        return Err("Computer overlay is disabled in Safe Mode".into());
     }
     overlay::open_overlay(&app, &state.overlay)
 }
@@ -396,161 +867,238 @@ fn computer_confirm_show(
     state: tauri::State<'_, AppState>,
     request: ConfirmPillRequest,
 ) -> Result<OverlayStatus, String> {
-    if window.label() != "main" {
-        return Err("computer_confirm_show is restricted to the main window".into());
+    require_main_window(&window)?;
+    if state.safe_mode {
+        return Err("Computer overlay is disabled in Safe Mode".into());
     }
     overlay::show_confirm(&app, &state.overlay, request)
 }
 
-/// Stop the shell-held engine and any adopted lockfile process, then spawn fresh.
+/// Export a scrubbed diagnostic bundle JSON file (works even when the engine is dead).
 #[tauri::command]
-fn restart_engine(
+async fn export_diagnostic_bundle(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> EngineStatus {
-    if let Some(mut engine) = state.engine.lock().unwrap().take() {
-        engine.shutdown();
-    }
-    if let Some(dir) = user_data_dir() {
-        let lock = lock_path(&dir);
-        let contents = std::fs::read_to_string(&lock).ok();
-        if let LockState::Present(parsed) = parse(contents.as_deref()) {
-            kill_pid(parsed.pid);
-        }
-        let _ = std::fs::remove_file(lock);
-        remove_engine_token(&dir);
-    }
-    *state.engine_token.lock().unwrap() = generate_token();
-    engine_status(window, app, state)
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let desktop_version = app.package_info().version.to_string();
+    let (safe_mode, active_port, engine_token) = {
+        let state = app
+            .try_state::<AppState>()
+            .ok_or_else(|| "app state unavailable".to_string())?;
+        let port = state
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| e.port)
+            .or_else(|| {
+                *state
+                    .adopted_port
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+        let tok = state
+            .engine_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (state.safe_mode, port, tok)
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use praisonai_desktop_core::startup_log::{log_path, scrub_diagnostics, tail_lines};
+
+        let ts = now_unix_secs();
+        let startup_log_raw = std::fs::read_to_string(log_path(&std::env::temp_dir()))
+            .unwrap_or_default();
+        let startup_tail = tail_lines(&startup_log_raw, 200);
+
+        let engine_health = active_port.and_then(|port| {
+            supervisor::http_get_json(port, "/health", Some(&engine_token), Duration::from_secs(2))
+        });
+        let computer_diagnostics = active_port.and_then(|port| {
+            supervisor::http_get_json(
+                port,
+                "/computer/diagnostics",
+                Some(&engine_token),
+                Duration::from_secs(2),
+            )
+        });
+
+        let payload = serde_json::json!({
+            "generated_at_unix": ts,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "desktop_version": desktop_version,
+            "safe_mode": safe_mode,
+            "engine_port": active_port,
+            "startup_log_tail": startup_tail,
+            "engine_health": engine_health,
+            "computer_diagnostics": computer_diagnostics,
+        });
+
+        let raw_json = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize diagnostics: {e}"))?;
+        let home = home_dir();
+        let home_str = home.as_ref().map(|p| p.display().to_string());
+        let scrubbed = scrub_diagnostics(&raw_json, home_str.as_deref());
+
+        let out_dir = choose_diagnostics_dir(home.as_deref());
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("cannot create diagnostics directory {}: {e}", out_dir.display()))?;
+        let out_path = out_dir.join(format!("praisonai-diagnostics-{ts}.json"));
+        std::fs::write(&out_path, scrubbed)
+            .map_err(|e| format!("failed writing diagnostics bundle: {e}"))?;
+
+        Ok(serde_json::json!({ "path": out_path.display().to_string() }))
+    })
+    .await
+    .map_err(|e| format!("diagnostics task failed: {e}"))?
 }
 
-#[tauri::command]
-fn engine_status(
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> EngineStatus {
-    let is_main = window.label() == "main";
-    if let Some(engine) = state.engine.lock().unwrap().as_ref() {
-        let token = is_main.then(|| state.engine_token.lock().unwrap().clone());
-        return EngineStatus::Ready {
-            port: engine.port,
-            python: "already running".into(),
-            token,
-        };
+fn choose_diagnostics_dir(home: Option<&Path>) -> PathBuf {
+    if let Some(h) = home {
+        let downloads = h.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        let desktop = h.join("Desktop");
+        if desktop.is_dir() {
+            return desktop;
+        }
     }
+    user_data_dir().unwrap_or_else(std::env::temp_dir)
+}
 
-    // Not `app.path().app_data_dir()` -- that is the bundle identifier's
-    // directory, which is not where the engine writes.
+/// Kill whatever process is named in `engine.lock` and clear both `engine.lock`
+/// and `engine.token`.
+fn kill_and_clear_lockfile(dir: &Path) {
+    let lock_path = dir.join("engine.lock");
+    let contents = std::fs::read_to_string(&lock_path).ok();
+    if let LockState::Present(lock) = parse(contents.as_deref()) {
+        kill_pid(lock.pid);
+    }
+    let _ = std::fs::remove_file(lock_path);
+    remove_engine_token(dir);
+}
+
+/// Core engine spawn / deterministic adoption flow shared by `engine_status`,
+/// `restart_engine`, and the background runtime watchdog.
+fn start_or_adopt_engine(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    allow_adopt: bool,
+) -> EngineStatus {
     let user_data = user_data_dir();
     let resource_dir = app.path().resource_dir().ok();
 
-    praisonai_desktop_core::tray::set_engine_label(&app, "Engine: starting\u{2026}");
+    praisonai_desktop_core::tray::set_engine_label(app, "Engine: starting\u{2026}");
     let python = match resolve_python(user_data.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            praisonai_desktop_core::tray::set_engine_label(&app, "Engine: no Python found");
+            praisonai_desktop_core::tray::set_engine_label(app, "Engine: no Python found");
             return EngineStatus::Failed {
                 reason: "No usable Python".into(),
                 detail: e,
                 tail: String::new(),
-            }
+                safe_mode: state.safe_mode,
+            };
         }
     };
-    // The engine exposes this beside its own package version in /health. Read
-    // from Tauri package metadata, which the release workflow derives from the
-    // tag, rather than from Cargo.toml's development-only package version.
     let shell_version = app.package_info().version.to_string();
-    // A resolved Python means a venv exists. Before starting the engine from
-    // it, bring it up to the current package requirement if it drifted -- the
-    // venv is provisioned once and otherwise never revisited, so a library fix
-    // shipped after first run would never reach this user. On failure the
-    // engine still starts, reporting whatever version is actually installed.
-    // `reconcile_engine_packages` shows "updating…" itself only while an
-    // install actually runs, and always restores "starting…" on return -- so a
-    // no-drift launch, a non-owned interpreter, or a subsequent `resolve_engine`
-    // failure never strands the tray on "updating…" reporting an update that is
-    // not running. It returns whether it actually installed: a fresh install
-    // means any engine still running from this venv is executing the old code,
-    // so that process must be reaped and restarted rather than adopted.
     let reinstalled = match user_data.as_deref() {
-        Some(dir) => reconcile_engine_packages(dir, &python, &app),
+        Some(dir) => reconcile_engine_packages(dir, &python, app),
         None => false,
     };
-    // Reap or adopt whatever the last run left. Neither `Drop` nor the reap on
-    // exit runs when the shell is killed by a signal, and that was observed:
-    // `kill -TERM` on the app left the Python child alive with a lockfile still
-    // claiming it, and the next launch started a second engine beside it.
-    //
-    // When packages were just reinstalled, adoption is suppressed: the survivor
-    // imported the old code at its own start and cannot see the new files, so
-    // it is killed and its lock cleared, and the fresh `start` below launches
-    // one that loads what was installed. Nothing is adopted stale.
-    if let Some(dir) = user_data.as_deref() {
-        let venv = venv_root_for_python(&python, &RealFs, Platform::current())
-            .map(|l| l.root.display().to_string())
-            .unwrap_or_default();
-        // A fresh install forces the survivor to be treated as unhealthy: the
-        // probe closure returns `false`, so a matching engine is killed and its
-        // lock cleared (`KillAndRespawn`) rather than adopted, and the PID-reuse
-        // guard in `reclaim` still protects an unrelated process on the same
-        // PID. Otherwise probe for real and adopt a healthy survivor.
-        let decision = reclaim(
-            dir,
-            &python.display().to_string(),
-            &venv,
-            |port| !reinstalled && supervisor::probe_health(port, &shell_version),
-            kill_pid,
-        );
-        match decision {
-            Decision::Adopt { port } => {
-                let expected_proc = std::fs::read_to_string(lock_path(dir))
-                    .ok()
-                    .and_then(|c| match parse(Some(&c)) {
-                        LockState::Present(l) => Some((l.pid, l.start_time)),
-                        _ => None,
-                    });
-                if let Some(adopted_token) =
-                    adopt_engine_token(dir, port, probe_authenticated, |pid| {
-                        kill_pid(pid);
-                        if let Some((expected_pid, start_time)) = expected_proc {
-                            if expected_pid == pid {
-                                for _ in 0..20 {
-                                    if !matches!(
-                                        observe(pid),
-                                        Observed::Running { start_time: s } if s == start_time
-                                    ) {
-                                        break;
+    if allow_adopt {
+        if let Some(dir) = user_data.as_deref() {
+            let venv = venv_root_for_python(&python, &RealFs, Platform::current())
+                .map(|l| l.root.display().to_string())
+                .unwrap_or_default();
+            let decision = reclaim(
+                dir,
+                &python.display().to_string(),
+                &venv,
+                |port| !reinstalled && supervisor::probe_health(port, &shell_version),
+                kill_pid,
+            );
+            match decision {
+                Decision::Adopt { port } => {
+                    // Deterministic authenticated adoption: require persisted `engine.token`,
+                    // a 200 OK authenticated probe, and (outside Safe Mode) a 200 OK
+                    // authenticated `POST /computer/bridge-rebind`. Otherwise kill the stale
+                    // engine, wait for PID exit, clear lock/token, and respawn fresh.
+                    let expected_proc = std::fs::read_to_string(lock_path(dir))
+                        .ok()
+                        .and_then(|c| match parse(Some(&c)) {
+                            LockState::Present(l) => Some((l.pid, l.start_time)),
+                            _ => None,
+                        });
+                    if let Some(adopted_token) = adopt_engine_token(
+                        dir,
+                        port,
+                        |p, tok| {
+                            probe_authenticated(p, tok)
+                                && (state.safe_mode
+                                    || state.computer_socket.is_empty()
+                                    || state.computer_token.is_empty()
+                                    || supervisor::rebind_bridge(
+                                        p,
+                                        tok,
+                                        &state.computer_socket,
+                                        &state.computer_token,
+                                    ))
+                        },
+                        |pid| {
+                            kill_pid(pid);
+                            if let Some((expected_pid, start_time)) = expected_proc {
+                                if expected_pid == pid {
+                                    for _ in 0..20 {
+                                        if !matches!(
+                                            observe(pid),
+                                            Observed::Running { start_time: s } if s == start_time
+                                        ) {
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(50));
                                     }
-                                    std::thread::sleep(Duration::from_millis(50));
                                 }
                             }
-                        }
-                    })
-                {
-                    log_decision(&Decision::Adopt { port });
-                    *state.engine_token.lock().unwrap() = adopted_token.clone();
-                    praisonai_desktop_core::tray::set_engine_label(
-                        &app,
-                        &format!("Engine: adopted on :{port}"),
+                        },
+                    ) {
+                        log_decision(&Decision::Adopt { port });
+                        *state
+                            .engine_token
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = adopted_token.clone();
+                        *state.engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *state
+                            .adopted_port
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(port);
+                        mark_launch_ready();
+                        praisonai_desktop_core::tray::set_engine_label(
+                            app,
+                            &format!("Engine: adopted on :{port}"),
+                        );
+                        return EngineStatus::Ready {
+                            port,
+                            python: python.display().to_string(),
+                            token: Some(adopted_token),
+                            safe_mode: state.safe_mode,
+                        };
+                    }
+                    eprintln!(
+                        "[praisonai] stale engine on :{port} failed authenticated/bridge-rebind verification; respawning"
                     );
-                    *state.engine.lock().unwrap() = None;
-                    return EngineStatus::Ready {
-                        port,
-                        python: python.display().to_string(),
-                        token: is_main.then_some(adopted_token),
-                    };
+                    *state
+                        .engine_token
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = generate_token();
                 }
-                // Missing or rejected `engine.token`: the unadoptable engine was
-                // killed and stale lock/token cleared. Rotate token and fall
-                // through to spawn a fresh authenticated engine.
-                eprintln!(
-                    "[praisonai] previous engine on :{port} failed authenticated adoption; respawning"
-                );
-                *state.engine_token.lock().unwrap() = generate_token();
+                other => log_decision(&other),
             }
-            other => log_decision(&other),
         }
     }
 
@@ -566,44 +1114,45 @@ fn engine_status(
                 reason: "Engine not found".into(),
                 detail: e,
                 tail: String::new(),
-            }
+                safe_mode: state.safe_mode,
+            };
         }
     };
 
-    // The engine writes the login item, and can only do so against a real
-    // bundle -- so tell it whether there is one instead of letting it guess.
     match std::env::current_exe().ok().as_deref().and_then(app_bundle) {
         Some(b) => std::env::set_var("PRAISONAI_APP_BUNDLE", b),
         None => std::env::remove_var("PRAISONAI_APP_BUNDLE"),
     }
-    // Resolve the environment the engine actually spawns with, rather than
-    // inheriting the shell's. An exported PYTHONHOME or PYTHONPATH would
-    // otherwise redirect the engine's stdlib or site-packages away from the
-    // venv the resolver just proved. Collect *after* setting
-    // PRAISONAI_APP_BUNDLE above so it survives the `env_clear` in `start`.
-    //
-    // `vars_os`, not `vars`: `vars` panics on any non-Unicode key or value,
-    // and with `panic = "abort"` in release that would take the whole app down
-    // before the engine ever started -- a single stray byte in the inherited
-    // environment (a locale-encoded value, a foreign tool's export) would abort
-    // startup. `spawn_env` only handles `String` anyway, so drop undecodable
-    // entries rather than aborting; a variable Python could not have received
-    // as UTF-8 is no loss.
+
     let inherited: std::collections::BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     let mut spawn = venv_root_for_python(&python, &RealFs, Platform::current())
         .map(|layout| spawn_env(&layout, &inherited, Platform::current()))
         .unwrap_or(inherited);
-    // Persist the per-session 256-bit Bearer token (0600) beside `engine.lock`
-    // and inject it via child process environment (never CLI args, visible via `ps`).
-    let active_token = state.engine_token.lock().unwrap().clone();
+    let current_token = state
+        .engine_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    spawn.insert("PRAISONAI_ENGINE_TOKEN".into(), current_token.clone());
+    spawn.insert("EXIT_WITH_PARENT".into(), "1".into());
+    if !state.safe_mode && !state.computer_socket.is_empty() && !state.computer_token.is_empty() {
+        spawn.insert(
+            "PRAISONAI_COMPUTER_SOCKET".into(),
+            state.computer_socket.clone(),
+        );
+        spawn.insert(
+            "PRAISONAI_COMPUTER_TOKEN".into(),
+            state.computer_token.clone(),
+        );
+    }
+
     if let Some(dir) = user_data.as_deref() {
-        if let Err(err) = write_engine_token(dir, &active_token) {
-            eprintln!("[praisonai] could not write engine.token: {err}");
+        if let Err(e) = write_engine_token(dir, &current_token) {
+            eprintln!("[praisonai] could not write engine.token: {e}");
         }
     }
-    spawn.insert("PRAISONAI_ENGINE_TOKEN".into(), active_token.clone());
     match supervisor::start(
         &python.display().to_string(),
         &layout.script.display().to_string(),
@@ -613,58 +1162,313 @@ fn engine_status(
     ) {
         Ok(engine) => {
             let port = engine.port;
-            *state.engine.lock().unwrap() = Some(engine);
-            // The menubar read "Engine: starting..." forever: this function
-            // existed and had no callers.
+            *state.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+            *state
+                .adopted_port
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            mark_launch_ready();
             praisonai_desktop_core::tray::set_engine_label(
-                &app, &format!("Engine: ready on :{port}"));
+                app,
+                &format!("Engine: ready on :{port}"),
+            );
             EngineStatus::Ready {
                 port,
                 python: python.display().to_string(),
-                token: is_main.then_some(active_token),
+                token: Some(current_token),
+                safe_mode: state.safe_mode,
             }
         }
         Err(e) => {
             if let Some(dir) = user_data.as_deref() {
                 remove_engine_token(dir);
             }
+            mark_launch_crash();
             let (reason, detail, tail) = match e {
                 StartError::Spawn(m) => ("Could not start Python".into(), m, String::new()),
                 StartError::ExitedEarly { status, tail } => {
                     ("Engine exited before it was ready".into(), status, tail)
                 }
                 StartError::Crashed { reason, tail } => ("Engine crashed".into(), reason, tail),
-                StartError::Announce(a) => ("Bad port announcement".into(), format!("{a:?}"), String::new()),
-                StartError::Timeout { tail } => {
-                    ("Engine did not report ready in time".into(), "30s".into(), tail)
-                }
+                StartError::Announce(a) => (
+                    "Bad port announcement".into(),
+                    format!("{a:?}"),
+                    String::new(),
+                ),
+                StartError::Timeout { tail } => (
+                    "Engine did not report ready in time".into(),
+                    "30s".into(),
+                    tail,
+                ),
             };
-            praisonai_desktop_core::tray::set_engine_label(
-                &app, &format!("Engine: {reason}"));
-            EngineStatus::Failed { reason, detail, tail }
+            praisonai_desktop_core::tray::set_engine_label(app, &format!("Engine: {reason}"));
+            EngineStatus::Failed {
+                reason,
+                detail,
+                tail,
+                safe_mode: state.safe_mode,
+            }
         }
     }
+}
+
+/// RAII guard ensuring `AppState::restarting` is always cleared even on early return.
+struct RestartGuard<'a>(&'a AtomicBool);
+impl Drop for RestartGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Stop the shell-held engine and any adopted lockfile process, then spawn fresh.
+#[tauri::command]
+fn restart_engine(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<EngineStatus, String> {
+    require_main_window(&window)?;
+    state.restarting.store(true, Ordering::SeqCst);
+    let _guard = RestartGuard(&state.restarting);
+
+    state
+        .watchdog_budget
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset();
+    if let Some(mut engine) = state
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        engine.shutdown();
+    }
+    *state
+        .adopted_port
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(dir) = user_data_dir() {
+        kill_and_clear_lockfile(&dir);
+    }
+    *state
+        .engine_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = generate_token();
+
+    Ok(start_or_adopt_engine(&app, &state, false))
+}
+
+#[tauri::command]
+fn engine_status(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<EngineStatus, String> {
+    // Reject non-main windows BEFORE triggering any spawn or reclaim.
+    require_main_window(&window)?;
+
+    let current_token = state
+        .engine_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(engine) = state
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return Ok(EngineStatus::Ready {
+            port: engine.port,
+            python: "already running".into(),
+            token: Some(current_token),
+            safe_mode: state.safe_mode,
+        });
+    }
+    if let Some(port) = *state
+        .adopted_port
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        let shell_version = app.package_info().version.to_string();
+        if supervisor::probe_health(port, &shell_version) {
+            return Ok(EngineStatus::Ready {
+                port,
+                python: "already running".into(),
+                token: Some(current_token),
+                safe_mode: state.safe_mode,
+            });
+        }
+        *state
+            .adopted_port
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    Ok(start_or_adopt_engine(&app, &state, true))
+}
+
+/// Lightweight background watchdog polling the running engine every 2 s.
+///
+/// On unexpected exit (not during shutdown or user-triggered restart):
+/// 1. Immediately closes all computer overlay windows.
+/// 2. Emits `engine-status-changed` (`{"state": "reconnecting"}`).
+/// 3. Auto-restarts up to 3 times within 5 minutes (1 s -> 3 s -> 5 s backoff).
+/// 4. After 3 failures emits `{"state": "crashed"}`.
+fn spawn_engine_watchdog(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let shell_version = app.package_info().version.to_string();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let Some(state) = app.try_state::<AppState>() else {
+                break;
+            };
+            if state.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            if state.restarting.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            let mut died_unexpectedly = false;
+            {
+                let mut guard = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(engine) = guard.as_mut() {
+                    if let Some(status) = engine.try_exited() {
+                        eprintln!("[praisonai] engine exited unexpectedly: {status}");
+                        *guard = None;
+                        died_unexpectedly = true;
+                    }
+                }
+            }
+            if !died_unexpectedly {
+                let adopted = *state
+                    .adopted_port
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(port) = adopted {
+                    if !supervisor::probe_health(port, &shell_version) {
+                        eprintln!("[praisonai] adopted engine on :{port} became unreachable");
+                        *state
+                            .adopted_port
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        died_unexpectedly = true;
+                    }
+                }
+            }
+
+            if !died_unexpectedly
+                || state.shutting_down.load(Ordering::SeqCst)
+                || state.restarting.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+
+            // 1. Immediately tear down native overlays so the screen is never locked.
+            let _ = overlay::close_overlay(&app, &state.overlay);
+            mark_launch_crash();
+
+            // 2 & 3. Auto-restart up to 3 times within 5 minutes (1s -> 3s -> 5s).
+            let mut recovered = false;
+            loop {
+                if state.shutting_down.load(Ordering::SeqCst)
+                    || state.restarting.load(Ordering::SeqCst)
+                {
+                    recovered = true;
+                    break;
+                }
+                let next_delay = state
+                    .watchdog_budget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_backoff(Instant::now());
+                let Some(delay) = next_delay else {
+                    break;
+                };
+
+                let _ = app.emit(
+                    "engine-status-changed",
+                    serde_json::json!({ "state": "reconnecting" }),
+                );
+                praisonai_desktop_core::tray::set_engine_label(
+                    &app,
+                    "Engine: reconnecting\u{2026}",
+                );
+
+                // Sleep in short slices so app shutdown wakes immediately.
+                let deadline = Instant::now() + delay;
+                while Instant::now() < deadline {
+                    if state.shutting_down.load(Ordering::SeqCst)
+                        || state.restarting.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if state.shutting_down.load(Ordering::SeqCst)
+                    || state.restarting.load(Ordering::SeqCst)
+                {
+                    recovered = true;
+                    break;
+                }
+
+                if let Some(dir) = user_data_dir() {
+                    kill_and_clear_lockfile(&dir);
+                }
+                *state
+                    .engine_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = generate_token();
+
+                match start_or_adopt_engine(&app, &state, false) {
+                    EngineStatus::Ready {
+                        port,
+                        token,
+                        safe_mode,
+                        ..
+                    } => {
+                        let _ = app.emit(
+                            "engine-status-changed",
+                            serde_json::json!({
+                                "state": "ready",
+                                "port": port,
+                                "token": token,
+                                "safe_mode": safe_mode,
+                            }),
+                        );
+                        recovered = true;
+                        break;
+                    }
+                    EngineStatus::Failed { reason, detail, .. } => {
+                        eprintln!(
+                            "[praisonai] watchdog restart attempt failed: {reason} ({detail})"
+                        );
+                    }
+                }
+            }
+
+            // 4. Budget exhausted: notify UI that the engine has crashed.
+            if !recovered && !state.shutting_down.load(Ordering::SeqCst) {
+                praisonai_desktop_core::tray::set_engine_label(&app, "Engine: crashed");
+                let _ = app.emit(
+                    "engine-status-changed",
+                    serde_json::json!({ "state": "crashed" }),
+                );
+            }
+        }
+    });
 }
 
 /// Debounce flag for geometry saves; see the window event handler.
 static SAVE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Leave a line on disk saying this launch happened, before anything can exit.
-///
-/// The Windows first-run report was a launch that left "no window, no folder,
-/// no logs" -- and with the single-instance guard exiting a secondary with
-/// code 0, there was no way after the fact to tell a shell that died from one
-/// that simply handed off to the primary and quit. This writes that fact
-/// somewhere that exists whether or not `%APPDATA%\PraisonAI` does. Best
-/// effort: a shell must never fail to start because it could not write a log.
 fn breadcrumb(primary: bool) {
     use praisonai_desktop_core::startup_log::{line, log_path};
     use std::io::Write;
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let entry = line(secs, Platform::current(), primary, std::process::id());
+    let entry = line(now_unix_secs(), Platform::current(), primary, std::process::id());
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -675,19 +1479,6 @@ fn breadcrumb(primary: bool) {
 }
 
 /// Create the user data directory on the primary launch, before any window.
-///
-/// The first-run report was a clean machine where the window opened, the setup
-/// screen appeared, and yet `%APPDATA%\PraisonAI` never came into existence:
-/// the only code that made the directory was `provision_engine`, which runs
-/// only after the user clicks "Get started". So a fresh install that a user
-/// merely opened -- or a machine whose data folder was deleted to repair a
-/// corrupt state -- left no Roaming directory at all, indistinguishable to a
-/// clean-start check from a shell that never started. Making it here, on the
-/// primary path (a secondary never reaches `setup()`), means the directory
-/// exists the moment the app is running, whether or not provisioning has begun.
-/// Best effort: a shell must never fail to start because it could not create
-/// its data directory -- `engine_status` and `provision_engine` still create
-/// it later if this could not.
 fn ensure_data_dir() {
     if let Some(dir) = user_data_dir() {
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -697,17 +1488,6 @@ fn ensure_data_dir() {
 }
 
 fn main() {
-    // Before the single-instance guard can quit this process: a launch that
-    // hands off to the primary and exits 0 must still leave a trace, or it is
-    // indistinguishable from one that crashed on the way up. Every launch
-    // records itself as `secondary` here -- honest, because this process does
-    // not yet know it is the first, and the pid is its own. The true primary
-    // upgrades its own line from `setup()` below, which the single-instance
-    // plugin runs only in the first instance. That keeps each line's pid and
-    // role telling the truth about the *same* process: a secondary that exits 0
-    // leaves `secondary pid=<its own>`, and the primary leaves `primary
-    // pid=<its own>`. Writing `primary` here and `secondary` in the guard
-    // callback (which runs in the primary, not the secondary) reversed both.
     breadcrumb(false);
     // First, before anything can open an X connection. GTK will not do this
     // for us and the failure without it is a silent exit(1) with no message.
@@ -716,15 +1496,6 @@ fn main() {
         // Must be registered first: the guard has to run before anything else
         // touches the lockfile or the engine.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            // Runs in the *primary* when a secondary launches. The secondary has
-            // already recorded its own `secondary` line and is exiting 0; the
-            // primary already recorded its own `primary` line in `setup()`. Do
-            // not write here: this process is the primary, and its pid is not
-            // the secondary's, so any line written here would mislabel one of
-            // them.
-            //
-            // A second launch raises the window that already exists rather than
-            // starting a rival shell.
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.unminimize();
@@ -733,33 +1504,67 @@ fn main() {
         }))
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&[CANVAS_LABEL, HUD_LABEL, CONFIRM_LABEL])
+                .with_filter(|label| !label.starts_with("computer-"))
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            // Only the first instance reaches `setup()`; a secondary is told to
-            // exit by the guard before it gets here. So this is where the
-            // primary honestly upgrades its own breadcrumb, with its own pid.
+            use praisonai_desktop_core::startup_log::{
+                load_launch_health, record_launch_attempt, save_launch_health,
+                should_enter_safe_mode,
+            };
+
             breadcrumb(true);
-            // And where the primary makes its data directory exist, so a clean
-            // machine that is merely opened -- not yet provisioned -- has the
-            // Roaming folder it was reported to be missing.
             ensure_data_dir();
+
+            // Startup Safe Mode crash-loop detection.
+            let health_path = launch_health_file();
+            let mut health = load_launch_health(&health_path);
+            record_launch_attempt(&mut health, now_unix_secs());
+            let _ = save_launch_health(&health_path, &health);
+            let safe_mode = should_enter_safe_mode(&health);
+
+            // Start the live Tokio computer-use IPC bridge server unless Safe Mode is active.
+            let (bridge_server, computer_socket, computer_token) = if safe_mode {
+                eprintln!(
+                    "[praisonai] Safe Mode active after consecutive crashes; computer bridge and overlays disabled"
+                );
+                (None, String::new(), String::new())
+            } else {
+                let endpoint = current_ipc_endpoint();
+                let socket_str = endpoint_to_string(&endpoint);
+                let token = generate_token();
+                let handler = Arc::new(DesktopBridgeHandler {
+                    app: app.handle().clone(),
+                });
+                let cfg = BridgeServerConfig::new(endpoint, token.clone());
+                match tauri::async_runtime::block_on(async { BridgeServer::start(cfg, handler) }) {
+                    Ok(handle) => (Some(handle), socket_str, token),
+                    Err(e) => {
+                        eprintln!("[praisonai] computer bridge server unavailable: {e}");
+                        (None, String::new(), String::new())
+                    }
+                }
+            };
+
             app.manage(AppState {
                 engine: Mutex::new(None),
+                adopted_port: Mutex::new(None),
                 engine_token: Mutex::new(generate_token()),
+                computer_token,
+                computer_socket,
+                bridge_server: Mutex::new(bridge_server),
+                safe_mode,
                 overlay: OverlayState::default(),
+                provision_child_pid: Mutex::new(None),
+                provision_cancelled: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
+                restarting: AtomicBool::new(false),
+                watchdog_budget: Mutex::new(RestartBudget::default()),
             });
-            // Deliberately not `?`. On Linux the tray goes through
-            // libappindicator, which is dlopen'd at first use and *panics* if
-            // neither the ayatana nor the classic library is present -- and
-            // with panic=abort that is not catchable. A missing tray would
-            // take the whole app down before a window ever existed: the
-            // package would install cleanly and then do nothing when clicked.
-            // The same applies to a Wayland compositor with no tray protocol.
-            // An app with no tray icon is a small loss; an app that will not
-            // open is a total one.
+
+            spawn_engine_watchdog(app.handle().clone());
+
             if let Err(e) = praisonai_desktop_core::tray::build(app.handle()) {
                 eprintln!("tray unavailable, continuing without it: {e}");
             }
@@ -767,7 +1572,10 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() == CONFIRM_LABEL
-                && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. })
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
+                )
             {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     state.overlay.set_confirm_pill_active(false);
@@ -777,17 +1585,11 @@ fn main() {
             if window.label() != "main" {
                 return;
             }
-            // With a menubar item present, closing the window means "put it
-            // away", not "quit" -- tearing down an engine that takes seconds to
-            // start because someone hit the red button is the wrong trade.
-            // Persist geometry as it changes, not only at exit. Saving on
-            // close and exit alone means a crash or a signal kill loses
-            // whatever size the user chose -- and neither handler runs on
-            // SIGTERM, which is how this went unverified in the first place.
-            if matches!(event, tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)) {
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            ) {
                 let app = window.app_handle().clone();
-                // Coalesced: a drag emits these continuously, and each save is
-                // a file write.
                 if !SAVE_PENDING.swap(true, Ordering::SeqCst) {
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(400));
@@ -797,10 +1599,6 @@ fn main() {
                 }
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Save before hiding. The plugin persists on a real close, and
-                // this window never has one -- so without this the geometry a
-                // user chose is only ever written if the process happens to
-                // exit cleanly, which a signal kill does not.
                 let _ = window.app_handle().save_window_state(StateFlags::all());
                 api.prevent_close();
                 let _ = window.hide();
@@ -811,6 +1609,9 @@ fn main() {
             engine_auth_token,
             restart_engine,
             provision_engine,
+            provision_preflight,
+            provision_cancel,
+            export_diagnostic_bundle,
             computer_overlay_open,
             computer_overlay_close,
             computer_overlay_status,
@@ -819,10 +1620,6 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building the PraisonAI desktop shell")
         .run(|app, event| {
-            // macOS reports a Dock-icon reopen through this native event, not
-            // the single-instance callback. The close handler hides `main`,
-            // so restore it when the user reopens the app without a visible
-            // window.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen {
                 has_visible_windows,
@@ -832,7 +1629,9 @@ fn main() {
                 if !*has_visible_windows {
                     if let Some(window) = app.get_webview_window("main") {
                         if let Err(error) = window.show() {
-                            eprintln!("[praisonai] failed to show main window on reopen: {error}");
+                            eprintln!(
+                                "[praisonai] failed to show main window on reopen: {error}"
+                            );
                         }
                         if let Err(error) = window.unminimize() {
                             eprintln!(
@@ -840,7 +1639,9 @@ fn main() {
                             );
                         }
                         if let Err(error) = window.set_focus() {
-                            eprintln!("[praisonai] failed to focus main window on reopen: {error}");
+                            eprintln!(
+                                "[praisonai] failed to focus main window on reopen: {error}"
+                            );
                         }
                     }
                 }
@@ -848,11 +1649,37 @@ fn main() {
 
             // Dropping managed state on exit is not guaranteed, so reap here
             // explicitly. Verified by `pgrep -f server.py` after quit.
-            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
                 let _ = app.save_window_state(StateFlags::all());
+                mark_clean_exit();
                 if let Some(state) = app.try_state::<AppState>() {
+                    state.shutting_down.store(true, Ordering::SeqCst);
                     let _ = overlay::close_overlay(app, &state.overlay);
-                    if let Some(mut engine) = state.engine.lock().unwrap().take() {
+                    if let Some(handle) = state
+                        .bridge_server
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        handle.shutdown();
+                    }
+                    if let Some(pid) = state
+                        .provision_child_pid
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        kill_pid(pid);
+                    }
+                    if let Some(mut engine) = state
+                        .engine
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
                         engine.shutdown();
                         if let Some(dir) = user_data_dir() {
                             remove_engine_token(&dir);

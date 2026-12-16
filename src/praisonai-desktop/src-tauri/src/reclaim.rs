@@ -125,15 +125,31 @@ pub fn write_engine_token(data_dir: &Path, token: &str) -> std::io::Result<PathB
             return Err(err);
         }
     }
-    if let Err(err) = file.write_all(trimmed.as_bytes()).and_then(|()| file.flush()) {
+    if let Err(err) = file
+        .write_all(trimmed.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
     drop(file);
     if let Err(err) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+        // On Windows, `rename` fails if the destination already exists.
+        let _ = std::fs::remove_file(&target);
+        if let Err(err2) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(if err2.kind() == std::io::ErrorKind::NotFound {
+                err
+            } else {
+                err2
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
     }
     Ok(target)
 }
@@ -205,7 +221,6 @@ pub fn adopt_engine_token(
     remove_engine_token(data_dir);
     None
 }
-
 /// FNV-1a over the raw `ps -o lstart=` line.
 ///
 /// Not a parsed timestamp. `ps` prints a locale-dependent date -- on this
@@ -497,7 +512,6 @@ mod tests {
         assert!(matches!(decision, Decision::KillAndRespawn(_)), "{decision:?}");
         assert_eq!(killed.get(), Some(me));
     }
-
     #[test]
     fn write_read_remove_engine_token_enforces_0600_on_unix() {
         let d = tmp("token-io");
@@ -512,6 +526,10 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "engine.token must be 0600, got {mode:o}");
         }
+
+        // Overwrite atomically.
+        write_engine_token(&d, "tok-rotated-456").expect("overwrite token");
+        assert_eq!(read_engine_token(&d).as_deref(), Some("tok-rotated-456"));
 
         remove_engine_token(&d);
         assert!(!path.exists());

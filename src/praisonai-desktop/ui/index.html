@@ -175,7 +175,7 @@ body{margin:0;background:var(--ground);color:var(--ink);font:.906rem/1.6 ui-sans
 .setup li.failed .dot{background:var(--bad)}
 .setup .dt{margin-left:auto;font-size:.68rem;opacity:.8;text-align:right;
   max-width:12rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.setup .row{display:flex;justify-content:center}
+.setup .row{display:flex;justify-content:center;gap:.5rem}
 .setup .why{margin:1rem 0 0;font-size:.74rem;color:var(--soft);line-height:1.5}
 .setup .why.bad{color:var(--bad)}
 @keyframes pulse{50%{opacity:.35}}
@@ -1897,7 +1897,44 @@ function gate(){
   };
 }
 
+let engineStatusListening=false;
+function setReconnectBanner(visible, message){
+  let b=document.getElementById('reconnectbar');
+  if(!visible){ if(b) b.remove(); return; }
+  if(!b){
+    b=document.createElement('div');
+    b.id='reconnectbar';
+    b.className='updbar';
+    b.setAttribute('role','status');
+    b.setAttribute('aria-live','polite');
+    b.appendChild(document.createElement('span'));
+    const form=document.getElementById('f');
+    if(form&&form.parentElement) form.parentElement.insertBefore(b, form);
+  }
+  b.querySelector('span').textContent=message||'Reconnecting to engine\u2026';
+}
+function listenEngineStatus(){
+  if(engineStatusListening) return;
+  const ev=window.__TAURI__&&window.__TAURI__.event;
+  if(!ev||typeof ev.listen!=='function') return;
+  engineStatusListening=true;
+  ev.listen('engine-status-changed',e=>{
+    const st=(e&&e.payload)||{};
+    if(st.state==='reconnecting'){
+      status.textContent='reconnecting\u2026'; status.className='s-boot';
+      setReconnectBanner(true, st.detail||'Reconnecting to engine\u2026');
+    }else if(st.state==='ready'){
+      if(st.port) PORT=st.port;
+      if(st.token) ENGINE_TOKEN=st.token;
+      status.textContent=PORT?`engine :${PORT}`:'engine ready';
+      status.className='s-ready';
+      setReconnectBanner(false);
+    }
+  }).catch(()=>{ engineStatusListening=false; });
+}
+
 async function boot(){
+listenEngineStatus();
 try{ globalThis.__PRAISONAI_DESKTOP_VERSION__=await window.__TAURI__.app.getVersion(); }catch{}
 let st=engineBootPromise ? await engineBootPromise.catch(()=>null) : null;
 engineBootPromise=null;
@@ -1914,6 +1951,7 @@ engineBlocked=st.state!=='ready';
 if(engineBlocked) showView('chat',{persist:false});
 if(st.state==='ready'){
   PORT=st.port; if(st.token) ENGINE_TOKEN=st.token; status.textContent=`engine :${PORT}`; status.className='s-ready';
+  setReconnectBanner(false);
   box.disabled=send.disabled=false; box.focus(); refreshChats(); refreshModelName();
   // The training view may have been restored before the engine had a port, in
   // which case its first refresh returned empty. Ask again now there is one,
@@ -1974,7 +2012,21 @@ function failWithSetup(st){
   copy.onclick=()=>{ navigator.clipboard.writeText(
     [st.reason,st.detail,st.tail].filter(Boolean).join('\n\n'));
     copy.textContent='Copied'; setTimeout(()=>copy.textContent='Copy details',1200); };
-  row.append(setup,copy);
+  const diag=document.createElement('button');
+  diag.type='button'; diag.className='ghost'; diag.textContent='Export Diagnostics';
+  diag.onclick=async()=>{
+    diag.disabled=true; diag.textContent='Exporting\u2026';
+    try{
+      const exported=await invoke('export_diagnostic_bundle');
+      diag.textContent=exported?'Exported':'Export Diagnostics';
+    }catch{
+      diag.textContent='Export failed';
+    }finally{
+      diag.disabled=false;
+      setTimeout(()=>{ diag.textContent='Export Diagnostics'; },2000);
+    }
+  };
+  row.append(setup,copy,diag);
   const err=d.querySelector('.err');
   if(err) err.appendChild(row);
 }
@@ -2003,7 +2055,8 @@ function firstRun(st){
     +'<h2>One-time setup</h2>'
     +'<p class="lede"></p>'
     +'<ol class="steps"></ol>'
-    +'<div class="row"><button type="button" class="go">Set up PraisonAI</button></div>'
+    +'<div class="row"><button type="button" class="go">Set up PraisonAI</button>'
+    +'<button type="button" class="ghost cancel is-hidden">Cancel</button></div>'
     +'<p class="why"></p>';
   w.querySelector('.lede').textContent=
     'PraisonAI needs a Python environment to run its engine. This downloads it '
@@ -2019,6 +2072,7 @@ function firstRun(st){
     list.appendChild(li); rows[s.id]=li;
   }
   const go=w.querySelector('.go');
+  const cancelBtn=w.querySelector('.cancel');
   turns.appendChild(w); syncEmpty();
 
   const mark=(id,state,detail)=>{
@@ -2027,14 +2081,22 @@ function firstRun(st){
     li.querySelector('.dt').textContent=detail||'';
   };
 
+  cancelBtn.onclick=async()=>{
+    cancelBtn.disabled=true;
+    try{ await invoke('provision_cancel'); }catch{}
+  };
+
   go.onclick=async()=>{
     go.disabled=true; go.textContent='Setting up\u2026';
+    cancelBtn.classList.remove('is-hidden'); cancelBtn.disabled=false;
     w.querySelector('.why').textContent='';
     let un=null;
     try{
       un=await window.__TAURI__.event.listen('provision',e=>{
-        const {id,state,detail}=e.payload||{};
-        mark(id,state,detail);
+        const {id,state,detail,pct}=e.payload||{};
+        const pctText=typeof pct==='number'&&Number.isFinite(pct)?`${Math.round(pct)}%`:'';
+        const info=pctText&&detail?`${pctText} \u00b7 ${detail}`:(pctText||detail||'');
+        mark(id,state,info);
       });
       await invoke('provision_engine');
       // The engine is spawned by engine_status, so the shortest correct path
@@ -2047,7 +2109,10 @@ function firstRun(st){
       const why=w.querySelector('.why');
       why.textContent=String(err&&err.message||err);
       why.className='why bad';
-    }finally{ if(un) un(); }
+    }finally{
+      cancelBtn.classList.add('is-hidden'); cancelBtn.disabled=false;
+      if(un) un();
+    }
   };
 }
 
