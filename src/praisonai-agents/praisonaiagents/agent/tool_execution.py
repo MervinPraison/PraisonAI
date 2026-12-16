@@ -4151,13 +4151,12 @@ class ToolExecutionMixin:
                 
                 method_name = _class_tool_method(func)
                 if method_name:
-                    from ..tools.injected import get_current_state, inject_into_plain_callable
+                    from ..tools.injected import inject_into_plain_callable
 
                     bind_target = getattr(func(), method_name)
                     run_params = _class_tool_arguments(bind_target, arguments)
-                    casted_params = self._cast_arguments(bind_target, run_params)
-                    keyed_params = _with_tool_idempotency_key(bind_target, casted_params, get_current_state())
-                    bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
+                    casted_params = self._cast_arguments(bind_target, run_params, bind_idempotency_key=True)
+                    bind_arguments = inject_into_plain_callable(bind_target, casted_params)
                     return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function

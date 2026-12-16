@@ -14,7 +14,7 @@ import os
 import asyncio
 import contextvars
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -2350,8 +2350,6 @@ Write the complete compiled report:"""
                 else:
                     call_target = func
                 call_arguments = _class_tool_arguments(call_target, arguments) if method_name else arguments
-                if hasattr(self, "_cast_arguments"):  # sync-path parity
-                    call_arguments = self._cast_arguments(call_target, call_arguments)
 
                 # Establish the injection context (Injected[T] params, including
                 # the cooperative cancel_event) around dispatch so the async path
@@ -2367,7 +2365,16 @@ Write the complete compiled report:"""
                     except Exception:
                         _inject_state = None
                 sig_target = func._signature_target() if isinstance(func, BaseTool) else call_target
-                call_arguments = _with_tool_idempotency_key(sig_target, call_arguments, _inject_state)
+                if hasattr(self, "_cast_arguments"):
+                    injection = (
+                        with_injection_context(_inject_state) if _inject_state is not None else nullcontext()
+                    )
+                    with injection:
+                        call_arguments = self._cast_arguments(
+                            sig_target, call_arguments, bind_idempotency_key=True,
+                        )
+                else:
+                    call_arguments = _with_tool_idempotency_key(sig_target, call_arguments, _inject_state)
                 if not isinstance(func, BaseTool):
                     from ..tools.injected import inject_into_plain_callable
                     call_arguments = inject_into_plain_callable(call_target, call_arguments, _inject_state)

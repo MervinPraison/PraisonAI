@@ -9,6 +9,7 @@ structured timeout error dict.
 """
 
 import asyncio
+from uuid import UUID
 
 import pytest
 
@@ -49,7 +50,7 @@ async def test_async_middleware_retry_reuses_dispatch_key(monkeypatch, tmp_path)
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     keys = []
 
-    async def lookup(idempotency_key: str = "") -> str:
+    async def lookup(idempotency_key: UUID | None = None) -> str:
         """Record the key given to this lookup."""
         keys.append(idempotency_key)
         return "retry" if len(keys) == 1 else "done"
@@ -67,7 +68,8 @@ async def test_async_middleware_retry_reuses_dispatch_key(monkeypatch, tmp_path)
     )
     assert await agent.execute_tool_async("lookup", {}, tool_call_id="call-1") == "done"
     first_key, retry_key = keys
-    assert first_key and retry_key == first_key
+    assert isinstance(first_key, UUID)
+    assert retry_key == first_key
 
     await agent.execute_tool_async("lookup", {}, tool_call_id="call-1")
     assert len(keys) == 3
