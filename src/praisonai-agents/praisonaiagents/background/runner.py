@@ -157,6 +157,8 @@ class BackgroundRunner:
         )
         
         with self._tasks_lock:
+            if task.id in self._tasks:
+                raise RuntimeError(f"Duplicate background task ID: {task.id}")
             self._tasks[task.id] = task
         
         # Create the execution coroutine
@@ -366,7 +368,8 @@ class BackgroundRunner:
         After the timeout (in seconds), unfinished tasks are included with
         their current status. A timeout or cancellation of the waiter leaves
         the submitted tasks running. Failures and cancellations are reported
-        in the snapshots.
+        in the snapshots. Results are the original Python objects, as with
+        an individual task wait.
         """
         tasks = self._select_tasks(task_ids)
         futures = [
@@ -379,7 +382,7 @@ class BackgroundRunner:
             if any(future.get_loop() is not loop for future in futures):
                 raise ValueError("Pending tasks must belong to the current event loop")
             await asyncio.wait(futures, timeout=timeout)
-        return [task.to_dict() for task in tasks]
+        return [task.snapshot() for task in tasks]
 
     def list_tasks(
         self,
@@ -393,7 +396,9 @@ class BackgroundRunner:
         Args:
             status: Optional status to filter by
             task_ids: Optional IDs in output order. Duplicates are removed
-                and an unknown ID raises KeyError.
+                and an unknown ID raises KeyError. Selected batches retain
+                raw results like wait_tasks. Omitting IDs keeps the original
+                text representation.
             
         Returns:
             List of task dictionaries
@@ -403,6 +408,8 @@ class BackgroundRunner:
         if status:
             tasks = [t for t in tasks if t.status == status]
         
+        if task_ids is not None:
+            return [task.snapshot() for task in tasks]
         return [t.to_dict() for t in tasks]
     
     async def start_cleanup_loop(self):

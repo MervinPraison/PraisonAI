@@ -30,7 +30,7 @@ class BackgroundTask:
     Tracks the status, progress, and result of a task running
     in the background.
     """
-    id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
     name: str = ""
     status: TaskStatus = TaskStatus.PENDING
     progress: float = 0.0  # 0.0 to 1.0
@@ -157,12 +157,18 @@ class BackgroundTask:
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
+        data = self.snapshot()
+        data["result"] = str(self.result) if self.result else None
+        return data
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Copy task status and metadata, retaining the original result by reference."""
         return {
             "id": self.id,
             "name": self.name,
             "status": self.status.value,
             "progress": self.progress,
-            "result": str(self.result) if self.result else None,
+            "result": self.result,
             "error": self.error,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,

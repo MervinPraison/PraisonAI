@@ -79,7 +79,8 @@ async def main():
     # Final results
     print("\n--- Results ---")
     for snapshot in snapshots:
-        print(f"  {snapshot['status']}: {snapshot['result'] or snapshot['error']}")
+        value = snapshot["error"] if snapshot["error"] is not None else snapshot["result"]
+        print(f"  {snapshot['status']}: {value}")
     
     # Cleanup
     runner.clear_completed()

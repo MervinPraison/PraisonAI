@@ -466,6 +466,48 @@ class TestBackgroundRunner:
         assert "last_message" not in snapshots[0]["metadata"]
 
     @pytest.mark.asyncio
+    async def test_batch_distinguishes_tasks_with_same_uuid_prefix(self, runner, monkeypatch):
+        import uuid
+
+        first_id = uuid.UUID("12345678-0000-4000-8000-000000000001")
+        second_id = uuid.UUID("12345678-0000-4000-8000-000000000002")
+        ids = iter([first_id, second_id, first_id])
+        monkeypatch.setattr(uuid, "uuid4", lambda: next(ids))
+
+        async def echo(value):
+            return value
+
+        first = await runner.submit(echo, args=("first",))
+        second = await runner.submit(echo, args=("second",))
+        with pytest.raises(RuntimeError, match="Duplicate background task ID"):
+            await runner.submit(echo, args=("duplicate",))
+        snapshots = await runner.wait_tasks([first.id, second.id])
+        assert [s["result"] for s in snapshots] == ["first", "second"]
+        assert runner.get_task(first.id) is first
+
+    @pytest.mark.asyncio
+    async def test_batch_does_not_render_results(self, runner):
+        class Opaque:
+            def __bool__(self):
+                raise ValueError("no truth value")
+
+            def __str__(self):
+                raise ValueError("no text representation")
+
+        async def echo(value):
+            return value
+
+        value = Opaque()
+        tasks = [await runner.submit(echo, args=(item,)) for item in (value, 0, False)]
+        ids = [task.id for task in tasks]
+        snapshots = await runner.wait_tasks(ids)
+        for batch in (snapshots, runner.list_tasks(task_ids=ids)):
+            assert [s["status"] for s in batch] == ["completed"] * 3
+            assert batch[0]["result"] is value
+            assert type(batch[1]["result"]) is int and batch[1]["result"] == 0
+            assert batch[2]["result"] is False
+
+    @pytest.mark.asyncio
     async def test_wait_tasks_rejects_pending_task_from_another_loop(self, runner):
         release = asyncio.Event()
 
