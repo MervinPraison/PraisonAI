@@ -243,6 +243,20 @@ async def test_offer_sheds_droppable_frame_instead_of_rejecting():
         await conn.close()
 
 
+@pytest.mark.asyncio
+async def test_offer_rejects_droppable_frame_too_large_for_the_ceiling():
+    """A delta that can never fit is rejected, not shed forever."""
+    ws = _StallingWS()
+    conn = _ClientConn(ws, "c1", max_buffered_bytes=10, max_queued_frames=0)
+    conn.start()
+    try:
+        assert conn.offer({"text": "x" * 100}, droppable=True) is False
+        assert conn.shed_frames == 0
+    finally:
+        ws.release()
+        await conn.close()
+
+
 def test_only_sequenced_live_deltas_are_droppable():
     from praisonaiagents.gateway import EventType
     from praisonai_bot.gateway.server import _is_droppable

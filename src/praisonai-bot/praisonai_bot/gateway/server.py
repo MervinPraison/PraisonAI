@@ -542,10 +542,13 @@ class _ClientConn:
         A ``droppable`` frame (a live delta) that would exceed a ceiling is
         shed instead: it is counted in ``shed_frames`` and ``True`` is
         returned so the client stays connected. Its sequence number is never
-        delivered, so the client's gap detection triggers a resync.
+        delivered, so the client's gap detection triggers a resync. A frame
+        too large for the byte ceiling on its own is never shed: it could
+        never be delivered, so it is rejected like a reliable frame.
         """
         size = self._frame_size(data)
-        if droppable and not self._closed and not self._admits(size):
+        oversized = self.max_buffered_bytes > 0 and size > self.max_buffered_bytes
+        if droppable and not oversized and not self._closed and not self._admits(size):
             self.shed_frames += 1
             logger.debug(
                 "Shed droppable frame for slow client %s (total shed=%d)",
