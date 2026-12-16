@@ -507,32 +507,86 @@ class TestBackgroundRunner:
         task.update_progress(1, "done")
         assert "last_message" not in snapshots[0]["metadata"]
 
+    @pytest.mark.parametrize("auto_cleanup", [False, True])
     @pytest.mark.asyncio
-    async def test_short_ids_keep_their_format_and_never_reuse_after_cleanup(self, monkeypatch):
+    async def test_cleared_short_ids_still_return_siblings(self, monkeypatch, auto_cleanup):
         monkeypatch.setattr("praisonaiagents.background.runner._new_task_id", lambda: "fffffffe")
-        runner = BackgroundRunner()
+        runner = BackgroundRunner(BackgroundConfig(auto_cleanup=auto_cleanup, cleanup_delay=0))
+        release = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+        original_clear = runner.clear_completed
+
+        def clear_and_notify():
+            original_clear()
+            cleanup_finished.set()
+
+        monkeypatch.setattr(runner, "clear_completed", clear_and_notify)
 
         async def echo(value):
             return value
 
-        first = await runner.submit(echo, args=("first",))
-        assert await first.wait() == "first"
+        first = await runner.submit(echo, args=("original",), name="original task")
+        assert await first.wait() == "original"
+        first.update_progress(1.0, "original metadata")
         assert first.id == "fffffffe"
-        runner.clear_completed()
-        assert runner.get_task(first.id) is None
 
-        next_task = await runner.submit(echo, args=("second",))
-        wrapped = await runner.submit(echo, args=("third",))
-        assert [next_task.id, wrapped.id] == ["ffffffff", "00000000"]
-        ids = [first.id, next_task.id, wrapped.id]
-        with pytest.raises(KeyError, match=first.id):
-            await runner.wait_tasks(ids)
-        with pytest.raises(KeyError, match=first.id):
-            runner.list_tasks(task_ids=ids)
+        pending = await runner.submit(release.wait)
+        third = await runner.submit(echo, args=(0,))
+        assert [pending.id, third.id] == ["ffffffff", "00000000"]
+        try:
+            if auto_cleanup:
+                await runner.start_cleanup_loop()
+                await asyncio.wait_for(cleanup_finished.wait(), timeout=1)
+            else:
+                runner.clear_completed()
+            assert runner.get_task(first.id) is None
 
-        snapshots = await runner.wait_tasks(ids[1:])
-        assert [item["result"] for item in snapshots] == ["second", "third"]
-        assert [item["status"] for item in snapshots] == ["completed", "completed"]
+            # Cleanup may remove the third task too. A still-running sibling
+            # always retains its ordinary status, metadata and position.
+            partial = await runner.wait_tasks([first.id, pending.id, first.id], timeout=0)
+            cleared, sibling = partial
+            assert cleared == {
+                "id": first.id,
+                "name": "",
+                "status": "cleared",
+                "progress": None,
+                "result": None,
+                "error": None,
+                "created_at": None,
+                "started_at": None,
+                "completed_at": None,
+                "duration_seconds": None,
+                "metadata": {},
+            }
+            assert cleared.keys() == sibling.keys()
+            assert sibling["id"] == pending.id
+            assert sibling["status"] == "running"
+            listed_cleared, listed_sibling = runner.list_tasks(task_ids=[first.id, pending.id])
+            assert listed_cleared == cleared
+            assert listed_sibling["id"] == sibling["id"]
+            assert listed_sibling["status"] == sibling["status"]
+            running = runner.list_tasks(TaskStatus.RUNNING, task_ids=[first.id, pending.id])
+            assert [item["id"] for item in running] == [pending.id]
+            assert all(item["id"] != first.id for item in runner.list_tasks())
+
+            # Near numeric wrap, distinguish unissued IDs from cleared ones,
+            # and reject noncanonical spellings of a known ID.
+            for unknown in ("00000001", "FFFFFFFE", "+0000000"):
+                with pytest.raises(KeyError) as wait_error:
+                    await runner.wait_tasks([first.id, pending.id, unknown])
+                assert wait_error.value.args == (unknown,)
+                with pytest.raises(KeyError) as list_error:
+                    runner.list_tasks(task_ids=[unknown, first.id, pending.id])
+                assert list_error.value.args == (unknown,)
+            assert not pending.is_completed
+            release.set()
+            snapshot = await runner.wait_tasks([pending.id, first.id])
+            assert snapshot[0]["status"] == "completed"
+            assert snapshot[0]["result"] is True
+            assert snapshot[1] == cleared
+        finally:
+            release.set()
+            await runner.stop()
 
     @pytest.mark.asyncio
     async def test_short_id_exhaustion_does_not_wrap_back_to_first_id(self, monkeypatch):

@@ -373,10 +373,49 @@ class BackgroundRunner:
             for task_id in completed_ids:
                 del self._tasks[task_id]
     
-    def _select_tasks(self, task_ids: Iterable[str]) -> List[BackgroundTask]:
+    def _select_tasks(self, task_ids: Iterable[str]) -> Dict[str, Optional[BackgroundTask]]:
         ids = dict.fromkeys(task_ids)
         with self._tasks_lock:
-            return [self._tasks[task_id] for task_id in ids]
+            selected = {}
+            for task_id in ids:
+                task = self._tasks.get(task_id)
+                if task is None and not self._was_task_id_issued(task_id):
+                    raise KeyError(task_id)
+                selected[task_id] = task
+            return selected
+
+    def _was_task_id_issued(self, task_id: str) -> bool:
+        # Call under _tasks_lock. Undo the seeded wrap to test the issued range.
+        if (not isinstance(task_id, str) or len(task_id) != 8
+                or any(char not in "0123456789abcdef" for char in task_id)):
+            return False
+        offset = (int(task_id, 16) - self._task_id_seed) % _TASK_ID_SPACE
+        return offset < self._issued_task_ids
+
+    @staticmethod
+    def _batch_snapshots(
+        tasks: Dict[str, Optional[BackgroundTask]], status: Optional[TaskStatus] = None
+    ) -> List[Dict[str, Any]]:
+        snapshots = []
+        for task_id, task in tasks.items():
+            if task is not None:
+                if status is None or task.status == status:
+                    snapshots.append(task.snapshot())
+            elif status is None:
+                snapshots.append({
+                    "id": task_id,
+                    "name": "",
+                    "status": "cleared",
+                    "progress": None,
+                    "result": None,
+                    "error": None,
+                    "created_at": None,
+                    "started_at": None,
+                    "completed_at": None,
+                    "duration_seconds": None,
+                    "metadata": {},
+                })
+        return snapshots
 
     async def wait_tasks(
         self, task_ids: Iterable[str], timeout: Optional[float] = None
@@ -385,7 +424,9 @@ class BackgroundRunner:
 
         Pending tasks must belong to the current event loop, otherwise this
         raises ValueError. IDs are processed in input order, with duplicates
-        removed. An unknown or cleared ID raises KeyError before waiting.
+        removed. An unknown ID raises KeyError before waiting. A previously
+        issued ID that has been cleared returns a batch-only "cleared" snapshot
+        without task data, while its siblings are still returned.
 
         After the timeout (in seconds), unfinished tasks are included with
         their current status. A timeout or cancellation of the waiter leaves
@@ -396,15 +437,15 @@ class BackgroundRunner:
         tasks = self._select_tasks(task_ids)
         futures = [
             task._future
-            for task in tasks
-            if task._future is not None and not task._future.done()
+            for task in tasks.values()
+            if task is not None and task._future is not None and not task._future.done()
         ]
         if futures:
             loop = asyncio.get_running_loop()
             if any(future.get_loop() is not loop for future in futures):
                 raise ValueError("Pending tasks must belong to the current event loop")
             await asyncio.wait(futures, timeout=timeout)
-        return [task.snapshot() for task in tasks]
+        return self._batch_snapshots(tasks)
 
     def list_tasks(
         self,
@@ -418,20 +459,19 @@ class BackgroundRunner:
         Args:
             status: Optional status to filter by
             task_ids: Optional IDs in output order. Duplicates are removed
-                and an unknown or cleared ID raises KeyError. Selected batches retain
-                raw results like wait_tasks. Omitting IDs keeps the original
+                and an unknown ID raises KeyError. Selected batches retain
+                raw results and represent cleared IDs like wait_tasks. A status
+                filter skips cleared IDs. Omitting IDs keeps the original
                 text representation.
             
         Returns:
             List of task dictionaries
         """
-        tasks = self.tasks if task_ids is None else self._select_tasks(task_ids)
-        
+        if task_ids is not None:
+            return self._batch_snapshots(self._select_tasks(task_ids), status)
+        tasks = self.tasks
         if status:
             tasks = [t for t in tasks if t.status == status]
-        
-        if task_ids is not None:
-            return [task.snapshot() for task in tasks]
         return [t.to_dict() for t in tasks]
     
     async def start_cleanup_loop(self):
