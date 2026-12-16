@@ -52,7 +52,7 @@ def test_a_written_file_can_be_read_back():
         return await sandbox.run_command("cat data.txt")
 
     result = _run(_with_sandbox(check))
-    assert result.exit_code == 0, "the file was written outside the container"
+    assert result.exit_code == 0, f"the file was written outside the container: {result.stderr!r}"
     assert (result.stdout or "").strip() == "persisted"
 
 
@@ -66,7 +66,7 @@ def test_a_file_survives_between_commands():
         return await sandbox.run_command("cat p.txt", shell=True)
 
     result = _run(_with_sandbox(check))
-    assert (result.stdout or "").strip() == "between"
+    assert (result.stdout or "").strip() == "between", result.stderr
 
 
 @needs_docker
@@ -102,7 +102,7 @@ def test_execute_shares_storage_with_write_file():
         return wrote, read_back
 
     wrote, read_back = _run(_with_sandbox(check))
-    assert wrote.exit_code == 0, "execute() could not read the written file"
+    assert wrote.exit_code == 0, f"execute() could not read the written file: {wrote.stderr!r}"
     assert (read_back.stdout or "").strip() == "seen", "execute() output did not persist"
 
 
@@ -137,7 +137,7 @@ def test_both_spellings_of_a_sandbox_path_mean_the_same_file():
         return found, bare, prefixed, listed
 
     found, bare, prefixed, listed = _run(_with_sandbox(check))
-    assert found.exit_code == 0, "a file written through the container path was not there"
+    assert found.exit_code == 0, f"a file written through the container path was not there: {found.stderr!r}"
     assert bare == prefixed, "the two spellings disagree about the same file"
     assert sorted(listed) == ["/out.txt", "/report.txt"]
 
