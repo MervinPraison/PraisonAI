@@ -150,26 +150,42 @@ async def test_real_chrome_observes_interactive_document(chrome_port, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_real_chrome_does_not_act_after_the_model_observed_a_replaced_page(chrome_port, monkeypatch):
+@pytest.mark.parametrize("timing", ["observation", "decision"])
+async def test_real_chrome_does_not_act_on_an_unrelated_navigation(chrome_port, monkeypatch, timing):
     browser = CDPBrowserAgent(port=chrome_port, record_session=False, max_steps=1)
     server = await asyncio.start_server(serve_page, "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     execute = AsyncMock(wraps=browser._execute_action)
     monkeypatch.setattr(browser, "_execute_action", execute)
+    get_page_state = browser._get_page_state
 
     async def wait_for_replacement():
         while (await browser._main_frame())["url"] != base + "/replacement":
             await asyncio.sleep(0.01)
 
-    async def decide(observation, **_):
-        assert observation["url"] == base + "/ready"
+    async def navigate_independently():
         await browser._send("Page.navigate", {"url": base + "/replacement"})
         await asyncio.wait_for(wait_for_replacement(), 2)
+
+    async def observe():
+        monkeypatch.setattr(browser, "_get_page_state", get_page_state)
+        await navigate_independently()
+        return await get_page_state()
+
+    async def decide(observation, **_):
+        if timing == "decision":
+            assert observation["url"] == base + "/ready"
+            await navigate_independently()
         return {"action": "click", "selector": "#ack"}
 
-    monkeypatch.setattr(agent.BrowserAgent, "aprocess_observation", AsyncMock(side_effect=decide))
+    decision = AsyncMock(side_effect=decide)
+    monkeypatch.setattr(agent.BrowserAgent, "aprocess_observation", decision)
+    if timing == "observation":
+        monkeypatch.setattr(browser, "_get_page_state", observe)
     async with server:
-        with pytest.raises(RuntimeError, match="before the first action"):
+        with pytest.raises(RuntimeError, match="during startup|before the first action"):
             await browser.run("Click OK", base + "/ready")
 
+    if timing == "observation":
+        decision.assert_not_awaited()
     execute.assert_not_awaited()

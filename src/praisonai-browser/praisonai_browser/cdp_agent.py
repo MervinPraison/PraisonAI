@@ -13,6 +13,7 @@ Usage:
 import asyncio
 import json
 import logging
+from collections import deque
 from typing import Dict, Any, Optional, List
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -153,6 +154,7 @@ class CDPBrowserAgent:
         self.video_fps = video_fps
         self.verify_actions = verify_actions
         self.ws = None
+        self._startup_navigation_events = None
         self._message_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
         self._session_manager = None
@@ -239,11 +241,13 @@ class CDPBrowserAgent:
         if frame["url"] + frame.get("urlFragment", "") != expected_url:
             raise RuntimeError("Chrome page changed before navigation")
 
+        self._startup_navigation_events = deque(maxlen=32)
         navigation = await self._send("Page.navigate", {"url": url})
         if navigation.get("errorText") or navigation.get("isDownload"):
             raise RuntimeError(f"Chrome navigation failed: {navigation.get('errorText') or 'download'}")
 
         self._initial_frame_id = navigation["frameId"]
+        self._requested_loader = navigation.get("loaderId") or frame["loaderId"]
         return await self._wait_for_document(
             self._initial_frame_id, url, frame["loaderId"] if navigation.get("loaderId") else None,
         )
@@ -253,8 +257,9 @@ class CDPBrowserAgent:
             frame = await self._main_frame()
             if frame["id"] != frame_id or frame.get("unreachableUrl"):
                 raise RuntimeError("Chrome navigation did not reach the requested page")
-            # A client-side redirect can replace the requested loader before it is ready.
             if frame["loaderId"] != previous_loader:
+                if not self._is_startup_loader(frame_id, frame["loaderId"]):
+                    raise RuntimeError("Chrome page changed during startup")
                 final_url = frame["url"] + frame.get("urlFragment", "")
                 if final_url != url and not final_url.startswith(("https://", "http://")):
                     raise RuntimeError("Chrome redirected to a non-web destination")
@@ -270,6 +275,31 @@ class CDPBrowserAgent:
                         self._initial_loader = frame["loaderId"]
                         return final_url
             await asyncio.sleep(0.05)
+
+    def _is_startup_loader(self, frame_id: str, loader_id: str) -> bool:
+        """Accept replacement loaders linked to the requested page by renderer redirects."""
+        if loader_id == self._requested_loader:
+            return True
+        approved = {self._requested_loader}
+        active_loader = None
+        redirect_url = None
+        for method, params in self._startup_navigation_events or ():
+            if method == "Page.frameNavigated":
+                frame = params["frame"]
+                if frame["id"] == frame_id:
+                    active_loader = frame["loaderId"]
+                    redirect_url = None
+            elif params.get("frameId") == frame_id:
+                if method == "Page.frameRequestedNavigation":
+                    redirect_url = None
+                    if (active_loader in approved and params.get("disposition") == "currentTab"
+                            and params.get("reason") in ("scriptInitiated", "metaTagRefresh", "httpHeaderRefresh")):
+                        redirect_url = params.get("url")
+                else:
+                    if redirect_url and redirect_url == params.get("url") and params.get("loaderId"):
+                        approved.add(params["loaderId"])
+                    redirect_url = None
+        return loader_id in approved
 
     async def _main_frame(self) -> Dict:
         return (await self._send("Page.getFrameTree"))["frameTree"]["frame"]
@@ -301,6 +331,11 @@ class CDPBrowserAgent:
         # Wait for response with matching ID
         while True:
             response = json.loads(await self.ws.recv())
+            event = response.get("method")
+            if self._startup_navigation_events is not None and event in (
+                "Page.frameNavigated", "Page.frameRequestedNavigation", "Page.frameStartedNavigating",
+            ):
+                self._startup_navigation_events.append((event, response["params"]))
             if response.get("id") == msg_id:
                 if "error" in response:
                     raise RuntimeError(f"CDP error: {response['error']}")
@@ -1240,6 +1275,7 @@ Respond in this exact JSON format:
                 
                 if step == 0:
                     await self._require_initial_document(initial_url, before="observation")
+                    self._startup_navigation_events = None
 
                 # Build observation with action history and overlay info
                 observation = {
@@ -1513,6 +1549,7 @@ Respond in this exact JSON format:
             raise
             
         finally:
+            self._startup_navigation_events = None
             # Stop video recording if active
             video_path = await self._stop_screencast()
             if video_path:
