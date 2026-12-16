@@ -466,6 +466,52 @@ class TestBackgroundRunner:
         assert "last_message" not in snapshots[0]["metadata"]
 
     @pytest.mark.asyncio
+    async def test_batch_cancelled_before_start(self, runner):
+        async def work():
+            pytest.fail("cancelled task ran")
+
+        task = await runner.submit(work)
+        with pytest.raises(asyncio.TimeoutError):
+            await task.wait(timeout=0)
+        assert runner.list_tasks(task_ids=[task.id])[0]["status"] == "cancelled"
+        assert (await runner.wait_tasks([task.id]))[0]["status"] == "cancelled"
+        runner.clear_completed()
+        assert runner.get_task(task.id) is None
+
+    @pytest.mark.asyncio
+    async def test_batch_retry_after_cleanup(self, runner):
+        release = asyncio.Event()
+        first = await runner.submit(asyncio.sleep, args=(0,))
+        other = await runner.submit(release.wait)
+        ids = [first.id, other.id]
+        await first.wait()
+        assert (await runner.wait_tasks(ids, timeout=0))[1]["status"] == "running"
+        runner.clear_completed()
+        release.set()
+        selected = runner.list_tasks(task_ids=ids)
+        assert [s["status"] for s in selected] == ["cleared", "running"]
+        assert [s["id"] for s in runner.list_tasks(TaskStatus.RUNNING, task_ids=ids)] == [other.id]
+        results = await runner.wait_tasks(ids)
+        assert [s["id"] for s in results] == ids
+        assert results[0]["status"] == "cleared" and results[0]["result"] is None
+        assert results[1]["result"] is True
+
+    @pytest.mark.asyncio
+    async def test_batch_never_reuses_cleared_id(self, runner, monkeypatch):
+        from types import SimpleNamespace
+        from uuid import UUID
+
+        ids = iter(UUID(hex=value + "0" * 24) for value in ("12345678", "12345678", "abcdef12"))
+        monkeypatch.setattr("praisonaiagents.background.task.uuid", SimpleNamespace(uuid4=lambda: next(ids)))
+        first = await runner.submit(asyncio.sleep, args=(0,))
+        await first.wait()
+        runner.clear_completed()
+        second = await runner.submit(asyncio.sleep, args=(0, "new"))
+        await second.wait()
+        assert second.id == "abcdef12"
+        assert runner.list_tasks(task_ids=[first.id])[0]["status"] == "cleared"
+
+    @pytest.mark.asyncio
     async def test_batch_retries_short_id_collisions(self, runner, monkeypatch):
         from types import SimpleNamespace
         from uuid import UUID
