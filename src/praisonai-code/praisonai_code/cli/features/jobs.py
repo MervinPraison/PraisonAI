@@ -253,6 +253,8 @@ class JobsHandler:
     
     def _wait_for_completion(self, job_id: str, poll_interval: int = 5, output_json: bool = False) -> dict:
         """Wait for a job to complete."""
+        from httpx import HTTPStatusError
+
         client = self._get_client()
         
         if not output_json:
@@ -286,7 +288,7 @@ class JobsHandler:
                         else:
                             return result
                 
-                # Honor Retry-After header if present
+                # Honor the server's polling hint if present.
                 retry_after = result.get("retry_after") or poll_interval
                 time.sleep(retry_after)
                 
@@ -295,6 +297,9 @@ class JobsHandler:
                     self._print_info("\nInterrupted. Job continues running in background.")
                 return result
             except Exception as e:
+                if isinstance(e, HTTPStatusError) and e.response.status_code == 404:
+                    # A deleted or expired job cannot become available again.
+                    raise
                 if not output_json:
                     self._print_error(f"Error polling status: {e}")
                 time.sleep(poll_interval)
