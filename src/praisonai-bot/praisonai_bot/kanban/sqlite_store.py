@@ -711,22 +711,29 @@ class SQLiteKanbanStore:
             candidates = [(row['id'], row['status']) for row in cursor.fetchall()]
 
             for task_id, _old_status in candidates:
-                parent_check = conn.execute(self._UNFINISHED_PARENTS, (task_id,))
+                # Consume the entire result so a blocked task cannot pin the
+                # read snapshot for the next candidate. Avoid taking a write
+                # lock when every candidate is still blocked.
+                parent_check = conn.execute(
+                    f"SELECT EXISTS ({self._UNFINISHED_PARENTS})", (task_id,)
+                )
 
-                if parent_check.fetchone() is None:
-                    # Guard against a concurrent transition: only promote if the
-                    # task is *still* waiting. This prevents overwriting a newer
-                    # status (e.g. archived/moved) set since the candidate scan.
+                if not parent_check.fetchone()[0]:
+                    # Recheck both status and dependencies in the write itself.
                     from datetime import timezone
                     cursor_update = conn.execute(
-                        """
+                        f"""
                         UPDATE tasks
                         SET status = ?, updated_at = ?, version = version + 1
                         WHERE id = ? AND status IN ('todo', 'blocked')
+                          AND EXISTS (SELECT 1 FROM task_links WHERE child_id = ?)
+                          AND NOT EXISTS ({self._UNFINISHED_PARENTS})
                         """,
                         (
                             TaskStatus.READY.value,
                             datetime.now(timezone.utc).isoformat(),
+                            task_id,
+                            task_id,
                             task_id,
                         ),
                     )
