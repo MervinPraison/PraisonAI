@@ -188,7 +188,8 @@ def test_command_timeout_includes_unrelated_events(monkeypatch):
         asyncio.run(browser._send("Page.enable"))
 
 
-def test_timeout_after_submit_does_not_replay_input(chrome, monkeypatch):
+@pytest.mark.parametrize("cli", [False, True])
+def test_timeout_after_submit_does_not_replay_input(chrome, monkeypatch, cli):
     _, socket, decision = chrome
     decision.return_value = {"action": "submit", "done": False}
     browser = CDPBrowserAgent(record_session=False, max_steps=1)
@@ -201,8 +202,13 @@ def test_timeout_after_submit_does_not_replay_input(chrome, monkeypatch):
 
     socket.send.side_effect = stall_after_keypress
     monkeypatch.setattr(cdp_agent, "_CDP_TIMEOUT", 0.2)
-    with pytest.raises(asyncio.TimeoutError, match="Input.dispatchKeyEvent"):
-        asyncio.run(browser.run("submit", START))
+    if cli:
+        result = CliRunner().invoke(app, ["run", "submit", "--engine", "cdp", "--url", START, "--no-record"])
+        assert result.exit_code == 3, result.output
+        assert "Timed out waiting for Input.dispatchKeyEvent" in result.output
+    else:
+        with pytest.raises(asyncio.TimeoutError, match="Input.dispatchKeyEvent"):
+            asyncio.run(browser.run("submit", START))
     assert [p["type"] for m, p in socket.calls if m == "Input.dispatchKeyEvent"] == ["keyDown"]
     socket.close.assert_awaited_once()
 
