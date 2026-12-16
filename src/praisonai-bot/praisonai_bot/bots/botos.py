@@ -250,6 +250,7 @@ class BotOS:
         self._idle_policy = idle_policy
         self._last_inbound_ts: float = time.time()
         self._running_turns: int = 0
+        self._running_schedules: int = 0
         self._is_dormant: bool = False
         # Issue #2454: opt-in gateway-wide inbound admission control. Default
         # off — when ``max_concurrent_runs <= 0`` and no ``admission_policy`` is
@@ -539,8 +540,9 @@ class BotOS:
         recorded activity (``self._running_turns`` / ``self._last_inbound_ts``)
         is merged in, so adapters that do call the hooks still win and any
         adapter that exposes neither degrades to the construction-time value.
+        Scheduled runs contribute to the total while they are executing.
         """
-        running = self._running_turns
+        running = self._running_turns + self._running_schedules
         last_ts = self._last_inbound_ts
         now_wall = time.time()
         now_mono = time.monotonic()
@@ -783,7 +785,7 @@ class BotOS:
                     _delivered = False
                     # Count the run as an in-flight turn so a graceful drain
                     # waits for it instead of cancelling it (#7126).
-                    self._running_turns = getattr(self, "_running_turns", 0) + 1
+                    self._running_schedules = getattr(self, "_running_schedules", 0) + 1
                     try:
                         _result, _delivered = await self._execute_schedule_job(
                             job, followups=followups
@@ -794,7 +796,7 @@ class BotOS:
                         _exc = e
                         logger.warning(f"BotOS: schedule job {job.name} failed: {e}")
                     finally:
-                        self._running_turns = max(0, self._running_turns - 1)
+                        self._running_schedules -= 1
                     # A cancelled run skips completion so the store can
                     # recover the abandoned lease after expiry.
                     if atomic_claim:
@@ -1705,8 +1707,10 @@ class BotOS:
         abandoned = max(0, running)
         if abandoned:
             logger.warning(
-                "BotOS: drain timeout — %d turn(s) abandoned: %s",
+                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d): %s",
                 abandoned,
+                abandoned - self._running_schedules,
+                self._running_schedules,
                 decision.reason,
             )
         else:
