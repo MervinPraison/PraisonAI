@@ -11,7 +11,8 @@ from contextvars import ContextVar
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Any, Union
 from .agent import Agent
-from ..llm.model_providers import DEFAULT_MODEL
+from .turn_lock import serial_aturn, serial_turn
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 from ..llm.model_router import ModelRouter
 from ..llm import LLM
 from ..trace.protocol import get_default_emitter
@@ -92,6 +93,10 @@ class RouterAgent(Agent):
         # Initialize parent Agent class
         super().__init__(**kwargs)
 
+        # Wire configured fallback_model into Agent's fallback_models chain
+        if self.fallback_model and self.fallback_model not in self.fallback_models:
+            self.fallback_models.append(self.fallback_model)
+
         # Track usage statistics
         self.model_usage_stats = {
             model: {'calls': 0, 'tokens': 0, 'cost': 0.0}
@@ -122,7 +127,19 @@ class RouterAgent(Agent):
     def llm(self, value):
         state = self._active_turn_state()
         if state is not None:
-            state["model"] = value
+            if value != state["model"]:
+                if isinstance(value, str) and self._needs_custom_llm(value):
+                    state["model"] = value
+                    state["using_custom_llm"] = True
+                    state["llm_instance"] = self._get_or_create_llm_instance(value)
+                    state["dispatcher"] = None
+                else:
+                    state["model"] = value
+                    state["using_custom_llm"] = False
+                    state["llm_instance"] = None
+                    state["dispatcher"] = None
+            else:
+                state["model"] = value
         else:
             self._base_llm = value
 
@@ -184,20 +201,67 @@ class RouterAgent(Agent):
         # Already a dict with model configurations
         return models
     
-    def _get_or_create_llm_instance(self, model_name: str) -> Optional[LLM]:
+    def _model_provider(self, model_name: Any) -> Optional[str]:
+        """Resolve the canonical provider id for ``model_name``."""
+        if not isinstance(model_name, str) or not model_name:
+            return None
+        provider = resolve_provider(model_name)
+        if provider:
+            return provider.lower()
+        info = self.model_router.get_model_info(model_name)
+        if info and info.provider:
+            return info.provider.lower()
+        return None
+
+    def _is_same_provider(self, primary: Any, model_name: Any) -> bool:
+        """Return True if ``model_name`` targets the same provider as ``primary``."""
+        if primary == model_name:
+            return True
+        p_primary = self._model_provider(primary)
+        p_model = self._model_provider(model_name)
+        if p_primary is None and p_model is None:
+            return True
+        return p_primary is not None and p_primary == p_model
+
+    def _needs_custom_llm(self, model_name: Any) -> bool:
+        """Return True when ``model_name`` must dispatch through the custom LLM backend."""
+        if not isinstance(model_name, str):
+            return True
+        if model_name in self._llm_instances:
+            return True
+        config = self.available_models.get(model_name) or {}
+        if "/" in model_name or bool(config):
+            return True
+        provider = self._model_provider(model_name)
+        if provider is not None and provider != "openai":
+            return True
+        return bool(self._base_using_custom_llm and self._is_same_provider(self._base_llm, model_name))
+
+    def _get_or_create_llm_instance(self, model_name: str) -> LLM:
         """Lazily create and cache an LLM instance for a model needing the custom backend."""
         if model_name in self._llm_instances:
             return self._llm_instances[model_name]
         config = self.available_models.get(model_name) or {}
-        llm_config = {
-            'model': model_name,
-            'base_url': config.get('base_url', self._base_url),
-            'api_key': config.get('api_key', self._api_key),
+        base_params = dict(getattr(self, '_llm_init_params', None) or {})
+        primary = base_params.get('model') or self._base_llm
+        same_provider = self._is_same_provider(primary, model_name)
+        if not same_provider:
+            for key in ('base_url', 'api_key', 'auth'):
+                base_params.pop(key, None)
+
+        llm_config: Dict[str, Any] = {
             'verbose': self.verbose,
             'markdown': self.markdown,
             'stream': self.stream,
         }
+        llm_config.update(base_params)
+        if same_provider:
+            if self._base_url is not None and 'base_url' not in llm_config:
+                llm_config['base_url'] = self._base_url
+            if self._api_key is not None and 'api_key' not in llm_config:
+                llm_config['api_key'] = self._api_key
         llm_config.update(config)
+        llm_config['model'] = model_name
         instance = LLM(**llm_config)
         self._llm_instances[model_name] = instance
         return instance
@@ -211,29 +275,68 @@ class RouterAgent(Agent):
                 "using_custom_llm": True,
                 "llm_instance": self._llm_instances[model_name],
                 "dispatcher": None,
+                "effective_model": model_name,
             }
-        needs_custom = (
-            (isinstance(model_name, str) and "/" in model_name)
-            or bool(config)
-            or self._base_using_custom_llm
-        )
-        if needs_custom:
+        if model_name == self._base_llm and self._base_using_custom_llm and not config:
+            return {
+                "model": model_name,
+                "using_custom_llm": True,
+                "llm_instance": super().llm_instance,
+                "dispatcher": None,
+                "effective_model": model_name,
+            }
+        if self._needs_custom_llm(model_name):
             try:
                 instance = self._get_or_create_llm_instance(model_name)
-                return {
-                    "model": model_name,
-                    "using_custom_llm": True,
-                    "llm_instance": instance,
-                    "dispatcher": None,
-                }
             except Exception as e:
                 logger.warning(f"Failed to initialize custom LLM for model {model_name}: {e}")
+                raise
+            return {
+                "model": model_name,
+                "using_custom_llm": True,
+                "llm_instance": instance,
+                "dispatcher": None,
+                "effective_model": model_name,
+            }
         return {
             "model": model_name,
             "using_custom_llm": False,
             "llm_instance": None,
             "dispatcher": None,
+            "effective_model": model_name,
         }
+
+    def _get_next_fallback_model(self, fallback_index):
+        """Return the next fallback model excluding the currently active model."""
+        candidates = [m for m in (getattr(self, 'fallback_models', None) or []) if m != self.llm]
+        if fallback_index >= len(candidates):
+            return None
+        return candidates[fallback_index]
+
+    def _fallback_llm_for(self, model):
+        """Build or reuse a routed LLM instance for a fallback model."""
+        if not isinstance(model, str):
+            return model
+        return self._get_or_create_llm_instance(model)
+
+    def _build_fallback_dispatcher(self, model):
+        """Build a throwaway fallback dispatcher honoring non-OpenAI provider backends."""
+        from ..llm import create_llm_dispatcher
+        if isinstance(model, str) and self._needs_custom_llm(model):
+            return create_llm_dispatcher(llm_instance=self._get_or_create_llm_instance(model))
+        return super()._build_fallback_dispatcher(model)
+
+    def _emit_model_fallback(self, from_model, to_model, *args, **kwargs):
+        state = self._active_turn_state()
+        if state is not None and isinstance(to_model, str):
+            state["effective_model"] = to_model
+        return super()._emit_model_fallback(from_model, to_model, *args, **kwargs)
+
+    async def _aemit_model_fallback(self, from_model, to_model, *args, **kwargs):
+        state = self._active_turn_state()
+        if state is not None and isinstance(to_model, str):
+            state["effective_model"] = to_model
+        return await super()._aemit_model_fallback(from_model, to_model, *args, **kwargs)
 
     @contextmanager
     def _turn_model(self, model_name: str):
@@ -350,22 +453,26 @@ class RouterAgent(Agent):
         except Exception as trace_error:
             logger.debug(f"Failed to emit trace event: {trace_error}")
 
+    @serial_turn
     def chat(self, prompt: str, *args, **kwargs):
         """Route to the best configured model for this turn, then run Agent.chat()."""
         selected_model = self._route(prompt, kwargs.get("tools"))
         before_cost, before_tokens = self._run_spend()
-        with self._turn_model(selected_model):
+        with self._turn_model(selected_model) as turn_state:
             result = super().chat(prompt, *args, **kwargs)
-        self._record_usage(selected_model, before_cost, before_tokens)
+            effective_model = turn_state.get("effective_model") or selected_model
+        self._record_usage(effective_model, before_cost, before_tokens)
         return result
 
+    @serial_aturn
     async def achat(self, prompt: str, *args, **kwargs):
         """Async variant of routed chat() with turn-scoped model isolation."""
         selected_model = self._route(prompt, kwargs.get("tools"))
         before_cost, before_tokens = self._run_spend()
-        with self._turn_model(selected_model):
+        with self._turn_model(selected_model) as turn_state:
             result = await super().achat(prompt, *args, **kwargs)
-        self._record_usage(selected_model, before_cost, before_tokens)
+            effective_model = turn_state.get("effective_model") or selected_model
+        self._record_usage(effective_model, before_cost, before_tokens)
         return result
 
     def execute(

@@ -7,10 +7,13 @@ LLM model/provider based on task complexity, cost considerations, and model capa
 
 import os
 from praisonaiagents._logging import get_logger
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import IntEnum
-from .model_providers import DEFAULT_MODEL
+from .model_providers import DEFAULT_MODEL, resolve_provider
+
+if TYPE_CHECKING:
+    from ..agent import Agent
 
 logger = get_logger(__name__)
 
@@ -61,7 +64,7 @@ class ModelRouter:
             name="gpt-4o-mini",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.00075,  # Average of $0.00015 input, $0.0006 output
+            cost_per_1k_tokens=0.000375,  # Average of $0.00015 input, $0.0006 output
             strengths=["speed", "cost-effective", "basic-reasoning"],
             capabilities=["text", "function-calling"],
             context_window=128000
@@ -222,7 +225,9 @@ class ModelRouter:
     @staticmethod
     def _neutral_profile(model_name: str) -> ModelProfile:
         """Build a neutral default profile for a configured model not in the catalogue."""
-        provider = model_name.split("/", 1)[0] if "/" in model_name else "openai"
+        provider = resolve_provider(model_name) or (
+            model_name.split("/", 1)[0] if "/" in model_name else "openai"
+        )
         return ModelProfile(
             name=model_name,
             provider=provider,
@@ -298,14 +303,18 @@ class ModelRouter:
                 tier_matches, required_capabilities, tools_required, context_size
             )
             if not candidates:
-                # No configured model covers this exact tier (or passed filters):
-                # pick the nearest configured tier rather than an unconfigured model.
-                fallback_pool = (
-                    self._filter_candidates(
-                        allowed_profiles, required_capabilities, tools_required, context_size
-                    )
-                    or allowed_profiles
+                # No configured model covers this exact tier: relax only the
+                # complexity tier and pick the nearest configured tier, never
+                # restoring models rejected by mandatory filters.
+                fallback_pool = self._filter_candidates(
+                    allowed_profiles, required_capabilities, tools_required, context_size
                 )
+                if not fallback_pool:
+                    raise ValueError(
+                        f"No allowed model in {allowed_names} satisfies the required constraints "
+                        f"(capabilities={required_capabilities}, tools={bool(tools_required)}, "
+                        f"context_size={context_size}, cost_threshold={self.cost_threshold})"
+                    )
 
                 def _complexity_distance(profile: ModelProfile) -> int:
                     lo, hi = profile.complexity_range
