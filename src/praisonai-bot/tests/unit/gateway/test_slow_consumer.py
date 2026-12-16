@@ -310,8 +310,10 @@ async def test_session_frame_path_sheds_token_deltas():
     gateway.add_client("slow", slow_ws)
     gateway._client_conns["slow"].offer({"prime": True})
 
+    conn = gateway._client_conns["slow"]
     assert gateway._offer_or_coro("slow", {"type": "token_stream", "seq": 7}) is True
     assert "slow" in gateway._clients
+    assert conn.shed_frames == 1
     outcome = gateway._offer_or_coro("slow", {"type": "message"})
     assert not isinstance(outcome, bool)
     await outcome

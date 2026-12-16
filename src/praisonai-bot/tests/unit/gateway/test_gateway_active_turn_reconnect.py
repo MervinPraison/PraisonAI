@@ -950,9 +950,9 @@ async def test_slow_owner_eviction_on_reliable_frames_keeps_observer_order():
 
 @pytest.mark.asyncio
 async def test_full_owner_sheds_token_deltas_without_reordering_observer_chunks():
-    """When the owner's bounded outbound queue fills and triggers slow-consumer
-    eviction, healthy observers still receive stream chunks in strict order
-    without waiting for the owner's eviction to finish."""
+    """When the owner's bounded outbound queue is full, its sequenced token
+    deltas are shed rather than evicting it, and observers still receive
+    the chunks in strict order."""
     gw = WebSocketGateway(
         config=GatewayConfig(
             session_config=SessionConfig(persist=False, resume_window=60),
