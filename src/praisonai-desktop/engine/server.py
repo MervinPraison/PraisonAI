@@ -116,6 +116,7 @@ CHATS_DIR = DATA_DIR / "chats"
 # tool trying to find a running engine -- had nothing to read. `pgrep -f` is not
 # a substitute: the shell running the pgrep matches the pattern itself.
 LOCK_PATH = DATA_DIR / "engine.lock"
+TOKEN_PATH = DATA_DIR / "engine.token"
 
 # Built on first use: importing the training module costs nothing until someone
 # opens the tab, and the engine must stay fast to start for chat.
@@ -303,6 +304,70 @@ def write_lock(port: int) -> pathlib.Path:
 def clear_lock() -> None:
     try:
         LOCK_PATH.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def write_engine_token(
+    token: str = "", path: "pathlib.Path | None" = None
+) -> "pathlib.Path | None":
+    """Atomically write the active engine Bearer token with strict 0600 mode.
+
+    When `token` is omitted, reads `PRAISONAI_ENGINE_TOKEN` from the environment.
+    If no token is configured, removes any stale token file and returns None.
+    """
+    target = TOKEN_PATH if path is None else pathlib.Path(path)
+    value = (token or _configured_engine_token()).strip()
+    if not value:
+        clear_engine_token(target)
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(value.encode("utf-8"))
+            fh.flush()
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        _replace_with_retry(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def clear_engine_token(path: "pathlib.Path | None" = None) -> None:
+    """Unlink `engine.token` cleanly on shutdown without clobbering a newer token."""
+    target = TOKEN_PATH if path is None else pathlib.Path(path)
+    expected = _configured_engine_token()
+    if expected:
+        try:
+            on_disk = target.read_text(encoding="utf-8").strip()
+            if on_disk and not hmac.compare_digest(
+                on_disk.encode("utf-8"), expected.encode("utf-8")
+            ):
+                return
+        except OSError:
+            pass
+    try:
+        target.unlink()
     except FileNotFoundError:
         pass
 
@@ -3486,10 +3551,12 @@ def main():
     ThreadingHTTPServer.allow_reuse_address = allow_address_reuse()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
-    print(f"{PORT_MARKER}{port}", flush=True)
-    print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
+    write_engine_token()
     write_lock(port)
     atexit.register(clear_lock)
+    atexit.register(clear_engine_token)
+    print(f"{PORT_MARKER}{port}", flush=True)
+    print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
 
     def _stop_everything(*_):
         # The trainer runs in its own session (start_new_session=True), so a
@@ -3511,6 +3578,7 @@ def main():
         pass
     finally:
         clear_lock()
+        clear_engine_token()
 
 
 if __name__ == "__main__":

@@ -202,20 +202,32 @@ def _user_tmp_socket_dir() -> Path:
 
 
 def bind_secure_unix_socket(path: Optional[Path | str] = None) -> socket.socket:
-    """Bind an ``AF_UNIX`` socket with strict ``0700`` parent dir and ``0600`` mode."""
+    """Bind an ``AF_UNIX`` socket with ``0600`` mode and ``0700`` on newly created dirs."""
     if path is None or not str(path).strip():
         sock_path = _user_tmp_socket_dir() / "praisonai-computer.sock"
     else:
         sock_path = Path(path)
         parent = sock_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        if str(parent.resolve()) not in _SHARED_TMP_DIRS:
+        missing: List[Path] = []
+        cur = parent
+        while not cur.exists():
+            missing.append(cur)
+            next_parent = cur.parent
+            if next_parent == cur:
+                break
+            cur = next_parent
+        for d in reversed(missing):
             try:
-                os.chmod(parent, 0o700)
-            except OSError as exc:
-                logger.debug(
-                    "Failed to chmod unix socket parent dir %s: %s", parent, exc
-                )
+                d.mkdir(mode=0o700, exist_ok=False)
+            except FileExistsError:
+                continue
+            if str(d.resolve()) not in _SHARED_TMP_DIRS:
+                try:
+                    os.chmod(d, 0o700)
+                except OSError as exc:
+                    logger.debug(
+                        "Failed to chmod created unix socket parent dir %s: %s", d, exc
+                    )
     if sock_path.exists():
         sock_path.unlink()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -317,29 +329,52 @@ class DesktopBridgeDriver(BaseComputerDriver):
         self.timeout_s = float(timeout_s)
         self._sock: Optional[socket.socket] = None
         self._read_buf = bytearray()
+        self._conn_lock = threading.Lock()
         self._rpc_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._next_id: int = 0
 
-    def connect(self) -> None:
-        """Open connection to the local desktop IPC endpoint."""
+    def _connect_locked(self) -> socket.socket:
         if self._sock is not None:
-            return
+            return self._sock
         if self.transport == "named_pipe":
             raise RuntimeError(
                 "Windows Named Pipe client requires Windows pywin32/win32file."
             )
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self.timeout_s)
-        sock.connect(self.endpoint)
+        try:
+            sock.connect(self.endpoint)
+        except Exception:
+            sock.close()
+            raise
         self._read_buf.clear()
         self._sock = sock
+        return sock
+
+    def connect(self) -> None:
+        """Open connection to the local desktop IPC endpoint."""
+        with self._conn_lock:
+            self._connect_locked()
 
     def _ensure_connected(self) -> socket.socket:
-        if self._sock is None:
-            self.connect()
-        assert self._sock is not None
-        return self._sock
+        with self._conn_lock:
+            return self._connect_locked()
+
+    def _invalidate_connection(
+        self, expected_sock: Optional[socket.socket] = None
+    ) -> None:
+        with self._conn_lock:
+            sock = self._sock
+            if expected_sock is not None and sock is not expected_sock:
+                return
+            self._read_buf.clear()
+            if sock is not None:
+                self._sock = None
+                try:
+                    sock.close()
+                except OSError as exc:
+                    logger.debug("Ignoring socket close error: %s", exc)
 
     def _readline(self, sock: socket.socket) -> bytes:
         while True:
@@ -381,9 +416,18 @@ class DesktopBridgeDriver(BaseComputerDriver):
             if self.session_id:
                 payload.setdefault("session_id", self.session_id)
             wire = encode_jsonrpc_request(method, payload, req_id=req_id)
-            with self._write_lock:
-                sock.sendall(wire)
-            resp = decode_jsonrpc_line(self._readline(sock))
+            try:
+                with self._write_lock:
+                    sock.sendall(wire)
+                resp = decode_jsonrpc_line(self._readline(sock))
+            except Exception:
+                self._invalidate_connection(expected_sock=sock)
+                raise
+            if resp.get("id") != req_id:
+                self._invalidate_connection(expected_sock=sock)
+                raise RuntimeError(
+                    f"DesktopBridge RPC response id mismatch: expected {req_id!r}, got {resp.get('id')!r}"
+                )
             if resp.get("error"):
                 err = resp["error"]
                 raise RuntimeError(
@@ -408,15 +452,20 @@ class DesktopBridgeDriver(BaseComputerDriver):
 
     def recv_media_frame(self) -> MediaFrame:
         """Receive a length-prefixed 13-byte binary ``MediaFrame`` from the bridge."""
-        sock = self._ensure_connected()
-        len_raw = self._recv_exact(sock, 4)
-        (frame_len,) = struct.unpack(">I", len_raw)
-        if frame_len > MAX_MEDIA_FRAME_BYTES:
-            raise MediaFrameError(
-                f"Incoming MediaFrame length {frame_len} exceeds cap {MAX_MEDIA_FRAME_BYTES}"
-            )
-        body = self._recv_exact(sock, frame_len)
-        return MediaFrame.decode(body)
+        with self._rpc_lock:
+            sock = self._ensure_connected()
+            try:
+                len_raw = self._recv_exact(sock, 4)
+                (frame_len,) = struct.unpack(">I", len_raw)
+                if frame_len > MAX_MEDIA_FRAME_BYTES:
+                    raise MediaFrameError(
+                        f"Incoming MediaFrame length {frame_len} exceeds cap {MAX_MEDIA_FRAME_BYTES}"
+                    )
+                body = self._recv_exact(sock, frame_len)
+                return MediaFrame.decode(body)
+            except Exception:
+                self._invalidate_connection(expected_sock=sock)
+                raise
 
     def _recv_exact(self, sock: socket.socket, n: int) -> bytes:
         buf = bytearray()
@@ -586,13 +635,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
         return bool(res)
 
     def close(self) -> None:
-        self._read_buf.clear()
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError as exc:
-                logger.debug("Ignoring socket close error: %s", exc)
-            self._sock = None
+        self._invalidate_connection()
         super().close()
 
 

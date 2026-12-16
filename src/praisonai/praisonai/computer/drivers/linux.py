@@ -174,24 +174,64 @@ class WaylandPortalStore:
         cleaned = token.strip()
         if not cleaned:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError as exc:
-            logger.debug("Failed to chmod portal token dir %s: %s", self.path.parent, exc)
-        fd = os.open(
-            str(self.path),
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-            0o600,
+        parent = self.path.parent
+        missing: List[Path] = []
+        cur = parent
+        while not cur.exists():
+            missing.append(cur)
+            next_parent = cur.parent
+            if next_parent == cur:
+                break
+            cur = next_parent
+        for d in reversed(missing):
+            try:
+                d.mkdir(mode=0o700, exist_ok=False)
+            except FileExistsError:
+                continue
+            try:
+                os.chmod(d, 0o700)
+            except OSError as exc:
+                logger.debug("Failed to chmod created portal token dir %s: %s", d, exc)
+
+        payload = (cleaned + "\n").encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".wayland_restore_token.",
+            dir=str(parent),
         )
+        tmp_path = Path(tmp_name)
+        closed_fd = False
         try:
-            os.write(fd, (cleaned + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError as exc:
-            logger.debug("Failed to chmod portal token file %s: %s", self.path, exc)
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError as exc:
+                    logger.debug("Failed to chmod temp portal token file %s: %s", tmp_path, exc)
+            with os.fdopen(fd, "wb") as fh:
+                closed_fd = True
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError as exc:
+                    logger.debug("fsync failed on temp portal token %s: %s", tmp_path, exc)
+            os.replace(tmp_path, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError as exc:
+                logger.debug("Failed to chmod portal token file %s: %s", self.path, exc)
+        except Exception:
+            if not closed_fd:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    logger.debug("Failed to close temp fd for %s: %s", tmp_path, exc)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("Failed to remove temp portal token %s: %s", tmp_path, exc)
+            raise
 
     def build_portal_options(self) -> Dict[str, Any]:
         """Return ``org.freedesktop.portal.ScreenCast`` / ``RemoteDesktop`` select options."""
@@ -379,6 +419,11 @@ class LinuxComputerDriver(BaseComputerDriver):
         display_id: Optional[str] = None,
         app_scope: Optional[Sequence[str]] = None,
     ) -> FrameEnvelope:
+        scoped = [str(a).strip() for a in (app_scope or ()) if str(a).strip()]
+        if scoped:
+            raise PermissionError(
+                f"LinuxComputerDriver cannot enforce app_scope={scoped!r} on full-display capture; failing closed."
+            )
         self._require_linux()
         if self.tier == "x11":
             try:

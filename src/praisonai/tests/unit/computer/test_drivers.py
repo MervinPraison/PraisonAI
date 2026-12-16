@@ -278,11 +278,25 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
 
     received_methods: list[str] = []
     stop_seen = threading.Event()
+    rpc_started = threading.Event()
+    release_rpc = threading.Event()
+    stop_arrived_before_release = [False]
+    server_write_lock = threading.Lock()
 
     def server_loop() -> None:
         conn, _ = srv.accept()
         with conn:
             f = conn.makefile("rwb", buffering=0)
+
+            def _send_delayed_reply(reply_id: object) -> None:
+                release_rpc.wait(timeout=2.0)
+                resp = {"jsonrpc": "2.0", "id": reply_id, "result": {"delayed": True}}
+                with server_write_lock:
+                    try:
+                        f.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+
             while True:
                 line = f.readline()
                 if not line:
@@ -291,9 +305,16 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
                 method = req["method"]
                 received_methods.append(method)
                 if method == "stop":
+                    stop_arrived_before_release[0] = not release_rpc.is_set()
                     stop_seen.set()
                     continue
                 req_id = req.get("id")
+                if method == "slow_rpc":
+                    rpc_started.set()
+                    threading.Thread(
+                        target=_send_delayed_reply, args=(req_id,), daemon=True
+                    ).start()
+                    continue
                 if method == "list_displays":
                     result = [
                         {
@@ -332,7 +353,8 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
                 else:
                     result = True
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
-                f.write((json.dumps(resp) + "\n").encode("utf-8"))
+                with server_write_lock:
+                    f.write((json.dumps(resp) + "\n").encode("utf-8"))
 
     t = threading.Thread(target=server_loop, daemon=True)
     t.start()
@@ -354,14 +376,158 @@ def test_bridge_driver_uds_roundtrip_and_async_stop(
         assert res.success is True
         assert driver.frontmost_app() == (123, "Safari")
 
-        # Async stop notification
+        # Async stop notification MUST arrive while an RPC is actively in-flight!
         stop_wire = encode_jsonrpc_stop("sess-1", reason="double_esc")
         assert decode_jsonrpc_line(stop_wire)["method"] == "stop"
+
+        rpc_result: list[object] = []
+        rpc_thread = threading.Thread(
+            target=lambda: rpc_result.append(driver.call_rpc("slow_rpc")),
+            daemon=True,
+        )
+        rpc_thread.start()
+        assert rpc_started.wait(timeout=1.0) is True
         driver.send_stop(reason="double_esc")
         assert stop_seen.wait(timeout=1.0) is True
+        assert stop_arrived_before_release[0] is True
+        assert rpc_thread.is_alive() is True
+        release_rpc.set()
+        rpc_thread.join(timeout=2.0)
+        assert rpc_result == [{"delayed": True}]
         driver.close()
+    finally:
+        release_rpc.set()
+        srv.close()
+        if sock_path.exists():
+            sock_path.unlink()
+        t.join(timeout=1.0)
+
+
+def test_bridge_dir_perms_conn_lock_id_validation_and_media_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("PRAISONAI_ALLOW_NETWORK", "1")
+
+    # 1. bind_secure_unix_socket MUST NOT chmod a pre-existing caller-owned parent dir,
+    #    and MUST chmod 0o700 newly created directories.
+    existing_dir = Path(f"/tmp/prai_exist_{os.getpid()}")
+    existing_dir.mkdir(exist_ok=True)
+    os.chmod(existing_dir, 0o755)
+    sock_existing = existing_dir / "s.sock"
+    nested_new_dir = existing_dir / "created_sub"
+    sock_nested = nested_new_dir / "s.sock"
+    try:
+        srv1 = bind_secure_unix_socket(sock_existing)
+        try:
+            assert stat.S_IMODE(os.stat(existing_dir).st_mode) == 0o755
+            assert stat.S_IMODE(os.stat(sock_existing).st_mode) == 0o600
+        finally:
+            srv1.close()
+            if sock_existing.exists():
+                sock_existing.unlink()
+
+        srv2 = bind_secure_unix_socket(sock_nested)
+        try:
+            assert stat.S_IMODE(os.stat(existing_dir).st_mode) == 0o755
+            assert stat.S_IMODE(os.stat(nested_new_dir).st_mode) == 0o700
+            assert stat.S_IMODE(os.stat(sock_nested).st_mode) == 0o600
+        finally:
+            srv2.close()
+            if sock_nested.exists():
+                sock_nested.unlink()
+    finally:
+        if nested_new_dir.exists():
+            nested_new_dir.rmdir()
+        if existing_dir.exists():
+            existing_dir.rmdir()
+
+    # 2. Cold-start _conn_lock prevents double-connect when call_rpc & send_stop race.
+    sock_path = Path(f"/tmp/prai_race_{os.getpid()}.sock")
+    if sock_path.exists():
+        sock_path.unlink()
+    srv = bind_secure_unix_socket(sock_path)
+    srv.listen(4)
+    accepted_count = [0]
+    stop_received = threading.Event()
+
+    def race_server() -> None:
+        conn, _ = srv.accept()
+        accepted_count[0] += 1
+        with conn:
+            f = conn.makefile("rwb", buffering=0)
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                req = decode_jsonrpc_line(line)
+                if req["method"] == "stop":
+                    stop_received.set()
+                    continue
+                if req["method"] == "wrong_id":
+                    resp = {"jsonrpc": "2.0", "id": 999999, "result": "bad"}
+                    f.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    continue
+                resp = {"jsonrpc": "2.0", "id": req.get("id"), "result": "ok"}
+                f.write((json.dumps(resp) + "\n").encode("utf-8"))
+
+    t = threading.Thread(target=race_server, daemon=True)
+    t.start()
+    try:
+        driver = DesktopBridgeDriver(endpoint=str(sock_path), timeout_s=1.0)
+        barrier = threading.Barrier(2)
+        rpc_out: list[object] = []
+
+        def _do_rpc() -> None:
+            barrier.wait()
+            rpc_out.append(driver.call_rpc("ping"))
+
+        def _do_stop() -> None:
+            barrier.wait()
+            driver.send_stop(reason="cold_start")
+
+        t1 = threading.Thread(target=_do_rpc, daemon=True)
+        t2 = threading.Thread(target=_do_stop, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert rpc_out == ["ok"]
+        assert stop_received.wait(timeout=1.0) is True
+        assert accepted_count[0] == 1
+
+        # 3. Response ID mismatch closes self._sock and clears self._read_buf.
+        driver._read_buf.extend(b"")  # clean before call
+        with pytest.raises(RuntimeError, match="id mismatch"):
+            driver.call_rpc("wrong_id")
+        assert driver._sock is None
+        assert len(driver._read_buf) == 0
     finally:
         srv.close()
         if sock_path.exists():
             sock_path.unlink()
         t.join(timeout=1.0)
+
+    # 4. recv_media_frame acquires _rpc_lock and invalidates on framing error.
+    import socket as _sock
+
+    s1, s2 = _sock.socketpair()
+    try:
+        driver = DesktopBridgeDriver(endpoint="/tmp/unused.sock")
+        driver._sock = s2
+        frame = MediaFrame(kind=MediaFrameKind.JPEG, timestamp=1.5, seq=7, payload=b"\xff\xd8")
+        enc = frame.encode()
+        s1.sendall(struct.pack(">I", len(enc)) + enc)
+        assert driver._rpc_lock.locked() is False
+        got = driver.recv_media_frame()
+        assert got == frame
+        assert driver._rpc_lock.locked() is False
+
+        # Oversized media frame header invalidates connection & clears _read_buf
+        s1.sendall(struct.pack(">I", MAX_MEDIA_FRAME_BYTES + 1))
+        with pytest.raises(MediaFrameError):
+            driver.recv_media_frame()
+        assert driver._sock is None
+        assert len(driver._read_buf) == 0
+    finally:
+        s1.close()
+        s2.close()

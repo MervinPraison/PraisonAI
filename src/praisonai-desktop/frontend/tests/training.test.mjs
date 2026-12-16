@@ -29,36 +29,75 @@ const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
 process.on('exit', () => SRV.close());
 const PORT = 65000;
 
-/** A fake EventSource the test drives, since jsdom ships none. */
-function installEventSource(w, streams) {
-  w.EventSource = class {
-    constructor(url) {
-      this.url = url;
-      this.listeners = {};
-      this.closed = false;
-      streams.push(this);
-    }
-    addEventListener(kind, fn) { (this.listeners[kind] ||= []).push(fn); }
-    close() { this.closed = true; }
+const TEST_TOKEN = 'train-test-bearer-token-0123456789abcdef';
+
+/** Controllable ReadableStream SSE response for `/train/progress`. */
+function createProgressStream(url, opts, streams) {
+  const enc = new TextEncoder();
+  let controller = null;
+  const handle = {
+    url,
+    headers: { ...(opts.headers || {}) },
+    signal: opts.signal || null,
+    closed: false,
     /** Deliver a server event exactly as the engine would frame it. */
     emit(kind, data) {
-      (this.listeners[kind] || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
-    }
+      if (this.closed || !controller) return;
+      const idLine = data && typeof data.cursor === 'number' ? `id: ${data.cursor}\n` : '';
+      const frame = `${idLine}event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+      controller.enqueue(enc.encode(frame));
+    },
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      try { controller?.close(); } catch {}
+    },
   };
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      handle.closed = true;
+    } else {
+      opts.signal.addEventListener('abort', () => { handle.closed = true; }, { once: true });
+    }
+  }
+  const body = new ReadableStream({
+    start(ctrl) { controller = ctrl; },
+    cancel() { handle.closed = true; },
+  });
+  streams.push(handle);
+  return { ok: true, status: 200, body };
 }
 
-async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] }, preflight } = {}) {
+async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] }, preflight,
+                      token = TEST_TOKEN, progressStatus } = {}) {
   const calls = [];
   const streams = [];
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously', resources: 'usable', url: ORIGIN + '/',
     beforeParse(w) {
-      w.__TAURI__ = { core: { invoke: async () => ({ state: 'ready', port: PORT, python: '/py' }) } };
-      installEventSource(w, streams);
+      w.__TAURI__ = { core: { invoke: async () => ({ state: 'ready', port: PORT, python: '/py', token }) } };
+      if (typeof w.AbortController === 'undefined') w.AbortController = globalThis.AbortController;
+      if (typeof w.TextDecoder === 'undefined') w.TextDecoder = globalThis.TextDecoder;
+      w.EventSource = class {
+        constructor() {
+          throw new Error('EventSource must not be used for /train/progress');
+        }
+      };
       w.fetch = async (url, opts = {}) => {
         const path = String(url).replace(`http://127.0.0.1:${PORT}`, '');
-        calls.push({ method: opts.method || 'GET', path, body: opts.body ? JSON.parse(opts.body) : null });
+        calls.push({
+          method: opts.method || 'GET',
+          path,
+          headers: { ...(opts.headers || {}) },
+          body: opts.body ? JSON.parse(opts.body) : null,
+        });
         const u = String(url);
+        if (u.includes('/train/progress')) {
+          if (progressStatus && progressStatus !== 200) {
+            return { ok: false, status: progressStatus, body: null, json: async () => ({ error: 'unauthorized' }) };
+          }
+          return createProgressStream(u, opts, streams);
+        }
         if (u.includes('/train/start')) {
           const reply = start || { ok: true, run: { id: 'run-1', state: 'pending', step: 0, total: 0, elapsed: 0 } };
           return { ok: reply.ok !== false, status: reply.status || 200, json: async () => reply };
@@ -477,4 +516,37 @@ test('every method the engine accepts is offered', async () => {
   const offered = [...doc.getElementById('tMethod').options].map((o) => o.value).sort();
   assert.deepEqual(offered, ['cpo', 'cpt', 'distill', 'dpo', 'grpo', 'kto', 'orpo', 'reward', 'rloo', 'sft'],
                    'the picker and the trainer registry disagree');
+});
+
+test('/train/progress authenticates with Bearer token and Accept: text/event-stream via ReadableStream', async () => {
+  const { doc, calls, streams } = await boot({ token: 'secret-train-token-999' });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  doc.getElementById('trainForm').dispatchEvent(
+    new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+  await settle();
+  const progressCalls = calls.filter((c) => c.path.startsWith('/train/progress'));
+  assert.equal(progressCalls.length, 1, 'expected one /train/progress request');
+  assert.equal(progressCalls[0].headers.Authorization, 'Bearer secret-train-token-999');
+  assert.equal(progressCalls[0].headers.Accept, 'text/event-stream');
+  const stream = streams[streams.length - 1];
+  assert.ok(stream, 'expected ReadableStream handle for /train/progress');
+  assert.equal(stream.headers.Authorization, 'Bearer secret-train-token-999');
+  assert.equal(stream.headers.Accept, 'text/event-stream');
+  stream.emit('end', { cursor: 1, state: 'done', elapsed: 5 });
+  await settle();
+  assert.ok(stream.closed, 'AbortController must close the stream on end');
+});
+
+test('/train/progress stops cleanly on 401 instead of looping', async () => {
+  const { doc, calls } = await boot({ progressStatus: 401 });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  doc.getElementById('trainForm').dispatchEvent(
+    new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+  await settle();
+  const progressCalls = calls.filter((c) => c.path.startsWith('/train/progress'));
+  assert.equal(progressCalls.length, 1, '401 on /train/progress must not trigger a retry loop');
+  assert.equal(progressCalls[0].headers.Authorization, `Bearer ${TEST_TOKEN}`);
+  assert.equal(progressCalls[0].headers.Accept, 'text/event-stream');
 });

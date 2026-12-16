@@ -3690,46 +3690,138 @@ tStop.addEventListener('click',async()=>{
 
 function follow(runId){
   if(trainStream){ trainStream.close(); trainStream=null; }
+  const ctrl=new AbortController();
+  let closed=false, reader=null, reconnectTimer=null;
+  const stream={
+    close(){
+      if(reconnectTimer){ clearTimeout(reconnectTimer); reconnectTimer=null; }
+      if(closed) return;
+      closed=true;
+      ctrl.abort();
+      if(reader){ try{ reader.cancel(); }catch(_){} reader=null; }
+    },
+  };
+  trainStream=stream;
   const url=`http://127.0.0.1:${PORT}/train/progress?run=${encodeURIComponent(runId)}`
           +`&cursor=${trainCursor}`;
-  const stream=new EventSource(url);
-  trainStream=stream;
-  const bump=d=>{ if(typeof d.cursor==='number') trainCursor=d.cursor; };
-  stream.addEventListener('resync',()=>{
-    // History was evicted mid-run. Say so rather than splicing a log with a
-    // hole in it and letting it read as continuous.
-    appendLog('… earlier output dropped; the full log is in the run directory.');
-    trainCursor=-1;
-  });
-  stream.addEventListener('start',e=>bump(JSON.parse(e.data)));
-  stream.addEventListener('state',e=>{ const d=JSON.parse(e.data); bump(d); setTrainState(d.state); });
-  stream.addEventListener('log',e=>{ const d=JSON.parse(e.data); bump(d); appendLog(d.line); });
-  stream.addEventListener('progress',e=>{
-    const d=JSON.parse(e.data); bump(d);
-    tStepEl.textContent=`${d.step} / ${d.total}`;
-    tBar.style.width=`${Math.min(100,(d.step/d.total)*100).toFixed(1)}%`;
-  });
-  stream.addEventListener('metric',e=>{
-    const d=JSON.parse(e.data); bump(d);
-    tLossEl.textContent=d.loss.toFixed(4);
-    lossSeries.push(d.loss); drawLoss();
-  });
-  stream.addEventListener('end',e=>{
-    const d=JSON.parse(e.data); bump(d);
-    setTrainState(d.state);
-    tElapsed.textContent=formatElapsed(d.elapsed);
-    if(d.error) tError.textContent=d.error;
-    if(d.state==='done') tBar.style.width='100%';
-    stream.close(); trainStream=null;
-    loadHistory();
-  });
-  stream.onerror=()=>{
-    // EventSource reconnects on its own, but it would reopen the original URL
-    // with the original cursor and replay everything. Close it and reconnect
-    // from where we actually are.
-    stream.close();
-    if(trainStream===stream){ trainStream=null; setTimeout(()=>follow(runId),1500); }
+  const bump=(d,id)=>{
+    if(d && typeof d.cursor==='number') trainCursor=d.cursor;
+    else if(id!==null && id!==''){
+      const n=Number(id);
+      if(Number.isFinite(n)) trainCursor=n;
+    }
   };
+  const dispatch=(kind,rawData,id)=>{
+    if(closed||trainStream!==stream) return;
+    if(kind==='resync'){
+      // History was evicted mid-run. Say so rather than splicing a log with a
+      // hole in it and letting it read as continuous.
+      appendLog('… earlier output dropped; the full log is in the run directory.');
+      trainCursor=-1;
+      return;
+    }
+    let d={};
+    if(rawData){
+      try{ d=JSON.parse(rawData); }catch(_){ return; }
+    }
+    if(kind==='start'){
+      bump(d,id);
+    }else if(kind==='state'){
+      bump(d,id); setTrainState(d.state);
+    }else if(kind==='log'){
+      bump(d,id); appendLog(d.line);
+    }else if(kind==='progress'){
+      bump(d,id);
+      tStepEl.textContent=`${d.step} / ${d.total}`;
+      tBar.style.width=`${Math.min(100,(d.step/d.total)*100).toFixed(1)}%`;
+    }else if(kind==='metric'){
+      bump(d,id);
+      tLossEl.textContent=d.loss.toFixed(4);
+      lossSeries.push(d.loss); drawLoss();
+    }else if(kind==='end'){
+      bump(d,id);
+      setTrainState(d.state);
+      tElapsed.textContent=formatElapsed(d.elapsed);
+      if(d.error) tError.textContent=d.error;
+      if(d.state==='done') tBar.style.width='100%';
+      stream.close();
+      if(trainStream===stream) trainStream=null;
+      loadHistory();
+    }
+  };
+  const scheduleReconnect=()=>{
+    if(closed||trainStream!==stream) return;
+    closed=true;
+    ctrl.abort();
+    if(reader){ try{ reader.cancel(); }catch(_){} reader=null; }
+    // Reconnect from the current cursor instead of replaying from the initial URL.
+    reconnectTimer=setTimeout(()=>{
+      reconnectTimer=null;
+      if(trainStream===stream){ trainStream=null; follow(runId); }
+    },1500);
+  };
+  (async()=>{
+    try{
+      const res=await engineFetch(url,{
+        headers:{Accept:'text/event-stream'},
+        signal:ctrl.signal,
+      });
+      if(!res||!res.ok||!res.body){
+        // Stop on auth/missing-run failures instead of spinning in a 401 loop.
+        if(res && (res.status===401||res.status===403||res.status===404)){
+          stream.close();
+          if(trainStream===stream) trainStream=null;
+          return;
+        }
+        scheduleReconnect();
+        return;
+      }
+      reader=res.body.getReader();
+      const dec=new TextDecoder();
+      let buf='', evName='message', evId=null, dataLines=[];
+      const flushFrame=()=>{
+        if(!dataLines.length && evName==='message' && evId===null) return;
+        const kind=evName||'message';
+        const payload=dataLines.join('\n');
+        const id=evId;
+        evName='message'; evId=null; dataLines=[];
+        dispatch(kind,payload,id);
+      };
+      const parseLine=rawLine=>{
+        const line=rawLine.endsWith('\r')?rawLine.slice(0,-1):rawLine;
+        if(line===''){ flushFrame(); return; }
+        if(line.startsWith(':')) return; // SSE comment / keepalive
+        const colon=line.indexOf(':');
+        const field=colon>=0?line.slice(0,colon):line;
+        let val=colon>=0?line.slice(colon+1):'';
+        if(val.startsWith(' ')) val=val.slice(1);
+        if(field==='event') evName=val;
+        else if(field==='data') dataLines.push(val);
+        else if(field==='id') evId=val;
+      };
+      for(;;){
+        const {done,value}=await reader.read();
+        if(done||closed) break;
+        buf+=typeof value==='string'?value:dec.decode(value,{stream:true});
+        let nl;
+        while((nl=buf.indexOf('\n'))>=0){
+          const line=buf.slice(0,nl);
+          buf=buf.slice(nl+1);
+          parseLine(line);
+          if(closed) break;
+        }
+        if(closed) break;
+      }
+      if(!closed){
+        if(buf.length) parseLine(buf);
+        flushFrame();
+        if(!closed && trainStream===stream) scheduleReconnect();
+      }
+    }catch(err){
+      if(closed||(err&&err.name==='AbortError')) return;
+      scheduleReconnect();
+    }
+  })();
 }
 
 function appendLog(line){

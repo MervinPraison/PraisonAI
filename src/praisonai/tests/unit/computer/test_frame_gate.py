@@ -32,7 +32,22 @@ def _paint_rect_rgb(
 
 @pytest.mark.parametrize("use_numpy", [False, True])
 def test_luma_formula_rgb_and_bgr_match(use_numpy: bool):
+    if use_numpy:
+        pytest.importorskip("numpy")
     gate = FrameGate(grid_w=4, grid_h=4, use_numpy=use_numpy)
+    numpy_calls = [0]
+    if use_numpy:
+        assert gate._np is not None
+        orig_np_sampler = gate._sample_luma_numpy
+
+        def _counting_np(*args, **kwargs):
+            numpy_calls[0] += 1
+            return orig_np_sampler(*args, **kwargs)
+
+        gate._sample_luma_numpy = _counting_np  # type: ignore[method-assign]
+    else:
+        assert gate._np is None
+
     # R=100, G=150, B=200 -> (200*29 + 150*150 + 100*77) >> 8 = (5800+22500+7700)>>8 = 36000>>8 = 140
     expected_luma = (200 * 29 + 150 * 150 + 100 * 77) >> 8
     rgb = _solid_rgb(8, 8, 100, 150, 200)
@@ -43,6 +58,8 @@ def test_luma_formula_rgb_and_bgr_match(use_numpy: bool):
     assert len(grid_rgb) == 16
     assert set(grid_rgb) == {expected_luma}
     assert grid_bgr == grid_rgb
+    if use_numpy:
+        assert numpy_calls[0] == 2
 
 
 def test_sticky_baseline_accumulates_gradual_changes():

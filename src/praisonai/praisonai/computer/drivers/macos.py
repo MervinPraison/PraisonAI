@@ -365,8 +365,41 @@ class MacOSComputerDriver(BaseComputerDriver):
         self._manual_ax_ledger = manual_ax_ledger or ManualAccessibilityLedger()
         self._paste_guard = paste_guard
         self._ax_ref_cache: Dict[str, Any] = {}
+        self._ax_ref_identity: Dict[str, Dict[str, Any]] = {}
+        self._ax_snapshot_counter: int = 0
         self._model_held_modifiers: Set[int] = set()
+        self._generation_layouts: Dict[int, Any] = {}
+        self._last_layout_signature: Optional[Tuple[DisplayGeometry, ...]] = None
+        self._layout_lock = threading.Lock()
         self.last_dialog_text: str = ""
+
+    @staticmethod
+    def _extract_display_id(action: ComputerAction) -> Optional[str]:
+        did = getattr(action, "display_id", None)
+        if did is None and isinstance(action.metadata, dict):
+            did = action.metadata.get("display_id")
+        return str(did) if did is not None and str(did).strip() else None
+
+    def _record_displays_for_fence(self, displays: Sequence[DisplayGeometry]) -> None:
+        sig = tuple(displays)
+        with self._layout_lock:
+            if self._last_layout_signature is not None and sig != self._last_layout_signature:
+                self.fence.advance()
+            self._last_layout_signature = sig
+
+    def _sync_layout_fence(self, layout: Optional[Any] = None) -> Any:
+        current_layout = layout if layout is not None else self.layout()
+        sig = current_layout.displays
+        with self._layout_lock:
+            if self._last_layout_signature is not None and sig != self._last_layout_signature:
+                self.fence.advance()
+            self._last_layout_signature = sig
+            gen = self.fence.current_generation
+            self._generation_layouts[gen] = current_layout
+            if len(self._generation_layouts) > 16:
+                for old_gen in sorted(self._generation_layouts)[:-16]:
+                    self._generation_layouts.pop(old_gen, None)
+        return current_layout
 
     def _require_darwin(self) -> None:
         if sys.platform != "darwin":
@@ -471,7 +504,9 @@ class MacOSComputerDriver(BaseComputerDriver):
         self._require_darwin()
         quartz = _try_quartz()
         if quartz is None:
-            return self._fallback_displays()
+            displays = self._fallback_displays()
+            self._record_displays_for_fence(displays)
+            return displays
 
         err, active_ids, count = quartz.CGGetActiveDisplayList(32, None, None)
         if err != 0 or not active_ids:
@@ -497,11 +532,14 @@ class MacOSComputerDriver(BaseComputerDriver):
                     is_primary=(did == main_id),
                 )
             )
+        self._record_displays_for_fence(displays)
         return displays
 
     def _capture_frame_screencapture(
         self,
         geom: DisplayGeometry,
+        *,
+        generation_id: Optional[int] = None,
     ) -> FrameEnvelope:
         """Stdlib fallback frame capture using ``screencapture -x``."""
         fd, tmp_path = tempfile.mkstemp(prefix="praisonai_cap_", suffix=".png")
@@ -531,7 +569,11 @@ class MacOSComputerDriver(BaseComputerDriver):
             mime_type="image/png",
             width=w,
             height=h,
-            generation_id=self.fence.current_generation,
+            generation_id=(
+                int(generation_id)
+                if generation_id is not None
+                else self.fence.current_generation
+            ),
             capture_ntp_ms=int(time.time() * 1000),
             geometry=geom,
             display_id=geom.display_id,
@@ -542,12 +584,18 @@ class MacOSComputerDriver(BaseComputerDriver):
         display_id: Optional[str] = None,
         app_scope: Optional[Sequence[str]] = None,
     ) -> FrameEnvelope:
+        scoped = [str(a).strip() for a in (app_scope or ()) if str(a).strip()]
+        if scoped:
+            raise PermissionError(
+                f"MacOSComputerDriver cannot enforce app_scope={scoped!r} on full-display capture; failing closed."
+            )
         self._require_darwin()
-        layout = self.layout()
+        layout = self._sync_layout_fence()
+        gen_id = self.fence.current_generation
         geom = layout.get_display(display_id)
         quartz = _try_quartz()
         if quartz is None:
-            return self._capture_frame_screencapture(geom)
+            return self._capture_frame_screencapture(geom, generation_id=gen_id)
 
         cg_id = int(geom.display_id)
         img = quartz.CGDisplayCreateImage(cg_id)
@@ -565,7 +613,7 @@ class MacOSComputerDriver(BaseComputerDriver):
             mime_type="image/x-raw-bgra",
             width=w,
             height=h,
-            generation_id=self.fence.current_generation,
+            generation_id=gen_id,
             capture_ntp_ms=int(time.time() * 1000),
             geometry=geom,
             display_id=geom.display_id,
@@ -606,6 +654,7 @@ class MacOSComputerDriver(BaseComputerDriver):
         elem: Any,
         *,
         pid: int,
+        snapshot_id: int,
         layout: Any,
         depth: int,
         max_depth: int,
@@ -626,7 +675,7 @@ class MacOSComputerDriver(BaseComputerDriver):
         t0 = time.monotonic()
         idx = counter[0]
         counter[0] += 1
-        ref_id = f"ax-{pid}-n{idx}"
+        ref_id = f"ax-{pid}-s{snapshot_id}-n{idx}"
         self._ax_ref_cache[ref_id] = elem
 
         role = str(self._ax_attr(ax, elem, "AXRole") or "AXUnknown")
@@ -647,6 +696,13 @@ class MacOSComputerDriver(BaseComputerDriver):
         enabled = True if enabled_raw is None else bool(enabled_raw)
         focused = bool(self._ax_attr(ax, elem, "AXFocused") or False)
         bounds = self._ax_bounds_to_norm(ax, elem, layout)
+        self._ax_ref_identity[ref_id] = {
+            "role": role,
+            "title": name,
+            "bounds": bounds,
+            "pid": pid,
+            "snapshot": snapshot_id,
+        }
 
         inside_dialog = in_dialog or is_dialog
         if inside_dialog:
@@ -670,6 +726,7 @@ class MacOSComputerDriver(BaseComputerDriver):
                     ax,
                     child,
                     pid=pid,
+                    snapshot_id=snapshot_id,
                     layout=layout,
                     depth=depth + 1,
                     max_depth=max_depth,
@@ -728,7 +785,10 @@ class MacOSComputerDriver(BaseComputerDriver):
             logger.debug("DisplayLayout unavailable during snapshot_a11y: %s", exc)
             layout = None
 
+        self._ax_snapshot_counter += 1
+        snap_id = self._ax_snapshot_counter
         self._ax_ref_cache.clear()
+        self._ax_ref_identity.clear()
         nodes: List[A11yNode] = []
         counter = [0]
         truncated_flag = [False]
@@ -742,6 +802,7 @@ class MacOSComputerDriver(BaseComputerDriver):
                 ax,
                 win,
                 pid=int(target_pid),
+                snapshot_id=snap_id,
                 layout=layout,
                 depth=0,
                 max_depth=max_depth,
@@ -764,15 +825,94 @@ class MacOSComputerDriver(BaseComputerDriver):
         )
         return redact_a11y_tree(tree) if redact_secrets else tree
 
-    def _rung_ax_press(self, action: ComputerAction) -> ActionResult:
-        if action.verb.lower() != "click" or not action.target_ref:
+    def _rung_ax_press(
+        self,
+        action: ComputerAction,
+        *,
+        layout: Optional[Any] = None,
+    ) -> ActionResult:
+        if not action.target_ref:
             return ActionResult(success=False, message="not_applicable")
+        verb = action.verb.strip().lower()
         elem = self._ax_ref_cache.get(action.target_ref)
         if elem is None:
-            return ActionResult(success=False, message="ref_not_cached")
+            return ActionResult(
+                success=False,
+                blocked_reason="stale_ax_ref",
+                message=f"stale_ax_ref:missing:{action.target_ref}",
+                metadata={"attempted": True, "target_ref": action.target_ref},
+            )
         ax = _try_ax()
         if ax is None:
-            return ActionResult(success=False, message="ax_unavailable")
+            return ActionResult(
+                success=False,
+                blocked_reason="ax_unavailable",
+                message="ax_unavailable",
+                metadata={"attempted": True, "target_ref": action.target_ref},
+            )
+
+        # Re-verify live element identity against snapshot metadata before pressing.
+        expected = self._ax_ref_identity.get(action.target_ref)
+        if expected is not None:
+            if (
+                action.target_pid is not None
+                and expected.get("pid") is not None
+                and int(action.target_pid) != int(expected["pid"])
+            ):
+                return ActionResult(
+                    success=False,
+                    blocked_reason="stale_ax_ref",
+                    message=f"stale_ax_ref:pid_mismatch:{action.target_ref}",
+                    metadata={"attempted": True, "target_ref": action.target_ref},
+                )
+            live_role = self._ax_attr(ax, elem, "AXRole")
+            exp_role = expected.get("role", "")
+            if live_role is None or (exp_role and str(live_role) != exp_role):
+                return ActionResult(
+                    success=False,
+                    blocked_reason="stale_ax_ref",
+                    message=f"stale_ax_ref:role_mismatch:{action.target_ref}",
+                    metadata={"attempted": True, "target_ref": action.target_ref},
+                )
+            live_title = self._ax_attr(ax, elem, "AXTitle")
+            live_desc = self._ax_attr(ax, elem, "AXDescription")
+            live_name = str(live_title or live_desc or "")
+            exp_title = expected.get("title", "")
+            if exp_title and live_name != exp_title:
+                return ActionResult(
+                    success=False,
+                    blocked_reason="stale_ax_ref",
+                    message=f"stale_ax_ref:title_mismatch:{action.target_ref}",
+                    metadata={"attempted": True, "target_ref": action.target_ref},
+                )
+            exp_bounds = expected.get("bounds")
+            if exp_bounds is not None:
+                check_layout = layout
+                if check_layout is None:
+                    try:
+                        check_layout = self.layout()
+                    except Exception as exc:
+                        logger.debug("DisplayLayout unavailable during AX bounds check: %s", exc)
+                        check_layout = None
+                if check_layout is not None:
+                    live_bounds = self._ax_bounds_to_norm(ax, elem, check_layout)
+                    if (
+                        live_bounds is None
+                        or abs(live_bounds.x - exp_bounds.x) > 5.0
+                        or abs(live_bounds.y - exp_bounds.y) > 5.0
+                        or abs(live_bounds.width - exp_bounds.width) > 5.0
+                        or abs(live_bounds.height - exp_bounds.height) > 5.0
+                    ):
+                        return ActionResult(
+                            success=False,
+                            blocked_reason="stale_ax_ref",
+                            message=f"stale_ax_ref:bounds_mismatch:{action.target_ref}",
+                            metadata={"attempted": True, "target_ref": action.target_ref},
+                        )
+
+        if verb != "click":
+            return ActionResult(success=False, message="not_applicable")
+
         err = ax.AXUIElementPerformAction(elem, "AXPress")
         return ActionResult(
             success=(err == 0),
@@ -781,34 +921,81 @@ class MacOSComputerDriver(BaseComputerDriver):
             metadata={"attempted": True, "ax_error": int(err)},
         )
 
-    def _rung_post_to_pid(self, action: ComputerAction) -> ActionResult:
-        if action.target_pid is None or action.point is None:
+    def _rung_post_to_pid(
+        self,
+        action: ComputerAction,
+        *,
+        layout: Optional[Any] = None,
+        display_id: Optional[str] = None,
+    ) -> ActionResult:
+        if action.target_pid is None:
             return ActionResult(success=False, message="not_applicable")
+        verb = action.verb.strip().lower()
+        if verb not in ("click", "double_click", "right_click"):
+            return ActionResult(
+                success=False,
+                blocked_reason="unsupported_background_verb",
+                message=f"unsupported_post_to_pid_verb:{verb}",
+                metadata={
+                    "attempted": True,
+                    "verb": verb,
+                    "target_pid": action.target_pid,
+                },
+            )
+        if action.point is None:
+            return ActionResult(
+                success=False,
+                blocked_reason="missing_point",
+                message="post_to_pid_missing_point",
+                metadata={"attempted": True, "target_pid": action.target_pid},
+            )
         quartz = _try_quartz()
         if quartz is None:
-            return ActionResult(success=False, message="quartz_unavailable")
-        layout = self.layout()
-        gx, gy = layout.norm_to_global_point(action.point)
+            return ActionResult(
+                success=False,
+                blocked_reason="quartz_unavailable",
+                message="quartz_unavailable",
+                metadata={"attempted": True, "target_pid": action.target_pid},
+            )
+        active_layout = layout if layout is not None else self.layout()
+        active_display = display_id if display_id is not None else self._extract_display_id(action)
+        gx, gy = active_layout.norm_to_global_point(action.point, display_id=active_display)
         src = self._new_event_source(quartz)
-        down = quartz.CGEventCreateMouseEvent(
-            src, quartz.kCGEventLeftMouseDown, (gx, gy), quartz.kCGMouseButtonLeft
+        down_t = (
+            quartz.kCGEventRightMouseDown
+            if verb == "right_click"
+            else quartz.kCGEventLeftMouseDown
         )
-        up = quartz.CGEventCreateMouseEvent(
-            src, quartz.kCGEventLeftMouseUp, (gx, gy), quartz.kCGMouseButtonLeft
+        up_t = (
+            quartz.kCGEventRightMouseUp
+            if verb == "right_click"
+            else quartz.kCGEventLeftMouseUp
+        )
+        btn = (
+            quartz.kCGMouseButtonRight
+            if verb == "right_click"
+            else quartz.kCGMouseButtonLeft
         )
         win_num = int(action.metadata.get("window_number", 0))
-        for ev in (down, up):
-            quartz.CGEventSetIntegerValueField(
-                ev, CG_EVENT_FIELD_WINDOW_UNDER_MOUSE, win_num
-            )
-            quartz.CGEventSetIntegerValueField(
-                ev, CG_EVENT_FIELD_WINDOW_UNDER_MOUSE_SUB, win_num
-            )
-            quartz.CGEventPostToPid(int(action.target_pid), ev)
+        clicks = 2 if verb == "double_click" else 1
+        click_state_field = getattr(quartz, "kCGMouseEventClickState", None)
+        for n in range(1, clicks + 1):
+            down = quartz.CGEventCreateMouseEvent(src, down_t, (gx, gy), btn)
+            up = quartz.CGEventCreateMouseEvent(src, up_t, (gx, gy), btn)
+            for ev in (down, up):
+                if click_state_field is not None:
+                    quartz.CGEventSetIntegerValueField(ev, click_state_field, n)
+                quartz.CGEventSetIntegerValueField(
+                    ev, CG_EVENT_FIELD_WINDOW_UNDER_MOUSE, win_num
+                )
+                quartz.CGEventSetIntegerValueField(
+                    ev, CG_EVENT_FIELD_WINDOW_UNDER_MOUSE_SUB, win_num
+                )
+                quartz.CGEventPostToPid(int(action.target_pid), ev)
         return ActionResult(
             success=True,
             delivered_via="cg_post_to_pid",
-            message=f"posted_to_pid:{action.target_pid}",
+            message=f"posted_to_pid:{action.target_pid}:{verb}",
             metadata={"attempted": True},
         )
 
@@ -870,8 +1057,15 @@ class MacOSComputerDriver(BaseComputerDriver):
 
         return True, "+".join(tokens)
 
-    def _rung_hid_tagged(self, action: ComputerAction) -> ActionResult:
+    def _rung_hid_tagged(
+        self,
+        action: ComputerAction,
+        *,
+        layout: Optional[Any] = None,
+        display_id: Optional[str] = None,
+    ) -> ActionResult:
         verb = action.verb.strip().lower()
+        active_display = display_id if display_id is not None else self._extract_display_id(action)
 
         # Verbs that do not require CoreGraphics Quartz.
         if verb == "wait":
@@ -921,7 +1115,8 @@ class MacOSComputerDriver(BaseComputerDriver):
         src = self._new_event_source(quartz)
 
         if verb in ("click", "double_click", "right_click", "move") and action.point is not None:
-            gx, gy = self.layout().norm_to_global_point(action.point)
+            active_layout = layout if layout is not None else self.layout()
+            gx, gy = active_layout.norm_to_global_point(action.point, display_id=active_display)
             if verb == "move":
                 ev = quartz.CGEventCreateMouseEvent(
                     src, quartz.kCGEventMouseMoved, (gx, gy), quartz.kCGMouseButtonLeft
@@ -963,26 +1158,42 @@ class MacOSComputerDriver(BaseComputerDriver):
             )
 
         if verb == "drag" and action.point is not None and action.end_point is not None:
-            layout = self.layout()
-            sx, sy = layout.norm_to_global_point(action.point)
-            ex, ey = layout.norm_to_global_point(action.end_point)
+            active_layout = layout if layout is not None else self.layout()
+            sx, sy = active_layout.norm_to_global_point(action.point, display_id=active_display)
+            ex, ey = active_layout.norm_to_global_point(action.end_point, display_id=active_display)
+            # Validate steps BEFORE posting kCGEventLeftMouseDown so button never sticks down.
+            try:
+                raw_steps = action.metadata.get("steps", 8)
+                if isinstance(raw_steps, bool):
+                    raise ValueError("steps cannot be bool")
+                steps = max(2, min(20, int(raw_steps)))
+            except (TypeError, ValueError) as exc:
+                return ActionResult(
+                    success=False,
+                    blocked_reason="invalid_drag_steps",
+                    message=f"invalid_drag_steps:{exc}",
+                    metadata={"attempted": False},
+                )
             down = quartz.CGEventCreateMouseEvent(
                 src, quartz.kCGEventLeftMouseDown, (sx, sy), quartz.kCGMouseButtonLeft
             )
             quartz.CGEventPost(quartz.kCGHIDEventTap, down)
-            steps = max(2, min(20, int(action.metadata.get("steps", 8))))
-            for i in range(1, steps + 1):
-                t = i / float(steps)
-                ix = sx + (ex - sx) * t
-                iy = sy + (ey - sy) * t
-                drag_ev = quartz.CGEventCreateMouseEvent(
-                    src, quartz.kCGEventLeftMouseDragged, (ix, iy), quartz.kCGMouseButtonLeft
+            last_x, last_y = sx, sy
+            try:
+                for i in range(1, steps + 1):
+                    t = i / float(steps)
+                    ix = sx + (ex - sx) * t
+                    iy = sy + (ey - sy) * t
+                    drag_ev = quartz.CGEventCreateMouseEvent(
+                        src, quartz.kCGEventLeftMouseDragged, (ix, iy), quartz.kCGMouseButtonLeft
+                    )
+                    quartz.CGEventPost(quartz.kCGHIDEventTap, drag_ev)
+                    last_x, last_y = ix, iy
+            finally:
+                up = quartz.CGEventCreateMouseEvent(
+                    src, quartz.kCGEventLeftMouseUp, (last_x, last_y), quartz.kCGMouseButtonLeft
                 )
-                quartz.CGEventPost(quartz.kCGHIDEventTap, drag_ev)
-            up = quartz.CGEventCreateMouseEvent(
-                src, quartz.kCGEventLeftMouseUp, (ex, ey), quartz.kCGMouseButtonLeft
-            )
-            quartz.CGEventPost(quartz.kCGHIDEventTap, up)
+                quartz.CGEventPost(quartz.kCGHIDEventTap, up)
             return ActionResult(
                 success=True,
                 delivered_via="cg_hid_tagged",
@@ -992,7 +1203,8 @@ class MacOSComputerDriver(BaseComputerDriver):
 
         if verb == "scroll":
             if action.point is not None:
-                gx, gy = self.layout().norm_to_global_point(action.point)
+                active_layout = layout if layout is not None else self.layout()
+                gx, gy = active_layout.norm_to_global_point(action.point, display_id=active_display)
                 mv = quartz.CGEventCreateMouseEvent(
                     src, quartz.kCGEventMouseMoved, (gx, gy), quartz.kCGMouseButtonLeft
                 )
@@ -1111,11 +1323,70 @@ class MacOSComputerDriver(BaseComputerDriver):
                 blocked_reason="stale_fence",
                 message="stale_generation_id",
             )
+        display_id = self._extract_display_id(action)
+        validated_layout: Optional[Any] = None
+        needs_layout = (
+            action.generation_id is not None
+            or action.point is not None
+            or action.end_point is not None
+            or display_id is not None
+        )
+        if needs_layout:
+            current_layout = self.layout()
+            with self._layout_lock:
+                captured = (
+                    self._generation_layouts.get(int(action.generation_id))
+                    if action.generation_id is not None
+                    else None
+                )
+                layout_changed = (
+                    (captured is not None and current_layout.displays != captured.displays)
+                    or (
+                        self._last_layout_signature is not None
+                        and current_layout.displays != self._last_layout_signature
+                    )
+                )
+                if layout_changed:
+                    self.fence.advance()
+                self._last_layout_signature = current_layout.displays
+                self._generation_layouts[self.fence.current_generation] = current_layout
+                if len(self._generation_layouts) > 16:
+                    for old_gen in sorted(self._generation_layouts)[:-16]:
+                        self._generation_layouts.pop(old_gen, None)
+            if not self.fence.validate(action.generation_id):
+                return ActionResult(
+                    success=False,
+                    stale_fence=True,
+                    blocked_reason="stale_fence",
+                    message="display_layout_changed",
+                )
+            if display_id is not None:
+                try:
+                    current_layout.get_display(display_id)
+                except KeyError:
+                    return ActionResult(
+                        success=False,
+                        stale_fence=True,
+                        blocked_reason="stale_fence",
+                        message=f"unknown_display:{display_id}",
+                    )
+            validated_layout = current_layout
+
         return self.actionability.execute_monotonic_chain(
             (
-                ("ax_press", lambda: self._rung_ax_press(action)),
-                ("cg_post_to_pid", lambda: self._rung_post_to_pid(action)),
-                ("cg_hid_tagged", lambda: self._rung_hid_tagged(action)),
+                ("ax_press", lambda: self._rung_ax_press(action, layout=validated_layout)),
+                (
+                    "cg_post_to_pid",
+                    lambda: self._rung_post_to_pid(
+                        action, layout=validated_layout, display_id=display_id
+                    ),
+                ),
+                (
+                    "cg_hid_tagged",
+                    lambda: self._rung_hid_tagged(
+                        action, layout=validated_layout, display_id=display_id
+                    ),
+                ),
             )
         )
 
@@ -1185,12 +1456,16 @@ class MacOSComputerDriver(BaseComputerDriver):
             return self.app_history.most_recent() or (None, "")
         return (pid, name)
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
         self._require_darwin()
         quartz = _try_quartz()
         if quartz is None:
             return self.frontmost_app()
-        gx, gy = self.layout().norm_to_global_point(point)
+        gx, gy = self.layout().norm_to_global_point(point, display_id=display_id)
         opts = (
             quartz.kCGWindowListOptionOnScreenOnly
             | quartz.kCGWindowListExcludeDesktopElements

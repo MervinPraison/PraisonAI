@@ -9,7 +9,7 @@ Exposes seven desktop visual-guidance and computer-use tools on an
 - ``computer_annotate`` (non-destructive single or batch visual overlay annotation, up to 16 shapes)
 - ``computer_stop`` (emergency stop — releases modifiers and clears overlays)
 - ``computer_decide`` (read-only next-step / tier decision)
-- ``computer_set_mode`` (switch execution mode between dry-run, guide, background, drive)
+- ``computer_set_mode`` (switch execution mode within host-configured max_mode policy)
 
 ``praisonai.computer`` is imported lazily at call time so ``praisonai-mcp``
 keeps zero PyPI dependency on ``praisonai`` (preserving the Tier 2
@@ -37,8 +37,25 @@ _INSTALL_ERROR = (
 
 MAX_ANNOTATE_SHAPES: int = 16
 
-_VALID_MODES: Tuple[str, ...] = ("dry-run", "guide", "background", "drive")
+_VALID_MODES: Tuple[str, ...] = ("dry-run", "guide", "review", "background", "drive")
 _MODE_ALIASES: Dict[str, str] = {"act": "drive"}
+_MODE_RANK: Dict[str, int] = {
+    "dry-run": 0,
+    "guide": 1,
+    "review": 2,
+    "background": 3,
+    "drive": 4,
+}
+
+
+def _normalize_mode(value: Any) -> str:
+    """Normalize a mode enum or string into its canonical lowercase form."""
+    if isinstance(value, Enum):
+        raw = str(value.value)
+    else:
+        raw = str(value or "")
+    norm = raw.strip().lower().replace("_", "-")
+    return _MODE_ALIASES.get(norm, norm)
 
 _ENCODED_IMAGE_MIMES = frozenset(
     {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
@@ -291,6 +308,8 @@ def register_computer_mcp_tools(
     server: Any,
     mode: str = "guide",
     driver: Any = None,
+    max_mode: Optional[str] = None,
+    mode_approval_cb: Optional[Callable[[str, str], bool]] = None,
 ) -> List[str]:
     """Register computer-use tools on an MCP server or tool registry.
 
@@ -299,12 +318,26 @@ def register_computer_mcp_tools(
             ``server._tool_registry``) or any registry exposing ``register()``.
         mode: ComputerTools mode (default ``"guide"``).
         driver: Optional driver instance forwarded to ``ComputerTools``.
+        max_mode: Host-configured mode ceiling (defaults to the initial ``mode``).
+            Escalations above ``max_mode`` are rejected by ``computer_set_mode``.
+        mode_approval_cb: Optional ``(current_mode, target_mode) -> bool`` callback
+            required to approve escalations into ``"drive"`` mode.
 
     Returns:
         List of registered MCP tool names.
     """
     registry = getattr(server, "_tool_registry", server)
     state: Dict[str, Any] = {"tools": None}
+    initial_mode_norm = _normalize_mode(mode)
+    if max_mode is None:
+        ceiling_mode = initial_mode_norm if initial_mode_norm in _MODE_RANK else "guide"
+    else:
+        ceiling_mode = _normalize_mode(max_mode)
+        if ceiling_mode not in _MODE_RANK:
+            raise ValueError(
+                f"Invalid max_mode {max_mode!r}. Expected one of {', '.join(_VALID_MODES)}."
+            )
+    ceiling_rank = _MODE_RANK[ceiling_mode]
 
     def _resolve_backend() -> Tuple[Optional[Any], Optional[str]]:
         if state["tools"] is not None:
@@ -596,18 +629,12 @@ def register_computer_mcp_tools(
         return "Error: ComputerTools does not expose decide or engine.resolve_action"
 
     def computer_set_mode(mode: str) -> Any:
-        """Switch the active computer execution mode (dry-run, guide, background, drive)."""
+        """Switch the active computer execution mode within host-configured policy."""
         backend, err = _resolve_backend()
         if err is not None:
             return err
 
-        for candidate in ("set_mode", "computer_set_mode"):
-            fn = getattr(backend, candidate, None)
-            if callable(fn):
-                return _serialize_result(_invoke_matching(fn, {"mode": mode}))
-
-        norm = str(mode or "").strip().lower().replace("_", "-")
-        norm = _MODE_ALIASES.get(norm, norm)
+        norm = _normalize_mode(mode)
         if norm not in _VALID_MODES:
             return (
                 f"Error: invalid computer mode {mode!r}. "
@@ -615,7 +642,60 @@ def register_computer_mcp_tools(
             )
 
         current = getattr(backend, "mode", None)
-        previous_mode = current.value if isinstance(current, Enum) else str(current or "")
+        previous_mode = (
+            _normalize_mode(current)
+            if current is not None
+            else (initial_mode_norm if initial_mode_norm in _MODE_RANK else "guide")
+        )
+        prev_rank = _MODE_RANK.get(previous_mode, _MODE_RANK["guide"])
+        target_rank = _MODE_RANK[norm]
+
+        if target_rank > ceiling_rank:
+            return {
+                "ok": False,
+                "error": "mode_escalation_blocked",
+                "reason": (
+                    f"Cannot escalate computer mode from {previous_mode!r} to {norm!r}: "
+                    f"exceeds host max_mode ceiling {ceiling_mode!r}."
+                ),
+                "previous_mode": previous_mode,
+                "requested_mode": norm,
+                "mode": previous_mode,
+                "max_mode": ceiling_mode,
+            }
+
+        if norm == "drive" and target_rank > prev_rank:
+            approved = False
+            if callable(mode_approval_cb):
+                try:
+                    approved = bool(mode_approval_cb(previous_mode, norm))
+                except Exception as exc:
+                    logger.warning(
+                        "mode_approval_cb failed for %r -> %r: %s",
+                        previous_mode,
+                        norm,
+                        exc,
+                    )
+                    approved = False
+            if not approved:
+                return {
+                    "ok": False,
+                    "error": "mode_escalation_blocked",
+                    "reason": (
+                        f"Escalating computer mode from {previous_mode!r} to 'drive' "
+                        "requires host approval."
+                    ),
+                    "previous_mode": previous_mode,
+                    "requested_mode": norm,
+                    "mode": previous_mode,
+                    "max_mode": ceiling_mode,
+                }
+
+        for candidate in ("set_mode", "computer_set_mode"):
+            fn = getattr(backend, candidate, None)
+            if callable(fn):
+                return _serialize_result(_invoke_matching(fn, {"mode": mode}))
+
         if isinstance(current, Enum):
             new_mode_obj: Any = type(current)(norm)
         else:
@@ -627,6 +707,7 @@ def register_computer_mcp_tools(
             engine.mode = new_mode_obj
 
         return {
+            "ok": True,
             "previous_mode": previous_mode,
             "mode": norm,
             "stopped": bool(getattr(backend, "stopped", False)),
@@ -813,7 +894,7 @@ def register_computer_mcp_tools(
     registry.register(
         name="computer_set_mode",
         handler=computer_set_mode,
-        description="Switch the computer execution mode (dry-run, guide, background, or drive).",
+        description="Switch the computer execution mode (dry-run, guide, review, background, or drive) within host policy.",
         input_schema={
             "type": "object",
             "properties": {

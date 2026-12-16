@@ -140,7 +140,12 @@ class Computer:
         *,
         return_image: bool = False,
     ) -> Any:
-        """Capture a screenshot frame (and raw bytes metadata when ``return_image=False``)."""
+        """Capture a privacy-checked, secure-rect-masked screenshot frame.
+
+        Delegates to ``observe_screen(include_a11y=False)`` so privacy pause
+        checks and secure-rect masking always run before any bytes are cached
+        or returned.
+        """
         obs = self.tools.observe_screen(
             display_id=display_id,
             include_a11y=False,

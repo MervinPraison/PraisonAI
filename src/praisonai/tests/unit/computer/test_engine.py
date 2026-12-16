@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 import threading
 import time
+from dataclasses import dataclass
+from unittest.mock import patch
 import pytest
 
 from praisonaiagents.computer.protocols import (
@@ -13,6 +16,8 @@ from praisonaiagents.computer.protocols import (
     A11yTree,
     ActionResult,
     ComputerAction,
+    ConfirmPillRequest,
+    ConfirmPillResult,
     DisplayGeometry,
     FrameEnvelope,
     NormPoint,
@@ -295,12 +300,15 @@ class TestStreamGuardAndIdempotency:
 class TestLatencyEngineAndRouter:
     def test_instant_command_grammar_t0(self) -> None:
         g = InstantCommandGrammar()
+        expected_mod = "cmd" if sys.platform == "darwin" else "ctrl"
         assert g.parse("scroll down").verb == "scroll"
         assert g.parse("scroll down").delta_y < 0
         assert g.parse("scroll up").delta_y > 0
         assert g.parse("press enter").key == "return"
-        assert g.parse("copy").keys == ("cmd", "c")
-        assert g.parse("paste").keys == ("cmd", "v")
+        assert g.parse("copy").keys == (expected_mod, "c")
+        assert g.parse("paste").keys == (expected_mod, "v")
+        assert InstantCommandGrammar(platform_name="darwin").parse("copy").keys == ("cmd", "c")
+        assert InstantCommandGrammar(platform_name="linux").parse("copy").keys == ("ctrl", "c")
         assert g.parse("stop").verb == "stop"
         assert g.parse("pause").verb == "wait"
         assert g.parse("open quarterly report and summarize") is None
@@ -435,3 +443,124 @@ class TestLatencyEngineAndRouter:
         assert timeout_batch.success is False
         assert timeout_batch.failed_step == 0
         assert "timed out" in timeout_batch.error
+
+    def test_latency_engine_rechecks_preemption_after_confirm_and_before_dispatch(self) -> None:
+        from praisonai.computer.preemption import PreemptionController
+
+        driver = MockComputerDriver(frontmost=(1001, "Safari"))
+        preempt = PreemptionController(
+            release_modifiers=driver.release_all_modifiers,
+            register_atexit=False,
+        )
+
+        class _PreemptDuringConfirmOverlay(_RecordingOverlay):
+            def request_confirmation(self, request: ConfirmPillRequest) -> ConfirmPillResult:
+                # Simulate session stop / human preemption firing right before approval returns.
+                preempt.preempt("session_stopped")
+                return ConfirmPillResult(
+                    request_id=request.request_id,
+                    approved=True,
+                    physical_verified=True,
+                )
+
+        engine = LatencyEngine(
+            mode=ExecutionMode.REVIEW,
+            driver=driver,
+            overlay=_PreemptDuringConfirmOverlay(),
+            preemption=preempt,
+        )
+        res = engine.execute_action(
+            ComputerAction(verb="click", point=NormPoint(200.0, 200.0), app_name="Safari"),
+            frame=driver.capture_frame(),
+        )
+        assert res.success is False
+        assert res.blocked_reason == "preempted:session_stopped"
+        assert driver.executed_actions == []
+
+        # Pre-dispatch recheck catches preemption triggered after safety/actionability checks.
+        preempt2 = PreemptionController(register_atexit=False)
+
+        class _PreemptingIdempotency(IdempotencyLock):
+            def try_acquire(self, action, frame_hash):
+                preempt2.preempt("late_preempt")
+                return super().try_acquire(action, frame_hash)
+
+        engine2 = LatencyEngine(
+            mode=ExecutionMode.DRIVE,
+            driver=driver,
+            preemption=preempt2,
+            idempotency_lock=_PreemptingIdempotency(),
+        )
+        res2 = engine2.execute_action(
+            ComputerAction(verb="click", point=NormPoint(250.0, 250.0), app_name="Safari"),
+            frame=driver.capture_frame(),
+        )
+        assert res2.success is False
+        assert res2.blocked_reason == "preempted:late_preempt"
+        assert driver.executed_actions == []
+
+
+class TestCodingAgentBridgeRegistryAndAsync:
+    def test_alias_mapping_and_async_execute_sync_and_inside_running_loop(self) -> None:
+        from praisonai.computer.engine.coding_bridge import CodingAgentBridge
+
+        assert CodingAgentBridge.resolve_registry_backend_id("claude") == "claude-code"
+        assert CodingAgentBridge.resolve_registry_backend_id("praisonai-code") == "claude-code"
+        assert CodingAgentBridge.resolve_registry_backend_id("codex") == "codex-cli"
+        assert CodingAgentBridge.resolve_registry_backend_id("gemini") == "gemini-cli"
+        assert CodingAgentBridge.resolve_registry_backend_id("grok") == "grok-cli"
+
+        @dataclass
+        class _FakeCliResult:
+            content: str
+            error: str | None = None
+            metadata: dict = None  # type: ignore[assignment]
+
+            def __post_init__(self) -> None:
+                if self.metadata is None:
+                    self.metadata = {}
+
+        resolved_ids: list[str] = []
+
+        class _FakeAsyncBackend:
+            async def execute(self, prompt: str, **kwargs):
+                await asyncio.sleep(0)
+                if "fail" in prompt:
+                    return _FakeCliResult(content="", error="cli exited 1", metadata={"return_code": 1})
+                return _FakeCliResult(content=f"REAL_OUTPUT:{prompt}", metadata={"return_code": 0})
+
+        def _fake_resolve(backend_id: str):
+            resolved_ids.append(backend_id)
+            return _FakeAsyncBackend()
+
+        bridge = CodingAgentBridge(default_backend="claude")
+        with patch("praisonai_code.cli_backends.resolve_cli_backend", side_effect=_fake_resolve):
+            # 1. Outside event loop: maps "claude" -> "claude-code" and awaits coroutine
+            res = bridge.execute("@claude refactor parser")
+            assert res.success is True
+            assert res.output == "REAL_OUTPUT:refactor parser"
+            assert "<coroutine" not in res.output
+            assert res.metadata["backend_id"] == "claude-code"
+            assert resolved_ids[-1] == "claude-code"
+
+            # 2. Maps "codex" -> "codex-cli" and "gemini" -> "gemini-cli"
+            res_codex = bridge.execute("@codex fix tests")
+            assert res_codex.success is True
+            assert res_codex.metadata["backend_id"] == "codex-cli"
+            res_gem = bridge.execute("@gemini explain diff")
+            assert res_gem.success is True
+            assert res_gem.metadata["backend_id"] == "gemini-cli"
+
+            # 3. Error / non-zero return_code propagates cleanly
+            res_err = bridge.execute("@claude fail now")
+            assert res_err.success is False
+            assert "cli exited 1" in res_err.error
+
+            # 4. Inside an already running asyncio event loop: helper thread awaits cleanly
+            async def _call_inside_loop():
+                return bridge.execute("@praisonai-code run pytest")
+
+            res_in_loop = asyncio.run(_call_inside_loop())
+            assert res_in_loop.success is True
+            assert res_in_loop.output == "REAL_OUTPUT:run pytest"
+            assert res_in_loop.metadata["backend_id"] == "claude-code"

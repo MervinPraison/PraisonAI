@@ -400,8 +400,6 @@ class ToolResolver:
                             lambda n: self._resolve_from_praisonai_tools(n)),
             _CallableSource("core-registry",
                             lambda n: self._resolve_from_registry(n)),
-            _CallableSource("computer-tools",
-                            lambda n: self._resolve_from_computer_tools(n)),
         ]
 
     def _entry_point_sources(self) -> List[ToolSource]:
@@ -552,24 +550,24 @@ class ToolResolver:
         
         return None
     
-    def _resolve_from_wrapper_registry(self, name: str) -> Optional[Callable]:
-        """Resolve tool from the wrapper ToolRegistry.
+    def _resolve_from_wrapper_registry(
+        self, name: str
+    ) -> Union[Optional[Callable], _ResolveResult]:
+        """Resolve tool from the wrapper ToolRegistry or built-in wrapper toolkits.
         
         Args:
             name: Tool name to resolve
             
         Returns:
-            Callable if found, None otherwise
+            Callable or _ResolveResult if found, None otherwise
         """
-        if self._registry is None:
-            return None
-        
-        tool = self._registry.get_function(name)
-        if tool is not None:
-            logger.debug(f"Resolved '{name}' from wrapper ToolRegistry")
-            return tool
-        
-        return None
+        if self._registry is not None:
+            tool = self._registry.get_function(name)
+            if tool is not None:
+                logger.debug(f"Resolved '{name}' from wrapper ToolRegistry")
+                return tool
+
+        return self._resolve_from_computer_tools(name)
     
     def _resolve_from_registry(self, name: str) -> Optional[Callable]:
         """Resolve tool from the global tool registry.

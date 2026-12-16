@@ -68,6 +68,7 @@ class OpenAIRealtimeSession:
         self.config = config or OpenAIRealtimeConfig()
         self._transport = transport
         self._owns_transport: bool = False
+        self._reader_task: Optional[asyncio.Task[Any]] = None
         self._driver = driver
         self._echo_gate = echo_gate
         self._frame_gate = frame_gate
@@ -157,6 +158,128 @@ class OpenAIRealtimeSession:
                 self._transport = None
                 self._owns_transport = False
 
+    def _transport_supports_receive(self) -> bool:
+        if self._transport is None:
+            return False
+        return callable(getattr(self._transport, "recv", None)) or callable(
+            getattr(self._transport, "__aiter__", None)
+        )
+
+    @staticmethod
+    def _decode_incoming_message(raw: Any) -> Optional[Mapping[str, Any]]:
+        if raw is None:
+            return None
+        if isinstance(raw, Mapping):
+            return raw
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        if isinstance(raw, str):
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, Mapping) else None
+        return None
+
+    async def _reader_loop(self, transport: Any) -> None:
+        my_task = asyncio.current_task()
+        recv_fn = getattr(transport, "recv", None)
+        use_recv = callable(recv_fn)
+        try:
+            if use_recv:
+                while (
+                    self._reader_task is my_task
+                    and self._transport is transport
+                    and self.state == "connected"
+                ):
+                    raw = recv_fn()
+                    if asyncio.iscoroutine(raw) or hasattr(raw, "__await__"):
+                        raw = await raw
+                    if raw is None:
+                        break
+                    if self._reader_task is not my_task or self.state != "connected":
+                        break
+                    try:
+                        msg = self._decode_incoming_message(raw)
+                    except json.JSONDecodeError as exc:
+                        logger.warning("OpenAIRealtimeSession received invalid JSON: %s", exc)
+                        self._emit_event(
+                            RealtimeEvent(
+                                kind="error",
+                                text=f"invalid_json:{exc}",
+                                raw={"raw": str(raw)[:256]},
+                            )
+                        )
+                        continue
+                    if msg is not None:
+                        await self.handle_server_event(msg)
+            else:
+                async for raw in transport:
+                    if (
+                        self._reader_task is not my_task
+                        or self._transport is not transport
+                        or self.state != "connected"
+                    ):
+                        break
+                    if raw is None:
+                        continue
+                    try:
+                        msg = self._decode_incoming_message(raw)
+                    except json.JSONDecodeError as exc:
+                        logger.warning("OpenAIRealtimeSession received invalid JSON: %s", exc)
+                        self._emit_event(
+                            RealtimeEvent(
+                                kind="error",
+                                text=f"invalid_json:{exc}",
+                                raw={"raw": str(raw)[:256]},
+                            )
+                        )
+                        continue
+                    if msg is not None:
+                        await self.handle_server_event(msg)
+        except asyncio.CancelledError:
+            raise
+        except (StopAsyncIteration, EOFError):
+            pass
+        except Exception as exc:
+            if type(exc).__name__ == "ConnectionClosedOK":
+                pass
+            elif self._reader_task is my_task and self._transport is transport and self.state == "connected":
+                logger.warning("OpenAIRealtimeSession reader closed unexpectedly: %s", exc)
+                self.state = "disconnected"
+                self._emit_event(
+                    RealtimeEvent(
+                        kind="error",
+                        text=f"transport_closed:{exc}",
+                        raw={"error": str(exc), "exc_type": type(exc).__name__},
+                    )
+                )
+        finally:
+            if self._reader_task is my_task:
+                self._reader_task = None
+
+    def _start_reader_task(self) -> Optional[asyncio.Task[Any]]:
+        if not self._transport_supports_receive():
+            return None
+        if self._reader_task is not None and not self._reader_task.done():
+            return self._reader_task
+        transport = self._transport
+        self._reader_task = asyncio.create_task(
+            self._reader_loop(transport),
+            name="openai-realtime-reader",
+        )
+        return self._reader_task
+
+    async def _stop_reader_task(self) -> None:
+        task = self._reader_task
+        self._reader_task = None
+        if task is None or task.done():
+            return
+        if task is asyncio.current_task():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
     async def connect(self) -> None:
         """Open the OpenAI Realtime connection and send ``session.update``."""
         self.state = "connecting"
@@ -167,9 +290,12 @@ class OpenAIRealtimeSession:
         self._image_ring.clear()
         await self._send_json(self.build_session_update())
         self.state = "connected"
+        self._start_reader_task()
 
     async def disconnect(self) -> None:
         """Close the OpenAI Realtime session and release held modifiers."""
+        self.state = "disconnecting"
+        await self._stop_reader_task()
         self._safe_release_modifiers()
         await self._close_transport()
         self.state = "disconnected"
@@ -191,6 +317,8 @@ class OpenAIRealtimeSession:
 
     async def rollover(self) -> None:
         """Perform a proactive session rollover before the 30-minute hard cap."""
+        self.state = "reconnecting"
+        await self._stop_reader_task()
         self._safe_release_modifiers()
         if self._owns_transport:
             await self._close_transport()
@@ -199,6 +327,8 @@ class OpenAIRealtimeSession:
         self._image_ring.clear()
         self.connected_at = self._clock()
         await self._send_json(self.build_session_update())
+        self.state = "connected"
+        self._start_reader_task()
         self._emit_event(
             RealtimeEvent(
                 kind="session_rollover",

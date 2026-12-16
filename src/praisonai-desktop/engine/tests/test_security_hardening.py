@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import threading
 import unittest
@@ -317,6 +318,146 @@ class BearerTokenAuthTests(unittest.TestCase):
             self.assertEqual(
                 resp.headers.get("Access-Control-Allow-Origin"),
                 "tauri://localhost",
+            )
+
+
+class EngineTokenPersistenceAndCliAuthTests(unittest.TestCase):
+    """engine.token 0600 atomic persistence and cli.py Bearer header injection."""
+
+    TOKEN = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+    def setUp(self):
+        self._prev_token = os.environ.get("PRAISONAI_ENGINE_TOKEN")
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="praison-tok-test-")
+        self.data_dir = pathlib.Path(self._tmpdir.name)
+        self._desktop_root = pathlib.Path(__file__).resolve().parents[2]
+        cli_path = self._desktop_root / "cli.py"
+        spec = importlib.util.spec_from_file_location("desktop_cli_security", cli_path)
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+        if self._prev_token is None:
+            os.environ.pop("PRAISONAI_ENGINE_TOKEN", None)
+        else:
+            os.environ["PRAISONAI_ENGINE_TOKEN"] = self._prev_token
+
+    def test_engine_token_persisted_atomically_0600_and_unlinked_on_shutdown(self):
+        import stat
+
+        os.environ["PRAISONAI_ENGINE_TOKEN"] = self.TOKEN
+        token_file = self.data_dir / "engine.token"
+        written = server.write_engine_token(path=token_file)
+        self.assertEqual(written, token_file)
+        self.assertTrue(token_file.is_file())
+        self.assertEqual(token_file.read_text(encoding="utf-8").strip(), self.TOKEN)
+        if os.name != "nt":
+            mode = stat.S_IMODE(token_file.stat().st_mode)
+            self.assertEqual(mode, 0o600, f"engine.token must be 0600, got {oct(mode)}")
+
+        # A newer engine replacing engine.token must not be clobbered by old shutdown.
+        newer = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+        server.write_engine_token(token=newer, path=token_file)
+        server.clear_engine_token(path=token_file)
+        self.assertTrue(token_file.is_file(), "old engine clobbered newer engine.token")
+        self.assertEqual(token_file.read_text(encoding="utf-8").strip(), newer)
+
+        # Matching token is cleanly unlinked on shutdown.
+        os.environ["PRAISONAI_ENGINE_TOKEN"] = newer
+        server.clear_engine_token(path=token_file)
+        self.assertFalse(token_file.exists(), "engine.token must be unlinked on shutdown")
+
+        # Empty env removes any stale token file and writes nothing.
+        server.write_engine_token(token=self.TOKEN, path=token_file)
+        os.environ.pop("PRAISONAI_ENGINE_TOKEN", None)
+        self.assertIsNone(server.write_engine_token(path=token_file))
+        self.assertFalse(token_file.exists())
+
+    def test_cli_loads_token_env_first_then_file_and_injects_bearer_headers(self):
+        import io
+        import types
+
+        token_file = self.data_dir / "engine.token"
+        server.write_engine_token(token=self.TOKEN, path=token_file)
+
+        # File fallback when env is unset.
+        os.environ.pop("PRAISONAI_ENGINE_TOKEN", None)
+        self.assertEqual(self.cli._load_engine_token(home=str(self.data_dir)), self.TOKEN)
+
+        # Env takes precedence over file.
+        os.environ["PRAISONAI_ENGINE_TOKEN"] = "env-override-token"
+        self.assertEqual(
+            self.cli._load_engine_token(home=str(self.data_dir)),
+            "env-override-token",
+        )
+        os.environ.pop("PRAISONAI_ENGINE_TOKEN", None)
+
+        # Capture Authorization headers on /chat, /approve/{aid}, and _http_json.
+        seen = []
+
+        class _FakeSseResp:
+            def __init__(self, lines):
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            seen.append((req.full_url, dict(req.header_items())))
+            if "/chat" in req.full_url:
+                return _FakeSseResp([
+                    b'event: approval_request\n',
+                    b'data: {"approval_id": "ap-cli-1"}\n\n',
+                    b'event: delta\n',
+                    b'data: {"text": "hello"}\n\n',
+                ])
+            return _FakeSseResp([])
+
+        orig_urlopen = self.cli.urllib.request.urlopen
+        orig_live_port = self.cli._live_port
+        orig_stdout = sys.stdout
+        self.cli.urllib.request.urlopen = _fake_urlopen
+        self.cli._live_port = lambda home=None: "54321"
+        sys.stdout = io.StringIO()
+        try:
+            args = types.SimpleNamespace(
+                prompt="hi",
+                chat_id="cli-test",
+                no_tools=False,
+                approve=True,
+                home=str(self.data_dir),
+                timeout=5.0,
+            )
+            rc = self.cli.cmd_chat(args)
+            self.cli._http_json(
+                "http://127.0.0.1:54321/settings", home=str(self.data_dir)
+            )
+        finally:
+            sys.stdout = orig_stdout
+            self.cli.urllib.request.urlopen = orig_urlopen
+            self.cli._live_port = orig_live_port
+
+        self.assertEqual(rc, 0)
+        urls = [u for u, _ in seen]
+        self.assertTrue(any("/chat" in u for u in urls), urls)
+        self.assertTrue(any("/approve/ap-cli-1" in u for u in urls), urls)
+        self.assertTrue(any("/settings" in u for u in urls), urls)
+        for url, hdrs in seen:
+            lowered = {k.lower(): v for k, v in hdrs.items()}
+            self.assertEqual(
+                lowered.get("authorization"),
+                f"Bearer {self.TOKEN}",
+                f"missing Bearer header on {url}: {hdrs}",
             )
 
 

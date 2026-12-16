@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
@@ -170,18 +171,23 @@ def _coerce_batch_step(item: Union[BatchStep, Mapping[str, Any], str]) -> BatchS
                 point = NormPoint(x=float(pt_raw[0]), y=float(pt_raw[1])).clamped()
             elif "x" in item and "y" in item:
                 point = NormPoint(x=float(item["x"]), y=float(item["y"])).clamped()
-            action = ComputerAction(
-                verb=str(item.get("verb", "wait")),
-                point=point,
-                text=str(item.get("text", "")),
-                key=str(item.get("key", "")),
-                keys=tuple(item.get("keys") or ()),
-                delta_x=int(item.get("delta_x", 0)),
-                delta_y=int(item.get("delta_y", 0)),
-                target_ref=item.get("target_ref"),
-                app_name=str(item.get("app_name", "")),
-                duration_ms=int(item.get("duration_ms", 0)),
-            )
+            action_kwargs: Dict[str, Any] = {
+                "verb": str(item.get("verb", "wait")),
+                "point": point,
+                "text": str(item.get("text", "")),
+                "key": str(item.get("key", "")),
+                "keys": tuple(item.get("keys") or ()),
+                "delta_x": int(item.get("delta_x", 0)),
+                "delta_y": int(item.get("delta_y", 0)),
+                "target_ref": item.get("target_ref"),
+                "app_name": str(item.get("app_name", "")),
+                "duration_ms": int(item.get("duration_ms", 0)),
+            }
+            if item.get("display_id") is not None and "display_id" in getattr(
+                ComputerAction, "__dataclass_fields__", ()
+            ):
+                action_kwargs["display_id"] = str(item["display_id"])
+            action = ComputerAction(**action_kwargs)
         return BatchStep(
             action=action,
             wait_predicate=item.get("wait_predicate"),
@@ -331,6 +337,211 @@ class ComputerTools:
         self._last_a11y: Optional[A11yTree] = None
         self._last_encoded_hash: Optional[str] = None
         self.stopped: bool = False
+        self._preempt_monitor_stop: threading.Event = threading.Event()
+        self._preempt_monitor_thread: Optional[threading.Thread] = None
+        self._preempt_monitor_cleanup: Optional[Callable[[], Any]] = None
+        self._start_preemption_monitor()
+
+    def _is_mock_driver(self) -> bool:
+        from .drivers.base import MockComputerDriver
+
+        return isinstance(self.driver, MockComputerDriver)
+
+    def _feed_physical_pointer(
+        self,
+        x: float,
+        y: float,
+        *,
+        synthetic_tag: Any = None,
+    ) -> None:
+        if self.preemption is None or self.stopped:
+            return
+        fn = getattr(self.preemption, "on_physical_pointer", None)
+        if callable(fn):
+            try:
+                fn(float(x), float(y), synthetic_tag=synthetic_tag)
+            except TypeError:
+                fn(float(x), float(y))
+            return
+        watch = getattr(self.preemption, "watch_movement", None)
+        if callable(watch):
+            try:
+                watch(float(x), float(y), synthetic_tag=synthetic_tag)
+            except TypeError:
+                watch(float(x), float(y))
+            return
+        move = getattr(self.preemption, "on_physical_mouse_move", None)
+        if callable(move):
+            try:
+                move(float(x), float(y), synthetic_tag=synthetic_tag)
+            except TypeError:
+                move(float(x), float(y))
+
+    def _feed_physical_key(self, key: Any, *, synthetic_tag: Any = None) -> None:
+        if self.preemption is None or self.stopped:
+            return
+        key_str = str(key).strip().lower()
+        is_esc = key in (53, 0x1B) or key_str in {"esc", "escape", "key.esc", "\x1b"}
+        if is_esc:
+            on_esc = getattr(self.preemption, "on_escape", None)
+            if callable(on_esc):
+                try:
+                    on_esc(synthetic_tag=synthetic_tag)
+                except TypeError:
+                    on_esc()
+                return
+        on_key = getattr(self.preemption, "on_physical_key", None)
+        if callable(on_key):
+            try:
+                on_key(key, synthetic_tag=synthetic_tag)
+            except TypeError:
+                on_key(key)
+
+    def _handle_driver_physical_event(self, event: Any) -> None:
+        if self.stopped or self.preemption is None or event is None:
+            return
+        if isinstance(event, Mapping):
+            syn = event.get("synthetic_tag")
+            if "x" in event and "y" in event:
+                self._feed_physical_pointer(event["x"], event["y"], synthetic_tag=syn)
+            if "key" in event and event["key"] is not None:
+                self._feed_physical_key(event["key"], synthetic_tag=syn)
+            if event.get("escape"):
+                self._feed_physical_key("escape", synthetic_tag=syn)
+            return
+        if isinstance(event, (tuple, list)) and len(event) >= 2:
+            if isinstance(event[0], (int, float)) and isinstance(event[1], (int, float)):
+                syn = event[2] if len(event) >= 3 else None
+                self._feed_physical_pointer(event[0], event[1], synthetic_tag=syn)
+                return
+        syn = getattr(event, "synthetic_tag", None)
+        if hasattr(event, "x") and hasattr(event, "y"):
+            self._feed_physical_pointer(getattr(event, "x"), getattr(event, "y"), synthetic_tag=syn)
+        if getattr(event, "key", None) is not None:
+            self._feed_physical_key(getattr(event, "key"), synthetic_tag=syn)
+
+    def _start_preemption_monitor(self, *, poll_interval_s: float = 0.05) -> bool:
+        """Attach an optional physical-input monitor for live non-mock ``drive`` sessions."""
+        if (
+            self.mode is not ExecutionMode.DRIVE
+            or self.preemption is None
+            or self.stopped
+            or self._is_mock_driver()
+        ):
+            return False
+        if self._preempt_monitor_cleanup is not None or (
+            self._preempt_monitor_thread is not None and self._preempt_monitor_thread.is_alive()
+        ):
+            return True
+
+        # 1. Prefer driver-native physical input hook/callback if exposed.
+        for hook_attr in (
+            "register_physical_input_hook",
+            "set_physical_input_callback",
+            "start_input_monitor",
+        ):
+            hook_fn = getattr(self.driver, hook_attr, None)
+            if callable(hook_fn):
+                try:
+                    handle = hook_fn(self._handle_driver_physical_event)
+                    if callable(handle):
+                        self._preempt_monitor_cleanup = handle
+                    else:
+                        stop_fn = (
+                            getattr(self.driver, "unregister_physical_input_hook", None)
+                            or getattr(self.driver, "stop_input_monitor", None)
+                        )
+                        if callable(stop_fn):
+                            self._preempt_monitor_cleanup = stop_fn
+                    return True
+                except Exception as exc:
+                    logger.debug("driver.%s() failed: %s", hook_attr, exc)
+
+        # 2. Fall back to lightweight daemon thread polling driver pointer / Escape queries.
+        pointer_fn = None
+        for ptr_attr in (
+            "pointer_position",
+            "cursor_position",
+            "mouse_position",
+            "get_cursor_position",
+        ):
+            cand = getattr(self.driver, ptr_attr, None)
+            if callable(cand):
+                pointer_fn = cand
+                break
+
+        esc_fn = getattr(self.driver, "is_escape_pressed", None)
+        if not callable(esc_fn):
+            esc_fn = None
+        keys_fn = getattr(self.driver, "poll_physical_keys", None) or getattr(
+            self.driver, "held_physical_keys", None
+        )
+        if not callable(keys_fn):
+            keys_fn = None
+
+        if pointer_fn is None and esc_fn is None and keys_fn is None:
+            return False
+
+        self._preempt_monitor_stop.clear()
+        interval = max(0.005, float(poll_interval_s))
+
+        def _monitor_loop() -> None:
+            esc_was_down = False
+            while not self._preempt_monitor_stop.is_set() and not self.stopped:
+                if getattr(self.preemption, "is_preempted", False):
+                    break
+                if pointer_fn is not None:
+                    try:
+                        pos = pointer_fn()
+                        if isinstance(pos, (tuple, list)) and len(pos) >= 2:
+                            syn = pos[2] if len(pos) >= 3 else None
+                            self._feed_physical_pointer(pos[0], pos[1], synthetic_tag=syn)
+                    except Exception as exc:
+                        logger.debug("Preemption pointer poll failed: %s", exc)
+                if esc_fn is not None:
+                    try:
+                        esc_down = bool(esc_fn())
+                        if esc_down and not esc_was_down:
+                            self._feed_physical_key("escape")
+                        esc_was_down = esc_down
+                    except Exception as exc:
+                        logger.debug("Preemption escape poll failed: %s", exc)
+                if keys_fn is not None:
+                    try:
+                        keys = keys_fn() or ()
+                        for k in keys:
+                            self._feed_physical_key(k)
+                    except Exception as exc:
+                        logger.debug("Preemption key poll failed: %s", exc)
+                self._preempt_monitor_stop.wait(interval)
+
+        t = threading.Thread(
+            target=_monitor_loop,
+            name="computer-preemption-monitor",
+            daemon=True,
+        )
+        self._preempt_monitor_thread = t
+        t.start()
+        return True
+
+    def _stop_preemption_monitor(self, timeout_s: float = 1.0) -> None:
+        """Stop and join any running physical-input preemption monitor cleanly."""
+        self._preempt_monitor_stop.set()
+        cleanup = self._preempt_monitor_cleanup
+        self._preempt_monitor_cleanup = None
+        if callable(cleanup):
+            try:
+                cleanup()
+            except Exception as exc:
+                logger.debug("Preemption monitor cleanup failed: %s", exc)
+        thread = self._preempt_monitor_thread
+        self._preempt_monitor_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.05, float(timeout_s)))
+
+    def close(self) -> Dict[str, Any]:
+        """Alias stopping the session and any background preemption monitor."""
+        return self.stop_computer_session()
 
     def as_tools(self) -> List[Callable[..., Any]]:
         """Return the list of 5 core callable tools for ``Agent(tools=...)``."""
@@ -526,13 +737,29 @@ class ComputerTools:
                     return_image=return_image,
                 )
 
-        # Optional A11y-first smart screenshot skipping when opt-in enabled.
+        # Always snapshot A11y when include_a11y=True OR privacy enforcement is enabled so
+        # bundle_id, window-title pause rules, and secure-rect masking are NEVER bypassed.
         tree: Optional[A11yTree] = None
         a11y_summary: Dict[str, Any] = {}
         a11y_fingerprint: Optional[str] = None
-        if self.smart_screenshot and include_a11y and not return_image:
+        need_a11y = include_a11y or (self.privacy is not None)
+        if need_a11y:
             t_a11y = time.perf_counter()
-            tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+            try:
+                tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+            except Exception as exc:
+                if include_a11y:
+                    raise
+                logger.warning(
+                    "driver.snapshot_a11y() failed during privacy check; failing closed: %s",
+                    exc,
+                )
+                return self._paused_response(
+                    reason="privacy_a11y_unavailable",
+                    frontmost_app=frontmost_app,
+                    pid=pid,
+                    return_image=return_image,
+                )
             a11y_ms = (time.perf_counter() - t_a11y) * 1000.0
             if hasattr(self.telemetry, "record_a11y_snapshot_ms"):
                 self.telemetry.record_a11y_snapshot_ms(a11y_ms)
@@ -553,32 +780,34 @@ class ComputerTools:
                         return_image=return_image,
                     )
 
-            self._last_a11y = tree
-            a11y_summary, a11y_fingerprint = self._build_a11y_summary(tree)
-            trigger_reason = self.screenshot_policy.reason(
-                tree,
-                model_requested=model_requested,
-                consecutive_no_change=self.engine.progress_tracker.consecutive_no_change,
-                secure_input_active=is_secure_input,
-            )
-            if trigger_reason is None:
-                return {
-                    "paused": False,
-                    "screenshot_skipped": True,
-                    "screenshot_skip_reason": "rich_a11y_tree",
-                    "mode": self.mode.value,
-                    "display_id": display_id or "",
-                    "width": 0,
-                    "height": 0,
-                    "generation_id": getattr(self.frame_fence, "current_generation", 0),
-                    "mime_type": "",
-                    "image_bytes_len": 0,
-                    "frontmost_app": tree.app_name or frontmost_app,
-                    "frontmost_pid": pid,
-                    "window_title": window_title,
-                    "secure_rects_masked": 0,
-                    "a11y": a11y_summary,
-                }
+            if include_a11y:
+                self._last_a11y = tree
+                a11y_summary, a11y_fingerprint = self._build_a11y_summary(tree)
+                if self.smart_screenshot and not return_image:
+                    trigger_reason = self.screenshot_policy.reason(
+                        tree,
+                        model_requested=model_requested,
+                        consecutive_no_change=self.engine.progress_tracker.consecutive_no_change,
+                        secure_input_active=is_secure_input,
+                    )
+                    if trigger_reason is None:
+                        return {
+                            "paused": False,
+                            "screenshot_skipped": True,
+                            "screenshot_skip_reason": "rich_a11y_tree",
+                            "mode": self.mode.value,
+                            "display_id": display_id or "",
+                            "width": 0,
+                            "height": 0,
+                            "generation_id": getattr(self.frame_fence, "current_generation", 0),
+                            "mime_type": "",
+                            "image_bytes_len": 0,
+                            "frontmost_app": tree.app_name or frontmost_app,
+                            "frontmost_pid": pid,
+                            "window_title": window_title,
+                            "secure_rects_masked": 0,
+                            "a11y": a11y_summary,
+                        }
 
         t0 = time.perf_counter()
         frame = self.driver.capture_frame(display_id=display_id, app_scope=self.app_scope)
@@ -592,32 +821,6 @@ class ComputerTools:
                 self.frame_fence.advance()
 
         secure_rects_masked = 0
-        if include_a11y and tree is None:
-            t_a11y = time.perf_counter()
-            tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
-            a11y_ms = (time.perf_counter() - t_a11y) * 1000.0
-            if hasattr(self.telemetry, "record_a11y_snapshot_ms"):
-                self.telemetry.record_a11y_snapshot_ms(a11y_ms)
-
-            window_title = window_title or _extract_window_title(self.driver, tree)
-            if self.privacy is not None:
-                paused, pause_reason = self.privacy.should_pause_capture(
-                    app_name=tree.app_name or frontmost_app,
-                    bundle_id=tree.bundle_id,
-                    window_title=window_title,
-                    secure_input_active=is_secure_input,
-                )
-                if paused:
-                    return self._paused_response(
-                        reason=pause_reason,
-                        frontmost_app=tree.app_name or frontmost_app,
-                        pid=pid,
-                        return_image=return_image,
-                    )
-
-            self._last_a11y = tree
-            a11y_summary, a11y_fingerprint = self._build_a11y_summary(tree)
-
         if tree is not None:
             safe_to_emit, secure_rects_masked = self._apply_secure_rect_masking(frame, tree)
             if not safe_to_emit:
@@ -798,6 +1001,102 @@ class ComputerTools:
         summary["image_bytes"] = png_bytes
         return summary
 
+    def _capture_privacy_checked_frame(
+        self,
+        *,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[FrameEnvelope], Optional[Dict[str, Any]], int]:
+        """Capture one frame after privacy-pause checks and secure-rect masking.
+
+        Returns ``(frame_or_None, paused_info_or_None, secure_rects_masked)``.
+        """
+        pid: Optional[int] = None
+        frontmost_app = ""
+        try:
+            pid, frontmost_app = self.driver.frontmost_app()
+        except Exception as exc:
+            logger.warning("driver.frontmost_app() failed during privacy frame capture: %s", exc)
+
+        is_secure_input = False
+        try:
+            is_secure_input = bool(self.driver.is_secure_input_active())
+        except Exception as exc:
+            logger.warning(
+                "driver.is_secure_input_active() failed during privacy frame capture; failing closed: %s",
+                exc,
+            )
+            is_secure_input = True
+
+        window_title = _extract_window_title(self.driver)
+        if self.privacy is not None:
+            paused, pause_reason = self.privacy.should_pause_capture(
+                app_name=frontmost_app,
+                window_title=window_title,
+                secure_input_active=is_secure_input,
+            )
+            if paused:
+                return (
+                    None,
+                    {
+                        "reason": pause_reason,
+                        "frontmost_app": frontmost_app,
+                        "frontmost_pid": pid,
+                    },
+                    0,
+                )
+
+        tree: Optional[A11yTree] = None
+        if self.privacy is not None:
+            try:
+                tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+            except Exception as exc:
+                logger.warning(
+                    "driver.snapshot_a11y() failed during privacy frame capture; failing closed: %s",
+                    exc,
+                )
+                return (
+                    None,
+                    {
+                        "reason": "privacy_a11y_unavailable",
+                        "frontmost_app": frontmost_app,
+                        "frontmost_pid": pid,
+                    },
+                    0,
+                )
+            window_title = window_title or _extract_window_title(self.driver, tree)
+            paused, pause_reason = self.privacy.should_pause_capture(
+                app_name=tree.app_name or frontmost_app,
+                bundle_id=tree.bundle_id,
+                window_title=window_title,
+                secure_input_active=is_secure_input,
+            )
+            if paused:
+                return (
+                    None,
+                    {
+                        "reason": pause_reason,
+                        "frontmost_app": tree.app_name or frontmost_app,
+                        "frontmost_pid": pid,
+                    },
+                    0,
+                )
+
+        frame = self.driver.capture_frame(display_id=display_id, app_scope=self.app_scope)
+        masked_count = 0
+        if tree is not None:
+            safe_to_emit, masked_count = self._apply_secure_rect_masking(frame, tree)
+            if not safe_to_emit:
+                return (
+                    None,
+                    {
+                        "reason": "unmaskable_secure_frame",
+                        "frontmost_app": tree.app_name or frontmost_app,
+                        "frontmost_pid": pid,
+                    },
+                    0,
+                )
+        return frame, None, masked_count
+
     def wait_for_change(
         self,
         timeout_ms: int = 5000,
@@ -815,7 +1114,19 @@ class ComputerTools:
         poll_s = max(0.0, float(poll_ms)) / 1000.0
 
         local_gate = FrameGate(heartbeat_s=0.0, clock=clock)
-        baseline = self.driver.capture_frame(display_id=display_id, app_scope=self.app_scope)
+        baseline, paused_info, _ = self._capture_privacy_checked_frame(display_id=display_id)
+        if paused_info is not None or baseline is None:
+            info = paused_info or {"reason": "privacy_paused", "frontmost_app": "", "frontmost_pid": None}
+            return {
+                "changed": False,
+                "paused": True,
+                "elapsed_ms": round((float(clock()) - t_start) * 1000.0, 3),
+                "polls": 0,
+                "generation_id": getattr(self.frame_fence, "current_generation", 0),
+                "reason": info["reason"],
+                "frontmost_app": info["frontmost_app"],
+                "frontmost_pid": info["frontmost_pid"],
+            }
         channels, pixel_fmt = _detect_raw_pixel_spec(baseline)
         use_raw = (
             channels is not None
@@ -838,6 +1149,7 @@ class ComputerTools:
             if self.stopped or (self.preemption is not None and self.preemption.is_preempted):
                 return {
                     "changed": False,
+                    "paused": False,
                     "elapsed_ms": round((float(clock()) - t_start) * 1000.0, 3),
                     "polls": polls,
                     "generation_id": baseline.generation_id,
@@ -847,6 +1159,7 @@ class ComputerTools:
             if now >= deadline:
                 return {
                     "changed": False,
+                    "paused": False,
                     "elapsed_ms": round((now - t_start) * 1000.0, 3),
                     "polls": polls,
                     "generation_id": baseline.generation_id,
@@ -856,7 +1169,21 @@ class ComputerTools:
                 sleep_fn(min(poll_s, max(0.0, deadline - now)))
 
             polls += 1
-            cur = self.driver.capture_frame(display_id=display_id, app_scope=self.app_scope)
+            cur, cur_paused, cur_masked = self._capture_privacy_checked_frame(
+                display_id=display_id
+            )
+            if cur_paused is not None or cur is None:
+                info = cur_paused or {"reason": "privacy_paused", "frontmost_app": "", "frontmost_pid": None}
+                return {
+                    "changed": False,
+                    "paused": True,
+                    "elapsed_ms": round((float(clock()) - t_start) * 1000.0, 3),
+                    "polls": polls,
+                    "generation_id": baseline.generation_id,
+                    "reason": info["reason"],
+                    "frontmost_app": info["frontmost_app"],
+                    "frontmost_pid": info["frontmost_pid"],
+                }
             c_ch, c_fmt = _detect_raw_pixel_spec(cur)
             if (
                 use_raw
@@ -876,10 +1203,12 @@ class ComputerTools:
                     self._last_frame = cur
                     return {
                         "changed": True,
+                        "paused": False,
                         "elapsed_ms": round((float(clock()) - t_start) * 1000.0, 3),
                         "polls": polls,
                         "generation_id": cur.generation_id,
                         "changed_cells": dec.changed_cells,
+                        "secure_rects_masked": cur_masked,
                         "reason": "luma_changed",
                     }
             else:
@@ -888,9 +1217,11 @@ class ComputerTools:
                     self._last_frame = cur
                     return {
                         "changed": True,
+                        "paused": False,
                         "elapsed_ms": round((float(clock()) - t_start) * 1000.0, 3),
                         "polls": polls,
                         "generation_id": cur.generation_id,
+                        "secure_rects_masked": cur_masked,
                         "reason": "frame_bytes_changed",
                     }
 
@@ -998,22 +1329,34 @@ class ComputerTools:
             if generation_id is not None
             else (self._last_frame.generation_id if self._last_frame is not None else None)
         )
-        action = ComputerAction(
-            verb=str(verb),
-            point=point,
-            end_point=end_point,
-            text=str(text or ""),
-            key=str(key or ""),
-            keys=tuple(str(k) for k in (keys or ())),
-            delta_x=int(kwargs.get("delta_x", 0)),
-            delta_y=int(kwargs.get("delta_y", 0)),
-            target_ref=target_ref,
-            target_pid=kwargs.get("target_pid"),
-            app_name=str(kwargs.get("app_name", "")),
-            generation_id=gen_id,
-            duration_ms=int(kwargs.get("duration_ms", 0)),
-            metadata=dict(kwargs.get("metadata") or {}),
+        frame_display_id = (
+            (self._last_frame.display_id or self._last_frame.geometry.display_id)
+            if self._last_frame is not None
+            else None
         )
+        display_id = kwargs.get("display_id") or frame_display_id
+        action_kwargs: Dict[str, Any] = {
+            "verb": str(verb),
+            "point": point,
+            "end_point": end_point,
+            "text": str(text or ""),
+            "key": str(key or ""),
+            "keys": tuple(str(k) for k in (keys or ())),
+            "delta_x": int(kwargs.get("delta_x", 0)),
+            "delta_y": int(kwargs.get("delta_y", 0)),
+            "target_ref": target_ref,
+            "target_pid": kwargs.get("target_pid"),
+            "app_name": str(kwargs.get("app_name", "")),
+            "generation_id": gen_id,
+            "duration_ms": int(kwargs.get("duration_ms", 0)),
+            "metadata": dict(kwargs.get("metadata") or {}),
+        }
+        if display_id is not None:
+            if "display_id" in getattr(ComputerAction, "__dataclass_fields__", ()):
+                action_kwargs["display_id"] = str(display_id)
+            else:
+                action_kwargs["metadata"].setdefault("display_id", str(display_id))
+        action = ComputerAction(**action_kwargs)
         res = self.engine.execute_action(
             action,
             frame=self._last_frame,
@@ -1156,6 +1499,10 @@ class ComputerTools:
                 dsl_action.target_ref = target_ref
             if self._last_frame is not None and dsl_action.generation_id is None:
                 dsl_action.generation_id = self._last_frame.generation_id
+            if self._last_frame is not None:
+                frame_disp = self._last_frame.display_id or self._last_frame.geometry.display_id
+                if frame_disp and hasattr(dsl_action, "display_id") and not getattr(dsl_action, "display_id", None):
+                    dsl_action.display_id = frame_disp
             res = self.engine.execute_action(
                 dsl_action,
                 frame=self._last_frame,
@@ -1186,18 +1533,25 @@ class ComputerTools:
         observer: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Execute a multi-step intent plan locally with optional wait predicates."""
-        if self.stopped:
+        if self.stopped or (self.preemption is not None and getattr(self.preemption, "is_preempted", False)):
             return {
                 "success": False,
                 "completed_steps": 0,
                 "total_steps": len(steps),
-                "error": "session_stopped",
+                "error": (
+                    "session_stopped"
+                    if self.stopped
+                    else f"preempted:{getattr(self.preemption, 'last_reason', '') or 'human_preemption'}"
+                ),
             }
         coerced = [_coerce_batch_step(s) for s in steps]
         if self._last_frame is not None:
+            frame_disp = self._last_frame.display_id or self._last_frame.geometry.display_id
             for step in coerced:
                 if step.action.generation_id is None:
                     step.action.generation_id = self._last_frame.generation_id
+                if frame_disp and hasattr(step.action, "display_id") and not getattr(step.action, "display_id", None):
+                    step.action.display_id = frame_disp
         obs_fn = observer or (lambda: self.observe_screen(include_a11y=False))
         batch_res = self.router.execute_batched_plan(
             coerced, obs_fn, frame=self._last_frame
@@ -1220,13 +1574,26 @@ class ComputerTools:
         }
 
     def stop_computer_session(self) -> Dict[str, Any]:
-        """Stop the computer session, release all modifiers, and clear overlays."""
+        """Stop the computer session, preempt active actions, release modifiers, and clear overlays."""
         t0 = time.perf_counter()
         self.stopped = True
-        try:
-            self.driver.release_all_modifiers()
-        except Exception as exc:
-            logger.warning("release_all_modifiers failed on stop: %s", exc)
+        self._stop_preemption_monitor()
+        released_via_preemption = False
+        if self.preemption is not None:
+            preempt_fn = getattr(self.preemption, "preempt", None)
+            if callable(preempt_fn):
+                try:
+                    preempt_fn("session_stopped")
+                    released_via_preemption = (
+                        getattr(self.preemption, "release_modifiers", None) is not None
+                    )
+                except Exception as exc:
+                    logger.warning("preemption.preempt failed on stop: %s", exc)
+        if not released_via_preemption:
+            try:
+                self.driver.release_all_modifiers()
+            except Exception as exc:
+                logger.warning("release_all_modifiers failed on stop: %s", exc)
         if self.overlay is not None:
             try:
                 self.overlay.clear()
@@ -1237,6 +1604,7 @@ class ComputerTools:
             self.telemetry.record_stop_ack_ms(stop_ms)
         return {
             "stopped": True,
+            "preempted": bool(getattr(self.preemption, "is_preempted", False)),
             "modifiers_released": True,
             "stop_ack_ms": round(stop_ms, 3),
         }

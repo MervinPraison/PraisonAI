@@ -12,11 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use praisonai_desktop_core::adopt::Decision;
+use praisonai_desktop_core::adopt::{Decision, Observed};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use praisonai_desktop_core::platform::Platform;
 use praisonai_desktop_core::lockfile::{parse, LockState};
-use praisonai_desktop_core::reclaim::{kill_pid, no_console, reclaim};
+use praisonai_desktop_core::reclaim::{
+    adopt_engine_token, kill_pid, lock_path, no_console, observe, probe_authenticated, reclaim,
+    remove_engine_token, write_engine_token,
+};
 use praisonai_desktop_core::computer::ipc::generate_token;
 use praisonai_desktop_core::computer::overlay::{
     self, ConfirmPillRequest, OverlayState, OverlayStatus, CANVAS_LABEL, CONFIRM_LABEL, HUD_LABEL,
@@ -51,7 +54,8 @@ struct AppState {
     engine: Mutex<Option<Engine>>,
     /// Per-session 256-bit Bearer token passed to the Python engine via env
     /// (`PRAISONAI_ENGINE_TOKEN`) and exposed only to the trusted `main` webview.
-    engine_token: String,
+    /// Guarded by a Mutex so adopting an existing engine updates the active token.
+    engine_token: Mutex<String>,
     /// Tracks dynamically spawned computer overlay windows and ConfirmPill state.
     overlay: OverlayState,
 }
@@ -346,7 +350,7 @@ fn engine_auth_token(
     if window.label() != "main" {
         return Err("engine_auth_token is restricted to the main window".into());
     }
-    Ok(state.engine_token.clone())
+    Ok(state.engine_token.lock().unwrap().clone())
 }
 
 /// Dynamically open the two-window computer-use overlay split (`computer-canvas` + `computer-hud`).
@@ -409,13 +413,15 @@ fn restart_engine(
         engine.shutdown();
     }
     if let Some(dir) = user_data_dir() {
-        let lock_path = dir.join("engine.lock");
-        let contents = std::fs::read_to_string(&lock_path).ok();
-        if let LockState::Present(lock) = parse(contents.as_deref()) {
-            kill_pid(lock.pid);
+        let lock = lock_path(&dir);
+        let contents = std::fs::read_to_string(&lock).ok();
+        if let LockState::Present(parsed) = parse(contents.as_deref()) {
+            kill_pid(parsed.pid);
         }
-        let _ = std::fs::remove_file(lock_path);
+        let _ = std::fs::remove_file(lock);
+        remove_engine_token(&dir);
     }
+    *state.engine_token.lock().unwrap() = generate_token();
     engine_status(window, app, state)
 }
 
@@ -425,12 +431,13 @@ fn engine_status(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> EngineStatus {
-    let token_for_caller = (window.label() == "main").then(|| state.engine_token.clone());
+    let is_main = window.label() == "main";
     if let Some(engine) = state.engine.lock().unwrap().as_ref() {
+        let token = is_main.then(|| state.engine_token.lock().unwrap().clone());
         return EngineStatus::Ready {
             port: engine.port,
             python: "already running".into(),
-            token: token_for_caller,
+            token,
         };
     }
 
@@ -498,15 +505,50 @@ fn engine_status(
         );
         match decision {
             Decision::Adopt { port } => {
-                log_decision(&Decision::Adopt { port });
-                praisonai_desktop_core::tray::set_engine_label(
-                    &app, &format!("Engine: adopted on :{port}"));
-                *state.engine.lock().unwrap() = None;
-                return EngineStatus::Ready {
-                    port,
-                    python: python.display().to_string(),
-                    token: None,
-                };
+                let expected_proc = std::fs::read_to_string(lock_path(dir))
+                    .ok()
+                    .and_then(|c| match parse(Some(&c)) {
+                        LockState::Present(l) => Some((l.pid, l.start_time)),
+                        _ => None,
+                    });
+                if let Some(adopted_token) =
+                    adopt_engine_token(dir, port, probe_authenticated, |pid| {
+                        kill_pid(pid);
+                        if let Some((expected_pid, start_time)) = expected_proc {
+                            if expected_pid == pid {
+                                for _ in 0..20 {
+                                    if !matches!(
+                                        observe(pid),
+                                        Observed::Running { start_time: s } if s == start_time
+                                    ) {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                            }
+                        }
+                    })
+                {
+                    log_decision(&Decision::Adopt { port });
+                    *state.engine_token.lock().unwrap() = adopted_token.clone();
+                    praisonai_desktop_core::tray::set_engine_label(
+                        &app,
+                        &format!("Engine: adopted on :{port}"),
+                    );
+                    *state.engine.lock().unwrap() = None;
+                    return EngineStatus::Ready {
+                        port,
+                        python: python.display().to_string(),
+                        token: is_main.then_some(adopted_token),
+                    };
+                }
+                // Missing or rejected `engine.token`: the unadoptable engine was
+                // killed and stale lock/token cleared. Rotate token and fall
+                // through to spawn a fresh authenticated engine.
+                eprintln!(
+                    "[praisonai] previous engine on :{port} failed authenticated adoption; respawning"
+                );
+                *state.engine_token.lock().unwrap() = generate_token();
             }
             other => log_decision(&other),
         }
@@ -553,9 +595,15 @@ fn engine_status(
     let mut spawn = venv_root_for_python(&python, &RealFs, Platform::current())
         .map(|layout| spawn_env(&layout, &inherited, Platform::current()))
         .unwrap_or(inherited);
-    // Inject the per-session 256-bit Bearer token via child process environment
-    // (never CLI args, which are visible via `ps`).
-    spawn.insert("PRAISONAI_ENGINE_TOKEN".into(), state.engine_token.clone());
+    // Persist the per-session 256-bit Bearer token (0600) beside `engine.lock`
+    // and inject it via child process environment (never CLI args, visible via `ps`).
+    let active_token = state.engine_token.lock().unwrap().clone();
+    if let Some(dir) = user_data.as_deref() {
+        if let Err(err) = write_engine_token(dir, &active_token) {
+            eprintln!("[praisonai] could not write engine.token: {err}");
+        }
+    }
+    spawn.insert("PRAISONAI_ENGINE_TOKEN".into(), active_token.clone());
     match supervisor::start(
         &python.display().to_string(),
         &layout.script.display().to_string(),
@@ -573,10 +621,13 @@ fn engine_status(
             EngineStatus::Ready {
                 port,
                 python: python.display().to_string(),
-                token: token_for_caller,
+                token: is_main.then_some(active_token),
             }
         }
         Err(e) => {
+            if let Some(dir) = user_data.as_deref() {
+                remove_engine_token(dir);
+            }
             let (reason, detail, tail) = match e {
                 StartError::Spawn(m) => ("Could not start Python".into(), m, String::new()),
                 StartError::ExitedEarly { status, tail } => {
@@ -697,7 +748,7 @@ fn main() {
             ensure_data_dir();
             app.manage(AppState {
                 engine: Mutex::new(None),
-                engine_token: generate_token(),
+                engine_token: Mutex::new(generate_token()),
                 overlay: OverlayState::default(),
             });
             // Deliberately not `?`. On Linux the tray goes through
@@ -803,6 +854,9 @@ fn main() {
                     let _ = overlay::close_overlay(app, &state.overlay);
                     if let Some(mut engine) = state.engine.lock().unwrap().take() {
                         engine.shutdown();
+                        if let Some(dir) = user_data_dir() {
+                            remove_engine_token(&dir);
+                        }
                     }
                 }
             }

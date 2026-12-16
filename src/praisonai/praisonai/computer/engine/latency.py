@@ -629,7 +629,15 @@ class LatencyEngine:
     def _check_preemption(self, frame: Optional[FrameEnvelope]) -> Optional[ActionResult]:
         if self.preemption is None:
             return None
-        if getattr(self.preemption, "is_preempted", False):
+        is_preempted = bool(getattr(self.preemption, "is_preempted", False))
+        if not is_preempted:
+            ic = getattr(self.preemption, "interrupt_controller", None)
+            if ic is not None and (
+                bool(getattr(ic, "is_requested", False))
+                or bool(getattr(ic, "is_interrupted", False))
+            ):
+                is_preempted = True
+        if is_preempted:
             reason = str(getattr(self.preemption, "last_reason", "") or "human_preemption")
             return ActionResult(
                 success=False,
@@ -652,8 +660,10 @@ class LatencyEngine:
                 except Exception as exc:
                     logger.debug("preemption.is_stale_context failed: %s", exc)
             else:
-                last_ntp = getattr(self.preemption, "last_preempt_ntp_ms", None)
-                if isinstance(last_ntp, (int, float)) and frame.capture_ntp_ms < last_ntp:
+                last_ntp = getattr(self.preemption, "last_interrupt_ntp_ms", None) or getattr(
+                    self.preemption, "last_preempt_ntp_ms", None
+                )
+                if isinstance(last_ntp, (int, float)) and last_ntp > 0 and frame.capture_ntp_ms < last_ntp:
                     return ActionResult(
                         success=False,
                         stale_fence=True,
@@ -834,6 +844,12 @@ class LatencyEngine:
                 },
             )
 
+        # Immediately recheck preemption/cancellation after confirmation approval returns.
+        post_confirm_preempted = self._check_preemption(frame)
+        if post_confirm_preempted is not None:
+            post_confirm_preempted.action_id = action_id
+            return post_confirm_preempted
+
         drift = self._recheck_confirmation_drift(
             action,
             before_frame=frame,
@@ -849,6 +865,11 @@ class LatencyEngine:
                 message=f"Aborted after confirmation due to TOCTOU drift: {drift}",
                 metadata={"confirmation_drift": True, "drift_reason": drift},
             )
+
+        post_drift_preempted = self._check_preemption(frame)
+        if post_drift_preempted is not None:
+            post_drift_preempted.action_id = action_id
+            return post_drift_preempted
 
         action.metadata["confirmed"] = True
         return None
@@ -1328,6 +1349,18 @@ class LatencyEngine:
                 action=action,
             )
             return res
+
+        pre_dispatch_preempted = self._check_preemption(frame)
+        if pre_dispatch_preempted is not None:
+            pre_dispatch_preempted.action_id = action_id
+            self.progress_tracker.record_step(success=False, screen_changed=False)
+            self._record_telemetry(
+                tier=tier,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                result=pre_dispatch_preempted,
+                action=action,
+            )
+            return pre_dispatch_preempted
 
         if self.mode is ExecutionMode.BACKGROUND:
             action.metadata["background"] = True

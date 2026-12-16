@@ -186,6 +186,7 @@ class ComputerAction:
     generation_id: Optional[int] = None
     duration_ms: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
+    display_id: Optional[str] = None
 
 
 @dataclass

@@ -8,11 +8,14 @@ import time.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import inspect
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -34,13 +37,125 @@ _CODING_INTENT_RE = re.compile(
 
 _CUE_ALIASES: Dict[str, str] = {
     "claude": "claude",
+    "claude-code": "claude-code",
     "codex": "codex",
+    "codex-cli": "codex-cli",
     "praisonai-code": "praisonai-code",
     "praisonai_code": "praisonai-code",
     "praisonaicode": "praisonai-code",
     "gemini": "gemini",
+    "gemini-cli": "gemini-cli",
     "grok": "grok",
+    "grok-cli": "grok-cli",
 }
+
+# Canonical registry IDs in ``praisonai_code.cli_backends.registry``.
+_BACKEND_REGISTRY_IDS: Dict[str, str] = {
+    "claude": "claude-code",
+    "claude-code": "claude-code",
+    "praisonai-code": "claude-code",
+    "praisonai_code": "claude-code",
+    "praisonaicode": "claude-code",
+    "codex": "codex-cli",
+    "codex-cli": "codex-cli",
+    "gemini": "gemini-cli",
+    "gemini-cli": "gemini-cli",
+    "grok": "grok-cli",
+    "grok-cli": "grok-cli",
+}
+
+
+def _run_awaitable_sync(value: Any) -> Any:
+    """Resolve an awaitable synchronously, safely even inside a running event loop."""
+    if not inspect.isawaitable(value):
+        return value
+
+    async def _await_it() -> Any:
+        return await value
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_await_it())
+
+    result_box: Dict[str, Any] = {}
+    error_box: Dict[str, BaseException] = {}
+
+    def _runner() -> None:
+        try:
+            result_box["value"] = asyncio.run(_await_it())
+        except BaseException as exc:  # noqa: BLE001
+            error_box["exc"] = exc
+
+    worker = threading.Thread(target=_runner, name="coding-bridge-await", daemon=True)
+    worker.start()
+    worker.join()
+    if "exc" in error_box:
+        raise error_box["exc"]
+    return result_box.get("value")
+
+
+def _extract_backend_outcome(out: Any) -> Tuple[bool, str, str, Dict[str, Any]]:
+    """Extract ``(success, output_text, error_text, extra_metadata)`` from a backend result."""
+    if isinstance(out, CodingBridgeResult):
+        return out.success, out.output, out.error, dict(out.metadata)
+    if out is None:
+        return True, "", "", {}
+    if isinstance(out, Mapping):
+        err = out.get("error") or ""
+        rc = out.get("return_code", out.get("returncode", out.get("exit_code")))
+        text_val = None
+        for key in ("content", "output", "stdout", "text"):
+            if key in out and out[key] is not None:
+                text_val = out[key]
+                break
+        if "success" in out and isinstance(out["success"], bool):
+            ok = out["success"]
+        else:
+            ok = not bool(err) and (rc is None or rc == 0)
+        if not ok and not err:
+            err = str(out.get("stderr") or (f"Backend exited with status {rc}" if rc is not None else "backend_failed"))
+        extra: Dict[str, Any] = {}
+        if rc is not None:
+            extra["return_code"] = rc
+        return ok, str(text_val) if text_val is not None else "", str(err), extra
+
+    # Handle CliBackendResult / CompletedProcess / duck-typed result objects
+    if any(hasattr(out, attr) for attr in ("content", "output", "stdout", "text", "error", "returncode", "exit_code")):
+        meta = getattr(out, "metadata", None)
+        err = getattr(out, "error", None) or ""
+        rc = getattr(out, "returncode", None)
+        if rc is None:
+            rc = getattr(out, "exit_code", None)
+        if rc is None and isinstance(meta, Mapping):
+            rc = meta.get("return_code", meta.get("returncode", meta.get("exit_code")))
+
+        text_val = None
+        for attr in ("content", "output", "stdout", "text"):
+            if hasattr(out, attr):
+                cand = getattr(out, attr)
+                if cand is not None:
+                    text_val = cand
+                    break
+
+        if hasattr(out, "success") and isinstance(getattr(out, "success"), bool):
+            ok = getattr(out, "success")
+        else:
+            ok = not bool(err) and (rc is None or rc == 0)
+
+        if not ok and not err:
+            stderr = getattr(out, "stderr", "")
+            err = str(stderr) if stderr else (f"Backend exited with status {rc}" if rc is not None else "backend_failed")
+
+        extra = dict(meta) if isinstance(meta, Mapping) else {}
+        if rc is not None:
+            extra.setdefault("return_code", rc)
+        session_id = getattr(out, "session_id", None)
+        if session_id is not None:
+            extra.setdefault("session_id", session_id)
+        return ok, str(text_val) if text_val is not None else "", str(err), extra
+
+    return True, str(out), "", {}
 
 
 def is_coding_agent_available() -> bool:
@@ -123,6 +238,12 @@ class CodingAgentBridge:
             return cue
         return self.default_backend
 
+    @staticmethod
+    def resolve_registry_backend_id(backend_name: str) -> str:
+        """Map a user-facing cue/alias to its canonical ``cli_backends`` registry ID."""
+        norm = (backend_name or "claude").strip().lower()
+        return _BACKEND_REGISTRY_IDS.get(norm, norm)
+
     def execute(
         self,
         task: str,
@@ -140,13 +261,17 @@ class CodingAgentBridge:
                 raw = self._executor(prompt, backend=chosen, cwd=cwd, **kwargs)
             except TypeError:
                 raw = self._executor(prompt)
+            raw = _run_awaitable_sync(raw)
             if isinstance(raw, CodingBridgeResult):
                 return raw
+            ok, out_text, err_text, extra_meta = _extract_backend_outcome(raw)
+            meta = {"cwd": cwd, "via": "custom_executor", **extra_meta}
             return CodingBridgeResult(
-                success=True,
+                success=ok,
                 backend=chosen,
-                output=str(raw) if raw is not None else "",
-                metadata={"cwd": cwd, "via": "custom_executor"},
+                output=out_text,
+                error=err_text,
+                metadata=meta,
             )
 
         try:
@@ -159,7 +284,7 @@ class CodingAgentBridge:
                 error=f"praisonai_code.cli_backends unavailable: {exc}",
             )
 
-        backend_id = "claude" if chosen == "praisonai-code" else chosen
+        backend_id = self.resolve_registry_backend_id(chosen)
         try:
             cli_backend = resolve_cli_backend(backend_id)
             if hasattr(cli_backend, "execute"):
@@ -171,12 +296,17 @@ class CodingAgentBridge:
                     success=False,
                     backend=chosen,
                     error=f"Resolved backend {backend_id!r} has no execute() method",
+                    metadata={"backend_id": backend_id},
                 )
+            resolved_out = _run_awaitable_sync(out)
+            ok, out_text, err_text, extra_meta = _extract_backend_outcome(resolved_out)
+            meta = {"backend_id": backend_id, "cwd": cwd, "via": "cli_backends", **extra_meta}
             return CodingBridgeResult(
-                success=True,
+                success=ok,
                 backend=chosen,
-                output=str(out) if out is not None else "",
-                metadata={"backend_id": backend_id, "cwd": cwd, "via": "cli_backends"},
+                output=out_text,
+                error=err_text,
+                metadata=meta,
             )
         except Exception as exc:
             logger.warning("CodingAgentBridge execution failed on %s: %s", backend_id, exc)

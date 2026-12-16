@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -56,6 +57,8 @@ KEYEVENTF_UNICODE: int = 0x0004
 ERROR_ACCESS_DENIED: int = 5
 WM_LBUTTONDOWN: int = 0x0201
 WM_LBUTTONUP: int = 0x0202
+WM_RBUTTONDOWN: int = 0x0204
+WM_RBUTTONUP: int = 0x0205
 GA_ROOT: int = 2
 SRCCOPY: int = 0x00CC0020
 DIB_RGB_COLORS: int = 0
@@ -289,6 +292,37 @@ class WindowsComputerDriver(BaseComputerDriver):
         super().__init__(**kwargs)
         self.event_tag = int(event_tag)
         self.actionability = actionability or ActionabilityGate()
+        self._generation_layouts: Dict[int, Any] = {}
+        self._last_layout_signature: Optional[Tuple[DisplayGeometry, ...]] = None
+        self._layout_lock = threading.Lock()
+
+    @staticmethod
+    def _extract_display_id(action: ComputerAction) -> Optional[str]:
+        did = getattr(action, "display_id", None)
+        if did is None and isinstance(action.metadata, dict):
+            did = action.metadata.get("display_id")
+        return str(did) if did is not None and str(did).strip() else None
+
+    def _record_displays_for_fence(self, displays: Sequence[DisplayGeometry]) -> None:
+        sig = tuple(displays)
+        with self._layout_lock:
+            if self._last_layout_signature is not None and sig != self._last_layout_signature:
+                self.fence.advance()
+            self._last_layout_signature = sig
+
+    def _sync_layout_fence(self, layout: Optional[Any] = None) -> Any:
+        current_layout = layout if layout is not None else self.layout()
+        sig = current_layout.displays
+        with self._layout_lock:
+            if self._last_layout_signature is not None and sig != self._last_layout_signature:
+                self.fence.advance()
+            self._last_layout_signature = sig
+            gen = self.fence.current_generation
+            self._generation_layouts[gen] = current_layout
+            if len(self._generation_layouts) > 16:
+                for old_gen in sorted(self._generation_layouts)[:-16]:
+                    self._generation_layouts.pop(old_gen, None)
+        return current_layout
 
     def list_displays(self) -> List[DisplayGeometry]:
         ct = _require_windows()
@@ -298,7 +332,7 @@ class WindowsComputerDriver(BaseComputerDriver):
             h = int(user32.GetSystemMetrics(1))
             dpi = int(user32.GetDpiForSystem()) if hasattr(user32, "GetDpiForSystem") else 96
             scale = dpi / 96.0 if dpi > 0 else 1.0
-            return [
+            displays = [
                 DisplayGeometry(
                     display_id="display-0",
                     x=0.0,
@@ -311,8 +345,16 @@ class WindowsComputerDriver(BaseComputerDriver):
                     is_primary=True,
                 )
             ]
+            self._record_displays_for_fence(displays)
+            return displays
 
-    def _capture_via_gdi(self, ct: Any, geom: DisplayGeometry) -> FrameEnvelope:
+    def _capture_via_gdi(
+        self,
+        ct: Any,
+        geom: DisplayGeometry,
+        *,
+        generation_id: Optional[int] = None,
+    ) -> FrameEnvelope:
         """Capture display via Win32 GDI ``BitBlt`` + ``GetDIBits`` (32-bit BGRA)."""
         user32 = ct.windll.user32
         gdi32 = ct.windll.gdi32
@@ -337,6 +379,10 @@ class WindowsComputerDriver(BaseComputerDriver):
             old_obj = gdi32.SelectObject(hdc_mem, hbmp)
             if not gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, src_x, src_y, SRCCOPY):
                 raise RuntimeError("GDI BitBlt failed")
+            # Win32 GetDIBits requires the bitmap to be deselected from the DC first.
+            if old_obj:
+                gdi32.SelectObject(hdc_mem, old_obj)
+                old_obj = None
 
             bmi = BITMAPINFOHEADER()
             bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -350,8 +396,10 @@ class WindowsComputerDriver(BaseComputerDriver):
             lines = gdi32.GetDIBits(
                 hdc_mem, hbmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS
             )
-            if not lines:
-                raise RuntimeError("GDI GetDIBits failed")
+            if int(lines) != h:
+                raise RuntimeError(
+                    f"GDI GetDIBits failed (expected {h} scanlines, got {lines})"
+                )
             raw_bytes = buf.raw
         finally:
             if old_obj and hdc_mem:
@@ -367,13 +415,22 @@ class WindowsComputerDriver(BaseComputerDriver):
             mime_type="image/x-raw-bgra",
             width=w,
             height=h,
-            generation_id=self.fence.current_generation,
+            generation_id=(
+                int(generation_id)
+                if generation_id is not None
+                else self.fence.current_generation
+            ),
             capture_ntp_ms=int(time.time() * 1000),
             geometry=geom,
             display_id=geom.display_id,
         )
 
-    def _capture_via_mss(self, geom: DisplayGeometry) -> FrameEnvelope:
+    def _capture_via_mss(
+        self,
+        geom: DisplayGeometry,
+        *,
+        generation_id: Optional[int] = None,
+    ) -> FrameEnvelope:
         """Lazy optional ``mss`` screen-capture fallback."""
         import mss  # type: ignore[import-not-found]
 
@@ -390,7 +447,11 @@ class WindowsComputerDriver(BaseComputerDriver):
                 mime_type="image/x-raw-bgra",
                 width=int(shot.width),
                 height=int(shot.height),
-                generation_id=self.fence.current_generation,
+                generation_id=(
+                    int(generation_id)
+                    if generation_id is not None
+                    else self.fence.current_generation
+                ),
                 capture_ntp_ms=int(time.time() * 1000),
                 geometry=geom,
                 display_id=geom.display_id,
@@ -401,14 +462,21 @@ class WindowsComputerDriver(BaseComputerDriver):
         display_id: Optional[str] = None,
         app_scope: Optional[Sequence[str]] = None,
     ) -> FrameEnvelope:
+        scoped = [str(a).strip() for a in (app_scope or ()) if str(a).strip()]
+        if scoped:
+            raise PermissionError(
+                f"WindowsComputerDriver cannot enforce app_scope={scoped!r} on full-display capture; failing closed."
+            )
         ct = _require_windows()
-        geom = self.layout().get_display(display_id)
+        layout = self._sync_layout_fence()
+        gen_id = self.fence.current_generation
+        geom = layout.get_display(display_id)
         try:
-            return self._capture_via_gdi(ct, geom)
+            return self._capture_via_gdi(ct, geom, generation_id=gen_id)
         except Exception as gdi_exc:
             logger.debug("Win32 GDI capture failed, attempting mss fallback: %s", gdi_exc)
             try:
-                return self._capture_via_mss(geom)
+                return self._capture_via_mss(geom, generation_id=gen_id)
             except ImportError as imp_exc:
                 raise RuntimeError(
                     f"Windows GDI capture failed ({gdi_exc}) and optional 'mss' is not installed."
@@ -452,35 +520,103 @@ class WindowsComputerDriver(BaseComputerDriver):
         finally:
             kernel32.CloseHandle(handle)
 
-    def _rung_post_message(self, action: ComputerAction) -> ActionResult:
+    def _rung_post_message(
+        self,
+        action: ComputerAction,
+        *,
+        layout: Optional[Any] = None,
+        display_id: Optional[str] = None,
+    ) -> ActionResult:
         hwnd = action.metadata.get("hwnd")
-        if action.target_pid is None or hwnd is None or action.point is None:
+        if action.target_pid is None and hwnd is None:
             return ActionResult(success=False, message="not_applicable")
+        verb = action.verb.strip().lower()
+        if verb not in ("click", "double_click", "right_click"):
+            return ActionResult(
+                success=False,
+                blocked_reason="unsupported_background_verb",
+                message=f"unsupported_post_message_verb:{verb}",
+                metadata={
+                    "attempted": True,
+                    "verb": verb,
+                    "target_pid": action.target_pid,
+                },
+            )
+        if action.target_pid is None or hwnd is None or action.point is None:
+            return ActionResult(
+                success=False,
+                blocked_reason="incomplete_background_target",
+                message="post_message_missing_target_fields",
+                metadata={"attempted": True, "target_pid": action.target_pid},
+            )
         ct = _require_windows()
+        user32 = ct.windll.user32
+        hwnd_int = int(hwnd)
+
+        owner_pid = ctypes.c_ulong(0)
+        tid = user32.GetWindowThreadProcessId(hwnd_int, ctypes.byref(owner_pid))
+        if not tid or int(owner_pid.value) != int(action.target_pid):
+            return ActionResult(
+                success=False,
+                blocked_reason="hwnd_pid_mismatch",
+                message=(
+                    f"HWND {hwnd_int} owned by pid={int(owner_pid.value)}, "
+                    f"expected {action.target_pid}"
+                ),
+                metadata={
+                    "attempted": True,
+                    "owner_pid": int(owner_pid.value),
+                    "target_pid": int(action.target_pid),
+                },
+            )
+
         expected_start = action.metadata.get("process_start_time")
         if not self._verify_pid_start_time(action.target_pid, expected_start):
             return ActionResult(
                 success=False,
                 blocked_reason="pid_start_time_mismatch",
                 message="Target process PID was reused",
+                metadata={"attempted": True},
             )
-        gx, gy = self.layout().norm_to_global_point(action.point)
-        lparam = (int(gy) << 16) | (int(gx) & 0xFFFF)
-        user32 = ct.windll.user32
-        ok1 = user32.PostMessageW(int(hwnd), WM_LBUTTONDOWN, 1, lparam)
-        ok2 = user32.PostMessageW(int(hwnd), WM_LBUTTONUP, 0, lparam)
-        if not (ok1 and ok2):
-            err = int(ct.windll.kernel32.GetLastError())
-            return ActionResult(
-                success=False,
-                message=f"PostMessageW failed (err={err})",
-                metadata={"attempted": True, "win32_error": err},
+
+        active_display = display_id if display_id is not None else self._extract_display_id(action)
+        with PerMonitorDpiContext(user32=user32):
+            active_layout = layout if layout is not None else self.layout()
+            px, py = active_layout.norm_to_physical_pixel(
+                action.point, display_id=active_display
             )
+            pt = POINT(int(round(px)), int(round(py)))
+            if not user32.ScreenToClient(hwnd_int, ctypes.byref(pt)):
+                err = int(ct.windll.kernel32.GetLastError())
+                return ActionResult(
+                    success=False,
+                    blocked_reason="screen_to_client_failed",
+                    message=f"ScreenToClient failed for hwnd={hwnd_int} (err={err})",
+                    metadata={"attempted": True, "win32_error": err},
+                )
+            lparam = ((int(pt.y) & 0xFFFF) << 16) | (int(pt.x) & 0xFFFF)
+
+        if verb == "right_click":
+            down_msg, up_msg, wparam_down, clicks = WM_RBUTTONDOWN, WM_RBUTTONUP, 2, 1
+        else:
+            down_msg, up_msg, wparam_down = WM_LBUTTONDOWN, WM_LBUTTONUP, 1
+            clicks = 2 if verb == "double_click" else 1
+
+        for _ in range(clicks):
+            ok1 = user32.PostMessageW(hwnd_int, down_msg, wparam_down, lparam)
+            ok2 = user32.PostMessageW(hwnd_int, up_msg, 0, lparam)
+            if not (ok1 and ok2):
+                err = int(ct.windll.kernel32.GetLastError())
+                return ActionResult(
+                    success=False,
+                    message=f"PostMessageW failed (err={err})",
+                    metadata={"attempted": True, "win32_error": err},
+                )
         return ActionResult(
             success=True,
             delivered_via="win32_post_message",
-            message=f"post_message:hwnd={hwnd}",
-            metadata={"attempted": True},
+            message=f"post_message:hwnd={hwnd_int}:{verb}",
+            metadata={"attempted": True, "client_x": int(pt.x), "client_y": int(pt.y)},
         )
 
     def _dispatch_send_input(
@@ -535,16 +671,31 @@ class WindowsComputerDriver(BaseComputerDriver):
             metadata=meta,
         )
 
-    def _point_to_vdesk(self, user32: Any, point: NormPoint) -> Tuple[int, int]:
-        vx = float(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
-        vy = float(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
-        vw = float(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
-        vh = float(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
-        gx, gy = self.layout().norm_to_global_point(point)
-        return virtual_desktop_coords(gx, gy, vx, vy, vw, vh)
+    def _point_to_vdesk(
+        self,
+        user32: Any,
+        point: NormPoint,
+        *,
+        layout: Optional[Any] = None,
+        display_id: Optional[str] = None,
+    ) -> Tuple[int, int]:
+        vx = float(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN (physical px)
+        vy = float(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN (physical px)
+        vw = float(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN (physical px)
+        vh = float(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN (physical px)
+        active_layout = layout if layout is not None else self.layout()
+        px, py = active_layout.norm_to_physical_pixel(point, display_id=display_id)
+        return virtual_desktop_coords(px, py, vx, vy, vw, vh)
 
-    def _rung_send_input(self, action: ComputerAction) -> ActionResult:
+    def _rung_send_input(
+        self,
+        action: ComputerAction,
+        *,
+        layout: Optional[Any] = None,
+        display_id: Optional[str] = None,
+    ) -> ActionResult:
         verb = action.verb.strip().lower()
+        active_display = display_id if display_id is not None else self._extract_display_id(action)
         if verb == "wait":
             delay_s = min(60.0, max(0.0, float(action.duration_ms or 500) / 1000.0))
             if delay_s > 0:
@@ -622,7 +773,9 @@ class WindowsComputerDriver(BaseComputerDriver):
             if verb == "scroll":
                 batch = []
                 if action.point is not None:
-                    nx, ny = self._point_to_vdesk(user32, action.point)
+                    nx, ny = self._point_to_vdesk(
+                        user32, action.point, layout=layout, display_id=active_display
+                    )
                     batch.append(_make_mouse_input(nx, ny, abs_flags, 0, self.event_tag))
                 if action.delta_y:
                     batch.append(
@@ -654,8 +807,12 @@ class WindowsComputerDriver(BaseComputerDriver):
                 )
 
             if verb == "drag" and action.point is not None and action.end_point is not None:
-                sx, sy = self._point_to_vdesk(user32, action.point)
-                ex, ey = self._point_to_vdesk(user32, action.end_point)
+                sx, sy = self._point_to_vdesk(
+                    user32, action.point, layout=layout, display_id=active_display
+                )
+                ex, ey = self._point_to_vdesk(
+                    user32, action.end_point, layout=layout, display_id=active_display
+                )
                 steps = max(2, min(20, int(action.metadata.get("steps", 6))))
                 batch = [
                     _make_mouse_input(sx, sy, abs_flags, 0, self.event_tag),
@@ -677,7 +834,9 @@ class WindowsComputerDriver(BaseComputerDriver):
                 )
 
             if verb in ("click", "double_click", "right_click", "move") and action.point is not None:
-                nx, ny = self._point_to_vdesk(user32, action.point)
+                nx, ny = self._point_to_vdesk(
+                    user32, action.point, layout=layout, display_id=active_display
+                )
                 batch = [_make_mouse_input(nx, ny, abs_flags, 0, self.event_tag)]
                 if verb == "right_click":
                     batch.append(_make_mouse_input(nx, ny, MOUSEEVENTF_RIGHTDOWN, 0, self.event_tag))
@@ -709,10 +868,69 @@ class WindowsComputerDriver(BaseComputerDriver):
                 blocked_reason="stale_fence",
                 message="stale_generation_id",
             )
+        display_id = self._extract_display_id(action)
+        validated_layout: Optional[Any] = None
+        needs_layout = (
+            action.generation_id is not None
+            or action.point is not None
+            or action.end_point is not None
+            or display_id is not None
+        )
+        if needs_layout:
+            current_layout = self.layout()
+            with self._layout_lock:
+                captured = (
+                    self._generation_layouts.get(int(action.generation_id))
+                    if action.generation_id is not None
+                    else None
+                )
+                layout_changed = (
+                    (captured is not None and current_layout.displays != captured.displays)
+                    or (
+                        self._last_layout_signature is not None
+                        and current_layout.displays != self._last_layout_signature
+                    )
+                )
+                if layout_changed:
+                    self.fence.advance()
+                self._last_layout_signature = current_layout.displays
+                self._generation_layouts[self.fence.current_generation] = current_layout
+                if len(self._generation_layouts) > 16:
+                    for old_gen in sorted(self._generation_layouts)[:-16]:
+                        self._generation_layouts.pop(old_gen, None)
+            if not self.fence.validate(action.generation_id):
+                return ActionResult(
+                    success=False,
+                    stale_fence=True,
+                    blocked_reason="stale_fence",
+                    message="display_layout_changed",
+                )
+            if display_id is not None:
+                try:
+                    current_layout.get_display(display_id)
+                except KeyError:
+                    return ActionResult(
+                        success=False,
+                        stale_fence=True,
+                        blocked_reason="stale_fence",
+                        message=f"unknown_display:{display_id}",
+                    )
+            validated_layout = current_layout
+
         return self.actionability.execute_monotonic_chain(
             (
-                ("win32_post_message", lambda: self._rung_post_message(action)),
-                ("win32_send_input", lambda: self._rung_send_input(action)),
+                (
+                    "win32_post_message",
+                    lambda: self._rung_post_message(
+                        action, layout=validated_layout, display_id=display_id
+                    ),
+                ),
+                (
+                    "win32_send_input",
+                    lambda: self._rung_send_input(
+                        action, layout=validated_layout, display_id=display_id
+                    ),
+                ),
             )
         )
 
@@ -743,17 +961,22 @@ class WindowsComputerDriver(BaseComputerDriver):
         hwnd = ct.windll.user32.GetForegroundWindow()
         return self._hwnd_pid_and_title(ct, hwnd)
 
-    def window_at(self, point: NormPoint) -> Tuple[Optional[int], str]:
+    def window_at(
+        self,
+        point: NormPoint,
+        display_id: Optional[str] = None,
+    ) -> Tuple[Optional[int], str]:
         ct = _require_windows()
         user32 = ct.windll.user32
-        gx, gy = self.layout().norm_to_global_point(point)
-        pt = POINT(int(round(gx)), int(round(gy)))
-        hwnd = user32.WindowFromPoint(pt)
-        if not hwnd:
-            return self.frontmost_app()
-        root_hwnd = user32.GetAncestor(hwnd, GA_ROOT)
-        target_hwnd = root_hwnd or hwnd
-        return self._hwnd_pid_and_title(ct, target_hwnd)
+        with PerMonitorDpiContext(user32=user32):
+            px, py = self.layout().norm_to_physical_pixel(point, display_id=display_id)
+            pt = POINT(int(round(px)), int(round(py)))
+            hwnd = user32.WindowFromPoint(pt)
+            if not hwnd:
+                return self.frontmost_app()
+            root_hwnd = user32.GetAncestor(hwnd, GA_ROOT)
+            target_hwnd = root_hwnd or hwnd
+            return self._hwnd_pid_and_title(ct, target_hwnd)
 
 
 __all__ = [

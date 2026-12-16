@@ -1011,3 +1011,681 @@ def test_redact_error_text_strips_urls_and_env_secrets_preserving_support_ids():
     # Support IDs preserved!
     assert "req_9f8e7d6c5b4a" in redacted
     assert "cf-ray: 8a1b2c3d4e5f-SJC" in redacted
+
+
+# ---------------------------------------------------------------------------
+# 9. Driver Bug-Fix Regression Tests (macOS, Windows, Linux, Sandbox, Paste)
+# ---------------------------------------------------------------------------
+
+
+def test_macos_layout_fence_display_id_stale_ax_ref_post_to_pid_drag_and_app_scope(
+    monkeypatch,
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    import re
+
+    posted_hid: list[tuple] = []
+    posted_pid: list[tuple] = []
+
+    fake_quartz = MagicMock()
+    fake_quartz.kCGEventSourceStatePrivate = 1
+    fake_quartz.kCGHIDEventTap = 0
+    fake_quartz.kCGEventLeftMouseDown = 1
+    fake_quartz.kCGEventLeftMouseUp = 2
+    fake_quartz.kCGEventRightMouseDown = 3
+    fake_quartz.kCGEventRightMouseUp = 4
+    fake_quartz.kCGEventMouseMoved = 5
+    fake_quartz.kCGEventLeftMouseDragged = 6
+    fake_quartz.kCGMouseButtonLeft = 0
+    fake_quartz.kCGMouseButtonRight = 1
+    fake_quartz.kCGMouseEventClickState = 1
+    fake_quartz.CGDisplayCreateImage.return_value = object()
+    fake_quartz.CGImageGetWidth.return_value = 4
+    fake_quartz.CGImageGetHeight.return_value = 4
+    fake_quartz.CGDataProviderCopyData.return_value = bytes([1, 2, 3, 255] * 16)
+
+    def _create_mouse(src, ev_type, pos, btn):
+        return {"type": ev_type, "pos": pos, "btn": btn}
+
+    fake_quartz.CGEventCreateMouseEvent.side_effect = _create_mouse
+    fake_quartz.CGEventPost.side_effect = lambda tap, ev: posted_hid.append((tap, ev))
+    fake_quartz.CGEventPostToPid.side_effect = lambda pid, ev: posted_pid.append((pid, ev))
+
+    btn_elem = {
+        "AXRole": "AXButton",
+        "AXTitle": "Submit",
+        "AXPosition": (100.0, 100.0),
+        "AXSize": (200.0, 50.0),
+        "AXEnabled": True,
+        "AXChildren": (),
+    }
+    win_elem = {
+        "AXRole": "AXWindow",
+        "AXTitle": "Main",
+        "AXPosition": (0.0, 0.0),
+        "AXSize": (1000.0, 1000.0),
+        "AXChildren": (btn_elem,),
+    }
+    app_elem = {"AXWindows": (win_elem,), "AXManualAccessibility": False}
+
+    class FakeAX:
+        def __init__(self) -> None:
+            self.pressed: list[object] = []
+
+        def AXUIElementCreateApplication(self, pid):
+            return app_elem
+
+        def AXUIElementCopyAttributeValue(self, elem, attr, _):
+            if isinstance(elem, dict) and attr in elem:
+                return (0, elem[attr])
+            return (-25212, None)
+
+        def AXUIElementSetAttributeValue(self, elem, attr, val):
+            elem[attr] = val
+            return 0
+
+        def AXUIElementPerformAction(self, elem, action_name):
+            self.pressed.append((elem, action_name))
+            return 0
+
+    fake_ax = FakeAX()
+    ledger = ManualAccessibilityLedger(ax_module=fake_ax, register_atexit=False)
+    driver = MacOSComputerDriver(manual_ax_ledger=ledger)
+
+    disp_a = DisplayGeometry(
+        display_id="1", x=0.0, y=0.0, width_pt=1000.0, height_pt=1000.0,
+        width_px=1000, height_px=1000, scale_factor=1.0, is_primary=True,
+    )
+    disp_b = DisplayGeometry(
+        display_id="2", x=1000.0, y=0.0, width_pt=1000.0, height_pt=1000.0,
+        width_px=1000, height_px=1000, scale_factor=1.0, is_primary=False,
+    )
+    active_displays = [[disp_a, disp_b]]
+
+    with (
+        patch("praisonai.computer.drivers.macos._try_quartz", return_value=fake_quartz),
+        patch("praisonai.computer.drivers.macos._try_ax", return_value=fake_ax),
+        patch.object(driver, "list_displays", side_effect=lambda: list(active_displays[0])),
+    ):
+        # 1. app_scope non-empty fails closed with PermissionError
+        with pytest.raises(PermissionError, match="app_scope"):
+            driver.capture_frame(app_scope=("Safari",))
+
+        # 2. Layout-bound generation_id + display_id targeting secondary display
+        frame = driver.capture_frame(display_id="2")
+        gen1 = frame.generation_id
+        posted_hid.clear()
+        r_disp2 = driver.execute_action(
+            ComputerAction(
+                verb="click",
+                point=NormPoint(500.0, 500.0),
+                generation_id=gen1,
+                metadata={"display_id": "2"},
+            )
+        )
+        assert r_disp2.success is True
+        # Secondary display starts at x=1000.0 -> center is ~1500.0, NOT 500.0!
+        assert posted_hid[0][1]["pos"][0] > 1400.0
+
+        # Changing display geometry invalidates gen1 with stale_fence=True!
+        active_displays[0] = [
+            DisplayGeometry(
+                display_id="1", x=0.0, y=0.0, width_pt=1920.0, height_pt=1080.0,
+                width_px=1920, height_px=1080, scale_factor=1.0, is_primary=True,
+            )
+        ]
+        stale_res = driver.execute_action(
+            ComputerAction(verb="click", point=NormPoint(500.0, 500.0), generation_id=gen1)
+        )
+        assert stale_res.success is False
+        assert stale_res.stale_fence is True
+        assert driver.fence.current_generation > gen1
+
+        # 3. Snapshot-scoped AX refs (ax-<pid>-s<snap>-n<idx>) + stale/mismatched ref blocks fallthrough
+        t1 = driver.snapshot_a11y(pid=42)
+        btn_ref_1 = t1.nodes[0].children[0].ref_id
+        assert re.match(r"^ax-42-s1-n\d+$", btn_ref_1)
+
+        # Second snapshot increments snap counter & invalidates snap 1 ref
+        t2 = driver.snapshot_a11y(pid=42)
+        btn_ref_2 = t2.nodes[0].children[0].ref_id
+        assert re.match(r"^ax-42-s2-n\d+$", btn_ref_2)
+        assert btn_ref_2 != btn_ref_1
+
+        posted_hid.clear()
+        stale_ax = driver.execute_action(
+            ComputerAction(verb="click", target_ref=btn_ref_1, point=NormPoint(200.0, 125.0))
+        )
+        assert stale_ax.success is False
+        assert stale_ax.blocked_reason == "stale_ax_ref"
+        assert stale_ax.metadata.get("attempted") is True
+        assert posted_hid == []  # NEVER falls through to blind pointer click!
+
+        # Mutating element title makes current ref stale too
+        btn_elem["AXTitle"] = "Delete Everything"
+        mismatch_ax = driver.execute_action(
+            ComputerAction(verb="click", target_ref=btn_ref_2, point=NormPoint(200.0, 125.0))
+        )
+        assert mismatch_ax.success is False
+        assert mismatch_ax.blocked_reason == "stale_ax_ref"
+        assert posted_hid == []
+
+        # 4. _rung_post_to_pid rejects move/drag/scroll with target_pid and NEVER falls back to HID!
+        for bad_verb in ("move", "drag", "scroll"):
+            posted_hid.clear()
+            posted_pid.clear()
+            res_bad = driver.execute_action(
+                ComputerAction(
+                    verb=bad_verb,
+                    point=NormPoint(100.0, 100.0),
+                    end_point=NormPoint(300.0, 300.0),
+                    delta_y=3,
+                    target_pid=42,
+                )
+            )
+            assert res_bad.success is False
+            assert res_bad.blocked_reason == "unsupported_background_verb"
+            assert posted_pid == []
+            assert posted_hid == []
+
+        # 5. Drag validates steps BEFORE MouseDown AND guarantees MouseUp in finally!
+        posted_hid.clear()
+        bad_drag = driver.execute_action(
+            ComputerAction(
+                verb="drag",
+                point=NormPoint(100.0, 100.0),
+                end_point=NormPoint(400.0, 400.0),
+                metadata={"steps": "not-an-int"},
+            )
+        )
+        assert bad_drag.success is False
+        assert bad_drag.blocked_reason == "invalid_drag_steps"
+        assert posted_hid == []  # Zero MouseDown posted!
+
+        # Simulate crash during kCGEventLeftMouseDragged -> MouseUp MUST still be posted!
+        posted_hid.clear()
+        drag_count = [0]
+
+        def _flaky_post(tap, ev):
+            posted_hid.append((tap, ev))
+            if ev["type"] == fake_quartz.kCGEventLeftMouseDragged:
+                drag_count[0] += 1
+                if drag_count[0] == 2:
+                    raise RuntimeError("drag_mid_flight_error")
+
+        fake_quartz.CGEventPost.side_effect = _flaky_post
+        with pytest.raises(RuntimeError, match="drag_mid_flight_error"):
+            driver.execute_action(
+                ComputerAction(
+                    verb="drag",
+                    point=NormPoint(100.0, 100.0),
+                    end_point=NormPoint(400.0, 400.0),
+                    metadata={"steps": 4},
+                )
+            )
+        posted_types = [ev["type"] for _, ev in posted_hid]
+        assert posted_types[0] == fake_quartz.kCGEventLeftMouseDown
+        assert posted_types[-1] == fake_quartz.kCGEventLeftMouseUp
+
+
+def test_windows_physical_coords_gdi_deselect_post_message_and_fence(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    call_log: list[tuple] = []
+    sent_batches: list[list] = []
+    post_msgs: list[tuple] = []
+    window_from_pt_args: list[tuple[int, int]] = []
+    owner_pid_box = [4321]
+    screen_to_client_ok = [1]
+    screen_to_client_offset = [(100, 200)]
+    dibits_return_override: list[int | None] = [None]
+
+    class FakeUser32:
+        def SetThreadDpiAwarenessContext(self, ctx):
+            return -2
+
+        def GetSystemMetrics(self, idx):
+            # 2x DPI monitor: physical 1920x1080 (logical 960x540)
+            return {0: 1920, 1: 1080, 76: 0, 77: 0, 78: 1920, 79: 1080}.get(idx, 0)
+
+        def SendInput(self, count, arr, cb_size):
+            sent_batches.append([arr[i] for i in range(count)])
+            return count
+
+        def WindowFromPoint(self, pt):
+            window_from_pt_args.append((pt.x, pt.y))
+            return 101
+
+        def GetAncestor(self, hwnd, flags):
+            return 202
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            pid_ptr._obj.value = owner_pid_box[0]
+            return 77
+
+        def GetWindowTextW(self, hwnd, buf, max_len):
+            buf.value = "Editor"
+            return len("Editor")
+
+        def ScreenToClient(self, hwnd, pt_ptr):
+            if not screen_to_client_ok[0]:
+                return 0
+            ox, oy = screen_to_client_offset[0]
+            pt_ptr._obj.x -= ox
+            pt_ptr._obj.y -= oy
+            return 1
+
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            post_msgs.append((hwnd, msg, wparam, lparam))
+            return 1
+
+        def GetDC(self, hwnd):
+            return 11
+
+        def ReleaseDC(self, hwnd, hdc):
+            return 1
+
+    class FakeKernel32:
+        def GetLastError(self):
+            return 0
+
+    class FakeGdi32:
+        def CreateCompatibleDC(self, hdc):
+            return 22
+
+        def CreateCompatibleBitmap(self, hdc, w, h):
+            return 33
+
+        def SelectObject(self, hdc, obj):
+            call_log.append(("SelectObject", hdc, obj))
+            return 44 if obj == 33 else 33
+
+        def BitBlt(self, *args):
+            call_log.append(("BitBlt",))
+            return 1
+
+        def GetDIBits(self, hdc, hbmp, start, lines, buf, bmi_ptr, usage):
+            call_log.append(("GetDIBits", lines))
+            buf.raw = bytes([1, 2, 3, 255] * 4)
+            return dibits_return_override[0] if dibits_return_override[0] is not None else lines
+
+        def DeleteObject(self, obj):
+            return 1
+
+        def DeleteDC(self, hdc):
+            return 1
+
+    fake_ct = SimpleNamespace(
+        windll=SimpleNamespace(
+            user32=FakeUser32(),
+            kernel32=FakeKernel32(),
+            gdi32=FakeGdi32(),
+        )
+    )
+
+    # 2x DPI display: logical 960x540, physical 1920x1080
+    hidpi_disp = DisplayGeometry(
+        display_id="win-0", x=0.0, y=0.0,
+        width_pt=960.0, height_pt=540.0,
+        width_px=1920, height_px=1080,
+        scale_factor=2.0, is_primary=True,
+    )
+    active_displays = [[hidpi_disp]]
+    driver = WindowsComputerDriver()
+
+    with (
+        patch("praisonai.computer.drivers.windows._require_windows", return_value=fake_ct),
+        patch.object(driver, "list_displays", side_effect=lambda: list(active_displays[0])),
+    ):
+        # 1. app_scope non-empty fails closed with PermissionError
+        with pytest.raises(PermissionError, match="app_scope"):
+            driver.capture_frame(app_scope=("Notepad",))
+
+        # 2. Physical pixel consistency under 2x DPI in _point_to_vdesk and window_at
+        sent_batches.clear()
+        res_click = driver.execute_action(
+            ComputerAction(verb="click", point=NormPoint(500.0, 500.0))
+        )
+        assert res_click.success is True
+        move_ev = sent_batches[-1][0].mi
+        # Center of 1920x1080 virtual desktop -> ~32768, NOT ~16384!
+        assert 32700 <= move_ev.dx <= 32850
+        assert 32700 <= move_ev.dy <= 32850
+
+        window_from_pt_args.clear()
+        assert driver.window_at(NormPoint(500.0, 500.0)) == (4321, "Editor")
+        # Physical center of 1920x1080 is (960, 540), NOT logical (480, 270)!
+        assert 958 <= window_from_pt_args[-1][0] <= 962
+        assert 538 <= window_from_pt_args[-1][1] <= 542
+
+        # 3. _rung_post_message: unsupported verb blocked without SendInput fallback
+        sent_batches.clear()
+        post_msgs.clear()
+        r_bad_verb = driver.execute_action(
+            ComputerAction(
+                verb="move", point=NormPoint(500.0, 500.0),
+                target_pid=4321, metadata={"hwnd": 202},
+            )
+        )
+        assert r_bad_verb.success is False
+        assert r_bad_verb.blocked_reason == "unsupported_background_verb"
+        assert sent_batches == [] and post_msgs == []
+
+        # 4. _rung_post_message: owner PID mismatch rejected without SendInput fallback
+        owner_pid_box[0] = 9999
+        r_pid_mismatch = driver.execute_action(
+            ComputerAction(
+                verb="click", point=NormPoint(500.0, 500.0),
+                target_pid=4321, metadata={"hwnd": 202},
+            )
+        )
+        assert r_pid_mismatch.success is False
+        assert r_pid_mismatch.blocked_reason == "hwnd_pid_mismatch"
+        assert sent_batches == [] and post_msgs == []
+
+        # 5. _rung_post_message: ScreenToClient conversion (including negative client coords) & error check
+        owner_pid_box[0] = 4321
+        screen_to_client_offset[0] = (1000, 600)  # -> negative client coords (-40, -60)
+        r_pm = driver.execute_action(
+            ComputerAction(
+                verb="click", point=NormPoint(500.0, 500.0),
+                target_pid=4321, metadata={"hwnd": 202},
+            )
+        )
+        assert r_pm.success is True
+        assert r_pm.delivered_via == "win32_post_message"
+        expected_cx = r_pm.metadata["client_x"]
+        expected_cy = r_pm.metadata["client_y"]
+        assert expected_cx < 0 and expected_cy < 0
+        expected_lparam = ((expected_cy & 0xFFFF) << 16) | (expected_cx & 0xFFFF)
+        assert post_msgs[-1][3] == expected_lparam
+
+        screen_to_client_ok[0] = 0
+        r_stc_fail = driver.execute_action(
+            ComputerAction(
+                verb="click", point=NormPoint(500.0, 500.0),
+                target_pid=4321, metadata={"hwnd": 202},
+            )
+        )
+        assert r_stc_fail.success is False
+        assert r_stc_fail.blocked_reason == "screen_to_client_failed"
+        screen_to_client_ok[0] = 1
+
+        # 6. GetDIBits: SelectObject(hdc_mem, old_obj) called AFTER BitBlt and BEFORE GetDIBits,
+        #    and partial scanline return raises RuntimeError!
+        active_displays[0] = [_sample_geom(2, 2)]
+        call_log.clear()
+        f_gdi = driver.capture_frame()
+        assert f_gdi.width == 2 and f_gdi.height == 2
+        ops = [entry[0] for entry in call_log]
+        assert ops == ["SelectObject", "BitBlt", "SelectObject", "GetDIBits"]
+        assert call_log[2] == ("SelectObject", 22, 44)  # restored old_obj BEFORE GetDIBits!
+
+        # Layout-bound generation_id invalidates when displays change
+        gen_gdi = f_gdi.generation_id
+        active_displays[0] = [_sample_geom(1280, 720)]
+        r_stale = driver.execute_action(
+            ComputerAction(verb="click", point=NormPoint(500.0, 500.0), generation_id=gen_gdi)
+        )
+        assert r_stale.success is False
+        assert r_stale.stale_fence is True
+
+        # Partial scanline count (1 != 2) raises RuntimeError (and no mss installed)
+        active_displays[0] = [_sample_geom(2, 2)]
+        dibits_return_override[0] = 1
+        with patch.dict(sys.modules, {"mss": None}):
+            with pytest.raises(RuntimeError, match="expected 2 scanlines, got 1"):
+                driver.capture_frame()
+
+
+def test_linux_save_token_dir_perms_atomic_and_app_scope_for_linux_and_sandbox(
+    tmp_path, monkeypatch
+):
+    import stat
+    from praisonai.computer.drivers.linux import WaylandPortalStore
+
+    # 1. Pre-existing caller-owned parent dir keeps its permissions (0o755)
+    existing_parent = tmp_path / "caller_owned"
+    existing_parent.mkdir(mode=0o755)
+    os.chmod(existing_parent, 0o755)
+    store_existing = WaylandPortalStore(path=existing_parent / "token")
+    store_existing.save_token("tok-1")
+    assert stat.S_IMODE(os.stat(existing_parent).st_mode) == 0o755
+    assert stat.S_IMODE(os.stat(existing_parent / "token").st_mode) == 0o600
+    assert store_existing.load_token() == "tok-1"
+
+    # 2. Newly created subdirectory gets 0o700 while existing parent stays 0o755
+    new_subdir = existing_parent / "created_by_store"
+    store_new = WaylandPortalStore(path=new_subdir / "token")
+    store_new.save_token("tok-2")
+    assert stat.S_IMODE(os.stat(existing_parent).st_mode) == 0o755
+    assert stat.S_IMODE(os.stat(new_subdir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(new_subdir / "token").st_mode) == 0o600
+    assert store_new.load_token() == "tok-2"
+
+    # 3. LinuxComputerDriver and SandboxComputerDriver fail closed on non-empty app_scope
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux_drv = LinuxComputerDriver(env={"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"})
+    with pytest.raises(PermissionError, match="app_scope"):
+        linux_drv.capture_frame(app_scope=("Firefox",))
+
+    sb_drv = SandboxComputerDriver(backend="docker", auto_start=False)
+    with pytest.raises(PermissionError, match="app_scope"):
+        sb_drv.capture_frame(app_scope=("Chromium",))
+
+
+def test_paste_windows_64bit_prototypes_hwnd_formats_linux_mime_and_atomic_guard():
+    import ctypes
+    from praisonai.computer.drivers.paste import (
+        ClipboardPasteError,
+        LinuxClipboardBackend,
+        WindowsClipboardBackend,
+    )
+
+    assert SENTINEL_MIME_TYPE == "application/x-praisonai-paste-sentinel"
+
+    # --- A. WindowsClipboardBackend: 64-bit argtypes/restype, HWND_MESSAGE, EnumClipboardFormats ---
+    class _FnStub:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    clipboard_store: dict[int, bytes] = {
+        13: ("prior-text\x00").encode("utf-16-le"),  # CF_UNICODETEXT
+        49300: b"<b>prior-html</b>",                  # custom HTML format
+    }
+    alloc_mem: dict[int, bytearray] = {}
+    next_handle = [0x1_0000_0000]  # >32-bit pointer address!
+    opened_hwnds: list[object] = []
+    empty_return = [1]
+    is_open = [False]
+    sfmt_id = 49999
+
+    def _create_window(*args):
+        return 0x2_0000_0001  # 64-bit HWND_MESSAGE handle
+
+    def _open_cb(hwnd):
+        opened_hwnds.append(hwnd)
+        is_open[0] = True
+        return 1
+
+    def _close_cb():
+        is_open[0] = False
+        return 1
+
+    def _empty_cb():
+        if not empty_return[0]:
+            return 0
+        clipboard_store.clear()
+        return 1
+
+    def _enum_fmts(cur):
+        fmts = sorted(clipboard_store.keys())
+        if cur == 0:
+            return fmts[0] if fmts else 0
+        for f in fmts:
+            if f > cur:
+                return f
+        return 0
+
+    def _get_cb_data(fmt):
+        raw = clipboard_store.get(fmt)
+        if raw is None:
+            return 0
+        h = next_handle[0]
+        next_handle[0] += 0x100
+        alloc_mem[h] = bytearray(raw)
+        return h
+
+    def _global_alloc(flags, size):
+        h = next_handle[0]
+        next_handle[0] += 0x100
+        alloc_mem[h] = bytearray(size)
+        return h
+
+    def _set_cb_data(fmt, hmem):
+        clipboard_store[fmt] = bytes(alloc_mem[hmem])
+        return hmem
+
+    fake_user32 = SimpleNamespace(
+        RegisterClipboardFormatW=_FnStub(lambda name: sfmt_id),
+        OpenClipboard=_FnStub(_open_cb),
+        CloseClipboard=_FnStub(_close_cb),
+        EmptyClipboard=_FnStub(_empty_cb),
+        IsClipboardFormatAvailable=_FnStub(lambda fmt: 1 if fmt in clipboard_store else 0),
+        GetClipboardData=_FnStub(_get_cb_data),
+        SetClipboardData=_FnStub(_set_cb_data),
+        EnumClipboardFormats=_FnStub(_enum_fmts),
+        CreateWindowExW=_FnStub(_create_window),
+        DestroyWindow=_FnStub(lambda hwnd: 1),
+    )
+    fake_kernel32 = SimpleNamespace(
+        GlobalAlloc=_FnStub(_global_alloc),
+        GlobalLock=_FnStub(lambda h: h if h in alloc_mem else 0),
+        GlobalUnlock=_FnStub(lambda h: 1),
+        GlobalFree=_FnStub(lambda h: 0),
+        GlobalSize=_FnStub(lambda h: len(alloc_mem.get(h, b""))),
+    )
+    fake_ct = SimpleNamespace(
+        c_void_p=ctypes.c_void_p,
+        c_wchar_p=ctypes.c_wchar_p,
+        c_uint=ctypes.c_uint,
+        c_int=ctypes.c_int,
+        c_size_t=ctypes.c_size_t,
+        windll=SimpleNamespace(user32=fake_user32, kernel32=fake_kernel32),
+        wstring_at=lambda ptr: bytes(alloc_mem[ptr]).decode("utf-16-le").rstrip("\x00"),
+        string_at=lambda ptr, sz: bytes(alloc_mem[ptr][:sz]),
+        memmove=lambda dst, src, n: alloc_mem[dst].__setitem__(slice(0, n), src[:n]),
+    )
+
+    win_backend = WindowsClipboardBackend(ctypes_mod=fake_ct)
+    snap = win_backend.snapshot()
+    # Verify all 64-bit pointer-safe restypes were configured!
+    assert fake_user32.GetClipboardData.restype is ctypes.c_void_p
+    assert fake_user32.SetClipboardData.restype is ctypes.c_void_p
+    assert fake_kernel32.GlobalAlloc.restype is ctypes.c_void_p
+    assert fake_kernel32.GlobalLock.restype is ctypes.c_void_p
+    assert fake_kernel32.GlobalFree.restype is ctypes.c_void_p
+    assert fake_kernel32.GlobalSize.restype is ctypes.c_size_t
+    assert fake_user32.EnumClipboardFormats.restype is ctypes.c_uint
+    # Never calls OpenClipboard(0) — uses owned HWND_MESSAGE handle!
+    assert opened_hwnds and all(h == 0x2_0000_0001 for h in opened_hwnds)
+    # Snapshotted BOTH CF_UNICODETEXT and custom HTML format!
+    assert dict(snap)[49300] == b"<b>prior-html</b>"
+
+    # Write + atomic restore_if_owned restores BOTH formats!
+    win_backend.write_text_with_sentinel("pasted", "tok-abc")
+    assert win_backend.read_sentinel() == "tok-abc"
+    assert win_backend.restore_if_owned("tok-abc", snap) is True
+    assert clipboard_store[49300] == b"<b>prior-html</b>"
+    assert sfmt_id not in clipboard_store
+
+    # EmptyClipboard returning 0 raises ClipboardPasteError
+    empty_return[0] = 0
+    with pytest.raises(ClipboardPasteError, match="EmptyClipboard failed"):
+        win_backend.write_text_with_sentinel("x", "tok-fail")
+    empty_return[0] = 1
+
+    # Non-HGLOBAL format (CF_BITMAP=2) fails closed BEFORE EmptyClipboard!
+    clipboard_store[2] = b"gdi-bitmap"
+    with pytest.raises(ClipboardPasteError, match="non-HGLOBAL"):
+        win_backend.snapshot()
+    win_backend.close()
+
+    # --- B. LinuxClipboardBackend: fail-closed snapshot, empty distinction, custom MIME sentinel ---
+    lin_backend = LinuxClipboardBackend(timeout_s=1.0)
+    lin_backend._is_wayland = True
+
+    with patch("praisonai.computer.drivers.paste.shutil.which", return_value="/usr/bin/wl-tool"):
+        # Nonzero exit with real error -> raises ClipboardPasteError (never returns b"")
+        with patch(
+            "praisonai.computer.drivers.paste.subprocess.run",
+            return_value=subprocess.CompletedProcess(["wl-paste"], 1, b"", b"Failed to connect to display"),
+        ):
+            with pytest.raises(ClipboardPasteError, match="wl-paste snapshot failed"):
+                lin_backend.snapshot()
+
+        # Genuinely empty clipboard -> returns None cleanly
+        with patch(
+            "praisonai.computer.drivers.paste.subprocess.run",
+            return_value=subprocess.CompletedProcess(["wl-paste"], 1, b"", b"Nothing is copied"),
+        ):
+            assert lin_backend.snapshot() is None
+
+        # read_sentinel queries custom SENTINEL_MIME_TYPE (not text equality!)
+        seen_cmds: list[list[str]] = []
+
+        def _fake_linux_sub(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[0] == "wl-paste" and SENTINEL_MIME_TYPE in cmd:
+                return subprocess.CompletedProcess(cmd, 0, b"tok-linux", b"")
+            if cmd[0] == "wl-copy" and kwargs.get("input") == b"fail-restore":
+                return subprocess.CompletedProcess(cmd, 1, b"", b"copy error")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with patch("praisonai.computer.drivers.paste.subprocess.run", side_effect=_fake_linux_sub):
+            assert lin_backend.read_sentinel() == "tok-linux"
+            assert any(SENTINEL_MIME_TYPE in c for c in seen_cmds)
+            assert lin_backend.restore(b"restored-ok") is True
+            with pytest.raises(ClipboardPasteError, match="wl-copy restore failed"):
+                lin_backend.restore(b"fail-restore")
+
+    # --- C. UUIDPasteGuard: restored=False when restore fails; deadline checked before write ---
+    class _FailingRestoreBackend(InMemoryClipboardBackend):
+        def restore_if_owned(self, sentinel: str, snapshot):
+            return False
+
+    fail_b = _FailingRestoreBackend("orig")
+    g_fail = UUIDPasteGuard(backend=fail_b, timeout_s=1.0, restore_delay_s=0.0)
+    r_fail = g_fail.paste("hello", lambda: None)
+    assert r_fail.pasted is True
+    assert r_fail.restored is False  # NEVER lies about restored=True!
+
+    now = [100.0]
+
+    class _DeadlineAdvancingBackend(InMemoryClipboardBackend):
+        def __init__(self):
+            super().__init__("untouched")
+            self.writes = 0
+
+        def snapshot(self):
+            now[0] += 1.5  # Exceeds 1.0s deadline before clipboard mutation
+            return super().snapshot()
+
+        def write_text_with_sentinel(self, text: str, sentinel: str) -> None:
+            self.writes += 1
+            super().write_text_with_sentinel(text, sentinel)
+
+    slow_b = _DeadlineAdvancingBackend()
+    g_dead = UUIDPasteGuard(backend=slow_b, timeout_s=1.0, restore_delay_s=0.0)
+    with patch("praisonai.computer.drivers.paste.time.monotonic", side_effect=lambda: now[0]):
+        r_dead = g_dead.paste("never-write", lambda: None)
+    assert r_dead.success is False
+    assert r_dead.pasted is False
+    assert r_dead.reason == "deadline_exceeded"
+    assert slow_b.writes == 0
+    assert slow_b.items["text/plain"] == b"untouched"

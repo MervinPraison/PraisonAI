@@ -280,3 +280,182 @@ class TestStreamingVLMLoop:
         with pytest.raises(StreamDivergedError):
             asyncio.run(run_diverge())
         assert any(c.state == "cancelled" for c in seen)
+
+
+class _AsyncQueueWSTransport:
+    """Mock async WebSocket transport supporting ``send()``, ``recv()``, and ``close()``."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.closed = False
+        self._incoming: asyncio.Queue[object] = asyncio.Queue()
+
+    async def send(self, payload: str) -> None:
+        self.sent.append(json.loads(payload))
+
+    def push(self, msg: object) -> None:
+        self._incoming.put_nowait(msg)
+
+    async def recv(self) -> object:
+        item = await self._incoming.get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _AsyncIterWSTransport:
+    """Mock async WebSocket transport supporting ``__aiter__`` only."""
+
+    def __init__(self, payloads: list[str]) -> None:
+        self.sent: list[dict] = []
+        self.closed = False
+        self._payloads = list(payloads)
+
+    async def send(self, payload: str) -> None:
+        self.sent.append(json.loads(payload))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        if not self._payloads:
+            await asyncio.sleep(60)
+        return self._payloads.pop(0)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TestRealtimeReaderTasks:
+    def test_openai_reader_task_receives_messages_handles_error_and_stops_cleanly(self) -> None:
+        async def scenario() -> None:
+            transport = _AsyncQueueWSTransport()
+            session = OpenAIRealtimeSession(transport=transport)
+            events = []
+            got_text = asyncio.Event()
+
+            def _on_ev(ev) -> None:
+                events.append(ev)
+                if ev.kind == "text":
+                    got_text.set()
+
+            session.on_event(_on_ev)
+            await session.connect()
+            assert session._reader_task is not None
+            assert not session._reader_task.done()
+
+            transport.push(json.dumps({"type": "response.text.delta", "delta": "hello live"}))
+            await asyncio.wait_for(got_text.wait(), timeout=2.0)
+            assert any(e.kind == "text" and e.text == "hello live" for e in events)
+
+            # Rollover stops old reader task and starts a fresh one
+            old_task = session._reader_task
+            await session.rollover()
+            assert old_task.done()
+            assert session._reader_task is not None and session._reader_task is not old_task
+
+            # Disconnect cancels and awaits reader task cleanly
+            active_task = session._reader_task
+            await session.disconnect()
+            assert active_task.done()
+            assert session._reader_task is None
+            assert transport.closed is True
+
+            # Unexpected transport error emits error event
+            err_transport = _AsyncQueueWSTransport()
+            err_session = OpenAIRealtimeSession(transport=err_transport)
+            err_events = []
+            got_err = asyncio.Event()
+
+            def _on_err(ev) -> None:
+                err_events.append(ev)
+                if ev.kind == "error":
+                    got_err.set()
+
+            err_session.on_event(_on_err)
+            await err_session.connect()
+            err_transport.push(ConnectionResetError("peer reset"))
+            await asyncio.wait_for(got_err.wait(), timeout=2.0)
+            assert any(e.kind == "error" and "peer reset" in e.text for e in err_events)
+            await err_session.disconnect()
+
+        asyncio.run(scenario())
+
+    def test_gemini_reader_task_receives_messages_goaway_and_stops_cleanly(self) -> None:
+        async def scenario() -> None:
+            transport = _AsyncQueueWSTransport()
+            session = GeminiLiveSession(transport=transport)
+            events = []
+            got_tool = asyncio.Event()
+            got_go_away = asyncio.Event()
+
+            def _on_ev(ev) -> None:
+                events.append(ev)
+                if ev.kind == "tool_call":
+                    got_tool.set()
+                if ev.kind == "go_away":
+                    got_go_away.set()
+
+            session.on_event(_on_ev)
+            await session.connect()
+            assert session._reader_task is not None
+            assert not session._reader_task.done()
+
+            transport.push(
+                json.dumps(
+                    {
+                        "toolCall": {
+                            "functionCalls": [{"id": "tc-1", "name": "observe", "args": {}}]
+                        }
+                    }
+                )
+            )
+            await asyncio.wait_for(got_tool.wait(), timeout=2.0)
+            assert any(e.kind == "tool_call" and e.tool_call_id == "tc-1" for e in events)
+            assert session.pending_tool_calls == 1
+
+            # GoAway arriving over the live reader task triggers reconnect without deadlocking!
+            old_task = session._reader_task
+            transport.push(json.dumps({"goAway": {"timeLeft": "3s"}}))
+            await asyncio.wait_for(got_go_away.wait(), timeout=2.0)
+            assert session.reconnect_count == 1
+            assert session._reader_task is not None and session._reader_task is not old_task
+
+            active_task = session._reader_task
+            await session.disconnect()
+            assert active_task.done()
+            assert session._reader_task is None
+            assert transport.closed is True
+
+            # Also verify __aiter__-only transport works cleanly
+            iter_transport = _AsyncIterWSTransport(
+                [
+                    json.dumps(
+                        {
+                            "serverContent": {
+                                "modelTurn": {"parts": [{"text": "from-aiter"}]}
+                            }
+                        }
+                    )
+                ]
+            )
+            iter_session = GeminiLiveSession(transport=iter_transport)
+            iter_events = []
+            got_iter = asyncio.Event()
+
+            def _on_iter(ev) -> None:
+                iter_events.append(ev)
+                if ev.kind == "text":
+                    got_iter.set()
+
+            iter_session.on_event(_on_iter)
+            await iter_session.connect()
+            await asyncio.wait_for(got_iter.wait(), timeout=2.0)
+            assert any(e.kind == "text" and e.text == "from-aiter" for e in iter_events)
+            await iter_session.disconnect()
+            assert iter_session._reader_task is None
+
+        asyncio.run(scenario())

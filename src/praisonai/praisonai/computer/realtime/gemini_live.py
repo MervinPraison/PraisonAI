@@ -81,6 +81,7 @@ class GeminiLiveSession:
         self.config = config or GeminiLiveConfig()
         self._transport = transport
         self._owns_transport: bool = False
+        self._reader_task: Optional[asyncio.Task[Any]] = None
         self._driver = driver
         self._echo_gate = echo_gate
         self._frame_gate = frame_gate
@@ -200,6 +201,128 @@ class GeminiLiveSession:
                 self._transport = None
                 self._owns_transport = False
 
+    def _transport_supports_receive(self) -> bool:
+        if self._transport is None:
+            return False
+        return callable(getattr(self._transport, "recv", None)) or callable(
+            getattr(self._transport, "__aiter__", None)
+        )
+
+    @staticmethod
+    def _decode_incoming_message(raw: Any) -> Optional[Mapping[str, Any]]:
+        if raw is None:
+            return None
+        if isinstance(raw, Mapping):
+            return raw
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        if isinstance(raw, str):
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, Mapping) else None
+        return None
+
+    async def _reader_loop(self, transport: Any) -> None:
+        my_task = asyncio.current_task()
+        recv_fn = getattr(transport, "recv", None)
+        use_recv = callable(recv_fn)
+        try:
+            if use_recv:
+                while (
+                    self._reader_task is my_task
+                    and self._transport is transport
+                    and self.state == "connected"
+                ):
+                    raw = recv_fn()
+                    if asyncio.iscoroutine(raw) or hasattr(raw, "__await__"):
+                        raw = await raw
+                    if raw is None:
+                        break
+                    if self._reader_task is not my_task or self.state != "connected":
+                        break
+                    try:
+                        msg = self._decode_incoming_message(raw)
+                    except json.JSONDecodeError as exc:
+                        logger.warning("GeminiLiveSession received invalid JSON: %s", exc)
+                        self._emit_event(
+                            RealtimeEvent(
+                                kind="error",
+                                text=f"invalid_json:{exc}",
+                                raw={"raw": str(raw)[:256]},
+                            )
+                        )
+                        continue
+                    if msg is not None:
+                        await self.handle_server_message(msg)
+            else:
+                async for raw in transport:
+                    if (
+                        self._reader_task is not my_task
+                        or self._transport is not transport
+                        or self.state != "connected"
+                    ):
+                        break
+                    if raw is None:
+                        continue
+                    try:
+                        msg = self._decode_incoming_message(raw)
+                    except json.JSONDecodeError as exc:
+                        logger.warning("GeminiLiveSession received invalid JSON: %s", exc)
+                        self._emit_event(
+                            RealtimeEvent(
+                                kind="error",
+                                text=f"invalid_json:{exc}",
+                                raw={"raw": str(raw)[:256]},
+                            )
+                        )
+                        continue
+                    if msg is not None:
+                        await self.handle_server_message(msg)
+        except asyncio.CancelledError:
+            raise
+        except (StopAsyncIteration, EOFError):
+            pass
+        except Exception as exc:
+            if type(exc).__name__ == "ConnectionClosedOK":
+                pass
+            elif self._reader_task is my_task and self._transport is transport and self.state == "connected":
+                logger.warning("GeminiLiveSession reader closed unexpectedly: %s", exc)
+                self.state = "disconnected"
+                self._emit_event(
+                    RealtimeEvent(
+                        kind="error",
+                        text=f"transport_closed:{exc}",
+                        raw={"error": str(exc), "exc_type": type(exc).__name__},
+                    )
+                )
+        finally:
+            if self._reader_task is my_task:
+                self._reader_task = None
+
+    def _start_reader_task(self) -> Optional[asyncio.Task[Any]]:
+        if not self._transport_supports_receive():
+            return None
+        if self._reader_task is not None and not self._reader_task.done():
+            return self._reader_task
+        transport = self._transport
+        self._reader_task = asyncio.create_task(
+            self._reader_loop(transport),
+            name="gemini-live-reader",
+        )
+        return self._reader_task
+
+    async def _stop_reader_task(self) -> None:
+        task = self._reader_task
+        self._reader_task = None
+        if task is None or task.done():
+            return
+        if task is asyncio.current_task():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
     async def connect(self) -> None:
         """Open the Gemini Live WebSocket connection and send the setup envelope."""
         self.state = "connecting"
@@ -211,9 +334,12 @@ class GeminiLiveSession:
         self.needs_reconnect = False
         self.tool_queue_paused = False
         self._interrupted = False
+        self._start_reader_task()
 
     async def disconnect(self) -> None:
         """Close the session, pause the tool queue, and release held OS modifiers."""
+        self.state = "disconnecting"
+        await self._stop_reader_task()
         self.tool_queue_paused = True
         self._cancel_in_flight_video()
         self._safe_release_modifiers()
@@ -223,6 +349,7 @@ class GeminiLiveSession:
     async def reconnect(self) -> None:
         """Gracefully reconnect using a valid resumption handle when available."""
         self.state = "reconnecting"
+        await self._stop_reader_task()
         self.tool_queue_paused = True
         self._cancel_in_flight_video()
         self._safe_release_modifiers()
@@ -235,6 +362,7 @@ class GeminiLiveSession:
         self.needs_reconnect = False
         self.tool_queue_paused = False
         self._interrupted = False
+        self._start_reader_task()
 
     def _cancel_in_flight_video(self) -> None:
         if self._video_in_flight:

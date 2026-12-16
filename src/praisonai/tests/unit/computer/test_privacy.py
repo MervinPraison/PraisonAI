@@ -65,6 +65,35 @@ def test_scrub_secrets_covers_tokens_urls_jwts_headers_env_and_cards():
     assert "4111-1111-1111-1112" in scrubbed
 
 
+def test_scrub_secrets_redacts_quoted_values_with_spaces_and_escapes():
+    sample = (
+        'PASSWORD="alpha beta" '
+        "API_KEY='foo bar baz' "
+        r'SECRET="a \"quoted\" b" '
+        "TOKEN=plain_token_123 "
+        'PASSWD="unclosed_tail'
+    )
+    scrubbed = scrub_secrets(sample)
+
+    for leaked in (
+        "alpha",
+        "beta",
+        "foo",
+        "bar",
+        "baz",
+        "quoted",
+        "plain_token_123",
+        "unclosed_tail",
+    ):
+        assert leaked not in scrubbed
+
+    assert f'PASSWORD="{REDACTED_PLACEHOLDER}"' in scrubbed
+    assert f"API_KEY='{REDACTED_PLACEHOLDER}'" in scrubbed
+    assert f'SECRET="{REDACTED_PLACEHOLDER}"' in scrubbed
+    assert f"TOKEN={REDACTED_PLACEHOLDER}" in scrubbed
+    assert f'PASSWD="{REDACTED_PLACEHOLDER}' in scrubbed
+
+
 def test_scrub_secrets_linear_url_path_and_64k_cap():
     # Adversarial input with many '://' and '@' characters must run linearly
     adversarial = ("http://" + "a" * 500 + " ") * 80

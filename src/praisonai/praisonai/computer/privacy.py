@@ -109,7 +109,8 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token|Digest)\s+)([^\s,;\"']+)"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)\s*[:=]\s*['\"]?)([^\s'\",;]+)(['\"]?)"
+    r"(?i)(\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)\s*[:=]\s*)"
+    r"(?:(?P<quote>['\"])(?:\\.|(?!(?P=quote))[^\r\n])*(?P=quote)|(?P<unclosed>['\"]?)[^\s'\",;]+)"
 )
 CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _CARD_CANDIDATE_RE = CARD_CANDIDATE_RE
@@ -261,6 +262,15 @@ def _scrub_card_numbers(text: str) -> str:
     return CARD_CANDIDATE_RE.sub(_replace, text)
 
 
+def _replace_kv_secret(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    quote = match.group("quote")
+    if quote is not None:
+        return f"{prefix}{quote}{REDACTED_PLACEHOLDER}{quote}"
+    unclosed = match.group("unclosed") or ""
+    return f"{prefix}{unclosed}{REDACTED_PLACEHOLDER}"
+
+
 def scrub_secrets(text: str, max_scan_bytes: int = 65536) -> str:
     """Scrub credentials, tokens, JWTs, headers, env secrets, PEM keys, and card numbers.
 
@@ -281,7 +291,7 @@ def scrub_secrets(text: str, max_scan_bytes: int = 65536) -> str:
     result = _JWT_RE.sub(REDACTED_PLACEHOLDER, result)
     result = _AUTH_HEADER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", result)
     result = _KNOWN_TOKEN_RE.sub(REDACTED_PLACEHOLDER, result)
-    result = _KV_SECRET_RE.sub(rf"\1{REDACTED_PLACEHOLDER}\3", result)
+    result = _KV_SECRET_RE.sub(_replace_kv_secret, result)
     result = _scrub_card_numbers(result)
 
     if truncated:

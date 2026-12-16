@@ -608,6 +608,12 @@ def test_computer_tools_live_integration_with_real_praisonai_computer():
         assert "delivered_via" in data
         assert data["success"] is True
 
+    assert [a.verb for a in driver.executed_actions] == ["click", "key", "hotkey"]
+    assert driver.executed_actions[0].point is not None
+    assert (driver.executed_actions[0].point.x, driver.executed_actions[0].point.y) == (500.0, 400.0)
+    assert driver.executed_actions[1].key == "return"
+    assert driver.executed_actions[2].keys == ("cmd", "c")
+
     assert decide["result"]["isError"] is False
     decide_data = json.loads(decide["result"]["content"][0]["text"])
     assert decide_data["resolved"] is True
@@ -626,3 +632,124 @@ def test_computer_tools_live_integration_with_real_praisonai_computer():
     assert stop_data["stopped"] is True
     assert stop_data["modifiers_released"] is True
     assert stop_data["reason"] == "done"
+
+
+def test_computer_set_mode_blocks_escalation_above_default_guide_ceiling():
+    """computer_set_mode blocks escalating above default guide ceiling while allowing downgrades."""
+    pc = pytest.importorskip("praisonai.computer")
+
+    driver = pc.MockComputerDriver()
+    registry = MCPToolRegistry()
+    server = MCPServer(name="test-mode-ceiling", tool_registry=registry)
+    register_computer_mcp_tools(server, mode="guide", driver=driver)
+
+    async def _call_mode(target: str, req_id: int):
+        resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": "computer_set_mode", "arguments": {"mode": target}},
+            }
+        )
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    async def _run():
+        blocked_drive = await _call_mode("drive", 1)
+        blocked_act = await _call_mode("act", 2)
+        blocked_review = await _call_mode("review", 3)
+        down_dry = await _call_mode("dry-run", 4)
+        back_guide = await _call_mode("guide", 5)
+        return blocked_drive, blocked_act, blocked_review, down_dry, back_guide
+
+    blocked_drive, blocked_act, blocked_review, down_dry, back_guide = asyncio.run(_run())
+
+    for blocked, expected_req in (
+        (blocked_drive, "drive"),
+        (blocked_act, "drive"),
+        (blocked_review, "review"),
+    ):
+        assert blocked["ok"] is False
+        assert blocked["error"] == "mode_escalation_blocked"
+        assert blocked["requested_mode"] == expected_req
+        assert blocked["mode"] == "guide"
+        assert blocked["max_mode"] == "guide"
+
+    assert down_dry["ok"] is True
+    assert down_dry["previous_mode"] == "guide"
+    assert down_dry["mode"] == "dry-run"
+
+    assert back_guide["ok"] is True
+    assert back_guide["previous_mode"] == "dry-run"
+    assert back_guide["mode"] == "guide"
+
+
+def test_computer_set_mode_drive_escalation_requires_host_policy_and_approval():
+    """Escalating to drive requires BOTH max_mode='drive' AND mode_approval_cb returning True."""
+    pc = pytest.importorskip("praisonai.computer")
+
+    async def _set_mode(server: MCPServer, target: str) -> dict:
+        resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "computer_set_mode", "arguments": {"mode": target}},
+            }
+        )
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. max_mode='drive' without mode_approval_cb -> blocked
+    s_no_cb = MCPServer(name="no-cb", tool_registry=MCPToolRegistry())
+    register_computer_mcp_tools(
+        s_no_cb, mode="guide", driver=pc.MockComputerDriver(), max_mode="drive"
+    )
+    res_no_cb = asyncio.run(_set_mode(s_no_cb, "drive"))
+    assert res_no_cb["ok"] is False
+    assert res_no_cb["error"] == "mode_escalation_blocked"
+    assert res_no_cb["mode"] == "guide"
+
+    # 2. max_mode='drive' with mode_approval_cb returning False -> blocked
+    seen_denied = []
+    s_deny = MCPServer(name="deny-cb", tool_registry=MCPToolRegistry())
+    register_computer_mcp_tools(
+        s_deny,
+        mode="review",
+        driver=pc.MockComputerDriver(),
+        max_mode="drive",
+        mode_approval_cb=lambda cur, nxt: (seen_denied.append((cur, nxt)) or False),
+    )
+    res_deny = asyncio.run(_set_mode(s_deny, "drive"))
+    assert res_deny["ok"] is False
+    assert res_deny["error"] == "mode_escalation_blocked"
+    assert seen_denied == [("review", "drive")]
+
+    # 3. max_mode='guide' even with approving callback -> blocked by ceiling
+    s_low_ceiling = MCPServer(name="low-ceiling", tool_registry=MCPToolRegistry())
+    register_computer_mcp_tools(
+        s_low_ceiling,
+        mode="guide",
+        driver=pc.MockComputerDriver(),
+        max_mode="guide",
+        mode_approval_cb=lambda cur, nxt: True,
+    )
+    res_low = asyncio.run(_set_mode(s_low_ceiling, "drive"))
+    assert res_low["ok"] is False
+    assert res_low["error"] == "mode_escalation_blocked"
+    assert res_low["max_mode"] == "guide"
+
+    # 4. max_mode='drive' AND mode_approval_cb returning True -> allowed
+    seen_approved = []
+    s_allow = MCPServer(name="allow-cb", tool_registry=MCPToolRegistry())
+    register_computer_mcp_tools(
+        s_allow,
+        mode="guide",
+        driver=pc.MockComputerDriver(),
+        max_mode="drive",
+        mode_approval_cb=lambda cur, nxt: (seen_approved.append((cur, nxt)) or True),
+    )
+    res_allow = asyncio.run(_set_mode(s_allow, "drive"))
+    assert res_allow["ok"] is True
+    assert res_allow["previous_mode"] == "guide"
+    assert res_allow["mode"] == "drive"
+    assert seen_approved == [("guide", "drive")]

@@ -312,6 +312,14 @@ def test_safety_hotkey_aliases_destructive_shell_and_read_only_modes():
 # ---------------------------------------------------------------------------
 
 
+def test_frame_gate_raw_grayscale_buffers_without_numpy():
+    gate = FrameGate(grid_w=4, grid_h=4, exclude_top_row=False, use_numpy=False)
+    assert gate._np is None
+    raw_l = bytes([201] * (8 * 8))
+    assert gate.sample_luma_grid(raw_l, 8, 8, pixel_format="l") == bytes([201] * 16)
+    assert gate.sample_luma_grid(raw_l, 8, 8, pixel_format="gray") == bytes([201] * 16)
+
+
 @pytest.mark.parametrize("use_numpy", [False, True])
 def test_frame_gate_rgba_and_grayscale_formats(use_numpy: bool):
     np = pytest.importorskip("numpy")
@@ -528,7 +536,9 @@ def test_realtime_owned_transport_lifecycle_and_error_guards(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_bridge_windows_named_pipe_buffered_readline_and_secure_tmp_dir(monkeypatch):
+def test_bridge_windows_named_pipe_buffered_readline_and_secure_tmp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     # Named pipe detection via endpoint arg AND env var
     _, pipe_ep = resolve_ipc_endpoint("win32", user="bob")
     d1 = DesktopBridgeDriver(endpoint=pipe_ep)
@@ -544,14 +554,39 @@ def test_bridge_windows_named_pipe_buffered_readline_and_secure_tmp_dir(monkeypa
     assert kind == "unix"
     assert f"/tmp/praisonai-{os.getuid()}/" in linux_fallback
 
-    # bind_secure_unix_socket with fallback path creates 0700 per-user dir and 0600 socket
+    # bind_secure_unix_socket with fallback path creates 0700 per-user dir and 0600 socket.
+    # Monkeypatch _user_tmp_socket_dir to a tmp_path-backed short dir so we NEVER touch/unlink
+    # a live /tmp/praisonai-<uid>/praisonai-computer.sock!
+    user_dir = tmp_path / f"praisonai-{os.getuid()}"
+    short_link: Optional[Path] = None
+    sock_dir = user_dir
+    if len(str(user_dir / "praisonai-computer.sock")) >= 100:
+        user_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(user_dir, 0o700)
+        short_link = Path(f"/tmp/prai_t_{os.getpid()}")
+        if short_link.is_symlink() or short_link.exists():
+            short_link.unlink()
+        short_link.symlink_to(user_dir)
+        sock_dir = short_link
+
+    def _fake_user_tmp_socket_dir() -> Path:
+        user_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(user_dir, 0o700)
+        return sock_dir
+
+    monkeypatch.setattr(
+        "praisonai.computer.drivers.bridge._user_tmp_socket_dir",
+        _fake_user_tmp_socket_dir,
+    )
+
     old_umask = os.umask(0o022)
     os.umask(old_umask)
     srv = bind_secure_unix_socket()
     try:
         sock_path = Path(srv.getsockname())
-        assert sock_path.parent.name == f"praisonai-{os.getuid()}"
-        assert stat.S_IMODE(os.stat(sock_path.parent).st_mode) == 0o700
+        assert sock_path.resolve().parent == user_dir.resolve()
+        assert user_dir.name == f"praisonai-{os.getuid()}"
+        assert stat.S_IMODE(os.stat(user_dir).st_mode) == 0o700
         assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o600
         # Verify umask was restored
         current_umask = os.umask(old_umask)
@@ -562,6 +597,8 @@ def test_bridge_windows_named_pipe_buffered_readline_and_secure_tmp_dir(monkeypa
         srv.close()
         if sock_path.exists():
             sock_path.unlink()
+        if short_link is not None and short_link.is_symlink():
+            short_link.unlink()
 
     # Buffered _readline preserves leftover bytes across two lines delivered in one recv
     s1, s2 = socket.socketpair()

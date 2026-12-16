@@ -216,6 +216,11 @@ class SandboxComputerDriver(BaseComputerDriver):
         display_id: Optional[str] = None,
         app_scope: Optional[Sequence[str]] = None,
     ) -> FrameEnvelope:
+        scoped = [str(a).strip() for a in (app_scope or ()) if str(a).strip()]
+        if scoped:
+            raise PermissionError(
+                f"SandboxComputerDriver cannot enforce app_scope={scoped!r} on full-display capture; failing closed."
+            )
         sb = self._ensure_started()
         geom = self.layout().get_display(display_id)
         if self._is_macos_guest(sb):
