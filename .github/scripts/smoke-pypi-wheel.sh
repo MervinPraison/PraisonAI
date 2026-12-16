@@ -64,15 +64,13 @@ smoke_install() {
   # release before the simple index that uv resolves from does, so a fresh
   # pin can still read as unsatisfiable for a few minutes (4.9.2 wrapper,
   # twice). Retry before calling it a real failure.
-  local attempt
+  local attempt rc
   for attempt in 1 2 3 4 5 6; do
-    if clean uv --no-config pip install --refresh --python "$python" "$wheel"; then
-      break
-    fi
-    if (( attempt == 6 )); then
-      false
-    fi
-    printf 'Install attempt %s failed; retrying in 60s for the PyPI index to catch up\n' "$attempt" >&2
+    rc=0
+    clean uv --no-config pip install --refresh --python "$python" "$wheel" || rc=$?
+    (( rc == 0 )) && break
+    (( attempt < 6 )) || return "$rc"
+    printf 'Install attempt %s failed (exit %s); retrying in 60s for the PyPI index to catch up\n' "$attempt" "$rc" >&2
     sleep 60
   done
   step "$label: uv pip check"
