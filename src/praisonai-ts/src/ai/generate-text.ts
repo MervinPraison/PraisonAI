@@ -6,21 +6,7 @@
  */
 
 import type { Message } from './types';
-
-// Lazy load AI SDK to avoid import errors when not installed
-let aiSdk: any = null;
-let aiSdkLoaded = false;
-
-async function loadAISDK() {
-  if (aiSdkLoaded) return aiSdk;
-  try {
-    aiSdk = await import('ai');
-    aiSdkLoaded = true;
-    return aiSdk;
-  } catch {
-    return null;
-  }
-}
+import { requireAISDK } from './load-ai-sdk';
 
 export interface GenerateTextOptions {
   /** Model to use (e.g., 'gpt-4o', 'claude-3-sonnet', 'openai/gpt-4o') */
@@ -154,10 +140,7 @@ export interface StreamTextResult {
  * Resolve model string to AI SDK model instance
  */
 async function resolveModel(modelString: string) {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiGenerateText');
 
   // Parse provider/model format
   let provider = 'openai';
@@ -240,10 +223,7 @@ async function resolveModel(modelString: string) {
  * ```
  */
 export async function generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiGenerateText');
 
   // Handle both string model names and pre-resolved model objects
   const model = typeof options.model === 'string' 
@@ -315,10 +295,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
  * ```
  */
 export async function streamText(options: StreamTextOptions): Promise<StreamTextResult> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiGenerateText');
 
   // Handle both string model names and pre-resolved model objects
   const model = typeof options.model === 'string' 

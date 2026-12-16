@@ -4,20 +4,7 @@
  * Provides embed and embedMany functions for text embeddings.
  */
 
-// Lazy load AI SDK
-let aiSdk: any = null;
-let aiSdkLoaded = false;
-
-async function loadAISDK() {
-  if (aiSdkLoaded) return aiSdk;
-  try {
-    aiSdk = await import('ai');
-    aiSdkLoaded = true;
-    return aiSdk;
-  } catch {
-    return null;
-  }
-}
+import { requireAISDK } from './load-ai-sdk';
 
 export interface EmbedOptions {
   /** Model to use (e.g., 'text-embedding-3-small', 'openai/text-embedding-3-large') */
@@ -111,10 +98,7 @@ async function resolveEmbeddingModel(modelString: string) {
  * ```
  */
 export async function embed(options: EmbedOptions): Promise<EmbedResult> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiEmbed');
 
   const model = await resolveEmbeddingModel(options.model);
 
@@ -145,10 +129,7 @@ export async function embed(options: EmbedOptions): Promise<EmbedResult> {
  * ```
  */
 export async function embedMany(options: EmbedManyOptions): Promise<EmbedManyResult> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiEmbed');
 
   const model = await resolveEmbeddingModel(options.model);
 
