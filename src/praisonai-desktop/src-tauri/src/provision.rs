@@ -765,9 +765,10 @@ mod tests {
     #[test]
     fn uv_env_sets_native_tls_and_resumable_cache_dir() {
         let env = uv_env(Path::new("/data"));
+        let expected_cache = Path::new("/data").join("uv-cache").to_string_lossy().into_owned();
         assert!(env.iter().any(|(k, v)| k == "UV_NATIVE_TLS" && v == "true"), "{env:?}");
         assert!(
-            env.iter().any(|(k, v)| k == "UV_CACHE_DIR" && v == "/data/uv-cache"),
+            env.iter().any(|(k, v)| k == "UV_CACHE_DIR" && v == &expected_cache),
             "{env:?}"
         );
     }

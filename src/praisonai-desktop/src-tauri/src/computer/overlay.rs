@@ -986,10 +986,10 @@ pub fn status<R: Runtime>(app: &AppHandle<R>, state: &OverlayState) -> OverlaySt
 pub fn should_spawn_fullscreen_canvases() -> bool {
     #[cfg(target_os = "linux")]
     {
-        use praisonai_computer_core::linux::{detect_linux_session_from_env, LinuxSessionTier};
+        use praisonai_computer_core::linux::{detect_linux_session_from_env, LinuxOverlayTier};
         !matches!(
-            detect_linux_session_from_env().tier,
-            LinuxSessionTier::WaylandTier2Gnome
+            detect_linux_session_from_env().1,
+            LinuxOverlayTier::Tier2GnomeDegradedHud
         )
     }
     #[cfg(not(target_os = "linux"))]

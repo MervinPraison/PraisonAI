@@ -138,8 +138,8 @@ mod tests {
         let dir = temp_test_dir("pci");
         let missing_proc = dir.join("no-proc");
         let pci_dir = dir.join("pci");
-        let dev_intel = pci_dir.join("0000:00:02.0");
-        let dev_nv = pci_dir.join("0000:01:00.0");
+        let dev_intel = pci_dir.join("pci_0000_00_02.0");
+        let dev_nv = pci_dir.join("pci_0000_01_00.0");
         std::fs::create_dir_all(&dev_intel).unwrap();
         std::fs::create_dir_all(&dev_nv).unwrap();
         std::fs::write(dev_intel.join("vendor"), "0x8086\n").unwrap();
