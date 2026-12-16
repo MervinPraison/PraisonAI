@@ -151,6 +151,7 @@ def get_attribution_from_config() -> AttributionManager:
         if not isinstance(attr_config, dict):
             from .config_hierarchy import HierarchicalConfig
             legacy = HierarchicalConfig().load()
+            model = model or legacy.get("model")
             attr_config = legacy.get("attribution")
             if isinstance(attr_config, dict):
                 warnings.warn(
@@ -159,7 +160,6 @@ def get_attribution_from_config() -> AttributionManager:
                     DeprecationWarning,
                     stacklevel=2,
                 )
-                model = model or legacy.get("model")
             else:
                 attr_config = {}
 

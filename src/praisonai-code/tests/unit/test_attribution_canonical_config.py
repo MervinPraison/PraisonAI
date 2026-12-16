@@ -11,6 +11,7 @@ import warnings
 import pytest
 
 from praisonai_code.cli.configuration import resolver as resolver_mod
+from praisonai_code.cli.features import config_hierarchy
 from praisonai_code.cli.features.git_attribution import (
     AttributionStyle,
     get_attribution_from_config,
@@ -29,6 +30,10 @@ def project(tmp_path, monkeypatch, isolated_config_env):
     monkeypatch.delenv("PRAISONAI_MANAGED_CONFIG_DIR", raising=False)
     monkeypatch.chdir(proj)
     monkeypatch.setattr(resolver_mod, "_default_resolver", None)
+    # Keep the host's /etc/praison/praison.json out of the test.
+    monkeypatch.setattr(
+        config_hierarchy, "GLOBAL_CONFIG_PATH", str(tmp_path / "no-global.json")
+    )
     return proj
 
 
@@ -79,3 +84,11 @@ def test_legacy_loaders_are_deprecated(project, monkeypatch):
         config_hierarchy.load_config()
     with pytest.warns(DeprecationWarning):
         config_hierarchy.get_config()
+
+
+def test_legacy_model_only_praison_json_keeps_model(project):
+    (project / "praison.json").write_text(json.dumps({"model": "legacy-model"}))
+
+    manager = get_attribution_from_config()
+
+    assert manager.model == "legacy-model"
