@@ -92,3 +92,12 @@ def test_legacy_model_only_praison_json_keeps_model(project):
     manager = get_attribution_from_config()
 
     assert manager.model == "legacy-model"
+
+
+def test_legacy_settings_survive_strict_warning_filter(project):
+    (project / "praison.json").write_text(json.dumps({"attribution": {"style": "none"}}))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        with pytest.raises(DeprecationWarning):
+            get_attribution_from_config()

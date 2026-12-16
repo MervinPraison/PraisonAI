@@ -142,6 +142,7 @@ def get_attribution_from_config() -> AttributionManager:
     ``praisonai.yaml``, ...). A legacy ``praison.json`` is still honoured, with a
     ``DeprecationWarning``, when the canonical config sets no ``attribution``.
     """
+    legacy_used = False
     try:
         from ..configuration.resolver import resolve_config
         resolved = resolve_config()
@@ -154,12 +155,7 @@ def get_attribution_from_config() -> AttributionManager:
             model = model or legacy.get("model")
             attr_config = legacy.get("attribution")
             if isinstance(attr_config, dict):
-                warnings.warn(
-                    "Reading 'attribution' from praison.json is deprecated; "
-                    "move it to .praisonai/config.yaml.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
+                legacy_used = True
             else:
                 attr_config = {}
 
@@ -170,7 +166,7 @@ def get_attribution_from_config() -> AttributionManager:
         except ValueError:
             style = AttributionStyle.ASSISTED_BY
         
-        return AttributionManager(
+        manager = AttributionManager(
             model=model,
             config=AttributionConfig(
                 style=style,
@@ -180,3 +176,12 @@ def get_attribution_from_config() -> AttributionManager:
     except Exception as e:
         logger.debug("Falling back to default attribution: %s", e)
         return AttributionManager()
+    # Warn outside the try, so strict warning filters can't drop the legacy settings.
+    if legacy_used:
+        warnings.warn(
+            "Reading 'attribution' from praison.json is deprecated; "
+            "move it to .praisonai/config.yaml.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    return manager
