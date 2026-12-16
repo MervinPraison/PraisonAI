@@ -6,6 +6,7 @@ Represents a task running in the background.
 
 import uuid
 import asyncio
+import threading
 from praisonaiagents._logging import get_logger
 from enum import Enum
 from dataclasses import dataclass, field
@@ -51,6 +52,8 @@ class BackgroundTask:
     _cancel_event: Optional[asyncio.Event] = field(default=None, repr=False)
     
     def __post_init__(self):
+        # submit_sync runs transitions on a different thread from readers.
+        self._state_lock = threading.Lock()
         # Lazily create asyncio.Event() to avoid Python 3.9 event loop issues
         self._cancel_event = None
         # Simple flag for sync cancellation check (doesn't require event loop)
@@ -87,37 +90,42 @@ class BackgroundTask:
     
     def start(self):
         """Mark task as started."""
-        self.status = TaskStatus.RUNNING
-        self.started_at = datetime.now()
+        with self._state_lock:
+            self.status = TaskStatus.RUNNING
+            self.started_at = datetime.now()
     
     def complete(self, result: Any = None):
         """Mark task as completed."""
-        self.status = TaskStatus.COMPLETED
-        self.result = result
-        self.progress = 1.0
-        self.completed_at = datetime.now()
+        with self._state_lock:
+            self.status = TaskStatus.COMPLETED
+            self.result = result
+            self.progress = 1.0
+            self.completed_at = datetime.now()
     
     def fail(self, error: str):
         """Mark task as failed."""
-        self.status = TaskStatus.FAILED
-        self.error = error
-        self.completed_at = datetime.now()
+        with self._state_lock:
+            self.status = TaskStatus.FAILED
+            self.error = error
+            self.completed_at = datetime.now()
     
     def cancel(self):
         """Request task cancellation."""
-        # Set simple flag (works without event loop)
-        self._cancelled = True
-        # Also set the event if it exists (for async waiters)
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-        self.status = TaskStatus.CANCELLED
-        self.completed_at = datetime.now()
+        with self._state_lock:
+            # Set simple flag (works without event loop)
+            self._cancelled = True
+            # Also set the event if it exists (for async waiters)
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self.status = TaskStatus.CANCELLED
+            self.completed_at = datetime.now()
     
     def update_progress(self, progress: float, message: Optional[str] = None):
         """Update task progress."""
-        self.progress = min(max(progress, 0.0), 1.0)
-        if message:
-            self.metadata["last_message"] = message
+        with self._state_lock:
+            self.progress = min(max(progress, 0.0), 1.0)
+            if message:
+                self.metadata["last_message"] = message
     
     async def wait(self, timeout: Optional[float] = None) -> Any:
         """
@@ -163,21 +171,23 @@ class BackgroundTask:
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         data = self.snapshot()
-        data["result"] = str(self.result) if self.result else None
+        result = data["result"]
+        data["result"] = str(result) if result else None
         return data
 
     def snapshot(self) -> Dict[str, Any]:
         """Copy task status and metadata, retaining the original result by reference."""
-        return {
-            "id": self.id,
-            "name": self.name,
-            "status": self.status.value,
-            "progress": self.progress,
-            "result": self.result,
-            "error": self.error,
-            "created_at": self.created_at.isoformat(),
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
-            "duration_seconds": self.duration_seconds,
-            "metadata": self.metadata.copy()
-        }
+        with self._state_lock:
+            return {
+                "id": self.id,
+                "name": self.name,
+                "status": self.status.value,
+                "progress": self.progress,
+                "result": self.result,
+                "error": self.error,
+                "created_at": self.created_at.isoformat(),
+                "started_at": self.started_at.isoformat() if self.started_at else None,
+                "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+                "duration_seconds": self.duration_seconds,
+                "metadata": self.metadata.copy()
+            }

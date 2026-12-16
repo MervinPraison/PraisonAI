@@ -676,6 +676,43 @@ class TestBackgroundRunner:
 class TestBackgroundRunnerSync:
     """Tests for submit_sync / submit_agent_sync methods."""
 
+    @pytest.mark.parametrize("filtered", [False, True])
+    def test_batch_snapshot_during_sync_completion(self, monkeypatch, filtered):
+        from threading import Event, current_thread
+
+        runner = BackgroundRunner()
+        started, release, finished = Event(), Event(), Event()
+        reader = current_thread()
+        payload = object()
+
+        def work():
+            started.set()
+            assert release.wait(5)
+            return payload
+
+        task = runner.submit_sync(work, on_complete=lambda _: finished.set())
+        assert started.wait(5)
+        original_get = BackgroundTask.__getattribute__
+
+        def read_field(self, name):
+            value = original_get(self, name)
+            if self is task and current_thread() is reader and name == "status" and not release.is_set():
+                # Finish between the filter/status read and the payload read.
+                # A synchronized writer must wait until the reader exits.
+                release.set()
+                finished.wait(0.5)
+            return value
+
+        monkeypatch.setattr(BackgroundTask, "__getattribute__", read_field)
+        status = TaskStatus.RUNNING if filtered else None
+        snapshot, = runner.list_tasks(status, task_ids=[task.id])
+        assert finished.wait(5)
+        assert snapshot["status"] == "running"
+        assert snapshot["result"] is None and snapshot["completed_at"] is None
+        final, = runner.list_tasks(task_ids=[task.id])
+        assert final["status"] == "completed" and final["result"] is payload
+        assert runner.list_tasks(TaskStatus.RUNNING, task_ids=[task.id]) == []
+
     def test_submit_sync_function(self):
         """submit_sync runs a plain function and returns a trackable task."""
         runner = BackgroundRunner()

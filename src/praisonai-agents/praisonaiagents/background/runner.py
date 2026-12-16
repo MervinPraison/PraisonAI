@@ -399,8 +399,9 @@ class BackgroundRunner:
         snapshots = []
         for task_id, task in tasks.items():
             if task is not None:
-                if status is None or task.status == status:
-                    snapshots.append(task.snapshot())
+                snapshot = task.snapshot()
+                if status is None or snapshot["status"] == status:
+                    snapshots.append(snapshot)
             elif status is None:
                 snapshots.append({
                     "id": task_id,
