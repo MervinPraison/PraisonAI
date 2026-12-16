@@ -520,7 +520,7 @@ def handle_run_command(args: List[str], verbose: bool = False):
     submit_parser.add_argument("--framework", default="praisonai", help="Framework to use")
     submit_parser.add_argument("--timeout", type=int, default=3600, help="Timeout in seconds")
     submit_parser.add_argument("--wait", action="store_true", help="Wait for completion")
-    submit_parser.add_argument("--stream", action="store_true", help="Stream job progress after submission")
+    submit_parser.add_argument("--stream", action="store_true", help="Stream job progress after submission instead of polling")
     submit_parser.add_argument("--idempotency-key", help="Idempotency key to prevent duplicates")
     submit_parser.add_argument("--idempotency-scope", default="none", choices=["none", "session", "global"], help="Idempotency scope")
     submit_parser.add_argument("--webhook-url", help="Webhook URL for completion callback")
@@ -587,20 +587,22 @@ def handle_run_command(args: List[str], verbose: bool = False):
                     print("Error: --recipe-config must be valid JSON")
                     sys.exit(1)
             
-            handler.submit(
+            result = handler.submit(
                 prompt=parsed.prompt,
                 agent_file=parsed.agent_file,
                 recipe_name=getattr(parsed, "recipe_name", None),
                 recipe_config=recipe_config,
                 framework=parsed.framework,
                 timeout=parsed.timeout,
-                wait=parsed.wait,
+                wait=parsed.wait and not parsed.stream,
                 idempotency_key=getattr(parsed, "idempotency_key", None),
                 idempotency_scope=getattr(parsed, "idempotency_scope", "none"),
                 webhook_url=getattr(parsed, "webhook_url", None),
                 session_id=getattr(parsed, "session_id", None),
                 output_json=getattr(parsed, "output_json", False)
             )
+            if parsed.stream:
+                handler.stream(result["job_id"], output_json=parsed.output_json)
         elif parsed.subcommand == "status":
             result = handler.status(parsed.job_id)
             if getattr(parsed, "output_json", False):

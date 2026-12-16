@@ -3,7 +3,32 @@ import json
 
 import pytest
 
-from praisonai_code.cli.features.jobs import handle_run_command
+from praisonai_code.cli.features.jobs import JobsHandler, handle_run_command
+
+
+def test_submit_stream_follows_the_new_job(monkeypatch, capsys):
+    import httpx
+
+    def submit(request):
+        if request.method != "POST":
+            pytest.fail("Streaming should take precedence over polling")
+        return httpx.Response(202, json={"job_id": "report", "poll_url": "/api/v1/runs/report"})
+
+    def stream(method, url, **kwargs):
+        request = httpx.Request(method, url)
+        assert request.url.path == "/api/v1/runs/report/stream"
+        return nullcontext(httpx.Response(
+            200, request=request, text='event: result\ndata: {"result": "Done"}\n\n',
+        ))
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    with httpx.Client(transport=httpx.MockTransport(submit)) as client:
+        monkeypatch.setattr(JobsHandler, "_get_client", lambda self: client)
+        handle_run_command(["submit", "Write a report", "--stream", "--wait"])
+
+    output = capsys.readouterr().out
+    assert "Job submitted: report" in output
+    assert "Job completed: succeeded" in output
 
 
 @pytest.mark.parametrize(
