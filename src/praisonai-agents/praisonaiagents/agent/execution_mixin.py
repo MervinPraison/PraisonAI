@@ -888,6 +888,21 @@ class ExecutionMixin:
         finally:
             _planned_turn_block.reset(token)
 
+    def _fail_planning(self, result, message):
+        self._last_stop_reason = _PLANNING_FAILED
+        self._last_error = self._last_error or RuntimeError(message)
+        return result
+
+    def _finish_planned_turn(self, result, turn):
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+            if turn.blocked:
+                return self._fail_planning(result, "A planned turn was blocked by a guardrail or hook")
+            if result is None:
+                return self._fail_planning(result, "A planned turn did not complete")
+        return result
+
     async def _aexecute_plan(self, prompt, cancel, **kwargs):
         from .run_outcome import PROVIDER_BLOCK_REASONS, classify_finish_reason
 
@@ -895,22 +910,14 @@ class ExecutionMixin:
             if cancel is not None:
                 cancel.check()
 
-        def failed(result, message):
-            self._last_stop_reason = _PLANNING_FAILED
-            self._last_error = self._last_error or RuntimeError(message)
-            return result
+        failed = self._fail_planning
 
         async def execute_prompt(step_prompt):
             self._last_error = None
             with self._track_planned_turn() as turn:
                 result = await self.achat(step_prompt, **kwargs)
             check_cancelled()
-            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
-                if turn.blocked:
-                    return failed(result, "A planned turn was blocked by a guardrail or hook")
-                if result is None:
-                    return failed(result, "A planned turn did not complete")
-            return result
+            return self._finish_planned_turn(result, turn)
 
         check_cancelled()
         self._last_stop_reason = "completed"
@@ -970,31 +977,20 @@ class ExecutionMixin:
         return await execute_prompt(self._planning_compilation_prompt(results))
 
     def _start_with_planning(self, prompt: str, *, show_progress: bool = True, **kwargs):
-        """Execute with planning mode - creates plan then executes each step.
-        
-        Preserve the interactive progress panels in ``start()``. Calls from
-        ``run()`` omit them. Stop on failed or blocked steps as the async loop does.
-        """
+        """Execute with planning mode - creates plan then executes each step."""
         from .run_outcome import PROVIDER_BLOCK_REASONS
 
         console = _get_console()() if show_progress else None
 
-        def show(*args):
+        def show(message):
             if console is not None:
-                console.print(*args)
+                console.print(message)
 
         def execute_prompt(step_prompt):
             self._last_error = None
             with self._track_planned_turn() as turn:
                 result = self.chat(step_prompt, **kwargs)
-            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
-                if turn.blocked or result is None:
-                    self._last_stop_reason = _PLANNING_FAILED
-                    self._last_error = self._last_error or RuntimeError(
-                        "A planned turn was blocked by a guardrail or hook"
-                        if turn.blocked else "A planned turn did not complete"
-                    )
-            return result
+            return self._finish_planned_turn(result, turn)
 
         self._last_stop_reason = "completed"
         self._last_error = None
@@ -1010,6 +1006,7 @@ class ExecutionMixin:
             show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
             return execute_prompt(prompt)
         
+        # Display the plan
         if console is not None:
             from rich.markdown import Markdown
             from rich.panel import Panel
@@ -1025,10 +1022,10 @@ class ExecutionMixin:
         
         results = []
         context = ""
-        bar_length = 30
         
         for i, step in enumerate(plan.steps):
             progress = (i + 1) / len(plan.steps)
+            bar_length = 30
             filled = int(bar_length * progress)
             bar = "█" * filled + "░" * (bar_length - filled)
             
@@ -1040,7 +1037,7 @@ class ExecutionMixin:
             if context:
                 step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
             
-            # Execute the step; stop at the first failed or blocked step
+            # Execute the step
             result = execute_prompt(step_prompt)
             if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
                 show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
