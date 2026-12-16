@@ -157,13 +157,11 @@ async def test_real_chrome_observes_interactive_document(chrome_port, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timing", ["observation", "decision"])
+@pytest.mark.parametrize("timing", ["observation", "decision", "retry"])
 async def test_real_chrome_does_not_act_on_an_unrelated_navigation(chrome_port, monkeypatch, timing):
-    browser = CDPBrowserAgent(port=chrome_port, record_session=False, max_steps=1)
+    browser = CDPBrowserAgent(port=chrome_port, record_session=False, max_steps=1, max_retries=1)
     server = await asyncio.start_server(serve_page, "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-    execute = AsyncMock(wraps=browser._execute_action)
-    monkeypatch.setattr(browser, "_execute_action", execute)
     get_page_state = browser._get_page_state
 
     async def wait_for_replacement():
@@ -185,6 +183,15 @@ async def test_real_chrome_does_not_act_on_an_unrelated_navigation(chrome_port, 
             await navigate_independently()
         return {"action": "click", "selector": "#ack"}
 
+    async def failed_action(_):
+        await navigate_independently()
+        return {"success": False, "error": "Control no longer available"}
+
+    if timing == "retry":
+        execute = AsyncMock(side_effect=failed_action)
+    else:
+        execute = AsyncMock(wraps=browser._execute_action)
+    monkeypatch.setattr(browser, "_execute_action", execute)
     decision = AsyncMock(side_effect=decide)
     monkeypatch.setattr(agent.BrowserAgent, "aprocess_observation", decision)
     if timing == "observation":
@@ -195,4 +202,4 @@ async def test_real_chrome_does_not_act_on_an_unrelated_navigation(chrome_port, 
 
     if timing == "observation":
         decision.assert_not_awaited()
-    execute.assert_not_awaited()
+    assert execute.await_count == (1 if timing == "retry" else 0)

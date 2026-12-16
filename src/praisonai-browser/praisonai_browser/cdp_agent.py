@@ -1404,8 +1404,9 @@ Respond in this exact JSON format:
                     logger.info("[DEBUG] Skipping BEFORE screenshot (--no-verify)")
                 
                 for attempt in range(self.max_retries + 1):
-                    if step == 0 and attempt == 0:
-                        await self._require_initial_document(initial_url, before="action")
+                    if step == 0:
+                        checkpoint = "action retry" if attempt else "action"
+                        await self._require_initial_document(initial_url, before=checkpoint)
                     result = await self._execute_action(action)
                     
                     if result.get("success"):
