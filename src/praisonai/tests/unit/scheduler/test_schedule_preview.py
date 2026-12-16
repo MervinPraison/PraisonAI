@@ -348,6 +348,53 @@ def test_json_late_run_preserves_successor(tmp_path):
     assert saved._lease_owner == "b" and saved.last_run_at == 220 and saved.run_count == 2
 
 
+@pytest.mark.parametrize("backend", ["json", "yaml"])
+def test_poll_isolates_failed_completion_until_storage_recovers(tmp_path, monkeypatch, backend):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+    from praisonaiagents.scheduler.store import FileScheduleStore
+
+    store = (FileScheduleStore(str(tmp_path)) if backend == "json"
+             else ConfigYamlScheduleStore(str(tmp_path / "config.yaml")))
+    schedule = Schedule(kind="every", every_seconds=60)
+    store.add(ScheduleJob(id="final", name="final", schedule=schedule, last_run_at=100, max_runs=1))
+    store.add(ScheduleJob(id="other", name="other", schedule=schedule, last_run_at=160))
+    claimed, = store.claim_due(160, "worker", lease_seconds=30)
+    save = store._save
+    with monkeypatch.context() as m:
+        # Only the completion write fails. Other reservations can still persist.
+        m.setattr(store, "_save", lambda: store.get("final").enabled and save())
+        ScheduleRunner(store).mark_run(claimed, status="failed")
+        with pytest.raises(OSError):
+            store.complete("final", "worker")
+        other, = store.claim_due(220, "next")
+        assert other.id == "other"
+        assert store.get("final")._lease_owner == "worker"
+    assert store.claim_due(221, "next") == []
+    saved = store.get("final")
+    assert not saved.enabled and saved.run_count == 0 and saved._lease_owner is None
+
+
+def test_json_edit_keeps_failed_final_run_paused(tmp_path):
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+    from praisonaiagents.scheduler.store import FileScheduleStore
+
+    store = FileScheduleStore(str(tmp_path))
+    store.add(ScheduleJob(id="final", name="final", schedule=Schedule(kind="every", every_seconds=60),
+                          last_run_at=100, max_runs=1))
+    editor = FileScheduleStore(str(tmp_path))
+    stale = editor.get("final")
+    claimed, = store.claim_due(160, "worker")
+    stale.message = "edited"
+    editor.update(stale)
+    ScheduleRunner(store).mark_run(claimed, status="failed")
+    store.complete("final", "worker")
+    saved = FileScheduleStore(str(tmp_path)).get("final")
+    assert saved.message == "edited" and not saved.enabled
+    assert saved.run_count == 0 and saved.last_run_at is None
+    assert store.claim_due(220, "next") == []
+
+
 def test_preview_respects_bounds_and_does_not_mutate():
     job = ScheduleJob(schedule=Schedule(kind="every", every_seconds=60),
                       last_run_at=100, max_runs=3, run_count=1, hold_until=180)

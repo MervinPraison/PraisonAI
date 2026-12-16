@@ -77,6 +77,42 @@ class _ScheduleStoreQueries:
             jobs = [j for j in jobs if j.principal == principal]
         return jobs
 
+    def _preserve_claim(self, job: ScheduleJob) -> None:
+        """Merge an edit with the active reservation after reloading under lock."""
+        existing = self._jobs.get(job.id)
+        if existing is not None and existing._lease_owner is not None:
+            # An editor may have read the job before this fire. Only a
+            # deliberate cadence change may reset the schedule clock.
+            job.created_at = existing.created_at
+            changed = job.schedule != existing.schedule
+            if job.schedule.kind == existing.schedule.kind == "every":
+                changed = job.schedule.every_seconds != existing.schedule.every_seconds
+            reset = changed and job.last_run_at is None
+            if not reset:
+                job.last_run_at = existing.last_run_at
+            job.run_count = existing.run_count
+            job._retiring = 0 if reset else existing._retiring
+            if reset and existing._retiring and job.should_retire():
+                # The replacement takes the reserved final slot. Keeping
+                # its count would retire the new schedule on the next poll.
+                job.run_count -= 1
+            job._lease_until = existing._lease_until
+            job._lease_owner = existing._lease_owner
+
+    def _retry_pending_outcomes(self) -> set[str]:
+        """Keep failed writes pending without stopping unrelated jobs."""
+        with self._lock:
+            retries = list(self._pending_outcomes)
+        blocked = set()
+        for job_id, owner in retries:
+            try:
+                self.complete(job_id, owner)
+            except OSError as exc:
+                # Do not offer this occurrence again, even after lease expiry.
+                blocked.add(job_id)
+                logger.error("Completion still pending for job %r: %s", job_id, exc)
+        return blocked
+
     @staticmethod
     def _snapshot_claim(job: ScheduleJob) -> None:
         job._claimed_count = job.run_count
@@ -244,11 +280,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
             # for this job (written by a concurrent ``claim_due``) so a plain
             # ``update`` from a stale in-memory copy cannot silently drop it.
             self._reload_locked()
-            existing = self._jobs.get(job.id)
-            if existing is not None:
-                if not getattr(job, "_lease_until", 0.0):
-                    job._lease_until = getattr(existing, "_lease_until", 0.0) or 0.0
-                    job._lease_owner = getattr(existing, "_lease_owner", None)
+            self._preserve_claim(job)
             self._jobs[job.id] = job
             self._save_or_rollback(job.id)
 
@@ -316,10 +348,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
         next runs at its following slot. Losers of the race simply do not see
         the job in their returned list.
         """
-        with self._lock:
-            retries = list(self._pending_outcomes)
-        for key in retries:
-            self.complete(*key)
+        blocked = self._retry_pending_outcomes()
         claimed: List[ScheduleJob] = []
         # Spent jobs retired by this claim. Emitted after the lock below.
         auto_removed: List[ScheduleJob] = []
@@ -343,7 +372,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
             self._reload_locked()
             changed = False
             for job in list(self._jobs.values()):
-                if not job.enabled:
+                if not job.enabled or job.id in blocked:
                     continue
                 state = _lease_state(job, now, owner_id)
                 if state == "busy" or (

@@ -85,25 +85,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             # for this job (written by a concurrent ``claim_due``) so a plain
             # ``update`` from a stale in-memory copy cannot silently drop it.
             self._reload_locked()
-            existing = self._jobs.get(job.id)
-            if existing is not None and existing._lease_owner is not None:
-                # An editor may have read the job before this fire. Only a
-                # deliberate cadence change may reset the schedule clock.
-                job.created_at = existing.created_at
-                changed = job.schedule != existing.schedule
-                if job.schedule.kind == existing.schedule.kind == "every":
-                    changed = job.schedule.every_seconds != existing.schedule.every_seconds
-                reset = changed and job.last_run_at is None
-                if not reset:
-                    job.last_run_at = existing.last_run_at
-                job.run_count = existing.run_count
-                job._retiring = 0 if reset else existing._retiring
-                if reset and existing._retiring and job.should_retire():
-                    # The replacement takes the reserved final slot. Keeping
-                    # its count would retire the new schedule on the next poll.
-                    job.run_count -= 1
-                job._lease_until = existing._lease_until
-                job._lease_owner = existing._lease_owner
+            self._preserve_claim(job)
             self._jobs[job.id] = job
             self._save()
 
@@ -170,10 +152,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         next runs at its following slot. Losers of the race simply do not see
         the job in their returned list.
         """
-        with self._lock:
-            retries = list(self._pending_outcomes)
-        for key in retries:
-            self.complete(*key)
+        blocked = self._retry_pending_outcomes()
         claimed: List[ScheduleJob] = []
         # Spent jobs retired by this claim. Emitted after the lock below.
         auto_removed: List[ScheduleJob] = []
@@ -197,7 +176,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             self._reload_locked()
             changed = False
             for job in list(self._jobs.values()):
-                if not job.enabled:
+                if not job.enabled or job.id in blocked:
                     continue
                 state = _lease_state(job, now, owner_id)
                 if state == "busy" or (
