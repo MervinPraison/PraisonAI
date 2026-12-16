@@ -100,6 +100,10 @@ class DualLock:
         memo[id(self)] = result
         return result
     
+    def _is_owned_by_current_thread(self) -> bool:
+        with self._owner_lock:
+            return self._owner_thread == threading.get_ident() and self._owner_depth > 0
+
     @contextmanager
     def sync(self, *, timeout: float | None = None):
         """Acquire lock in synchronous context using the shared mutex.

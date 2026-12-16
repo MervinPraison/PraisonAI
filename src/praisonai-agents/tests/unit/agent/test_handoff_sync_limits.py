@@ -14,6 +14,12 @@ from praisonaiagents.agent.handoff import (
 from praisonaiagents.errors import HandoffTimeoutError
 
 
+@pytest.fixture(autouse=True)
+def isolate_home_and_cwd(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _agents():
     return Agent(name="Src", llm="gpt-4o-mini"), Agent(name="Tgt", llm="gpt-4o-mini")
 
@@ -179,3 +185,39 @@ def test_sync_handoff_rejects_nan_timeout_before_calling_target():
     assert not result.success
     assert "timeout_seconds cannot be NaN" in result.error
     assert not calls
+
+
+def test_worker_on_another_thread_does_not_enter_target_after_nested_timeout():
+    src = Agent(name="source", llm="gpt-4o-mini")
+    left = Agent(name="left", llm="gpt-4o-mini")
+    right = Agent(name="right", llm="gpt-4o-mini")
+    outer = Handoff(left, config=HandoffConfig(timeout_seconds=2, detect_cycles=False))
+    middle = Handoff(right, config=HandoffConfig(timeout_seconds=0.5, detect_cycles=False))
+    inner = Handoff(left, config=HandoffConfig(timeout_seconds=0.1, detect_cycles=False))
+    nested_ran = threading.Event()
+    inner_returned = threading.Event()
+
+    def left_chat(prompt, **kwargs):
+        if "nested" in prompt:
+            nested_ran.set()
+            return "nested done"
+        try:
+            middle.execute_programmatic(left, "do right")
+        except HandoffTimeoutError:
+            return "middle timed out"
+        return "middle finished"
+
+    def right_chat(prompt, **kwargs):
+        try:
+            return inner.execute_programmatic(right, "nested").response
+        except HandoffTimeoutError:
+            return "inner timed out"
+        finally:
+            inner_returned.set()
+
+    left.chat = left_chat
+    right.chat = right_chat
+    result = outer.execute_programmatic(src, "first")
+    assert inner_returned.wait(1)
+    assert not nested_ran.is_set()
+    assert result.response == "middle finished"

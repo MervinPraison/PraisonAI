@@ -701,10 +701,13 @@ class Handoff:
         """Apply a shared deadline to admission, history locking and execution."""
         from .async_safety import _LockAcquireTimeout
 
-        # Reenter the history lock on its owning thread for nested calls to the
-        # same target. The outer call already owns the slot and deadline.
+        # A copied handoff context can name a target locked by another worker.
+        # Only the sync caller already holding the history lock may reenter.
         targets = _handoff_targets_var.get()
-        if id(self.agent) in targets:
+        if (
+            id(self.agent) in targets
+            and _get_handoff_seed_lock(self.agent)._is_owned_by_current_thread()
+        ):
             with self._seed_target_history(prior_messages):
                 return call()
 
