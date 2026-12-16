@@ -64,7 +64,7 @@ def _internal_error():
 def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
     """Map provider failures to fixed HTTP payloads without internal details."""
     from praisonaiagents.errors import LLMError
-    from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
+    from praisonaiagents.llm.error_classifier import ErrorCategory, _is_fatal_model_error, classify_error
 
     seen = set()
     current = exc
@@ -85,6 +85,17 @@ def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
             continue
 
         message = str(current).lower()
+        context = current.__context__
+        if (
+            type(current).__module__.startswith("litellm.")
+            and type(context).__module__.startswith("litellm.")
+            and _is_fatal_model_error(current)
+            and getattr(context, "status_code", None) == 404
+        ):
+            # LiteLLM can drop the provider code while wrapping a 404. Use the
+            # underlying 404 only to recover model-specific details, so a
+            # missing endpoint or other resource does not imply model gating.
+            message += " " + str(context).lower()
         if (
             getattr(current, "code", None) == "model_not_found"
             or getattr(current, "error_category", None) == "model_not_found"

@@ -61,6 +61,36 @@ def test_classify_model_not_entitled():
     assert "gpt-5.4" not in out["error"]
 
 
+def _normalized_provider_404(raw_message):
+    import litellm
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    try:
+        raise BaseLLMException(status_code=404, message=raw_message)
+    except BaseLLMException:
+        try:
+            raise litellm.NotFoundError(
+                message="Controlled provider failure",
+                model="gpt-4o-mini",
+                llm_provider="openai",
+            )
+        except litellm.NotFoundError as normalized:
+            return normalized
+
+
+def test_model_code_survives_normalized_provider_404():
+    exc = _normalized_provider_404('{"error":{"code":"model_not_found"}}')
+    out = _classify_agents_exception(exc)
+    assert out is not None
+    assert out["status"] == 502
+    assert out["code"] == "model_not_entitled"
+
+
+def test_unrelated_provider_404_remains_unclassified():
+    exc = _normalized_provider_404('{"error":{"code":"resource_not_found"}}')
+    assert _classify_agents_exception(exc) is None
+
+
 def test_classify_auth():
     class AuthenticationError(Exception):
         pass
