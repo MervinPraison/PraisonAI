@@ -16,6 +16,8 @@ from .config import BackgroundConfig
 
 logger = get_logger(__name__)
 
+_TASK_ID_SPACE = 1 << 32
+
 
 def _safe_on_complete(
     on_complete: Optional[Callable[["BackgroundTask"], None]],
@@ -82,9 +84,10 @@ class BackgroundRunner:
         """
         self.config = config or BackgroundConfig()
         self._tasks: Dict[str, BackgroundTask] = {}
-        # A saved ID must never point to another submission on this runner.
-        # Retain only the ID after cleanup, not the task or its result.
-        self._cleared_ids: set[str] = set()
+        # Short IDs are scoped to this runner. Advance through the whole format
+        # once so cleared IDs cannot alias later tasks without retaining tombstones.
+        self._task_id_seed = int(_new_task_id(), 16)
+        self._issued_task_ids = 0
         # Guards every read/write of ``_tasks``. This runner is a process-wide
         # singleton (``get_background_runner``) whose sync wrappers insert on a
         # separate background-loop thread via ``run_coroutine_threadsafe`` while
@@ -151,28 +154,41 @@ class BackgroundRunner:
         """
         kwargs = kwargs or {}
         
-        task = BackgroundTask(
-            name=name or func.__name__,
-            metadata={
-                "func_name": func.__name__,
-                "timeout": timeout or self.config.default_timeout
-            }
-        )
-        
+        func_name = func.__name__
         with self._tasks_lock:
-            if task.id in self._tasks or task.id in self._cleared_ids:
-                for _ in range(3):
-                    task.id = _new_task_id()
-                    if task.id not in self._tasks and task.id not in self._cleared_ids:
-                        break
-                else:
-                    from ..errors import PraisonAIError
+            if self._issued_task_ids == _TASK_ID_SPACE:
+                from ..errors import PraisonAIError
 
-                    raise PraisonAIError("Could not allocate a unique background task ID")
+                raise PraisonAIError("Background task ID space exhausted")
+            task_id = (self._task_id_seed + self._issued_task_ids) % _TASK_ID_SPACE
+            task = BackgroundTask(
+                id=f"{task_id:08x}",
+                name=name or func_name,
+                metadata={
+                    "func_name": func_name,
+                    "timeout": timeout or self.config.default_timeout,
+                },
+            )
+            self._issued_task_ids += 1
             self._tasks[task.id] = task
-        
+
+        execution_started = False
+
+        def finish_cancellation():
+            _signal_stop(task)
+            if not task.is_completed:
+                task.cancel()
+            logger.info(f"Background task cancelled: {task.name}")
+            _safe_on_complete(on_complete, task)
+
+        def finish_cancelled_before_start(future):
+            if future.cancelled() and not execution_started:
+                finish_cancellation()
+
         # Create the execution coroutine
         async def execute():
+            nonlocal execution_started
+            execution_started = True
             # The semaphore acquisition is inside the ``try`` so cancellation
             # while queued (waiting for a slot) still routes through the
             # ``CancelledError`` handler and fires ``on_complete`` — matching
@@ -210,12 +226,7 @@ class BackgroundRunner:
                 _safe_on_complete(on_complete, task)
 
             except asyncio.CancelledError:
-                _signal_stop(task)
-                task.cancel()
-                logger.info(f"Background task cancelled: {task.name}")
-
-                _safe_on_complete(on_complete, task)
-
+                finish_cancellation()
                 raise
 
             except Exception as e:
@@ -226,6 +237,7 @@ class BackgroundRunner:
         
         # Create and store the future
         task._future = asyncio.create_task(execute())
+        task._future.add_done_callback(finish_cancelled_before_start)
         
         return task
     
@@ -359,28 +371,12 @@ class BackgroundRunner:
                 if task.is_completed
             ]
             for task_id in completed_ids:
-                self._cleared_ids.add(task_id)
                 del self._tasks[task_id]
     
-    def _select_tasks(self, task_ids: Iterable[str]) -> Dict[str, Optional[BackgroundTask]]:
+    def _select_tasks(self, task_ids: Iterable[str]) -> List[BackgroundTask]:
         ids = dict.fromkeys(task_ids)
         with self._tasks_lock:
-            return {
-                key: None if key in self._cleared_ids else self._tasks[key]
-                for key in ids
-            }
-
-    @staticmethod
-    def _snapshots(tasks: Dict[str, Optional[BackgroundTask]],
-                   status: Optional[TaskStatus] = None) -> List[Dict[str, Any]]:
-        snapshots = []
-        for key, task in tasks.items():
-            if task is None:
-                if status is None:
-                    snapshots.append({"id": key, "status": "cleared", "result": None, "error": None})
-            elif status is None or task.status == status:
-                snapshots.append(task.snapshot())
-        return snapshots
+            return [self._tasks[task_id] for task_id in ids]
 
     async def wait_tasks(
         self, task_ids: Iterable[str], timeout: Optional[float] = None
@@ -389,8 +385,7 @@ class BackgroundRunner:
 
         Pending tasks must belong to the current event loop, otherwise this
         raises ValueError. IDs are processed in input order, with duplicates
-        removed. An unknown ID raises KeyError before waiting.
-        Cleared IDs return only id, status="cleared", result=None and error=None.
+        removed. An unknown or cleared ID raises KeyError before waiting.
 
         After the timeout (in seconds), unfinished tasks are included with
         their current status. A timeout or cancellation of the waiter leaves
@@ -401,15 +396,15 @@ class BackgroundRunner:
         tasks = self._select_tasks(task_ids)
         futures = [
             task._future
-            for task in tasks.values()
-            if task is not None and task._future is not None and not task._future.done()
+            for task in tasks
+            if task._future is not None and not task._future.done()
         ]
         if futures:
             loop = asyncio.get_running_loop()
             if any(future.get_loop() is not loop for future in futures):
                 raise ValueError("Pending tasks must belong to the current event loop")
             await asyncio.wait(futures, timeout=timeout)
-        return self._snapshots(tasks)
+        return [task.snapshot() for task in tasks]
 
     def list_tasks(
         self,
@@ -423,22 +418,20 @@ class BackgroundRunner:
         Args:
             status: Optional status to filter by
             task_ids: Optional IDs in output order. Duplicates are removed
-                and an unknown ID raises KeyError. Selected batches retain
-                raw results like wait_tasks. Cleared IDs have status "cleared"
-                and are omitted when filtering by task status.
-                Omitting IDs keeps the original
+                and an unknown or cleared ID raises KeyError. Selected batches retain
+                raw results like wait_tasks. Omitting IDs keeps the original
                 text representation.
             
         Returns:
             List of task dictionaries
         """
-        if task_ids is not None:
-            return self._snapshots(self._select_tasks(task_ids), status)
-        tasks = self.tasks
+        tasks = self.tasks if task_ids is None else self._select_tasks(task_ids)
         
         if status:
             tasks = [t for t in tasks if t.status == status]
         
+        if task_ids is not None:
+            return [task.snapshot() for task in tasks]
         return [t.to_dict() for t in tasks]
     
     async def start_cleanup_loop(self):

@@ -146,11 +146,6 @@ class BackgroundTask:
             raise
         except Exception as e:
             raise RuntimeError(str(e))
-        finally:
-            # A zero-timeout wait can cancel the future before execute()
-            # enters its cancellation handler.
-            if self._future.cancelled() and self.status == TaskStatus.PENDING:
-                self.cancel()
         # The runner records failures on the task and resolves the future
         # to None, so surface the documented RuntimeError here.
         if self.status == TaskStatus.FAILED:

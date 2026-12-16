@@ -339,7 +339,7 @@ class TestBackgroundRunner:
 
         assert result
         assert queued.status == TaskStatus.CANCELLED
-        assert (queued.id, TaskStatus.CANCELLED) in callback_called
+        assert callback_called == [(queued.id, TaskStatus.CANCELLED)]
 
         await runner.cancel_task(blocker.id)
 
@@ -431,6 +431,48 @@ class TestBackgroundRunner:
         release.set()
         assert await other.wait() == "finished"
 
+    @pytest.mark.parametrize("cancel_with_timeout", [True, False])
+    @pytest.mark.asyncio
+    async def test_batch_reports_cancellation_before_execution(self, cancel_with_timeout):
+        runner = BackgroundRunner(BackgroundConfig(max_concurrent_tasks=1))
+        occupying_slot = asyncio.Event()
+        release = asyncio.Event()
+        completions = []
+        queued_started = []
+
+        async def occupy():
+            occupying_slot.set()
+            await release.wait()
+
+        async def queued_work():
+            queued_started.append(True)
+
+        blocker = await runner.submit(occupy)
+        await occupying_slot.wait()
+        queued = await runner.submit(queued_work, on_complete=completions.append)
+        try:
+            if cancel_with_timeout:
+                with pytest.raises(asyncio.TimeoutError):
+                    await queued.wait(timeout=0)
+            else:
+                assert await runner.cancel_task(queued.id)
+                with pytest.raises(asyncio.CancelledError):
+                    await queued.wait()
+
+            assert not queued_started
+            assert not blocker.is_completed
+            snapshots = await runner.wait_tasks([queued.id])
+            assert snapshots[0]["status"] == "cancelled"
+            assert snapshots[0]["started_at"] is None
+            assert snapshots[0]["completed_at"] is not None
+            assert snapshots[0]["result"] is None
+            assert snapshots[0]["error"] is None
+            assert runner.list_tasks(TaskStatus.CANCELLED, task_ids=[queued.id]) == snapshots
+            assert completions == [queued]
+        finally:
+            release.set()
+            await blocker.wait()
+
     @pytest.mark.asyncio
     async def test_wait_tasks_timeout_and_waiter_cancellation_leave_work_running(self, runner):
         release = asyncio.Event()
@@ -466,79 +508,48 @@ class TestBackgroundRunner:
         assert "last_message" not in snapshots[0]["metadata"]
 
     @pytest.mark.asyncio
-    async def test_batch_cancelled_before_start(self, runner):
-        async def work():
-            pytest.fail("cancelled task ran")
-
-        task = await runner.submit(work)
-        with pytest.raises(asyncio.TimeoutError):
-            await task.wait(timeout=0)
-        assert runner.list_tasks(task_ids=[task.id])[0]["status"] == "cancelled"
-        assert (await runner.wait_tasks([task.id]))[0]["status"] == "cancelled"
-        runner.clear_completed()
-        assert runner.get_task(task.id) is None
-
-    @pytest.mark.asyncio
-    async def test_batch_retry_after_cleanup(self, runner):
-        release = asyncio.Event()
-        first = await runner.submit(asyncio.sleep, args=(0,))
-        other = await runner.submit(release.wait)
-        ids = [first.id, other.id]
-        await first.wait()
-        assert (await runner.wait_tasks(ids, timeout=0))[1]["status"] == "running"
-        runner.clear_completed()
-        release.set()
-        selected = runner.list_tasks(task_ids=ids)
-        assert [s["status"] for s in selected] == ["cleared", "running"]
-        assert [s["id"] for s in runner.list_tasks(TaskStatus.RUNNING, task_ids=ids)] == [other.id]
-        results = await runner.wait_tasks(ids)
-        assert [s["id"] for s in results] == ids
-        assert results[0]["status"] == "cleared" and results[0]["result"] is None
-        assert results[1]["result"] is True
-
-    @pytest.mark.asyncio
-    async def test_batch_never_reuses_cleared_id(self, runner, monkeypatch):
-        from types import SimpleNamespace
-        from uuid import UUID
-
-        ids = iter(UUID(hex=value + "0" * 24) for value in ("12345678", "12345678", "abcdef12"))
-        monkeypatch.setattr("praisonaiagents.background.task.uuid", SimpleNamespace(uuid4=lambda: next(ids)))
-        first = await runner.submit(asyncio.sleep, args=(0,))
-        await first.wait()
-        runner.clear_completed()
-        second = await runner.submit(asyncio.sleep, args=(0, "new"))
-        await second.wait()
-        assert second.id == "abcdef12"
-        assert runner.list_tasks(task_ids=[first.id])[0]["status"] == "cleared"
-
-    @pytest.mark.asyncio
-    async def test_batch_retries_short_id_collisions(self, runner, monkeypatch):
-        from types import SimpleNamespace
-        from uuid import UUID
-
-        from praisonaiagents.errors import PraisonAIError
-
-        first_id = UUID("12345678-0000-4000-8000-000000000001")
-        collision = UUID("12345678-0000-4000-8000-000000000002")
-        second_id = UUID("23456789-0000-4000-8000-000000000003")
-        ids = iter([first_id, collision, second_id] + [collision] * 4)
-        monkeypatch.setattr(
-            "praisonaiagents.background.task.uuid", SimpleNamespace(uuid4=lambda: next(ids))
-        )
+    async def test_short_ids_keep_their_format_and_never_reuse_after_cleanup(self, monkeypatch):
+        monkeypatch.setattr("praisonaiagents.background.runner._new_task_id", lambda: "fffffffe")
+        runner = BackgroundRunner()
 
         async def echo(value):
             return value
 
         first = await runner.submit(echo, args=("first",))
-        second = await runner.submit(echo, args=("second",))
-        assert first.id == "12345678"
-        assert second.id == "23456789"
-        with pytest.raises(PraisonAIError, match="Could not allocate a unique background task ID"):
-            await runner.submit(echo, args=("duplicate",))
-        snapshots = await runner.wait_tasks([first.id, second.id])
-        assert [s["result"] for s in snapshots] == ["first", "second"]
-        assert runner.get_task(first.id) is first
-        assert runner.get_task(second.id) is second
+        assert await first.wait() == "first"
+        assert first.id == "fffffffe"
+        runner.clear_completed()
+        assert runner.get_task(first.id) is None
+
+        next_task = await runner.submit(echo, args=("second",))
+        wrapped = await runner.submit(echo, args=("third",))
+        assert [next_task.id, wrapped.id] == ["ffffffff", "00000000"]
+        ids = [first.id, next_task.id, wrapped.id]
+        with pytest.raises(KeyError, match=first.id):
+            await runner.wait_tasks(ids)
+        with pytest.raises(KeyError, match=first.id):
+            runner.list_tasks(task_ids=ids)
+
+        snapshots = await runner.wait_tasks(ids[1:])
+        assert [item["result"] for item in snapshots] == ["second", "third"]
+        assert [item["status"] for item in snapshots] == ["completed", "completed"]
+
+    @pytest.mark.asyncio
+    async def test_short_id_exhaustion_does_not_wrap_back_to_first_id(self, monkeypatch):
+        from praisonaiagents.background.runner import _TASK_ID_SPACE
+        from praisonaiagents.errors import PraisonAIError
+
+        monkeypatch.setattr("praisonaiagents.background.runner._new_task_id", lambda: "00000001")
+        runner = BackgroundRunner()
+        runner._issued_task_ids = _TASK_ID_SPACE - 1
+        task = await runner.submit(asyncio.sleep, args=(0,))
+        assert task.id == "00000000"
+        await task.wait()
+        runner.clear_completed()
+
+        with pytest.raises(PraisonAIError, match="Background task ID space exhausted"):
+            await runner.submit(asyncio.sleep, args=(0,))
+        assert not runner.tasks
 
     @pytest.mark.asyncio
     async def test_batch_does_not_render_results(self, runner):
