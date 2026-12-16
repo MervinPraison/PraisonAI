@@ -136,7 +136,7 @@ praisonai gateway status
 ### Verify Setup
 
 1. **Check health**: `curl http://127.0.0.1:8765/health`
-2. **View dashboard**: `praisonai claw` → http://127.0.0.1:8082
+2. **View dashboard**: `praisonai dashboard` → http://127.0.0.1:8082
 3. **Test bots**: Send messages to each bot to verify routing
 
 ## Common Patterns

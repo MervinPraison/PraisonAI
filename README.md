@@ -26,7 +26,7 @@ Four agents work as one team, each taking its turn under its own name, with spen
 
 ```bash
 pip install "praisonai[dashboard]"
-praisonai-bot claw --config examples/yaml/team-chat.yaml
+praisonai-bot dashboard --config examples/yaml/team-chat.yaml
 ```
 
 Then run the same team in a Telegram group, each agent as its own bot, with a 07:00 local-time run: `praisonai-bot gateway start --config examples/yaml/team-chat.yaml`. Setup steps are at the top of [`team-chat.yaml`](examples/yaml/team-chat.yaml).
@@ -91,7 +91,12 @@ Then run the same team in a Telegram group, each agent as its own bot, with a 07
 
 ## Quick start
 
-Set a key for any supported provider (OpenAI shown here), or skip the key and use a local model as in the next section.
+Two ways to run it:
+
+- **Free, on your own computer:** no API key. Use a local model with Ollama; see [Run fully offline](#run-fully-offline).
+- **Low-cost cloud model:** the default, `gpt-6-luna`, costs $0.10 per million input tokens and $0.50 per million output tokens. A typical short call (about 500 tokens in, 300 out) costs about $0.0002, so 1,000 calls cost about 20 cents. Check [OpenAI's pricing](https://developers.openai.com/api/docs/pricing) for current rates.
+
+For the cloud option, set a key for any supported provider (OpenAI shown here):
 
 ```bash
 pip install praisonai
@@ -792,7 +797,7 @@ Connect your AI agents to **Telegram, Discord, Slack, WhatsApp** and more — al
 
 ```bash
 pip install "praisonai[dashboard]"   # or: "praisonai[claw]" (the same extra)
-praisonai dashboard                 # or: praisonai claw (the same app)
+praisonai dashboard
 ```
 
 #### Required Environment Variables
@@ -801,7 +806,7 @@ Copy `.env.example` to `.env` and configure the following variables:
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `OPENAI_API_KEY` | Yes | OpenAI API key for all LLM calls |
+| `OPENAI_API_KEY` | For OpenAI models | Not needed for local models such as Ollama |
 | `TAVILY_API_KEY` | Yes (Dashboard) | Tavily key for the built-in web-search tool. Get one free at https://app.tavily.com |
 
 Open **http://localhost:8082** — the dashboard opens in **Chat + Canvas**: the chat on the left, and the tables, code and files your agents write on a canvas beside it (sort, copy, download, compare versions). Every other page (Agents, Memory, Knowledge, Channels, Guardrails, Cron, and more) is in the sidebar or the command palette (⌘K). Add messaging channels directly from the UI.
@@ -1341,8 +1346,8 @@ export OPENAI_MODEL_NAME=ollama/llama3.2
 ```
 
 Setting only `OPENAI_BASE_URL` is not enough: with no model named, the OpenAI
-default (`gpt-4o-mini`) is sent to Ollama, which answers
-`404 model 'gpt-4o-mini' not found`. Always name the model.
+default (`gpt-6-luna`) is sent to Ollama, which answers
+`404 model 'gpt-6-luna' not found`. Always name the model.
 
 Point at a non-default host with `base_url=` or `OLLAMA_HOST`:
 

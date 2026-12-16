@@ -795,7 +795,7 @@ print_next_steps() {
     echo -e "     ${CYAN}praisonai onboard${NC}"
     echo ""
     echo "  Open the dashboard UI (localhost only):"
-    echo -e "     ${CYAN}praisonai claw${NC}    ${BOLD}→${NC} http://127.0.0.1:8082"
+    echo -e "     ${CYAN}praisonai dashboard${NC} ${BOLD}→${NC} http://127.0.0.1:8082"
     echo ""
     echo "  Quick start:"
     echo -e "     ${CYAN}python -c \"from praisonaiagents import Agent; Agent(name='test').start('Hello!')\"${NC}"

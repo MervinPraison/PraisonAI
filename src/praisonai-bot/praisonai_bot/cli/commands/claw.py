@@ -1,13 +1,14 @@
 """
-Claw command — launch the PraisonAI 🦅 Dashboard.
+Dashboard command — launch the PraisonAI 🦅 Dashboard.
 
-``praisonai dashboard`` is the main name; ``praisonai claw`` opens the same app.
+``dashboard`` is the command name. ``claw`` still opens the same app but is
+deprecated and prints a notice; it will be removed in a future release.
 
 Usage:
-    praisonai dashboard                # Dashboard on :8082 (or: praisonai claw)
+    praisonai dashboard                # Dashboard on :8082
     praisonai dashboard --port 9000    # Custom port
     praisonai dashboard --app my.py    # Custom app file
-    praisonai-bot claw --config team-chat.yaml   # Chat with a gateway config's team
+    praisonai-bot dashboard --config team-chat.yaml   # Chat with a gateway config's team
 """
 
 import hashlib
@@ -25,7 +26,7 @@ import typer
 # text registered in praisonai_code/cli/app.py, so it reintroduced one
 # whenever praisonai-bot is installed. Runtime output below is
 # unaffected -- only the help surface has to survive cp1252.
-app = typer.Typer(help="PraisonAI Dashboard (same app as: praisonai dashboard)")
+app = typer.Typer(help="PraisonAI Dashboard: chat, agents, memory, knowledge, cron and more")
 
 CLAW_DIR = Path.home() / ".praisonai" / "claw"
 DEFAULT_APP = CLAW_DIR / "app.py"
@@ -151,19 +152,26 @@ def claw(
     ),
 ):
     """
-    Launch the PraisonAI 🦅 Dashboard (same app as ``praisonai dashboard``).
+    Launch the PraisonAI 🦅 Dashboard.
 
     Starts the AIUI dashboard with chat, agents, memory, knowledge,
     channels, cron, guardrails, and more.
 
     Examples:
-        praisonai dashboard          # or: praisonai claw
+        praisonai dashboard
         praisonai dashboard --port 9000
         praisonai dashboard --app my-dashboard.py
-        praisonai-bot claw --config examples/yaml/team-chat.yaml
+        praisonai-bot dashboard --config examples/yaml/team-chat.yaml
     """
     if ctx.invoked_subcommand is not None:
         return
+    if ctx.info_name == "claw":
+        prog = ctx.find_root().info_name or "praisonai"
+        print(
+            f"\033[93mNote: '{prog} claw' is deprecated and will be removed in a "
+            f"future release. Use '{prog} dashboard'.\033[0m",
+            file=sys.stderr,
+        )
 
     # 1. Check praisonaiui is installed
     try:
