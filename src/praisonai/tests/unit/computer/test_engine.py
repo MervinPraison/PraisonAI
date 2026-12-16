@@ -47,7 +47,11 @@ from praisonai.computer.engine import (
     rasterize_synthetic_cursor,
     smart_resize,
 )
-from praisonai.computer.engine.local_profiles import reset_frozen_num_ctx_cache
+from praisonai.computer.engine.local_profiles import (
+    _detect_windows_ram_gb,
+    detect_ram_gb,
+    reset_frozen_num_ctx_cache,
+)
 from praisonai.computer.geometry import DisplayFrameFence
 from praisonai.computer.safety import SafetyFirewall
 from praisonai.computer.telemetry import ComputerTelemetry
@@ -109,6 +113,73 @@ class TestLocalProfilesAndQuirks:
         assert p32.serialize_gpu_prefill is True
         assert p64.tier is HardwareTier.FULL_48GB
         assert p64.serialize_gpu_prefill is False
+
+    @pytest.mark.parametrize(
+        ("gib", "expected_tier", "expected_vlm"),
+        [
+            (8, HardwareTier.TINY_8GB, "qwen3-vl:2b"),
+            (16, HardwareTier.LEAN_16GB, "qwen3-vl:4b"),
+            (32, HardwareTier.BALANCED_32GB, "qwen3-vl:8b"),
+            (64, HardwareTier.FULL_48GB, "qwen3-vl:30b"),
+        ],
+    )
+    def test_windows_ram_detection_tiers_deterministic(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        gib: int,
+        expected_tier: HardwareTier,
+        expected_vlm: str,
+    ) -> None:
+        import sys
+        import praisonai.computer.engine.local_profiles as lp
+
+        seen_dw_length = []
+
+        class _FakeKernel32:
+            def GlobalMemoryStatusEx(self, ptr) -> int:
+                stat = ptr._obj
+                seen_dw_length.append(stat.dwLength)
+                stat.ullTotalPhys = gib * (1024 ** 3)
+                return 1
+
+        detected = _detect_windows_ram_gb(kernel32=_FakeKernel32())
+        assert detected == float(gib)
+        assert seen_dw_length == [64]
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(lp, "_detect_windows_ram_gb", lambda: detected)
+        assert detect_ram_gb() == float(gib)
+        profile = detect_hardware_profile()
+        assert profile.ram_gb == float(gib)
+        assert profile.tier is expected_tier
+        assert profile.recommended_vlm == expected_vlm
+
+    def test_windows_ram_detection_graceful_fallback(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+        import platform
+        import sys
+        import praisonai.computer.engine.local_profiles as lp
+
+        class _FailingKernel32:
+            def GlobalMemoryStatusEx(self, _ptr) -> int:
+                raise OSError("GlobalMemoryStatusEx failed")
+
+        class _ZeroKernel32:
+            def GlobalMemoryStatusEx(self, _ptr) -> int:
+                return 0
+
+        assert _detect_windows_ram_gb(kernel32=_FailingKernel32()) is None
+        assert _detect_windows_ram_gb(kernel32=_ZeroKernel32()) is None
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(lp, "_detect_windows_ram_gb", lambda: None)
+        monkeypatch.delattr(os, "sysconf", raising=False)
+        monkeypatch.setattr(platform, "system", lambda: "Windows")
+        monkeypatch.setattr(os.path, "exists", lambda _p: False)
+        assert detect_ram_gb() == 16.0
 
     def test_gpu_inference_semaphore_serializes_on_32gb(self) -> None:
         profile = detect_hardware_profile(ram_gb=32.0)

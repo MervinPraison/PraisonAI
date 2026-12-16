@@ -2444,6 +2444,15 @@ class Handler(BaseHTTPRequestHandler):
             _STUDIO = StudioManager(DATA_DIR, log_fn=_log)
         return _STUDIO
 
+    def _computer_dispatch(self, method: str, route: str) -> None:
+        """Lazily dispatch /computer/* routes to engine/computer.py."""
+        engine_dir = str(pathlib.Path(__file__).resolve().parent)
+        if engine_dir not in sys.path:
+            sys.path.insert(0, engine_dir)
+        import computer as _computer
+
+        _computer.dispatch(self, method, route, data_dir=DATA_DIR, log_fn=log)
+
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
         parts = route.strip("/").split("/")
@@ -2663,6 +2672,9 @@ class Handler(BaseHTTPRequestHandler):
             log("rebound computer bridge endpoint")
             self._json({"ok": True})
             return
+        if route.startswith("/computer/"):
+            self._computer_dispatch("GET", route)
+            return
 
         if route.startswith("/studio"):
             self._studio_dispatch("GET", route)
@@ -2864,6 +2876,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return
         route = urlparse(self.path).path
+        if route.startswith("/computer/"):
+            self._computer_dispatch("DELETE", route)
+            return
         if route.startswith("/bots/channels/"):
             channel_id = route.rsplit("/", 1)[-1]
             ok = self._bots().delete_channel(channel_id)
@@ -2916,6 +2931,9 @@ class Handler(BaseHTTPRequestHandler):
             os.environ["PRAISONAI_COMPUTER_TOKEN"] = computer_token.strip()
             log("rebound computer bridge endpoint")
             self._json({"ok": True})
+            return
+        if route.startswith("/computer/"):
+            self._computer_dispatch("POST", route)
             return
 
         if route.startswith("/studio"):

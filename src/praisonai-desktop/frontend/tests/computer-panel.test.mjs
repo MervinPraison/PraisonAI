@@ -1,0 +1,962 @@
+/**
+ * End-to-end tests for the externalized Computer Use panel
+ * (ui/computer-panel.js + ui/computer-panel.css + minimal ui/index.html hook).
+ */
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { extname } from 'node:path';
+import { JSDOM } from 'jsdom';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+const HTML = readFileSync(new URL('../../ui/index.html', import.meta.url), 'utf8');
+const PANEL_JS = readFileSync(new URL('../../ui/computer-panel.js', import.meta.url), 'utf8');
+const PANEL_CSS = readFileSync(new URL('../../ui/computer-panel.css', import.meta.url), 'utf8');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+};
+
+const SRV = createServer((req, res) => {
+  const f = req.url === '/' ? '/index.html' : req.url.split('?')[0];
+  try {
+    const b = readFileSync(new URL('../../ui' + f, import.meta.url));
+    res.writeHead(200, { 'content-type': MIME[extname(f)] || 'application/octet-stream' });
+    res.end(b);
+  } catch {
+    res.writeHead(404);
+    res.end();
+  }
+});
+await new Promise((r) => SRV.listen(0, r));
+SRV.unref();
+const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
+process.on('exit', () => SRV.close());
+const PORT = 65123;
+
+const DEFAULT_DOCTOR = {
+  hardware: { ram_gb: 32, recommended_vlm: 'qwen2.5vl:7b', vlm_tier: 'balanced' },
+  ollama: { installed: true, running: true, recommended_model: 'qwen2.5vl:7b', tier: '7B' },
+  local_only: true,
+  redaction: { masked_passwords: 4, scrubbed_secrets: 2 },
+  routing: { active_tier: 'mcp', gui_bypass_percent: 78 },
+  sandboxes: {
+    docker: { available: false, reason: 'Docker daemon is not running' },
+    lume: { available: false, reason: 'Lume is not installed on this Mac' },
+  },
+  permissions: {
+    screen_recording: 'denied',
+    accessibility: 'denied',
+  },
+  retention: '24h',
+};
+
+function createNdjsonStream(chunks, opts) {
+  const enc = new TextEncoder();
+  let idx = 0;
+  let aborted = false;
+  let abortReject = null;
+  const abortError = () => {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return err;
+  };
+  const triggerAbort = () => {
+    aborted = true;
+    if (abortReject) {
+      const fn = abortReject;
+      abortReject = null;
+      fn(abortError());
+    }
+  };
+  if (opts && opts.signal) {
+    if (opts.signal.aborted) aborted = true;
+    else opts.signal.addEventListener('abort', triggerAbort, { once: true });
+  }
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (aborted) throw abortError();
+            if (idx >= chunks.length) return { done: true, value: undefined };
+            const item = chunks[idx++];
+            if (item && typeof item.delayMs === 'number') {
+              await new Promise((resolve, reject) => {
+                abortReject = reject;
+                const t = setTimeout(() => {
+                  abortReject = null;
+                  resolve();
+                }, item.delayMs);
+                if (opts && opts.signal) {
+                  opts.signal.addEventListener('abort', () => { clearTimeout(t); }, { once: true });
+                }
+              });
+            }
+            if (aborted) throw abortError();
+            const payload = item && item.data ? item.data : item;
+            return { done: false, value: enc.encode(JSON.stringify(payload) + '\n') };
+          },
+          async cancel() {
+            triggerAbort();
+          },
+        };
+      },
+    },
+  };
+}
+
+async function boot({
+  doctor = DEFAULT_DOCTOR,
+  runs = [],
+  replays = {},
+  permissionsResponses = null,
+  providerHandler = null,
+  pullChunks = null,
+  workWithAppsResponse = null,
+  sessionHandler = null,
+  token = 'computer-secret-token-99',
+  tauriHandler = null,
+  engineStatus = null,
+  engineStatusDelay = 0,
+  savedView = null,
+  waitForReady = true,
+} = {}) {
+  const calls = [];
+  const tauriCalls = [];
+  const createdUrls = [];
+  const revokedUrls = [];
+  let urlSeq = 0;
+  let permCallIdx = 0;
+  let provisioned = false;
+
+  const dom = new JSDOM(HTML, {
+    runScripts: 'dangerously',
+    resources: 'usable',
+    url: ORIGIN + '/',
+    beforeParse(w) {
+      if (savedView) {
+        try { w.localStorage.setItem('view', savedView); } catch {}
+      }
+      w.URL.createObjectURL = (blob) => {
+        const u = `blob:mock-frame-${++urlSeq}`;
+        createdUrls.push({ url: u, size: blob ? blob.size : 0, type: blob ? blob.type : '' });
+        return u;
+      };
+      w.URL.revokeObjectURL = (u) => {
+        revokedUrls.push(u);
+      };
+      w.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            tauriCalls.push({ cmd, args });
+            if (cmd === 'engine_status') {
+              if (engineStatusDelay) await new Promise((r) => setTimeout(r, engineStatusDelay));
+              if (engineStatus) {
+                return typeof engineStatus === 'function' ? engineStatus(provisioned) : engineStatus;
+              }
+              return { state: 'ready', port: PORT, python: '/py', token };
+            }
+            if (cmd === 'provision_engine') {
+              provisioned = true;
+              return '/venv/bin/python3';
+            }
+            if (tauriHandler) return tauriHandler(cmd, args);
+            return null;
+          },
+        },
+        event: { listen: async () => () => {} },
+      };
+
+      w.fetch = async (url, opts = {}) => {
+        const rawUrl = String(url);
+        const path = rawUrl.replace(`http://127.0.0.1:${PORT}`, '');
+        const method = opts.method || 'GET';
+        let parsedBody = null;
+        if (opts.body && typeof opts.body === 'string') {
+          try { parsedBody = JSON.parse(opts.body); } catch { parsedBody = opts.body; }
+        }
+        calls.push({ method, path, url: rawUrl, headers: { ...(opts.headers || {}) }, body: parsedBody });
+
+        if (path === '/computer/doctor') {
+          const data = typeof doctor === 'function' ? doctor() : doctor;
+          return { ok: true, status: 200, json: async () => data };
+        }
+        if (path === '/computer/permissions') {
+          if (permissionsResponses) {
+            const resp = permissionsResponses[Math.min(permCallIdx++, permissionsResponses.length - 1)];
+            return { ok: true, status: 200, json: async () => resp };
+          }
+          const d = typeof doctor === 'function' ? doctor() : doctor;
+          return { ok: true, status: 200, json: async () => ({ permissions: d.permissions || {} }) };
+        }
+        if (path === '/computer/permissions/open') {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (path === '/computer/relaunch') {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (path === '/computer/session' && method === 'GET') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              mode: 'guide',
+              app_scope: [],
+              local_only: true,
+              execution_target: 'host',
+              state: 'idle',
+              smart_route_stats: {},
+              redaction_count: 0,
+            }),
+          };
+        }
+        if (path === '/computer/session' && method === 'POST') {
+          if (sessionHandler) return sessionHandler(parsedBody);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              session_id: 'sess-1',
+              state: parsedBody.state || (parsedBody.action === 'stop' ? 'idle'
+                : parsedBody.action === 'pause' ? 'paused' : 'running'),
+              local_only: typeof parsedBody.local_only === 'boolean' ? parsedBody.local_only : true,
+              route_tier: 'browser_cdp',
+              gui_bypass_percent: 85,
+              masked_passwords: 6,
+              scrubbed_secrets: 3,
+            }),
+          };
+        }
+        if (path === '/computer/privacy' && method === 'POST') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, local_only: parsedBody.local_only }) };
+        }
+        if (path === '/computer/ollama/pull' && method === 'POST') {
+          const chunks = pullChunks || [
+            { status: 'pulling manifest', completed: 10, total: 100 },
+            { status: 'downloading layers', completed: 60, total: 100 },
+            { status: 'verifying sha256', completed: 100, total: 100 },
+          ];
+          return createNdjsonStream(chunks, opts);
+        }
+        if (path === '/computer/provider/test' && method === 'POST') {
+          if (providerHandler) return providerHandler(parsedBody);
+          return { ok: true, status: 200, json: async () => ({ ok: true, latency_ms: 142 }) };
+        }
+        if (path === '/computer/work-with-apps' && method === 'POST') {
+          const payload = workWithAppsResponse || {
+            ok: true,
+            app_name: 'VS Code',
+            context: 'Active file: app.py (API key redacted: [REDACTED])',
+            masked_passwords: 2,
+            scrubbed_secrets: 1,
+          };
+          return { ok: true, status: 200, json: async () => payload };
+        }
+        if (path === '/computer/runs' && method === 'GET') {
+          return { ok: true, status: 200, json: async () => ({ runs }) };
+        }
+        if (path === '/computer/runs?all=1' && method === 'DELETE') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, deleted: runs.length }) };
+        }
+        if (path.startsWith('/computer/runs/') && path.endsWith('/replay')) {
+          const runId = decodeURIComponent(path.split('/')[3]);
+          const data = replays[runId] || { id: runId, title: runId, steps: [] };
+          return { ok: true, status: 200, json: async () => data };
+        }
+        if (path.includes('/frames/')) {
+          return {
+            ok: true,
+            status: 200,
+            blob: async () => new w.Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+          };
+        }
+        if (path === '/computer/retention' && method === 'POST') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, retention: parsedBody.retention }) };
+        }
+        if (path === '/computer/diagnostics' && method === 'GET') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, version: '0.1.0', redacted: true }) };
+        }
+
+        const body = path.includes('/settings')
+          ? { model: 'gpt-6-luna', theme: 'system' }
+          : path.includes('/chats')
+            ? { chats: [] }
+            : path.includes('/update')
+              ? { checked: false, update_available: false }
+              : { ok: true };
+        return { ok: true, status: 200, json: async () => body, text: async () => '' };
+      };
+
+      w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+      w.navigator.clipboard = { writeText: async () => {} };
+      w.confirm = () => { throw new Error('native confirm() is forbidden'); };
+      w.alert = () => { throw new Error('native alert() is forbidden'); };
+      w.prompt = () => { throw new Error('native prompt() is forbidden'); };
+      w.scrollTo = () => {};
+      w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      Object.defineProperty(w.HTMLElement.prototype, 'scrollIntoView', { value() {} });
+      Object.defineProperty(w.HTMLAnchorElement.prototype, 'click', { value() {} });
+    },
+  });
+
+  const { window } = dom;
+  if (waitForReady) {
+    for (let i = 0; i < 80; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      if (window.document.getElementById('p') && !window.document.getElementById('p').disabled) break;
+    }
+  } else {
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  await new Promise((r) => setTimeout(r, 60));
+
+  return {
+    window,
+    doc: window.document,
+    calls,
+    tauriCalls,
+    createdUrls,
+    revokedUrls,
+    close: () => {
+      window.__PRAISONAI_COMPUTER_PANEL__?.setActive(false);
+      window.close();
+    },
+  };
+}
+
+const click = (el) => el.dispatchEvent(new el.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
+const settle = (ms = 100) => new Promise((r) => setTimeout(r, ms));
+
+// --- 1. Static CSP, Security & Layout Guardrails ---
+
+test('computer-panel.js and computer-panel.css satisfy CSP, zero-innerHTML, zero-raw-fetch, and rem-unit rules', () => {
+  const jsCode = PANEL_JS
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+
+  assert.doesNotMatch(jsCode, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/,
+    'computer-panel.js must never use innerHTML/outerHTML/insertAdjacentHTML');
+  assert.doesNotMatch(jsCode, /\.style\./,
+    'computer-panel.js must never mutate .style.* directly');
+  assert.doesNotMatch(jsCode, /setAttribute\(\s*['"]style['"]/i,
+    'computer-panel.js must never call setAttribute("style", ...)');
+  assert.doesNotMatch(jsCode, /createElement\(\s*['"]style['"]/i,
+    'computer-panel.js must never create a <style> element');
+  assert.doesNotMatch(jsCode, /(?<!engine)\bfetch\s*\(/i,
+    'computer-panel.js must never call raw fetch(); use window.engineFetch()');
+  assert.doesNotMatch(jsCode, /(^|[^a-zA-Z.])(?:confirm|alert|prompt)\s*\(/,
+    'computer-panel.js must never call native confirm/alert/prompt');
+
+  const cssStripped = PANEL_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+  const pxOffenders = [];
+  for (const m of cssStripped.matchAll(
+    /(width|height|min-width|max-width|font-size|font|top|left|right|bottom):\s*([^;}]*?(\d+(?:\.\d+)?)px[^;}]*)/g,
+  )) {
+    const [, prop, value, num] = m;
+    if (Number(num) <= 3) continue;
+    pxOffenders.push(`${prop}: ${value.trim()}`);
+  }
+  assert.deepEqual(pxOffenders, [], `computer-panel.css has raw px chrome dimensions: ${pxOffenders.join(', ')}`);
+});
+
+// --- 2. Tab Switching, ARIA Semantics & First-Run Blocking ---
+
+test('Computer tab switches cleanly, carries proper ARIA attributes, and authenticates engine fetches', async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+
+  const tab = b.doc.getElementById('tab-computer');
+  const view = b.doc.getElementById('view-computer');
+  assert.ok(tab, '#tab-computer missing');
+  assert.ok(view, '#view-computer missing');
+  assert.equal(tab.getAttribute('role'), 'tab');
+  assert.equal(tab.getAttribute('aria-controls'), 'view-computer');
+  assert.equal(tab.getAttribute('aria-selected'), 'false');
+  assert.equal(view.getAttribute('role'), 'tabpanel');
+  assert.equal(view.classList.contains('is-hidden'), true);
+
+  // Zero computer API calls before the user opens the Computer tab.
+  assert.equal(b.calls.filter((c) => c.path.startsWith('/computer/')).length, 0);
+
+  click(tab);
+  await settle();
+
+  assert.equal(tab.getAttribute('aria-selected'), 'true');
+  assert.equal(view.classList.contains('is-hidden'), false);
+  assert.equal(view.classList.contains('on'), true);
+  assert.equal(b.doc.body.classList.contains('view-computer'), true);
+
+  const doctorCall = b.calls.find((c) => c.path === '/computer/doctor');
+  assert.ok(doctorCall, 'opening Computer tab did not fetch /computer/doctor');
+  assert.equal(doctorCall.headers.Authorization, 'Bearer computer-secret-token-99');
+
+  // Switch back to Chat
+  click(b.doc.getElementById('viewChat'));
+  await settle();
+  assert.equal(tab.getAttribute('aria-selected'), 'false');
+  assert.equal(view.classList.contains('is-hidden'), true);
+  assert.equal(b.doc.body.classList.contains('view-computer'), false);
+});
+
+test('Computer tab cannot hide first-run setup while engine is unavailable or pending, and restores after setup', async (t) => {
+  const b = await boot({
+    savedView: 'computer',
+    waitForReady: false,
+    engineStatus: (provisioned) => (provisioned
+      ? { state: 'ready', port: PORT, python: '/venv/bin/python3', token: 'tok-after' }
+      : { state: 'failed', reason: 'No usable Python', detail: 'missing python', tail: '' }),
+  });
+  t.after(() => b.close());
+
+  assert.ok(b.doc.querySelector('.setup'), 'first-run setup screen must remain visible');
+  assert.equal(b.doc.body.classList.contains('view-computer'), false,
+    'saved Computer view must not hide first-run setup');
+  assert.equal(b.window.localStorage.getItem('view'), 'computer',
+    'engine gate must preserve saved Computer view preference');
+
+  // Clicking Computer tab while setup is active must keep setup visible
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+  assert.ok(b.doc.querySelector('.setup'), 'clicking Computer tab hid first-run setup');
+  assert.equal(b.doc.body.classList.contains('view-computer'), false);
+
+  // Completing setup restores the saved Computer view
+  click(b.doc.querySelector('.setup .go'));
+  await settle(350);
+  assert.equal(b.doc.querySelector('.setup'), null, 'setup screen should clear after provisioning');
+  assert.equal(b.doc.body.classList.contains('view-computer'), true,
+    'saved Computer view should restore once engine is ready');
+});
+
+// --- 3. Session Control Bar + Smart Route Transparency Pill ---
+
+test('Session Start/Pause/Resume/Stop calls POST /computer/session and updates Smart Route pill', async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Initial Smart Route pill from doctor
+  assert.equal(b.doc.getElementById('cp-route-tier').textContent, 'MCP');
+  assert.equal(b.doc.getElementById('cp-route-bypass').textContent, '78% steps bypassed slow GUI clicks');
+
+  b.doc.getElementById('cp-mode').value = 'review';
+  b.doc.getElementById('cp-mode').dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  b.doc.getElementById('cp-app-scope').value = 'Safari';
+
+  click(b.doc.getElementById('cp-btn-start'));
+  await settle();
+
+  const startCall = b.calls.find((c) => c.path === '/computer/session' && c.body?.action === 'start');
+  assert.ok(startCall, 'Start did not POST /computer/session');
+  assert.equal(startCall.body.mode, 'review');
+  assert.deepEqual(startCall.body.app_scope, ['Safari']);
+  assert.equal(startCall.body.state, 'running');
+  assert.equal(startCall.body.local_only, true);
+  assert.equal(startCall.body.execution_target, 'host');
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Running');
+  assert.equal(b.doc.getElementById('cp-route-tier').textContent, 'Browser CDP');
+  assert.equal(b.doc.getElementById('cp-route-bypass').textContent, '85% steps bypassed slow GUI clicks');
+
+  click(b.doc.getElementById('cp-btn-pause'));
+  await settle();
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Paused');
+  assert.equal(b.doc.getElementById('cp-btn-pause').textContent, 'Resume');
+
+  click(b.doc.getElementById('cp-btn-stop'));
+  await settle();
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Stopped');
+  assert.equal(b.doc.getElementById('cp-btn-stop').disabled, true);
+});
+
+// --- 4. Quick Win #2: Local-Only Privacy Lock + Ollama Auto-Pilot + BYOK Tester ---
+
+test('Local-Only Privacy Lock toggles verifiable badge and displays live redaction counter', async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const toggle = b.doc.getElementById('cp-local-only-toggle');
+  const badge = b.doc.getElementById('cp-local-only-badge');
+  const counter = b.doc.getElementById('cp-redaction-counter');
+
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(badge.textContent, '100% Local · 0 KB Cloud Egress');
+  assert.equal(counter.textContent, 'Masked 4 password fields · Scrubbed 2 secrets');
+
+  click(toggle);
+  await settle();
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.match(badge.textContent, /Cloud \+ Local/i);
+  assert.ok(b.calls.some((c) => c.path === '/computer/session' && c.method === 'POST' && c.body?.local_only === false));
+
+  click(toggle);
+  await settle();
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(badge.textContent, '100% Local · 0 KB Cloud Egress');
+});
+
+test('Ollama Auto-Pilot streams download progress into <progress> and supports Cancel', async (t) => {
+  const b = await boot({
+    pullChunks: [
+      { delayMs: 20, data: { status: 'pulling manifest', completed: 25, total: 100 } },
+      { delayMs: 20, data: { status: 'downloading weights', completed: 75, total: 100 } },
+      { delayMs: 20, data: { status: 'done', completed: 100, total: 100 } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  assert.equal(b.doc.getElementById('cp-hw-ram').textContent, '32 GB');
+  assert.match(b.doc.getElementById('cp-hw-vlm').textContent, /qwen2\.5vl:7b/);
+  assert.equal(b.doc.getElementById('cp-ollama-status').textContent, 'Ollama Running');
+
+  const pullBtn = b.doc.getElementById('cp-ollama-pull-btn');
+  const progress = b.doc.getElementById('cp-ollama-progress');
+  const status = b.doc.getElementById('cp-ollama-pull-status');
+
+  click(pullBtn);
+  await settle(160);
+
+  const pullCall = b.calls.find((c) => c.path === '/computer/ollama/pull');
+  assert.ok(pullCall, 'Download Model did not POST /computer/ollama/pull');
+  assert.equal(pullCall.body.model, 'qwen2.5vl:7b');
+  assert.equal(progress.value, 100);
+  assert.match(status.textContent, /ready/i);
+
+  // Also test Cancel aborting an in-flight download
+  const bCancel = await boot({
+    pullChunks: [
+      { delayMs: 10, data: { status: 'downloading', completed: 20, total: 100 } },
+      { delayMs: 200, data: { status: 'still downloading', completed: 80, total: 100 } },
+    ],
+  });
+  t.after(() => bCancel.close());
+  click(bCancel.doc.getElementById('tab-computer'));
+  await settle();
+  click(bCancel.doc.getElementById('cp-ollama-pull-btn'));
+  await settle(40);
+  assert.equal(bCancel.doc.getElementById('cp-ollama-cancel-btn').classList.contains('is-hidden'), false);
+  click(bCancel.doc.getElementById('cp-ollama-cancel-btn'));
+  await settle(80);
+  assert.match(bCancel.doc.getElementById('cp-ollama-pull-status').textContent, /cancelled/i);
+});
+
+test('BYOK connection tester maps 401/403/429/offline/traceback errors to plain-English hints', async (t) => {
+  const responses = [
+    { ok: false, status: 401, json: async () => ({ error: 'Traceback (most recent call last):\n  File "x.py", line 1\nUnauthorized' }) },
+    { ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) },
+    { ok: false, status: 429, json: async () => ({ error: 'Rate limit exceeded' }) },
+    'THROW_OFFLINE',
+    { ok: true, status: 200, json: async () => ({ ok: true, latency_ms: 95 }) },
+  ];
+  let idx = 0;
+  const b = await boot({
+    providerHandler: async () => {
+      const next = responses[idx++];
+      if (next === 'THROW_OFFLINE') throw new TypeError('Failed to fetch');
+      return next;
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const provider = b.doc.getElementById('cp-byok-provider');
+  const key = b.doc.getElementById('cp-byok-key');
+  const btn = b.doc.getElementById('cp-byok-test-btn');
+  const feedback = b.doc.getElementById('cp-byok-feedback');
+
+  provider.value = 'openai';
+  key.value = 'sk-test-123';
+
+  click(btn);
+  await settle();
+  assert.match(feedback.textContent, /Invalid API key for OpenAI/i);
+  assert.doesNotMatch(feedback.textContent, /Traceback/i);
+
+  provider.value = 'anthropic';
+  click(btn);
+  await settle();
+  assert.match(feedback.textContent, /Access denied by Anthropic/i);
+
+  provider.value = 'gemini';
+  click(btn);
+  await settle();
+  assert.match(feedback.textContent, /Rate limit or quota exceeded for Gemini/i);
+
+  provider.value = 'openrouter';
+  click(btn);
+  await settle();
+  assert.match(feedback.textContent, /Cannot reach OpenRouter/i);
+
+  click(btn);
+  await settle();
+  assert.match(feedback.textContent, /OpenRouter connected \(95 ms\)/i);
+});
+
+// --- 5. Quick Win #3: Cross-OS "Work with Apps" Read-Only Context Button ---
+
+test('Work with Apps attaches privacy-redacted context into Chat composer and updates redaction counts', async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  click(b.doc.getElementById('cp-work-with-apps-btn'));
+  await settle();
+
+  const call = b.calls.find((c) => c.path === '/computer/work-with-apps');
+  assert.ok(call, 'Work with Apps did not POST /computer/work-with-apps');
+  assert.equal(call.body.read_only, true);
+
+  const composerVal = b.doc.getElementById('p').value;
+  assert.match(composerVal, /\[Read-only context from VS Code\]/);
+  assert.match(composerVal, /app\.py/);
+  // Redaction counter incremented from 4/2 to 6/3
+  assert.equal(b.doc.getElementById('cp-redaction-counter').textContent,
+    'Masked 6 password fields · Scrubbed 3 secrets');
+});
+
+// --- 6. Quick Win #5: Opt-In Execution Target Selector ---
+
+test('Execution Target defaults to Host Desktop and disables unavailable sandboxes with tooltips', async (t) => {
+  const b = await boot({
+    doctor: {
+      ...DEFAULT_DOCTOR,
+      sandboxes: {
+        docker: { available: false, reason: 'Install Docker Desktop to enable GUI Sandbox' },
+        lume: { available: true, reason: '' },
+      },
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const hostRadio = b.doc.getElementById('cp-target-host');
+  const dockerRadio = b.doc.getElementById('cp-target-docker');
+  const lumeRadio = b.doc.getElementById('cp-target-lume');
+
+  assert.equal(hostRadio.checked, true);
+  assert.equal(dockerRadio.disabled, true);
+  assert.match(b.doc.getElementById('cp-target-card-docker').title, /Docker Desktop/);
+  assert.equal(lumeRadio.disabled, false);
+
+  lumeRadio.checked = true;
+  lumeRadio.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().executionTarget, 'lume');
+});
+
+// --- 7. Progressive Permissions Onboarding Wizard ---
+
+test('Progressive Permissions Wizard scales by mode, shows macOS GrantedNeedsRestart CTA and GNOME Wayland Tier-2 pill', async (t) => {
+  const b = await boot({
+    doctor: {
+      ...DEFAULT_DOCTOR,
+      display_server: 'wayland',
+      compositor: 'gnome-shell',
+      wayland_tier: 2,
+      permissions: {
+        screen_recording: 'GrantedNeedsRestart',
+        accessibility: 'denied',
+      },
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Default mode = guide -> 1 permission (Screen Recording)
+  assert.equal(b.doc.querySelectorAll('#cp-perm-steps .cp-perm-item').length, 1);
+  assert.equal(b.doc.getElementById('cp-relaunch-banner').classList.contains('is-hidden'), false,
+    'GrantedNeedsRestart must reveal 1-click Relaunch to Apply banner');
+
+  // GNOME Wayland Tier-2 info pill visible & dismissible
+  const waylandPill = b.doc.getElementById('cp-wayland-pill');
+  assert.equal(waylandPill.classList.contains('is-hidden'), false);
+  click(b.doc.getElementById('cp-wayland-dismiss'));
+  assert.equal(waylandPill.classList.contains('is-hidden'), true);
+
+  // Clicking Relaunch to Apply invokes Tauri relaunch_app
+  click(b.doc.getElementById('cp-relaunch-btn'));
+  await settle();
+  assert.ok(b.tauriCalls.some((c) => c.cmd === 'relaunch_app'),
+    'Relaunch CTA should invoke Tauri relaunch_app');
+
+  // Switch to dry-run -> 0 permissions
+  const modeSel = b.doc.getElementById('cp-mode');
+  modeSel.value = 'dry-run';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  assert.equal(b.doc.querySelectorAll('#cp-perm-steps .cp-perm-item').length, 0);
+  assert.equal(b.doc.getElementById('cp-relaunch-banner').classList.contains('is-hidden'), true);
+
+  // Switch to drive -> 2 permissions (Screen Recording + Accessibility)
+  modeSel.value = 'drive';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  assert.equal(b.doc.querySelectorAll('#cp-perm-steps .cp-perm-item').length, 2);
+  assert.equal(b.doc.getElementById('cp-relaunch-banner').classList.contains('is-hidden'), false);
+
+  // Deep-link button calls POST /computer/permissions/open
+  const openBtn = b.doc.querySelector('[data-open-perm="accessibility"]');
+  assert.ok(openBtn, 'Accessibility open-settings button missing');
+  click(openBtn);
+  await settle();
+  assert.ok(b.calls.some((c) => c.path === '/computer/permissions/open' && c.body?.permission === 'accessibility'));
+});
+
+test('Permissions polling runs while focused on Computer tab and pauses on blur', async (t) => {
+  const b = await boot({
+    permissionsResponses: [
+      { permissions: { screen_recording: 'denied', accessibility: 'denied' } },
+      { permissions: { screen_recording: 'granted', accessibility: 'denied' } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Polling timer active while focused
+  assert.notEqual(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().pollTimer, null);
+
+  // Blur pauses timer
+  b.window.dispatchEvent(new b.window.Event('blur'));
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().pollTimer, null);
+
+  // Focus resumes timer
+  b.window.dispatchEvent(new b.window.Event('focus'));
+  assert.notEqual(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().pollTimer, null);
+
+  // Explicit poll updates permission state cleanly
+  await b.window.__PRAISONAI_COMPUTER_PANEL__.pollPermissionsNow();
+  await b.window.__PRAISONAI_COMPUTER_PANEL__.pollPermissionsNow();
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().permissions.screen_recording, 'granted');
+});
+
+// --- 8. Privacy-Visible Replay Viewer (Authenticated Blob Frames + Revoke) & Storage Controls ---
+
+test('Replay Viewer loads frames via authenticated engineFetch -> createObjectURL and revokes prevUrl on switch/close', async (t) => {
+  const b = await boot({
+    runs: [
+      { id: 'run-alpha', title: 'Book flight in Safari', mode: 'review', steps_count: 2, masked_fields_count: 1 },
+      { id: 'run-beta', title: 'Update spreadsheet', mode: 'guide', steps_count: 1, masked_fields_count: 0 },
+    ],
+    replays: {
+      'run-alpha': {
+        id: 'run-alpha',
+        title: 'Book flight in Safari',
+        steps: [
+          {
+            summary: '<img src=x onerror=alert(1)> Click Checkout',
+            route_tier: 'browser_cdp',
+            masked_fields: ['Password field'],
+            scrubbed_secrets: 1,
+            frame_id: 'frame-001.png',
+          },
+          {
+            summary: 'Confirm booking',
+            route_tier: 'native_gui',
+            frame_id: 'frame-002.png',
+          },
+        ],
+      },
+      'run-beta': {
+        id: 'run-beta',
+        title: 'Update spreadsheet',
+        steps: [
+          { summary: 'Highlight column B', route_tier: 'native_tool', frame_id: 'frame-b1.png' },
+        ],
+      },
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Search filters runs
+  assert.equal(b.doc.querySelectorAll('#cp-runs-list .cp-run-item').length, 2);
+  const search = b.doc.getElementById('cp-runs-search');
+  search.value = 'flight';
+  search.dispatchEvent(new b.window.Event('input', { bubbles: true }));
+  assert.equal(b.doc.querySelectorAll('#cp-runs-list .cp-run-item').length, 1);
+  search.value = '';
+  search.dispatchEvent(new b.window.Event('input', { bubbles: true }));
+  assert.equal(b.doc.querySelectorAll('#cp-runs-list .cp-run-item').length, 2);
+
+  // Open run-alpha -> auto-loads frame 1 via authenticated engineFetch
+  click(b.doc.querySelector('[data-run-id="run-alpha"]'));
+  await settle();
+
+  // XSS check: summary rendered via textContent only, zero injected <img> inside timeline
+  const step0 = b.doc.querySelector('[data-step-index="0"]');
+  assert.equal(step0.querySelectorAll('img').length, 0);
+  assert.match(step0.textContent, /<img src=x onerror=alert\(1\)> Click Checkout/);
+  assert.match(step0.textContent, /Browser CDP/);
+  assert.match(step0.textContent, /Masked: Password field/);
+
+  const frameImg = b.doc.getElementById('cp-frame-img');
+  assert.equal(frameImg.classList.contains('is-hidden'), false);
+  assert.match(frameImg.getAttribute('src'), /^blob:/, 'frame img src MUST be a blob: URL');
+  assert.doesNotMatch(frameImg.getAttribute('src'), /^https?:/, 'frame img src must NEVER be an http:// URL');
+
+  const frame1Call = b.calls.find((c) => c.path === '/computer/runs/run-alpha/frames/frame-001.png');
+  assert.ok(frame1Call, 'frame 1 was not fetched through engineFetch');
+  assert.equal(frame1Call.headers.Authorization, 'Bearer computer-secret-token-99');
+  const firstBlobUrl = frameImg.getAttribute('src');
+
+  // Switch to step 2 -> revokes first blob URL and creates second
+  click(b.doc.querySelector('[data-step-index="1"]'));
+  await settle();
+  assert.ok(b.revokedUrls.includes(firstBlobUrl), 'switching frames did not revoke previous object URL');
+  const secondBlobUrl = frameImg.getAttribute('src');
+  assert.notEqual(secondBlobUrl, firstBlobUrl);
+  assert.match(secondBlobUrl, /^blob:/);
+
+  // Switch to run-beta -> revokes second blob URL
+  click(b.doc.querySelector('[data-run-id="run-beta"]'));
+  await settle();
+  assert.ok(b.revokedUrls.includes(secondBlobUrl), 'switching runs did not revoke previous object URL');
+  const thirdBlobUrl = frameImg.getAttribute('src');
+  assert.match(thirdBlobUrl, /^blob:/);
+
+  // Close replay -> revokes third blob URL and removes src
+  click(b.doc.getElementById('cp-replay-close'));
+  assert.ok(b.revokedUrls.includes(thirdBlobUrl), 'closing replay did not revoke active object URL');
+  assert.equal(frameImg.hasAttribute('src'), false);
+});
+
+test('Retention policy, Delete All Recordings, and Export Diagnostic Bundle (Tauri + HTTP fallback) work cleanly', async (t) => {
+  let failTauriDiag = false;
+  const b = await boot({
+    runs: [{ id: 'r1', title: 'Run 1', mode: 'guide', steps_count: 1 }],
+    tauriHandler: async (cmd) => {
+      if (cmd === 'export_diagnostic_bundle') {
+        if (failTauriDiag) throw new Error('not supported');
+        return { path: '/tmp/praisonai-diag.zip' };
+      }
+      return null;
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Retention change -> POST /computer/retention
+  const retention = b.doc.getElementById('cp-retention-select');
+  retention.value = '7d';
+  retention.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.ok(b.calls.some((c) => c.path === '/computer/retention' && c.body?.retention === '7d'));
+
+  // Export diagnostics via Tauri invoke
+  click(b.doc.getElementById('cp-export-diag-btn'));
+  await settle();
+  assert.ok(b.tauriCalls.some((c) => c.cmd === 'export_diagnostic_bundle'));
+  assert.match(b.doc.getElementById('cp-storage-feedback').textContent, /praisonai-diag\.zip/);
+
+  // Export diagnostics HTTP fallback when Tauri throws
+  failTauriDiag = true;
+  const revokedBefore = b.revokedUrls.length;
+  click(b.doc.getElementById('cp-export-diag-btn'));
+  await settle();
+  assert.ok(b.calls.some((c) => c.path === '/computer/diagnostics'));
+  assert.ok(b.revokedUrls.length > revokedBefore, 'diagnostic download did not revoke temporary blob URL');
+
+  // Delete All Recordings -> uses in-app askConfirm, then DELETE /computer/runs?all=1
+  click(b.doc.getElementById('cp-delete-runs-btn'));
+  await settle();
+  const confirmOk = b.doc.querySelector('.confirm-back .ok');
+  assert.ok(confirmOk, 'Delete All Recordings must show in-app confirmation dialog');
+  click(confirmOk);
+  await settle();
+  assert.ok(b.calls.some((c) => c.method === 'DELETE' && c.path === '/computer/runs?all=1'));
+  assert.equal(b.doc.querySelectorAll('#cp-runs-list .cp-run-item').length, 0);
+});
+
+test('handles exact engine/computer.py response shapes (run_id, timeline, tier2_gnome, context_text)', async (t) => {
+  const b = await boot({
+    doctor: {
+      ok: true,
+      available: true,
+      ram_gb: 16,
+      profile_tier: 'lean_16gb',
+      recommended_vlm: 'qwen3-vl:4b',
+      ollama_status: 'missing_vision_model',
+      installed_vision_models: [],
+      sandboxes: {
+        docker: { available: false, installed: true, running: false },
+        lume: { available: false, supported: true, installed: false },
+      },
+    },
+    permissionsResponses: [
+      {
+        ok: true,
+        screen_recording: 'denied',
+        accessibility: 'denied',
+        wayland_tier: 'tier2_gnome',
+        needs_restart: true,
+      },
+    ],
+    workWithAppsResponse: {
+      ok: true,
+      read_only: true,
+      app_name: 'Terminal',
+      context_text: '[Untrusted screen data only.]\nActive App: Terminal\n$ pytest',
+      redacted_count: 3,
+    },
+    runs: [
+      {
+        run_id: 'run-py-1',
+        mode: 'guide',
+        redaction_summary: { total_redactions: 2, password_fields_masked: 1, secrets_scrubbed: 1 },
+        route_summary: { counts: { mcp: 4, desktop_gui: 1 }, primary_target: 'mcp', total_actions: 5 },
+      },
+    ],
+    replays: {
+      'run-py-1': {
+        ok: true,
+        run_id: 'run-py-1',
+        timeline: [
+          {
+            seq: 1,
+            kind: 'action',
+            payload: { verb: 'click', frame_file: 'f001.png' },
+            route_target: 'mcp',
+            redaction_summary: { password_fields_masked: 1, secrets_scrubbed: 2 },
+          },
+        ],
+        route_summary: { counts: { mcp: 4, desktop_gui: 1 }, primary_target: 'mcp', total_actions: 5 },
+      },
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  assert.equal(b.doc.getElementById('cp-hw-ram').textContent, '16 GB');
+  assert.match(b.doc.getElementById('cp-hw-vlm').textContent, /qwen3-vl:4b/);
+  assert.match(b.doc.getElementById('cp-ollama-status').textContent, /VLM Needed/i);
+  assert.equal(b.doc.getElementById('cp-wayland-pill').classList.contains('is-hidden'), false);
+  assert.equal(b.doc.getElementById('cp-relaunch-banner').classList.contains('is-hidden'), false);
+
+  click(b.doc.querySelector('[data-run-id="run-py-1"]'));
+  await settle();
+  assert.equal(b.doc.getElementById('cp-route-tier').textContent, 'MCP');
+  assert.equal(b.doc.getElementById('cp-route-bypass').textContent, '80% steps bypassed slow GUI clicks');
+  assert.match(b.doc.getElementById('cp-frame-img').getAttribute('src'), /^blob:/);
+
+  click(b.doc.getElementById('cp-work-with-apps-btn'));
+  await settle();
+  assert.match(b.doc.getElementById('p').value, /Active App: Terminal/);
+});

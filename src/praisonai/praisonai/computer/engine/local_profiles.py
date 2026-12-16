@@ -11,6 +11,7 @@ import logging
 import os
 import platform
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from enum import Enum
@@ -43,8 +44,46 @@ class LocalHardwareProfile:
     recommended_motor: str = "mertkayacs/deixis-4b"
 
 
+def _detect_windows_ram_gb(kernel32: Any = None) -> Optional[float]:
+    """Detect total physical RAM on Windows via ``GlobalMemoryStatusEx`` (stdlib ``ctypes``)."""
+    import ctypes
+
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    try:
+        lib = kernel32
+        if lib is None:
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return None
+            lib = windll.kernel32
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(stat)
+        if lib.GlobalMemoryStatusEx(ctypes.byref(stat)) and stat.ullTotalPhys > 0:
+            return round(stat.ullTotalPhys / float(1024 ** 3), 2)
+    except Exception as exc:
+        logger.debug("Windows GlobalMemoryStatusEx RAM detection failed: %s", exc)
+    return None
+
+
 def detect_ram_gb() -> float:
     """Detect total system RAM in GiB using stdlib only (no third-party deps)."""
+    if sys.platform == "win32":
+        win_gb = _detect_windows_ram_gb()
+        if win_gb is not None and win_gb > 0:
+            return win_gb
+
     if hasattr(os, "sysconf"):
         try:
             page_size = os.sysconf("SC_PAGE_SIZE")

@@ -350,9 +350,10 @@ button.stop{background:var(--bad)}
    Same tokens as chat, same centred column. A training view that invented its
    own palette would read as a bolted-on second app, which is exactly what it
    must not be: it is the same product doing a different job. */
-#train,#channels,#gateway,#knowledge,#images,#video,#studio{flex:1;overflow-y:auto;padding:1.5rem 0;display:none}
-#train.on,#channels.on,#gateway.on,#knowledge.on,#images.on,#video.on,#studio.on{display:block}
+#train,#view-computer,#channels,#gateway,#knowledge,#images,#video,#studio{flex:1;overflow-y:auto;padding:1.5rem 0;display:none}
+#train.on,#view-computer.on,#channels.on,#gateway.on,#knowledge.on,#images.on,#video.on,#studio.on{display:block}
 body.training #thread,body.training #f{display:none}
+body.view-computer #thread,body.view-computer #f,body.view-computer #train,body.view-computer #channels,body.view-computer #gateway,body.view-computer #knowledge,body.view-computer #images,body.view-computer #video,body.view-computer #studio{display:none}
 body.view-channels #thread,body.view-channels #f,body.view-channels #train,body.view-channels #gateway,body.view-channels #knowledge,body.view-channels #images,body.view-channels #video,body.view-channels #studio{display:none}
 body.view-channels #channels{display:block}
 body.view-gateway #thread,body.view-gateway #f,body.view-gateway #train,body.view-gateway #channels,body.view-gateway #knowledge,body.view-gateway #images,body.view-gateway #video,body.view-gateway #studio{display:none}
@@ -518,7 +519,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
 #wsTree li:hover,#wsTree li:focus{background:var(--ground);outline:none}
 #wsPreview{flex:1 1 40%;overflow:auto;margin:0;padding:.5rem .7rem;border-top:1px solid var(--rule);
   font-size:.74rem;white-space:pre-wrap}
-</style></head><body>
+</style><link rel="stylesheet" href="computer-panel.css"/></head><body>
 <div class="titlebar" data-tauri-drag-region>
   <button class="modelpill" id="modelpill" type="button">
     <span id="modelname">Select model</span><span class="chev">▼</span></button>
@@ -538,6 +539,8 @@ body.studio .inner.studio-wrap{max-width:52rem}
               aria-controls="thread"><span class="ic" aria-hidden="true">▫</span>Chat</button>
       <button class="navbtn" id="viewTrain" type="button" role="tab" aria-selected="false"
               aria-controls="train"><span class="ic" aria-hidden="true">◩</span>Train</button>
+      <button class="navbtn" id="tab-computer" type="button" role="tab" aria-selected="false"
+              aria-controls="view-computer"><span class="ic" aria-hidden="true">◫</span>Computer</button>
       <button class="navbtn" id="viewChannels" type="button" role="tab" aria-selected="false"
               aria-controls="channels"><span class="ic" aria-hidden="true">◎</span>Channels</button>
       <button class="navbtn" id="viewGateway" type="button" role="tab" aria-selected="false"
@@ -1008,6 +1011,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
         </div>
       </div>
     </section>
+    <section id="view-computer" class="view is-hidden" role="tabpanel" aria-labelledby="tab-computer" aria-label="Computer Use"></section>
   </main>
   <aside id="ws" class="is-hidden" aria-label="Workspace">
     <div class="ws-hd">
@@ -1313,6 +1317,7 @@ function engineFetch(urlOrPath, opts){
   if(Object.keys(h).length) o.headers=h;
   return Object.keys(o).length ? fetch(url, o) : fetch(url);
 }
+window.engineFetch=engineFetch;
 /** Set by Regenerate for exactly one submit, then cleared. */
 let regenerateOf=null;
 // The renderer honours these directly -- everything in here was previously
@@ -2670,6 +2675,24 @@ box.addEventListener('input',autosize);
  *  event, so every programmatic path has to resize explicitly or the box stays
  *  whatever height the last typed character left it. */
 function setComposer(text){ box.value=text; autosize(); }
+function attachWorkWithAppsContext(text,{switchToChat=false}={}){
+  const snippet=String(text||'').trim();
+  if(!snippet) return false;
+  setComposer(box.value?(box.value+'\n\n'+snippet):snippet);
+  if(switchToChat){ showView('chat'); box.focus(); }
+  return true;
+}
+window.attachWorkWithAppsContext=attachWorkWithAppsContext;
+window.PraisonAIComputerHost={
+  attachContextToComposer:attachWorkWithAppsContext,
+  getEngineOrigin:()=>PORT?`http://127.0.0.1:${PORT}`:'',
+  switchToView:(name,opts)=>showView(name,opts),
+  invokeTauri:(cmd,args)=>invoke(cmd,args),
+  askConfirm:(msg,opts)=>askConfirm(msg,opts),
+  toast:(msg)=>toast(msg),
+  getOs:()=>OS,
+  isEngineReady:()=>!engineBlocked&&Boolean(PORT),
+};
 
 // Keyboard shortcuts matching the references.
 document.addEventListener('keydown',e=>{
@@ -3267,6 +3290,8 @@ const trainView=document.getElementById('train'),
       viewKnowledge=document.getElementById('viewKnowledge'),
       studioView=document.getElementById('studio'),
       viewStudio=document.getElementById('viewStudio'),
+      computerView=document.getElementById('view-computer'),
+      tabComputer=document.getElementById('tab-computer'),
       trainForm=document.getElementById('trainForm'),
       tStart=document.getElementById('tStart'), tStop=document.getElementById('tStop'),
       tState=document.getElementById('tState'), tError=document.getElementById('tError'),
@@ -3301,15 +3326,17 @@ const MAX_LOG_LINES=600;   // the pane is a tail, not an archive; the log file h
 // ready, a requested Train view is forced to Chat so that UI stays visible;
 // the deliberate choice is still persisted, and the post-boot restore below
 // returns Train once the engine is up.
-const VIEW_TABS={chat:viewChat,train:viewTrain,channels:viewChannels,gateway:viewGateway,
+const VIEW_TABS={chat:viewChat,train:viewTrain,computer:tabComputer,channels:viewChannels,gateway:viewGateway,
   knowledge:viewKnowledge,images:viewImages,video:viewVideo,studio:viewStudio};
 
 function showView(name,{persist=true}={}){
   const requested=name;
   if(name!=='chat' && engineBlocked) name='chat';
   const training=name==='train';
+  const computer=name==='computer';
   const studio=name==='studio';
   document.body.classList.toggle('training',training);
+  document.body.classList.toggle('view-computer',computer);
   document.body.classList.toggle('studio',studio);
   document.body.classList.remove('view-channels','view-gateway','view-knowledge','view-images','view-video');
   if(name==='channels') document.body.classList.add('view-channels');
@@ -3318,6 +3345,8 @@ function showView(name,{persist=true}={}){
   if(name==='images') document.body.classList.add('view-images');
   if(name==='video') document.body.classList.add('view-video');
   trainView.classList.toggle('on',training);
+  computerView.classList.toggle('is-hidden',!computer);
+  computerView.classList.toggle('on',computer);
   channelsView.classList.toggle('on',name==='channels');
   gatewayView.classList.toggle('on',name==='gateway');
   knowledgeView.classList.toggle('on',name==='knowledge');
@@ -3331,6 +3360,9 @@ function showView(name,{persist=true}={}){
   }
   if(persist) try{ localStorage.setItem('view',requested); }catch(e){}
   if(training) refreshTraining();
+  if(window.__PRAISONAI_COMPUTER_PANEL__&&typeof window.__PRAISONAI_COMPUTER_PANEL__.setActive==='function'){
+    window.__PRAISONAI_COMPUTER_PANEL__.setActive(computer);
+  }
   if(name==='channels'){ loadChCatalog(); refreshChannels(); }
   if(name==='gateway') refreshGateway();
   if(name==='knowledge') refreshKnowledge();
@@ -3340,6 +3372,7 @@ function showView(name,{persist=true}={}){
 }
 viewChat.addEventListener('click',()=>showView('chat'));
 viewTrain.addEventListener('click',()=>showView('train'));
+tabComputer.addEventListener('click',()=>showView('computer'));
 viewChannels.addEventListener('click',()=>showView('channels'));
 viewGateway.addEventListener('click',()=>showView('gateway'));
 viewKnowledge.addEventListener('click',()=>showView('knowledge'));
@@ -4340,9 +4373,9 @@ function restoreView(){
   let saved='chat';
   try{
     const v=localStorage.getItem('view');
-    if(v&&['train','channels','gateway','knowledge','images','video','studio'].includes(v)) saved=v;
+    if(v&&['train','computer','channels','gateway','knowledge','images','video','studio'].includes(v)) saved=v;
   }catch(e){}
   showView(saved);
 }
 initialBoot.then(restoreView);
-</script></body></html>
+</script><script src="computer-panel.js"></script></body></html>
