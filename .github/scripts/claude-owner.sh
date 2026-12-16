@@ -241,10 +241,11 @@ validate_grade() {
       local stop_token
       stop_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
       echo "::stop-commands::$stop_token" >&2
-      printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1")" >&2
-      head -n 5 "$1" | cut -c1-200 | sed 's/^/| /' >&2
-      # cat -A (GNU) reveals a BOM, CR or trailing spaces that would fail the match.
-      printf 'First line, escaped: %s\n' "$(head -n 1 "$1" | cat -A | cut -c1-200)" >&2
+      # Diagnostics are best effort: under set -e a failure here must not skip the resume.
+      printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1" || true)" >&2
+      head -n 5 "$1" | cut -c1-200 | sed 's/^/| /' >&2 || true
+      # cat -v -e -t reveals a BOM, CR or trailing spaces that would fail the match.
+      printf 'First line, escaped: %s\n' "$(head -n 1 "$1" | cat -v -e -t | cut -c1-200 || true)" >&2
       echo "::$stop_token::" >&2
       return 1
     }
