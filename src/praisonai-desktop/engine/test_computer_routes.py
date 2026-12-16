@@ -209,10 +209,12 @@ class ComputerRoutesTests(unittest.TestCase):
             ("GET", "/computer/runs", None),
             ("GET", "/computer/diagnostics", None),
             ("GET", "/computer/session", None),
+            ("GET", "/computer/mcp-bridge", None),
             ("POST", "/computer/retention", {"retention": "24h"}),
             ("POST", "/computer/session", {"mode": "guide"}),
             ("POST", "/computer/work-with-apps", {}),
             ("POST", "/computer/ollama/pull", {"model": "qwen3-vl:8b"}),
+            ("POST", "/computer/mcp-bridge/verify", {}),
             ("DELETE", "/computer/runs?all=1", None),
         ]
         for method, path, body in routes:
@@ -736,6 +738,185 @@ class ComputerRoutesTests(unittest.TestCase):
                 headers=self._auth_headers(),
             )
             self.assertEqual(st_bad, 400, f"payload {bad_payload} must return 400")
+
+    # --- 10. Quick Win #1: 1-Click Computer-Use MCP Bridge -------------
+
+    def test_mcp_bridge_modes_safety_zero_secrets_and_stdlib_fallback(self):
+        secret_comp_tok = "comp-secret-token-should-never-export-9999"
+        secret_api_key = "sk-proj-NEVEREXPORTTHISKEY1234567890"
+        os.environ["PRAISONAI_COMPUTER_TOKEN"] = secret_comp_tok
+        os.environ["OPENAI_API_KEY"] = secret_api_key
+
+        expected_clients = [
+            "cursor",
+            "claude-code",
+            "windsurf",
+            "vscode",
+            "zed",
+            "codex",
+            "claude-desktop",
+            "antigravity",
+        ]
+        expected_tools = [
+            "computer_observe",
+            "computer_guide",
+            "computer_act",
+            "computer_annotate",
+            "computer_stop",
+            "computer_decide",
+            "computer_set_mode",
+        ]
+
+        # 1) Default GET -> guide mode
+        st_default, body_default, _ = self._call_json(
+            "GET", "/computer/mcp-bridge", headers=self._auth_headers()
+        )
+        self.assertEqual(st_default, 200)
+        self.assertTrue(body_default.get("ok"))
+        self.assertEqual(body_default.get("default_mode"), "guide")
+        clients = body_default.get("clients", [])
+        self.assertEqual([c["id"] for c in clients], expected_clients)
+
+        for c in clients:
+            for field in (
+                "id",
+                "name",
+                "config_path_hint",
+                "snippet_json",
+                "cli_command",
+                "deep_link",
+                "tools",
+                "default_mode",
+            ):
+                self.assertIn(field, c, f"client {c.get('id')} missing {field}")
+            self.assertEqual(c["tools"], expected_tools)
+            self.assertEqual(c["default_mode"], "guide")
+            parsed_snippet = json.loads(c["snippet_json"])
+            self.assertIsInstance(parsed_snippet, dict)
+            self.assertIn("--computer", c["snippet_json"])
+            self.assertIn("--mode", c["snippet_json"])
+            self.assertIn("guide", c["snippet_json"])
+
+        # Zero secret tokens or token env names anywhere in the exported payload
+        serialized = json.dumps(body_default)
+        for forbidden in (
+            "PRAISONAI_COMPUTER_TOKEN",
+            "PRAISONAI_ENGINE_TOKEN",
+            secret_comp_tok,
+            self.TOKEN,
+            secret_api_key,
+        ):
+            self.assertNotIn(forbidden, serialized, f"secret {forbidden!r} leaked in mcp-bridge")
+
+        # 2) Explicit mode=assist
+        st_assist, body_assist, _ = self._call_json(
+            "GET", "/computer/mcp-bridge?mode=assist", headers=self._auth_headers()
+        )
+        self.assertEqual(st_assist, 200)
+        self.assertEqual(body_assist.get("default_mode"), "assist")
+        for c in body_assist.get("clients", []):
+            self.assertEqual(c["default_mode"], "assist")
+            self.assertIn('"assist"', c["snippet_json"])
+
+        # 3) Safety by default: auto / drive / invalid modes rejected with 400
+        for bad_mode in ("auto", "drive", "AUTO", "DRIVE", "yolo"):
+            st_bad, body_bad, _ = self._call_json(
+                "GET",
+                f"/computer/mcp-bridge?mode={bad_mode}",
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_bad, 400, f"mode={bad_mode!r} must be rejected 400")
+            self.assertFalse(body_bad.get("ok"))
+
+        # 4) Explicit opt-in allows drive when requested deliberately
+        st_opt, body_opt, _ = self._call_json(
+            "GET",
+            "/computer/mcp-bridge?mode=drive&allow_unsafe=1",
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_opt, 200)
+        self.assertEqual(body_opt.get("default_mode"), "drive")
+
+        # 5) Clean stdlib fallback when praisonai_mcp.connect.catalog is unavailable
+        with mock.patch.object(computer_mod, "_load_mcp_connect_catalog", return_value=None):
+            st_fb, body_fb, _ = self._call_json(
+                "GET", "/computer/mcp-bridge", headers=self._auth_headers()
+            )
+        self.assertEqual(st_fb, 200)
+        self.assertEqual([c["id"] for c in body_fb["clients"]], expected_clients)
+        cursor_fb = next(c for c in body_fb["clients"] if c["id"] == "cursor")
+        self.assertTrue(str(cursor_fb["deep_link"]).startswith("cursor://"))
+        self.assertNotIn(secret_comp_tok, json.dumps(body_fb))
+
+    def test_mcp_bridge_verify_reports_ready_and_missing_states(self):
+        import types
+
+        # 1) Ready state: computer_tools importable + bridge socket configured
+        fake_mod = types.SimpleNamespace(
+            COMPUTER_TOOL_NAMES=computer_mod.COMPUTER_BRIDGE_TOOLS,
+            register_computer_mcp_tools=lambda *_a, **_kw: list(computer_mod.COMPUTER_BRIDGE_TOOLS),
+        )
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = "/tmp/praisonai-bridge.sock"
+        with mock.patch.object(
+            computer_mod,
+            "_load_computer_mcp_tools_module",
+            return_value=(fake_mod, ""),
+        ):
+            st_ok, body_ok, _ = self._call_json(
+                "POST", "/computer/mcp-bridge/verify", {}, headers=self._auth_headers()
+            )
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(body_ok.get("ok"))
+        self.assertEqual(body_ok.get("tools_count"), 7)
+        self.assertTrue(body_ok.get("bridge_socket_configured"))
+        self.assertIn("7", body_ok.get("message", ""))
+
+        # 2) Missing state: computer_tools unavailable + no socket
+        os.environ.pop("PRAISONAI_COMPUTER_SOCKET", None)
+        with mock.patch.object(
+            computer_mod,
+            "_load_computer_mcp_tools_module",
+            return_value=(None, "praisonai-mcp computer tools not importable (ModuleNotFoundError)."),
+        ):
+            st_miss, body_miss, _ = self._call_json(
+                "POST", "/computer/mcp-bridge/verify", {}, headers=self._auth_headers()
+            )
+        self.assertEqual(st_miss, 200)
+        self.assertFalse(body_miss.get("ok"))
+        self.assertEqual(body_miss.get("tools_count"), 0)
+        self.assertFalse(body_miss.get("bridge_socket_configured"))
+        self.assertIn("praisonai-mcp", body_miss.get("message", ""))
+
+    def test_connect_clients_include_computer_enriches_without_breaking_default(self):
+        fake_clients = [
+            {
+                "id": "cursor",
+                "label": "Cursor",
+                "status": "installed",
+                "snippet": '{"mcpServers":{"praisonai":{"command":"praisonai-mcp"}}}',
+                "config_path": "~/.cursor/mcp.json",
+            }
+        ]
+        with mock.patch.object(server, "connect_clients", return_value=fake_clients):
+            st_plain, body_plain, _ = self._call_json(
+                "GET", "/connect/clients", headers=self._auth_headers()
+            )
+            self.assertEqual(st_plain, 200)
+            self.assertTrue(body_plain.get("ok"))
+            self.assertEqual(body_plain.get("clients"), fake_clients)
+            self.assertNotIn("computer_bridge_available", body_plain)
+
+            st_inc, body_inc, _ = self._call_json(
+                "GET", "/connect/clients?include_computer=1", headers=self._auth_headers()
+            )
+            self.assertEqual(st_inc, 200)
+            self.assertTrue(body_inc.get("ok"))
+            self.assertEqual(body_inc.get("clients"), fake_clients)
+            self.assertTrue(body_inc.get("computer_bridge_available"))
+            self.assertEqual(
+                body_inc.get("computer_tools"),
+                list(computer_mod.COMPUTER_BRIDGE_TOOLS),
+            )
 
 
 if __name__ == "__main__":

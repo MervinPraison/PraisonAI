@@ -2787,7 +2787,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/connect/clients":
             try:
-                self._json({"ok": True, "clients": connect_clients()})
+                resp = {"ok": True, "clients": connect_clients()}
+                query = parse_qs(urlparse(self.path).query)
+                if (query.get("include_computer") or [""])[0].strip().lower() in ("1", "true", "yes"):
+                    engine_dir = str(pathlib.Path(__file__).resolve().parent)
+                    if engine_dir not in sys.path:
+                        sys.path.insert(0, engine_dir)
+                    import computer as _computer
+
+                    resp["computer_bridge_available"] = True
+                    resp["computer_tools"] = list(_computer.COMPUTER_BRIDGE_TOOLS)
+                self._json(resp)
             except ConnectUnavailable as exc:
                 self._json({"ok": False, "error": str(exc)}, 503)
             return

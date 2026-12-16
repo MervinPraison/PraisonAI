@@ -31,6 +31,8 @@ tauri-plugin-window-state = "2"
 # Without this a second launch starts a second shell against the same lockfile,
 # and the two race over one engine.
 tauri-plugin-single-instance = "2"
+# Global hotkeys for Computer Use emergency stop and Live Guide toggle.
+tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.3"

@@ -29,6 +29,58 @@
     openrouter: 'OpenRouter',
   };
 
+  const MCP_BRIDGE_TOOLS_FALLBACK = [
+    'computer_observe',
+    'computer_guide',
+    'computer_act',
+    'computer_annotate',
+    'computer_stop',
+    'computer_decide',
+    'computer_set_mode',
+  ];
+
+  const MCP_BRIDGE_CHIP_LABELS = {
+    cursor: 'Cursor',
+    'claude-code': 'Claude Code',
+    windsurf: 'Windsurf',
+    vscode: 'VS Code',
+    zed: 'Zed',
+    codex: 'Codex',
+    'claude-desktop': 'Claude Desktop',
+    antigravity: 'Antigravity',
+  };
+
+  function buildFallbackMcpBridgeClients(mode) {
+    const safeMode = mode === 'assist' ? 'assist' : 'guide';
+    const args = ['mcp', 'serve', '--computer', '--mode', safeMode];
+    const mk = (id, name, pathHint, containerKey, shape) => {
+      const entry = shape === 'copilot'
+        ? { type: 'stdio', command: 'praisonai', args, tools: ['*'] }
+        : shape === 'typed'
+          ? { type: 'stdio', command: 'praisonai', args }
+          : { command: 'praisonai', args };
+      const doc = { [containerKey]: { 'praisonai-computer': entry } };
+      return {
+        id,
+        name,
+        config_path_hint: pathHint,
+        snippet_json: JSON.stringify(doc, null, 2),
+        cli_command: `praisonai ${args.join(' ')}`,
+        deep_link: null,
+        tools: [...MCP_BRIDGE_TOOLS_FALLBACK],
+        default_mode: safeMode,
+      };
+    };
+    return [
+      mk('cursor', 'Cursor', '~/.cursor/mcp.json', 'mcpServers', 'mcpServers'),
+      mk('claude-code', 'Claude Code', '~/.claude.json', 'mcpServers', 'typed'),
+      mk('windsurf', 'Windsurf', '~/.config/devin/mcp_config.json', 'mcpServers', 'mcpServers'),
+      mk('vscode', 'VS Code', '~/.copilot/mcp-config.json', 'mcpServers', 'copilot'),
+      mk('zed', 'Zed', '~/.config/zed/settings.json', 'context_servers', 'zed'),
+      mk('codex', 'Codex', '~/.codex/config.toml', 'mcp_servers', 'codex'),
+    ];
+  }
+
   const MODE_PERMISSIONS = {
     chat: [],
     'dry-run': [],
@@ -262,6 +314,10 @@
       currentFrameUrl: null,
       frameRequestSeq: 0,
       retention: '24h',
+      mcpBridgeMode: 'guide',
+      mcpBridgeClientId: 'cursor',
+      mcpBridgeClients: buildFallbackMcpBridgeClients('guide'),
+      mcpBridgeVerify: null,
     };
 
     function getHost() {
@@ -417,6 +473,96 @@
       'aria-live': 'polite',
     }, '');
     workAppsCard.append(workAppsRow, workAppsStatus);
+
+    // 3b. 1-Click MCP Bridge Card (Quick Win #1)
+    const mcpBridgeCard = el('section', {
+      id: 'cp-mcp-bridge-card',
+      className: 'cp-card',
+      'aria-label': '1-Click MCP Bridge',
+    });
+    const mcpBridgeHead = el('div', { className: 'cp-card-head' });
+    mcpBridgeHead.append(
+      el('h3', { className: 'cp-card-title' },
+        '1-Click MCP Bridge (Cursor · Claude Code · Windsurf · Zed · Codex)'),
+    );
+    const mcpBridgeStatusPill = el('span', {
+      id: 'cp-mcp-bridge-status',
+      className: 'cp-pill',
+      role: 'status',
+      'aria-live': 'polite',
+    }, 'Not Verified');
+    mcpBridgeHead.append(mcpBridgeStatusPill);
+
+    const mcpBridgeHint = el('p', { className: 'cp-card-hint' },
+      'Expose PraisonAI Desktop computer tools to your editor over local stdio MCP. Zero tokens or API keys are ever exported.');
+
+    const mcpBridgeControls = el('div', { className: 'cp-controls-row' });
+    const mcpBridgeModeField = el('div', { className: 'cp-field cp-field-compact' });
+    mcpBridgeModeField.append(
+      el('label', { className: 'cp-label', for: 'cp-mcp-bridge-mode' }, 'Default Mode'),
+    );
+    const mcpBridgeModeSelect = el('select', {
+      id: 'cp-mcp-bridge-mode',
+      className: 'cp-select',
+    });
+    for (const [val, label] of [
+      ['guide', 'Guide — watch & highlight only'],
+      ['assist', 'Assist — ConfirmPill required'],
+    ]) {
+      mcpBridgeModeSelect.append(el('option', { value: val }, label));
+    }
+    mcpBridgeModeSelect.value = state.mcpBridgeMode;
+    mcpBridgeModeField.append(mcpBridgeModeSelect);
+
+    const mcpBridgeActions = el('div', { className: 'cp-btn-row' });
+    const mcpCopyBtn = el('button', {
+      id: 'cp-mcp-copy-btn',
+      className: 'cp-btn cp-btn-sm',
+      type: 'button',
+    }, 'Copy MCP Config');
+    const mcpVerifyBtn = el('button', {
+      id: 'cp-mcp-verify-btn',
+      className: 'cp-btn cp-btn-secondary cp-btn-sm',
+      type: 'button',
+    }, 'Verify Bridge');
+    mcpBridgeActions.append(mcpCopyBtn, mcpVerifyBtn);
+    mcpBridgeControls.append(mcpBridgeModeField, mcpBridgeActions);
+
+    const mcpClientChips = el('div', {
+      id: 'cp-mcp-client-chips',
+      className: 'cp-chip-picker',
+      role: 'tablist',
+      'aria-label': 'Target MCP client',
+    });
+
+    const mcpMetaRow = el('div', { className: 'cp-mcp-meta' });
+    const mcpConfigPath = el('span', { id: 'cp-mcp-config-path', className: 'cp-mcp-meta-item' }, '');
+    const mcpToolsCount = el('span', { id: 'cp-mcp-tools-count', className: 'cp-mcp-meta-item' }, '');
+    mcpMetaRow.append(mcpConfigPath, mcpToolsCount);
+
+    const mcpSnippetPre = el('pre', {
+      id: 'cp-mcp-snippet-pre',
+      className: 'cp-code-pre',
+    });
+    const mcpSnippetCode = el('code', { id: 'cp-mcp-snippet-code' }, '');
+    mcpSnippetPre.append(mcpSnippetCode);
+
+    const mcpBridgeFeedback = el('div', {
+      id: 'cp-mcp-bridge-feedback',
+      className: 'cp-feedback',
+      role: 'status',
+      'aria-live': 'polite',
+    }, '');
+
+    mcpBridgeCard.append(
+      mcpBridgeHead,
+      mcpBridgeHint,
+      mcpBridgeControls,
+      mcpClientChips,
+      mcpMetaRow,
+      mcpSnippetPre,
+      mcpBridgeFeedback,
+    );
 
     // 4. Two-column grid: Local-Only Privacy Lock + Ollama Auto-Pilot (Quick Win #2)
     const privacyOllamaGrid = el('div', { className: 'cp-grid-2' });
@@ -752,6 +898,7 @@
       header,
       controlCard,
       workAppsCard,
+      mcpBridgeCard,
       privacyOllamaGrid,
       permsCard,
       targetCard,
@@ -772,6 +919,156 @@
       frameImg.removeAttribute('src');
       frameImg.classList.add('is-hidden');
       framePlaceholder.classList.remove('is-hidden');
+    }
+
+    function getSelectedMcpBridgeClient() {
+      const list = Array.isArray(state.mcpBridgeClients) ? state.mcpBridgeClients : [];
+      return list.find((c) => c.id === state.mcpBridgeClientId) || list[0] || null;
+    }
+
+    function renderMcpBridge() {
+      const list = Array.isArray(state.mcpBridgeClients) ? state.mcpBridgeClients : [];
+      if (list.length > 0 && !list.some((c) => c.id === state.mcpBridgeClientId)) {
+        state.mcpBridgeClientId = list[0].id;
+      }
+      mcpBridgeModeSelect.value = state.mcpBridgeMode;
+
+      const existingChips = [...mcpClientChips.querySelectorAll('.cp-client-chip')];
+      const sameIds = existingChips.length === list.length
+        && existingChips.every((btn, i) => btn.getAttribute('data-mcp-client') === list[i].id);
+
+      if (sameIds) {
+        for (let i = 0; i < list.length; i += 1) {
+          const client = list[i];
+          const selected = client.id === state.mcpBridgeClientId;
+          const chipLabel = MCP_BRIDGE_CHIP_LABELS[client.id] || client.name || client.id;
+          existingChips[i].setAttribute('aria-selected', String(selected));
+          existingChips[i].classList.toggle('is-selected', selected);
+          existingChips[i].textContent = chipLabel;
+        }
+      } else {
+        clearChildren(mcpClientChips);
+        for (const client of list) {
+          const selected = client.id === state.mcpBridgeClientId;
+          const chipLabel = MCP_BRIDGE_CHIP_LABELS[client.id] || client.name || client.id;
+          const chipBtn = el('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': String(selected),
+            'data-mcp-client': client.id,
+            className: 'cp-client-chip' + (selected ? ' is-selected' : ''),
+          }, chipLabel);
+          chipBtn.addEventListener('click', () => {
+            state.mcpBridgeClientId = client.id;
+            renderMcpBridge();
+          });
+          mcpClientChips.append(chipBtn);
+        }
+      }
+
+      const activeClient = getSelectedMcpBridgeClient();
+      if (activeClient) {
+        mcpConfigPath.textContent = activeClient.config_path_hint
+          ? `Config: ${activeClient.config_path_hint}`
+          : 'Config: local stdio MCP';
+        const toolsCnt = Array.isArray(activeClient.tools)
+          ? activeClient.tools.length
+          : MCP_BRIDGE_TOOLS_FALLBACK.length;
+        mcpToolsCount.textContent = `${toolsCnt} computer tools · ${activeClient.default_mode || state.mcpBridgeMode} mode`;
+        mcpSnippetCode.textContent = String(activeClient.snippet_json || '');
+      } else {
+        mcpConfigPath.textContent = '';
+        mcpToolsCount.textContent = '';
+        mcpSnippetCode.textContent = '';
+      }
+    }
+
+    async function refreshMcpBridge() {
+      if (!isEngineReady()) return;
+      const safeMode = state.mcpBridgeMode === 'assist' ? 'assist' : 'guide';
+      const res = await safeEngineJson(`/computer/mcp-bridge?mode=${encodeURIComponent(safeMode)}`);
+      if (res.ok && res.data && Array.isArray(res.data.clients) && res.data.clients.length > 0) {
+        state.mcpBridgeClients = res.data.clients;
+        renderMcpBridge();
+      }
+    }
+
+    async function handleCopyMcpConfig() {
+      mcpBridgeFeedback.classList.remove('is-error', 'is-ok');
+      const client = getSelectedMcpBridgeClient();
+      const snippet = client ? String(client.snippet_json || '') : '';
+      if (!snippet) {
+        mcpBridgeFeedback.textContent = 'No MCP bridge snippet available to copy.';
+        mcpBridgeFeedback.classList.add('is-error');
+        return;
+      }
+      const label = (client && (MCP_BRIDGE_CHIP_LABELS[client.id] || client.name)) || 'MCP';
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          throw new Error('Clipboard API unavailable');
+        }
+        await navigator.clipboard.writeText(snippet);
+        mcpBridgeFeedback.textContent = `Copied ${label} MCP config (${state.mcpBridgeMode} mode) to clipboard.`;
+        mcpBridgeFeedback.classList.add('is-ok');
+        notifyToast(`Copied ${label} MCP config`);
+      } catch {
+        mcpBridgeFeedback.textContent = 'Could not copy automatically. Select and copy the snippet above.';
+        mcpBridgeFeedback.classList.add('is-error');
+      }
+    }
+
+    async function handleVerifyMcpBridge() {
+      mcpVerifyBtn.disabled = true;
+      mcpBridgeFeedback.classList.remove('is-error', 'is-ok');
+      mcpBridgeStatusPill.classList.remove('is-ok', 'is-warn', 'is-error');
+      mcpBridgeStatusPill.textContent = 'Verifying…';
+      mcpBridgeFeedback.textContent = 'Checking local MCP computer bridge readiness…';
+      const res = await safeEngineJson('/computer/mcp-bridge/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      mcpVerifyBtn.disabled = false;
+      if (!res.ok || !res.data) {
+        state.mcpBridgeVerify = null;
+        mcpBridgeStatusPill.textContent = 'Bridge Unreachable';
+        mcpBridgeStatusPill.classList.add('is-warn');
+        mcpBridgeFeedback.textContent = sanitizePlainError(
+          res.data && (res.data.error || res.data.message),
+          'Could not verify MCP bridge. Ensure Desktop engine is running.',
+        );
+        mcpBridgeFeedback.classList.add('is-error');
+        return;
+      }
+      const d = res.data;
+      state.mcpBridgeVerify = d;
+      const toolsCount = Number(d.tools_count || 0);
+      const socketReady = Boolean(d.bridge_socket_configured);
+      if (d.ok === true && socketReady) {
+        mcpBridgeStatusPill.textContent = `Bridge Ready · ${toolsCount} Tools`;
+        mcpBridgeStatusPill.classList.add('is-ok');
+        mcpBridgeFeedback.textContent = sanitizePlainError(
+          d.message,
+          `MCP bridge verified (${toolsCount} computer tools ready).`,
+        );
+        mcpBridgeFeedback.classList.add('is-ok');
+      } else if (d.ok === true) {
+        mcpBridgeStatusPill.textContent = `${toolsCount} Tools · Socket Pending`;
+        mcpBridgeStatusPill.classList.add('is-warn');
+        mcpBridgeFeedback.textContent = sanitizePlainError(
+          d.message,
+          `${toolsCount} computer tools importable; bridge socket pending.`,
+        );
+        mcpBridgeFeedback.classList.add('is-ok');
+      } else {
+        mcpBridgeStatusPill.textContent = 'Setup Needed';
+        mcpBridgeStatusPill.classList.add('is-warn');
+        mcpBridgeFeedback.textContent = sanitizePlainError(
+          d.message,
+          'Install praisonai-mcp to enable computer-use MCP tools.',
+        );
+        mcpBridgeFeedback.classList.add('is-error');
+      }
     }
 
     function renderSessionState() {
@@ -1731,6 +2028,15 @@
     refreshDoctorBtn.addEventListener('click', () => { refreshDoctor(); });
     byokTestBtn.addEventListener('click', () => { handleByokTest(); });
     workAppsBtn.addEventListener('click', () => { handleWorkWithApps(); });
+    mcpBridgeModeSelect.addEventListener('change', () => {
+      const next = mcpBridgeModeSelect.value === 'assist' ? 'assist' : 'guide';
+      state.mcpBridgeMode = next;
+      state.mcpBridgeClients = buildFallbackMcpBridgeClients(next);
+      renderMcpBridge();
+      refreshMcpBridge().catch(() => {});
+    });
+    mcpCopyBtn.addEventListener('click', () => { handleCopyMcpConfig(); });
+    mcpVerifyBtn.addEventListener('click', () => { handleVerifyMcpBridge(); });
     relaunchBtn.addEventListener('click', () => { handleRelaunch(); });
     waylandDismissBtn.addEventListener('click', () => {
       state.waylandDismissed = true;
@@ -1779,6 +2085,7 @@
     renderRoutePill();
     renderExecutionTargets();
     renderPermissions();
+    renderMcpBridge();
     renderRunsList();
     renderReplaySteps();
 
@@ -1794,6 +2101,7 @@
           refreshDoctor().catch(() => {});
           refreshSession().catch(() => {});
           pollPermissionsNow().catch(() => {});
+          refreshMcpBridge().catch(() => {});
           refreshRuns().catch(() => {});
         }
         syncPollingTimer();
@@ -1806,6 +2114,8 @@
     return {
       setActive,
       refreshDoctor,
+      refreshMcpBridge,
+      verifyMcpBridge: handleVerifyMcpBridge,
       refreshRuns,
       pollPermissionsNow,
       closeReplay,

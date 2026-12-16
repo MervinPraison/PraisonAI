@@ -120,6 +120,8 @@ async function boot({
   pullChunks = null,
   workWithAppsResponse = null,
   sessionHandler = null,
+  mcpBridgeHandler = null,
+  mcpBridgeVerifyResponses = null,
   token = 'computer-secret-token-99',
   tauriHandler = null,
   engineStatus = null,
@@ -131,8 +133,10 @@ async function boot({
   const tauriCalls = [];
   const createdUrls = [];
   const revokedUrls = [];
+  const copiedTexts = [];
   let urlSeq = 0;
   let permCallIdx = 0;
+  let verifyCallIdx = 0;
   let provisioned = false;
 
   const dom = new JSDOM(HTML, {
@@ -284,6 +288,68 @@ async function boot({
         if (path === '/computer/diagnostics' && method === 'GET') {
           return { ok: true, status: 200, json: async () => ({ ok: true, version: '0.1.0', redacted: true }) };
         }
+        if (path.startsWith('/computer/mcp-bridge') && method === 'GET') {
+          if (mcpBridgeHandler) return mcpBridgeHandler(path);
+          const urlObj = new URL(path, 'http://127.0.0.1');
+          const mode = urlObj.searchParams.get('mode') || 'guide';
+          const tools = [
+            'computer_observe', 'computer_guide', 'computer_act',
+            'computer_annotate', 'computer_stop', 'computer_decide', 'computer_set_mode',
+          ];
+          const mkClient = (id, name, pathHint, containerKey) => ({
+            id,
+            name,
+            config_path_hint: pathHint,
+            snippet_json: JSON.stringify({
+              [containerKey]: {
+                'praisonai-computer': {
+                  command: 'praisonai',
+                  args: ['mcp', 'serve', '--computer', '--mode', mode],
+                },
+              },
+            }, null, 2),
+            cli_command: `praisonai mcp serve --computer --mode ${mode}`,
+            deep_link: id === 'cursor' ? 'cursor://anysphere.cursor-deeplink/mcp/install?name=praisonai-computer' : null,
+            tools,
+            default_mode: mode,
+          });
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              default_mode: mode,
+              mode,
+              tools,
+              clients: [
+                mkClient('cursor', 'Cursor', '~/.cursor/mcp.json', 'mcpServers'),
+                mkClient('claude-code', 'Claude Code', '~/.claude.json', 'mcpServers'),
+                mkClient('windsurf', 'Windsurf', '~/.config/devin/mcp_config.json', 'mcpServers'),
+                mkClient('vscode', 'VS Code', '~/.copilot/mcp-config.json', 'mcpServers'),
+                mkClient('zed', 'Zed', '~/.config/zed/settings.json', 'context_servers'),
+                mkClient('codex', 'Codex', '~/.codex/config.toml', 'mcp_servers'),
+              ],
+            }),
+          };
+        }
+        if (path === '/computer/mcp-bridge/verify' && method === 'POST') {
+          if (mcpBridgeVerifyResponses) {
+            const resp = mcpBridgeVerifyResponses[
+              Math.min(verifyCallIdx++, mcpBridgeVerifyResponses.length - 1)
+            ];
+            return { ok: true, status: 200, json: async () => resp };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              tools_count: 7,
+              bridge_socket_configured: true,
+              message: 'MCP bridge ready: 7 computer tools available. Desktop bridge socket is configured.',
+            }),
+          };
+        }
 
         const body = path.includes('/settings')
           ? { model: 'gpt-6-luna', theme: 'system' }
@@ -296,7 +362,11 @@ async function boot({
       };
 
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-      w.navigator.clipboard = { writeText: async () => {} };
+      w.navigator.clipboard = {
+        writeText: async (text) => {
+          copiedTexts.push(String(text));
+        },
+      };
       w.confirm = () => { throw new Error('native confirm() is forbidden'); };
       w.alert = () => { throw new Error('native alert() is forbidden'); };
       w.prompt = () => { throw new Error('native prompt() is forbidden'); };
@@ -325,6 +395,7 @@ async function boot({
     tauriCalls,
     createdUrls,
     revokedUrls,
+    copiedTexts,
     close: () => {
       window.__PRAISONAI_COMPUTER_PANEL__?.setActive(false);
       window.close();
@@ -959,4 +1030,109 @@ test('handles exact engine/computer.py response shapes (run_id, timeline, tier2_
   click(b.doc.getElementById('cp-work-with-apps-btn'));
   await settle();
   assert.match(b.doc.getElementById('p').value, /Active App: Terminal/);
+});
+
+// --- 9. Quick Win #1: 1-Click MCP Bridge Card ---
+
+test('1-Click MCP Bridge card renders safe modes, switches clients/modes, copies snippet, verifies bridge, and leaks zero secrets', async (t) => {
+  const b = await boot({
+    mcpBridgeVerifyResponses: [
+      {
+        ok: true,
+        tools_count: 7,
+        bridge_socket_configured: true,
+        message: 'MCP bridge ready: 7 computer tools available. Desktop bridge socket is configured.',
+      },
+      {
+        ok: false,
+        tools_count: 0,
+        bridge_socket_configured: false,
+        message: 'praisonai-mcp computer tools not importable. Install praisonai-mcp.',
+      },
+    ],
+  });
+  t.after(() => b.close());
+
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const card = b.doc.getElementById('cp-mcp-bridge-card');
+  assert.ok(card, '#cp-mcp-bridge-card missing');
+  assert.match(card.textContent, /1-Click MCP Bridge/);
+
+  // Authenticated GET /computer/mcp-bridge?mode=guide fetched via engineFetch
+  const initBridgeCall = b.calls.find((c) => c.path === '/computer/mcp-bridge?mode=guide');
+  assert.ok(initBridgeCall, 'activating Computer tab did not fetch /computer/mcp-bridge?mode=guide');
+  assert.equal(initBridgeCall.headers.Authorization, 'Bearer computer-secret-token-99');
+
+  // Safe mode selector defaults to guide and NEVER exposes auto/drive
+  const modeSel = b.doc.getElementById('cp-mcp-bridge-mode');
+  const modeValues = [...modeSel.options].map((o) => o.value);
+  assert.deepEqual(modeValues, ['guide', 'assist']);
+  assert.equal(modeSel.value, 'guide');
+
+  // Client picker chips include Cursor, Claude Code, Windsurf, VS Code, Zed, Codex
+  const chips = [...b.doc.querySelectorAll('#cp-mcp-client-chips .cp-client-chip')];
+  assert.deepEqual(
+    chips.map((c) => c.getAttribute('data-mcp-client')),
+    ['cursor', 'claude-code', 'windsurf', 'vscode', 'zed', 'codex'],
+  );
+  assert.equal(chips[0].getAttribute('aria-selected'), 'true');
+
+  const snippetCode = b.doc.getElementById('cp-mcp-snippet-code');
+  const parsedCursor = JSON.parse(snippetCode.textContent);
+  assert.ok(parsedCursor.mcpServers['praisonai-computer']);
+  assert.deepEqual(
+    parsedCursor.mcpServers['praisonai-computer'].args,
+    ['mcp', 'serve', '--computer', '--mode', 'guide'],
+  );
+
+  // Switch client chip -> Zed (updates container key & config path hint)
+  const zedChip = b.doc.querySelector('[data-mcp-client="zed"]');
+  click(zedChip);
+  assert.equal(zedChip.getAttribute('aria-selected'), 'true');
+  assert.equal(chips[0].getAttribute('aria-selected'), 'false');
+  assert.match(b.doc.getElementById('cp-mcp-config-path').textContent, /zed\/settings\.json/);
+  const parsedZed = JSON.parse(snippetCode.textContent);
+  assert.ok(parsedZed.context_servers['praisonai-computer']);
+
+  // Switch mode -> assist -> fetches /computer/mcp-bridge?mode=assist and updates snippet
+  modeSel.value = 'assist';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  const assistCall = b.calls.find((c) => c.path === '/computer/mcp-bridge?mode=assist');
+  assert.ok(assistCall, 'switching bridge mode did not fetch /computer/mcp-bridge?mode=assist');
+  assert.equal(assistCall.headers.Authorization, 'Bearer computer-secret-token-99');
+  assert.match(snippetCode.textContent, /"assist"/);
+
+  // Copy MCP Config copies snippet via navigator.clipboard.writeText & confirms cleanly
+  click(b.doc.getElementById('cp-mcp-copy-btn'));
+  await settle();
+  assert.equal(b.copiedTexts.length, 1);
+  assert.equal(b.copiedTexts[0], snippetCode.textContent);
+  assert.match(b.doc.getElementById('cp-mcp-bridge-feedback').textContent, /Copied Zed MCP config \(assist mode\)/i);
+
+  // Zero secret tokens in DOM or copied snippet
+  const combined = card.textContent + '\n' + b.copiedTexts.join('\n');
+  assert.doesNotMatch(combined, /PRAISONAI_COMPUTER_TOKEN/);
+  assert.doesNotMatch(combined, /PRAISONAI_ENGINE_TOKEN/);
+  assert.doesNotMatch(combined, /computer-secret-token-99/);
+
+  // Verify Bridge -> green (.is-ok) on ready, amber (.is-warn) on setup needed
+  const verifyBtn = b.doc.getElementById('cp-mcp-verify-btn');
+  const statusPill = b.doc.getElementById('cp-mcp-bridge-status');
+
+  click(verifyBtn);
+  await settle();
+  const verifyCall = b.calls.find((c) => c.method === 'POST' && c.path === '/computer/mcp-bridge/verify');
+  assert.ok(verifyCall, 'Verify Bridge did not POST /computer/mcp-bridge/verify');
+  assert.equal(verifyCall.headers.Authorization, 'Bearer computer-secret-token-99');
+  assert.equal(statusPill.classList.contains('is-ok'), true);
+  assert.match(statusPill.textContent, /Bridge Ready · 7 Tools/);
+
+  click(verifyBtn);
+  await settle();
+  assert.equal(statusPill.classList.contains('is-warn'), true);
+  assert.equal(statusPill.classList.contains('is-ok'), false);
+  assert.match(statusPill.textContent, /Setup Needed/);
 });

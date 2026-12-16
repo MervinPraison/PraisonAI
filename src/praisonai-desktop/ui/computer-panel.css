@@ -609,6 +609,68 @@
   gap: 0.75rem;
 }
 
+/* 1-Click MCP Bridge card */
+.cp-chip-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.cp-client-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+  color: var(--soft);
+  padding-block: 0.28rem;
+  padding-inline: 0.72rem;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cp-client-chip:hover {
+  border-color: var(--soft);
+  color: var(--ink);
+}
+
+.cp-client-chip.is-selected {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--ground);
+}
+
+.cp-mcp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.9rem;
+  font-size: 0.73rem;
+  color: var(--soft);
+}
+
+.cp-mcp-meta-item {
+  overflow-wrap: anywhere;
+}
+
+.cp-code-pre {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 0.48rem;
+  border: 1px solid var(--rule);
+  background: var(--code);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 16rem;
+  user-select: text;
+}
+
 /* Replay Viewer & Storage Controls */
 .cp-storage-bar {
   display: flex;
@@ -815,6 +877,8 @@
   .cp-card,
   .cp-pill,
   .cp-btn,
+  .cp-client-chip,
+  .cp-code-pre,
   .cp-target-option,
   .cp-run-item,
   .cp-step-btn {

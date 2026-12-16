@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,10 +35,43 @@ use praisonai_desktop_core::reclaim::{
     remove_engine_token, write_engine_token,
 };
 use praisonai_desktop_core::supervisor::{self, Engine, RestartBudget, StartError};
+use praisonai_desktop_core::tray::{
+    self, ComputerTrayStatus, TrayAction,
+};
 use praisonai_desktop_core::venv_resolve::{spawn_env, venv_root_for_python, RealFs};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+
+/// Global emergency-stop hotkey (`Cmd+Shift+.` on macOS, `Ctrl+Shift+.` on Windows/Linux).
+const HOTKEY_EMERGENCY_STOP: &str = "CmdOrCtrl+Shift+.";
+/// Global Live Guide toggle hotkey (`Cmd+Shift+G` / `Ctrl+Shift+G` — avoids hijacking CJK `Ctrl+Space` IME switching).
+const HOTKEY_TOGGLE_GUIDE: &str = "CmdOrCtrl+Shift+G";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalHotkeyAction {
+    EmergencyStop,
+    ToggleGuide,
+}
+
+fn hotkey_action_for_event(
+    shortcut_id: u32,
+    state: ShortcutState,
+    emergency_id: Option<u32>,
+    guide_id: Option<u32>,
+) -> Option<GlobalHotkeyAction> {
+    if state != ShortcutState::Pressed {
+        return None;
+    }
+    if Some(shortcut_id) == emergency_id {
+        Some(GlobalHotkeyAction::EmergencyStop)
+    } else if Some(shortcut_id) == guide_id {
+        Some(GlobalHotkeyAction::ToggleGuide)
+    } else {
+        None
+    }
+}
 
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -93,6 +127,204 @@ struct AppState {
     watchdog_budget: Mutex<RestartBudget>,
 }
 
+/// Send a high-priority JSON-RPC notification to all authenticated IPC bridge peers.
+fn send_bridge_notification(state: &AppState, req: JsonRpcRequest) {
+    if let Some(handle) = state
+        .bridge_server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if let Err(e) = handle.send_notification(req) {
+            eprintln!("[praisonai] computer bridge notification failed: {e}");
+        }
+    }
+}
+
+/// Immediately tear down all `computer-*` overlays, broadcast an async `stop`
+/// notification over `BridgeServerHandle`, reset tray status to `Idle`, and
+/// notify the `main` window with `computer-emergency-stop`.
+fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> OverlayStatus {
+    let overlay_status = if let Some(state) = app.try_state::<AppState>() {
+        let st = overlay::close_overlay(app, &state.overlay)
+            .unwrap_or_else(|_| overlay::status(app, &state.overlay));
+        send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
+        st
+    } else {
+        OverlayStatus {
+            active: false,
+            canvas_open: false,
+            hud_open: false,
+            confirm_open: false,
+            confirm_pill_active: false,
+            canvas_count: 0,
+            generation_id: 0,
+        }
+    };
+
+    tray::set_computer_status(app, ComputerTrayStatus::Idle);
+    let _ = app.emit_to(
+        "main",
+        "computer-emergency-stop",
+        serde_json::json!({
+            "session_id": "global",
+            "reason": source,
+            "source": source,
+            "status": ComputerTrayStatus::Idle.as_str(),
+        }),
+    );
+    overlay_status
+}
+
+/// Toggle Live Guide overlay + IPC bridge notification + `main` window event.
+fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
+    let next = tray::current_computer_status().toggle_guide();
+    let starting = next != ComputerTrayStatus::Idle;
+
+    if let Some(state) = app.try_state::<AppState>() {
+        if starting {
+            if state.safe_mode {
+                eprintln!("[praisonai] live guide disabled in Safe Mode");
+                return;
+            }
+            if let Err(e) = overlay::open_overlay(app, &state.overlay) {
+                eprintln!("[praisonai] could not open overlay for live guide: {e}");
+            }
+        } else {
+            let _ = overlay::close_overlay(app, &state.overlay);
+        }
+
+        send_bridge_notification(
+            &state,
+            JsonRpcRequest::new(
+                None,
+                "computer.toggle_guide",
+                serde_json::json!({
+                    "action": if starting { "start" } else { "stop" },
+                    "active": starting,
+                    "source": source,
+                }),
+            ),
+        );
+    }
+
+    tray::set_computer_status(app, next);
+    let _ = app.emit_to(
+        "main",
+        "computer-toggle-guide",
+        serde_json::json!({
+            "action": if starting { "start" } else { "stop" },
+            "active": starting,
+            "source": source,
+            "status": next.as_str(),
+        }),
+    );
+}
+
+/// Toggle Computer Use pause/resume + IPC bridge notification + `main` window event.
+fn trigger_computer_toggle_pause(app: &tauri::AppHandle, source: &str) {
+    let next = tray::current_computer_status().toggle_pause();
+    let paused = next == ComputerTrayStatus::Paused;
+
+    if let Some(state) = app.try_state::<AppState>() {
+        if paused {
+            overlay::cancel_pending_confirm(app, &state.overlay, "paused");
+        }
+        send_bridge_notification(
+            &state,
+            JsonRpcRequest::new(
+                None,
+                "computer.toggle_pause",
+                serde_json::json!({
+                    "action": if paused { "pause" } else { "resume" },
+                    "paused": paused,
+                    "source": source,
+                }),
+            ),
+        );
+    }
+
+    tray::set_computer_status(app, next);
+    let _ = app.emit_to(
+        "main",
+        "computer-toggle-pause",
+        serde_json::json!({
+            "action": if paused { "pause" } else { "resume" },
+            "paused": paused,
+            "source": source,
+            "status": next.as_str(),
+        }),
+    );
+}
+
+/// Route Computer Use tray menu items through the exact same helpers as global hotkeys.
+fn handle_computer_tray_action(app: &tauri::AppHandle, action: TrayAction) {
+    match action {
+        TrayAction::ComputerToggleGuide => trigger_computer_toggle_guide(app, "tray"),
+        TrayAction::ComputerTogglePause => trigger_computer_toggle_pause(app, "tray"),
+        TrayAction::ComputerEmergencyStop => {
+            let _ = trigger_computer_emergency_stop(app, "tray");
+        }
+        TrayAction::Show | TrayAction::Settings | TrayAction::Quit => {}
+    }
+}
+
+/// Register the global shortcut plugin and bind Computer Use hotkeys non-fatally so
+/// Wayland, sandboxed, or headless environments never fail startup.
+fn register_computer_hotkeys(app: &tauri::AppHandle) {
+    let emergency_shortcut = match Shortcut::from_str(HOTKEY_EMERGENCY_STOP) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("[praisonai] invalid emergency stop shortcut {HOTKEY_EMERGENCY_STOP}: {e}");
+            None
+        }
+    };
+    let guide_shortcut = match Shortcut::from_str(HOTKEY_TOGGLE_GUIDE) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("[praisonai] invalid live guide shortcut {HOTKEY_TOGGLE_GUIDE}: {e}");
+            None
+        }
+    };
+
+    let emergency_id = emergency_shortcut.map(|s| s.id());
+    let guide_id = guide_shortcut.map(|s| s.id());
+
+    let plugin = tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(move |app, shortcut, event| {
+            match hotkey_action_for_event(shortcut.id(), event.state, emergency_id, guide_id) {
+                Some(GlobalHotkeyAction::EmergencyStop) => {
+                    let _ = trigger_computer_emergency_stop(app, "hotkey");
+                }
+                Some(GlobalHotkeyAction::ToggleGuide) => {
+                    trigger_computer_toggle_guide(app, "hotkey");
+                }
+                None => {}
+            }
+        })
+        .build();
+
+    if let Err(e) = app.plugin(plugin) {
+        eprintln!("[praisonai] global shortcuts unavailable, continuing without them: {e}");
+        return;
+    }
+
+    if let Some(shortcut) = emergency_shortcut {
+        if let Err(e) = app.global_shortcut().register(shortcut) {
+            eprintln!(
+                "[praisonai] could not register global shortcut {HOTKEY_EMERGENCY_STOP}: {e}"
+            );
+        }
+    }
+    if let Some(shortcut) = guide_shortcut {
+        if let Err(e) = app.global_shortcut().register(shortcut) {
+            eprintln!(
+                "[praisonai] could not register global shortcut {HOTKEY_TOGGLE_GUIDE}: {e}"
+            );
+        }
+    }
+}
+
 /// Build the ConfirmPill-scoped passive Escape callback that routes through the
 /// exact same `respond_confirm` denial path as clicking Deny.
 fn make_escape_cancel_callback(
@@ -143,11 +375,16 @@ impl BridgeHandler for DesktopBridgeHandler {
                     return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
                 }
                 match overlay::open_overlay(&self.app, &state.overlay) {
-                    Ok(st) => JsonRpcResponse::ok(
-                        req.id,
-                        serde_json::to_value(st)
-                            .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
-                    ),
+                    Ok(st) => {
+                        if tray::current_computer_status() == ComputerTrayStatus::Idle {
+                            tray::set_computer_status(&self.app, ComputerTrayStatus::Observing);
+                        }
+                        JsonRpcResponse::ok(
+                            req.id,
+                            serde_json::to_value(st)
+                                .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+                        )
+                    }
                     Err(e) => JsonRpcResponse::err(req.id, -32000, e),
                 }
             }
@@ -156,11 +393,14 @@ impl BridgeHandler for DesktopBridgeHandler {
                     return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
                 };
                 match overlay::close_overlay(&self.app, &state.overlay) {
-                    Ok(st) => JsonRpcResponse::ok(
-                        req.id,
-                        serde_json::to_value(st)
-                            .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
-                    ),
+                    Ok(st) => {
+                        tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
+                        JsonRpcResponse::ok(
+                            req.id,
+                            serde_json::to_value(st)
+                                .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+                        )
+                    }
                     Err(e) => JsonRpcResponse::err(req.id, -32000, e),
                 }
             }
@@ -327,6 +567,7 @@ impl BridgeHandler for DesktopBridgeHandler {
         if let Some(state) = self.app.try_state::<AppState>() {
             let _ = overlay::close_overlay(&self.app, &state.overlay);
         }
+        tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
         let _ = self.app.emit_to(
             "main",
             "computer-stop",
@@ -974,7 +1215,11 @@ fn computer_overlay_open(
     if state.safe_mode {
         return Err("Computer overlay is disabled in Safe Mode".into());
     }
-    overlay::open_overlay(&app, &state.overlay)
+    let st = overlay::open_overlay(&app, &state.overlay)?;
+    if tray::current_computer_status() == ComputerTrayStatus::Idle {
+        tray::set_computer_status(&app, ComputerTrayStatus::Observing);
+    }
+    Ok(st)
 }
 
 /// Close all computer-use overlay windows and clear atomic state flags.
@@ -987,7 +1232,26 @@ fn computer_overlay_close(
     if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
         return Err("computer_overlay_close is not permitted from this window".into());
     }
-    overlay::close_overlay(&app, &state.overlay)
+    let st = overlay::close_overlay(&app, &state.overlay)?;
+    tray::set_computer_status(&app, ComputerTrayStatus::Idle);
+    Ok(st)
+}
+
+/// Main-window-guarded emergency stop that tears down overlays, broadcasts `stop`
+/// over the IPC bridge, resets tray status, and emits `computer-emergency-stop`.
+#[tauri::command]
+fn computer_emergency_stop(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    reason: Option<String>,
+) -> Result<OverlayStatus, String> {
+    require_main_window(&window)?;
+    let src = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("command");
+    Ok(trigger_computer_emergency_stop(&app, src))
 }
 
 /// Report current overlay window and ConfirmPill status.
@@ -1537,6 +1801,7 @@ fn spawn_engine_watchdog(app: tauri::AppHandle) {
 
             // 1. Immediately tear down native overlays so the screen is never locked.
             let _ = overlay::close_overlay(&app, &state.overlay);
+            tray::set_computer_status(&app, ComputerTrayStatus::Idle);
             mark_launch_crash();
 
             // 2 & 3. Auto-restart up to 3 times within 5 minutes (1s -> 3s -> 5s).
@@ -1736,9 +2001,12 @@ fn main() {
 
             spawn_engine_watchdog(app.handle().clone());
 
-            if let Err(e) = praisonai_desktop_core::tray::build(app.handle()) {
+            if let Err(e) =
+                tray::build_with_computer_handler(app.handle(), handle_computer_tray_action)
+            {
                 eprintln!("tray unavailable, continuing without it: {e}");
             }
+            register_computer_hotkeys(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1790,6 +2058,7 @@ fn main() {
             computer_overlay_open,
             computer_overlay_close,
             computer_overlay_status,
+            computer_emergency_stop,
             computer_confirm_show,
             computer_confirm_pending,
             computer_confirm_respond,
@@ -1832,6 +2101,11 @@ fn main() {
             ) {
                 let _ = app.save_window_state(StateFlags::all());
                 mark_clean_exit();
+                if let Some(gs) =
+                    app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
+                {
+                    let _ = gs.unregister_all();
+                }
                 if let Some(state) = app.try_state::<AppState>() {
                     state.shutting_down.store(true, Ordering::SeqCst);
                     let _ = overlay::close_overlay(app, &state.overlay);
@@ -1865,4 +2139,63 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    use tauri_plugin_global_shortcut::{Code, Modifiers};
+
+    #[test]
+    fn computer_hotkeys_parse_cleanly_and_avoid_cjk_ime_ctrl_space() {
+        let stop = Shortcut::from_str(HOTKEY_EMERGENCY_STOP)
+            .expect("CmdOrCtrl+Shift+. must parse as a valid global shortcut");
+        let guide = Shortcut::from_str(HOTKEY_TOGGLE_GUIDE)
+            .expect("CmdOrCtrl+Shift+G must parse as a valid global shortcut");
+        let ctrl_space = Shortcut::from_str("Ctrl+Space").expect("Ctrl+Space parses");
+
+        assert_ne!(stop.id(), guide.id(), "hotkeys must have distinct IDs");
+        assert_ne!(
+            guide.id(),
+            ctrl_space.id(),
+            "guide toggle hotkey must not hijack Ctrl+Space CJK IME switching"
+        );
+
+        #[cfg(target_os = "macos")]
+        let expected_mods = Modifiers::SUPER | Modifiers::SHIFT;
+        #[cfg(not(target_os = "macos"))]
+        let expected_mods = Modifiers::CONTROL | Modifiers::SHIFT;
+
+        assert_eq!(stop, Shortcut::new(Some(expected_mods), Code::Period));
+        assert_eq!(guide, Shortcut::new(Some(expected_mods), Code::KeyG));
+    }
+
+    #[test]
+    fn hotkey_event_dispatch_fires_only_on_press() {
+        let stop = Shortcut::from_str(HOTKEY_EMERGENCY_STOP).unwrap();
+        let guide = Shortcut::from_str(HOTKEY_TOGGLE_GUIDE).unwrap();
+        let stop_id = Some(stop.id());
+        let guide_id = Some(guide.id());
+
+        assert_eq!(
+            hotkey_action_for_event(stop.id(), ShortcutState::Pressed, stop_id, guide_id),
+            Some(GlobalHotkeyAction::EmergencyStop)
+        );
+        assert_eq!(
+            hotkey_action_for_event(guide.id(), ShortcutState::Pressed, stop_id, guide_id),
+            Some(GlobalHotkeyAction::ToggleGuide)
+        );
+        assert_eq!(
+            hotkey_action_for_event(stop.id(), ShortcutState::Released, stop_id, guide_id),
+            None
+        );
+        assert_eq!(
+            hotkey_action_for_event(guide.id(), ShortcutState::Released, stop_id, guide_id),
+            None
+        );
+        assert_eq!(
+            hotkey_action_for_event(999_999, ShortcutState::Pressed, stop_id, guide_id),
+            None
+        );
+    }
 }
