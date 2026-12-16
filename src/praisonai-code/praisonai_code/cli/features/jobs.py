@@ -176,13 +176,28 @@ class JobsHandler:
         Returns:
             Job result response
         """
+        return self._get_and_print_result(job_id, output_json)
+
+    def _get_and_print_result(self, job_id: str, output_json: bool, attempts: int = 1) -> dict:
         client = self._get_client()
-        
+        import httpx
+
         try:
-            response = client.get(f"{self.api_url}/api/v1/runs/{job_id}/result")
-            response.raise_for_status()
+            for attempt in range(attempts):
+                try:
+                    response = client.get(f"{self.api_url}/api/v1/runs/{job_id}/result")
+                    response.raise_for_status()
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                    if attempt + 1 == attempts:
+                        raise
+                    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (
+                        408, 429, 500, 502, 503, 504,
+                    ):
+                        raise
+                    time.sleep(2 ** attempt)
             result = response.json()
-            
+
             if output_json:
                 print(json.dumps(result))
             else:
@@ -353,8 +368,10 @@ class JobsHandler:
                             continue
                         if output_json:
                             print(json.dumps(payload))
-                        elif name == "progress":
-                            self._print_progress(payload["step"], payload["percentage"])
+                        elif name == "progress" and isinstance(payload, dict):
+                            percentage = payload.get("percentage")
+                            if isinstance(percentage, (int, float)) and 0 <= percentage <= 100:
+                                self._print_progress(str(payload.get("step") or ""), percentage)
                         elif name == "result":
                             self._print_success("Job completed: succeeded")
                         elif name == "error":
@@ -616,7 +633,7 @@ def handle_run_command(args: List[str], verbose: bool = False):
                 job_id = result["job_id"]
                 succeeded = handler.stream(job_id, output_json=parsed.output_json)
                 if parsed.wait and succeeded:
-                    handler.result(job_id, output_json=parsed.output_json)
+                    handler._get_and_print_result(job_id, parsed.output_json, attempts=3)
         elif parsed.subcommand == "status":
             result = handler.status(parsed.job_id)
             if getattr(parsed, "output_json", False):
