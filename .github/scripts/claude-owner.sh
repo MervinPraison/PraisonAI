@@ -238,10 +238,10 @@ validate_grade() {
       echo "Claude did not return a valid SDK value grade" >&2
       # Show what came back so the cause (empty output, usage limit, preamble) is visible.
       printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1")" >&2
-      head -n 5 "$1" | cut -c1-200 >&2
-      # cat -A reveals a BOM, CR or trailing spaces that would fail the match.
-      printf 'First line, escaped: ' >&2
-      head -n 1 "$1" | cat -A | cut -c1-200 >&2
+      # The "| " prefix stops model output from being read as a workflow command.
+      head -n 5 "$1" | cut -c1-200 | sed 's/^/| /' >&2
+      # cat -A (GNU) reveals a BOM, CR or trailing spaces that would fail the match.
+      printf 'First line, escaped: %s\n' "$(head -n 1 "$1" | cat -A | cut -c1-200)" >&2
       return 1
     }
 }
