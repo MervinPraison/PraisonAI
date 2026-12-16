@@ -364,6 +364,9 @@ class CheckpointService:
             error_msg = stderr.decode().strip()
             raise RuntimeError(f"Git command failed: {' '.join(args)}\n{error_msg}")
         
+        if "-z" in args:
+            # Git writes unquoted path bytes. Preserve POSIX names losslessly.
+            return stdout.decode("utf-8", errors="surrogateescape")
         return stdout.decode().strip()
     
     def _get_sanitized_env(self) -> Dict[str, str]:

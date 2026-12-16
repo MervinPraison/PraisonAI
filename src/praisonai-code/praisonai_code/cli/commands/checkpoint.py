@@ -66,14 +66,19 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
     ambiguous) checkpoint reference is given. In JSON mode an ambiguous
     reference exits immediately with a single diagnostic on stderr.
     """
+    from inspect import signature
+
+    # Older SDKs accept only numeric limits. Newer SDKs support unbounded
+    # history, so diff and both restore commands resolve the same prefixes.
+    limit = 1 if ref in ("last", "latest") else None
     if json_output:
         service = await handler._get_json_service()
-        checkpoints = await service.list_checkpoints(
-            limit=1 if ref in ("last", "latest") else None, strict=True
-        )
+        checkpoints = await service.list_checkpoints(limit=limit, strict=True)
     else:
         service = await handler._get_service()
-        checkpoints = await service.list_checkpoints(limit=100)
+        if limit is None and "strict" not in signature(service.list_checkpoints).parameters:
+            limit = 100
+        checkpoints = await service.list_checkpoints(limit=limit)
     if not checkpoints:
         return None
 

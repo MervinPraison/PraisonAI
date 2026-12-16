@@ -1,4 +1,5 @@
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, create_autospec
 
@@ -156,6 +157,24 @@ def test_json_preserves_filenames_and_empty_file_status(tmp_path, monkeypatch):
     assert {f["path"]: f["status"] for f in files} == {"empty.txt": "deleted", "café.txt": "added"}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX byte filenames")
+def test_json_diff_preserves_non_utf8_path(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: str(tmp_path / "store"))
+    runner = CliRunner()
+    args = ["--workspace", str(workspace)]
+    (workspace / "base").touch()
+    assert runner.invoke(checkpoint.app, ["save", "base", *args]).exit_code == 0
+    raw = b"bad\xff.txt"
+    (workspace / os.fsdecode(raw)).touch()
+    result = runner.invoke(checkpoint.app, ["diff", "last", "--json", *args])
+    assert result.exit_code == 0, result.output
+    entry, = json.loads(result.stdout)["files"]
+    assert os.fsencode(entry["path"]) == raw
+    assert entry["status"] == "added"
+
+
 def test_diff_resolves_id_beyond_first_page(monkeypatch):
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -167,6 +186,11 @@ def test_diff_resolves_id_beyond_first_page(monkeypatch):
     result = CliRunner().invoke(checkpoint.app, ["diff", history[-1].id, "--json"])
     assert result.exit_code == 0, result.output
     assert service.diff.await_args.args == (history[-1].id, None)
+    restore = AsyncMock(return_value=True)
+    monkeypatch.setattr(CheckpointsHandler, "restore", restore)
+    result = CliRunner().invoke(checkpoint.app, ["restore", history[-1].id])
+    assert result.exit_code == 0, result.output
+    restore.assert_awaited_once_with(history[-1].id)
     ambiguous = CliRunner().invoke(checkpoint.app, ["diff", "00000000", "--json"])
     assert ambiguous.exit_code == 1
     assert not ambiguous.stdout
