@@ -106,6 +106,14 @@ import {
   type ManagedBackendLike,
   type ToolPlaceLike,
 } from './features/placement';
+import {
+  assertBudgetAllowsCall,
+  estimateMinCallCost,
+  recordLlmUsageAndEnforce,
+  resolveExecutionBudget,
+  type AgentExecutionBudgetSettings,
+  type AgentExecutionInput,
+} from './budget';
 
 /**
  * The default token sink for `start()` when no `onToken` is supplied.
@@ -279,6 +287,12 @@ export interface SimpleAgentConfig {
    * Extra tool calls beyond this cap in one turn are ignored.
    */
   maxToolCallsPerTurn?: number;
+  /**
+   * Execution budget (Python `ExecutionConfig.max_budget` / `on_budget_exceeded`).
+   * When `maxBudget` is set and `onBudgetExceeded` is `"stop"` (default), the
+   * agent refuses LLM calls whose projected spend would breach the USD ceiling.
+   */
+  execution?: AgentExecutionInput;
   /** Database adapter for persistence */
   db?: DbAdapter;
   /** Session ID for conversation persistence (auto-generated if not provided) */
@@ -862,6 +876,13 @@ export class Agent {
   private approvalManager?: ApprovalManager;
   private maxIterations: number;
   private maxToolCallsPerTurn: number;
+  /** Resolved from `execution` (Python ExecutionConfig max_budget). */
+  private _budgetSettings: AgentExecutionBudgetSettings = {
+    maxBudget: null,
+    onBudgetExceeded: 'stop',
+  };
+  /** Accumulated USD spend for this agent instance. */
+  private _totalCost = 0;
   /**
    * Terminal reason for the most recent run (mirrors Python's
    * `Agent.last_stop_reason`). `null` until the agent has run at least once.
@@ -1279,6 +1300,10 @@ export class Agent {
     for (const [name, value] of accepted) {
       if (value !== undefined && value !== false) notYetHonoured('Agent', name);
     }
+
+    // USD budget (Python ExecutionConfig.max_budget) — must be resolved before
+    // any turn so a tiny ceiling blocks before the first paid request.
+    this._budgetSettings = resolveExecutionBudget(config.execution);
 
     // Where does this run? Resolved before anything else is built so a
     // contradiction fails at the call site, with the parameter name the caller
@@ -2629,6 +2654,45 @@ export class Agent {
    * per-feature `llm`), routed the same way the constructor routes the agent's
    * model so a `claude-*` critique model does not get sent to OpenAI.
    */
+  /**
+   * Spend so far (USD). Python parity: cost accounting behind ``max_budget``.
+   */
+  get totalCost(): number {
+    return this._totalCost;
+  }
+
+  /** Configured USD ceiling, or ``null`` when budget is disabled. */
+  get maxBudget(): number | null {
+    return this._budgetSettings.maxBudget;
+  }
+
+  private assertBudgetForMessages(messages: unknown): void {
+    assertBudgetAllowsCall({
+      agentName: this.name,
+      model: this.llm,
+      messages,
+      maxTokens: this.defaultMaxTokens,
+      totalCost: this._totalCost,
+      settings: this._budgetSettings,
+    });
+  }
+
+  /**
+   * Charge a projected floor for a completed LLM call when provider usage is
+   * unavailable, then enforce post-call ``max_budget``.
+   */
+  private recordEstimatedCall(messages: unknown): void {
+    if (this._budgetSettings.maxBudget == null) return;
+    const costUsd = estimateMinCallCost(this.llm, messages, this.defaultMaxTokens);
+    this._totalCost = recordLlmUsageAndEnforce({
+      agentName: this.name,
+      totalCost: this._totalCost,
+      costUsd,
+      settings: this._budgetSettings,
+      warn: (message) => { void Logger.warn(message); },
+    });
+  }
+
   private async completeOnce(
     messages: Array<{ role: string; content: any; [key: string]: unknown }>,
     opts: { model?: string; schema?: Record<string, any>; temperature?: number; signal?: AbortSignal } = {},
@@ -2637,6 +2701,9 @@ export class Agent {
     const model = opts.model;
     const hasCustomEndpoint = this._baseURL !== undefined && this._baseURL !== '';
 
+    this.assertBudgetForMessages(messages);
+
+    let text = '';
     if (model === undefined || model === this.llm) {
       if (this._useAISDKBackend) {
         const backend = await this.getBackend();
@@ -2647,43 +2714,49 @@ export class Agent {
             temperature,
             signal: opts.signal,
           });
-          return typeof structured.object === 'string' ? structured.object : JSON.stringify(structured.object);
+          text = typeof structured.object === 'string' ? structured.object : JSON.stringify(structured.object);
+        } else {
+          const result = await backend.generateText({ messages: messages as any, temperature, signal: opts.signal });
+          text = result.text ?? '';
         }
-        const result = await backend.generateText({ messages: messages as any, temperature, signal: opts.signal });
-        return result.text ?? '';
+      } else {
+        const response = await this.llmService.generateChat(
+          messages as any, temperature, undefined, undefined,
+          opts.schema ? this.getResponseFormat(opts.schema) : undefined, opts.signal,
+        );
+        text = response.content ?? '';
       }
-      const response = await this.llmService.generateChat(
-        messages as any, temperature, undefined, undefined,
-        opts.schema ? this.getResponseFormat(opts.schema) : undefined, opts.signal,
-      );
-      return response.content ?? '';
+    } else {
+      const parsed = hasCustomEndpoint && !model.includes('/')
+        ? { providerId: 'openai', modelId: model }
+        : parseModelString(model);
+      if (parsed.providerId === 'openai') {
+        const service = new OpenAIService(parsed.modelId, {
+          apiKey: this._apiKey,
+          baseURL: this._baseURL,
+          fetch: this._fetch,
+        });
+        const response = await service.generateChat(
+          messages as any, temperature, undefined, undefined,
+          opts.schema ? this.getResponseFormat(opts.schema) : undefined, opts.signal,
+        );
+        text = response.content ?? '';
+      } else {
+        const { resolveBackend } = await import('../llm/backend-resolver');
+        const resolved = await resolveBackend(model, { attribution: { agentId: this.name } });
+        if (opts.schema) {
+          const structured = await resolved.provider.generateObject({
+            messages: messages as any, schema: opts.schema, temperature, signal: opts.signal,
+          });
+          text = typeof structured.object === 'string' ? structured.object : JSON.stringify(structured.object);
+        } else {
+          const result = await resolved.provider.generateText({ messages: messages as any, temperature, signal: opts.signal });
+          text = result.text ?? '';
+        }
+      }
     }
-
-    const parsed = hasCustomEndpoint && !model.includes('/')
-      ? { providerId: 'openai', modelId: model }
-      : parseModelString(model);
-    if (parsed.providerId === 'openai') {
-      const service = new OpenAIService(parsed.modelId, {
-        apiKey: this._apiKey,
-        baseURL: this._baseURL,
-        fetch: this._fetch,
-      });
-      const response = await service.generateChat(
-        messages as any, temperature, undefined, undefined,
-        opts.schema ? this.getResponseFormat(opts.schema) : undefined, opts.signal,
-      );
-      return response.content ?? '';
-    }
-    const { resolveBackend } = await import('../llm/backend-resolver');
-    const resolved = await resolveBackend(model, { attribution: { agentId: this.name } });
-    if (opts.schema) {
-      const structured = await resolved.provider.generateObject({
-        messages: messages as any, schema: opts.schema, temperature, signal: opts.signal,
-      });
-      return typeof structured.object === 'string' ? structured.object : JSON.stringify(structured.object);
-    }
-    const result = await resolved.provider.generateText({ messages: messages as any, temperature, signal: opts.signal });
-    return result.text ?? '';
+    this.recordEstimatedCall(messages);
+    return text;
   }
 
   /**
@@ -3120,6 +3193,10 @@ export class Agent {
       // Add current user prompt. `promptContent` is the plain prompt unless the
       // call carried attachments, in which case it is the multimodal array.
       messages.push({ role: 'user', content: turn.promptContent });
+
+      // Python ExecutionConfig.max_budget: refuse before the first paid request
+      // when projected spend would breach the ceiling.
+      this.assertBudgetForMessages(messages);
       
       let finalResponse = '';
       // Reset per run; set to a terminal value before returning/throwing so
@@ -3426,6 +3503,9 @@ export class Agent {
       if (this.lastStopReason === null) {
         this.lastStopReason = 'completed';
       }
+      // Post-call budget accounting (usage metadata is not always available on
+      // every backend; charge the same projected floor used by the pre-call guard).
+      this.recordEstimatedCall(messages);
       return finalResponse;
     } catch (error) {
       // Preserve a more specific reason (e.g. 'max_steps') if already set.
