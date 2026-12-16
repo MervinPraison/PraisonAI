@@ -200,13 +200,14 @@ def test_stricter_tool_policy_combines_both_limits():
     assert _stricter_tool_policy(None, None) is None
 
 
-def test_stricter_tool_policy_keeps_a_custom_live_filter():
+def test_stricter_tool_policy_chains_a_custom_live_filter():
     from praisonaiagents.gateway.protocols import ToolPolicy
     from praisonai_bot.bots._session import _stricter_tool_policy
 
-    class CustomFilter:
+    class DropWebSearch:
         def filter_tools(self, tools):
-            return []
+            return [t for t in tools if t.__name__ != "web_search"]
 
-    live = CustomFilter()
-    assert _stricter_tool_policy(ToolPolicy(deny_tools={"x"}), live) is live
+    combined = _stricter_tool_policy(ToolPolicy(deny_tools={"run_shell"}), DropWebSearch())
+    tools = [_named("run_shell"), _named("web_search"), _named("read_file")]
+    assert [t.__name__ for t in combined.filter_tools(tools)] == ["read_file"]

@@ -2945,12 +2945,22 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
     )
 
 
+class _ChainedToolFilter:
+    """Apply two ``filter_tools`` policies in turn, so a tool must pass both."""
+
+    def __init__(self, first: Any, second: Any) -> None:
+        self._first, self._second = first, second
+
+    def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
+        return self._second.filter_tools(self._first.filter_tools(tools))
+
+
 def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optional[Any]:
     """Combine two tool policies so a tool must pass both (``None`` = no limit)."""
     if frozen is None or live is None:
         return live if frozen is None else frozen
     if not all(hasattr(live, a) for a in ("allow_tools", "deny_tools", "deny_substrings")):
-        return live  # a custom live filter cannot be merged; the live route applies
+        return _ChainedToolFilter(frozen, live)  # a custom live filter: apply both
     allow = (
         live.allow_tools if frozen.allow_tools is None
         else frozen.allow_tools if live.allow_tools is None
