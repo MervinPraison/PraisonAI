@@ -295,10 +295,7 @@ def _format_action_instruction(
         if delta_x is not None or delta_y is not None:
             dx = int(delta_x or 0)
             dy = int(delta_y or 0)
-            if abs(dy) >= abs(dx) and dy != 0:
-                return f"scroll {'down' if dy > 0 else 'up'} {abs(dy)}"
-            if dx != 0:
-                return f"scroll {'right' if dx > 0 else 'left'} {abs(dx)}"
+            return f"scroll {dx} {dy}"
         if x is not None and y is not None:
             return f"scroll {int(x)} {int(y)}"
         if text:

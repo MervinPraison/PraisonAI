@@ -1642,6 +1642,18 @@
         .map((s) => s.trim())
         .filter(Boolean);
       const nextState = action === 'stop' ? 'idle' : (action === 'pause' ? 'paused' : 'running');
+      if (
+        (action === 'start' || action === 'resume')
+        && window.__TAURI__
+        && window.__TAURI__.core
+        && typeof window.__TAURI__.core.invoke === 'function'
+      ) {
+        try {
+          await window.__TAURI__.core.invoke('computer_resume');
+        } catch (_) {
+          // Non-fatal in non-Tauri test environments; engine POST remains authoritative.
+        }
+      }
       const payload = {
         action,
         state: nextState,
