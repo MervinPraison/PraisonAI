@@ -16,6 +16,7 @@ import contextvars
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from uuid import uuid4
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
@@ -39,6 +40,7 @@ class _PlannedTurn:
 # full result: the sync path's order. A mutable holder, so it survives the
 # context copies of the tool-middleware worker thread.
 _model_facing_holder = contextvars.ContextVar("praisonai_model_facing", default=None)
+_tool_retry_key = contextvars.ContextVar("praisonai_async_tool_retry_key", default=None)
 
 
 def _swap_in_model_facing(result, holder):
@@ -1718,9 +1720,12 @@ Write the complete compiled report:"""
         """
         holder = {}
         token = _model_facing_holder.set(holder)
+        # Middleware can call its downstream handler more than once per dispatch.
+        key_token = _tool_retry_key.set(uuid4().hex)
         try:
             result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
         finally:
+            _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
         return _swap_in_model_facing(result, holder)
 
@@ -2134,6 +2139,7 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from .tool_execution import (
             _CALLER_ERROR_TYPES, _class_tool_arguments, _class_tool_method, _raised_retry_verdict,
+            _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2343,22 +2349,9 @@ Write the complete compiled report:"""
                     call_target = func.run
                 else:
                     call_target = func
-                try:
-                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
-
-                    durable_key = get_durable_idempotency_key()
-                except ImportError:
-                    durable_key = None
                 call_arguments = _class_tool_arguments(call_target, arguments) if method_name else arguments
                 if hasattr(self, "_cast_arguments"):  # sync-path parity
                     call_arguments = self._cast_arguments(call_target, call_arguments)
-                if durable_key:
-                    sig_target = (
-                        func._signature_target() if isinstance(func, BaseTool) else call_target
-                    )
-                    if _accepts_idempotency_key(sig_target):
-                        call_arguments = dict(call_arguments)
-                        call_arguments["idempotency_key"] = durable_key
 
                 # Establish the injection context (Injected[T] params, including
                 # the cooperative cancel_event) around dispatch so the async path
@@ -2370,9 +2363,11 @@ Write the complete compiled report:"""
                 _inject_state = None
                 if hasattr(self, "_build_agent_state"):
                     try:
-                        _inject_state = self._build_agent_state()
+                        _inject_state = self._build_agent_state(_tool_retry_key.get())
                     except Exception:
                         _inject_state = None
+                sig_target = func._signature_target() if isinstance(func, BaseTool) else call_target
+                call_arguments = _with_tool_idempotency_key(sig_target, call_arguments, _inject_state)
                 if not isinstance(func, BaseTool):
                     from ..tools.injected import inject_into_plain_callable
                     call_arguments = inject_into_plain_callable(call_target, call_arguments, _inject_state)

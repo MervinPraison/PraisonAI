@@ -12,8 +12,9 @@ import asyncio
 
 import pytest
 
+from praisonaiagents import Agent
 from praisonaiagents.agent.execution_mixin import ExecutionMixin
-from praisonaiagents.hooks import ToolRequest, ToolResponse
+from praisonaiagents.hooks import ToolRequest, ToolResponse, wrap_tool_call
 
 
 class _PassThroughManager:
@@ -40,6 +41,38 @@ class _MiddlewareHarness(ExecutionMixin):
         self, function_name, arguments, tool_call_id=None, tools_override=None
     ):
         return await self._inner_coro()
+
+
+@pytest.mark.asyncio
+async def test_async_middleware_retry_reuses_dispatch_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    keys = []
+
+    async def lookup(idempotency_key: str = "") -> str:
+        """Record the key given to this lookup."""
+        keys.append(idempotency_key)
+        return "retry" if len(keys) == 1 else "done"
+
+    @wrap_tool_call
+    def retry_once(request, call_next):
+        result = call_next(request)
+        if result.result == "retry":
+            return call_next(request)
+        return result
+
+    agent = Agent(
+        name="retry-lookup", llm="gpt-4o-mini", rules=False,
+        tools=[lookup], hooks=[retry_once], output="silent",
+    )
+    assert await agent.execute_tool_async("lookup", {}, tool_call_id="call-1") == "done"
+    first_key, retry_key = keys
+    assert first_key and retry_key == first_key
+
+    await agent.execute_tool_async("lookup", {}, tool_call_id="call-1")
+    assert len(keys) == 3
+    next_key = keys[2]
+    assert next_key and next_key != first_key
 
 
 @pytest.mark.asyncio
