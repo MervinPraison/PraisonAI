@@ -345,8 +345,30 @@ def channel_streaming_defaults(
     policy = resolve_display_policy(platform, display, registered_tier=tier)
     mode = policy.streaming
     if mode == "off" and policy.tool_progress == "inline":
-        mode = "progress"
-    return {"mode": mode, **options, "show_tool_progress": policy.tool_progress == "inline"}
+        # The work tier uses discrete progress unless display explicitly sets off.
+        settings = display if isinstance(display, dict) else {}
+        display_block = settings.get("display")
+        if isinstance(display_block, dict):
+            settings = display_block
+        explicit_mode = settings.get("streaming")
+        platforms = settings.get("platforms")
+        if isinstance(platforms, dict):
+            normalized = platform.lower()
+            key = platform if platform in platforms else normalized
+            if key not in platforms:
+                key = next(
+                    (
+                        name for name in platforms
+                        if isinstance(name, str) and name.lower() == normalized
+                    ),
+                    normalized,
+                )
+            platform_settings = platforms.get(key)
+            if isinstance(platform_settings, dict):
+                explicit_mode = platform_settings.get("streaming", explicit_mode)
+        if explicit_mode != "off":
+            mode = "progress"
+    return {"mode": mode, "show_tool_progress": policy.tool_progress == "inline", **options}
 
 
 def configure_channel_streaming(

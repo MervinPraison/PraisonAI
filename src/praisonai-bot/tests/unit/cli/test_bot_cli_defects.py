@@ -665,6 +665,37 @@ def test_plugin_bot_start_preserves_streaming_overrides(clean_env, tmp_path, opt
             assert config.min_interval == options["min_interval"]
 
 
+def test_constructor_only_plugin_keeps_capabilities_streaming_config(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.bots._streaming import StreamingConfig
+    from praisonai_bot.cli.features import bots_cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    legacy_streaming = StreamingConfig.from_dict({"mode": "progress"})
+    adapters = []
+
+    class Adapter:
+        def __init__(self, token, **options):
+            self.options = options
+
+    monkeypatch.setattr(_registry, "list_platforms", lambda: ["local-fixture"])
+    monkeypatch.setattr(_registry, "resolve_adapter", lambda platform: Adapter)
+    monkeypatch.setattr(_registry, "get_platform_descriptor", lambda platform: None)
+    monkeypatch.setattr(bots_cli.BotHandler, "_load_dotenv", lambda self: None)
+    monkeypatch.setattr(bots_cli.BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+
+    caps = bots_cli.BotCapabilities(streaming_config=legacy_streaming)
+    channel = SimpleNamespace(streaming=SimpleNamespace(mode="progress"))
+    bots_cli.BotHandler().start_generic(
+        "local-fixture", token="test-token", capabilities=caps, channel=channel,
+    )
+    assert adapters[0].options.get("streaming") is legacy_streaming
+
+
 class TestSecurityBannerMatchesPolicy:
     """The startup security banner must match the resolved unknown_user_policy.
 

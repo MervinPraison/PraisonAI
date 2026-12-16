@@ -511,6 +511,26 @@ class BotHandler:
                 if callable(getattr(adapter, "configure_streaming", None)):
                     # Pass only supplied fields so an omitted mode still inherits its tier.
                     kwargs["streaming"] = streaming.model_dump(exclude_unset=True)
+                elif capabilities and capabilities.streaming_config is not None:
+                    import inspect
+
+                    # Constructor-only adapters used to receive the resolved object.
+                    try:
+                        parameters = inspect.signature(adapter).parameters
+                    except (TypeError, ValueError):
+                        kwargs["streaming"] = capabilities.streaming_config
+                    else:
+                        accepts_streaming = any(
+                            param.kind is inspect.Parameter.VAR_KEYWORD or (
+                                param.name == "streaming" and param.kind in (
+                                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                    inspect.Parameter.KEYWORD_ONLY,
+                                )
+                            )
+                            for param in parameters.values()
+                        )
+                        if accepts_streaming:
+                            kwargs["streaming"] = capabilities.streaming_config
             bot = Bot(platform, agent=agent, token=token or None, **kwargs)
         except Exception as e:
             _fail(f"Error: Could not build the '{platform}' channel. {e}")

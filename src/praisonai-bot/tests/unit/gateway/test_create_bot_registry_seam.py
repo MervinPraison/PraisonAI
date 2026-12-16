@@ -144,6 +144,44 @@ def test_gateway_applies_display_overrides_to_a_registered_channel(display, stre
     assert adapter.streaming_config.mode.value == expected
 
 
+@pytest.mark.parametrize("display", [
+    {"streaming": "off"},
+    {"streaming": "progress", "platforms": {"DISPLAY_TEST": {"streaming": "off"}}},
+    {"display": {"streaming": "off"}},
+    {"platforms": {
+        "DISPLAY_TEST": {"streaming": "progress"},
+        "display_test": {"streaming": "off"},
+    }},
+])
+def test_work_tier_keeps_explicit_streaming_off(display):
+    from types import SimpleNamespace
+    from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+    register_platform(
+        "display_test", _StreamingChannelBot,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="work"),
+    )
+
+    config = channel_streaming_defaults("display_test", None, display=display)
+    assert config["mode"] == "off"
+
+
+def test_channel_streaming_visibility_overrides_display_default():
+    from types import SimpleNamespace
+    from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+    register_platform(
+        "display_test", _StreamingChannelBot,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="work"),
+    )
+
+    config = channel_streaming_defaults(
+        "display_test", {"mode": "progress", "show_tool_progress": False},
+        display={"tool_progress": "inline"},
+    )
+    assert config["show_tool_progress"] is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("progress_style", ["line", "feed"])
 @pytest.mark.parametrize("tool_progress", ["off", "inline"])
