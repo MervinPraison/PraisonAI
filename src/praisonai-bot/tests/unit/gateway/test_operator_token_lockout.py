@@ -131,3 +131,32 @@ def test_redis_operator_check_uses_a_worker(monkeypatch, tmp_path, endpoint):
         assert threads and event_loop_thread not in threads
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("header", ["X-Real-IP", "Via", "X-Forwarded-Host", "X-Forwarded-For"])
+def test_loopback_peer_behind_a_local_proxy_is_locked_out(monkeypatch, tmp_path, header):
+    async def scenario():
+        app = await build_app(monkeypatch, tmp_path)
+        proxied = {header: "203.0.113.7"}
+        async with _client(app, ("127.0.0.1", 40000)) as client:
+            for _ in range(11):
+                bad = await client.get(
+                    "/info", headers={"Authorization": "Bearer wrong", **proxied}
+                )
+                assert bad.status_code == 403
+            locked = await client.get(
+                "/info", headers={"Authorization": f"Bearer {TOKEN}", **proxied}
+            )
+            assert locked.status_code == 429
+
+    asyncio.run(scenario())
+
+
+def test_non_ascii_token_is_rejected_not_crashing(monkeypatch, tmp_path):
+    async def scenario():
+        app = await build_app(monkeypatch, tmp_path)
+        async with _client(app, REMOTE) as client:
+            resp = await client.get("/info", params={"token": "tökén"})
+            assert resp.status_code == 403
+
+    asyncio.run(scenario())

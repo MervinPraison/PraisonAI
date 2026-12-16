@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
+from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
     GatewayConfig,
     SessionConfig,
@@ -426,8 +427,7 @@ def _should_bypass_loopback_auth(
     if not is_loopback(client_host or ""):
         return False
     # Reject if proxy headers are present (indicates request went through proxy)
-    proxy_headers = ["x-forwarded-for", "via", "x-real-ip", "x-forwarded-host"]
-    if any(header in request_headers for header in proxy_headers):
+    if _has_forwarding_headers(request_headers):
         return False
     # A browser page on another site (foreign Origin) or a DNS-rebound name
     # (foreign Host) reaches 127.0.0.1 from a loopback peer too; only requests
@@ -435,6 +435,16 @@ def _should_bypass_loopback_auth(
     from praisonaiagents.agent.origin_guard import is_loopback_request
 
     return is_loopback_request(request_headers, check_host="host" in request_headers)
+
+
+# Headers a local reverse proxy adds when relaying a remote client. A
+# loopback peer carrying any of them is not a direct local connection.
+_FORWARDING_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "via", "x-forwarded-host")
+
+
+def _has_forwarding_headers(headers: Any) -> bool:
+    """Return True when ``headers`` show the request came through a proxy."""
+    return any(h in headers for h in _FORWARDING_HEADERS)
 
 
 class _ClientConn:
@@ -1843,11 +1853,9 @@ class WebSocketGateway:
             out and the token was not compared. Only failures are counted. A
             direct loopback peer (no forwarding headers) is never gated.
             """
-            direct_local = is_loopback(peer_ip or "") and not (
-                "x-forwarded-for" in headers or "forwarded" in headers
-            )
+            direct_local = is_loopback(peer_ip or "") and not _has_forwarding_headers(headers)
             if direct_local:
-                return secrets.compare_digest(token, self.config.auth_token), 0.0
+                return token_matches(token, self.config.auth_token), 0.0
             key = _client_subject(peer_ip, headers)
             if _operator_auth_workers is not None:
                 return await to_thread.run_sync(
@@ -1859,7 +1867,7 @@ class WebSocketGateway:
             retry = _operator_auth_rate.time_until_allowed("operator_token", key)
             if retry > 0:
                 return False, retry
-            if secrets.compare_digest(token, self.config.auth_token):
+            if token_matches(token, self.config.auth_token):
                 return True, 0.0
             _operator_auth_rate.allow("operator_token", key)  # record failure
             return False, 0.0
@@ -2172,8 +2180,8 @@ class WebSocketGateway:
             # Only a *direct* local connection is exempt: a loopback peer that
             # carries forwarding headers is a local proxy relaying remote
             # clients (uvicorn proxy_headers is off, #6428).
-            _direct_local = is_loopback(peer_ip) and not (
-                "x-forwarded-for" in websocket.headers or "forwarded" in websocket.headers
+            _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
+                websocket.headers
             )
             if not _direct_local and not is_loopback(self._host):
                 if not _ws_upgrade_rate.allow("ws_upgrade", client_ip):
