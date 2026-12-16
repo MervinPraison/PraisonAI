@@ -665,6 +665,19 @@ class SQLiteKanbanStore:
             )
         return updated_task
 
+    _UNFINISHED_PARENTS = """
+        SELECT t.id, t.title, t.status
+        FROM task_links tl
+        JOIN tasks t ON t.id = tl.parent_id
+        WHERE tl.child_id = ? AND t.status NOT IN ('done', 'archived')
+    """
+
+    def get_unfinished_dependencies(self, task_id: str) -> List[Dict[str, str]]:
+        """Return direct parent tasks that have not reached a terminal state."""
+        with self._get_connection() as conn:
+            rows = conn.execute(self._UNFINISHED_PARENTS + " ORDER BY t.id", (task_id,))
+            return [dict(row) for row in rows]
+
     def recompute_ready(self) -> List[str]:
         """Promote dependent tasks to 'ready' once all parents are terminal.
 
@@ -698,27 +711,29 @@ class SQLiteKanbanStore:
             candidates = [(row['id'], row['status']) for row in cursor.fetchall()]
 
             for task_id, _old_status in candidates:
-                parent_check = conn.execute("""
-                    SELECT COUNT(*) as incomplete_parents
-                    FROM task_links tl
-                    JOIN tasks t ON t.id = tl.parent_id
-                    WHERE tl.child_id = ? AND t.status NOT IN ('done', 'archived')
-                """, (task_id,))
+                # Consume the entire result so a blocked task cannot pin the
+                # read snapshot for the next candidate. Avoid taking a write
+                # lock when every candidate is still blocked.
+                parent_check = conn.execute(
+                    f"SELECT EXISTS ({self._UNFINISHED_PARENTS})", (task_id,)
+                )
 
-                if parent_check.fetchone()['incomplete_parents'] == 0:
-                    # Guard against a concurrent transition: only promote if the
-                    # task is *still* waiting. This prevents overwriting a newer
-                    # status (e.g. archived/moved) set since the candidate scan.
+                if not parent_check.fetchone()[0]:
+                    # Recheck both status and dependencies in the write itself.
                     from datetime import timezone
                     cursor_update = conn.execute(
-                        """
+                        f"""
                         UPDATE tasks
                         SET status = ?, updated_at = ?, version = version + 1
                         WHERE id = ? AND status IN ('todo', 'blocked')
+                          AND EXISTS (SELECT 1 FROM task_links WHERE child_id = ?)
+                          AND NOT EXISTS ({self._UNFINISHED_PARENTS})
                         """,
                         (
                             TaskStatus.READY.value,
                             datetime.now(timezone.utc).isoformat(),
+                            task_id,
+                            task_id,
                             task_id,
                         ),
                     )
