@@ -241,6 +241,55 @@ struct AppState {
     restarting: AtomicBool,
     /// Sliding-window restart budget (3 attempts / 5 min, 1s -> 3s -> 5s).
     watchdog_budget: Mutex<RestartBudget>,
+    /// Set by Emergency Stop to reject native input dispatch until an explicit restart.
+    emergency_stopped: AtomicBool,
+    /// Tracks display-layout fingerprint + monotonic frame fence generation (>= 1).
+    layout_fence: Mutex<(Option<String>, u64)>,
+}
+
+fn display_layout_fingerprint(displays: &[DisplayInfo]) -> String {
+    let mut parts: Vec<String> = displays
+        .iter()
+        .map(|d| {
+            format!(
+                "{}:{:.1},{:.1}:{}x{}@{:.2}:{}",
+                d.id,
+                d.origin_x,
+                d.origin_y,
+                d.pixel_width,
+                d.pixel_height,
+                d.scale_factor,
+                d.is_primary as u8
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("|")
+}
+
+fn advance_layout_fence(tracker: &Mutex<(Option<String>, u64)>, displays: &[DisplayInfo]) -> u64 {
+    let fp = display_layout_fingerprint(displays);
+    let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.0.as_deref() {
+        None => {
+            guard.0 = Some(fp);
+            if guard.1 < 1 {
+                guard.1 = 1;
+            }
+            guard.1
+        }
+        Some(prev) if prev == fp => {
+            if guard.1 < 1 {
+                guard.1 = 1;
+            }
+            guard.1
+        }
+        Some(_) => {
+            guard.0 = Some(fp);
+            guard.1 = guard.1.saturating_add(1).max(1);
+            guard.1
+        }
+    }
 }
 
 /// Send a high-priority JSON-RPC notification to all authenticated IPC bridge peers.
@@ -261,10 +310,34 @@ fn send_bridge_notification(state: &AppState, req: JsonRpcRequest) {
 /// notification over `BridgeServerHandle`, reset tray status to `Idle`, and
 /// notify the `main` window with `computer-emergency-stop`.
 fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> OverlayStatus {
+    let mut engine_stop_target: Option<(u16, String)> = None;
     let overlay_status = if let Some(state) = app.try_state::<AppState>() {
+        // Gate native input dispatch immediately until an explicit restart clears it.
+        state.emergency_stopped.store(true, Ordering::SeqCst);
+        let _ = release_all_modifiers_native();
         let st = overlay::close_overlay(app, &state.overlay)
             .unwrap_or_else(|_| overlay::status(app, &state.overlay));
         send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
+        let port = state
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| e.port)
+            .or_else(|| {
+                *state
+                    .adopted_port
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+        if let Some(p) = port {
+            let tok = state
+                .engine_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            engine_stop_target = Some((p, tok));
+        }
         st
     } else {
         OverlayStatus {
@@ -277,6 +350,18 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> Over
             generation_id: 0,
         }
     };
+
+    if let Some((port, token)) = engine_stop_target {
+        let reason = source.to_string();
+        std::thread::spawn(move || {
+            let body = serde_json::json!({
+                "action": "stop",
+                "state": "stopped",
+                "reason": reason,
+            });
+            let _ = post_engine_json(port, "/computer/session", &token, &body, Duration::from_secs(2));
+        });
+    }
 
     tray::set_computer_status(app, ComputerTrayStatus::Idle);
     let _ = app.emit_to(
@@ -880,6 +965,12 @@ trait BridgeRpcBackend {
         &self,
         params: &serde_json::Value,
     ) -> Result<(OverlayStatus, HudTrustState), (i32, String)>;
+    fn is_emergency_stopped(&self) -> bool {
+        false
+    }
+    fn current_generation_for_displays(&self, _displays: &[DisplayInfo]) -> u64 {
+        1
+    }
 }
 
 /// Dispatch Computer Use driver & HUD-state bridge RPCs against `backend`.
@@ -900,6 +991,22 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             Err(e) => JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string()),
         },
         "capture_frame" => {
+            // Fail closed when caller restricts capture to a specific app_scope:
+            // full-display capture cannot guarantee excluding unrelated windows.
+            let has_app_scope = match req.params.get("app_scope") {
+                Some(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                _ => false,
+            };
+            if has_app_scope {
+                return JsonRpcResponse::err(
+                    req.id,
+                    -32004,
+                    "app_scope capture cannot be enforced by full-display native capture; clear app_scope or use window-scoped capture",
+                );
+            }
             let display_id = req
                 .params
                 .get("display_id")
@@ -925,6 +1032,7 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 }
             };
             let displays = backend.list_displays().unwrap_or_default();
+            let generation_id = backend.current_generation_for_displays(&displays).max(1);
             let geom_json = displays
                 .iter()
                 .find(|d| d.id == frame.display_id || d.numeric_id.to_string() == frame.display_id)
@@ -958,7 +1066,7 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     "mime_type": "image/jpeg",
                     "width": scaled.width,
                     "height": scaled.height,
-                    "generation_id": 0,
+                    "generation_id": generation_id,
                     "capture_ntp_ms": frame.timestamp_ms,
                     "display_id": frame.display_id,
                 }),
@@ -975,10 +1083,6 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             }),
         ),
         "execute_action" => {
-            let action = match parse_execute_action(&req.params) {
-                Ok(a) => a,
-                Err(e) => return JsonRpcResponse::err(req.id, -32602, e),
-            };
             let action_id = req
                 .params
                 .get("action_id")
@@ -986,6 +1090,25 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if backend.is_emergency_stopped() {
+                let _ = backend.release_all_modifiers();
+                return JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({
+                        "success": false,
+                        "action_id": action_id,
+                        "message": "Emergency Stop active — input blocked until explicit restart",
+                        "delivered_via": "native_driver",
+                        "stale_fence": false,
+                        "blocked_reason": "emergency_stop",
+                        "metadata": {},
+                    }),
+                );
+            }
+            let action = match parse_execute_action(&req.params) {
+                Ok(a) => a,
+                Err(e) => return JsonRpcResponse::err(req.id, -32602, e),
+            };
             let target_pid = req
                 .params
                 .get("target_pid")
@@ -1185,8 +1308,26 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
             return Err((-32000, "app state unavailable".into()));
         };
         let hud = overlay::emit_hud_state(&self.app, &state.overlay, params);
+        if matches!(hud.state.as_str(), "running" | "drive" | "guide" | "assist") {
+            state.emergency_stopped.store(false, Ordering::SeqCst);
+        } else if hud.state == "stopped" {
+            state.emergency_stopped.store(true, Ordering::SeqCst);
+        }
         tray::set_computer_status(&self.app, tray_status_for_hud_state(&hud.state));
         Ok((overlay::status(&self.app, &state.overlay), hud))
+    }
+
+    fn is_emergency_stopped(&self) -> bool {
+        self.app
+            .try_state::<AppState>()
+            .is_some_and(|s| s.emergency_stopped.load(Ordering::SeqCst))
+    }
+
+    fn current_generation_for_displays(&self, displays: &[DisplayInfo]) -> u64 {
+        self.app
+            .try_state::<AppState>()
+            .map(|s| advance_layout_fence(&s.layout_fence, displays))
+            .unwrap_or(1)
     }
 }
 
@@ -1214,6 +1355,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                 if state.safe_mode {
                     return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
                 }
+                state.emergency_stopped.store(false, Ordering::SeqCst);
                 match overlay::open_overlay(&self.app, &state.overlay) {
                     Ok(st) => {
                         if tray::current_computer_status() == ComputerTrayStatus::Idle {
@@ -2311,6 +2453,8 @@ async fn hud_set_session_paused(
     if let Some(state) = app.try_state::<AppState>() {
         if paused {
             overlay::cancel_pending_confirm(&app, &state.overlay, "paused");
+        } else {
+            state.emergency_stopped.store(false, Ordering::SeqCst);
         }
         let target_hud_state = if paused {
             "paused".to_string()
@@ -3176,6 +3320,8 @@ fn main() {
                 shutting_down: AtomicBool::new(false),
                 restarting: AtomicBool::new(false),
                 watchdog_budget: Mutex::new(RestartBudget::default()),
+                emergency_stopped: AtomicBool::new(false),
+                layout_fence: Mutex::new((None, 1)),
             });
 
             spawn_engine_watchdog(app.handle().clone());
@@ -3787,6 +3933,73 @@ mod hotkey_tests {
         let err = unknown.error.expect("unknown method must return RPC error");
         assert_eq!(err.code, -32601);
         assert!(err.message.contains("does_not_exist"));
+
+        // 9. capture_frame rejects non-empty app_scope fail-closed and returns generation_id >= 1.
+        let scoped = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(16)),
+                "capture_frame",
+                serde_json::json!({ "app_scope": ["Safari"] }),
+            ),
+        );
+        assert!(scoped.result.is_none());
+        assert_eq!(scoped.error.as_ref().unwrap().code, -32004);
+
+        let fresh_backend = MockBridgeBackend::sample();
+        let fresh = dispatch_bridge_rpc(
+            &fresh_backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(17)),
+                "capture_frame",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert!(fresh["generation_id"].as_u64().unwrap() >= 1);
+
+        // 10. Layout fence starts at 1, stays stable on identical layout, and bumps on change.
+        let tracker = Mutex::new((None, 1));
+        let d1 = backend.list_displays().unwrap();
+        assert_eq!(advance_layout_fence(&tracker, &d1), 1);
+        assert_eq!(advance_layout_fence(&tracker, &d1), 1);
+        let mut d2 = d1.clone();
+        d2[0].pixel_width = 1920;
+        assert_eq!(advance_layout_fence(&tracker, &d2), 2);
+
+        // 11. Emergency Stop blocks execute_action fail-closed.
+        struct StoppedBackend;
+        impl BridgeRpcBackend for StoppedBackend {
+            fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> { Ok(vec![]) }
+            fn capture_display(&self, _: Option<&str>) -> Result<CapturedFrame, CaptureError> {
+                Err(CaptureError::PermissionDenied)
+            }
+            fn dispatch_input(&self, _: &InputAction, _: &[DisplayInfo], _: Option<u32>) -> Result<(), DriverError> {
+                panic!("dispatch_input must not run while emergency_stopped")
+            }
+            fn release_all_modifiers(&self) -> Result<(), DriverError> { Ok(()) }
+            fn is_secure_input_active(&self) -> bool { false }
+            fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+                Err((-32000, "unused".into()))
+            }
+            fn overlay_status_update(&self, _: &serde_json::Value) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+                Err((-32000, "unused".into()))
+            }
+            fn is_emergency_stopped(&self) -> bool { true }
+        }
+        let blocked = dispatch_bridge_rpc(
+            &StoppedBackend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(18)),
+                "execute_action",
+                serde_json::json!({ "verb": "click", "point": { "x": 500.0, "y": 500.0 } }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(blocked["success"], false);
+        assert_eq!(blocked["blocked_reason"], "emergency_stop");
     }
 
     #[test]

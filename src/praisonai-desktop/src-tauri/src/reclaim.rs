@@ -263,6 +263,7 @@ fn observe_windows(pid: u32) -> Observed {
         low: u32,
         high: u32,
     }
+    use windows_sys::Win32::Foundation::CloseHandle;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -273,7 +274,6 @@ fn observe_windows(pid: u32) -> Observed {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -288,7 +288,7 @@ fn observe_windows(pid: u32) -> Observed {
             &mut spare,
             &mut spare,
         );
-        CloseHandle(handle);
+        CloseHandle(handle as *mut std::ffi::c_void);
         if ok == 0 {
             return Observed::NoSuchProcess;
         }

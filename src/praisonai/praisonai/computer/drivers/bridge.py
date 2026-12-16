@@ -755,6 +755,13 @@ class _OverlappedNamedPipe:
                 )
                 if wait_res == _WAIT_TIMEOUT:
                     self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
+                    # Must wait for kernel I/O cancellation/completion before releasing
+                    # stack-owned OVERLAPPED and buf so Windows never writes into freed memory.
+                    got_cancel = self._k32.GetOverlappedResult(
+                        self._handle, ctypes.byref(ov), ctypes.byref(nread), True
+                    )
+                    if got_cancel and nread.value > 0:
+                        return buf.raw[: nread.value]
                     raise TimeoutError(
                         f"Named pipe read timed out after {self._timeout_s}s"
                     )
@@ -813,24 +820,36 @@ class _OverlappedNamedPipe:
                         )
                         if wait_res == _WAIT_TIMEOUT:
                             self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
-                            raise TimeoutError(
-                                f"Named pipe write timed out after {self._timeout_s}s"
+                            # Wait for kernel cancellation/completion before releasing
+                            # OVERLAPPED and buf to prevent use-after-free.
+                            got_cancel = self._k32.GetOverlappedResult(
+                                self._handle,
+                                ctypes.byref(ov),
+                                ctypes.byref(nwritten),
+                                True,
                             )
-                        if wait_res != _WAIT_OBJECT_0:
+                            if got_cancel and nwritten.value > 0:
+                                pass
+                            else:
+                                raise TimeoutError(
+                                    f"Named pipe write timed out after {self._timeout_s}s"
+                                )
+                        elif wait_res != _WAIT_OBJECT_0:
                             raise OSError(
                                 f"WaitForSingleObject failed during Named Pipe write: {wait_res}"
                             )
-                        got = self._k32.GetOverlappedResult(
-                            self._handle,
-                            ctypes.byref(ov),
-                            ctypes.byref(nwritten),
-                            False,
-                        )
-                        if not got:
-                            err2 = self._last_error()
-                            raise ConnectionError(
-                                f"GetOverlappedResult failed on Named Pipe write (winerr={err2})"
+                        else:
+                            got = self._k32.GetOverlappedResult(
+                                self._handle,
+                                ctypes.byref(ov),
+                                ctypes.byref(nwritten),
+                                False,
                             )
+                            if not got:
+                                err2 = self._last_error()
+                                raise ConnectionError(
+                                    f"GetOverlappedResult failed on Named Pipe write (winerr={err2})"
+                                )
                     else:
                         raise ConnectionError(
                             f"WriteFile failed on Named Pipe (winerr={err})"
@@ -1515,12 +1534,19 @@ class DesktopBridgeDriver(BaseComputerDriver):
             is_primary=bool(g.get("is_primary", False)),
         )
         img_bytes = base64.b64decode(res["image_b64"])
+        raw_gen = res.get("generation_id")
+        if isinstance(raw_gen, int) and raw_gen >= 1:
+            while self.fence.current_generation < raw_gen:
+                self.fence.advance()
+            gen_id = self.fence.current_generation
+        else:
+            gen_id = self.fence.current_generation
         return FrameEnvelope(
             image_bytes=img_bytes,
             mime_type=str(res.get("mime_type", "image/jpeg")),
             width=int(res["width"]),
             height=int(res["height"]),
-            generation_id=int(res.get("generation_id", self.fence.current_generation)),
+            generation_id=gen_id,
             capture_ntp_ms=int(res.get("capture_ntp_ms", int(time.time() * 1000))),
             geometry=geom,
             display_id=str(res.get("display_id", geom.display_id)),

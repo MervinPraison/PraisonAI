@@ -235,6 +235,18 @@
 
   function applyAnnotation(msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (Array.isArray(msg.annotations)) {
+      const inheritedDisplay = msg.display_id;
+      for (const item of msg.annotations) {
+        if (!item || typeof item !== 'object') continue;
+        if (inheritedDisplay !== undefined && item.display_id === undefined) {
+          applyAnnotation({ ...item, display_id: inheritedDisplay });
+        } else {
+          applyAnnotation(item);
+        }
+      }
+      return;
+    }
     const now = performance.now();
     const kind = String(msg.type || msg.kind || '');
 

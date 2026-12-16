@@ -312,6 +312,20 @@ class ComputerTools:
         self.preemption = preemption
         self.journal = journal
 
+        register_notif = getattr(self.driver, "register_notification_handler", None)
+        if callable(register_notif):
+            def _on_bridge_stop(params: Dict[str, Any]) -> None:
+                try:
+                    self.stop_computer_session()
+                except Exception as exc:
+                    logger.warning("bridge emergency stop handler failed: %s", exc)
+
+            try:
+                register_notif("stop", _on_bridge_stop)
+                register_notif("computer.emergency_stop", _on_bridge_stop)
+            except Exception:
+                pass
+
         resolved_planner = planner_fn
         is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)
         if resolved_planner is None and is_ollama_target:

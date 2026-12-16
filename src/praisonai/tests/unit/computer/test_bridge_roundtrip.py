@@ -686,6 +686,14 @@ class _FakeKernel32:
     def GetOverlappedResult(self, handle: int, ov_ref: Any, nbytes_ref: Any, wait: bool) -> int:
         ov = ov_ref._obj
         ev = int(ov.hEvent)
+        if self._cancelled:
+            self._pending_by_event.pop(ev, None)
+            self.wait_after_cancel_calls = getattr(self, "wait_after_cancel_calls", 0) + (
+                1 if wait else 0
+            )
+            nbytes_ref._obj.value = 0
+            self._set_err(995)  # ERROR_OPERATION_ABORTED
+            return 0
         entry = self._pending_by_event.pop(ev, None)
         if entry is None:
             self._set_err(_ERROR_BROKEN_PIPE)
@@ -786,6 +794,7 @@ def test_overlapped_named_pipe_concurrent_write_while_read_blocked_and_timeout()
     with pytest.raises(TimeoutError, match="timed out"):
         pipe2.recv(16)
     assert 42 in timeout_fake.cancel_calls
+    assert getattr(timeout_fake, "wait_after_cancel_calls", 0) >= 1
     pipe2.close()
 
 

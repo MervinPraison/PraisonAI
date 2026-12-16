@@ -1179,6 +1179,23 @@ pub fn emit_annotation<R: Runtime>(
     state: &OverlayState,
     payload: serde_json::Value,
 ) -> Result<(), String> {
+    if let Some(batch) = payload.get("annotations").and_then(|v| v.as_array()) {
+        let top_display = payload
+            .get("display_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        for item in batch {
+            let mut single = item.clone();
+            if let Some(ref did) = top_display {
+                if let Some(obj) = single.as_object_mut() {
+                    obj.entry("display_id".to_string())
+                        .or_insert_with(|| serde_json::Value::String(did.clone()));
+                }
+            }
+            emit_annotation(app, state, single)?;
+        }
+        return Ok(());
+    }
     let display_id = payload
         .get("display_id")
         .and_then(|v| v.as_str())

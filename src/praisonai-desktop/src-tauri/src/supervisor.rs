@@ -59,6 +59,8 @@ mod windows_job {
         peak_job_memory_used: usize,
     }
 
+    use windows_sys::Win32::Foundation::CloseHandle;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(security_attributes: *const c_void, name: *const u16) -> *mut c_void;
@@ -69,7 +71,6 @@ mod windows_job {
             info_length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
     /// Anonymous Windows Job Object configured with
