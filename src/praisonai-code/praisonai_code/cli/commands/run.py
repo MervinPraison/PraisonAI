@@ -1064,9 +1064,8 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
     YAML file) so the checkpoint protects the files the run will actually
     touch.
 
-    Best-effort and quiet: any failure (e.g. protected path, no git, no
-    changes) is swallowed so a checkpoint problem never blocks the run and the
-    auto-checkpoint never leaks into machine-readable run output.
+    Best-effort. Store contention is reported on stderr so a missing recovery
+    point is visible without interfering with machine-readable stdout.
     """
     if no_checkpoint or not _checkpoints_auto_enabled():
         return

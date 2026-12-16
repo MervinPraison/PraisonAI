@@ -220,6 +220,9 @@ def test_restore_refuses_to_overwrite_excluded_file(tmp_path, mode):
         result = await service.restore(first.checkpoint.id)
         assert not result.success and result.recovery_id is None
         assert file.read_bytes() == contents
+        if mode == "dirty":
+            saved = (await service.list_checkpoints(limit=1))[0]
+            assert saved.id in result.error and first.checkpoint.id in result.error
 
     asyncio.run(run())
 
@@ -263,15 +266,91 @@ def test_one_shot_revert_aborts_on_failed_preview(monkeypatch, tmp_path):
     from praisonai_code.cli.commands.code import _revert_workspace
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
-    service = create_autospec(CheckpointService, instance=True)
-    service.list_checkpoints.return_value = [SimpleNamespace(id="abc12345")]
-    service.diff.side_effect = RuntimeError("preview failed")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    service = CheckpointService(workspace_dir=str(workspace), storage_dir=str(tmp_path / "store"))
+    assert asyncio.run(service.initialize())
+    file = workspace / "file"
+    file.write_text("original")
+    target = asyncio.run(service.save("first")).checkpoint.id
+    file.write_text("unsaved")
+    monkeypatch.setattr(service, "_workspace_diff_unlocked", AsyncMock(side_effect=RuntimeError("preview failed")))
+    monkeypatch.setattr(service, "_save_unlocked", AsyncMock())
     monkeypatch.setattr(CheckpointsHandler, "_get_service", AsyncMock(return_value=service))
     with pytest.raises(typer.Exit) as exc:
-        _revert_workspace("abc12345", str(tmp_path))
+        _revert_workspace(target, str(workspace))
     assert exc.value.exit_code == 1
-    service.diff.assert_awaited_once_with("abc12345", None, strict=True)
-    service.restore.assert_not_awaited()
+    service._workspace_diff_unlocked.assert_awaited_once_with(target)
+    service._save_unlocked.assert_not_awaited()
+    assert file.read_text() == "unsaved"
+
+
+def test_preview_holds_writer_and_quiet_contention_warns(tmp_path, monkeypatch, capsys):
+    from praisonai_code.cli.features.checkpoints import CheckpointsHandler
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    kwargs = dict(workspace_dir=str(workspace), storage_dir=str(tmp_path / "store"))
+    service, other = CheckpointService(**kwargs), CheckpointService(**kwargs)
+    file = workspace / "file"
+    handler = CheckpointsHandler(**kwargs)
+    handler._service = other
+
+    async def run():
+        assert await service.initialize() and await other.initialize()
+        file.write_text("original")
+        target = (await service.save("first")).checkpoint.id
+        file.write_text("changed")
+        seen = []
+        save = service._save_unlocked
+
+        async def before_save(*args, **kwargs):
+            assert seen and seen[0].files
+            assert not await handler.save("auto", quiet=True)
+            assert "busy" in (await other.restore(target)).error
+            return await save(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_save_unlocked", before_save)
+        capsys.readouterr()
+        result = await service.restore(target, preview=seen.append)
+        assert result.success and file.read_text() == "original"
+        captured = capsys.readouterr()
+        assert not captured.out and "busy" in captured.err
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_stalled_git_cleanup_is_bounded(tmp_path, monkeypatch, cancel):
+    from unittest.mock import Mock
+
+    service = CheckpointService(workspace_dir=str(tmp_path), storage_dir=str(tmp_path / "store"))
+    started = asyncio.Event()
+
+    async def stalled():
+        started.set()
+        await asyncio.Event().wait()
+
+    process = SimpleNamespace(returncode=None, kill=Mock(), communicate=AsyncMock(side_effect=stalled),
+                              wait=AsyncMock(side_effect=stalled))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    wait_for = asyncio.wait_for
+    monkeypatch.setattr(asyncio, "wait_for", lambda task, timeout: wait_for(task, min(timeout, 0.05)))
+
+    async def run():
+        task = asyncio.create_task(service._run_git("status"))
+        await started.wait()
+        if cancel:
+            task.cancel()
+        done, _ = await asyncio.wait([task], timeout=1)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+            await task
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+        process.communicate.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 def test_json_empty_diff_and_failed_git_operations(tmp_path, monkeypatch):

@@ -85,22 +85,33 @@ class CheckpointsHandler:
         else:
             if not quiet:
                 self._print_error(f"Failed to save checkpoint: {result.error}")
+            elif result.error == "Checkpoint store is busy":
+                import sys
+                print("Checkpoint store is busy. No automatic recovery point was saved.", file=sys.stderr)
             return False
     
     async def restore(self, checkpoint_id: Optional[str] = None,
-                      step: Optional[int] = None) -> bool:
+                      step: Optional[int] = None, *, preview: bool = False) -> bool:
         """
         Restore to a checkpoint.
         
         Args:
             checkpoint_id: Checkpoint ID to restore
             step: Per-step checkpoint index to restore (rewind-to-step)
+            preview: Display the comparison before restoring under the same lock.
             
         Returns:
             True if successful
         """
         service = await self._get_service()
-        result = await service.restore(checkpoint_id, step=step)
+        if preview:
+            from inspect import signature
+            if "preview" not in signature(service.restore).parameters:
+                self._print_error("Upgrade praisonaiagents for atomic restore previews.")
+                return False
+            result = await service.restore(checkpoint_id, step=step, preview=self._print_diff)
+        else:
+            result = await service.restore(checkpoint_id, step=step)
         
         if result.success:
             self._print_success(f"Restored to checkpoint: {result.checkpoint.short_id}")

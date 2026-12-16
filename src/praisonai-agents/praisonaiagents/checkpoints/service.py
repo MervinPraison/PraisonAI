@@ -21,6 +21,24 @@ from .types import (
 
 logger = get_logger(__name__)
 
+
+async def _communicate_git(process):
+    """Bound both the command and cleanup if descendants keep pipes open."""
+    try:
+        return await asyncio.wait_for(process.communicate(), timeout=30)
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass  # Git exited between the returncode check and kill.
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                logger.warning("Git cleanup timed out after termination")
+        raise
+
+
 def _parse_iso_timestamp(timestamp: str) -> datetime:
     """Parse ISO format timestamp, handling 'Z' suffix for Python 3.9 compatibility."""
     # Python 3.9's fromisoformat() doesn't support 'Z' suffix
@@ -244,7 +262,7 @@ class CheckpointService:
                     env=env,
                     cwd=self.config.workspace_dir,
                 )
-                stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+                stdout, _ = await _communicate_git(process)
                 if process.returncode != 0:
                     continue
                 git_dir = stdout.decode().strip()
@@ -371,14 +389,8 @@ class CheckpointService:
         )
         
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
-        except asyncio.CancelledError:
-            # Keep the writer lock until the in-flight Git operation exits.
-            await process.communicate()
-            raise
+            stdout, stderr = await _communicate_git(process)
         except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
             raise RuntimeError(f"Git command timed out after 30 seconds: {' '.join(args)}")
         
         if process.returncode != 0:
@@ -565,6 +577,8 @@ class CheckpointService:
         self,
         checkpoint_id: Optional[str] = None,
         step: Optional[int] = None,
+        *,
+        preview: Optional[Callable[[CheckpointDiff], None]] = None,
     ) -> CheckpointResult:
         """
         Restore workspace to a checkpoint.
@@ -573,6 +587,7 @@ class CheckpointService:
             checkpoint_id: Checkpoint ID (commit hash) to restore
             step: Restore the per-step checkpoint tagged with this step index.
                 Mutually exclusive with ``checkpoint_id``.
+            preview: Display the comparison under the same writer lock as restore.
             
         Returns:
             CheckpointResult indicating success/failure
@@ -597,6 +612,13 @@ class CheckpointService:
         async with self._writer() as acquired:
             if not acquired:
                 return CheckpointResult.fail("Checkpoint store is busy")
+            if preview is not None:
+                try:
+                    output = await self._workspace_diff_unlocked(checkpoint_id)
+                    preview(CheckpointDiff(from_checkpoint=checkpoint_id[:8], to_checkpoint=None,
+                                           files=self._parse_diff_output(output)))
+                except Exception as exc:
+                    return CheckpointResult.fail(f"Cannot preview restore: {exc}")
             # Snapshot uncommitted work first so the restore itself can be
             # undone via restore(<pre-restore id>). Abort rather than destroy
             # work if the snapshot fails for any reason other than "no changes".
@@ -608,7 +630,11 @@ class CheckpointService:
             try:
                 await self._check_restore_paths(checkpoint_id)
             except RuntimeError as e:
-                return CheckpointResult.fail(f"Cannot safely restore checkpoint: {e}")
+                detail = f"Cannot safely restore checkpoint {checkpoint_id}: {e}"
+                if pre.success:
+                    detail += (f". Saved workspace as {pre.checkpoint.id}. "
+                               f"Retry with checkpoint restore {checkpoint_id} instead of last.")
+                return CheckpointResult.fail(detail)
             # Keep each auto-save, but only one undo slot for clean restores.
             # Do not move HEAD if the recovery point could not be retained.
             try:
@@ -736,6 +762,13 @@ class CheckpointService:
         target = checkpoints[steps]
         return await self.restore(target.id)
 
+    _DIFF_OPTIONS = ("diff", "--raw", "--numstat", "-z", "--no-renames")
+
+    async def _workspace_diff_unlocked(self, from_id: str) -> str:
+        """Include untracked files in the comparison while holding the writer lock."""
+        await self._run_git("add", "-A")
+        return await self._run_git(*self._DIFF_OPTIONS, "--cached", from_id)
+
     async def diff(
         self,
         from_id: Optional[str] = None,
@@ -769,17 +802,15 @@ class CheckpointService:
             
             # One snapshot supplies both status and counts. Report moves as a
             # deletion and an addition so each entry has one real path.
-            options = ("diff", "--raw", "--numstat", "-z", "--no-renames")
             if to_id:
-                diff_output = await self._run_git(*options, from_id, to_id)
+                diff_output = await self._run_git(*self._DIFF_OPTIONS, from_id, to_id)
             else:
                 # Diff against working directory; staging mutates the index so
                 # it must not interleave with save()/restore().
                 async with self._writer() as acquired:
                     if not acquired:
                         raise RuntimeError("Checkpoint store is busy")
-                    await self._run_git("add", "-A")  # Stage to include untracked
-                    diff_output = await self._run_git(*options, "--cached", from_id)
+                    diff_output = await self._workspace_diff_unlocked(from_id)
             
             # Parse diff output
             files = self._parse_diff_output(diff_output)
