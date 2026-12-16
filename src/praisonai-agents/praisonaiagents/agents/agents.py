@@ -664,6 +664,11 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
+    # Record the error for this task before another turn on the same agent
+    # can overwrite the agent's legacy failure state.
+    task._last_agent_error = (
+        getattr(executor_agent, "_last_error", None) if agent_output is None else None
+    )
     
     # Agent.chat returns a model instance when output_pydantic is set; the
     # task pipeline below (TaskOutput.raw, memory, JSON parsing) is string
@@ -1853,6 +1858,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         Shared by run_task (sync) and arun_task (async) so the lifecycle hooks
         and variable propagation stay consistent across both paths.
         """
+        task._last_agent_error = None
         if self.on_task_start:
             try:
                 self.on_task_start(task, task_id)
