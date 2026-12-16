@@ -165,12 +165,13 @@ class JobsHandler:
             self._print_error(f"Failed to get status: {e}")
             raise
     
-    def result(self, job_id: str) -> dict:
+    def result(self, job_id: str, output_json: bool = False) -> dict:
         """
         Get job result.
         
         Args:
             job_id: Job ID
+            output_json: If True, print the full response as JSON.
             
         Returns:
             Job result response
@@ -182,7 +183,10 @@ class JobsHandler:
             response.raise_for_status()
             result = response.json()
             
-            self._print_job_result(result)
+            if output_json:
+                print(json.dumps(result))
+            else:
+                self._print_job_result(result)
             return result
             
         except Exception as e:
@@ -299,13 +303,16 @@ class JobsHandler:
                     self._print_error(f"Error polling status: {e}")
                 time.sleep(poll_interval)
     
-    def stream(self, job_id: str, output_json: bool = False) -> None:
+    def stream(self, job_id: str, output_json: bool = False) -> bool:
         """
         Stream job progress via SSE.
         
         Args:
             job_id: Job ID
             output_json: If True, output raw JSON events
+
+        Returns:
+            Whether the server sent a successful result event.
         """
         try:
             import httpx
@@ -319,6 +326,7 @@ class JobsHandler:
                 
                 event_type = ""
                 data_lines = []
+                succeeded = False
                 for line in response.iter_lines():
                     field, _, value = line.partition(":")
                     if field == "event":
@@ -335,6 +343,8 @@ class JobsHandler:
                             if not output_json:
                                 self._print_success("Stream completed")
                             break
+                        if name == "result":
+                            succeeded = True
                         try:
                             payload = json.loads(data)
                         except json.JSONDecodeError:
@@ -351,6 +361,7 @@ class JobsHandler:
                             self._print_error(payload["error"])
                         elif name == "cancelled":
                             self._print_info(payload["message"])
+                return succeeded
                         
         except Exception as e:
             self._print_error(f"Stream error: {e}")
@@ -602,7 +613,10 @@ def handle_run_command(args: List[str], verbose: bool = False):
                 output_json=getattr(parsed, "output_json", False)
             )
             if parsed.stream:
-                handler.stream(result["job_id"], output_json=parsed.output_json)
+                job_id = result["job_id"]
+                succeeded = handler.stream(job_id, output_json=parsed.output_json)
+                if parsed.wait and succeeded:
+                    handler.result(job_id, output_json=parsed.output_json)
         elif parsed.subcommand == "status":
             result = handler.status(parsed.job_id)
             if getattr(parsed, "output_json", False):

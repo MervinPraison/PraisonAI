@@ -6,29 +6,49 @@ import pytest
 from praisonai_code.cli.features.jobs import JobsHandler, handle_run_command
 
 
-def test_submit_stream_follows_the_new_job(monkeypatch, capsys):
+@pytest.mark.parametrize("output_json", [False, True])
+def test_submit_stream_follows_the_new_job(monkeypatch, capsys, output_json):
     import httpx
 
+    full_result = "Monthly report. " * 80 + "End of report."
+    result_response = {"status": "succeeded", "result": full_result}
+    requests = []
+
     def submit(request):
-        if request.method != "POST":
-            pytest.fail("Streaming should take precedence over polling")
-        return httpx.Response(202, json={"job_id": "report", "poll_url": "/api/v1/runs/report"})
+        requests.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx.Response(202, json={"job_id": "report", "poll_url": "/api/v1/runs/report"})
+        assert request.url.path == "/api/v1/runs/report/result"
+        return httpx.Response(200, json=result_response)
 
     def stream(method, url, **kwargs):
         request = httpx.Request(method, url)
-        assert request.url.path == "/api/v1/runs/report/stream"
+        requests.append((method, request.url.path))
         return nullcontext(httpx.Response(
-            200, request=request, text='event: result\ndata: {"result": "Done"}\n\n',
+            200, request=request,
+            text=f'event: result\ndata: {json.dumps({"result": full_result[:1000]})}\n\n',
         ))
 
     monkeypatch.setattr(httpx, "stream", stream)
     with httpx.Client(transport=httpx.MockTransport(submit)) as client:
         monkeypatch.setattr(JobsHandler, "_get_client", lambda self: client)
-        handle_run_command(["submit", "Write a report", "--stream", "--wait"])
+        args = ["submit", "Write a report", "--stream", "--wait"]
+        if output_json:
+            args.append("--json")
+        handle_run_command(args)
 
     output = capsys.readouterr().out
-    assert "Job submitted: report" in output
-    assert "Job completed: succeeded" in output
+    if output_json:
+        assert json.loads(output.splitlines()[-1]) == result_response
+    else:
+        assert "Job submitted: report" in output
+        assert "Job completed: succeeded" in output
+        assert "End of report." in output
+    assert requests == [
+        ("POST", "/api/v1/runs"),
+        ("GET", "/api/v1/runs/report/stream"),
+        ("GET", "/api/v1/runs/report/result"),
+    ]
 
 
 @pytest.mark.parametrize(
