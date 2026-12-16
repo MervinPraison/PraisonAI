@@ -165,6 +165,38 @@ def test_restore_can_recover_displaced_history(tmp_path, monkeypatch, dirty):
     assert file.read_text() == ("unsaved" if dirty else "second")
 
 
+def test_failed_sdk_restore_preserves_cli_undo(tmp_path, monkeypatch):
+    import asyncio
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = str(tmp_path / "store")
+    monkeypatch.setattr(checkpoint, "_resolve_storage_dir", lambda: store)
+    file = workspace / "file.txt"
+
+    async def setup_history():
+        service = CheckpointService(workspace_dir=str(workspace), storage_dir=store)
+        assert await service.initialize()
+        file.write_text("first")
+        first = await service.save("First")
+        file.write_text("second")
+        second = await service.save("Second")
+        failed = await service.restore("missing-checkpoint")
+        assert not failed.success
+        assert not await service._run_git("for-each-ref", "refs/pre-restore/previous")
+        restored = await service.restore(first.checkpoint.id)
+        assert restored.success and restored.recovery_id == second.checkpoint.id
+        failed = await service.restore("missing-checkpoint")
+        assert not failed.success
+        assert file.read_text() == "first"
+        return restored.recovery_id
+
+    undo = asyncio.run(setup_history())
+    result = CliRunner().invoke(checkpoint.app, ["restore", undo, "--workspace", str(workspace)])
+    assert result.exit_code == 0, result.output
+    assert file.read_text() == "second"
+
+
 def test_json_empty_diff_and_failed_git_operations(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

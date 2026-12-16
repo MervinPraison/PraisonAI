@@ -580,25 +580,35 @@ class CheckpointService:
             # Keep each auto-save, but only one undo slot for clean restores.
             # Do not move HEAD if the recovery point could not be retained.
             try:
-                recovery_id = pre.checkpoint.id if pre.success else await self._run_git("rev-parse", "HEAD")
-                suffix = recovery_id if pre.success else "previous"
-                await self._run_git("update-ref", f"refs/pre-restore/{suffix}", recovery_id)
+                if pre.success:
+                    recovery_id = pre.checkpoint.id
+                    await self._run_git("update-ref", f"refs/pre-restore/{recovery_id}", recovery_id)
+                else:
+                    recovery_id = await self._run_git("rev-parse", "HEAD")
+                    slot = "refs/pre-restore/previous"
+                    previous = await self._run_git("for-each-ref", "--format=%(objectname)", slot)
+                    await self._run_git("update-ref", slot, recovery_id, previous)
             except RuntimeError as e:
                 return CheckpointResult.fail(f"Could not pin pre-restore checkpoint: {e}")
             result = await self._restore_unlocked(checkpoint_id)
+            if not result.success and not pre.success:
+                # A failed clean restore must not consume the last successful
+                # undo. Compare the ref so we never roll back a newer writer.
+                try:
+                    if previous:
+                        await self._run_git("update-ref", slot, previous, recovery_id)
+                    else:
+                        await self._run_git("update-ref", "-d", slot, recovery_id)
+                except RuntimeError as e:
+                    return CheckpointResult.fail(f"{result.error}. Could not restore undo ref: {e}")
+                return result
             result.recovery_id = recovery_id
             return result
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""
         try:
-            # No ``git clean``: the pre-restore snapshot already committed every
-            # untracked file, so the only ones left are those it could not
-            # capture (e.g. over ``max_file_size``). Deleting them would lose
-            # work with no recoverable copy; ``reset --hard`` removes the rest.
-            await self._run_git("reset", "--hard", checkpoint_id)
-            
-            # Get checkpoint info
+            # Read and parse metadata before changing the workspace.
             message = await self._run_git("log", "-1", "--format=%s", checkpoint_id)
             timestamp = await self._run_git("log", "-1", "--format=%aI", checkpoint_id)
             
@@ -610,6 +620,8 @@ class CheckpointService:
                 step=_extract_step(message)
             )
             
+            # No git clean: files too large for the snapshot must survive.
+            await self._run_git("reset", "--hard", checkpoint_id)
             self._emit(CheckpointEvent.CHECKPOINT_RESTORED, checkpoint)
             logger.info(f"Restored to checkpoint: {checkpoint.short_id}")
             
