@@ -149,6 +149,27 @@ class TestDisplayPolicy:
         assert policy.streaming == "off"
         assert policy.interim_assistant_messages is False
 
+    def test_registered_tiers_use_existing_defaults(self):
+        for tier, builtin in (
+            ("edit", "telegram"),
+            ("work", "slack"),
+            ("noedit", "whatsapp"),
+            ("batch", "email"),
+        ):
+            assert resolve_display_policy("line", None, registered_tier=tier) == (
+                resolve_display_policy(builtin, None)
+            )
+
+    def test_registered_tier_yields_to_operator_overrides(self):
+        display = {"streaming": "progress", "platforms": {"LINE": {"streaming": "off"}}}
+        assert resolve_display_policy("line", display, registered_tier="edit").streaming == "off"
+        assert resolve_display_policy("viber", display, registered_tier="edit").streaming == "progress"
+
+    def test_invalid_registered_tier_falls_back_and_existing_tier_wins(self):
+        assert resolve_display_policy("line", None, registered_tier="unknown") == DisplayPolicy()
+        assert resolve_display_policy("line", None, registered_tier=[]) == DisplayPolicy()
+        assert resolve_display_policy("telegram", None, registered_tier="batch").streaming == "draft"
+
     def test_unknown_platform_uses_builtin(self):
         """Unknown platforms fall back to the built-in default."""
         assert resolve_display_policy("carrier-pigeon", None) == DisplayPolicy()
