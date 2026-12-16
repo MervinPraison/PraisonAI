@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 if TYPE_CHECKING:
     from praisonaiagents import Agent
 
+from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
     GatewayConfig,
     SessionConfig,
@@ -426,8 +427,7 @@ def _should_bypass_loopback_auth(
     if not is_loopback(client_host or ""):
         return False
     # Reject if proxy headers are present (indicates request went through proxy)
-    proxy_headers = ["x-forwarded-for", "via", "x-real-ip", "x-forwarded-host"]
-    if any(header in request_headers for header in proxy_headers):
+    if _has_forwarding_headers(request_headers):
         return False
     # A browser page on another site (foreign Origin) or a DNS-rebound name
     # (foreign Host) reaches 127.0.0.1 from a loopback peer too; only requests
@@ -435,6 +435,16 @@ def _should_bypass_loopback_auth(
     from praisonaiagents.agent.origin_guard import is_loopback_request
 
     return is_loopback_request(request_headers, check_host="host" in request_headers)
+
+
+# Headers a local reverse proxy adds when relaying a remote client. A
+# loopback peer carrying any of them is not a direct local connection.
+_FORWARDING_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "via", "x-forwarded-host")
+
+
+def _has_forwarding_headers(headers: Any) -> bool:
+    """Return True when ``headers`` show the request came through a proxy."""
+    return any(h in headers for h in _FORWARDING_HEADERS)
 
 
 class _ClientConn:
@@ -1736,7 +1746,7 @@ class WebSocketGateway:
             data = self.health()
             # A probe needs only the status; channel names, supervision state
             # and counters are for an authenticated operator.
-            if _check_auth(request) is not None:
+            if await _check_auth(request) is not None:
                 data = {"status": data.get("status")}
             return JSONResponse(data)
         
@@ -1805,7 +1815,7 @@ class WebSocketGateway:
             (e.g. ``/info``) so channel names and message-flow volumes are not
             exposed to unauthenticated clients on externally bound gateways.
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             self._refresh_metric_gauges()
@@ -1816,8 +1826,53 @@ class WebSocketGateway:
                 self._metrics.render_prometheus(),
                 media_type="text/plain; version=0.0.4; charset=utf-8",
             )
-        
-        def _check_auth(request) -> Optional[JSONResponse]:
+
+        from .rate_limiter import RedisAuthRateLimiter, build_auth_rate_limiter
+        # Issue #5914: when ``push.redis`` is configured the auth limiters share
+        # buckets across replicas so limits are cluster-wide, not per-replica.
+        _auth_redis = getattr(getattr(self.config, "push", None), "redis", None)
+        # Failed operator-token attempts per source, same semantics as the
+        # pairing/approval/magic-link limiters (Issue #7574).
+        _operator_auth_rate = build_auth_rate_limiter(
+            _auth_redis, max_attempts=10, window_seconds=60
+        )
+
+        if isinstance(_operator_auth_rate, RedisAuthRateLimiter):
+            from anyio import CapacityLimiter, to_thread
+
+            # Preserve one in-flight check per gateway without occupying the event loop.
+            _operator_auth_workers = CapacityLimiter(1)
+        else:
+            _operator_auth_workers = None
+
+        async def _operator_token_check(token: str, peer_ip, headers) -> Tuple[bool, float]:
+            """Constant-time operator-token check behind the attempt lockout.
+
+            The single gate for the HTTP and WebSocket token paths. Returns
+            ``(ok, retry_after)``; ``retry_after > 0`` means the source is locked
+            out and the token was not compared. Only failures are counted. A
+            direct loopback peer (no forwarding headers) is never gated.
+            """
+            direct_local = is_loopback(peer_ip or "") and not _has_forwarding_headers(headers)
+            if direct_local:
+                return token_matches(token, self.config.auth_token), 0.0
+            key = _client_subject(peer_ip, headers)
+            if _operator_auth_workers is not None:
+                return await to_thread.run_sync(
+                    _check_and_record_operator_token, token, key, limiter=_operator_auth_workers,
+                )
+            return _check_and_record_operator_token(token, key)
+
+        def _check_and_record_operator_token(token: str, key: str) -> Tuple[bool, float]:
+            retry = _operator_auth_rate.time_until_allowed("operator_token", key)
+            if retry > 0:
+                return False, retry
+            if token_matches(token, self.config.auth_token):
+                return True, 0.0
+            _operator_auth_rate.allow("operator_token", key)  # record failure
+            return False, 0.0
+
+        async def _check_auth(request) -> Optional[JSONResponse]:
             """Validate auth token if configured. Returns error response or None.
 
             Accepts either:
@@ -1879,7 +1934,15 @@ class WebSocketGateway:
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            if not secrets.compare_digest(token, self.config.auth_token):
+            peer_ip = request.client.host if request.client else "unknown"
+            ok, retry = await _operator_token_check(token, peer_ip, request.headers)
+            if retry > 0:
+                return JSONResponse(
+                    {"error": "Too many attempts", "retry_after_seconds": round(retry)},
+                    status_code=429,
+                    headers={"Retry-After": str(max(1, int(retry)))},
+                )
+            if not ok:
                 return JSONResponse(
                     {"error": "Invalid authentication token"},
                     status_code=403,
@@ -1941,7 +2004,7 @@ class WebSocketGateway:
             handler cannot forget a check (``test_route_auth_guard.py``).
             """
             async def _guarded(request):
-                err = _check_auth(request) or (scope and _require_scope(request, scope))
+                err = await _check_auth(request) or (scope and _require_scope(request, scope))
                 return err or await handler(request)
             return _guarded
 
@@ -2060,7 +2123,7 @@ class WebSocketGateway:
             return f"operator:{subject}"
 
         async def info(request):
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             api_cfg = getattr(self.config, "api", None)
@@ -2117,8 +2180,8 @@ class WebSocketGateway:
             # Only a *direct* local connection is exempt: a loopback peer that
             # carries forwarding headers is a local proxy relaying remote
             # clients (uvicorn proxy_headers is off, #6428).
-            _direct_local = is_loopback(peer_ip) and not (
-                "x-forwarded-for" in websocket.headers or "forwarded" in websocket.headers
+            _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
+                websocket.headers
             )
             if not _direct_local and not is_loopback(self._host):
                 if not _ws_upgrade_rate.allow("ws_upgrade", client_ip):
@@ -2230,10 +2293,28 @@ class WebSocketGateway:
                     ws_token = (
                         auth_header[7:] if auth_header.startswith("Bearer ") else ""
                     ) or websocket.query_params.get("token", "")
-                    if ws_token and secrets.compare_digest(ws_token, self.config.auth_token):
-                        authenticated = True
-                        operator_token = ws_token
-                
+                    if ws_token:
+                        ok, retry = await _operator_token_check(
+                            ws_token,
+                            websocket.client.host if websocket.client else "unknown",
+                            websocket.headers,
+                        )
+                        if retry > 0:
+                            await _reject_connection(
+                                websocket,
+                                close_code=4008,
+                                error=HelloError(
+                                    code=ConnectErrorCode.RATE_LIMITED,
+                                    message="Too many authentication attempts",
+                                    next_step=ConnectRecoveryStep.WAIT_THEN_RETRY,
+                                    retry_after_seconds=max(1, int(retry)),
+                                ),
+                            )
+                            return
+                        if ok:
+                            authenticated = True
+                            operator_token = ws_token
+
                 if not authenticated:
                     await _reject_connection(
                         websocket,
@@ -2326,7 +2407,6 @@ class WebSocketGateway:
         # Lazy-import approval machinery so it doesn't slow down startup
         # or fail if optional deps are missing.
         from .exec_approval import Resolution, get_exec_approval_manager
-        from .rate_limiter import build_auth_rate_limiter
         from .pairing_routes import create_pairing_routes
 
         _approval_mgr = get_exec_approval_manager()
@@ -2337,9 +2417,6 @@ class WebSocketGateway:
             await _approval_mgr.rehydrate()
         except Exception:
             logger.exception("Failed to rehydrate pending gateway approvals")
-        # Issue #5914: when ``push.redis`` is configured the auth limiters share
-        # buckets across replicas so limits are cluster-wide, not per-replica.
-        _auth_redis = getattr(getattr(self.config, "push", None), "redis", None)
         _approval_rate = build_auth_rate_limiter(
             _auth_redis, max_attempts=10, window_seconds=60
         )
@@ -2364,7 +2441,7 @@ class WebSocketGateway:
 
         async def approval_pending(request):
             """GET /api/approval/pending — list pending approval requests."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.APPROVALS)
@@ -2393,7 +2470,7 @@ class WebSocketGateway:
             Body: {"request_id": "...", "approved": true/false,
                    "reason": "...", "allow_always": false}
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.APPROVALS)
@@ -2454,7 +2531,7 @@ class WebSocketGateway:
             agent (legacy behaviour); when provided the grant is scoped to that
             agent only. Grants are durable and survive gateway restarts.
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
 
@@ -2622,7 +2699,7 @@ class WebSocketGateway:
         # Channel control endpoints
         async def pause_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/pause — pause a channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2637,7 +2714,7 @@ class WebSocketGateway:
         
         async def resume_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/resume — resume a paused channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2652,7 +2729,7 @@ class WebSocketGateway:
         
         async def reconnect_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/reconnect — reconnect a channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2675,7 +2752,7 @@ class WebSocketGateway:
             await self.wake()
             return JSONResponse({"status": "awake", "was_dormant": was_dormant})
 
-        def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
+        async def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
             """Authenticate an inbound hook request.
 
             Prefers a hook-specific ``auth`` secret when configured; otherwise
@@ -2687,7 +2764,7 @@ class WebSocketGateway:
             """
             secret = getattr(hook, "auth", None)
             if not secret:
-                return _check_auth(request)
+                return await _check_auth(request)
             auth_header = request.headers.get("authorization", "")
             token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
             if not token:
@@ -2722,7 +2799,7 @@ class WebSocketGateway:
             signed = callable(verify) and bool(getattr(hook, "secret", None))
             signature_only = signed and getattr(hook, "signature_only", False) is True
             if not signature_only or getattr(hook, "auth", None):
-                auth_err = _check_hook_auth(request, hook)
+                auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
                     return auth_err
             elif not request.headers.get(getattr(hook, "signature_header", None) or ""):
