@@ -42,7 +42,118 @@ use praisonai_desktop_core::venv_resolve::{spawn_env, venv_root_for_python, Real
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+
+/// Default GitHub Releases updater manifest endpoint (channel-aware via `PRAISONAI_UPDATE_ENDPOINT`).
+const DEFAULT_UPDATER_ENDPOINT: &str =
+    "https://github.com/MervinPraison/PraisonAI/releases/latest/download/latest.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SignedUpdateStatus {
+    /// Auto-updates are disabled (for example on ad-hoc signed macOS builds, where
+    /// replacing the bundle would invalidate Screen Recording & Accessibility TCC).
+    Disabled { reason: String },
+    /// Current version is already up to date.
+    UpToDate,
+    /// A cryptographically signed update is available from the configured endpoint.
+    Available {
+        version: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+    },
+}
+
+/// Resolve the auto-updater signing gate.
+///
+/// Refuses to enable auto-updates when:
+/// - `PRAISONAI_UPDATER_PUBKEY` is missing/empty (no verifying key bundled), OR
+/// - running on macOS without a Developer-ID signed build (`PRAISONAI_MACOS_SIGNED_BUILD=1`),
+///   because replacing an ad-hoc signed `.app` wipes macOS Screen Recording and Accessibility
+///   TCC grants.
+fn resolve_signed_updater_pubkey(
+    is_macos: bool,
+    pubkey: Option<&str>,
+    macos_signed_flag: Option<&str>,
+) -> Result<String, String> {
+    let key = pubkey.map(str::trim).filter(|s| !s.is_empty());
+    let Some(key) = key else {
+        return Err(
+            "Auto-update is disabled: PRAISONAI_UPDATER_PUBKEY is not configured for this build."
+                .into(),
+        );
+    };
+    if is_macos {
+        let is_signed = macos_signed_flag
+            .map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !is_signed {
+            return Err(
+                "Auto-update is disabled on ad-hoc signed macOS builds to preserve Screen Recording and Accessibility TCC permissions."
+                    .into(),
+            );
+        }
+    }
+    Ok(key.to_string())
+}
+
+fn runtime_or_compile_env(
+    compile_val: Option<&'static str>,
+    runtime_key: &str,
+) -> Option<String> {
+    std::env::var(runtime_key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| compile_val.map(str::to_string).filter(|s| !s.trim().is_empty()))
+}
+
+/// Non-blocking check for signed updates. Always refuses ad-hoc signed macOS builds.
+async fn check_signed_update_inner(app: &tauri::AppHandle) -> Result<SignedUpdateStatus, String> {
+    let pubkey_env =
+        runtime_or_compile_env(option_env!("PRAISONAI_UPDATER_PUBKEY"), "PRAISONAI_UPDATER_PUBKEY");
+    let signed_env = runtime_or_compile_env(
+        option_env!("PRAISONAI_MACOS_SIGNED_BUILD"),
+        "PRAISONAI_MACOS_SIGNED_BUILD",
+    );
+
+    let pubkey = match resolve_signed_updater_pubkey(
+        cfg!(target_os = "macos"),
+        pubkey_env.as_deref(),
+        signed_env.as_deref(),
+    ) {
+        Ok(k) => k,
+        Err(reason) => return Ok(SignedUpdateStatus::Disabled { reason }),
+    };
+
+    let endpoint_str = runtime_or_compile_env(
+        option_env!("PRAISONAI_UPDATE_ENDPOINT"),
+        "PRAISONAI_UPDATE_ENDPOINT",
+    )
+    .unwrap_or_else(|| DEFAULT_UPDATER_ENDPOINT.to_string());
+    let endpoint = tauri::Url::parse(&endpoint_str)
+        .map_err(|e| format!("invalid updater endpoint {endpoint_str}: {e}"))?;
+
+    let updater = app
+        .updater_builder()
+        .pubkey(pubkey)
+        .endpoints(vec![endpoint])
+        .map_err(|e| format!("failed to configure updater endpoints: {e}"))?
+        .build()
+        .map_err(|e| format!("failed to build updater: {e}"))?;
+
+    match updater
+        .check()
+        .await
+        .map_err(|e| format!("update check failed: {e}"))?
+    {
+        Some(update) => Ok(SignedUpdateStatus::Available {
+            version: update.version,
+            body: update.body,
+        }),
+        None => Ok(SignedUpdateStatus::UpToDate),
+    }
+}
 
 /// Global emergency-stop hotkey (`Cmd+Shift+.` on macOS, `Ctrl+Shift+.` on Windows/Linux).
 const HOTKEY_EMERGENCY_STOP: &str = "CmdOrCtrl+Shift+.";
@@ -1190,6 +1301,52 @@ fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     Ok(py.display().to_string())
 }
 
+/// Main-window-guarded relaunch command used by the macOS `GrantedNeedsRestart`
+/// 1-click "Relaunch to Apply" CTA. Tears down overlays and the child engine
+/// cleanly before restarting the desktop shell.
+#[tauri::command]
+fn relaunch_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    require_main_window(&window)?;
+    let _ = app.save_window_state(StateFlags::all());
+    mark_clean_exit();
+    if let Some(state) = app.try_state::<AppState>() {
+        state.shutting_down.store(true, Ordering::SeqCst);
+        let _ = overlay::close_overlay(&app, &state.overlay);
+        if let Some(handle) = state
+            .bridge_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.shutdown();
+        }
+        if let Some(mut engine) = state
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            engine.shutdown();
+            if let Some(dir) = user_data_dir() {
+                remove_engine_token(&dir);
+            }
+        }
+    }
+    app.restart();
+}
+
+/// Main-window-guarded non-blocking signed update check. Refuses to auto-update
+/// ad-hoc signed macOS builds so Screen Recording & Accessibility TCC grants
+/// are never invalidated.
+#[tauri::command]
+async fn check_signed_update(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<SignedUpdateStatus, String> {
+    require_main_window(&window)?;
+    check_signed_update_inner(&app).await
+}
+
 /// Return the per-session engine Bearer token to the trusted `main` webview only.
 #[tauri::command]
 fn engine_auth_token(
@@ -1944,6 +2101,8 @@ fn main() {
                 .build(),
         )
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             use praisonai_desktop_core::startup_log::{
                 load_launch_health, record_launch_attempt, save_launch_health,
@@ -2062,6 +2221,8 @@ fn main() {
             computer_confirm_show,
             computer_confirm_pending,
             computer_confirm_respond,
+            relaunch_app,
+            check_signed_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the PraisonAI desktop shell")
@@ -2196,6 +2357,39 @@ mod hotkey_tests {
         assert_eq!(
             hotkey_action_for_event(999_999, ShortcutState::Pressed, stop_id, guide_id),
             None
+        );
+    }
+
+    #[test]
+    fn signed_updater_gate_refuses_adhoc_macos_and_missing_pubkey() {
+        // Missing pubkey is always refused on every OS.
+        assert!(resolve_signed_updater_pubkey(false, None, None).is_err());
+        assert!(resolve_signed_updater_pubkey(false, Some("   "), None).is_err());
+        assert!(resolve_signed_updater_pubkey(true, None, Some("1")).is_err());
+
+        // Ad-hoc signed macOS build is refused even when pubkey is present.
+        let mac_err = resolve_signed_updater_pubkey(true, Some("dW50cnVzdGVk"), None)
+            .expect_err("ad-hoc macOS builds must refuse auto-update");
+        assert!(
+            mac_err.contains("ad-hoc") && mac_err.contains("TCC"),
+            "unexpected error: {mac_err}"
+        );
+        assert!(resolve_signed_updater_pubkey(true, Some("dW50cnVzdGVk"), Some("0")).is_err());
+
+        // Developer-ID signed macOS build with pubkey is allowed.
+        assert_eq!(
+            resolve_signed_updater_pubkey(true, Some("dW50cnVzdGVk"), Some("1")).unwrap(),
+            "dW50cnVzdGVk"
+        );
+        assert_eq!(
+            resolve_signed_updater_pubkey(true, Some("dW50cnVzdGVk"), Some("true")).unwrap(),
+            "dW50cnVzdGVk"
+        );
+
+        // Non-macOS with pubkey is allowed without macOS signed flag.
+        assert_eq!(
+            resolve_signed_updater_pubkey(false, Some("dW50cnVzdGVk"), None).unwrap(),
+            "dW50cnVzdGVk"
         );
     }
 }

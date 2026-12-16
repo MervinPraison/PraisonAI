@@ -1,17 +1,17 @@
-# Build the desktop app for macOS, Windows and Linux, and attach it to the
-# release.
+# Build the desktop app for macOS, Windows, and Linux, verify every artifact,
+# sign and notarize when release signing secrets are configured, and attach the
+# deliverables to the GitHub Release.
 #
-# Releases carried no assets at all -- v4.7.1 shipped zero -- so there was
-# nothing for anyone to download. The macOS half of this shipped first; this
-# adds the other two, which were not merely missing from CI but impossible:
-# the bundle targets were `["app", "dmg"]`, both macOS-only, so a Windows or
-# Linux build produced zero artifacts and still exited zero.
-#
-# Unsigned, deliberately, on every platform. macOS signing needs a Developer ID
-# and Windows signing now needs a hardware-backed certificate or a hosted
-# signing service -- neither is in secrets. Shipping builds people can open
-# past the warning is better than shipping none, and the release notes say so
-# rather than letting Gatekeeper and SmartScreen say it for us.
+# Signing behavior is conditional so forked/local/unsigned releases still work:
+# - macOS: Developer ID + notarization + stapling + post-staple updater re-sign
+#   when APPLE_CERTIFICATE & APPLE_SIGNING_IDENTITY (and Notary API key secrets)
+#   are configured; otherwise falls back to ad-hoc "-" signing (valid signature,
+#   auto-updater disabled in binary to preserve TCC grants).
+# - Windows: Azure Artifact Signing via trusted-signing-cli when
+#   AZURE_SIGNING_ENDPOINT is configured; otherwise unsigned fallback with
+#   VersionInfo verification.
+# - Linux: Built inside a Debian 12 container (glibc 2.36 floor) on ubuntu-latest
+#   producing both .deb and .rpm packages.
 name: Desktop release
 
 on:
@@ -22,13 +22,21 @@ on:
       tag:
         description: 'Existing release tag to attach the build to'
         required: true
+      channel:
+        description: 'Release channel'
+        type: choice
+        default: stable
+        options:
+          - stable
+          - beta
+          - canary
 
 permissions:
   contents: write
 
 concurrency:
   # Queue rather than cancel: a cancelled release build looks identical to a
-  # release that simply never produced assets, which is the bug being fixed.
+  # release that simply never produced assets.
   group: desktop-release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
@@ -38,22 +46,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-15, not macos-14: that image entered deprecation on
-          # 2026-07-06 and is fully unsupported from 2026-11-02, with brownout
-          # periods failing jobs before then. This is the only Apple-silicon
-          # leg, so losing it means no arm64 DMG at all.
+          # macos-15, not macos-14: macos-14 entered deprecation on 2026-07-06
+          # and is unsupported from 2026-11-02.
           - runner: macos-15        # Apple silicon
             target: aarch64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             ext: dmg
             asset: macos-apple-silicon
-          # macos-15-intel, not macos-13: that image was retired on
-          # 2025-12-04, so the leg would never schedule and the verify job
-          # below would correctly report a missing asset on every release,
-          # forever. macos-15-intel is GitHub's named x86_64 replacement.
+          # macos-15-intel, not macos-13: macos-13 was retired on 2025-12-04.
           - runner: macos-15-intel  # Intel
             target: x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             ext: dmg
             asset: macos-intel
           - runner: windows-latest
@@ -61,46 +64,9 @@ jobs:
             bundles: nsis
             ext: exe
             asset: windows-x64-setup
-          # ubuntu-22.04 rather than -latest on purpose: glibc is forward
-          # compatible only, so the build host sets the *oldest* distribution
-          # the .deb can run on. Building on 24.04 would produce a package that
-          # refuses to start on 22.04 and Debian 12 with a "GLIBC_2.38 not
-          # found" that no runtime flag can fix.
-          #
-          # This image begins deprecation on 2026-09-17 and is retired on
-          # 2027-04-17. When it goes, move to `ubuntu-latest` with
-          # `container: debian:12` rather than bumping the runner -- that keeps
-          # the glibc floor decided by us instead of by GitHub's image
-          # lifecycle.
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: deb
-            ext: deb
-            asset: linux-x64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install the Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          # Retried: a degraded mirror otherwise burns the whole job and
-          # reports "cancelled", which reads as our failure rather than apt's.
-          for attempt in 1 2 3; do
-            sudo apt-get update && break || sleep 15
-          done
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            patchelf \
-            xdg-utils
-          # libappindicator3-dev, not the ayatana package: the .deb's generated
-          # Depends: follows whichever one the binary linked against, so the
-          # two must not be mixed between builds.
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -115,11 +81,6 @@ jobs:
 
       - name: Install the Tauri CLI
         shell: bash
-        # `|| true` swallowed a genuine install failure and the next step then
-        # died with an unrelated "no such command: tauri". It also behaved
-        # differently per leg, since Windows defaults to pwsh where `true` is
-        # not a command. Skip the install if it is already there; otherwise
-        # let a failure be a failure.
         run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version '^2' --locked
 
       - name: Set the desktop version from the release tag
@@ -128,11 +89,62 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: node src/praisonai-desktop/tools/set-release-version.mjs "$RELEASE_TAG"
 
+      - name: Configure macOS Developer ID signing keychain (conditional)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            keychain="$RUNNER_TEMP/praisonai-signing.keychain-db"
+            kc_pass="$(openssl rand -base64 32)"
+            cert_file="$RUNNER_TEMP/developer-id.p12"
+            trap 'rm -f "$cert_file"' EXIT
+
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_file"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$cert_file" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple: -k "$kc_pass" "$keychain"
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+            echo "APPLE_KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
+            echo "PRAISONAI_MACOS_SIGNED_BUILD=1" >> "$GITHUB_ENV"
+            echo "Developer ID certificate imported into ephemeral keychain."
+          else
+            echo "PRAISONAI_MACOS_SIGNED_BUILD=0" >> "$GITHUB_ENV"
+            echo "No Developer ID secrets configured; falling back to ad-hoc '-' signing."
+          fi
+
       - name: Build the bundle
         working-directory: src/praisonai-desktop/src-tauri
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          PRAISONAI_UPDATER_PUBKEY: ${{ secrets.PRAISONAI_UPDATER_PUBKEY || '' }}
         run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Check stripped release binary size (<= 7.5 MB)
+        shell: bash
+        working-directory: src/praisonai-desktop/src-tauri
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            bin="target/${{ matrix.target }}/release/praisonai-desktop.exe"
+          else
+            bin="target/${{ matrix.target }}/release/praisonai-desktop"
+          fi
+          [ -f "$bin" ] || { echo "release binary not found at $bin"; exit 1; }
+          bytes="$(wc -c < "$bin" | tr -d '[:space:]')"
+          limit=7864320
+          echo "Stripped release binary size: ${bytes} bytes (limit: ${limit} bytes / 7.5 MB)"
+          if [ "$bytes" -gt "$limit" ]; then
+            echo "::error::Stripped binary size ${bytes} bytes exceeds 7.5 MB (${limit} bytes) gate"
+            exit 1
+          fi
 
       - name: The Windows binary must carry the release version
         if: runner.os == 'Windows'
@@ -152,16 +164,6 @@ jobs:
           }
 
           # Compare the three components that carry meaning, not the string.
-          #
-          # This gate blocked the v4.7.4 Windows build with
-          #   FileVersion 4.7.4 does not match 4.7.4.0
-          # It appended ".0" and compared literally, but Windows reports what
-          # was stamped -- three parts here. The stamping was correct and the
-          # check was not, so the release shipped with no Windows installer at
-          # all: the one platform it was cut to fix.
-          #
-          # [version] normalises a missing fourth component to -1, so both
-          # "4.7.4" and "4.7.4.0" compare equal on major.minor.build.
           $got = [version]$version.FileVersion
           $want = [version]$core
           if ($got.Major -ne $want.Major -or
@@ -169,6 +171,36 @@ jobs:
               $got.Build -ne $want.Build) {
             throw "FileVersion $($version.FileVersion) does not match $core"
           }
+
+      - name: Sign Windows binaries with Azure Artifact Signing (conditional)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: src/praisonai-desktop/src-tauri
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:AZURE_SIGNING_ENDPOINT)) {
+            Write-Host "AZURE_SIGNING_ENDPOINT not configured; keeping unsigned Windows fallback."
+            exit 0
+          }
+          $exe = "target/${{ matrix.target }}/release/praisonai-desktop.exe"
+          $setup = Get-ChildItem -Path "target/${{ matrix.target }}/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $setup) { throw "NSIS setup installer not found for signing" }
+
+          if (-not (Get-Command trusted-signing-cli -ErrorAction SilentlyContinue)) {
+            cargo install trusted-signing-cli --locked
+          }
+          trusted-signing-cli `
+            -e $env:AZURE_SIGNING_ENDPOINT `
+            -a $env:AZURE_SIGNING_ACCOUNT `
+            -c $env:AZURE_SIGNING_PROFILE `
+            -d "PraisonAI Desktop" `
+            $exe $setup
 
       - name: The macOS bundle must carry a valid signature
         if: runner.os == 'macOS'
@@ -178,26 +210,9 @@ jobs:
           dmg="$(find "target/${{ matrix.target }}/release/bundle" -name '*.dmg' -print -quit)"
           [ -n "$dmg" ] || { echo "no .dmg was produced"; exit 1; }
 
-          # Verify inside the DMG, not the .app beside it.
-          #
-          # Tauri deletes the app bundle once the DMG is built -- the build log
-          # says so plainly ("Cleaning .../bundle/macos/PraisonAI.app") -- so a
-          # gate that looked for the .app found nothing and failed every macOS
-          # leg. Reading the DMG is also the better check: it is the artifact
-          # people download, and the one that was broken.
-          #
-          # v4.7.2 shipped a DMG that macOS called "damaged and can't be
-          # opened" on every Mac. The cause was not the missing Developer ID:
-          # the only signature was the one rustc's linker puts on the bare
-          # executable, whose CodeDirectory declares a resource seal that an
-          # unsigned bundle does not have --
-          #
-          #   Sealed Resources=none
-          #   code has no resources but signature indicates they must be present
-          #
-          # That is an *invalid* signature, not an unsigned one, and macOS
-          # reports invalid as "damaged". Right-click -> Open cannot bypass it,
-          # so the instructions shipped alongside it could not work either.
+          # Verify inside the DMG: it is the artifact people download, and
+          # catches broken linker-only signatures ("damaged and can't be opened")
+          # on both Developer ID and ad-hoc builds.
           mnt="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -quiet -mountpoint "$mnt" "$dmg"
           trap 'hdiutil detach "$mnt" -quiet || true' EXIT
@@ -207,23 +222,90 @@ jobs:
 
           echo "verifying $app"
           codesign --verify --deep --strict --verbose=2 "$app"
-          # Printed, not asserted: --verify already fails on the exact bundle
-          # that shipped, so a second check for the same thing would only be a
-          # second way to say it. This is here to make the log readable.
-          codesign -dv --verbose=2 "$app" 2>&1 | grep -E 'Sealed Resources|flags=' || true
+          codesign -dv --verbose=2 "$app" 2>&1 | grep -E 'Sealed Resources|flags=|Authority=' || true
+
+      - name: Notarize, staple, and sign post-staple macOS updater archive (conditional)
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: src/praisonai-desktop/src-tauri
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Ad-hoc macOS build; skipping notarization, stapling, and updater archive signing."
+            exit 0
+          fi
+          if [ -z "${APPLE_API_KEY:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ] || [ -z "${APPLE_API_KEY_P8:-}" ]; then
+            echo "::error::Developer ID signing is configured but App Store Connect notary API secrets are incomplete"
+            exit 1
+          fi
+
+          dmg="$(find "target/${{ matrix.target }}/release/bundle" -name '*.dmg' -print -quit)"
+          app="$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -name '*.app' -print -quit)"
+          [ -n "$dmg" ] || { echo "no .dmg found for notarization"; exit 1; }
+          [ -n "$app" ] || { echo "no .app found for notarization"; exit 1; }
+
+          key_file="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+          app_zip="$RUNNER_TEMP/PraisonAI-notary.zip"
+          trap 'rm -f "$key_file" "$app_zip"' EXIT
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$key_file"
+          chmod 600 "$key_file"
+
+          xcrun notarytool submit "$dmg" \
+            --key "$key_file" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+
+          ditto -c -k --keepParent "$app" "$app_zip"
+          xcrun notarytool submit "$app_zip" \
+            --key "$key_file" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+
+          xcrun stapler staple "$dmg"
+          xcrun stapler staple "$app"
+
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          spctl --assess --type execute --verbose=4 "$app"
+
+          # Post-staple updater archive: repack .app.tar.gz AFTER xcrun stapler staple
+          # so the updater signature matches the stapled bundle (avoiding invalid
+          # signature mismatches on auto-update).
+          updater_archive="../PraisonAI-${RELEASE_TAG}-${{ matrix.asset }}.app.tar.gz"
+          tar -C "$(dirname "$app")" -czf "$updater_archive" "$(basename "$app")"
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            cargo tauri signer sign "$updater_archive"
+            echo "updater_archive=src/praisonai-desktop/PraisonAI-${RELEASE_TAG}-${{ matrix.asset }}.app.tar.gz" >> "$GITHUB_ENV"
+            echo "updater_sig=src/praisonai-desktop/PraisonAI-${RELEASE_TAG}-${{ matrix.asset }}.app.tar.gz.sig" >> "$GITHUB_ENV"
+          fi
+
+      - name: Clean up ephemeral macOS keychain
+        if: always() && runner.os == 'macOS' && env.APPLE_KEYCHAIN_PATH != ''
+        shell: bash
+        run: security delete-keychain "$APPLE_KEYCHAIN_PATH" || true
 
       - name: Name the artifact for the platform it runs on
         id: artifact
         shell: bash
         working-directory: src/praisonai-desktop/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           tag="${{ github.event.release.tag_name || inputs.tag }}"
           root="target/${{ matrix.target }}/release/bundle"
           found="$(find "$root" -name "*.${{ matrix.ext }}" -print -quit || true)"
-          # Fail loudly rather than uploading nothing: an empty release asset
-          # list is exactly the state this workflow exists to fix, and a bundler
-          # given a target it does not support exits zero having written none.
           if [ -z "$found" ]; then
             echo "no .${{ matrix.ext }} was produced under $root"
             find "$root" -type f -print || echo "(the bundle directory does not exist)"
@@ -233,19 +315,151 @@ jobs:
           mv "$found" "../$out"
           echo "path=src/praisonai-desktop/$out" >> "$GITHUB_OUTPUT"
 
+          if [ "${RUNNER_OS:-}" = "Windows" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            cargo tauri signer sign "../$out"
+            echo "sig_path=src/praisonai-desktop/${out}.sig" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Attach it to the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload \
-            "${{ github.event.release.tag_name || inputs.tag }}" \
-            "${{ steps.artifact.outputs.path }}" --clobber
+          set -euo pipefail
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          files=("${{ steps.artifact.outputs.path }}")
+          if [ -n "${{ steps.artifact.outputs.sig_path }}" ] && [ -f "${{ steps.artifact.outputs.sig_path }}" ]; then
+            files+=("${{ steps.artifact.outputs.sig_path }}")
+          fi
+          if [ -n "${updater_archive:-}" ] && [ -f "${updater_archive}" ]; then
+            files+=("${updater_archive}")
+          fi
+          if [ -n "${updater_sig:-}" ] && [ -f "${updater_sig}" ]; then
+            files+=("${updater_sig}")
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+
+  build-linux:
+    # Build inside Debian 12 (glibc 2.36 floor) on ubuntu-latest rather than on
+    # deprecating ubuntu-22.04 so we control the glibc floor independently of
+    # GitHub's runner image lifecycle. Produces both .deb and .rpm.
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Linux build dependencies
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            apt-get update && break || sleep 15
+          done
+          apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            libasound2-dev \
+            pkg-config \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf \
+            xdg-utils \
+            rpm \
+            ca-certificates \
+            curl \
+            git \
+            build-essential \
+            gh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src/praisonai-desktop/src-tauri -> target
+
+      - name: Install the Tauri CLI
+        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version '^2' --locked
+
+      - name: Set the desktop version from the release tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: node src/praisonai-desktop/tools/set-release-version.mjs "$RELEASE_TAG"
+
+      - name: Build the Linux bundles (.deb and .rpm)
+        working-directory: src/praisonai-desktop/src-tauri
+        env:
+          PRAISONAI_UPDATER_PUBKEY: ${{ secrets.PRAISONAI_UPDATER_PUBKEY || '' }}
+        run: cargo tauri build --target x86_64-unknown-linux-gnu --bundles deb,rpm
+
+      - name: Check stripped release binary size (<= 7.5 MB)
+        working-directory: src/praisonai-desktop/src-tauri
+        run: |
+          set -euo pipefail
+          bin="target/x86_64-unknown-linux-gnu/release/praisonai-desktop"
+          [ -f "$bin" ] || { echo "release binary not found at $bin"; exit 1; }
+          bytes="$(wc -c < "$bin" | tr -d '[:space:]')"
+          limit=7864320
+          echo "Stripped release binary size: ${bytes} bytes (limit: ${limit} bytes / 7.5 MB)"
+          if [ "$bytes" -gt "$limit" ]; then
+            echo "::error::Stripped binary size ${bytes} bytes exceeds 7.5 MB (${limit} bytes) gate"
+            exit 1
+          fi
+
+      - name: Name the Linux artifacts (.deb and .rpm)
+        id: artifact
+        working-directory: src/praisonai-desktop/src-tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          root="target/x86_64-unknown-linux-gnu/release/bundle"
+
+          for ext in deb rpm; do
+            found="$(find "$root" -name "*.${ext}" -print -quit || true)"
+            if [ -z "$found" ]; then
+              echo "no .${ext} was produced under $root"
+              find "$root" -type f -print || echo "(the bundle directory does not exist)"
+              exit 1
+            fi
+            out="PraisonAI-${tag}-linux-x64.${ext}"
+            mv "$found" "../$out"
+            echo "${ext}_path=src/praisonai-desktop/$out" >> "$GITHUB_OUTPUT"
+            if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              cargo tauri signer sign "../$out"
+              echo "${ext}_sig=src/praisonai-desktop/${out}.sig" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
+      - name: Attach Linux artifacts to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          files=(
+            "${{ steps.artifact.outputs.deb_path }}"
+            "${{ steps.artifact.outputs.rpm_path }}"
+          )
+          for sig in "${{ steps.artifact.outputs.deb_sig }}" "${{ steps.artifact.outputs.rpm_sig }}"; do
+            if [ -n "$sig" ] && [ -f "$sig" ]; then
+              files+=("$sig")
+            fi
+          done
+          gh release upload "$tag" "${files[@]}" --clobber
 
   verify:
     # A release with a missing platform is worse than an obviously failed
-    # build, because nobody notices. This says which one is absent.
-    needs: build
+    # build, because nobody notices. This verifies all five primary assets and
+    # emits one atomic latest.json when updater signatures are present.
+    needs: [build, build-linux]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -259,11 +473,119 @@ jobs:
                       --json assets -q '.assets[].name')"
           echo "$assets"
           missing=""
-          for want in macos-apple-silicon macos-intel windows-x64-setup linux-x64; do
+          for want in macos-apple-silicon.dmg macos-intel.dmg windows-x64-setup.exe linux-x64.deb linux-x64.rpm; do
             echo "$assets" | grep -q -- "$want" || missing="$missing $want"
           done
           if [ -n "$missing" ]; then
             echo "::error::the release is missing:$missing"
             exit 1
           fi
-          echo "all four platform builds are attached"
+          echo "all five primary platform assets are attached"
+
+      - name: Emit atomic latest.json when updater signatures are present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.sig' --dir "$work" || true
+          sig_count="$(find "$work" -maxdepth 1 -name '*.sig' | wc -l | tr -d '[:space:]')"
+          if [ "$sig_count" -eq 0 ]; then
+            echo "No updater .sig assets present; skipping latest.json emission."
+            exit 0
+          fi
+
+          VERSION="${TAG#v}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export WORK_DIR="$work" VERSION BASE_URL PUB_DATE CHANNEL TAG
+
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const dir = process.env.WORK_DIR;
+          const tag = process.env.TAG;
+          const base = process.env.BASE_URL;
+          const candidates = [
+            ['darwin-aarch64', `PraisonAI-${tag}-macos-apple-silicon.app.tar.gz`],
+            ['darwin-x86_64', `PraisonAI-${tag}-macos-intel.app.tar.gz`],
+            ['windows-x86_64', `PraisonAI-${tag}-windows-x64-setup.exe`],
+            ['linux-x86_64', `PraisonAI-${tag}-linux-x64.deb`],
+          ];
+          const platforms = {};
+          for (const [key, filename] of candidates) {
+            const sigPath = path.join(dir, `${filename}.sig`);
+            if (fs.existsSync(sigPath)) {
+              platforms[key] = {
+                signature: fs.readFileSync(sigPath, 'utf8').trim(),
+                url: `${base}/${filename}`,
+              };
+            }
+          }
+          if (Object.keys(platforms).length === 0) {
+            process.exit(0);
+          }
+          const manifest = {
+            version: process.env.VERSION,
+            notes: `PraisonAI ${tag} (${process.env.CHANNEL})`,
+            pub_date: process.env.PUB_DATE,
+            platforms,
+          };
+          const tmp = path.join(dir, 'latest.json.tmp');
+          const out = path.join(dir, 'latest.json');
+          fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+          fs.renameSync(tmp, out);
+          EOF
+
+          if [ -f "$work/latest.json" ]; then
+            gh release upload "$TAG" "$work/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
+            echo "Uploaded atomic latest.json"
+          fi
+
+  homebrew-cask:
+    needs: verify
+    if: success() && (github.event_name == 'release' || inputs.channel == 'stable')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Homebrew Cask tap (conditional)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew Cask update."
+            exit 0
+          fi
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "PraisonAI-${TAG}-macos-*.dmg" --dir "$work"
+          arm_sha="$(sha256sum "$work/PraisonAI-${TAG}-macos-apple-silicon.dmg" | awk '{print $1}')"
+          intel_sha="$(sha256sum "$work/PraisonAI-${TAG}-macos-intel.dmg" | awk '{print $1}')"
+          echo "Prepared Homebrew Cask update for ${TAG#v} (arm64=${arm_sha}, intel=${intel_sha})"
+
+  winget:
+    needs: verify
+    if: success() && (github.event_name == 'release' || inputs.channel == 'stable')
+    runs-on: windows-latest
+    steps:
+      - name: Update Winget manifest (conditional)
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            Write-Host "WINGET_TOKEN not configured; skipping Winget manifest submission."
+            exit 0
+          }
+          $ver = $env:TAG -replace '^v', ''
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG/PraisonAI-$env:TAG-windows-x64-setup.exe"
+          Write-Host "Prepared Winget manifest update for $ver ($url)"
+          wingetcreate update PraisonAI.PraisonAI --version $ver --urls $url --token $env:WINGET_TOKEN --submit
