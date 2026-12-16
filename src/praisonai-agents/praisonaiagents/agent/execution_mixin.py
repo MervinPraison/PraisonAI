@@ -562,7 +562,7 @@ class ExecutionMixin:
 
         def _execute():
             if self.planning:
-                _result = self._start_with_planning(prompt, **kwargs)
+                _result = self._start_with_planning(prompt, show_progress=False, **kwargs)
             else:
                 _result = self.chat(prompt, **kwargs)
             # Auto-save session if enabled
@@ -969,70 +969,101 @@ class ExecutionMixin:
             return results[0]["result"]
         return await execute_prompt(self._planning_compilation_prompt(results))
 
-    def _start_with_planning(self, prompt: str, **kwargs):
-        """Execute with planning mode - creates plan then executes each step."""
-        from rich.console import Console
+    def _start_with_planning(self, prompt: str, *, show_progress=None, **kwargs):
+        """Execute with planning mode - creates plan then executes each step.
+
+        Progress panels are printed only when ``show_progress`` is true (default:
+        ``self.verbose``), so ``run()`` stays silent. Like the async path, the
+        plan stops at the first step that fails or is blocked, recording
+        ``planning_failed`` on ``last_stop_reason``.
+        """
         from rich.panel import Panel
         from rich.markdown import Markdown
-        
-        console = _get_console()()
-        
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
+        if show_progress is None:
+            show_progress = bool(getattr(self, "verbose", False))
+        console = _get_console()() if show_progress else None
+
+        def show(*args):
+            if console is not None:
+                console.print(*args)
+
+        def execute_prompt(step_prompt):
+            self._last_error = None
+            with self._track_planned_turn() as turn:
+                result = self.chat(step_prompt, **kwargs)
+            if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+                if turn.blocked or result is None:
+                    self._last_stop_reason = _PLANNING_FAILED
+                    self._last_error = self._last_error or RuntimeError(
+                        "A planned turn was blocked by a guardrail or hook"
+                        if turn.blocked else "A planned turn did not complete"
+                    )
+            return result
+
+        self._last_stop_reason = "completed"
+        self._last_error = None
+
         # Step 1: Create the plan
-        console.print("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
-        console.print("[dim]Creating implementation plan...[/dim]\n")
-        
+        show("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
+        show("[dim]Creating implementation plan...[/dim]\n")
+
         planner = self._get_planning_agent()
         plan = planner.create_plan_sync(request=prompt, agents=[self])
-        
+
         if not plan or not plan.steps:
-            console.print("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
+            show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
             return self.chat(prompt, **kwargs)
-        
+
         # Display the plan
-        console.print(Panel(
+        show(Panel(
             Markdown(plan.to_markdown()),
             title="[bold green]Generated Plan[/bold green]",
             border_style="green"
         ))
-        
+
         # Step 2: Execute each step
-        console.print("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
-        
+        show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
+
         results = []
         context = ""
-        
+        bar_length = 30
+
         for i, step in enumerate(plan.steps):
             progress = (i + 1) / len(plan.steps)
-            bar_length = 30
             filled = int(bar_length * progress)
             bar = "█" * filled + "░" * (bar_length - filled)
-            
-            console.print(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
-            console.print(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
-            
+
+            show(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
+            show(f"\n[bold]📌 Step {i + 1}/{len(plan.steps)}:[/bold] {step.description[:60]}...")
+
             # Build prompt with context from previous steps
             step_prompt = step.description
             if context:
                 step_prompt = f"{step.description}\n\nContext from previous steps:\n{context}"
-            
-            # Execute the step
-            result = self.chat(step_prompt, **kwargs)
+
+            # Execute the step; stop at the first failed or blocked step
+            result = execute_prompt(step_prompt)
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+                show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
+                return result
             results.append({"step": i + 1, "description": step.description, "result": result})
-            
+
             # Update context for next step (use full result, not truncated)
-            context += f"\n\nStep {i + 1} result: {result if result else 'No result'}"
-            
-            console.print(f"   [green]✅ Completed[/green]")
-        
-        console.print(f"\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
-        console.print(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
-        console.print(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
-        
+            context += f"\n\nStep {i + 1} result: {result}"
+
+            show("   [green]✅ Completed[/green]")
+
+        show("\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
+        show(f"[dim]Progress: [{'█' * bar_length}] 100%[/dim]")
+        show(f"Completed {len(plan.steps)}/{len(plan.steps)} steps!\n")
+
         # Compile all results into a comprehensive final output
         if len(results) > 1:
-            console.print("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
-            console.print("[dim]Creating comprehensive output from all steps...[/dim]\n")
-            return self.chat(self._planning_compilation_prompt(results), **kwargs)
+            show("\n[bold blue]📝 COMPILING FINAL REPORT[/bold blue]")
+            show("[dim]Creating comprehensive output from all steps...[/dim]\n")
+            return execute_prompt(self._planning_compilation_prompt(results))
 
         # Return the single result if only one step
         return results[0]["result"] if results else None
