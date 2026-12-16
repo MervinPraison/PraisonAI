@@ -114,3 +114,51 @@ def test_unknown_error_still_opaque_500(agents_file, monkeypatch):
         assert resp.status_code == 500, route
         assert secret not in resp.text
         assert resp.json()["error"] == "Internal server error"
+
+
+@pytest.mark.parametrize("status, code, expected", [
+    (401, "invalid_api_key", (401, "auth")),
+    (429, "rate_limit_exceeded", (429, "rate_limit")),
+    (404, "model_not_found", (422, "model_not_entitled")),
+])
+def test_native_provider_failure_reaches_the_route(agents_file, monkeypatch, tmp_path, status, code, expected):
+    import httpx
+    from pathlib import Path
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    Path(agents_file).write_text(
+        "framework: praisonai\n"
+        "roles:\n"
+        "  worker:\n"
+        "    role: Worker\n"
+        "    goal: Respond to requests\n"
+        "    backstory: A simple worker\n"
+        "    llm:\n"
+        "      model: gpt-4o-mini\n"
+        "      max_retries: 0\n"
+    )
+    send = httpx.Client.send
+
+    def fail_completion(self, request, **kwargs):
+        if request.url.host == "testserver":
+            return send(self, request, **kwargs)
+        assert request.url.host == "api.openai.com"
+        return httpx.Response(
+            status,
+            request=request,
+            json={"error": {"code": code, "message": "Controlled provider failure"}},
+        )
+
+    async def afail_completion(self, request, **kwargs):
+        return fail_completion(self, request, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "send", fail_completion)
+    monkeypatch.setattr(httpx.AsyncClient, "send", afail_completion)
+
+    for app, route in _apps(agents_file):
+        with TestClient(app) as client:
+            result = client.post(route, json={"query": "Hello"})
+        assert result.status_code == expected[0], result.text
+        assert result.json()["code"] == expected[1]
+        assert "Controlled provider failure" not in result.text

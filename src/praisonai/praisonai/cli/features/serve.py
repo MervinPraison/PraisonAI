@@ -61,63 +61,47 @@ def _internal_error():
     )
 
 
-def _exception_text_chain(exc: BaseException) -> str:
-    """Flatten ``exc`` + cause/context messages for safe classification only."""
-    parts: List[str] = []
-    seen: set[int] = set()
-    current: Optional[BaseException] = exc
-    while current is not None and id(current) not in seen:
+def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
+    """Map provider failures to fixed HTTP payloads without internal details."""
+    from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
+
+    seen = set()
+    current = exc
+    while isinstance(current, Exception) and id(current) not in seen:
         seen.add(id(current))
-        parts.append(f"{type(current).__name__}: {current}")
-        current = current.__cause__ or current.__context__
-    return "\n".join(parts)
+        message = str(current).lower()
+        if (
+            getattr(current, "code", None) == "model_not_found"
+            or getattr(current, "error_category", None) == "model_not_found"
+            or "model_not_found" in message
+            or "does not have access to model" in message
+            or ("the model `" in message and "does not exist" in message)
+        ):
+            return {
+                "status": 422,
+                "code": "model_not_entitled",
+                "error": (
+                    "Configured LLM model is unavailable for this API key. "
+                    "Set llm: in agents.yaml or PRAISONAI_MODEL to a model your project can use."
+                ),
+            }
 
-
-def _classify_agents_exception(exc: BaseException) -> Optional[Dict[str, Any]]:
-    """Map known LLM/provider failures to a safe client payload.
-
-    Returns ``None`` for unknown errors (caller should use :func:`_internal_error`).
-    Never includes exception text, paths, or provider bodies — only fixed strings
-    (regression #6268).
-    """
-    text = _exception_text_chain(exc).lower()
-    name = type(exc).__name__.lower()
-
-    if (
-        "authenticationerror" in name
-        or "invalid_api_key" in text
-        or "incorrect api key" in text
-        or "invalid api key" in text
-        or "authentication failed" in text
-    ):
-        return {
-            "status": 401,
-            "code": "auth",
-            "error": "Authentication failed for the configured LLM provider",
-        }
-
-    if "ratelimiterror" in name or "rate limit" in text or "rate_limit" in text:
-        return {
-            "status": 429,
-            "code": "rate_limit",
-            "error": "LLM provider rate limit exceeded",
-        }
-
-    # Typical OpenAI project gating when catalogue/default model is not entitled.
-    if (
-        "does not have access to model" in text
-        or "model_not_found" in text
-        or ("the model `" in text and "does not exist" in text)
-        or ("model" in text and "not found" in text and "404" in text)
-    ):
-        return {
-            "status": 422,
-            "code": "model_not_entitled",
-            "error": (
-                "Configured LLM model is unavailable for this API key. "
-                "Set llm: in agents.yaml or PRAISONAI_MODEL to a model your project can use."
-            ),
-        }
+        category = classify_error(current)
+        if category == ErrorCategory.AUTH:
+            return {
+                "status": 401,
+                "code": "auth",
+                "error": "Authentication failed for the configured LLM provider",
+            }
+        if category == ErrorCategory.RATE_LIMIT:
+            return {
+                "status": 429,
+                "code": "rate_limit",
+                "error": "LLM provider rate limit exceeded",
+            }
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
 
     return None
 
