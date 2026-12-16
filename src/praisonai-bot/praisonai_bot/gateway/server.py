@@ -544,7 +544,8 @@ class _ClientConn:
         returned so the client stays connected. Its sequence number is never
         delivered, so the client's gap detection triggers a resync.
         """
-        if droppable and not self._closed and not self._admits(self._frame_size(data)):
+        size = self._frame_size(data)
+        if droppable and not self._closed and not self._admits(size):
             self.shed_frames += 1
             logger.debug(
                 "Shed droppable frame for slow client %s (total shed=%d)",
@@ -552,7 +553,7 @@ class _ClientConn:
                 self.shed_frames,
             )
             return True
-        return self._offer(data)
+        return self._offer(data, size)
 
     def _admits(self, size: int) -> bool:
         """Return whether a frame of ``size`` bytes fits within the ceilings.
@@ -573,7 +574,7 @@ class _ClientConn:
             return False
         return True
 
-    def _offer(self, data: Any) -> bool:
+    def _offer(self, data: Any, size: Optional[int] = None) -> bool:
         if self._closed:
             return False
         # Lazily start the drain task. When a client is registered from a
@@ -584,7 +585,8 @@ class _ClientConn:
         # accumulating silently until the client is spuriously evicted.
         if self._task is None:
             self.start()
-        size = self._frame_size(data)
+        if size is None:
+            size = self._frame_size(data)
         if not self._admits(size):
             return False
         self._queue.put_nowait((data, size))
