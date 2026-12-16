@@ -255,10 +255,6 @@ class JobExecutor:
                 
                 logger.info(f"Job succeeded: {job.id}")
                 
-                # Send webhook if configured
-                if job.webhook_url:
-                    await self._send_webhook(job)
-                
             except asyncio.TimeoutError:
                 job.fail(f"Job timed out after {job.timeout}s")
                 await self.store.save(job)
@@ -279,9 +275,8 @@ class JobExecutor:
                 await self._notify_progress(job)
                 logger.error(f"Job failed: {job.id} - {e}")
                 
-                # Send webhook for failures too
-                if job.webhook_url:
-                    await self._send_webhook(job)
+            if job.webhook_url:
+                await self._send_webhook(job)
     
     async def _run_agent(self, job: Job) -> Any:
         """
