@@ -85,6 +85,20 @@ class TestHelperFunctions:
         
         assert test_file.exists()
         assert test_file.read_bytes() == b"hello world"
+
+    def test_atomic_write_cleans_up_temp_file_without_double_close_on_replace_error(self, tmp_path, monkeypatch):
+        """Replace failure preserves the original exception and removes the temp file."""
+        test_file = tmp_path / "test.txt"
+
+        def fail_replace(src, dst):
+            raise PermissionError("simulated replace failure")
+
+        monkeypatch.setattr("os.replace", fail_replace)
+        with pytest.raises(PermissionError, match="simulated replace failure"):
+            _atomic_write(test_file, b"hello world")
+
+        assert not test_file.exists()
+        assert list(tmp_path.glob("*.tmp")) == []
     
     def test_atomic_write_json(self, tmp_path):
         """Test atomic JSON write."""

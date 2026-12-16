@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-train"
-version = "0.3.1"
+version = "0.3.3"
 description = "Training for PraisonAI — LLM fine-tuning (Unsloth) and iterative agent training extracted from the praisonai wrapper."
 readme = "README.md"
 license = "MIT"
@@ -21,10 +21,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Heavy ML stack for `praisonai-train llm` / vision fine-tuning.
+# Heavy ML stack for fine-tuning on an NVIDIA (CUDA) GPU: `praisonai-train llm`,
+# vision and text diffusion. Named after the `cuda` backend in
+# praisonai_train/train/backend.py; `[mlx]` below is the Apple Silicon one.
 # Mirrors praisonai_train/setup/setup_conda_env.sh (the conda path remains the
 # recommended GPU install; this extra is the pip approximation).
-llm = [
+cuda = [
     # `praisonai-train llm` starts its trainer itself
     # (praisonai_train.train.llm.launch), so this extra needs neither
     # praisonai-code nor the praisonai wrapper: Tier 2 packages depend only on
@@ -52,8 +54,12 @@ llm = [
     # and unsloth still installs it for older hubs.
     "huggingface_hub>=0.34.0",
 ]
+# Old name for [cuda]; kept so existing install lines keep working.
+llm = [
+    "praisonai-train[cuda]",
+]
 vision = [
-    "praisonai-train[llm]",
+    "praisonai-train[cuda]",
 ]
 # Apple Silicon Macs: unsloth routes FastLanguageModel / FastModel / SFTTrainer
 # to MLX when unsloth_zoo's mlx extra (mlx, mlx-lm, mlx-vlm) is installed.
@@ -68,7 +74,7 @@ mlx = [
 # `praisonai-train serve --engine vllm|sglang` (Linux + CUDA GPU).
 vllm = ["vllm"]
 sglang = ["sglang[all]"]
-# `task: embedding`: sentence-transformers trains it; unsloth (from [llm]) is
+# `task: embedding`: sentence-transformers trains it; unsloth (from [cuda]) is
 # used when present for FastSentenceTransformer, otherwise plain PyTorch.
 embedding = [
     "sentence-transformers>=5.0.0",
@@ -76,7 +82,7 @@ embedding = [
     "peft>=0.18.0",
 ]
 # `task: speech`: Whisper / AutoModelForSpeechSeq2Seq on transformers (+ peft
-# for LoRA); unsloth (from [llm]) is used when present. Audio is read with
+# for LoRA); unsloth (from [cuda]) is used when present. Audio is read with
 # soundfile and resampled with scipy (no FFmpeg / torchcodec needed).
 audio = [
     "transformers>=4.52.4",
@@ -94,7 +100,7 @@ reranker = [
     "peft>=0.19.1",
 ]
 # `task: image`: LoRA for text-to-image diffusion models (diffusers + peft;
-# unsloth has no image generation, so this extra does not pull [llm]).
+# unsloth has no image generation, so this extra does not pull [cuda]).
 image = [
     "torch>=2.6.0",
     "diffusers>=0.32.0",
@@ -105,7 +111,7 @@ image = [
     "safetensors>=0.4",
 ]
 # `task: classification`: AutoModelForSequenceClassification + peft LoRA;
-# unsloth (from [llm]) is used when present for FastModel, otherwise plain PyTorch.
+# unsloth (from [cuda]) is used when present for FastModel, otherwise plain PyTorch.
 classification = [
     "torch>=2.6.0",
     "transformers[sentencepiece]>=4.52.4",
@@ -113,7 +119,7 @@ classification = [
     "peft>=0.18.0",
     "accelerate>=0.34.1",
 ]
-# `task: tts`: transformers + peft (unsloth from [llm] is used when present);
+# `task: tts`: transformers + peft (unsloth from [cuda] is used when present);
 # snac encodes Orpheus audio, soundfile/scipy read and resample clips.
 tts = [
     "torch>=2.6.0",
@@ -130,7 +136,7 @@ docs = [
     "pypdf>=4.0",
 ]
 all = [
-    "praisonai-train[llm,vision,embedding,reranker,classification,image,audio,tts,docs]",
+    "praisonai-train[cuda,vision,embedding,reranker,classification,image,audio,tts,docs]",
 ]
 
 [project.urls]

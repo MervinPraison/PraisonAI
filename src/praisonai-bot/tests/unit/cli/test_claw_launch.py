@@ -90,3 +90,27 @@ def test_sigterm_to_the_launcher_stops_the_server(tmp_path):
     finally:
         if launcher.poll() is None:
             launcher.kill()
+
+
+def _invoke(name, monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.app import app as bot_app
+
+    # Stop right after the notice: report the dashboard extra as missing.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a, **k: None if n == "praisonaiui" else object())
+    return CliRunner().invoke(bot_app, [name])
+
+
+def test_dashboard_is_the_command_and_claw_is_a_deprecated_alias(monkeypatch, tmp_path):
+    from praisonai_bot.cli.app import app as bot_app
+
+    group = typer.main.get_command(bot_app)
+    names = group.list_commands(None)
+    assert "dashboard" in names and "claw" not in names
+    assert group.get_command(None, "claw") is not None
+
+    dash = _invoke("dashboard", monkeypatch, tmp_path)
+    claw = _invoke("claw", monkeypatch, tmp_path)
+    assert "deprecated" not in dash.output
+    assert "'praisonai-bot claw' is deprecated" in claw.output

@@ -314,3 +314,110 @@ async def test_cancelled_limiter_wait_accounts_for_usage_even_over_budget(cancel
     assert limiter.acquires == 2
     assert agent.cost_summary == {"tokens_in": 10, "tokens_out": 3, "cost": 0.02, "llm_calls": 1}
     assert not agent.chat_history
+
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat"])
+@pytest.mark.parametrize("tool_followup", [False, True])
+def test_reported_token_usage_delays_next_request(entry, tool_followup):
+    from praisonaiagents.llm import RateLimiter
+
+    now = 0.0
+    calls = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    async def advance_async(seconds):
+        advance(seconds)
+
+    limiter = RateLimiter(tokens_per_minute=60, burst=1)
+    limiter._get_time = lambda: now
+    limiter._sleep = advance
+    limiter._async_sleep = advance_async
+    limiter.reset()
+
+    async def complete(**_kwargs):
+        calls.append(now)
+        tool_call = None
+        if tool_followup and len(calls) == 1:
+            tool_call = SimpleNamespace(
+                id="lookup-1",
+                type="function",
+                function=SimpleNamespace(name="_lookup", arguments="{}"),
+            )
+        response = _response(tool_call=tool_call)
+        response.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=3)
+        return response
+
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Answer", rules=False, output="silent",
+        tools=[_lookup] if tool_followup else None,
+        execution=ExecutionConfig(rate_limiter=limiter),
+    )
+
+    async def chat_twice():
+        assert await agent.achat("first", stream=False) == "done"
+        if not tool_followup:
+            assert await agent.achat("second", stream=False) == "done"
+
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=False),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock,
+                     return_value=_provider(AsyncMock(side_effect=complete))),
+    ):
+        if entry == "chat":
+            assert agent.chat("first", stream=False) == "done"
+            if not tool_followup:
+                assert agent.chat("second", stream=False) == "done"
+        else:
+            asyncio.run(chat_twice())
+
+    assert calls == [0.0, 12.0]
+    assert limiter.available_api_tokens == pytest.approx(-13.0)
+
+
+@pytest.mark.parametrize("entry", ["chat", "achat"])
+def test_token_limited_responses_does_not_fall_back_after_budget_stop(entry):
+    from praisonaiagents.llm import RateLimiter
+
+    response = {
+        "status": "completed",
+        "output": [{
+            "type": "function_call", "call_id": "lookup-1",
+            "name": "_lookup", "arguments": "{}",
+        }],
+        "usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13},
+    }
+    primary = AsyncMock(return_value=response)
+    fallback = AsyncMock(return_value=_response())
+    limiter = RateLimiter(tokens_per_minute=600, burst=100)
+    agent = Agent(
+        model="gpt-4o-mini", instructions="Check status", tools=[_lookup],
+        output="silent", rules=False,
+        execution=ExecutionConfig(
+            rate_limiter=limiter, max_budget=0.01, on_budget_exceeded="stop",
+        ),
+    )
+
+    def actual_cost(_prompt_tokens, _completion_tokens, *, response=None, **_kwargs):
+        return 0.02 if response is not None else 0.0
+
+    with (
+        patch.object(OpenAIClient, "_use_responses_api", return_value=True),
+        patch.object(OpenAIClient, "async_client", new_callable=PropertyMock,
+                     return_value=_provider(fallback, responses=primary)),
+        patch.object(agent, "_calculate_llm_cost", side_effect=actual_cost),
+    ):
+        if entry == "chat":
+            with pytest.raises(BudgetExceededError):
+                agent.chat("Check status", stream=False)
+        else:
+            with pytest.warns(FutureWarning, match="BudgetExceededError"):
+                assert asyncio.run(agent.achat("Check status", stream=False)) is None
+            assert isinstance(agent._last_error, BudgetExceededError)
+
+    primary.assert_awaited_once()
+    fallback.assert_not_awaited()
+    assert agent.cost_summary == {"tokens_in": 10, "tokens_out": 3, "cost": 0.02, "llm_calls": 1}

@@ -14,7 +14,7 @@ Usage:
 
 import asyncio
 from praisonaiagents import Agent
-from praisonaiagents.background import BackgroundRunner, BackgroundConfig, TaskStatus
+from praisonaiagents.background import BackgroundRunner, BackgroundConfig
 
 
 async def main():
@@ -65,21 +65,22 @@ async def main():
     )
     print(f"✅ Submitted analysis task: {task2.id[:8]}")
     
-    # List all tasks
+    # Store IDs to track one batch on a shared runner.
+    batch_ids = [task1.id, task2.id]
     print("\n--- Task Status ---")
-    for task in runner.tasks:
-        print(f"  [{task.id[:8]}] {task.status.value}")
+    for snapshot in runner.list_tasks(task_ids=batch_ids):
+        print(f"  [{snapshot['id']}] {snapshot['status']}")
     
     # Wait for tasks to complete
     print("\n--- Waiting for Tasks ---")
-    await task1.wait(timeout=10.0)
-    await task2.wait(timeout=10.0)
+    # One deadline for the batch. Unfinished tasks keep running after it.
+    snapshots = await runner.wait_tasks(batch_ids, timeout=10.0)
     
     # Final results
     print("\n--- Results ---")
-    for task in [task1, task2]:
-        status = "✅" if task.status == TaskStatus.COMPLETED else "❌"
-        print(f"  {status} {task.result}")
+    for snapshot in snapshots:
+        value = snapshot["error"] if snapshot["error"] is not None else snapshot["result"]
+        print(f"  {snapshot['status']}: {value}")
     
     # Cleanup
     runner.clear_completed()

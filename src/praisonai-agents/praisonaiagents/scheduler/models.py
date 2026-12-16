@@ -289,6 +289,11 @@ class ScheduleJob:
         agent_id: Optional owning agent.
         session_target: ``"main"`` injects into running session;
                         ``"isolated"`` creates a fresh agent turn.
+        session_id: Optional conversation a ``"main"`` job continues,
+                    independent of ``delivery`` so a silent job can keep
+                    context without a notification channel. Ignored for
+                    ``"isolated"`` jobs; when unset a ``"main"`` job falls
+                    back to the legacy ``delivery.session_id``.
         enabled: Toggle without deleting.
         delete_after_run: Auto-remove after first execution (one-shot).
                           Sugar for ``max_runs=1``; either retires the job.
@@ -476,8 +481,13 @@ class ScheduleJob:
     hold_until: Optional[float] = None
     idle_only: bool = False
     idle_threshold_seconds: Optional[float] = None
+    session_id: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.session_id is not None:
+            if not isinstance(self.session_id, str) or not self.session_id.strip():
+                raise ValueError("session_id must be a non-empty string")
+            self.session_id = self.session_id.strip()
         if not isinstance(self.idle_only, bool):
             raise ValueError("idle_only must be a boolean")
         if self.idle_threshold_seconds is not None:
@@ -485,6 +495,13 @@ class ScheduleJob:
             if value is None:
                 raise ValueError("idle_threshold_seconds must be finite and nonnegative")
             self.idle_threshold_seconds = value
+
+    @property
+    def execution_session_id(self) -> Optional[str]:
+        """Conversation continued by a main-session job."""
+        if self.session_target != "main":
+            return None
+        return self.session_id or (self.delivery.session_id if self.delivery else None)
 
     # ── bounded-run retirement ───────────────────────────────────────
 
@@ -551,6 +568,8 @@ class ScheduleJob:
             "created_at": self.created_at,
             "last_run_at": self.last_run_at,
         }
+        if self.session_id:
+            d["session_id"] = self.session_id
         # Bounded-run stop conditions. Only persist when configured / non-zero
         # so unbounded jobs stay byte-for-byte unchanged and fully backward
         # compatible; ``run_count`` is persisted only once it starts counting.
@@ -652,14 +671,19 @@ class ScheduleJob:
             context_from = [str(r).strip() for r in context_from if str(r).strip()]
             if not context_from:
                 context_from = None
+        session_target = d.get("session_target", "isolated")
+        saved_session_id = d.get("session_id")
+        session_id = saved_session_id.strip() if isinstance(saved_session_id, str) else None
+        invalid_binding = session_target == "main" and saved_session_id is not None and not session_id
         job = cls(
             id=d.get("id", uuid.uuid4().hex[:12]),
             name=d.get("name", ""),
             schedule=Schedule.from_dict(sched_data) if isinstance(sched_data, dict) else Schedule(),
             message=d.get("message", ""),
             agent_id=d.get("agent_id"),
-            session_target=d.get("session_target", "isolated"),
-            enabled=d.get("enabled", True),
+            session_target=session_target,
+            session_id=session_id or None,
+            enabled=False if invalid_binding else d.get("enabled", True),
             delete_after_run=d.get("delete_after_run", False),
             max_runs=d.get("max_runs"),
             run_count=d.get("run_count", 0),

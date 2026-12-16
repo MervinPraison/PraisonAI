@@ -190,3 +190,13 @@ def test_drain_timeout_from_constructor_used_by_default():
     botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
     abandoned = asyncio.run(botos.drain())  # no explicit timeout -> use ctor value
     assert abandoned == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_distinguishes_scheduled_and_session_work(caplog):
+    botos = BotOS()
+    botos._running_schedules = 1
+    botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
+
+    assert await botos.drain(timeout=0.01) == 2
+    assert "agent_turns=1, scheduled_runs=1" in caplog.text

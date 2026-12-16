@@ -5,6 +5,7 @@ Provides HTTP endpoints for job management.
 """
 
 import asyncio
+import json
 import logging
 from typing import Optional
 from datetime import datetime, timezone
@@ -308,7 +309,7 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
                         last_status = current_job.status
                         yield {
                             "event": "status",
-                            "data": f'{{"status": "{current_job.status.value}", "job_id": "{job_id}"}}'
+                            "data": json.dumps({"status": current_job.status.value, "job_id": job_id}),
                         }
                     
                     # Send progress update if changed
@@ -316,22 +317,23 @@ def create_router(store: JobStore, executor: JobExecutor) -> APIRouter:
                         last_progress = current_job.progress_percentage
                         yield {
                             "event": "progress",
-                            "data": f'{{"percentage": {current_job.progress_percentage}, "step": "{current_job.progress_step or ""}"}}'
+                            "data": json.dumps({
+                                "percentage": current_job.progress_percentage,
+                                "step": current_job.progress_step or "",
+                            }),
                         }
                     
                     # Check if complete
                     if current_job.is_terminal:
                         if current_job.status == JobStatus.SUCCEEDED:
-                            result_str = str(current_job.result).replace('"', '\\"')[:1000]
                             yield {
                                 "event": "result",
-                                "data": f'{{"result": "{result_str}"}}'
+                                "data": json.dumps({"result": str(current_job.result)[:1000]}),
                             }
                         elif current_job.status == JobStatus.FAILED:
-                            error_str = (current_job.error or "Unknown error").replace('"', '\\"')
                             yield {
                                 "event": "error",
-                                "data": f'{{"error": "{error_str}"}}'
+                                "data": json.dumps({"error": current_job.error or "Unknown error"}),
                             }
                         elif current_job.status == JobStatus.CANCELLED:
                             yield {

@@ -35,6 +35,15 @@ def _tool_turns_for_response(captured, response):
     return next((turns for result, turns in reversed(captured) if result is response), [])
 
 
+def _rebind_tool_turns(original, replacement):
+    """Associate a rewritten answer with the provider response's tool turns."""
+    captured = _captured_tool_turns.get()
+    if captured is not None and original is not replacement:
+        turns = _tool_turns_for_response(captured, original)
+        if turns:
+            captured.append((replacement, turns))
+
+
 class _StreamToolCalls:
     """Assemble parallel calls from OpenAI-compatible streaming deltas."""
 

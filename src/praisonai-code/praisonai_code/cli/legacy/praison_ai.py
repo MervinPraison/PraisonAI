@@ -1631,7 +1631,7 @@ class PraisonAI:
             
             
             elif args.command == 'claw':
-                # Claw command - PraisonAI Dashboard (same app as `praisonai dashboard`)
+                # Deprecated alias of `praisonai dashboard` (prints a notice)
                 # Routes to Typer CLI for claw command (launches AIUI dashboard)
                 from ..app import app as typer_app, register_commands
                 register_commands()

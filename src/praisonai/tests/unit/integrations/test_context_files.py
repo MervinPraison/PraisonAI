@@ -58,6 +58,37 @@ def test_monorepo_layering_order_root_then_nearer(project):
     assert out.index("ROOT") < out.index("PACKAGE")
 
 
+def test_terminal_and_python_include_all_startup_ancestors(project, monkeypatch, tmp_path):
+    from praisonaiagents import Agent
+    from praisonaiagents.config import RulesConfig
+    from praisonaiagents.model_harness import ScriptedModel
+
+    root, leaf = project
+    (root / ".git").mkdir()
+    markers = ("PROJECT_ROOT_RULE", "PROJECT_MIDDLE_RULE", "PROJECT_LEAF_RULE")
+    for directory, marker in zip((root, leaf.parent, leaf), markers):
+        (directory / "AGENTS.md").write_text(marker, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home" / ".praisonai"))
+    monkeypatch.chdir(leaf)
+
+    terminal = load_context_files(cwd=leaf)
+    model = ScriptedModel(["ok"])
+    agent = Agent(
+        instructions="Check project rules",
+        llm=model,
+        rules=RulesConfig(workspace_path=str(leaf)),
+    )
+    agent.start("Apply project rules")
+    python = model.requests[0].system_prompt
+
+    assert terminal.split() == list(markers)
+    assert all(python.count(marker) == 1 for marker in markers)
+    assert [python.index(marker) for marker in reversed(markers)] == sorted(
+        python.index(marker) for marker in markers
+    )
+
+
 def test_walk_up_disabled_only_reads_cwd(project):
     root, nested = project
     (root / "AGENTS.md").write_text("ROOT")

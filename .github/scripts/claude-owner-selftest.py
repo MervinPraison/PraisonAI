@@ -487,8 +487,8 @@ class OwnerClaudeTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
 
     def test_review_quota_default_and_lookup_failure(self):
-        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '50'", WORKFLOW.read_text())
-        ids = [str(3000 + i) for i in range(50)]
+        self.assertIn("vars.CLAUDE_MAX_DAILY_PR_REVIEWS || '75'", WORKFLOW.read_text())
+        ids = [str(3000 + i) for i in range(75)]
         env = dict(GITHUB_EVENT_NAME="pull_request", GH_DAILY_RUN_IDS="\n".join(ids[:-1]))
         self.run_handler("review-pr", "prepare", **env)
         self.assertNotIn("skip=true", (self.root / "output").read_text())
@@ -497,7 +497,7 @@ class OwnerClaudeTest(unittest.TestCase):
         result = self.run_handler("review-pr", "prepare", GH_JOBS_FAILURE="1", **env)
         self.assertIn("Could not verify", result.stdout)
         result = self.run_handler("review-pr", "prepare", **env)
-        self.assertIn("50/50 pull_request runs", result.stdout)
+        self.assertIn("75/75 pull_request runs", result.stdout)
 
     def test_pull_request_daily_limit_and_review_dedupe(self):
         out_path = self.root / "output"

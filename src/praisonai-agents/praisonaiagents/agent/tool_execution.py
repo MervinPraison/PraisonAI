@@ -20,8 +20,9 @@ import contextvars
 import concurrent.futures
 import threading
 import random
+from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
-from ..errors import ToolExecutionError
+from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
@@ -47,6 +48,22 @@ def _class_tool_arguments(method, arguments):
         for key, value in arguments.items()
         if key != "self" and (accepts_extra_keywords or key in parameters)
     }
+
+
+def _with_tool_idempotency_key(target, arguments, state):
+    """Use the journal key, or fill a tool's explicit retry key parameter."""
+    try:
+        from .durable import _accepts_idempotency_key, get_durable_idempotency_key
+    except ImportError:
+        return arguments
+
+    durable_key = get_durable_idempotency_key()
+    key = durable_key or (state.metadata.get("idempotency_key") if state is not None else None)
+    if not key or (not durable_key and arguments.get("idempotency_key") not in (None, "")):
+        return arguments
+    if not _accepts_idempotency_key(target, allow_kwargs=bool(durable_key)):
+        return arguments
+    return {**arguments, "idempotency_key": key}
 
 
 def _loaded_mcp_class():
@@ -149,10 +166,16 @@ def _scalar_types():
             uuid.UUID, decimal.Decimal, pathlib.PurePath)
 
 
-def _coerce_value(value, annotation):
+class _ToolArgumentError(ValueError, PraisonAIError):
+    """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
+
+
+def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
-    Returns ``value`` unchanged when it cannot be converted.
+    Outside tool dispatch, failed conversions return ``value`` unchanged.
+    A tool argument that fails Pydantic validation raises ``_ToolArgumentError``
+    when ``strict_model`` is enabled.
     """
     import collections.abc as cabc
     import types
@@ -163,10 +186,20 @@ def _coerce_value(value, annotation):
     origin, args = get_origin(annotation), get_args(annotation)
     if origin is _Union or origin is getattr(types, "UnionType", _Union):  # Optional/Union, X | Y
         members = [a for a in args if a is not type(None)]
-        if value is None or any(isinstance(a, type) and isinstance(value, a) for a in members):
+        if value is None or any(
+            a is not typing.Any and isinstance(a, type) and isinstance(value, a)
+            for a in members
+        ):
             return value
+        model_error = None
         for arg in members:
-            coerced = _coerce_value(value, arg)
+            if arg is typing.Any:
+                return value
+            try:
+                coerced = _coerce_value(value, arg, strict_model=strict_model)
+            except _ToolArgumentError as e:
+                model_error = e
+                continue  # another union member may accept the value
             # Inside a union, skip lossy scalar casts ("1.5"->1, "5"->False).
             if arg is int and coerced is not value and not _int_cast_exact(value, coerced):
                 continue
@@ -177,6 +210,10 @@ def _coerce_value(value, annotation):
             # Only accept a member's result if it actually produced that type.
             if coerced is not value and (not isinstance(target, type) or isinstance(coerced, target)):
                 return coerced
+            if model_error is not None and isinstance(target, type) and isinstance(value, target):
+                return value
+        if strict_model and model_error is not None:
+            raise model_error
         return value
     original = value  # returned whenever conversion does not succeed
     try:
@@ -205,24 +242,31 @@ def _coerce_value(value, annotation):
             if stripped[:1] in ('[', '{'):
                 value = json.loads(stripped)
         if is_model and isinstance(value, dict):
-            return container.model_validate(value)
+            try:
+                return container.model_validate(value)
+            except ValueError as e:  # pydantic.ValidationError: field paths and messages
+                if not strict_model:
+                    return original
+                raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
-            return container(**{k: _coerce_value(v, hints[k]) if k in hints else v
+            return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
                                 for k, v in value.items()})
         if isinstance(value, (list, tuple)) and not isinstance(value, str):
             if container is tuple and args and Ellipsis not in args:
                 if len(args) != len(value):
                     return original
-                return tuple(_coerce_value(v, a) for v, a in zip(value, args))
+                return tuple(_coerce_value(v, a, strict_model=strict_model) for v, a in zip(value, args))
             if container in (set, frozenset, tuple):
                 item_ann = args[0] if args else None
-                items = [_coerce_value(v, item_ann) for v in value] if item_ann else list(value)
+                items = [_coerce_value(v, item_ann, strict_model=strict_model) for v in value] if item_ann else list(value)
                 return container(items)
             if container is list and args:
-                return [_coerce_value(v, args[0]) for v in value]
+                return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
+    except _ToolArgumentError:
+        raise
     except (ValueError, TypeError):
         return original
     except Exception as e:  # e.g. pydantic.ValidationError, json.JSONDecodeError
@@ -1032,9 +1076,9 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments):
-        """Cast arguments to their expected types based on function signature."""
-        if not callable(func) or not arguments:
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
+        """Normalize argument names, optionally bind a tool key, and cast values."""
+        if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
         
         try:
@@ -1068,19 +1112,25 @@ class ToolExecutionMixin:
                 else:
                     sanitized[clean] = arg_value
             arguments = sanitized
+            if bind_idempotency_key:
+                from ..tools.injected import get_current_state
+
+                arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
                 if param_name in sig.parameters:
                     param = sig.parameters[param_name]
                     if param.annotation != inspect.Parameter.empty:
                         annotation = hints.get(param_name, param.annotation)
-                        casted_args[param_name] = _coerce_value(arg_value, annotation)
+                        casted_args[param_name] = _coerce_value(arg_value, annotation, strict_model=True)
                     else:
                         casted_args[param_name] = arg_value
                 else:
                     casted_args[param_name] = arg_value
             
             return casted_args
+        except _ToolArgumentError:
+            raise  # surfaced to the model as the tool error so it can retry
         except Exception as e:
             logger.debug(f"Type casting failed for {getattr(func, '__name__', 'unknown function')}: {e}")
             return arguments
@@ -1136,7 +1186,7 @@ class ToolExecutionMixin:
             return None
         return lambda: not event.is_set()
 
-    def _build_agent_state(self):
+    def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
         Shared by the sync (``execute_tool``) and async
@@ -1145,23 +1195,27 @@ class ToolExecutionMixin:
         drift where one path silently omits injected state.
         """
         from ..tools.injected import AgentState
+        from .turn_lock import _current_turn_id
+
+        run_id = getattr(self, '_current_run_id', None)
         try:
-            from .durable import get_durable_idempotency_key
+            from .durable import get_durable_idempotency_key, get_durable_run
 
             idempotency_key = get_durable_idempotency_key()
+            durable_run = get_durable_run()
+            if durable_run is not None:
+                run_id = run_id or durable_run.run_id
         except ImportError:
             idempotency_key = None
-        state_metadata = {'agent_name': self.name}
-        if idempotency_key:
-            state_metadata['idempotency_key'] = idempotency_key
+        run_id = run_id or _current_turn_id(self)
         return AgentState(
             agent_id=self.name,
-            run_id=getattr(self, '_current_run_id', 'unknown'),
+            run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
             session_id=getattr(self, '_session_id', None) or 'default',
             last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata=state_metadata,
+            metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
         )
 
@@ -4064,20 +4118,6 @@ class ToolExecutionMixin:
             bind_target = func
             bind_arguments = arguments
             try:
-                try:
-                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
-
-                    durable_key = get_durable_idempotency_key()
-                except ImportError:
-                    durable_key = None
-
-                def _with_durable_key(target, values):
-                    if not durable_key or not _accepts_idempotency_key(target):
-                        return values
-                    scoped = dict(values)
-                    scoped["idempotency_key"] = durable_key
-                    return scoped
-
                 # Any of the callables below (BaseTool.run, LangChain .run,
                 # CrewAI ._run, or a plain function) may be `async def`. On this
                 # sync tool-calling path we must await it, otherwise a bare
@@ -4102,29 +4142,27 @@ class ToolExecutionMixin:
                 if isinstance(func, BaseTool):
                     bind_target = func.run
                     # Introspect the real parameters (e.g. the @tool-wrapped
-                    # function) so casting and durable-key injection match
+                    # function) so casting and key injection match
                     # plain functions instead of seeing run(**kwargs).
                     sig_target = func._signature_target()
-                    keyed_arguments = _with_durable_key(sig_target, arguments)
-                    casted_arguments = self._cast_arguments(sig_target, keyed_arguments)
+                    casted_arguments = self._cast_arguments(sig_target, arguments, bind_idempotency_key=True)
                     bind_arguments = casted_arguments
                     return _invoke_approved(func.run, casted_arguments)
                 
                 method_name = _class_tool_method(func)
                 if method_name:
+                    from ..tools.injected import inject_into_plain_callable
+
                     bind_target = getattr(func(), method_name)
                     run_params = _class_tool_arguments(bind_target, arguments)
-                    casted_params = self._cast_arguments(bind_target, run_params)
-                    keyed_params = _with_durable_key(bind_target, casted_params)
-                    from ..tools.injected import inject_into_plain_callable
-                    bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
+                    casted_params = self._cast_arguments(bind_target, run_params, bind_idempotency_key=True)
+                    bind_arguments = inject_into_plain_callable(bind_target, casted_params)
                     return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function
                 elif callable(func):
                     bind_target = func
-                    keyed_arguments = _with_durable_key(func, arguments)
-                    casted_arguments = self._cast_arguments(func, keyed_arguments)
+                    casted_arguments = self._cast_arguments(func, arguments, bind_idempotency_key=True)
                     from ..tools.injected import inject_into_plain_callable
                     casted_arguments = inject_into_plain_callable(func, casted_arguments)
                     bind_arguments = casted_arguments

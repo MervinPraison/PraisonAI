@@ -29,8 +29,9 @@ __all__ = [
     'AnthropicManagedAgent',
     'LocalManagedAgent',          # backward compat alias
     'LocalManagedConfig',         # backward compat alias
-    'SandboxedAgent',             # new honest name
-    'SandboxedAgentConfig',       # new honest name
+    # Keep wildcard imports compatible throughout the deprecation period.
+    'SandboxedAgent',
+    'SandboxedAgentConfig',
     # New canonical agent backends
     'HostedAgent',
     'HostedAgentConfig', 
@@ -162,7 +163,12 @@ def __getattr__(name):
         # AgentApp is a silent alias for AgentOS (backward compatibility)
         from .app import AgentOS
         return AgentOS
-    elif name in ('ManagedAgent', 'ManagedAgentIntegration'):
+    elif name in ('ManagedAgentIntegration', 'ManagedBackendConfig',
+                  'SandboxedAgent', 'SandboxedAgentConfig'):
+        # Deprecated duplicate names: same object, plus a DeprecationWarning.
+        from .integrations import _deprecated_alias
+        return _deprecated_alias(name)
+    elif name == 'ManagedAgent':
         from .integrations.managed_agents import ManagedAgent
         return ManagedAgent
     elif name == 'AnthropicManagedAgent':
@@ -174,13 +180,7 @@ def __getattr__(name):
     elif name == 'LocalManagedConfig':
         from .integrations.managed_local import LocalManagedConfig
         return LocalManagedConfig
-    elif name == 'SandboxedAgent':
-        from .integrations.sandboxed_agent import SandboxedAgent
-        return SandboxedAgent
-    elif name == 'SandboxedAgentConfig':
-        from .integrations.sandboxed_agent import SandboxedAgentConfig
-        return SandboxedAgentConfig
-    elif name in ('ManagedConfig', 'ManagedBackendConfig'):
+    elif name == 'ManagedConfig':
         from .integrations.managed_agents import ManagedConfig
         return ManagedConfig
     # New canonical agent backends
