@@ -622,6 +622,8 @@ def unified(
     if ctx.invoked_subcommand is not None:
         return
 
+    if not isinstance(config, str):  # direct calls pass Typer's OptionInfo default
+        config = None
     unified_requested = unified_mode or aiui or auto_start is not None
     if config and unified_requested:
         typer.echo("Error: --config opens the team chat; it can't be combined with --unified.", err=True)
