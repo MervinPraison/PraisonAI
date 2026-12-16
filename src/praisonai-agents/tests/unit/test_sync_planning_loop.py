@@ -1,5 +1,5 @@
 """Sync planning (``Agent(planning=True).run/start``) matches the async loop:
-a failed or blocked step stops the plan, and ``run()`` writes nothing to stdout."""
+a failed or blocked step stops the plan, and ``run()`` omits the plan panels."""
 
 import pytest
 
@@ -48,7 +48,8 @@ def test_failed_step_stops_the_plan(capsys):
         return None if len(prompts) == 2 else f"RESULT{len(prompts)}"
 
     agent = _agent(chat)
-    assert agent.run("do it") is None
+    outcome = agent.run("do it", return_outcome=True)
+    assert outcome.reason == "failed"
     assert len(prompts) == 2  # no step 3, no compile turn with a literal "None"
     assert agent.last_stop_reason == "planning_failed"
     assert capsys.readouterr().out == ""
@@ -70,3 +71,19 @@ def test_blocked_step_stops_the_plan():
     assert agent.run("do it") == "blocked text"
     assert len(prompts) == 1
     assert agent.last_stop_reason == "planning_failed"
+
+
+def test_run_does_not_render_plan_with_real_step_turns(monkeypatch, capsys):
+    from praisonaiagents.model_harness import ScriptedModel
+
+    def render_plan(_plan):
+        pytest.fail("run() rendered an unused plan")
+
+    monkeypatch.setattr(Plan, "to_markdown", render_plan)
+    model = ScriptedModel(["one", "two", "three", "summary"])
+    agent = Agent(instructions="Complete each step", model=model, planning=True, output="silent", rules=False)
+    monkeypatch.setattr(agent, "_get_planning_agent", lambda: _FakePlanner())
+
+    assert agent.run("do it") == "summary"
+    assert model.request_count == 4
+    assert capsys.readouterr().out == ""

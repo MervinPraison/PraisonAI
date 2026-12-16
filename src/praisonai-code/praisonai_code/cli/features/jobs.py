@@ -165,24 +165,43 @@ class JobsHandler:
             self._print_error(f"Failed to get status: {e}")
             raise
     
-    def result(self, job_id: str) -> dict:
+    def result(self, job_id: str, output_json: bool = False) -> dict:
         """
         Get job result.
         
         Args:
             job_id: Job ID
+            output_json: If True, print the full response as JSON.
             
         Returns:
             Job result response
         """
+        return self._get_and_print_result(job_id, output_json)
+
+    def _get_and_print_result(self, job_id: str, output_json: bool, attempts: int = 1) -> dict:
         client = self._get_client()
-        
+        import httpx
+
         try:
-            response = client.get(f"{self.api_url}/api/v1/runs/{job_id}/result")
-            response.raise_for_status()
+            for attempt in range(attempts):
+                try:
+                    response = client.get(f"{self.api_url}/api/v1/runs/{job_id}/result")
+                    response.raise_for_status()
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                    if attempt + 1 == attempts:
+                        raise
+                    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (
+                        408, 429, 500, 502, 503, 504,
+                    ):
+                        raise
+                    time.sleep(2 ** attempt)
             result = response.json()
-            
-            self._print_job_result(result)
+
+            if output_json:
+                print(json.dumps(result))
+            else:
+                self._print_job_result(result)
             return result
             
         except Exception as e:
@@ -299,13 +318,16 @@ class JobsHandler:
                     self._print_error(f"Error polling status: {e}")
                 time.sleep(poll_interval)
     
-    def stream(self, job_id: str, output_json: bool = False) -> None:
+    def stream(self, job_id: str, output_json: bool = False) -> bool:
         """
         Stream job progress via SSE.
         
         Args:
             job_id: Job ID
             output_json: If True, output raw JSON events
+
+        Returns:
+            Whether the server sent a successful result event.
         """
         try:
             import httpx
@@ -317,39 +339,46 @@ class JobsHandler:
             ) as response:
                 response.raise_for_status()
                 
+                event_type = ""
+                data_lines = []
+                succeeded = False
                 for line in response.iter_lines():
-                    if not line:
-                        continue
-                    if line.startswith("data:"):
-                        data = line[5:].strip()
+                    field, _, value = line.partition(":")
+                    if field == "event":
+                        event_type = value.removeprefix(" ")
+                    elif field == "data":
+                        data_lines.append(value.removeprefix(" "))
+                    elif not line:
+                        name, event_type = event_type, ""
+                        if not data_lines:
+                            continue
+                        data = "\n".join(data_lines)
+                        data_lines.clear()
                         if data == "[DONE]":
                             if not output_json:
                                 self._print_success("Stream completed")
                             break
+                        if name == "result":
+                            succeeded = True
                         try:
-                            event = json.loads(data)
-                            if output_json:
-                                print(json.dumps(event))
-                            else:
-                                event_type = event.get("event", "unknown")
-                                if event_type == "progress":
-                                    pct = event.get("data", {}).get("percentage", 0)
-                                    step = event.get("data", {}).get("current_step", "")
-                                    self._print_progress(f"{step}", pct)
-                                elif event_type == "complete":
-                                    status = event.get("data", {}).get("status", "")
-                                    if status == "succeeded":
-                                        self._print_success(f"Job completed: {status}")
-                                    else:
-                                        self._print_error(f"Job ended: {status}")
-                                elif event_type == "error":
-                                    self._print_error(event.get("data", {}).get("error", "Unknown error"))
+                            payload = json.loads(data)
                         except json.JSONDecodeError:
                             if not output_json:
                                 print(data)
-                    elif line.startswith(":"):
-                        # Heartbeat comment, ignore
-                        pass
+                            continue
+                        if output_json:
+                            print(json.dumps(payload))
+                        elif name == "progress" and isinstance(payload, dict):
+                            percentage = payload.get("percentage")
+                            if isinstance(percentage, (int, float)) and 0 <= percentage <= 100:
+                                self._print_progress(str(payload.get("step") or ""), percentage)
+                        elif name == "result":
+                            self._print_success("Job completed: succeeded")
+                        elif name == "error":
+                            self._print_error(payload["error"])
+                        elif name == "cancelled":
+                            self._print_info(payload["message"])
+                return succeeded
                         
         except Exception as e:
             self._print_error(f"Stream error: {e}")
@@ -519,7 +548,7 @@ def handle_run_command(args: List[str], verbose: bool = False):
     submit_parser.add_argument("--framework", default="praisonai", help="Framework to use")
     submit_parser.add_argument("--timeout", type=int, default=3600, help="Timeout in seconds")
     submit_parser.add_argument("--wait", action="store_true", help="Wait for completion")
-    submit_parser.add_argument("--stream", action="store_true", help="Stream job progress after submission")
+    submit_parser.add_argument("--stream", action="store_true", help="Stream job progress after submission instead of polling")
     submit_parser.add_argument("--idempotency-key", help="Idempotency key to prevent duplicates")
     submit_parser.add_argument("--idempotency-scope", default="none", choices=["none", "session", "global"], help="Idempotency scope")
     submit_parser.add_argument("--webhook-url", help="Webhook URL for completion callback")
@@ -586,20 +615,25 @@ def handle_run_command(args: List[str], verbose: bool = False):
                     print("Error: --recipe-config must be valid JSON")
                     sys.exit(1)
             
-            handler.submit(
+            result = handler.submit(
                 prompt=parsed.prompt,
                 agent_file=parsed.agent_file,
                 recipe_name=getattr(parsed, "recipe_name", None),
                 recipe_config=recipe_config,
                 framework=parsed.framework,
                 timeout=parsed.timeout,
-                wait=parsed.wait,
+                wait=parsed.wait and not parsed.stream,
                 idempotency_key=getattr(parsed, "idempotency_key", None),
                 idempotency_scope=getattr(parsed, "idempotency_scope", "none"),
                 webhook_url=getattr(parsed, "webhook_url", None),
                 session_id=getattr(parsed, "session_id", None),
                 output_json=getattr(parsed, "output_json", False)
             )
+            if parsed.stream:
+                job_id = result["job_id"]
+                succeeded = handler.stream(job_id, output_json=parsed.output_json)
+                if parsed.wait and succeeded:
+                    handler._get_and_print_result(job_id, parsed.output_json, attempts=3)
         elif parsed.subcommand == "status":
             result = handler.status(parsed.job_id)
             if getattr(parsed, "output_json", False):

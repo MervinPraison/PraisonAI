@@ -972,13 +972,10 @@ class ExecutionMixin:
     def _start_with_planning(self, prompt: str, *, show_progress=None, **kwargs):
         """Execute with planning mode - creates plan then executes each step.
 
-        Progress panels are printed only when ``show_progress`` is true (default:
-        ``self.verbose``), so ``run()`` stays silent. Like the async path, the
-        plan stops at the first step that fails or is blocked, recording
-        ``planning_failed`` on ``last_stop_reason``.
+        Progress panels follow ``show_progress`` (default: ``self.verbose``).
+        The planning loop omits its own display in ``run()`` and stops when
+        a step fails or is blocked, as the async loop does.
         """
-        from rich.panel import Panel
-        from rich.markdown import Markdown
         from .run_outcome import PROVIDER_BLOCK_REASONS
 
         if show_progress is None:
@@ -1016,12 +1013,15 @@ class ExecutionMixin:
             show("[yellow]⚠️ Planning failed, falling back to direct execution[/yellow]")
             return self.chat(prompt, **kwargs)
 
-        # Display the plan
-        show(Panel(
-            Markdown(plan.to_markdown()),
-            title="[bold green]Generated Plan[/bold green]",
-            border_style="green"
-        ))
+        if console is not None:
+            from rich.markdown import Markdown
+            from rich.panel import Panel
+
+            console.print(Panel(
+                Markdown(plan.to_markdown()),
+                title="[bold green]Generated Plan[/bold green]",
+                border_style="green",
+            ))
 
         # Step 2: Execute each step
         show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
@@ -1051,7 +1051,7 @@ class ExecutionMixin:
             results.append({"step": i + 1, "description": step.description, "result": result})
 
             # Update context for next step (use full result, not truncated)
-            context += f"\n\nStep {i + 1} result: {result}"
+            context += f"\n\nStep {i + 1} result: {result if result else 'No result'}"
 
             show("   [green]✅ Completed[/green]")
 
