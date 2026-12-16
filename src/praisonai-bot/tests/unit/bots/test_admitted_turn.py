@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from praisonai_bot.bots._ingress import _AdmittedTurn
 from praisonaiagents.gateway.protocols import RouteBinding, ToolPolicy
 
@@ -36,3 +38,13 @@ def test_missing_or_malformed_grant_is_none():
     assert _AdmittedTurn.from_dict(None) is None
     assert _AdmittedTurn.from_dict("nope") is None
     assert _AdmittedTurn.from_dict({"agent": "a", "tool_policy": "bad"}) is None
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [{"allow_tools": 1}, {"allow_tools": "web_search"}, {"deny_tools": [1]}, {"deny_substrings": "x"}],
+)
+def test_malformed_policy_fields_read_as_no_record(policy):
+    from praisonai_bot.bots._ingress import _AdmittedTurn
+
+    assert _AdmittedTurn.from_dict({"agent": "a", "tool_policy": policy}) is None

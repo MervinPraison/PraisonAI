@@ -119,11 +119,20 @@ class _AdmittedTurn:
         if raw is not None:
             from praisonaiagents.gateway.protocols import ToolPolicy
 
+            def _names(value: Any) -> Optional[List[str]]:
+                if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                    return None
+                return value
+
             allow = raw.get("allow_tools")
+            fields = {k: _names(raw.get(k) or []) for k in ("deny_tools", "deny_substrings")}
+            allow_names = None if allow is None else _names(allow)
+            if None in fields.values() or (allow is not None and allow_names is None):
+                return None
             policy = ToolPolicy(
-                allow_tools=None if allow is None else {str(t) for t in allow},
-                deny_tools={str(t) for t in raw.get("deny_tools") or ()},
-                deny_substrings=[str(s) for s in raw.get("deny_substrings") or ()],
+                allow_tools=None if allow_names is None else set(allow_names),
+                deny_tools=set(fields["deny_tools"]),
+                deny_substrings=list(fields["deny_substrings"]),
             )
         return cls(agent=str(data.get("agent") or ""), tool_policy=policy)
 
