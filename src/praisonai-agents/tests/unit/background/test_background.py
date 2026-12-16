@@ -403,6 +403,83 @@ class TestBackgroundRunner:
         assert all(t.is_completed for t in tasks)
     
     @pytest.mark.asyncio
+    async def test_wait_tasks_returns_selected_outcomes(self, runner):
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+            return "finished"
+
+        async def fail():
+            raise ValueError("cannot finish")
+
+        other = await runner.submit(blocked)
+        cancelled = await runner.submit(blocked)
+        failed = await runner.submit(fail)
+        await runner.cancel_task(cancelled.id)
+
+        snapshots = await runner.wait_tasks([failed.id, cancelled.id, failed.id])
+
+        assert [item["id"] for item in snapshots] == [failed.id, cancelled.id]
+        assert [item["status"] for item in snapshots] == ["failed", "cancelled"]
+        assert snapshots[0]["error"] == "cannot finish"
+        assert snapshots[1]["completed_at"] is not None
+        assert runner.list_tasks(TaskStatus.CANCELLED, task_ids=[other.id, cancelled.id]) == [
+            snapshots[1]
+        ]
+        assert not other.is_completed
+        release.set()
+        assert await other.wait() == "finished"
+
+    @pytest.mark.asyncio
+    async def test_wait_tasks_timeout_and_waiter_cancellation_leave_work_running(self, runner):
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def blocked():
+            started.set()
+            await release.wait()
+            return "finished"
+
+        task = await runner.submit(blocked)
+        await started.wait()
+        snapshots = await runner.wait_tasks([task.id], timeout=0)
+
+        assert snapshots[0]["status"] == "running"
+        with pytest.raises(KeyError, match="unknown"):
+            await runner.wait_tasks([task.id, "unknown"])
+        with pytest.raises(KeyError, match="unknown"):
+            runner.list_tasks(task_ids=["unknown"])
+        assert await runner.wait_tasks([]) == runner.list_tasks(task_ids=[]) == []
+
+        waiter = asyncio.create_task(runner.wait_tasks([task.id]))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert task.status == TaskStatus.RUNNING
+        release.set()
+        assert (await runner.wait_tasks([task.id]))[0]["result"] == "finished"
+        assert snapshots[0]["status"] == "running"
+        task.update_progress(1, "done")
+        assert "last_message" not in snapshots[0]["metadata"]
+
+    @pytest.mark.asyncio
+    async def test_wait_tasks_rejects_pending_task_from_another_loop(self, runner):
+        release = asyncio.Event()
+
+        async def blocked():
+            await release.wait()
+
+        task = await runner.submit(blocked)
+        with pytest.raises(ValueError, match="current event loop"):
+            await asyncio.to_thread(asyncio.run, runner.wait_tasks([task.id]))
+
+        release.set()
+        assert (await runner.wait_tasks([task.id]))[0]["status"] == "completed"
+
+    @pytest.mark.asyncio
     async def test_cancel_all(self, runner):
         """Test cancelling all tasks."""
         async def long_func():

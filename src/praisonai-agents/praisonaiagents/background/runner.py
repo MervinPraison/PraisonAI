@@ -8,7 +8,7 @@ import asyncio
 import threading
 from contextlib import nullcontext
 from praisonaiagents._logging import get_logger
-from typing import Optional, List, Dict, Any, Callable, Union
+from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from datetime import datetime
 
 from .task import BackgroundTask, TaskStatus
@@ -349,18 +349,56 @@ class BackgroundRunner:
             for task_id in completed_ids:
                 del self._tasks[task_id]
     
-    def list_tasks(self, status: Optional[TaskStatus] = None) -> List[Dict[str, Any]]:
+    def _select_tasks(self, task_ids: Iterable[str]) -> List[BackgroundTask]:
+        ids = dict.fromkeys(task_ids)
+        with self._tasks_lock:
+            return [self._tasks[task_id] for task_id in ids]
+
+    async def wait_tasks(
+        self, task_ids: Iterable[str], timeout: Optional[float] = None
+    ) -> List[Dict[str, Any]]:
+        """Wait for selected tasks and return their status snapshots.
+
+        Pending tasks must belong to the current event loop, otherwise this
+        raises ValueError. IDs are processed in input order, with duplicates
+        removed. An unknown ID raises KeyError before waiting.
+
+        After the timeout (in seconds), unfinished tasks are included with
+        their current status. A timeout or cancellation of the waiter leaves
+        the submitted tasks running. Failures and cancellations are reported
+        in the snapshots.
+        """
+        tasks = self._select_tasks(task_ids)
+        futures = [
+            task._future
+            for task in tasks
+            if task._future is not None and not task._future.done()
+        ]
+        if futures:
+            loop = asyncio.get_running_loop()
+            if any(future.get_loop() is not loop for future in futures):
+                raise ValueError("Pending tasks must belong to the current event loop")
+            await asyncio.wait(futures, timeout=timeout)
+        return [task.to_dict() for task in tasks]
+
+    def list_tasks(
+        self,
+        status: Optional[TaskStatus] = None,
+        *,
+        task_ids: Optional[Iterable[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """
         List tasks with optional status filter.
         
         Args:
             status: Optional status to filter by
+            task_ids: Optional IDs in output order. Duplicates are removed
+                and an unknown ID raises KeyError.
             
         Returns:
             List of task dictionaries
         """
-        with self._tasks_lock:
-            tasks = list(self._tasks.values())
+        tasks = self.tasks if task_ids is None else self._select_tasks(task_ids)
         
         if status:
             tasks = [t for t in tasks if t.status == status]

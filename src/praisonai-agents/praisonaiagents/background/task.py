@@ -168,5 +168,5 @@ class BackgroundTask:
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "duration_seconds": self.duration_seconds,
-            "metadata": self.metadata
+            "metadata": self.metadata.copy()
         }
