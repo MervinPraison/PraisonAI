@@ -2850,6 +2850,7 @@ def launch_browser(
         console.print(f"   [dim]Engine: {engine}[/dim]")
         console.print()
         
+        exit_code = 0
         try:
             # Enable vision mode for dynamic screenshot analysis when recording or debug
             enable_vision = record_video or debug
@@ -3222,8 +3223,10 @@ def launch_browser(
                         console.print(f"[dim]Profiling report error: {e}[/dim]")
                 
         except KeyboardInterrupt:
+            exit_code = 130
             console.print("\n[yellow]Interrupted[/yellow]")
         except Exception as e:
+            exit_code = 3 if isinstance(e, asyncio.TimeoutError) else 2
             console.print(f"[red]Error:[/red] {e}")
         
         # Cleanup
@@ -3251,6 +3254,11 @@ def launch_browser(
             except Exception:
                 pass
         
+        if exit_code:
+            raise typer.Exit(exit_code)
+        if not result.get("success"):
+            _exit_for_status(result)
+            raise typer.Exit(1)
         console.print("[green]Done[/green]")
     else:
         # No goal - run interactive chat mode
@@ -3332,9 +3340,25 @@ def launch_browser(
                         
                         # CDP fallback
                         from praisonai_browser.cdp_agent import run_cdp_only
+                        from praisonai_browser.cdp_utils import get_pages
+
+                        pages = [
+                            p for p in await asyncio.wait_for(get_pages(port), timeout)
+                            if p.type == "page" and not p.url.startswith("chrome-extension://")
+                        ]
+                        if not pages:
+                            raise RuntimeError("No eligible Chrome tab to attach to")
+                        choice = 1
+                        if len(pages) > 1:
+                            for i, page in enumerate(pages, 1):
+                                console.print(f"{i}. {page.title} ({page.url})", markup=False)
+                            choice = int(console.input("Choose a tab number: "))
+                            if not 1 <= choice <= len(pages):
+                                raise ValueError("Invalid tab number")
                         result = await run_cdp_only(
                             goal=goal_input,
-                            url=None,  # Use current page
+                            url=None,
+                            target_id=pages[choice - 1].id,
                             model=model,
                             port=port,
                             max_steps=max_steps,
