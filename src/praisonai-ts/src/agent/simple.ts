@@ -1227,7 +1227,8 @@ export class Agent {
       fetch: this._fetch,
       ...(budget ? { onUsage: (usage: unknown) => budget.add(modelId, usage) } : {}),
     });
-    return budget ? budget.meter(service, modelId) : service;
+    // Usage arrives through onUsage; the proxy only refuses and settles.
+    return budget ? budget.meter(service, modelId, { readUsage: false }) : service;
   }
 
   /** Meter an AI SDK provider's calls against `maxBudget` when set. */
@@ -1805,6 +1806,7 @@ export class Agent {
 
   private async applyPlanning(prompt: string): Promise<string> {
     if (!this.planning) return prompt;
+    this._budget?.ensureAvailable();
     const { PlanningAgent } = await import('../planning');
     const cfg: PlanningAgentConfig = typeof this.planning === 'object' ? this.planning : {};
     const planner = new PlanningAgent({

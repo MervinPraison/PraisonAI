@@ -17,6 +17,8 @@
  *   `'warn'` logs and a callback is invoked on every call at or over the cap.
  * - Deliberate difference: Python additionally refuses a call whose estimated
  *   minimum cost would cross the cap; this SDK checks only spent cost.
+ * - Not counted: the planner (`planning`) and LLM guardrails run on their own
+ *   model connections. Planning is refused once a `'stop'` budget is spent.
  */
 import { BudgetExceededError } from '../../tools/registry/types';
 import { CostTracker } from '../../cli/features/cost-tracker';
@@ -84,7 +86,7 @@ export class AgentBudget {
    * Wrap a model transport so every call is refused when the budget is spent,
    * metered from the result's (or final stream chunk's) `usage`, and settled.
    */
-  meter<T extends object>(target: T, model: string): T {
+  meter<T extends object>(target: T, model: string, { readUsage = true }: { readUsage?: boolean } = {}): T {
     return new Proxy(target, {
       get: (obj, prop, receiver) => {
         const value = Reflect.get(obj, prop, receiver);
@@ -95,7 +97,7 @@ export class AgentBudget {
           if (prop === 'streamText' && result && typeof result[Symbol.asyncIterator] === 'function') {
             return this.meterStream(result, model);
           }
-          this.add(model, (result as { usage?: unknown } | null)?.usage);
+          if (readUsage) this.add(model, (result as { usage?: unknown } | null)?.usage);
           this.settle();
           return result;
         };

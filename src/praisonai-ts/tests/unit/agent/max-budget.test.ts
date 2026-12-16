@@ -125,6 +125,28 @@ describe('Agent maxBudget', () => {
     expect(bodies).toHaveLength(1);
   });
 
+  it('retries a stream without stream_options when the server rejects it', async () => {
+    const strictFetch = jest.fn(async (url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      if (body.stream_options) {
+        bodies.push(body);
+        return new Response(JSON.stringify({ error: { message: 'Unrecognized field: stream_options' } }),
+          { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      return (sseFetch as any)(url, init);
+    }) as unknown as typeof fetch;
+    const a = agent({ maxBudget: 1, stream: true }, strictFetch);
+    await expect(a.chat('one')).resolves.toBe('ok');
+    expect(bodies.map((b) => Boolean(b.stream_options))).toEqual([true, false]);
+  });
+
+  it('refuses planning once the budget is spent', async () => {
+    const a = agent({ maxBudget: 0.0005, planning: true });
+    (a as any)._budget.totalCost = 1;
+    await expect((a as any).applyPlanning('task')).rejects.toBeInstanceOf(BudgetExceededError);
+    expect(bodies).toHaveLength(0);
+  });
+
   it('treats 0 as no budget and rejects invalid values', () => {
     expect(() => agent({ maxBudget: 0 })).not.toThrow();
     expect(() => agent({ maxBudget: -1 })).toThrow(TypeError);

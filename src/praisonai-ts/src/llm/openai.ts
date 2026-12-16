@@ -283,6 +283,22 @@ export class OpenAIService {
         return this.options.onUsage ? { stream_options: { include_usage: true } } : {};
     }
 
+    /**
+     * Open a chat stream, asking for usage when metered. Some OpenAI-compatible
+     * servers reject `stream_options` with a 400/422; retry once without it,
+     * so a budget never breaks streaming (that call is then not metered).
+     */
+    private async createChatStream(client: OpenAI, params: any, signal?: AbortSignal): Promise<any> {
+        const usage = this.streamUsageParams();
+        try {
+            return await client.chat.completions.create({ ...params, ...usage, stream: true }, { signal });
+        } catch (err) {
+            const status = (err as { status?: number } | null)?.status;
+            if (!usage.stream_options || (status !== 400 && status !== 422)) throw err;
+            return await client.chat.completions.create({ ...params, stream: true }, { signal });
+        }
+    }
+
     private samplingParams(temperature: number, hasTools = false): {
         temperature?: number;
         reasoning_effort?: ChatCompletionReasoningEffort;
@@ -529,7 +545,7 @@ export class OpenAIService {
             };
             let stream;
             try {
-                stream = await client.chat.completions.create({ ...requestParams, ...this.streamUsageParams(), stream: true }, { signal });
+                stream = await this.createChatStream(client, requestParams, signal);
             } catch (streamError) {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
@@ -598,7 +614,7 @@ export class OpenAIService {
             };
             let stream;
             try {
-                stream = await client.chat.completions.create({ ...requestParams, ...this.streamUsageParams(), stream: true }, { signal });
+                stream = await this.createChatStream(client, requestParams, signal);
             } catch (streamError) {
                 if (!isUnverifiedStreamError(streamError)) throw streamError;
                 await warnUnverifiedStreamFallback(this.model, this.unverifiedStreamWarned);
