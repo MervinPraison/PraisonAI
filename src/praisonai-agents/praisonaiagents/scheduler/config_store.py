@@ -90,10 +90,15 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             if existing is not None and existing._lease_owner is not None:
                 # An editor may have read the job before this fire. Only a
                 # deliberate cadence change may reset the schedule clock.
-                if job.schedule == existing.schedule or job.last_run_at is not None:
+                reset = job.schedule != existing.schedule and job.last_run_at is None
+                if not reset:
                     job.last_run_at = existing.last_run_at
                 job.run_count = existing.run_count
-                job._retiring = existing._retiring
+                job._retiring = 0 if reset else existing._retiring
+                if reset and existing._retiring and job.should_retire():
+                    # The replacement takes the reserved final slot. Keeping
+                    # its count would retire the new schedule on the next poll.
+                    job.run_count -= 1
                 job._lease_until = existing._lease_until
                 job._lease_owner = existing._lease_owner
             self._jobs[job.id] = job

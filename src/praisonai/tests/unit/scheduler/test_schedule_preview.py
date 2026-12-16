@@ -165,6 +165,39 @@ def test_cadence_edit_resets_clock_during_claim(tmp_path):
     assert current.last_run_at is None and current.run_count == 1
 
 
+@pytest.mark.parametrize("bounds", [
+    {"delete_after_run": True},
+    {"max_runs": 3, "run_count": 2},
+])
+def test_rescheduling_a_final_claim_preserves_the_replacement(tmp_path, bounds):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    job = ScheduleJob(name="report", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100, **bounds)
+    store.add(job)
+    store.set_state(job.id, {"cursor": 42})
+    editor = ConfigYamlScheduleStore(path)
+    stale = editor.get(job.id)
+    claimed, = store.claim_due(160, "worker")
+    stale.schedule = Schedule(kind="at", at="1970-01-01T00:10:00+00:00")
+    stale.last_run_at = None
+    editor.update(stale)
+    ScheduleRunner(store).mark_run(claimed)
+    store.complete(job.id, "worker")
+
+    poller = ConfigYamlScheduleStore(path)
+    assert poller.claim_due(599, "next") == []
+    assert poller.get_state(job.id) == {"cursor": 42}
+    replacement, = poller.claim_due(600, "next")
+    assert replacement.id == job.id
+    assert replacement.run_count == claimed.run_count
+    ScheduleRunner(poller).mark_run(replacement)
+    assert ConfigYamlScheduleStore(path).get(job.id) is None
+
+
 def test_callback_changes_merge_with_concurrent_edit(tmp_path, monkeypatch):
     from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
     from praisonaiagents.scheduler.loop import ScheduleLoop
