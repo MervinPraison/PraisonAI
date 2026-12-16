@@ -129,14 +129,13 @@ class ScheduleRunner:
         # The run already happened (its claim was persisted), so a failed write
         # here is reported, not raised: one bad write must not stop the loop.
         try:
-            if not job.should_retire(job.last_run_at, getattr(self._store, "_default_timezone", None)):
+            finish_claim = getattr(self._store, "finish_claim", None)
+            if counted and callable(finish_claim):
+                finish_claim(job, claimed_at, failed=status == "failed")
+            elif not job.should_retire(job.last_run_at, getattr(self._store, "_default_timezone", None)):
                 self._store.update(job)
             elif status != "failed":
-                retire_claim = getattr(self._store, "retire_claim", None)
-                if claimed_at is not None and callable(retire_claim):
-                    retire_claim(job, claimed_at)
-                else:
-                    self._store.remove(job.id)
+                self._store.remove(job.id)
             else:
                 # Keep a failed spent job visible (disabled) instead of
                 # deleting it, so the user can see and re-run it. Undo the

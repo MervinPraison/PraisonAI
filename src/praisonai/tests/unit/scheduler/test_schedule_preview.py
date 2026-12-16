@@ -1,4 +1,5 @@
 import json
+import pytest
 from datetime import datetime, timezone
 
 from typer.testing import CliRunner
@@ -34,7 +35,8 @@ def test_naive_until_uses_config_zone_for_preview_claim_and_completion(tmp_path,
     assert store.get(job.id) is None
 
 
-def test_completion_preserves_edited_deadline_and_state_after_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["succeeded", "failed"])
+def test_completion_preserves_edited_deadline_and_state_after_release(tmp_path, monkeypatch, status):
     import yaml
     from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
     from praisonaiagents.scheduler.runner import ScheduleRunner
@@ -60,9 +62,11 @@ def test_completion_preserves_edited_deadline_and_state_after_release(tmp_path, 
     claimed._lease_owner = None
     claimed._lease_until = 0.0
     monkeypatch.setattr("time.time", lambda: start + 7200)
-    runner.mark_run(claimed)
+    runner.mark_run(claimed, status=status)
     current = ConfigYamlScheduleStore(config_path=str(config))
     assert current.get(job.id).schedule.tz == "UTC"
+    assert current.get(job.id).enabled
+    assert current.get(job.id).run_count == 1
     assert current.get_state(job.id) == {"cursor": 17}
 
 
@@ -88,6 +92,36 @@ def test_late_completion_cannot_delete_a_reclaimed_final_run(tmp_path):
     current = ConfigYamlScheduleStore(config_path=path)
     assert current.get(job.id) is None
     assert current.get_state(job.id) == {}
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed", "callback_only"])
+def test_loop_completion_preserves_successor_claim(tmp_path, monkeypatch, status):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.loop import ScheduleLoop
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    first = ConfigYamlScheduleStore(config_path=path)
+    job = ScheduleJob(name="repeat", schedule=Schedule(kind="every", every_seconds=3600, tz="UTC"),
+                      last_run_at=0, until="1970-01-01T03:00:00")
+    first.add(job)
+    second = ConfigYamlScheduleStore(config_path=path)
+    monkeypatch.setattr("time.time", lambda: 3600)
+
+    def trigger(original):
+        second.claim_due(7200, "next", lease_seconds=7200)
+        second.set_state(job.id, {"cursor": 2})
+        monkeypatch.setattr("time.time", lambda: 10800)
+        if status != "callback_only":
+            ScheduleRunner(first).mark_run(original, status=status)
+
+    ScheduleLoop(trigger, store=first).fire_due()
+    current = ConfigYamlScheduleStore(config_path=path)
+    assert current.claim_due(10801, "third") == []
+    saved = current.get(job.id)
+    assert saved._lease_owner == "next"
+    assert saved.enabled and saved.run_count == 2 and saved.last_run_at == 7200
+    assert current.get_state(job.id) == {"cursor": 2}
 
 
 def test_preview_respects_bounds_and_does_not_mutate():

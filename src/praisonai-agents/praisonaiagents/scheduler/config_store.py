@@ -93,16 +93,17 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             self._save()
 
     def remove(self, job_id: str) -> bool:
-        return self._remove(job_id)
+        return self._persist_completion(job_id)
 
-    def retire_claim(self, job: ScheduleJob, claimed_at: float) -> bool:
-        """Retire only the completed claim, using the latest schedule and zone."""
-        return self._remove(job.id, completed=job, claimed_at=claimed_at)
+    def finish_claim(self, job: ScheduleJob, claimed_at: float, *, failed: bool) -> None:
+        """Apply the outcome only to the current occurrence under the file lock."""
+        self._persist_completion(job.id, completed=job, claimed_at=claimed_at, failed=failed)
 
-    def _remove(
+    def _persist_completion(
         self, job_id: str, *, completed: Optional[ScheduleJob] = None,
-        claimed_at: Optional[float] = None,
+        claimed_at: Optional[float] = None, failed: bool = False,
     ) -> bool:
+        """Return whether the job was removed (unconditionally for explicit remove)."""
         with self._lock, self._file_lock():
             self._reload_locked()
             current = self._jobs.get(job_id)
@@ -123,9 +124,16 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
                     or current._lease_until != completed._lease_until
                 ):
                     return False
-                if not current.should_retire(completed.last_run_at, self._default_timezone):
+                spent = current.should_retire(completed.last_run_at, self._default_timezone)
+                if not spent or failed:
+                    # Merge run state only, preserving edits made during execution.
                     current._retiring = 0
                     current.last_run_at = completed.last_run_at
+                    current.hold_until = completed.hold_until
+                    if spent:
+                        current.enabled = False
+                        current.run_count -= 1
+                        current.last_run_at = None
                     if not self._save():
                         self._reload_locked()
                     return False
