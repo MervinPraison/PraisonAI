@@ -1538,7 +1538,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
         if isinstance(raw_gen, int) and raw_gen >= 1:
             while self.fence.current_generation < raw_gen:
                 self.fence.advance()
-            gen_id = self.fence.current_generation
+            gen_id = raw_gen
         else:
             gen_id = self.fence.current_generation
         return FrameEnvelope(
