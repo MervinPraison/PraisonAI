@@ -152,13 +152,20 @@ class TestDisplayPolicy:
     def test_registered_tiers_use_existing_defaults(self):
         for tier, builtin in (
             ("edit", "telegram"),
-            ("work", "slack"),
             ("noedit", "whatsapp"),
             ("batch", "email"),
         ):
             assert resolve_display_policy("line", None, registered_tier=tier) == (
                 resolve_display_policy(builtin, None)
             )
+
+    def test_registered_work_uses_progress_only_when_inline_activity_is_enabled(self):
+        default = resolve_display_policy("line", None, registered_tier="work")
+        silent = resolve_display_policy("line", {"tool_progress": "off"}, registered_tier="work")
+        assert default.streaming == "progress"
+        assert silent.streaming == "off"
+        builtin = resolve_display_policy("slack", None, registered_tier="work")
+        assert builtin.streaming == "off"
 
     def test_registered_tier_yields_to_operator_overrides(self):
         display = {"streaming": "progress", "platforms": {"LINE": {"streaming": "off"}}}

@@ -9643,14 +9643,15 @@ class WebSocketGateway:
                 # edit is picked up by the normal per-channel reload diff.
                 for name, channel in merged.items():
                     platform = channel.get("platform") or name
-                    defaults = channel_streaming_defaults(
-                        platform, channel.get("streaming"), display={"display": display},
-                    )
-                    if defaults is None:
-                        continue
                     try:
+                        defaults = channel_streaming_defaults(
+                            platform, channel.get("streaming"), display={"display": display},
+                        )
+                        if defaults is None:
+                            continue
                         adapter = resolve_adapter(platform)
-                    except ValueError:
+                    except (ValueError, ImportError):
+                        # Adapter startup reports resolution failures per channel.
                         logger.debug("Display policy skipped for unresolved channel %r", platform)
                         continue
                     if callable(getattr(adapter, "configure_streaming", None)):

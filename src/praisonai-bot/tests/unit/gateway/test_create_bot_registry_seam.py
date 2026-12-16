@@ -148,6 +148,12 @@ def test_gateway_applies_display_overrides_to_a_registered_channel(display, stre
     {"streaming": "off"},
     {"streaming": "progress", "platforms": {"DISPLAY_TEST": {"streaming": "off"}}},
     {"display": {"streaming": "off"}},
+    {"streaming": "off", "tool_progress": "inline", "platforms": {
+        "display_test": {"streaming": None},
+    }},
+    {"streaming": "off", "tool_progress": "inline", "platforms": {
+        "display_test": {"streaming": "invalid"},
+    }},
     {"platforms": {
         "DISPLAY_TEST": {"streaming": "progress"},
         "display_test": {"streaming": "off"},
@@ -164,6 +170,46 @@ def test_work_tier_keeps_explicit_streaming_off(display):
 
     config = channel_streaming_defaults("display_test", None, display=display)
     assert config["mode"] == "off"
+
+
+@pytest.mark.parametrize("tier", ["noedit", "batch"])
+def test_inline_tool_progress_does_not_enable_streaming_for_low_tiers(tier):
+    from types import SimpleNamespace
+    from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+    register_platform(
+        "display_test", _StreamingChannelBot,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier=tier),
+    )
+
+    config = channel_streaming_defaults("display_test", None, display={"tool_progress": "inline"})
+    assert config["mode"] == "off"
+
+
+def test_gateway_display_resolution_defers_missing_adapter_dependency(monkeypatch):
+    from types import SimpleNamespace
+    from praisonai_bot.bots import _registry
+
+    register_platform(
+        "display_test", _StreamingChannelBot,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="edit"),
+    )
+
+    def unavailable_adapter(platform):
+        raise ImportError(f"Optional adapter dependency unavailable for {platform}")
+
+    monkeypatch.setattr(_registry, "resolve_adapter", unavailable_adapter)
+    loaded = WebSocketGateway.load_gateway_config(
+        {
+            "auto_enable_from_env": False,
+            "agents": {"default": {"instructions": "Help the user."}},
+            "channels": {"support": {"platform": "display_test", "token": "test-token"}},
+            "display": {"streaming": "draft"},
+        }
+    )
+
+    assert loaded["channels"]["support"]["platform"] == "display_test"
+    assert "streaming" not in loaded["channels"]["support"]
 
 
 def test_channel_streaming_visibility_overrides_display_default():

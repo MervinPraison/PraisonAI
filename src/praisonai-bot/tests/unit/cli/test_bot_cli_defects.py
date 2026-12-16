@@ -605,6 +605,8 @@ class TestGenericForwardsAdapterConfig:
     [
         ({"mode": "off"}, True, "off"),
         ({"mode": "progress"}, True, "progress"),
+        ({"mode": "progress", "show_tool_progress": False}, True, "progress"),
+        ({"show_tool_progress": True}, True, "draft"),
         ({"min_interval": 2.5}, True, "draft"),
         (None, True, "draft"),
         ({"mode": "off"}, False, None),
@@ -663,6 +665,8 @@ def test_plugin_bot_start_preserves_streaming_overrides(clean_env, tmp_path, opt
         assert config.mode.value == expected
         if options and "min_interval" in options:
             assert config.min_interval == options["min_interval"]
+        if options and "show_tool_progress" in options:
+            assert config.show_tool_progress is options["show_tool_progress"]
 
 
 def test_constructor_only_plugin_keeps_capabilities_streaming_config(monkeypatch, tmp_path):
