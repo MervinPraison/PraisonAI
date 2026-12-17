@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import dataclass
 from enum import IntEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from praisonaiagents.computer.protocols import (
@@ -420,8 +420,11 @@ def resolve_ipc_endpoint(
     user_str = user if user is not None else (os.environ.get("USER") or os.environ.get("USERNAME"))
 
     if plat in ("darwin", "mac", "macos"):
+        # Always emit POSIX separators: callers may resolve a darwin endpoint while
+        # running the SDK/tests on Windows (Path would otherwise inject '\\').
+        home_posix = PurePosixPath(str(home_path).replace("\\", "/"))
         candidate = str(
-            home_path / "Library" / "Application Support" / "PraisonAI" / "computer.sock"
+            home_posix / "Library" / "Application Support" / "PraisonAI" / "computer.sock"
         )
         if len(candidate.encode("utf-8")) >= MAX_UNIX_SOCKET_PATH_BYTES:
             uid = os.getuid() if hasattr(os, "getuid") else _sanitize_user(user_str)
@@ -431,7 +434,8 @@ def resolve_ipc_endpoint(
         return ("named_pipe", rf"\\.\pipe\praisonai-computer-{_sanitize_user(user_str)}")
     xdg = str(xdg_runtime_dir) if xdg_runtime_dir is not None else os.environ.get("XDG_RUNTIME_DIR", "")
     if xdg.strip():
-        return ("unix", str(Path(xdg) / "praisonai-computer.sock"))
+        xdg_posix = PurePosixPath(str(xdg).replace("\\", "/"))
+        return ("unix", str(xdg_posix / "praisonai-computer.sock"))
     uid = os.getuid() if hasattr(os, "getuid") else _sanitize_user(user_str)
     return ("unix", f"/tmp/praisonai-{uid}/praisonai-computer.sock")
 
