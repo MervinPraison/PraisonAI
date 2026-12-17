@@ -74,6 +74,18 @@ def test_assistant_question_is_pending_not_completed():
     assert "read_file" in completed
 
 
+def test_statement_after_question_is_not_pending():
+    # Text after the last "?" is a statement, not an open question.
+    builder = DefaultSummaryBuilder()
+    out = builder.build_structured_summary(
+        [{"role": "user", "content": "Can you fix the login bug? It fails on Safari."}]
+    )
+    pending = out.split("## Pending Questions", 1)[1].split("##", 1)[0]
+    assert "Can you fix the login bug?" in pending
+    assert "It fails on Safari" not in pending
+    assert ".?" not in out
+
+
 def test_never_raises_falls_back_to_plain_summary():
     builder = DefaultSummaryBuilder()
     # Malformed messages (None content, non-dict entries) must not raise.

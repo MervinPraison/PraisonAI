@@ -131,8 +131,10 @@ class DefaultSummaryBuilder:
                 completed.append(_clip(f"tool result: {body}"))
 
             # Any turn with a question mark contributes an open question.
+            # Only the segments that precede a "?" are questions; the text
+            # after the last "?" is a statement and must not be listed.
             if body and "?" in body:
-                for sentence in body.split("?"):
+                for sentence in body.split("?")[:-1]:
                     sentence = sentence.strip()
                     if sentence:
                         pending.append(_clip(sentence + "?"))
