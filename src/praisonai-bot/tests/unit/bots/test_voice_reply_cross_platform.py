@@ -137,7 +137,10 @@ class TestDiscordVoiceReply:
         bot = object.__new__(DiscordBot)
         bot.config = _cfg({"mode": "match_inbound"})
         channel = SimpleNamespace(send=AsyncMock())
-        _run(bot._maybe_send_voice_reply(channel, "Hello.", inbound_was_voice=True))
+        _run(bot._maybe_send_voice_reply(
+            channel, "Hello.\nMEDIA:/tmp/attachment.ogg", inbound_was_voice=True,
+        ))
+        assert fake_synth == ["Hello."]
         channel.send.assert_awaited_once()
         assert channel.send.await_args.kwargs["file"][0] == "file"
 

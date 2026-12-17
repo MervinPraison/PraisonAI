@@ -1123,6 +1123,7 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     ) -> None:
         """Send ``text`` as a spoken audio attachment per the ``voice`` policy."""
         from ._tts import deliver_voice_reply
+        from .media import split_media_from_output
 
         async def _send(path: str) -> None:
             import discord
@@ -1130,7 +1131,8 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             await channel.send(file=discord.File(path))
 
         await deliver_voice_reply(
-            text, self.config, _send, inbound_was_voice=inbound_was_voice
+            split_media_from_output(text)["text"], self.config, _send,
+            inbound_was_voice=inbound_was_voice,
         )
 
     async def _transcribe_audio(self, message) -> Optional[str]:
