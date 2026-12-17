@@ -2101,7 +2101,11 @@ def _get_agent(session_id: str = "default", tools: bool = True):
         if not tools:
             key = session_id + "\x00notools"
         elif comp_tools is not None and comp_sid:
-            key = f"{session_id}\x00comp:{comp_sid}:{comp_mode}" + ("\x00local_only" if local_only else "")
+            comp_rev = getattr(comp_tools, "_praison_tools_rev", id(comp_tools))
+            key = (
+                f"{session_id}\x00comp:{comp_sid}:{comp_mode}:{comp_rev}"
+                + ("\x00local_only" if local_only else "")
+            )
         else:
             key = session_id + ("\x00local_only" if local_only else "")
         if key not in _agents:

@@ -1755,4 +1755,28 @@ def test_partial_secure_scan_and_uncovered_rects_fail_closed() -> None:
     assert res5.output["paused"] is False
     assert res5.output["secure_rects_masked"] == 1
 
+    # 6. Secondary-display capture forwards display_id into snapshot_a11y so rects share coordinates
+    seen_display_ids: List[Optional[str]] = []
+    drv6 = MockComputerDriver(frontmost=(1001, "Safari"))
+    drv6.capture_frame = lambda display_id=None, app_scope=None: _jpeg(  # type: ignore[method-assign]
+        {
+            "secure_rects_masked": True,
+            "secure_rects_count": 1,
+            "secure_rects_truncated": False,
+            "masked_secure_rects": [{"x": 100.0, "y": 100.0, "width": 200.0, "height": 40.0}],
+        }
+    )
+
+    def _snap_with_display(pid=None, redact_secrets=True, display_id=None):
+        seen_display_ids.append(display_id)
+        return one_secure_tree
+
+    drv6.snapshot_a11y = _snap_with_display  # type: ignore[method-assign]
+    res6 = ComputerTools(mode="guide", driver=drv6).observe_screen_visual(
+        display_id="display-2", include_a11y=True
+    )
+    assert res6.output["paused"] is False
+    assert seen_display_ids == ["display-2"]
+
+
 

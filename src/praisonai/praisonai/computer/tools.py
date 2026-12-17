@@ -756,6 +756,25 @@ class ComputerTools:
                 return False
         return True
 
+    def _snapshot_a11y_for_display(
+        self,
+        *,
+        pid: Optional[int] = None,
+        redact_secrets: bool = True,
+        display_id: Optional[str] = None,
+    ) -> A11yTree:
+        """Call ``driver.snapshot_a11y`` forwarding ``display_id`` when supported."""
+        if display_id is not None and str(display_id).strip():
+            try:
+                return self.driver.snapshot_a11y(
+                    pid=pid,
+                    redact_secrets=redact_secrets,
+                    display_id=str(display_id).strip(),
+                )
+            except TypeError:
+                pass
+        return self.driver.snapshot_a11y(pid=pid, redact_secrets=redact_secrets)
+
     def _apply_secure_rect_masking(
         self,
         frame: FrameEnvelope,
@@ -959,7 +978,11 @@ class ComputerTools:
         if need_a11y:
             t_a11y = time.perf_counter()
             try:
-                tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+                tree = self._snapshot_a11y_for_display(
+                    pid=pid,
+                    redact_secrets=True,
+                    display_id=display_id,
+                )
             except Exception as exc:
                 if include_a11y:
                     raise
@@ -1035,6 +1058,21 @@ class ComputerTools:
 
         secure_rects_masked = 0
         if tree is not None:
+            # If capture resolved to a non-primary display while display_id was omitted,
+            # align the accessibility snapshot to that captured display before coverage checks.
+            if (
+                not display_id
+                and getattr(frame, "display_id", None)
+                and getattr(getattr(frame, "geometry", None), "is_primary", True) is False
+            ):
+                try:
+                    tree = self._snapshot_a11y_for_display(
+                        pid=pid,
+                        redact_secrets=True,
+                        display_id=frame.display_id,
+                    )
+                except Exception:
+                    pass
             safe_to_emit, secure_rects_masked = self._apply_secure_rect_masking(frame, tree)
             if not safe_to_emit:
                 return self._paused_response(
@@ -1277,7 +1315,11 @@ class ComputerTools:
         tree: Optional[A11yTree] = None
         if self.privacy is not None:
             try:
-                tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+                tree = self._snapshot_a11y_for_display(
+                    pid=pid,
+                    redact_secrets=True,
+                    display_id=display_id,
+                )
             except Exception as exc:
                 logger.warning(
                     "driver.snapshot_a11y() failed during privacy frame capture; failing closed: %s",

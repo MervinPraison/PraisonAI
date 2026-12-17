@@ -1806,10 +1806,12 @@ class DesktopBridgeDriver(BaseComputerDriver):
         self,
         pid: Optional[int] = None,
         redact_secrets: bool = True,
+        display_id: Optional[str] = None,
     ) -> A11yTree:
-        res = self.call_rpc(
-            "snapshot_a11y", {"pid": pid, "redact_secrets": redact_secrets}
-        ) or {}
+        params: Dict[str, Any] = {"pid": pid, "redact_secrets": redact_secrets}
+        if display_id is not None and str(display_id).strip():
+            params["display_id"] = str(display_id).strip()
+        res = self.call_rpc("snapshot_a11y", params) or {}
 
         def _parse_node(raw: Dict[str, Any]) -> A11yNode:
             b = raw.get("bounds")

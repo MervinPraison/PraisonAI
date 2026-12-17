@@ -1727,6 +1727,7 @@ class _ComputerSessionManager:
         self.active_tools: Optional[Any] = None
         self._is_bridge_driver: bool = False
         self._tools_built_for_dry_run: bool = False
+        self._tools_revision: int = 0
         self.bridge_notified: bool = False
         self.last_error: Optional[str] = None
         self._pre_stop_hooks: List[Callable[[str], None]] = []
@@ -2092,7 +2093,8 @@ class _ComputerSessionManager:
             return None
 
         self._tools_built_for_dry_run = mode == "dry-run"
-        return _create_computer_tools(
+        self._tools_revision += 1
+        tools_obj = _create_computer_tools(
             mode=mode,
             driver=tools_driver,
             overlay=tools_overlay,
@@ -2103,6 +2105,12 @@ class _ComputerSessionManager:
             local_only=bool(local_only),
             journal=self.active_journal,
         )
+        if tools_obj is not None:
+            try:
+                tools_obj._praison_tools_rev = self._tools_revision
+            except Exception:
+                pass
+        return tools_obj
 
     def start(
         self,
@@ -5557,8 +5565,15 @@ class ComputerManager:
                             }
                     a11y_fn = getattr(driver, "snapshot_a11y", None)
                     if callable(a11y_fn):
+                        cap_display_id = getattr(frame, "display_id", None) if frame is not None else None
                         try:
-                            a11y_tree = a11y_fn(redact_secrets=True)
+                            if cap_display_id:
+                                try:
+                                    a11y_tree = a11y_fn(redact_secrets=True, display_id=cap_display_id)
+                                except TypeError:
+                                    a11y_tree = a11y_fn(redact_secrets=True)
+                            else:
+                                a11y_tree = a11y_fn(redact_secrets=True)
                         except TypeError:
                             a11y_tree = a11y_fn()
                         except Exception as exc:

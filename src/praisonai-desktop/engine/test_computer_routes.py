@@ -3908,6 +3908,13 @@ class ComputerRoutesTests(unittest.TestCase):
                 self.captures = 0
                 self.actions = []
 
+            def get_permissions(self):
+                return {
+                    "screen_recording": "granted",
+                    "accessibility": "granted",
+                    "microphone": "granted",
+                }
+
             def call_rpc(self, method, params=None):
                 return {"ok": True}
 
@@ -4023,6 +4030,35 @@ class ComputerRoutesTests(unittest.TestCase):
             self.assertEqual(body_u2.get("mode"), "drive")
             self.assertIs(mgr._session_mgr.active_tools.driver, real_host)
             self.assertFalse(mgr._session_mgr.needs_live_driver_rebuild())
+
+            # 4) Chat agent cache MUST NOT reuse stopped Dry Run tools after Dry Run -> Drive -> Dry Run
+            dry_tools_rev = getattr(mgr._session_mgr.active_tools, "_praison_tools_rev", None)
+            self.assertIsNotNone(dry_tools_rev)
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+            st_c1, _, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "dry-run", "execution_target": "host"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_c1, 200)
+            old_tools = mgr._session_mgr.active_tools
+            agent_dry1 = server._get_agent("chat-rev-test", tools=True)
+            self._call_json("POST", "/computer/session", {"mode": "drive"}, headers=self._auth_headers())
+            rebuilt_tools = mgr._session_mgr.active_tools
+            self.assertIsNot(rebuilt_tools, old_tools)
+            self._call_json("POST", "/computer/session", {"mode": "dry-run"}, headers=self._auth_headers())
+            agent_dry2 = server._get_agent("chat-rev-test", tools=True)
+            self.assertIsNot(
+                agent_dry2,
+                agent_dry1,
+                "Chat agent cache must not reuse the agent bound to stopped Dry Run tools",
+            )
+            self.assertFalse(
+                getattr(rebuilt_tools, "_stopped", False),
+                "Rebuilt tools must still be active after returning to dry-run",
+            )
 
             self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 
