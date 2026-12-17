@@ -109,9 +109,8 @@ setlocal EnableDelayedExpansion
 set "SCAN_HOME_ONLY=0"
 
 :inspect_loop
-set "RAW=%1"
-if not defined RAW goto :inspect_done
 set "ARG=%~1"
+if not defined ARG goto :inspect_done
 if "!ARG!"=="--" goto :inspect_done
 if "!SCAN_HOME_ONLY!"=="1" goto :scan_home_arg
 if "!ARG!"=="--version" goto :arg_version
@@ -149,9 +148,8 @@ set "WANTS_JSON=1"
 goto :arg_next
 
 :arg_format
-set "NEXT_RAW=%2"
-if not defined NEXT_RAW goto :arg_next
 set "NEXT_ARG=%~2"
+if not defined NEXT_ARG goto :arg_next
 if /I "!NEXT_ARG!"=="json" set "WANTS_JSON=1"
 if /I "!NEXT_ARG!"=="text" set "WANTS_JSON=0"
 if /I not "!NEXT_ARG!"=="json" if /I not "!NEXT_ARG!"=="text" set "ONLY_VERSION_FLAGS=0"
@@ -167,9 +165,9 @@ set "WANTS_JSON=0"
 goto :arg_next
 
 :arg_home
-set "NEXT_RAW=%2"
-if not defined NEXT_RAW goto :arg_next
-set "CLI_HOME=%~2"
+set "NEXT_ARG=%~2"
+if not defined NEXT_ARG goto :arg_next
+set "CLI_HOME=!NEXT_ARG!"
 shift
 goto :arg_next
 
@@ -178,8 +176,8 @@ set "CLI_HOME=!ARG:~7!"
 goto :arg_next
 
 :arg_skip_val
-set "NEXT_RAW=%2"
-if defined NEXT_RAW shift
+set "NEXT_ARG=%~2"
+if defined NEXT_ARG shift
 goto :arg_next
 
 :arg_help

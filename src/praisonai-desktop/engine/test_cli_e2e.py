@@ -1271,11 +1271,18 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             release_second.wait(timeout=3.0)
             return {"verb": "stop", "summary": "second done"}
 
-        with mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_fake_planner):
+        with (
+            mock.patch.object(
+                mgr,
+                "resolve_model_config",
+                return_value={"model": "ollama/qwen3-vl:8b", "api_key": "", "base_url": ""},
+            ),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_fake_planner),
+        ):
             t1 = threading.Thread(
                 target=mgr.run_task_loop,
                 args=("first",),
-                kwargs={"mode": "dry-run", "max_steps": 1, "task_id": shared_tid},
+                kwargs={"mode": "dry-run", "max_steps": 1, "task_id": shared_tid, "model": "ollama/qwen3-vl:8b"},
                 daemon=True,
             )
             t1.start()
@@ -1284,7 +1291,7 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             t2 = threading.Thread(
                 target=mgr.run_task_loop,
                 args=("second",),
-                kwargs={"mode": "dry-run", "max_steps": 1, "task_id": shared_tid},
+                kwargs={"mode": "dry-run", "max_steps": 1, "task_id": shared_tid, "model": "ollama/qwen3-vl:8b"},
                 daemon=True,
             )
             t2.start()
@@ -1304,6 +1311,53 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             release_second.set()
             t2.join(timeout=3.0)
             self.assertFalse(t2.is_alive())
+
+    def test_windows_cmd_shim_handles_quoted_ampersand_paths_and_goals(self):
+        cmd_shim = DESKTOP_DIR / "src-tauri" / "bin" / "praisonai-desktop.cmd"
+        src = cmd_shim.read_text(encoding="utf-8")
+        # Never embed raw %1/%2 inside quoted set "..." assignments (breaks "C:\Work & Data").
+        self.assertNotIn('set "RAW=%1"', src)
+        self.assertNotIn('set "NEXT_RAW=%2"', src)
+        if os.name != "nt":
+            return
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            layout = pathlib.Path(d) / "app"
+            bin_dir = layout / "bin"
+            eng_dir = layout / "engine"
+            bin_dir.mkdir(parents=True)
+            eng_dir.mkdir(parents=True)
+            shutil.copyfile(cmd_shim, bin_dir / "praisonai-desktop.cmd")
+            (eng_dir / "desktop_version.txt").write_text("4.9.5\n", encoding="utf-8")
+            (eng_dir / "cli.py").write_text(
+                "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            amp_home = pathlib.Path(d) / "Work & Data"
+            amp_home.mkdir()
+            env = dict(os.environ)
+            env["PRAISONAI_PYTHON"] = sys.executable
+            proc = subprocess.run(
+                [
+                    "cmd.exe",
+                    "/d",
+                    "/c",
+                    str(bin_dir / "praisonai-desktop.cmd"),
+                    "computer",
+                    "task",
+                    "click a & b",
+                    "--home",
+                    str(amp_home),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            argv_seen = json.loads(proc.stdout.strip())
+            self.assertIn("click a & b", argv_seen)
+            self.assertIn(str(amp_home), argv_seen)
 
 
 if __name__ == "__main__":
