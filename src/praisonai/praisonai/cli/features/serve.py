@@ -554,32 +554,33 @@ Launch PraisonAI servers with unified discovery support.
         # POST /agents runs the full YAML workflow through the cached generator
         # (see invoke_agents).
         class AgentQuery(BaseModel):
-            query: Optional[str] = Field(None, max_length=_MAX_QUERY_CHARS)
+            query: str = Field("", max_length=_MAX_QUERY_CHARS)
             message: Optional[str] = Field(None, max_length=_MAX_QUERY_CHARS)
             agent: Optional[str] = Field(None, max_length=256)  # Accepted for compatibility; ignored
 
             @model_validator(mode="before")
             @classmethod
             def _ignore_unused_message(cls, data: Any) -> Any:
-                # Legacy callers can include extra fields alongside a valid query.
                 if isinstance(data, dict) and "message" in data:
-                    query = data.get("query")
-                    if isinstance(query, str) and query:
+                    query, message = data.get("query"), data["message"]
+                    # A legacy request with an explicit blank query runs the YAML
+                    # default unless message is valid alias text.
+                    if isinstance(query, str) and (
+                        query or not isinstance(message, str) or len(message) > _MAX_QUERY_CHARS
+                    ):
                         data = data.copy()
                         data.pop("message")
                 return data
 
             @model_validator(mode="after")
             def _require_query_or_message(self):
-                if self.query is None and self.message is None:
+                if "query" not in self.model_fields_set and self.message is None:
                     raise ValueError("Either 'query' or 'message' is required")
                 return self
 
             @property
             def resolved_query(self) -> str:
-                # Mirror ``_query_from_body``: empty ``query`` falls through to ``message``.
-                text = (self.query or "") or (self.message or "")
-                return text if isinstance(text, str) else ""
+                return self.query or self.message or ""
         
         # Create endpoint for agents
         path = config["path"]

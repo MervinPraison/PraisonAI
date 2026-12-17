@@ -63,24 +63,28 @@ def test_post_agents_query_preferred_over_message(agents_file, echo_arun):
     assert resp.json()["response"] == "echo:from-query"
 
 
+@pytest.mark.parametrize("query", ["canonical", ""])
 @pytest.mark.parametrize("unused_message", [{"invalid": True}, "x" * (_MAX_QUERY_CHARS + 1)])
-def test_post_agents_ignores_invalid_message_when_query_wins(agents_file, echo_arun, unused_message):
+def test_post_agents_ignores_invalid_message_with_explicit_query(
+    agents_file, echo_arun, query, unused_message,
+):
     client = TestClient(_agents_app(agents_file))
-    resp = client.post("/agents", json={"query": "canonical", "message": unused_message})
+    resp = client.post("/agents", json={"query": query, "message": unused_message})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["response"] == "echo:canonical"
+    assert resp.json()["response"] == f"echo:{query}"
 
 
 def test_post_agents_still_validates_selected_alias(agents_file, echo_arun):
     client = TestClient(_agents_app(agents_file))
-    resp = client.post("/agents", json={"query": "", "message": {"invalid": True}})
+    resp = client.post("/agents", json={"message": {"invalid": True}})
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"][0]["loc"] == ["body", "message"]
 
 
-def test_post_agents_still_validates_selected_query(agents_file, echo_arun):
+@pytest.mark.parametrize("query", [None, {"invalid": True}, "x" * (_MAX_QUERY_CHARS + 1)])
+def test_post_agents_still_validates_selected_query(agents_file, echo_arun, query):
     client = TestClient(_agents_app(agents_file))
-    resp = client.post("/agents", json={"query": "x" * (_MAX_QUERY_CHARS + 1), "message": "valid"})
+    resp = client.post("/agents", json={"query": query, "message": "valid"})
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"][0]["loc"] == ["body", "query"]
 
