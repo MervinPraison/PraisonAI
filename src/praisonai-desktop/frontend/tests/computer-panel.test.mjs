@@ -1495,3 +1495,17 @@ test('localOnly defaults to false before sync and pendingExecutionTarget survive
   assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().executionTarget, 'docker');
   assert.equal(b.doc.getElementById('cp-target-docker').checked, true);
 });
+
+test('computer-panel.css and overlay.css ensure .is-hidden overrides component display rules', () => {
+  const overlayCss = readFileSync(new URL('../../ui/overlay.css', import.meta.url), 'utf8');
+  assert.match(
+    PANEL_CSS,
+    /#view-computer\s+\.is-hidden[\s\S]*?display:\s*none\s*!important/,
+    'computer-panel.css must hide descendant .is-hidden banners/progress bars over component display:flex rules',
+  );
+  assert.match(
+    overlayCss,
+    /\.is-hidden\s*\{\s*display:\s*none\s*!important;/,
+    'overlay.css must mark .is-hidden display:none !important over later display:flex rules',
+  );
+});

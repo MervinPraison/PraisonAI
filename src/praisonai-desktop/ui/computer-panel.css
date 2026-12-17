@@ -68,8 +68,9 @@
   padding-inline: 0;
 }
 
-#view-computer.is-hidden {
-  display: none;
+#view-computer.is-hidden,
+#view-computer .is-hidden {
+  display: none !important;
 }
 
 .cp-shell {
