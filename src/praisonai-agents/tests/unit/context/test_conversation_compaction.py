@@ -69,6 +69,48 @@ class TestConversationAnalyzer:
         assert topic
         assert "REST API" in topic or "blog" in topic or "API" in topic
     
+    @staticmethod
+    def _tool_and_image_conversation():
+        def tool_call(call_id):
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }],
+            }
+
+        messages = [{"role": "user", "content": "please refactor the payment service to use async io"}]
+        for i in range(3):
+            messages.append(tool_call(str(i)))
+            messages.append({"role": "tool", "tool_call_id": str(i), "content": "ok"})
+            messages.append({"role": "assistant", "content": "still reading files"})
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what does this screenshot show"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        })
+        return messages
+
+    def test_tool_call_turns_do_not_become_none_text(self):
+        """content=None on tool-call turns must not be read as the text "None"."""
+        analyzer = HybridConversationAnalyzer()
+        messages = self._tool_and_image_conversation()
+        assert analyzer.identify_main_topic(messages) != "None"
+        assert "None" not in analyzer._prepare_conversation_text(messages)
+
+    def test_multimodal_content_uses_text_parts(self):
+        """List content contributes its text parts, not a Python repr with image data."""
+        analyzer = HybridConversationAnalyzer()
+        text = analyzer._prepare_conversation_text(self._tool_and_image_conversation())
+        assert "USER: what does this screenshot show" in text
+        assert "base64" not in text
+        assert "image_url" not in text
+
     def test_llm_analysis_fallback(self):
         """Test that LLM analysis falls back to rule-based when LLM fails."""
         # Mock LLM function that raises exception
