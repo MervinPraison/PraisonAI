@@ -540,6 +540,91 @@ async def test_reset_all_clears_cold_durable_override_for_its_namespace(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_reset_all_skips_durable_overrides_outside_resolver_namespace(tmp_path):
+    """With a resolver, reset_all() sweeps only this platform's sessions.
+
+    Store keys are unified user ids (see ``_persist_key``) and carry no
+    platform marker, so an unfiltered scan would clear the persisted
+    overrides of another platform's sessions sharing the same store.
+    """
+    from praisonaiagents.session.identity import InMemoryIdentityResolver
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    resolver = InMemoryIdentityResolver()
+    telegram = BotSessionManager(
+        platform="telegram", store=store, identity_resolver=resolver
+    )
+    slack = BotSessionManager(platform="slack", store=store, identity_resolver=resolver)
+    handle_model_command(telegram, "u1", "gpt-4o-mini")
+    handle_model_command(slack, "u2", "gpt-4o-mini")
+
+    # Unlinked ids keep the resolver's documented per-platform fallback form.
+    assert telegram._persist_key(telegram._storage_key("u1")) == "telegram:u1"
+    assert slack._persist_key(slack._storage_key("u2")) == "slack:u2"
+
+    # Fresh manager (cold: never loaded the overrides) runs global reset.
+    cold = BotSessionManager(
+        platform="telegram",
+        store=DefaultSessionStore(session_dir=str(tmp_path)),
+        identity_resolver=resolver,
+    )
+    cold.reset_all()
+
+    restarted_telegram = BotSessionManager(
+        platform="telegram",
+        store=DefaultSessionStore(session_dir=str(tmp_path)),
+        identity_resolver=resolver,
+    )
+    restarted_slack = BotSessionManager(
+        platform="slack",
+        store=DefaultSessionStore(session_dir=str(tmp_path)),
+        identity_resolver=resolver,
+    )
+    assert restarted_telegram.get_model_override("u1") is None
+    assert restarted_slack.get_model_override("u2") is not None
+
+
+@pytest.mark.asyncio
+async def test_reset_all_clears_linked_overrides_only_for_own_platform(tmp_path):
+    """A linked canonical id is in this namespace only when linked here."""
+    from praisonaiagents.session.identity import InMemoryIdentityResolver
+
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    resolver = InMemoryIdentityResolver()
+    resolver.link("telegram", "111", "alice")
+    resolver.link("slack", "222", "bob")
+    telegram = BotSessionManager(
+        platform="telegram", store=store, identity_resolver=resolver
+    )
+    slack = BotSessionManager(platform="slack", store=store, identity_resolver=resolver)
+    handle_model_command(telegram, "111", "gpt-4o-mini")
+    handle_model_command(slack, "222", "gpt-4o-mini")
+
+    assert telegram._persist_key(telegram._storage_key("111")) == "alice"
+    assert slack._persist_key(slack._storage_key("222")) == "bob"
+
+    cold = BotSessionManager(
+        platform="telegram",
+        store=DefaultSessionStore(session_dir=str(tmp_path)),
+        identity_resolver=resolver,
+    )
+    cold.reset_all()
+
+    restarted_telegram = BotSessionManager(
+        platform="telegram",
+        store=DefaultSessionStore(session_dir=str(tmp_path)),
+        identity_resolver=resolver,
+    )
+    restarted_slack = BotSessionManager(
+        platform="slack",
+        store=DefaultSessionStore(session_dir=str(tmp_path)),
+        identity_resolver=resolver,
+    )
+    assert restarted_telegram.get_model_override("111") is None
+    assert restarted_slack.get_model_override("222") is not None
+
+
+@pytest.mark.asyncio
 async def test_failed_override_read_is_not_cached_as_a_miss(tmp_path):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     first = BotSessionManager(platform="telegram", store=store)

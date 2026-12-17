@@ -1136,9 +1136,40 @@ class BotSessionManager:
                 if not session_id.startswith(prefix):
                     continue
                 keys.add(session_id[len(prefix):])
+            elif self._identity_resolver is not None and self._platform:
+                # Store keys are unified user ids (see ``_persist_key``) and
+                # carry no platform marker of their own, so only accept
+                # sessions the resolver maps back to this platform. Another
+                # platform's sessions sharing the store keep their persisted
+                # overrides.
+                if self._session_in_identity_namespace(session_id):
+                    keys.add(session_id)
             else:
                 keys.add(session_id)
         return keys
+
+    def _session_in_identity_namespace(self, session_id: str) -> bool:
+        """Whether a unified-id store key belongs to this platform.
+
+        A unified user id is in this namespace when the resolver links it
+        back to this platform, or when it is the resolver's documented
+        unlinked fallback ``f"{platform}:{user_id}"`` for this platform.
+        """
+        resolver = self._identity_resolver
+        links_for = getattr(resolver, "links_for", None)
+        if callable(links_for):
+            try:
+                links = links_for(session_id)
+            except Exception as e:  # noqa: BLE001 - best-effort global reset
+                logger.warning(
+                    "Could not list identity links for %s: %s", session_id, e
+                )
+                links = []
+            if links:
+                return any(
+                    getattr(link, "platform", None) == self._platform for link in links
+                )
+        return session_id.startswith(f"{self._platform}:")
 
     def _get_lock(self, user_id: str, **route: str) -> asyncio.Lock:
         """Get or create an asyncio.Lock for *user_id* (storage-keyed)."""
