@@ -210,7 +210,7 @@ def test_oversize_first_tool_exchange_is_summarized_together(synchronous, monkey
         return "The filename is config.yaml."
 
     if synchronous:
-        optimizer = LLMContextCompressorOptimizer(protect_last_n_tokens=2000)
+        optimizer = LLMContextCompressorOptimizer(protect_last_n_tokens=150)
         monkeypatch.setattr(optimizer, "_create_enhanced_summary", summarize)
         result = optimizer._sync_compress(messages, target_tokens=150)
     else:
@@ -222,6 +222,24 @@ def test_oversize_first_tool_exchange_is_summarized_together(synchronous, monkey
     assert result.messages[0] == messages[0]
     assert result.messages[-1] == messages[-1]
     assert all(message.get("role") != "tool" and not message.get("tool_calls") for message in result.messages)
+
+
+def test_optimizer_keeps_current_user_when_larger_than_optimization_target():
+    latest = {"role": "user", "content": "Current instructions and context. " * 40}
+    messages = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "Find the configuration."},
+        {"role": "assistant", "content": "Sure."},
+        {"role": "assistant", "content": "An old explanation. " * 200},
+        latest,
+    ]
+    optimizer = LLMContextCompressorOptimizer(llm_client=None, protect_last_n_tokens=750)
+    target_tokens = 150
+    assert target_tokens < estimate_messages_tokens([latest]) < optimizer.protect_last_n_tokens
+
+    result_messages, _ = optimizer.optimize(messages, target_tokens=target_tokens)
+
+    assert result_messages[-1] == latest
 
 
 def test_llm_context_compressor_optimizer():
