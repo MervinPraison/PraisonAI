@@ -561,3 +561,24 @@ test('every gh release upload passes --repo "$GITHUB_REPOSITORY" for container b
                  `gh release upload must pass --repo "$GITHUB_REPOSITORY": ${line}`);
   }
 });
+
+test('homebrew-cask job updates Casks/praisonai.rb in the tap repo without leaking the token in git URLs', () => {
+  const runnable = stripComments(workflow);
+  const caskJob = runnable.slice(
+    runnable.indexOf('\n  homebrew-cask:'),
+    runnable.indexOf('\n  winget:'),
+  );
+  assert.ok(caskJob.length > 0, 'homebrew-cask job is missing');
+  assert.match(caskJob, /HOMEBREW_TAP_REPO:.*MervinPraison\/homebrew-tap/,
+               'homebrew-cask must default HOMEBREW_TAP_REPO to MervinPraison/homebrew-tap');
+  assert.match(caskJob, /Casks\/praisonai\.rb/,
+               'homebrew-cask must write Casks/praisonai.rb');
+  assert.match(caskJob, /git commit -m "chore\(cask\): bump praisonai to v\$\{ver\}"/,
+               'homebrew-cask must commit updated cask version');
+  assert.match(caskJob, /push origin HEAD:main/,
+               'homebrew-cask must push updated cask to main');
+  assert.doesNotMatch(caskJob, /https:\/\/[^"\s]*\$\{?HOMEBREW_TAP_TOKEN/,
+                      'homebrew-cask must not embed HOMEBREW_TAP_TOKEN directly in git remote URLs');
+  assert.ok(install.includes('brew install --cask mervinpraison/tap/praisonai'),
+            'INSTALL.md must document the Homebrew Cask install command');
+});

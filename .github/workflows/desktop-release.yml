@@ -658,6 +658,7 @@ jobs:
       - name: Update Homebrew Cask tap (conditional)
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'MervinPraison/homebrew-tap' }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
@@ -666,13 +667,71 @@ jobs:
             echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew Cask update."
             exit 0
           fi
+          ver="${TAG#v}"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing invalid release version: $ver" >&2
+            exit 1
+          fi
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern "PraisonAI-${TAG}-macos-*.dmg" --dir "$work"
           arm_sha="$(sha256sum "$work/PraisonAI-${TAG}-macos-apple-silicon.dmg" | awk '{print $1}')"
           intel_sha="$(sha256sum "$work/PraisonAI-${TAG}-macos-intel.dmg" | awk '{print $1}')"
-          echo "Prepared Homebrew Cask update for ${TAG#v} (arm64=${arm_sha}, intel=${intel_sha})"
+          if ! [[ "$arm_sha" =~ ^[0-9a-f]{64}$ ]] || ! [[ "$intel_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid SHA-256 computed for macOS DMG assets." >&2
+            exit 1
+          fi
+          echo "Prepared Homebrew Cask update for ${ver} (arm64=${arm_sha}, intel=${intel_sha})"
+
+          auth_b64="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)"
+          tap_dir="$work/tap"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            clone --depth 1 "https://github.com/${HOMEBREW_TAP_REPO}.git" "$tap_dir"
+          mkdir -p "$tap_dir/Casks"
+          cat > "$tap_dir/Casks/praisonai.rb" <<EOF
+          cask "praisonai" do
+            arch arm: "apple-silicon", intel: "intel"
+
+            version "${ver}"
+            sha256 arm:   "${arm_sha}",
+                   intel: "${intel_sha}"
+
+            url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v#{version}/PraisonAI-v#{version}-macos-#{arch}.dmg"
+            name "PraisonAI"
+            desc "Multi-agent AI desktop app with local-first Computer Use and voice control"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            auto_updates true
+            depends_on macos: ">= :ventura"
+
+            app "PraisonAI.app"
+
+            zap trash: [
+              "~/Library/Application Support/ai.praison.desktop",
+              "~/Library/Caches/ai.praison.desktop",
+              "~/Library/Preferences/ai.praison.desktop.plist",
+              "~/Library/Saved Application State/ai.praison.desktop.savedState",
+              "~/Library/WebKit/ai.praison.desktop",
+            ]
+          end
+          EOF
+          cd "$tap_dir"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/praisonai.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew Cask already up to date for v${ver}."
+            exit 0
+          fi
+          git commit -m "chore(cask): bump praisonai to v${ver}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
+            push origin HEAD:main
 
   winget:
     needs: verify
