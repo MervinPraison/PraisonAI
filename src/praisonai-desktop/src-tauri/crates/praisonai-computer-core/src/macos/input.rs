@@ -17,6 +17,7 @@ use crate::driver::{
 };
 #[cfg(target_os = "macos")]
 use crate::driver::{KeyModifier, MouseButton};
+use crate::macos::capture::find_display_by_id;
 use crate::macos::keyboard::KeyLayout;
 #[cfg(target_os = "macos")]
 use crate::macos::keyboard::{
@@ -41,6 +42,10 @@ pub const CLICK_HOLD_DURATION_MS: u64 = 12;
 
 /// Delay between consecutive taps in a synthetic double/triple click.
 pub const MULTI_CLICK_GAP_MS: u64 = 25;
+
+/// Settle dwell after synthetic `MouseMoved` before posting `MouseScroll` so WindowServer
+/// routes the wheel event to the newly targeted monitor/window.
+pub const SCROLL_MOVE_SETTLE_MS: u64 = 6;
 
 /// macOS virtual keycode for Return (`kVK_Return = 0x24`).
 pub const MACOS_KEYCODE_RETURN: u16 = 0x24;
@@ -143,23 +148,18 @@ pub fn resolve_target_point(
         return Ok((x, y));
     }
 
-    let display = if let Some(wanted) = display_id {
-        displays
-            .iter()
-            .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
-            .ok_or_else(|| DriverError::InvalidInput(format!("unknown display_id: {wanted}")))?
-    } else {
-        displays
-            .iter()
-            .find(|d| d.is_primary)
-            .or_else(|| displays.first())
-            .ok_or_else(|| {
-                DriverError::InvalidInput(
-                    "cannot convert NORM1000 coordinates without at least one DisplayInfo"
-                        .to_string(),
-                )
-            })?
-    };
+    if displays.is_empty() {
+        return Err(DriverError::InvalidInput(
+            "cannot convert NORM1000 coordinates without at least one DisplayInfo".to_string(),
+        ));
+    }
+
+    let display = find_display_by_id(displays, display_id).ok_or_else(|| {
+        DriverError::InvalidInput(format!(
+            "unknown display_id: {}",
+            display_id.unwrap_or("primary")
+        ))
+    })?;
 
     Ok(display.norm1000_to_point(x, y))
 }
@@ -539,25 +539,36 @@ fn dispatch_macos_action(
         } => {
             let (px, py) =
                 resolve_target_point(*x, *y, *normalized, display_id.as_deref(), displays)?;
-            let move_ev = CGEvent::new_mouse_event(
-                Some(&source),
-                CGEventType::MouseMoved,
-                CGPoint::new(px, py),
-                CGMouseButton::Left,
+            let settle_sleep = std::time::Duration::from_millis(SCROLL_MOVE_SETTLE_MS);
+            dispatch_preconstructed_events(
+                || {
+                    let move_ev = CGEvent::new_mouse_event(
+                        Some(&source),
+                        CGEventType::MouseMoved,
+                        CGPoint::new(px, py),
+                        CGMouseButton::Left,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create scroll move CGEvent".to_string())
+                    })?;
+                    let scroll = CGEvent::new_scroll_wheel_event2(
+                        Some(&source),
+                        CGScrollEventUnit::Pixel,
+                        2,
+                        *delta_y,
+                        *delta_x,
+                        0,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create scroll CGEvent".to_string())
+                    })?;
+                    Ok(vec![
+                        (move_ev, settle_sleep),
+                        (scroll, std::time::Duration::ZERO),
+                    ])
+                },
+                |ev| post_event(ev),
             )
-            .ok_or_else(|| DriverError::Backend("failed to create scroll move CGEvent".to_string()))?;
-            let scroll = CGEvent::new_scroll_wheel_event2(
-                Some(&source),
-                CGScrollEventUnit::Pixel,
-                2,
-                *delta_y,
-                *delta_x,
-                0,
-            )
-            .ok_or_else(|| DriverError::Backend("failed to create scroll CGEvent".to_string()))?;
-            post_event(&move_ev);
-            post_event(&scroll);
-            Ok(())
         }
         InputAction::TypeText { text } => {
             for segment in split_type_text_segments(text) {
@@ -758,6 +769,24 @@ mod tests {
             resolve_target_point(250.0, 500.0, true, Some("display-2"), &displays).unwrap();
         assert!((x2 - (1512.0 + 480.0)).abs() < 1e-6);
         assert!((y2 - (-98.0 + 540.0)).abs() < 1e-6);
+
+        // Unified aliases ("primary", "display-main", numeric CG ID, 0-based index).
+        let (xp, yp) =
+            resolve_target_point(500.0, 500.0, true, Some("primary"), &displays).unwrap();
+        assert!((xp - 756.0).abs() < 1e-6);
+        assert!((yp - 491.0).abs() < 1e-6);
+        let (xm, ym) =
+            resolve_target_point(500.0, 500.0, true, Some("display-main"), &displays).unwrap();
+        assert!((xm - 756.0).abs() < 1e-6);
+        assert!((ym - 491.0).abs() < 1e-6);
+        let (xn, yn) = resolve_target_point(250.0, 500.0, true, Some("2"), &displays).unwrap();
+        assert!((xn - (1512.0 + 480.0)).abs() < 1e-6);
+        assert!((yn - (-98.0 + 540.0)).abs() < 1e-6);
+        let (xi, yi) =
+            resolve_target_point(500.0, 500.0, true, Some("display-0"), &displays).unwrap();
+        assert!((xi - 756.0).abs() < 1e-6);
+        assert!((yi - 491.0).abs() < 1e-6);
+        assert_eq!(SCROLL_MOVE_SETTLE_MS, 6);
 
         // Raw point pass-through.
         let (rx, ry) = resolve_target_point(123.5, 456.5, false, None, &displays).unwrap();

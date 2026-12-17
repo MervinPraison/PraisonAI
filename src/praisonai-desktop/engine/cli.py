@@ -1453,7 +1453,172 @@ def _cmd_computer_doctor(args: Any, c: _client.DesktopEngineClient, as_json: boo
     return _client.EXIT_OK
 
 
+_MACOS_BUNDLE_ID = "ai.praison.desktop"
+_MACOS_TCC_SERVICES: Dict[str, str] = {
+    "screen_recording": "ScreenCapture",
+    "accessibility": "Accessibility",
+    "microphone": "Microphone",
+    "all": "All",
+}
+_MACOS_PERMISSION_URLS: Dict[str, str] = {
+    "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    "microphone": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+}
+
+
+def _local_macos_open_permission_pane(kind: str) -> bool:
+    """Open macOS System Settings pane locally when the Desktop engine is offline."""
+    pane = "screen_recording" if kind == "all" else kind
+    url = _MACOS_PERMISSION_URLS.get(pane)
+    if not url:
+        return False
+    try:
+        subprocess.Popen(
+            ["open", url],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _local_macos_permissions_fallback(
+    *,
+    request_kind: Optional[str],
+    reset_kind: Optional[str],
+    open_settings: Optional[str],
+    as_json: bool,
+) -> Optional[int]:
+    """Run local macOS fallback for --reset / --request / --open-settings when engine is offline."""
+    if sys.platform != "darwin":
+        return None
+    if reset_kind:
+        service = _MACOS_TCC_SERVICES[reset_kind]
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/tccutil", "reset", service, _MACOS_BUNDLE_ID],
+                timeout=10,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err_data = {
+                "ok": False,
+                "kind": reset_kind,
+                "reset_service": service,
+                "bundle_id": _MACOS_BUNDLE_ID,
+                "fallback": True,
+                "error": f"Failed to run tccutil reset: {exc}",
+            }
+            if as_json:
+                _emit_json(err_data)
+            else:
+                print(f"error: {err_data['error']}", file=sys.stderr)
+            return _client.EXIT_ERROR
+
+        opened = _local_macos_open_permission_pane(reset_kind)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"tccutil exited {proc.returncode}").strip()
+            err_data = {
+                "ok": False,
+                "kind": reset_kind,
+                "reset_service": service,
+                "bundle_id": _MACOS_BUNDLE_ID,
+                "opened_settings": opened,
+                "fallback": True,
+                "error": detail,
+            }
+            if as_json:
+                _emit_json(err_data)
+            else:
+                print(f"error: {detail}", file=sys.stderr)
+            return _client.EXIT_ERROR
+
+        ok_data = {
+            "ok": True,
+            "kind": reset_kind,
+            "reset_service": service,
+            "bundle_id": _MACOS_BUNDLE_ID,
+            "opened_settings": opened,
+            "fallback": True,
+            "message": (
+                f"Reset macOS {service} permission for {_MACOS_BUNDLE_ID}. "
+                "Re-enable PraisonAI in System Settings."
+            ),
+        }
+        if as_json:
+            _emit_json(ok_data)
+        else:
+            print(f"reset_service     {service}")
+            print(f"bundle_id         {_MACOS_BUNDLE_ID}")
+            print(f"opened_settings   {opened}")
+            print(ok_data["message"])
+        return _client.EXIT_OK
+
+    target = request_kind or open_settings
+    if target:
+        opened = _local_macos_open_permission_pane(target)
+        data = {
+            "ok": opened,
+            "kind": target,
+            "opened": opened,
+            "opened_settings": opened,
+            "fallback": True,
+            "message": (
+                f"Opened macOS System Settings for {target}."
+                if opened
+                else f"Could not open macOS System Settings for {target}."
+            ),
+        }
+        if as_json:
+            _emit_json(data)
+        else:
+            print(data["message"])
+        return _client.EXIT_OK if opened else _client.EXIT_ERROR
+    return None
+
+
 def _cmd_computer_permissions(args: Any, c: _client.DesktopEngineClient, as_json: bool) -> int:
+    request_kind = getattr(args, "request_kind", None)
+    reset_kind = getattr(args, "reset_kind", None)
+    open_settings = getattr(args, "open_settings", None)
+
+    if reset_kind:
+        _st, data = c.request_json("POST", "/computer/permissions/reset", payload={"kind": reset_kind})
+        if as_json:
+            _emit_json(data, scrub_secrets=(c.token,))
+        else:
+            for k in ("ok", "kind", "reset_service", "bundle_id", "opened_settings", "message", "error"):
+                if k in data and data[k] is not None:
+                    print(f"{k:18} {data[k]}")
+        return _client.EXIT_OK if data.get("ok", True) else _client.EXIT_ERROR
+
+    if request_kind:
+        _st, data = c.request_json("POST", "/computer/permissions/request", payload={"kind": request_kind})
+        if as_json:
+            _emit_json(data, scrub_secrets=(c.token,))
+        else:
+            for k in ("ok", "kind", "state", "opened", "opened_settings", "message", "error"):
+                if k in data and data[k] is not None:
+                    print(f"{k:18} {data[k]}")
+        return _client.EXIT_OK if data.get("ok", True) else _client.EXIT_ERROR
+
+    if open_settings:
+        _st, data = c.request_json("POST", "/computer/permissions/open", payload={"permission": open_settings})
+        if as_json:
+            _emit_json(data, scrub_secrets=(c.token,))
+        else:
+            for k in ("ok", "permission", "opened", "error"):
+                if k in data and data[k] is not None:
+                    print(f"{k:18} {data[k]}")
+        return _client.EXIT_OK if data.get("ok", True) else _client.EXIT_ERROR
+
     _st, data = c.request_json("GET", "/computer/permissions")
     if as_json:
         _emit_json(data, scrub_secrets=(c.token,))
@@ -1461,6 +1626,38 @@ def _cmd_computer_permissions(args: Any, c: _client.DesktopEngineClient, as_json
         for k in ("screen_recording", "accessibility", "microphone", "wayland_tier", "needs_restart"):
             if k in data:
                 print(f"{k:18} {data[k]}")
+        sr = str(data.get("screen_recording") or "")
+        ax = str(data.get("accessibility") or "")
+        if sr == "revoked_but_cached":
+            print("note               Screen Recording was revoked in System Settings — relaunch or reset to resync.")
+        elif sr == "granted_needs_restart":
+            print("note               Screen Recording was granted — relaunch PraisonAI Desktop to apply.")
+
+        signing = data.get("signing")
+        if isinstance(signing, Mapping):
+            is_adhoc = bool(signing.get("is_adhoc"))
+            stale = bool(signing.get("stale_tcc_likely"))
+            dups = [
+                str(p)
+                for p in (signing.get("duplicate_bundles") or [])
+                if isinstance(p, str) and p.strip()
+            ]
+            missing = (sr != "granted") or (ax != "granted")
+            if missing or stale or len(dups) > 0:
+                reasons: List[str] = []
+                if is_adhoc:
+                    reasons.append("ad-hoc signed build")
+                if stale:
+                    reasons.append("stale macOS TCC entry / CDHash drift likely")
+                if len(dups) > 0:
+                    reasons.append(
+                        f"{len(dups)} duplicate .app {'copy' if len(dups) == 1 else 'copies'} found"
+                    )
+                if reasons:
+                    print(f"signing            {'; '.join(reasons)}")
+                if len(dups) > 0:
+                    print(f"duplicate_apps     {', '.join(dups)}")
+                print("fix                praisonai-desktop computer permissions --reset all")
     return _client.EXIT_OK
 
 
@@ -1857,9 +2054,9 @@ def _cmd_computer_runs(args: Any, c: _client.DesktopEngineClient, as_json: bool)
 
 def cmd_computer(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
     as_json = _wants_json(args)
+    sub = args.computer_cmd
     try:
         c, _ = _get_client(args, hooks=hooks)
-        sub = args.computer_cmd
         if sub == "doctor":
             return _cmd_computer_doctor(args, c, as_json)
         if sub == "permissions":
@@ -1878,6 +2075,15 @@ def cmd_computer(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int
             return _cmd_computer_runs(args, c, as_json)
         return _client.EXIT_USAGE
     except _client.EngineClientError as exc:
+        if sub == "permissions" and exc.exit_code == _client.EXIT_NOT_FOUND:
+            fb_rc = _local_macos_permissions_fallback(
+                request_kind=getattr(args, "request_kind", None),
+                reset_kind=getattr(args, "reset_kind", None),
+                open_settings=getattr(args, "open_settings", None),
+                as_json=as_json,
+            )
+            if fb_rc is not None:
+                return fb_rc
         return _emit_error(exc, as_json=as_json)
 
 
@@ -2128,6 +2334,28 @@ def build_parser(*, bindings: Optional[Mapping[str, Callable[..., int]]] = None)
     c_doc.set_defaults(func=fn_computer)
 
     c_perm = comp_sub.add_parser("permissions", parents=[common], help="OS Screen Recording, Accessibility & Mic TCC states")
+    c_perm_act = c_perm.add_mutually_exclusive_group()
+    c_perm_act.add_argument(
+        "--request",
+        dest="request_kind",
+        choices=["screen_recording", "accessibility"],
+        default=None,
+        help="trigger native OS permission prompt/settings for screen_recording or accessibility",
+    )
+    c_perm_act.add_argument(
+        "--reset",
+        dest="reset_kind",
+        choices=["screen_recording", "accessibility", "microphone", "all"],
+        default=None,
+        help="reset macOS TCC permission entry (tccutil reset) for stale/ad-hoc builds",
+    )
+    c_perm_act.add_argument(
+        "--open-settings",
+        dest="open_settings",
+        choices=["screen_recording", "accessibility", "microphone"],
+        default=None,
+        help="open the OS privacy settings pane for a permission",
+    )
     c_perm.set_defaults(func=fn_computer)
 
     c_stat = comp_sub.add_parser("status", parents=[common], help="live Computer Use runtime status")

@@ -15,7 +15,11 @@ pub mod tap;
 pub use a11y::{
     frontmost_app_macos, snapshot_a11y_macos, snapshot_a11y_macos_for_display, window_at_macos,
 };
+pub use capture::find_display_by_id;
 pub use permissions::{
-    check_microphone_permission, request_microphone_permission, MicrophonePermissionState,
+    check_accessibility_permission, check_microphone_permission, check_screen_capture_permission,
+    inspect_macos_signing_info, probe_permissions_fast_json, request_accessibility_permission,
+    request_microphone_permission, request_screen_capture_permission, reset_macos_permission,
+    MacosSigningInfo, MicrophonePermissionState,
 };
 pub use tap::{MacPreemptionMonitor, PreemptionTrigger};

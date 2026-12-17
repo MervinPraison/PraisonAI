@@ -139,6 +139,7 @@
         if (k === 'className') node.className = String(v);
         else if (k === 'disabled') node.disabled = Boolean(v);
         else if (k === 'checked') node.checked = Boolean(v);
+        else if (k === 'hidden') node.hidden = Boolean(v);
         else if (k === 'value') node.value = String(v);
         else node.setAttribute(k, String(v));
       }
@@ -252,16 +253,37 @@
     if (s === 'grantedneedsrestart' || s === 'granted_needs_restart' || s === 'needs_restart' || s === 'restart_required') {
       return 'granted_needs_restart';
     }
+    if (s === 'revokedbutcached' || s === 'revoked_but_cached') {
+      return 'revoked_but_cached';
+    }
     if (s === 'granted' || s === 'authorized' || s === 'ok' || s === 'true') {
       return 'granted';
     }
-    if (s === 'prompt' || s === 'portal_prompt' || s === 'prompt_on_connect') {
+    if (s === 'restricted') {
+      return 'restricted';
+    }
+    if (s === 'unavailable' || s === 'unsupported') {
+      return 'unavailable';
+    }
+    if (s === 'prompt' || s === 'portal_prompt' || s === 'prompt_on_connect' || s === 'not_determined' || s === 'notdetermined') {
       return 'prompt';
     }
-    if (s === 'checking' || s === 'unknown' || s === 'pending') {
+    if (s === 'unknown') {
+      return 'unknown';
+    }
+    if (s === 'checking' || s === 'pending') {
       return 'checking';
     }
     return 'denied';
+  }
+
+  function normalizePlatformName(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return '';
+    if (s === 'darwin' || s === 'macos' || s === 'mac' || s.startsWith('mac')) return 'mac';
+    if (s === 'win32' || s === 'windows' || s === 'win' || s.startsWith('win')) return 'win';
+    if (s === 'linux' || s.startsWith('linux')) return 'linux';
+    return s;
   }
 
   function hasWaylandFields(obj) {
@@ -279,6 +301,11 @@
 
   function detectGnomeWaylandTier2(doctor) {
     if (!doctor || typeof doctor !== 'object') return false;
+    const nested = doctor.doctor && typeof doctor.doctor === 'object' ? doctor.doctor : null;
+    const plat = normalizePlatformName(
+      doctor.os || doctor.platform || (nested && (nested.os || nested.platform)),
+    );
+    if (plat && plat !== 'linux') return false;
     if (doctor.gnome_wayland_tier2 === true || doctor.tier2_gnome === true) return true;
     const wtStr = String(doctor.wayland_tier || '').toLowerCase();
     if (wtStr === 'tier2_gnome' || wtStr.includes('gnome')) return true;
@@ -410,6 +437,8 @@
       voiceController: null,
       voiceReader: null,
       needsRestart: false,
+      platform: '',
+      signing: null,
       waylandTier2: false,
       waylandDismissed: false,
       pollTimer: null,
@@ -920,25 +949,61 @@
       '1 permission required for Guide');
     permsHead.append(permsReqPill);
 
-    // macOS GrantedNeedsRestart 1-click Relaunch banner
+    // macOS GrantedNeedsRestart / RevokedButCached 1-click Relaunch banner
     const relaunchBanner = el('div', {
       id: 'cp-relaunch-banner',
       className: 'cp-banner is-warn is-hidden',
+      hidden: true,
       role: 'alert',
     });
     const relaunchText = el('span', { id: 'cp-relaunch-text' },
       'macOS granted the permission, but requires a relaunch before it takes effect.');
+    const relaunchActions = el('div', { className: 'cp-btn-row' });
     const relaunchBtn = el('button', {
       id: 'cp-relaunch-btn',
       className: 'cp-btn cp-btn-sm',
       type: 'button',
     }, 'Relaunch to Apply');
-    relaunchBanner.append(relaunchText, relaunchBtn);
+    const relaunchResetBtn = el('button', {
+      id: 'cp-relaunch-reset-btn',
+      className: 'cp-btn cp-btn-secondary cp-btn-sm is-hidden',
+      hidden: true,
+      type: 'button',
+      'data-reset-perm': 'all',
+    }, 'Reset & Re-grant');
+    relaunchActions.append(relaunchBtn, relaunchResetBtn);
+    relaunchBanner.append(relaunchText, relaunchActions);
+
+    // Self-healing macOS TCC recovery banner (ad-hoc / stale CDHash / duplicate bundles)
+    const tccRecoveryBanner = el('div', {
+      id: 'cp-tcc-recovery-banner',
+      className: 'cp-banner is-info is-hidden',
+      hidden: true,
+      role: 'region',
+      'aria-label': 'macOS permission recovery',
+    });
+    const tccRecoveryBody = el('div', { className: 'cp-title-group' });
+    const tccRecoveryText = el('span', { id: 'cp-tcc-recovery-text' },
+      'Already enabled in System Settings? Rebuilt apps can have a stale macOS signature. Reset clears the stale entry and prompts macOS to re-register this build.');
+    const tccRecoveryDetail = el('span', {
+      id: 'cp-tcc-recovery-detail',
+      className: 'cp-card-hint is-hidden',
+      hidden: true,
+    }, '');
+    tccRecoveryBody.append(tccRecoveryText, tccRecoveryDetail);
+    const tccResetBtn = el('button', {
+      id: 'cp-tcc-reset-btn',
+      className: 'cp-btn cp-btn-sm',
+      type: 'button',
+      'data-reset-perm': 'all',
+    }, 'Reset & Re-grant');
+    tccRecoveryBanner.append(tccRecoveryBody, tccResetBtn);
 
     // GNOME Wayland Tier-2 honest dismissible info pill
     const waylandPill = el('div', {
       id: 'cp-wayland-pill',
       className: 'cp-banner is-info is-hidden',
+      hidden: true,
       role: 'note',
     });
     const waylandText = el('span', { id: 'cp-wayland-text' },
@@ -958,7 +1023,7 @@
       role: 'status',
       'aria-live': 'polite',
     }, '');
-    permsCard.append(permsHead, relaunchBanner, waylandPill, permStepsList, permFeedback);
+    permsCard.append(permsHead, relaunchBanner, tccRecoveryBanner, waylandPill, permStepsList, permFeedback);
 
     // 6. Opt-In Execution Target Selector (Quick Win #5)
     const targetCard = el('section', { className: 'cp-card', 'aria-label': 'Execution target' });
@@ -1481,20 +1546,74 @@
 
     function renderPermissions() {
       const required = getRequiredPermissions();
+      const allRequiredGranted = required.every((p) => state.permissions[p] === 'granted');
+      const permDisplayName = (p) => (PERM_META[p] ? PERM_META[p].title.split(' / ')[0] : p);
       if (required.length === 0) {
         permsReqPill.textContent = '0 OS permissions required';
+      } else if (allRequiredGranted) {
+        permsReqPill.textContent = 'All required permissions granted';
       } else {
-        const names = required.map((p) => (PERM_META[p] ? PERM_META[p].title.split(' / ')[0] : p));
-        permsReqPill.textContent = `${required.length} ${required.length === 1 ? 'permission' : 'permissions'} required: ${names.join(' + ')}`;
+        const missing = required.filter((p) => state.permissions[p] !== 'granted');
+        permsReqPill.textContent = `${missing.length} permission${missing.length === 1 ? '' : 's'} required: ${missing.map(permDisplayName).join(', ')}`;
       }
-      const allRequiredGranted = required.every((p) => state.permissions[p] === 'granted');
       permsReqPill.classList.toggle('is-ok', allRequiredGranted);
 
-      const anyNeedsRestart = required.some((p) => state.permissions[p] === 'granted_needs_restart')
-        || (state.needsRestart && required.includes('screen_recording'));
-      relaunchBanner.classList.toggle('is-hidden', !anyNeedsRestart);
+      const anyRevokedCached = required.some((p) => state.permissions[p] === 'revoked_but_cached');
+      const anyGrantedNeedsRestart = required.some((p) => state.permissions[p] === 'granted_needs_restart')
+        || (state.needsRestart && required.includes('screen_recording') && !allRequiredGranted && !anyRevokedCached);
+      const showRelaunch = anyRevokedCached || anyGrantedNeedsRestart;
+      if (anyRevokedCached) {
+        relaunchText.textContent =
+          'macOS permission was revoked in System Settings — relaunch or re-grant to resync.';
+      } else {
+        relaunchText.textContent =
+          'macOS granted the permission, but requires a relaunch before it takes effect.';
+      }
+      relaunchBanner.classList.toggle('is-hidden', !showRelaunch);
+      relaunchBanner.hidden = !showRelaunch;
+      relaunchResetBtn.classList.toggle('is-hidden', !anyRevokedCached);
+      relaunchResetBtn.hidden = !anyRevokedCached;
 
-      waylandPill.classList.toggle('is-hidden', !(state.waylandTier2 && !state.waylandDismissed));
+      const effectivePlatform = state.platform || currentOs();
+      const isMac = effectivePlatform === 'mac';
+      const signing = state.signing && typeof state.signing === 'object' ? state.signing : null;
+      const dupBundles = Array.isArray(signing?.duplicate_bundles)
+        ? signing.duplicate_bundles.filter((p) => typeof p === 'string' && p.trim())
+        : [];
+      const macPermIssues = required.filter(
+        (p) => (p === 'screen_recording' || p === 'accessibility')
+          && (state.permissions[p] === 'denied' || state.permissions[p] === 'revoked_but_cached'),
+      );
+      const emphasizedStale = Boolean(
+        signing && (signing.is_adhoc || signing.stale_tcc_likely || dupBundles.length > 0),
+      );
+      const showTccRecovery = isMac && macPermIssues.length > 0;
+      let resetKind = 'all';
+      if (macPermIssues.length === 1) {
+        const otherPerm = macPermIssues[0] === 'screen_recording' ? 'accessibility' : 'screen_recording';
+        if (state.permissions[otherPerm] === 'granted') {
+          resetKind = macPermIssues[0];
+        }
+      }
+      tccResetBtn.setAttribute('data-reset-perm', resetKind);
+      tccRecoveryBanner.classList.toggle('is-hidden', !showTccRecovery);
+      tccRecoveryBanner.hidden = !showTccRecovery;
+      tccRecoveryBanner.classList.toggle('is-warn', emphasizedStale);
+      tccRecoveryBanner.classList.toggle('is-info', !emphasizedStale);
+      if (dupBundles.length > 0) {
+        tccRecoveryDetail.textContent = `Duplicate app ${dupBundles.length === 1 ? 'copy' : 'copies'} detected: ${dupBundles.join(', ')}`;
+        tccRecoveryDetail.classList.remove('is-hidden');
+        tccRecoveryDetail.hidden = false;
+      } else {
+        tccRecoveryDetail.textContent = '';
+        tccRecoveryDetail.classList.add('is-hidden');
+        tccRecoveryDetail.hidden = true;
+      }
+
+      const hideWayland = !(state.waylandTier2 && !state.waylandDismissed)
+        || (Boolean(state.platform) && state.platform !== 'linux');
+      waylandPill.classList.toggle('is-hidden', hideWayland);
+      waylandPill.hidden = hideWayland;
 
       clearChildren(permStepsList);
       if (required.length === 0) {
@@ -1505,7 +1624,7 @@
         return;
       }
 
-      const os = currentOs();
+      const os = effectivePlatform;
       for (const permKey of required) {
         const meta = PERM_META[permKey];
         const status = state.permissions[permKey] || 'checking';
@@ -1520,16 +1639,24 @@
           ? 'Granted'
           : status === 'granted_needs_restart'
             ? 'Granted (Restart Required)'
-            : status === 'prompt'
-              ? 'Prompt on Connect'
-              : status === 'checking'
-                ? 'Checking…'
-                : 'Not Granted';
+            : status === 'revoked_but_cached'
+              ? 'Revoked (Restart Required)'
+              : status === 'restricted'
+                ? 'Restricted'
+                : status === 'unavailable'
+                  ? 'Unavailable'
+                  : status === 'prompt'
+                    ? 'Prompt on Connect'
+                    : status === 'unknown'
+                      ? 'Unknown'
+                      : status === 'checking'
+                        ? 'Checking…'
+                        : 'Not Granted';
         const pillClass = 'cp-pill' + (status === 'granted'
           ? ' is-ok'
-          : status === 'granted_needs_restart'
+          : (status === 'granted_needs_restart' || status === 'revoked_but_cached')
             ? ' is-warn'
-            : status === 'denied'
+            : (status === 'denied' || status === 'restricted')
               ? ' is-error'
               : '');
         actions.append(el('span', { className: pillClass, 'data-perm-state': status }, statusLabel));
@@ -1543,6 +1670,14 @@
             }, 'Request Access');
             reqBtn.addEventListener('click', () => { requestMicrophonePermission(); });
             actions.append(reqBtn);
+          } else if (permKey === 'screen_recording' || permKey === 'accessibility') {
+            const grantBtn = el('button', {
+              className: 'cp-btn cp-btn-sm',
+              type: 'button',
+              'data-grant-perm': permKey,
+            }, 'Grant Permission');
+            grantBtn.addEventListener('click', () => { requestOsPermission(permKey); });
+            actions.append(grantBtn);
           }
           const btnLabel = os === 'win'
             ? meta.winLabel
@@ -1766,12 +1901,38 @@
       }
       renderExecutionTargets();
 
-      // Permissions & Wayland Tier-2
-      if (doc.permissions && typeof doc.permissions === 'object') {
-        applyPermissionsPayload(doc.permissions);
+      // Permissions, signing diagnostics & Wayland Tier-2
+      const docNested = doc.doctor && typeof doc.doctor === 'object' ? doc.doctor : null;
+      const docPlat = normalizePlatformName(
+        doc.os || doc.platform || (docNested && (docNested.os || docNested.platform)),
+      );
+      if (docPlat) {
+        state.platform = docPlat;
+        if (docPlat !== 'linux') state.waylandTier2 = false;
+      }
+      const docPerms = (docNested && docNested.permissions && typeof docNested.permissions === 'object')
+        ? docNested.permissions
+        : (doc.permissions && typeof doc.permissions === 'object' ? doc.permissions : null);
+      const docSigning = (docNested && docNested.signing && typeof docNested.signing === 'object')
+        ? docNested.signing
+        : (doc.signing && typeof doc.signing === 'object' ? doc.signing : null);
+      if (docPerms) {
+        const merged = { ...docPerms };
+        if (typeof doc.needs_restart === 'boolean' && !('needs_restart' in merged)) {
+          merged.needs_restart = doc.needs_restart;
+        } else if (docNested && typeof docNested.needs_restart === 'boolean' && !('needs_restart' in merged)) {
+          merged.needs_restart = docNested.needs_restart;
+        }
+        if (docSigning && !merged.signing) merged.signing = docSigning;
+        if (docPlat && !merged.os && !merged.platform) merged.platform = docPlat;
+        applyPermissionsPayload(merged);
+      } else if (docSigning) {
+        state.signing = docSigning;
       }
       if (hasWaylandFields(doc)) {
         state.waylandTier2 = detectGnomeWaylandTier2(doc);
+      } else if (docNested && hasWaylandFields(docNested)) {
+        state.waylandTier2 = detectGnomeWaylandTier2({ ...docNested, os: doc.os || docNested.os, platform: doc.platform || docNested.platform });
       }
       if (doc.retention && ['off', '24h', '7d'].includes(doc.retention)) {
         state.retention = doc.retention;
@@ -1783,6 +1944,10 @@
     function applyPermissionsPayload(perms) {
       if (!perms || typeof perms !== 'object') return;
       const src = perms.permissions && typeof perms.permissions === 'object' ? perms.permissions : perms;
+      const permsPlat = normalizePlatformName(perms.os || perms.platform || src.os || src.platform);
+      if (permsPlat) {
+        state.platform = permsPlat;
+      }
       if ('screen_recording' in src) {
         state.permissions.screen_recording = normalizePermState(src.screen_recording);
       }
@@ -1797,7 +1962,15 @@
       } else if (typeof src.needs_restart === 'boolean') {
         state.needsRestart = src.needs_restart;
       }
-      if (hasWaylandFields(perms)) {
+      const signingObj = (perms.signing && typeof perms.signing === 'object')
+        ? perms.signing
+        : (src.signing && typeof src.signing === 'object' ? src.signing : null);
+      if (signingObj) {
+        state.signing = signingObj;
+      }
+      if (state.platform && state.platform !== 'linux') {
+        state.waylandTier2 = false;
+      } else if (hasWaylandFields(perms)) {
         state.waylandTier2 = detectGnomeWaylandTier2(perms);
       } else if (detectGnomeWaylandTier2(perms)) {
         state.waylandTier2 = true;
@@ -1968,16 +2141,138 @@
       }
     }
 
+    async function requestOsPermission(kind) {
+      permFeedback.classList.remove('is-error', 'is-ok');
+      const title = PERM_META[kind]?.title || kind;
+      permFeedback.textContent = `Requesting ${title} permission…`;
+      const host = getHost();
+      if (typeof host.invokeTauri === 'function') {
+        try {
+          const res = await host.invokeTauri('request_permission', { kind });
+          if (res && typeof res === 'object' && res.ok !== false && res.opened_settings === true) {
+            permFeedback.classList.add('is-ok');
+            permFeedback.textContent = sanitizePlainError(
+              res.message,
+              `System permission prompt opened for ${title}. Checking status automatically…`,
+            );
+            pollPermissionsNow().catch(() => {});
+            return;
+          }
+        } catch {}
+        try {
+          const res2 = await host.invokeTauri('open_permission_settings', { permission: kind });
+          if (res2 && typeof res2 === 'object' && res2.ok !== false) {
+            permFeedback.textContent = `System settings opened for ${title}. Grant access and return here.`;
+            pollPermissionsNow().catch(() => {});
+            return;
+          }
+        } catch {}
+      }
+      const engRes = await safeEngineJson('/computer/permissions/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind }),
+      });
+      if (engRes.ok && (!engRes.data || engRes.data.ok !== false)) {
+        permFeedback.textContent = sanitizePlainError(
+          engRes.data && engRes.data.message,
+          `System settings opened for ${title}. Checking permission status automatically…`,
+        );
+        pollPermissionsNow().catch(() => {});
+      } else {
+        permFeedback.classList.add('is-error');
+        permFeedback.textContent = sanitizePlainError(
+          engRes.data && (engRes.data.error || engRes.data.message),
+          'Open System Settings → Privacy & Security to grant this permission.',
+        );
+      }
+    }
+
+    async function resetOsPermission(kind) {
+      const targetKind = kind || 'all';
+      tccResetBtn.disabled = true;
+      relaunchResetBtn.disabled = true;
+      permFeedback.classList.remove('is-error', 'is-ok');
+      permFeedback.textContent = 'Resetting stale macOS permission entry…';
+      try {
+        const host = getHost();
+        if (typeof host.invokeTauri === 'function') {
+          try {
+            const res = await host.invokeTauri('reset_permission', { kind: targetKind });
+            if (res && typeof res === 'object') {
+              if (res.ok !== false) {
+                permFeedback.classList.add('is-ok');
+                permFeedback.textContent = sanitizePlainError(
+                  res.message,
+                  'Permission reset. Enable PraisonAI in System Settings and return here.',
+                );
+                await pollPermissionsNow().catch(() => {});
+              } else {
+                permFeedback.classList.add('is-error');
+                permFeedback.textContent = sanitizePlainError(
+                  res.error || res.message,
+                  'Could not reset macOS permission entry. Try running: praisonai-desktop computer permissions --reset all',
+                );
+              }
+              return;
+            }
+          } catch {}
+        }
+        const engRes = await safeEngineJson('/computer/permissions/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: targetKind }),
+        });
+        if (engRes.ok && (!engRes.data || engRes.data.ok !== false)) {
+          permFeedback.classList.add('is-ok');
+          permFeedback.textContent = sanitizePlainError(
+            engRes.data && engRes.data.message,
+            'Permission reset. Enable PraisonAI in System Settings and return here.',
+          );
+          await pollPermissionsNow().catch(() => {});
+        } else {
+          permFeedback.classList.add('is-error');
+          permFeedback.textContent = sanitizePlainError(
+            engRes.data && (engRes.data.error || engRes.data.message),
+            'Could not reset macOS permission entry. Try running: praisonai-desktop computer permissions --reset all',
+          );
+        }
+      } finally {
+        tccResetBtn.disabled = false;
+        relaunchResetBtn.disabled = false;
+      }
+    }
+
     async function openSystemSettings(permission) {
+      permFeedback.classList.remove('is-error', 'is-ok');
       permFeedback.textContent = `Opening system settings for ${PERM_META[permission]?.title || permission}…`;
+      const host = getHost();
+      const canNativePrompt = permission === 'screen_recording' || permission === 'accessibility';
+      if (canNativePrompt && typeof host.invokeTauri === 'function') {
+        try {
+          const nativeReq = await host.invokeTauri('request_permission', { kind: permission });
+          if (nativeReq && typeof nativeReq === 'object' && nativeReq.ok !== false && nativeReq.opened_settings === true) {
+            permFeedback.textContent = 'System settings opened. Checking permission status automatically…';
+            pollPermissionsNow().catch(() => {});
+            return;
+          }
+        } catch {}
+        try {
+          const nativeOpen = await host.invokeTauri('open_permission_settings', { permission });
+          if (nativeOpen && typeof nativeOpen === 'object' && nativeOpen.ok !== false) {
+            permFeedback.textContent = 'System settings opened. Grant access and return here.';
+            pollPermissionsNow().catch(() => {});
+            return;
+          }
+        } catch {}
+      }
       const res = await safeEngineJson('/computer/permissions/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ permission, os: currentOs() }),
       });
       if (!res.ok || (res.data && (res.data.ok === false || res.data.opened === false))) {
-        const host = getHost();
-        if (typeof host.invokeTauri === 'function') {
+        if (!canNativePrompt && typeof host.invokeTauri === 'function') {
           try {
             await host.invokeTauri('open_permission_settings', { permission });
             permFeedback.textContent = 'System settings opened. Grant access and return here.';
@@ -3196,6 +3491,12 @@
     mcpCopyBtn.addEventListener('click', () => { handleCopyMcpConfig(); });
     mcpVerifyBtn.addEventListener('click', () => { handleVerifyMcpBridge(); });
     relaunchBtn.addEventListener('click', () => { handleRelaunch(); });
+    relaunchResetBtn.addEventListener('click', () => {
+      resetOsPermission(relaunchResetBtn.getAttribute('data-reset-perm') || 'all');
+    });
+    tccResetBtn.addEventListener('click', () => {
+      resetOsPermission(tccResetBtn.getAttribute('data-reset-perm') || 'all');
+    });
     waylandDismissBtn.addEventListener('click', () => {
       state.waylandDismissed = true;
       renderPermissions();
@@ -3222,9 +3523,15 @@
     function onFocusChange(focused) {
       state.focused = focused;
       syncPollingTimer();
+      if (focused && state.active && document.visibilityState !== 'hidden' && isEngineReady()) {
+        pollPermissionsNow().catch(() => {});
+      }
     }
     function onVisibilityChange() {
       syncPollingTimer();
+      if (document.visibilityState === 'visible' && state.active && state.focused && isEngineReady()) {
+        pollPermissionsNow().catch(() => {});
+      }
     }
     function onBeforeUnload() {
       if (state.pollTimer !== null) {

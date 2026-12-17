@@ -2023,3 +2023,334 @@ test('Polish regressions: PTT quick press/release race, voice/task computer_resu
   assert.ok(resumeIdx >= 0, 'running a task while paused must POST /computer/session { action: "resume" }');
   assert.ok(taskIdx > resumeIdx, 'POST /computer/session resume must precede POST /computer/task');
 });
+
+// --- 12. macOS Self-Healing Permissions, Wayland Guard & Immediate Focus Polling ---
+
+test('macOS permissions: Wayland banner hidden on macOS, applyDoctorData reads doctor.permissions, revoked_but_cached preserved, native grant/reset & immediate focus poll', async (t) => {
+  const b = await boot({
+    doctor: {
+      ok: true,
+      os: 'Darwin',
+      platform: 'macos',
+      wayland_tier: 'tier2_gnome',
+      ram_gb: 32,
+      recommended_vlm: 'qwen3-vl:8b',
+      ollama_status: 'ready',
+      sandboxes: { docker: { available: false }, lume: { available: false } },
+      doctor: {
+        permissions: {
+          screen_recording: 'revoked_but_cached',
+          accessibility: 'denied',
+          microphone: 'restricted',
+        },
+        needs_restart: true,
+        signing: {
+          is_adhoc: true,
+          cdhash: 'cdhash-v2',
+          last_granted_cdhash: 'cdhash-v1',
+          stale_tcc_likely: true,
+          duplicate_bundles: [
+            '/Applications/PraisonAI.app',
+            '/Users/tester/Downloads/PraisonAI.app',
+          ],
+        },
+      },
+    },
+    permissionsResponses: [
+      {
+        ok: true,
+        os: 'Darwin',
+        platform: 'macos',
+        wayland_tier: 'tier2_gnome',
+        screen_recording: 'revoked_but_cached',
+        accessibility: 'denied',
+        microphone: 'restricted',
+        needs_restart: true,
+        signing: {
+          is_adhoc: true,
+          cdhash: 'cdhash-v2',
+          last_granted_cdhash: 'cdhash-v1',
+          stale_tcc_likely: true,
+          duplicate_bundles: [
+            '/Applications/PraisonAI.app',
+            '/Users/tester/Downloads/PraisonAI.app',
+          ],
+        },
+      },
+      {
+        ok: true,
+        os: 'Darwin',
+        platform: 'macos',
+        screen_recording: 'granted',
+        accessibility: 'granted',
+        microphone: 'unavailable',
+        needs_restart: false,
+      },
+      {
+        ok: true,
+        os: 'Darwin',
+        platform: 'macos',
+        screen_recording: 'revoked_but_cached',
+        accessibility: 'unknown',
+        microphone: 'unknown',
+        needs_restart: true,
+      },
+    ],
+    tauriHandler: async (cmd, args) => {
+      if (cmd === 'request_permission') return { ok: true, kind: args?.kind, opened_settings: true, message: 'Native prompt opened.' };
+      if (cmd === 'reset_permission') return { ok: true, kind: args?.kind, message: 'Reset done.' };
+      return null;
+    },
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const panel = b.window.__PRAISONAI_COMPUTER_PANEL__;
+
+  // 1) GNOME Wayland banner MUST stay strictly hidden on macOS (both class and hidden attr)
+  const waylandPill = b.doc.getElementById('cp-wayland-pill');
+  assert.equal(waylandPill.classList.contains('is-hidden'), true, 'Wayland pill must be hidden on macOS');
+  assert.equal(waylandPill.hidden, true, 'Wayland pill hidden attribute must be true on macOS');
+
+  // 2) applyDoctorData extracted nested doc.doctor.permissions & signing and preserved revoked_but_cached
+  assert.equal(panel.getState().permissions.screen_recording, 'revoked_but_cached');
+  assert.equal(panel.getState().permissions.microphone, 'restricted');
+  const srPill = b.doc.querySelector('[data-permission="screen_recording"] [data-perm-state]');
+  assert.equal(srPill.getAttribute('data-perm-state'), 'revoked_but_cached');
+
+  // 3) Relaunch banner shows accurate revoked message
+  const relaunchBanner = b.doc.getElementById('cp-relaunch-banner');
+  assert.equal(relaunchBanner.classList.contains('is-hidden'), false);
+  assert.match(b.doc.getElementById('cp-relaunch-text').textContent, /revoked in System Settings/i);
+
+  // 4) Self-healing macOS TCC recovery banner is visible, emphasized, lists duplicate bundles, and calls reset_permission
+  const tccBanner = b.doc.getElementById('cp-tcc-recovery-banner');
+  assert.equal(tccBanner.classList.contains('is-hidden'), false);
+  assert.equal(tccBanner.classList.contains('is-warn'), true);
+  assert.match(b.doc.getElementById('cp-tcc-recovery-detail').textContent, /\/Users\/tester\/Downloads\/PraisonAI\.app/);
+
+  // Switch to Drive mode so both Screen Recording & Accessibility rows render with Grant Permission buttons
+  const modeSel = b.doc.getElementById('cp-mode');
+  modeSel.value = 'drive';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+
+  const grantSrBtn = b.doc.querySelector('[data-grant-perm="screen_recording"]');
+  const grantAxBtn = b.doc.querySelector('[data-grant-perm="accessibility"]');
+  assert.ok(grantSrBtn, 'Grant Permission button missing for screen_recording');
+  assert.ok(grantAxBtn, 'Grant Permission button missing for accessibility');
+
+  // 5) Grant Permission prefers Tauri invoke('request_permission', { kind }) over Python HTTP
+  const pyReqBefore = b.calls.filter((c) => c.path === '/computer/permissions/request' || c.path === '/computer/permissions/open').length;
+  click(grantAxBtn);
+  await settle();
+  assert.ok(
+    b.tauriCalls.some((c) => c.cmd === 'request_permission' && c.args?.kind === 'accessibility'),
+    'Grant Permission must invoke Tauri request_permission first',
+  );
+  const pyReqAfter = b.calls.filter((c) => c.path === '/computer/permissions/request' || c.path === '/computer/permissions/open').length;
+  assert.equal(pyReqAfter, pyReqBefore, 'When Tauri request_permission succeeds, Python permission routes must not be called');
+
+  // Now permissions transitioned to all granted (from poll triggered after request) -> relaunch & TCC banners hide!
+  assert.equal(panel.getState().permissions.screen_recording, 'granted');
+  assert.equal(panel.getState().permissions.accessibility, 'granted');
+  assert.equal(panel.getState().permissions.microphone, 'unavailable');
+  assert.equal(b.doc.getElementById('cp-relaunch-banner').classList.contains('is-hidden'), true,
+    'Relaunch banner must hide when cleanly granted');
+  assert.equal(b.doc.getElementById('cp-tcc-recovery-banner').classList.contains('is-hidden'), true,
+    'TCC recovery banner must hide when cleanly granted');
+
+  // 6) Immediate focus polling fires with zero 1.5s delay EVEN when previously all granted -> picks up revocation!
+  const permCallsBeforeFocus = b.calls.filter((c) => c.path === '/computer/permissions').length;
+  b.window.dispatchEvent(new b.window.Event('focus'));
+  await settle(60);
+  const permCallsAfterFocus = b.calls.filter((c) => c.path === '/computer/permissions').length;
+  assert.ok(permCallsAfterFocus > permCallsBeforeFocus, 'window focus must immediately poll /computer/permissions');
+  assert.equal(panel.getState().permissions.screen_recording, 'revoked_but_cached');
+  assert.equal(panel.getState().permissions.accessibility, 'unknown');
+
+  // 7) Clicking Reset & Re-grant invokes Tauri reset_permission and immediately refreshes permissions
+  const permCallsBeforeReset = b.calls.filter((c) => c.path === '/computer/permissions').length;
+  click(b.doc.getElementById('cp-tcc-reset-btn'));
+  await settle(80);
+  assert.ok(
+    b.tauriCalls.some((c) => c.cmd === 'reset_permission' && c.args?.kind === 'all'),
+    'Reset & Re-grant button must invoke Tauri reset_permission',
+  );
+  const permCallsAfterReset = b.calls.filter((c) => c.path === '/computer/permissions').length;
+  assert.ok(permCallsAfterReset > permCallsBeforeReset, 'Reset & Re-grant must refresh /computer/permissions immediately');
+});
+
+test('Permissions hardening: 1-element duplicate_bundles, granted pill text, single-perm reset, structured reset error, and cross-OS opened_settings fallback', async (t) => {
+  // Part A: macOS with 1 duplicate bundle, screen_recording granted + accessibility denied (ad-hoc build),
+  // structured reset_permission { ok: false, error } must NOT double-invoke engine HTTP.
+  const bMac = await boot({
+    doctor: {
+      ...DEFAULT_DOCTOR,
+      os: 'Darwin',
+      platform: 'macos',
+      doctor: {
+        permissions: {
+          screen_recording: 'granted',
+          accessibility: 'denied',
+          microphone: 'unknown',
+        },
+        needs_restart: false,
+        signing: {
+          is_adhoc: true,
+          cdhash: 'cdhash-1',
+          stale_tcc_likely: true,
+          duplicate_bundles: ['/Users/tester/Downloads/PraisonAI.app'],
+        },
+      },
+    },
+    permissionsResponses: [
+      {
+        ok: true,
+        os: 'Darwin',
+        platform: 'macos',
+        screen_recording: 'granted',
+        accessibility: 'denied',
+        microphone: 'unknown',
+        needs_restart: false,
+        signing: {
+          is_adhoc: true,
+          cdhash: 'cdhash-1',
+          stale_tcc_likely: true,
+          duplicate_bundles: ['/Users/tester/Downloads/PraisonAI.app'],
+        },
+      },
+      {
+        ok: true,
+        os: 'Darwin',
+        platform: 'macos',
+        screen_recording: 'granted',
+        accessibility: 'granted',
+        microphone: 'unknown',
+        needs_restart: false,
+      },
+    ],
+    tauriHandler: async (cmd, args) => {
+      if (cmd === 'reset_permission') {
+        return { ok: false, kind: args?.kind, error: 'tccutil exited 1: permission denied' };
+      }
+      return null;
+    },
+  });
+  t.after(() => bMac.close());
+  click(bMac.doc.getElementById('tab-computer'));
+  await settle();
+
+  // In default Guide mode, only screen_recording is required and it IS granted -> pill says 'All required permissions granted'
+  const reqPill = bMac.doc.getElementById('cp-perms-req-pill');
+  assert.equal(reqPill.textContent, 'All required permissions granted');
+  assert.equal(reqPill.classList.contains('is-ok'), true);
+
+  // Switch to Drive mode: screen_recording is granted, accessibility is denied -> missing pill lists only Accessibility
+  const modeSel = bMac.doc.getElementById('cp-mode');
+  modeSel.value = 'drive';
+  modeSel.dispatchEvent(new bMac.window.Event('change', { bubbles: true }));
+  await settle();
+
+  assert.equal(reqPill.textContent, '1 permission required: Accessibility');
+  assert.equal(reqPill.classList.contains('is-ok'), false);
+
+  // 1-element duplicate_bundles shows duplicate copy warning in TCC recovery banner
+  const tccDetail = bMac.doc.getElementById('cp-tcc-recovery-detail');
+  assert.equal(tccDetail.classList.contains('is-hidden'), false);
+  assert.match(tccDetail.textContent, /\/Users\/tester\/Downloads\/PraisonAI\.app/);
+
+  // Single-permission failure when other perm is granted targets ONLY the broken perm (accessibility), NOT 'all'
+  const resetBtn = bMac.doc.getElementById('cp-tcc-reset-btn');
+  assert.equal(resetBtn.getAttribute('data-reset-perm'), 'accessibility');
+
+  // Clicking Reset invokes Tauri reset_permission('accessibility'); structured { ok: false, error } surfaces error
+  // and MUST NOT fall through to POST /computer/permissions/reset (no duplicate tccutil invocation)
+  const pyResetBefore = bMac.calls.filter((c) => c.path === '/computer/permissions/reset').length;
+  click(resetBtn);
+  await settle();
+  assert.ok(
+    bMac.tauriCalls.some((c) => c.cmd === 'reset_permission' && c.args?.kind === 'accessibility'),
+    'Reset button must pass single broken permission kind=accessibility',
+  );
+  const pyResetAfter = bMac.calls.filter((c) => c.path === '/computer/permissions/reset').length;
+  assert.equal(pyResetAfter, pyResetBefore, 'Structured Tauri { ok: false } must not double-invoke engine /permissions/reset');
+  assert.match(bMac.doc.getElementById('cp-perm-feedback').textContent, /tccutil exited 1/i);
+  assert.equal(bMac.doc.getElementById('cp-perm-feedback').classList.contains('is-error'), true);
+
+  // Part B: Windows/Linux cross-OS fallback when Tauri request_permission returns opened_settings: false
+  const bWin = await boot({
+    doctor: {
+      ...DEFAULT_DOCTOR,
+      os: 'Windows',
+      platform: 'windows',
+      doctor: {
+        permissions: {
+          screen_recording: 'denied',
+          accessibility: 'denied',
+          microphone: 'unknown',
+        },
+        needs_restart: false,
+      },
+    },
+    permissionsResponses: [
+      {
+        ok: true,
+        os: 'Windows',
+        platform: 'windows',
+        screen_recording: 'denied',
+        accessibility: 'denied',
+        microphone: 'unknown',
+        needs_restart: false,
+      },
+    ],
+    tauriHandler: async (cmd, args) => {
+      if (cmd === 'request_permission') {
+        return { ok: true, kind: args?.kind, opened_settings: false };
+      }
+      if (cmd === 'open_permission_settings') {
+        return { ok: true, permission: args?.permission };
+      }
+      return null;
+    },
+  });
+  t.after(() => bWin.close());
+  click(bWin.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Switch to Drive mode so both Grant and Open Settings buttons are visible
+  const winModeSel = bWin.doc.getElementById('cp-mode');
+  winModeSel.value = 'drive';
+  winModeSel.dispatchEvent(new bWin.window.Event('change', { bubbles: true }));
+  await settle();
+
+  // Clicking Grant Permission falls through from request_permission (opened_settings: false) -> open_permission_settings
+  const grantBtn = bWin.doc.querySelector('[data-grant-perm="screen_recording"]');
+  assert.ok(grantBtn, 'Grant button missing on Windows');
+  click(grantBtn);
+  await settle();
+  assert.ok(
+    bWin.tauriCalls.some((c) => c.cmd === 'request_permission' && c.args?.kind === 'screen_recording'),
+    'Grant Permission should try request_permission first',
+  );
+  assert.ok(
+    bWin.tauriCalls.some((c) => c.cmd === 'open_permission_settings' && c.args?.permission === 'screen_recording'),
+    'Grant Permission must fall through to open_permission_settings when opened_settings is false',
+  );
+  assert.doesNotMatch(
+    bWin.doc.getElementById('cp-perm-feedback').textContent,
+    /macOS/i,
+    'Non-macOS requestOsPermission feedback must not hardcode macOS',
+  );
+
+  // Clicking Open Settings also falls through from request_permission (opened_settings: false) -> open_permission_settings
+  const openBtn = bWin.doc.querySelector('[data-open-perm="accessibility"]');
+  assert.ok(openBtn, 'Open Settings button missing on Windows');
+  click(openBtn);
+  await settle();
+  assert.ok(
+    bWin.tauriCalls.some((c) => c.cmd === 'open_permission_settings' && c.args?.permission === 'accessibility'),
+    'Open Settings must fall through to open_permission_settings when request_permission returns opened_settings: false',
+  );
+});

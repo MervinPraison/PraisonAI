@@ -312,8 +312,20 @@ fn permission_state_to_str(state: PermissionState) -> &'static str {
     match state {
         PermissionState::Granted => "granted",
         PermissionState::GrantedNeedsRestart => "granted_needs_restart",
-        PermissionState::RevokedButCached | PermissionState::Denied => "denied",
+        PermissionState::RevokedButCached => "revoked_but_cached",
+        PermissionState::Denied => "denied",
         PermissionState::Unknown => "prompt",
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn screen_recording_status_and_restart(state: PermissionState) -> (&'static str, bool) {
+    match state {
+        PermissionState::Granted => ("granted", false),
+        PermissionState::GrantedNeedsRestart => ("granted_needs_restart", true),
+        PermissionState::RevokedButCached => ("revoked_but_cached", true),
+        PermissionState::Denied => ("denied", false),
+        PermissionState::Unknown => ("prompt", false),
     }
 }
 
@@ -332,29 +344,194 @@ fn os_permissions_snapshot_json() -> serde_json::Value {
     {
         use praisonai_computer_core::macos::permissions::{
             check_accessibility_permission, check_screen_capture_permission,
+            inspect_macos_signing_info,
         };
 
         let screen = check_screen_capture_permission();
+        let (screen_str, needs_restart) = screen_recording_status_and_restart(screen);
         let a11y = check_accessibility_permission();
         let mic = check_microphone_permission();
-        let needs_restart = matches!(
-            screen,
-            PermissionState::GrantedNeedsRestart | PermissionState::RevokedButCached
-        );
+        let signing = inspect_macos_signing_info();
         serde_json::json!({
-            "screen_recording": permission_state_to_str(screen),
+            "platform": "darwin",
+            "screen_recording": screen_str,
             "accessibility": permission_state_to_str(a11y),
             "microphone": mic_permission_to_str(mic),
             "needs_restart": needs_restart,
+            "signing": signing,
         })
     }
     #[cfg(not(target_os = "macos"))]
     {
         serde_json::json!({
+            "platform": std::env::consts::OS,
             "screen_recording": "granted",
             "accessibility": "granted",
             "microphone": "unavailable",
             "needs_restart": false,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_macos_settings_url(url: &str) -> bool {
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    no_console(&mut cmd);
+    cmd.arg(url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_non_macos_permission_settings(kind: &str) -> bool {
+    let Ok(target) = resolve_permission_settings_target(kind, std::env::consts::OS) else {
+        return false;
+    };
+    match target {
+        PermissionSettingsTarget::Uri(uri) => {
+            #[cfg(target_os = "windows")]
+            {
+                let mut cmd = std::process::Command::new("explorer.exe");
+                no_console(&mut cmd);
+                cmd.arg(uri).spawn().is_ok()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut cmd = std::process::Command::new("xdg-open");
+                no_console(&mut cmd);
+                cmd.arg(uri).spawn().is_ok()
+            }
+        }
+        PermissionSettingsTarget::LinuxPanel(panel) => {
+            let mut cmd = std::process::Command::new("gnome-control-center");
+            no_console(&mut cmd);
+            if cmd.arg(panel).spawn().is_ok() {
+                return true;
+            }
+            let mut fallback = std::process::Command::new("xdg-open");
+            no_console(&mut fallback);
+            fallback.arg("settings://privacy").spawn().is_ok()
+        }
+    }
+}
+
+fn request_os_permission(kind: &str) -> serde_json::Value {
+    let normalized = kind.trim().to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    {
+        use praisonai_computer_core::macos::permissions::{
+            request_accessibility_permission, request_screen_capture_permission,
+        };
+
+        let opened = match normalized.as_str() {
+            "screen_recording" => {
+                let _ = request_screen_capture_permission();
+                open_macos_settings_url(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                )
+            }
+            "accessibility" => {
+                let _ = request_accessibility_permission();
+                open_macos_settings_url(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                )
+            }
+            _ => {
+                return serde_json::json!({
+                    "ok": false,
+                    "opened_settings": false,
+                    "error": "Unsupported permission kind",
+                });
+            }
+        };
+        serde_json::json!({
+            "ok": true,
+            "kind": normalized,
+            "opened_settings": opened,
+            "permissions": os_permissions_snapshot_json(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !matches!(normalized.as_str(), "screen_recording" | "accessibility") {
+            return serde_json::json!({
+                "ok": false,
+                "opened_settings": false,
+                "error": "Unsupported permission kind",
+            });
+        }
+        let opened = open_non_macos_permission_settings(&normalized);
+        serde_json::json!({
+            "ok": true,
+            "kind": normalized,
+            "opened_settings": opened,
+            "permissions": os_permissions_snapshot_json(),
+        })
+    }
+}
+
+fn reset_os_permission(kind: &str) -> serde_json::Value {
+    let normalized = kind.trim().to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    {
+        use praisonai_computer_core::macos::permissions::{
+            request_accessibility_permission, request_screen_capture_permission,
+            reset_macos_permission,
+        };
+
+        match reset_macos_permission(&normalized) {
+            Ok(service) => {
+                let opened = match service.as_str() {
+                    "ScreenCapture" => {
+                        let _ = request_screen_capture_permission();
+                        open_macos_settings_url(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                        )
+                    }
+                    "Accessibility" => {
+                        let _ = request_accessibility_permission();
+                        open_macos_settings_url(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                        )
+                    }
+                    "Microphone" => {
+                        let _ = request_microphone_permission();
+                        open_macos_settings_url(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+                        )
+                    }
+                    "All" => {
+                        let _ = request_screen_capture_permission();
+                        let _ = request_accessibility_permission();
+                        open_macos_settings_url(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                        )
+                    }
+                    _ => false,
+                };
+                serde_json::json!({
+                    "ok": true,
+                    "kind": normalized,
+                    "reset_service": service,
+                    "opened_settings": opened,
+                    "permissions": os_permissions_snapshot_json(),
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "kind": normalized,
+                "error": e,
+                "permissions": os_permissions_snapshot_json(),
+            }),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        serde_json::json!({
+            "ok": false,
+            "kind": normalized,
+            "error": "Permission reset is only supported on macOS",
         })
     }
 }
@@ -1539,6 +1716,15 @@ trait BridgeRpcBackend {
     fn permissions_status(&self) -> serde_json::Value {
         os_permissions_snapshot_json()
     }
+    fn request_permission(&self, kind: &str) -> serde_json::Value {
+        request_os_permission(kind)
+    }
+    fn reset_permission(&self, kind: &str) -> serde_json::Value {
+        reset_os_permission(kind)
+    }
+    fn park_hud_for_target(&self, _x: f64, _y: f64) -> bool {
+        false
+    }
     fn microphone_permission_status(&self) -> MicrophonePermissionState {
         check_microphone_permission()
     }
@@ -1624,12 +1810,7 @@ fn resolve_display_bounds(
     displays: &[DisplayInfo],
     display_id: Option<&str>,
 ) -> (f64, f64, f64, f64) {
-    let target = display_id
-        .and_then(|wanted| {
-            displays
-                .iter()
-                .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
-        })
+    let target = praisonai_computer_core::macos::find_display_by_id(displays, display_id)
         .or_else(|| displays.iter().find(|d| d.is_primary))
         .or_else(|| displays.first());
     match target {
@@ -1644,6 +1825,65 @@ fn resolve_display_bounds(
             (ox, oy, d.width_pt, d.height_pt)
         }
         _ => (0.0, 0.0, 1440.0, 900.0),
+    }
+}
+
+type LogicalPointPair = (Option<(f64, f64)>, Option<(f64, f64)>);
+
+/// Resolve the logical desktop coordinate target(s) for pointer [`InputAction`] variants
+/// so the floating HUD pill can park away before synthetic input is injected.
+fn resolve_input_action_logical_targets(
+    action: &InputAction,
+    displays: &[DisplayInfo],
+) -> LogicalPointPair {
+    let to_logical = |x: f64, y: f64, display_id: Option<&str>, normalized: bool| {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if normalized {
+            let target = praisonai_computer_core::macos::find_display_by_id(displays, display_id)
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first());
+            target.map(|d| d.norm1000_to_point(x, y))
+        } else {
+            Some((x, y))
+        }
+    };
+
+    match action {
+        InputAction::MouseClick {
+            x,
+            y,
+            display_id,
+            normalized,
+            ..
+        }
+        | InputAction::MouseMove {
+            x,
+            y,
+            display_id,
+            normalized,
+        }
+        | InputAction::MouseScroll {
+            x,
+            y,
+            display_id,
+            normalized,
+            ..
+        } => (to_logical(*x, *y, display_id.as_deref(), *normalized), None),
+        InputAction::MouseDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            display_id,
+            normalized,
+            ..
+        } => (
+            to_logical(*from_x, *from_y, display_id.as_deref(), *normalized),
+            to_logical(*to_x, *to_y, display_id.as_deref(), *normalized),
+        ),
+        InputAction::TypeText { .. } | InputAction::KeyCombo { .. } => (None, None),
     }
 }
 
@@ -1912,6 +2152,19 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     );
                 }
             }
+            // Park the floating HUD pill away from pointer targets BEFORE injecting
+            // synthetic input so the capsule never swallows clicks or drags.
+            match resolve_input_action_logical_targets(&action, &displays) {
+                (Some((x1, y1)), Some((x2, y2))) => {
+                    if !backend.park_hud_for_target(x1, y1) {
+                        let _ = backend.park_hud_for_target(x2, y2);
+                    }
+                }
+                (Some((x1, y1)), None) => {
+                    let _ = backend.park_hud_for_target(x1, y1);
+                }
+                _ => {}
+            }
             match backend.dispatch_input(&action, &displays, target_pid) {
                 Ok(()) => JsonRpcResponse::ok(
                     req.id,
@@ -2046,6 +2299,26 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
         },
         "permissions" | "get_permissions" => {
             JsonRpcResponse::ok(req.id, backend.permissions_status())
+        }
+        "request_permission" => {
+            let kind = req
+                .params
+                .get("kind")
+                .or_else(|| req.params.get("permission"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            JsonRpcResponse::ok(req.id, backend.request_permission(kind))
+        }
+        "reset_permission" => {
+            let kind = req
+                .params
+                .get("kind")
+                .or_else(|| req.params.get("permission"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            JsonRpcResponse::ok(req.id, backend.reset_permission(kind))
         }
         "microphone_permission" => {
             let mic = backend.microphone_permission_status();
@@ -2433,6 +2706,23 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         Ok(snap)
     }
 
+    fn park_hud_for_target(&self, x: f64, y: f64) -> bool {
+        self.app
+            .try_state::<AppState>()
+            .and_then(|state| {
+                #[cfg(target_os = "windows")]
+                let (lx, ly) = overlay::scale_physical_target_to_logical(
+                    x,
+                    y,
+                    state.overlay.primary_scale_factor(),
+                );
+                #[cfg(not(target_os = "windows"))]
+                let (lx, ly) = (x, y);
+                overlay::park_hud_for_target(&self.app, &state.overlay, lx, ly)
+            })
+            .is_some()
+    }
+
     fn dispatch_input(
         &self,
         action: &InputAction,
@@ -2794,23 +3084,32 @@ impl BridgeHandler for DesktopBridgeHandler {
         }
     }
 
+    fn on_stop_immediate(&self, _session_id: &str, reason: &str) {
+        if !is_normal_user_stop_reason(reason) {
+            if let Some(state) = self.app.try_state::<AppState>() {
+                state.emergency_stopped.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn on_stop(&self, session_id: &str, reason: &str) {
+        let is_emergency = !is_normal_user_stop_reason(reason);
+        let app_state = self.app.try_state::<AppState>();
+        if is_emergency {
+            if let Some(ref state) = app_state {
+                state.emergency_stopped.store(true, Ordering::SeqCst);
+            }
+        }
         let _ = self.audio.stop();
         #[cfg(target_os = "macos")]
         stop_macos_preemption_monitor(&self.preemption_monitor);
-        let is_emergency = !is_normal_user_stop_reason(reason);
-        if let Some(state) = self.app.try_state::<AppState>() {
-            if is_emergency {
-                state.emergency_stopped.store(true, Ordering::SeqCst);
-            }
-            let _ = release_all_modifiers_native();
+        let _ = release_all_modifiers_native();
+        if let Some(state) = app_state {
             if is_emergency {
                 let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
             } else {
                 let _ = overlay::close_overlay(&self.app, &state.overlay);
             }
-        } else {
-            let _ = release_all_modifiers_native();
         }
         tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
         let _ = self.app.emit_to(
@@ -4079,6 +4378,47 @@ fn open_permission_settings(
     }))
 }
 
+/// Main-window-guarded command that triggers the OS permission prompt and opens
+/// the matching System Settings pane (`screen_recording`, `accessibility`).
+#[tauri::command]
+async fn request_permission(
+    window: tauri::WebviewWindow,
+    kind: Option<String>,
+    permission: Option<String>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let resolved = kind
+        .as_deref()
+        .or(permission.as_deref())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    tauri::async_runtime::spawn_blocking(move || request_os_permission(&resolved))
+        .await
+        .map_err(|e| format!("request_permission task failed: {e}"))
+}
+
+/// Main-window-guarded command that resets stale macOS TCC entries (`tccutil reset`),
+/// immediately re-triggers the OS permission prompt for the current build's `CDHash`,
+/// and opens the matching System Settings pane.
+#[tauri::command]
+async fn reset_permission(
+    window: tauri::WebviewWindow,
+    kind: Option<String>,
+    permission: Option<String>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let resolved = kind
+        .as_deref()
+        .or(permission.as_deref())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    tauri::async_runtime::spawn_blocking(move || reset_os_permission(&resolved))
+        .await
+        .map_err(|e| format!("reset_permission task failed: {e}"))
+}
+
 /// Resolve the active `ConfirmPill` waiter, stop Escape monitoring, and hide `computer-confirm`.
 #[tauri::command]
 fn computer_confirm_respond(
@@ -4723,18 +5063,53 @@ fn ensure_data_dir() {
     }
 }
 
+/// Returns `true` for the exact `praisonai-desktop --probe-permissions` fast-path invocation
+/// (`argv.len() == 2 && argv[1] == "--probe-permissions"`).
+fn is_probe_permissions_argv(args: &[String]) -> bool {
+    args.len() == 2 && args[1] == "--probe-permissions"
+}
+
+/// Decide whether clicking the macOS Dock icon (`RunEvent::Reopen`) should show/focus `"main"`.
+///
+/// Always reopens `"main"` when it is hidden or minimized even if `has_visible_windows` is
+/// `true` because an overlay window (`computer-hud` / `computer-canvas-*`) is on screen.
+#[cfg(any(target_os = "macos", test))]
+fn should_reopen_main_window(
+    has_visible_windows: bool,
+    main_is_visible: bool,
+    main_is_minimized: bool,
+) -> bool {
+    !has_visible_windows || !main_is_visible || main_is_minimized
+}
+
 /// Fast CLI dispatch before booting GTK/X11/WebKit/Tauri.
 ///
-/// Handles `--version`, `open`, and (on Unix) `exec`s the bundled venv Python
-/// with `engine/cli.py` so `praisonai-desktop <cmd>` works natively via
+/// Handles `--probe-permissions`, `--version`, `open`, and (on Unix) `exec`s the bundled venv
+/// Python with `engine/cli.py` so `praisonai-desktop <cmd>` works natively via
 /// Homebrew Cask `binary` and Linux `/usr/bin/praisonai-desktop` with zero
 /// binary-name collisions and intact macOS notarization.
 fn maybe_dispatch_cli() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if is_probe_permissions_argv(&raw_args) {
+        #[cfg(target_os = "macos")]
+        {
+            println!(
+                "{}",
+                praisonai_computer_core::macos::permissions::probe_permissions_fast_json()
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            println!(r#"{{"screen_recording":true,"accessibility":true}}"#);
+        }
+        std::process::exit(0);
+    }
+
     use praisonai_desktop_core::engine_paths::{
         expand_tilde, parse_cli_dispatch, should_dispatch_cli, CliDispatchAction,
     };
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = raw_args.into_iter().skip(1).collect();
     if !should_dispatch_cli(&args) {
         return;
     }
@@ -5038,12 +5413,26 @@ fn main() {
                     tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
                 )
             {
+                if let Some(win) = window.app_handle().get_webview_window(CONFIRM_LABEL) {
+                    praisonai_desktop_core::computer::panel_macos::unregister_overlay_window(&win);
+                }
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     overlay::cancel_pending_confirm(
                         window.app_handle(),
                         &state.overlay,
                         "window_closed",
                     );
+                }
+                return;
+            }
+            if window.label() == HUD_LABEL
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
+                )
+            {
+                if let Some(win) = window.app_handle().get_webview_window(HUD_LABEL) {
+                    praisonai_desktop_core::computer::panel_macos::unregister_overlay_window(&win);
                 }
                 return;
             }
@@ -5090,6 +5479,8 @@ fn main() {
             computer_microphone_permission,
             computer_request_microphone_permission,
             open_permission_settings,
+            request_permission,
+            reset_permission,
             computer_confirm_show,
             computer_confirm_pending,
             computer_confirm_respond,
@@ -5106,8 +5497,14 @@ fn main() {
                 ..
             } = &event
             {
-                if !*has_visible_windows {
-                    if let Some(window) = app.get_webview_window("main") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let main_is_visible = window.is_visible().unwrap_or(false);
+                    let main_is_minimized = window.is_minimized().unwrap_or(false);
+                    if should_reopen_main_window(
+                        *has_visible_windows,
+                        main_is_visible,
+                        main_is_minimized,
+                    ) {
                         if let Err(error) = window.show() {
                             eprintln!(
                                 "[praisonai] failed to show main window on reopen: {error}"
@@ -5356,6 +5753,9 @@ mod hotkey_tests {
         a11y_calls: Mutex<Vec<A11yCallRecord>>,
         a11y_snap: Mutex<Option<A11ySnapshot>>,
         secure_mask_result: Mutex<SecureMaskResult>,
+        parked_targets: Mutex<Vec<(f64, f64)>>,
+        permission_requests: Mutex<Vec<String>>,
+        permission_resets: Mutex<Vec<String>>,
     }
 
     impl MockBridgeBackend {
@@ -5401,6 +5801,9 @@ mod hotkey_tests {
                     truncated: false,
                     masked_rects: Vec::new(),
                 }),
+                parked_targets: Mutex::new(Vec::new()),
+                permission_requests: Mutex::new(Vec::new()),
+                permission_resets: Mutex::new(Vec::new()),
             }
         }
 
@@ -5436,6 +5839,36 @@ mod hotkey_tests {
             _displays: &[DisplayInfo],
         ) -> SecureMaskResult {
             self.secure_mask_result.lock().unwrap().clone()
+        }
+
+        fn park_hud_for_target(&self, x: f64, y: f64) -> bool {
+            self.parked_targets.lock().unwrap().push((x, y));
+            false
+        }
+
+        fn request_permission(&self, kind: &str) -> serde_json::Value {
+            self.permission_requests
+                .lock()
+                .unwrap()
+                .push(kind.to_string());
+            serde_json::json!({
+                "ok": true,
+                "kind": kind,
+                "opened_settings": true,
+            })
+        }
+
+        fn reset_permission(&self, kind: &str) -> serde_json::Value {
+            self.permission_resets
+                .lock()
+                .unwrap()
+                .push(kind.to_string());
+            serde_json::json!({
+                "ok": true,
+                "kind": kind,
+                "reset_service": "ScreenCapture",
+                "opened_settings": true,
+            })
         }
 
         fn dispatch_input(
@@ -6251,7 +6684,23 @@ mod hotkey_tests {
         );
         assert_eq!(
             permission_state_to_str(PermissionState::RevokedButCached),
-            "denied"
+            "revoked_but_cached"
+        );
+        assert_eq!(
+            screen_recording_status_and_restart(PermissionState::Granted),
+            ("granted", false)
+        );
+        assert_eq!(
+            screen_recording_status_and_restart(PermissionState::GrantedNeedsRestart),
+            ("granted_needs_restart", true)
+        );
+        assert_eq!(
+            screen_recording_status_and_restart(PermissionState::RevokedButCached),
+            ("revoked_but_cached", true)
+        );
+        assert_eq!(
+            screen_recording_status_and_restart(PermissionState::Denied),
+            ("denied", false)
         );
         assert_eq!(permission_state_to_str(PermissionState::Denied), "denied");
         assert_eq!(permission_state_to_str(PermissionState::Unknown), "prompt");
@@ -6564,5 +7013,226 @@ mod hotkey_tests {
         assert_eq!(finalize_secure_rect_mask_status(false, 3), (true, 3));
         assert_eq!(finalize_secure_rect_mask_status(true, 0), (false, 0));
         assert_eq!(finalize_secure_rect_mask_status(true, 3), (false, 3));
+    }
+
+    #[test]
+    fn probe_permissions_cli_fast_path_matches_exact_flag_only() {
+        assert!(is_probe_permissions_argv(&[
+            "praisonai-desktop".into(),
+            "--probe-permissions".into(),
+        ]));
+        assert!(!is_probe_permissions_argv(&["praisonai-desktop".into()]));
+        assert!(!is_probe_permissions_argv(&[
+            "praisonai-desktop".into(),
+            "--probe-permissions".into(),
+            "--extra".into(),
+        ]));
+        assert!(!is_probe_permissions_argv(&[
+            "praisonai-desktop".into(),
+            "doctor".into(),
+        ]));
+    }
+
+    #[test]
+    fn reopen_main_window_shows_hidden_main_even_when_overlay_windows_are_visible() {
+        // Hidden main window with visible HUD/canvas overlay MUST still reopen main!
+        assert!(should_reopen_main_window(true, false, false));
+        // Hidden main window with no visible windows.
+        assert!(should_reopen_main_window(false, false, false));
+        // Minimized main window with visible overlay.
+        assert!(should_reopen_main_window(true, true, true));
+        // Already visible & unminimized main window needs no redundant show.
+        assert!(!should_reopen_main_window(true, true, false));
+    }
+
+    #[test]
+    fn execute_action_parks_hud_before_pointer_dispatch_and_skips_keyboard_actions() {
+        let backend = MockBridgeBackend::sample();
+        // Normalized (500, 100) on 1512x982 display -> logical (756.0, 98.2).
+        for verb in ["click", "double_click", "right_click", "move", "mouse_move", "scroll"] {
+            let resp = dispatch_bridge_rpc(
+                &backend,
+                JsonRpcRequest::new(
+                    Some(serde_json::json!(90)),
+                    "execute_action",
+                    serde_json::json!({
+                        "verb": verb,
+                        "point": { "x": 500.0, "y": 100.0 },
+                    }),
+                ),
+            );
+            assert!(resp.error.is_none());
+            assert_eq!(resp.result.unwrap()["success"], true);
+        }
+        let drag_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(91)),
+                "execute_action",
+                serde_json::json!({
+                    "verb": "drag",
+                    "point": { "x": 250.0, "y": 500.0 },
+                    "end_point": { "x": 750.0, "y": 500.0 },
+                }),
+            ),
+        );
+        assert_eq!(drag_resp.result.unwrap()["success"], true);
+
+        let parked = backend.parked_targets.lock().unwrap().clone();
+        // 6 single-point actions + 2 drag endpoints (since mock returns false for first).
+        assert_eq!(parked.len(), 8);
+        assert!((parked[0].0 - 756.0).abs() < 1e-6);
+        assert!((parked[0].1 - 98.2).abs() < 1e-6);
+        assert!((parked[6].0 - 378.0).abs() < 1e-6);
+        assert!((parked[7].0 - 1134.0).abs() < 1e-6);
+
+        // Keyboard actions must not trigger HUD parking.
+        let type_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(92)),
+                "execute_action",
+                serde_json::json!({ "verb": "type", "text": "hello" }),
+            ),
+        );
+        assert_eq!(type_resp.result.unwrap()["success"], true);
+        assert_eq!(backend.parked_targets.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn request_and_reset_permission_bridge_rpcs_route_kind_and_permission_aliases() {
+        let backend = MockBridgeBackend::sample();
+        let req1 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(100)),
+                "request_permission",
+                serde_json::json!({ "kind": "screen_recording" }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(req1["ok"], true);
+        assert_eq!(req1["kind"], "screen_recording");
+
+        let req2 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(101)),
+                "request_permission",
+                serde_json::json!({ "permission": "accessibility" }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(req2["kind"], "accessibility");
+
+        let rst1 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(102)),
+                "reset_permission",
+                serde_json::json!({ "kind": "screen_recording" }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(rst1["ok"], true);
+        assert_eq!(rst1["reset_service"], "ScreenCapture");
+
+        assert_eq!(
+            backend.permission_requests.lock().unwrap().as_slice(),
+            &["screen_recording", "accessibility"]
+        );
+        assert_eq!(
+            backend.permission_resets.lock().unwrap().as_slice(),
+            &["screen_recording"]
+        );
+
+        // Unsupported permission kind fails cleanly without launching settings on all OSes.
+        let bad = request_os_permission("bogus_perm");
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["opened_settings"], false);
+        assert_eq!(bad["error"], "Unsupported permission kind");
+    }
+
+    #[test]
+    fn resolve_display_bounds_and_input_targets_handle_aliases_and_empty_displays() {
+        let displays = vec![
+            DisplayInfo {
+                id: "display-69733248".into(),
+                numeric_id: 69_733_248,
+                name: "Primary".into(),
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: "display-459012".into(),
+                numeric_id: 459_012,
+                name: "Secondary".into(),
+                origin_x: 1920.0,
+                origin_y: 0.0,
+                width_pt: 3440.0,
+                height_pt: 1440.0,
+                pixel_width: 3440,
+                pixel_height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+
+        // Aliases ("display-main", "primary", "1", "display-1", case-insensitive ID) resolve consistently.
+        assert_eq!(
+            resolve_display_bounds(&displays, Some("primary")),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            resolve_display_bounds(&displays, Some("display-main")),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            resolve_display_bounds(&displays, Some("1")),
+            (1920.0, 0.0, 3440.0, 1440.0)
+        );
+        assert_eq!(
+            resolve_display_bounds(&displays, Some("DISPLAY-459012")),
+            (1920.0, 0.0, 3440.0, 1440.0)
+        );
+
+        // Normalized action targeting secondary via 0-based index alias resolves to secondary logical coords.
+        let secondary_click = InputAction::MouseClick {
+            x: 500.0,
+            y: 500.0,
+            button: MouseButton::Left,
+            clicks: 1,
+            display_id: Some("display-1".into()),
+            normalized: true,
+        };
+        let (pt, _) = resolve_input_action_logical_targets(&secondary_click, &displays);
+        assert_eq!(pt, Some((1920.0 + 1720.0, 720.0)));
+
+        // Normalized action with empty displays MUST return None instead of raw NORM1000 values.
+        let (empty_pt, _) = resolve_input_action_logical_targets(&secondary_click, &[]);
+        assert_eq!(empty_pt, None);
+
+        // Non-normalized action with empty displays still passes through raw coordinates.
+        let raw_click = InputAction::MouseClick {
+            x: 120.0,
+            y: 240.0,
+            button: MouseButton::Left,
+            clicks: 1,
+            display_id: None,
+            normalized: false,
+        };
+        assert_eq!(
+            resolve_input_action_logical_targets(&raw_click, &[]),
+            (Some((120.0, 240.0)), None)
+        );
     }
 }

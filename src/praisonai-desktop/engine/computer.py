@@ -46,6 +46,15 @@ VALID_VOICE_MODES = ("hands-free", "ptt")
 DEFAULT_TASK_MAX_STEPS = 12
 MAX_TASK_STEPS = 30
 VALID_PERMISSION_PANES = frozenset({"screen_recording", "accessibility", "microphone"})
+VALID_PERMISSION_REQUEST_KINDS = frozenset({"screen_recording", "accessibility"})
+VALID_PERMISSION_RESET_KINDS = frozenset({"screen_recording", "accessibility", "microphone", "all"})
+_MACOS_BUNDLE_ID = "ai.praison.desktop"
+_MACOS_TCC_SERVICES: Dict[str, str] = {
+    "screen_recording": "ScreenCapture",
+    "accessibility": "Accessibility",
+    "microphone": "Microphone",
+    "all": "All",
+}
 VALID_TEST_PROVIDERS = frozenset(
     {"ollama", "openai", "anthropic", "google", "gemini", "openrouter", "custom"}
 )
@@ -2690,7 +2699,7 @@ class _ComputerVoiceController:
             self.stop()
 
         # 1. Check microphone permission via desktop bridge if available.
-        bridge_perms = self._mgr._query_bridge_permissions(timeout_s=0.4)
+        bridge_perms = self._mgr._query_bridge_permissions(timeout_s=2.5)
         if isinstance(bridge_perms, Mapping) and "microphone" in bridge_perms:
             mic_state = _normalize_permission_state(bridge_perms.get("microphone"))
             if mic_state == "prompt":
@@ -2698,7 +2707,7 @@ class _ComputerVoiceController:
                 if isinstance(req_body, Mapping) and "microphone" in req_body:
                     mic_state = _normalize_permission_state(req_body.get("microphone"))
                 if mic_state in ("prompt", "unknown"):
-                    refreshed = self._mgr._query_bridge_permissions(timeout_s=0.4)
+                    refreshed = self._mgr._query_bridge_permissions(timeout_s=2.5)
                     if isinstance(refreshed, Mapping) and "microphone" in refreshed:
                         mic_state = _normalize_permission_state(refreshed.get("microphone"))
                 if mic_state in ("prompt", "unknown"):
@@ -3293,6 +3302,7 @@ class ComputerManager:
         self._session_mgr.add_preempt_hook(self._on_session_preempt)
         self._session_mgr.add_pause_hook(self._on_session_pause)
         self._initial_macos_sr_granted: Optional[bool] = None
+        self._last_granted_cdhash: Optional[str] = None
         self._load_config()
         self._session_mgr.mode = self._session["mode"]
         self._session["state"] = self._session_mgr.state
@@ -3389,7 +3399,7 @@ class ComputerManager:
                 )
         return None, self._session.get("mode", "guide"), None
 
-    def _query_bridge_permissions(self, timeout_s: float = 0.4) -> Optional[Dict[str, Any]]:
+    def _query_bridge_permissions(self, timeout_s: float = 2.5) -> Optional[Dict[str, Any]]:
         """Query OS permissions from the desktop bridge with a bounded timeout."""
         socket_path, computer_token = _get_bridge_env_pair()
         if not socket_path:
@@ -3404,7 +3414,7 @@ class ComputerManager:
                 drv = _create_bridge_driver(
                     endpoint=socket_path,
                     token=computer_token,
-                    timeout_s=min(float(timeout_s), 1.0),
+                    timeout_s=min(float(timeout_s), 3.0),
                     session_id=self._session_mgr.session_id or "",
                 )
                 transient = True
@@ -3421,7 +3431,7 @@ class ComputerManager:
                 if not callable(call_rpc):
                     return None
                 try:
-                    res = call_rpc("get_permissions", {}, timeout_s=min(float(timeout_s), 1.0))
+                    res = call_rpc("get_permissions", {}, timeout_s=min(float(timeout_s), 3.0))
                 except TypeError:
                     res = call_rpc("get_permissions", {})
             if isinstance(res, Mapping) and any(
@@ -3475,13 +3485,18 @@ class ComputerManager:
                         self._session["smart_route_stats"][str(k)] = v
             if isinstance(sess.get("redaction_count"), int) and sess["redaction_count"] >= 0:
                 self._session["redaction_count"] = sess["redaction_count"]
+        last_cdhash = data.get("last_granted_cdhash")
+        if isinstance(last_cdhash, str) and last_cdhash.strip():
+            self._last_granted_cdhash = last_cdhash.strip()
 
     def _save_config(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: Dict[str, Any] = {
             "retention": self._retention,
             "session": self._session,
         }
+        if self._last_granted_cdhash:
+            payload["last_granted_cdhash"] = self._last_granted_cdhash
         tmp = self._config_path.with_name(
             f".{self._config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
@@ -3516,6 +3531,101 @@ class ComputerManager:
             except OSError:
                 pass
             raise
+
+    def _enrich_signing_diagnostics(
+        self,
+        raw_signing: Any,
+        *,
+        screen_recording: str,
+        accessibility: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Track ``last_granted_cdhash`` and compute ``stale_tcc_likely``."""
+        if not isinstance(raw_signing, Mapping):
+            return None
+        signing: Dict[str, Any] = dict(raw_signing)
+        raw_cdhash = signing.get("cdhash")
+        cdhash = raw_cdhash.strip() if isinstance(raw_cdhash, str) and raw_cdhash.strip() else None
+        is_adhoc = bool(signing.get("is_adhoc", False))
+        raw_dups = signing.get("duplicate_bundles")
+        duplicate_bundles: List[str] = (
+            [str(p).strip() for p in raw_dups if isinstance(p, str) and p.strip()]
+            if isinstance(raw_dups, list)
+            else []
+        )
+        if isinstance(raw_dups, list):
+            signing["duplicate_bundles"] = duplicate_bundles
+
+        with self._lock:
+            if cdhash and (screen_recording == "granted" or accessibility == "granted"):
+                if self._last_granted_cdhash != cdhash:
+                    self._last_granted_cdhash = cdhash
+                    try:
+                        self._save_config()
+                    except OSError:
+                        pass
+            last_granted = self._last_granted_cdhash
+
+        missing_perm = (screen_recording != "granted") or (accessibility != "granted")
+        cdhash_changed = bool(last_granted and cdhash and last_granted != cdhash)
+        has_duplicates = len(duplicate_bundles) > 0
+        stale_tcc_likely = bool(is_adhoc and missing_perm and (cdhash_changed or has_duplicates))
+
+        signing["last_granted_cdhash"] = last_granted
+        signing["stale_tcc_likely"] = stale_tcc_likely
+        return signing
+
+    def _call_bridge_permission_rpc(
+        self,
+        method: str,
+        kind: str,
+        *,
+        timeout_s: float = 15.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Invoke a permission action RPC on the live desktop bridge if connected."""
+        socket_path, computer_token = _get_bridge_env_pair()
+        drv: Optional[Any] = None
+        transient = False
+        with self._session_mgr._lock:
+            if self._session_mgr.active_driver is not None and self._session_mgr._is_bridge_driver:
+                drv = self._session_mgr.active_driver
+        if drv is None and socket_path:
+            try:
+                drv = _create_bridge_driver(
+                    endpoint=socket_path,
+                    token=computer_token,
+                    timeout_s=float(timeout_s),
+                    session_id=self._session_mgr.session_id or "",
+                )
+                transient = True
+            except Exception:
+                drv = None
+        if drv is None:
+            return None
+        try:
+            rpc_fn = getattr(drv, method, None)
+            if callable(rpc_fn):
+                res = rpc_fn(kind)
+            else:
+                call_rpc = getattr(drv, "call_rpc", None)
+                if not callable(call_rpc):
+                    return None
+                try:
+                    res = call_rpc(method, {"kind": kind}, timeout_s=float(timeout_s))
+                except TypeError:
+                    res = call_rpc(method, {"kind": kind})
+            if isinstance(res, Mapping):
+                return dict(res)
+            return None
+        except Exception:
+            return None
+        finally:
+            if transient:
+                close_fn = getattr(drv, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     # --- Route implementations -----------------------------------------
 
@@ -3555,7 +3665,7 @@ class ComputerManager:
         ollama = _probe_ollama(timeout=0.6, local_only=local_only)
         sandboxes = _probe_sandboxes(timeout=0.5)
 
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "available": available,
             "os": sys_name,
@@ -3568,6 +3678,49 @@ class ComputerManager:
             "sandboxes": sandboxes,
             "doctor": doctor_report,
         }
+
+        # Overlay live desktop bridge permissions & signing diagnostics so doctor
+        # and GET /computer/permissions always agree.
+        bridge_perms = self._query_bridge_permissions(timeout_s=2.5)
+        if isinstance(bridge_perms, Mapping):
+            existing_perms = doctor_report.get("permissions")
+            merged_perms: Dict[str, Any] = (
+                dict(existing_perms) if isinstance(existing_perms, Mapping) else {}
+            )
+            sr = _normalize_permission_state(bridge_perms.get("screen_recording")) if "screen_recording" in bridge_perms else _normalize_permission_state(merged_perms.get("screen_recording"))
+            ax = _normalize_permission_state(bridge_perms.get("accessibility")) if "accessibility" in bridge_perms else _normalize_permission_state(merged_perms.get("accessibility"))
+            if "screen_recording" in bridge_perms:
+                merged_perms["screen_recording"] = sr
+            if "accessibility" in bridge_perms:
+                merged_perms["accessibility"] = ax
+            if "microphone" in bridge_perms:
+                merged_perms["microphone"] = _normalize_permission_state(bridge_perms.get("microphone"))
+            needs_restart = bool(
+                bridge_perms.get("needs_restart") is True
+                or sr in ("granted_needs_restart", "revoked_but_cached")
+            )
+            merged_perms["needs_restart"] = needs_restart
+            doctor_report["permissions"] = merged_perms
+            doctor_report["needs_restart"] = needs_restart
+            out["permissions"] = dict(merged_perms)
+            out["needs_restart"] = needs_restart
+
+            signing = self._enrich_signing_diagnostics(
+                bridge_perms.get("signing"),
+                screen_recording=sr,
+                accessibility=ax,
+            )
+            if signing is not None:
+                doctor_report["signing"] = signing
+                out["signing"] = dict(signing)
+
+            raw_plat = bridge_perms.get("platform")
+            if isinstance(raw_plat, str) and raw_plat.strip():
+                plat_str = raw_plat.strip()
+                doctor_report["platform"] = plat_str
+                out["platform"] = plat_str
+
+        return out
 
     def permissions(self) -> Dict[str, Any]:
         sys_name = platform.system()
@@ -3589,9 +3742,11 @@ class ComputerManager:
         wayland_tier = "n/a"
         needs_restart = False
         notes: List[str] = []
+        signing: Optional[Dict[str, Any]] = None
+        bridge_platform: Optional[str] = None
 
         # Prefer live desktop bridge permissions first (4-state SkyLight + AVCaptureDevice mic).
-        bridge_perms = self._query_bridge_permissions(timeout_s=0.4)
+        bridge_perms = self._query_bridge_permissions(timeout_s=2.5)
         if isinstance(bridge_perms, Mapping):
             if "screen_recording" in bridge_perms:
                 screen_recording = _normalize_permission_state(bridge_perms.get("screen_recording"))
@@ -3603,6 +3758,14 @@ class ComputerManager:
                 bridge_perms.get("needs_restart") is True
                 or screen_recording in ("granted_needs_restart", "revoked_but_cached")
             )
+            signing = self._enrich_signing_diagnostics(
+                bridge_perms.get("signing"),
+                screen_recording=screen_recording,
+                accessibility=accessibility,
+            )
+            raw_plat = bridge_perms.get("platform")
+            if isinstance(raw_plat, str) and raw_plat.strip():
+                bridge_platform = raw_plat.strip()
             if sys_name == "Linux":
                 session_type = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
                 wayland_disp = os.environ.get("WAYLAND_DISPLAY", "").strip()
@@ -3613,7 +3776,12 @@ class ComputerManager:
                         if ("gnome" in desktop or os.environ.get("GNOME_DESKTOP_SESSION_ID"))
                         else "tier1"
                     )
-            if screen_recording in ("granted_needs_restart", "revoked_but_cached"):
+            if screen_recording == "revoked_but_cached":
+                notes.append(
+                    "Screen Recording permission was revoked in System Settings; "
+                    "relaunch or reset and re-grant PraisonAI Desktop to resync."
+                )
+            elif screen_recording == "granted_needs_restart":
                 notes.append(
                     "Screen Recording permission changed; relaunch PraisonAI Desktop to apply."
                 )
@@ -3629,6 +3797,11 @@ class ComputerManager:
             if microphone in ("denied", "restricted"):
                 notes.append(
                     "Grant Microphone access in System Settings -> Privacy & Security -> Microphone."
+                )
+            if isinstance(signing, Mapping) and signing.get("stale_tcc_likely"):
+                notes.append(
+                    "Stale macOS TCC signature detected (ad-hoc build or duplicate app copies). "
+                    "Run `praisonai-desktop computer permissions --reset all` or click Reset & Re-grant."
                 )
         elif sys_name == "Darwin":
             tcc = _probe_macos_tcc_nonprompting()
@@ -3695,7 +3868,7 @@ class ComputerManager:
                 "windows (elevated/admin windows remain isolated by UIPI)."
             )
 
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "available": available,
             "os": sys_name,
@@ -3706,6 +3879,137 @@ class ComputerManager:
             "needs_restart": needs_restart,
             "notes": notes,
             "report": report,
+        }
+        if bridge_platform is not None:
+            out["platform"] = bridge_platform
+        if signing is not None:
+            out["signing"] = signing
+        return out
+
+    def request_permission(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Trigger native OS permission request via bridge, with safe OS settings fallback."""
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON object payload required."}
+        raw_kind = payload.get("kind") if "kind" in payload else payload.get("permission")
+        kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+        if kind not in VALID_PERMISSION_REQUEST_KINDS:
+            return 400, {
+                "ok": False,
+                "error": (
+                    f"kind must be one of: {', '.join(sorted(VALID_PERMISSION_REQUEST_KINDS))}"
+                ),
+            }
+
+        bridge_res = self._call_bridge_permission_rpc("request_permission", kind, timeout_s=15.0)
+        if isinstance(bridge_res, Mapping):
+            out = dict(bridge_res)
+            out.setdefault("ok", True)
+            out["kind"] = kind
+            if "state" in out:
+                out["state"] = _normalize_permission_state(out["state"])
+            elif isinstance(out.get("permissions"), Mapping) and kind in out["permissions"]:
+                out["state"] = _normalize_permission_state(out["permissions"][kind])
+            opened_val = bool(out.get("opened", out.get("opened_settings", False)))
+            if not opened_val and out.get("ok") is not False:
+                fb_opened, fb_err = _open_os_permission_pane(kind)
+                opened_val = bool(fb_opened)
+                if not opened_val and fb_err and not out.get("error"):
+                    out["error"] = fb_err
+            out["opened"] = opened_val
+            out["opened_settings"] = opened_val
+            return 200, out
+
+        opened, err = _open_os_permission_pane(kind)
+        if not opened:
+            return 500, {
+                "ok": False,
+                "kind": kind,
+                "opened": False,
+                "opened_settings": False,
+                "fallback": True,
+                "error": err or f"Could not open system settings for {kind}.",
+            }
+        return 200, {
+            "ok": True,
+            "kind": kind,
+            "opened": True,
+            "opened_settings": True,
+            "fallback": True,
+            "message": f"Opened system settings for {kind}. Grant access and return to PraisonAI.",
+        }
+
+    def reset_permission(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Reset macOS TCC permission entry via bridge, with safe ``tccutil`` fallback."""
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON object payload required."}
+        raw_kind = payload.get("kind") if "kind" in payload else payload.get("permission")
+        kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+        if kind not in VALID_PERMISSION_RESET_KINDS:
+            return 400, {
+                "ok": False,
+                "error": (
+                    f"kind must be one of: {', '.join(sorted(VALID_PERMISSION_RESET_KINDS))}"
+                ),
+            }
+
+        bridge_res = self._call_bridge_permission_rpc("reset_permission", kind, timeout_s=15.0)
+        if isinstance(bridge_res, Mapping):
+            out = dict(bridge_res)
+            out.setdefault("ok", True)
+            out["kind"] = kind
+            return 200, out
+
+        if platform.system() != "Darwin":
+            return 200, {
+                "ok": False,
+                "kind": kind,
+                "fallback": True,
+                "error": "TCC permission reset is only supported on macOS.",
+            }
+
+        service = _MACOS_TCC_SERVICES[kind]
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/tccutil", "reset", service, _MACOS_BUNDLE_ID],
+                timeout=10,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 500, {
+                "ok": False,
+                "kind": kind,
+                "reset_service": service,
+                "bundle_id": _MACOS_BUNDLE_ID,
+                "fallback": True,
+                "error": scrub_text(f"Failed to run tccutil reset: {exc}"),
+            }
+
+        pane_target = "screen_recording" if kind == "all" else kind
+        opened, _open_err = _open_os_permission_pane(pane_target)
+        if proc.returncode != 0:
+            err_detail = (proc.stderr or proc.stdout or f"tccutil exited with code {proc.returncode}").strip()
+            return 500, {
+                "ok": False,
+                "kind": kind,
+                "reset_service": service,
+                "bundle_id": _MACOS_BUNDLE_ID,
+                "opened_settings": opened,
+                "fallback": True,
+                "error": scrub_text(err_detail),
+            }
+        return 200, {
+            "ok": True,
+            "kind": kind,
+            "reset_service": service,
+            "bundle_id": _MACOS_BUNDLE_ID,
+            "opened_settings": opened,
+            "fallback": True,
+            "message": (
+                f"Reset macOS {service} permission for {_MACOS_BUNDLE_ID}. "
+                "Re-enable PraisonAI in System Settings."
+            ),
         }
 
     def request_microphone_permission(self) -> Tuple[int, Dict[str, Any]]:
@@ -6422,6 +6726,14 @@ def dispatch(
             return True
         if clean_route == "/computer/permissions/microphone/request":
             status, body = mgr.request_microphone_permission()
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/permissions/request":
+            status, body = mgr.request_permission(payload)
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/permissions/reset":
+            status, body = mgr.reset_permission(payload)
             handler._json(body, status)
             return True
         if clean_route == "/computer/retention":
