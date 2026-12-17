@@ -24,6 +24,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
+    from praisonaiagents.scheduler.models import DeliveryTarget
+    from praisonaiagents.scheduler.protocols import SessionActivityProtocol
 
 from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
@@ -264,6 +266,18 @@ class _ChannelBotOS:
             if name.lower() == platform.lower():
                 return candidate
         return None
+
+
+@dataclass(frozen=True)
+class _DeliverySessionActivity:
+    busy: bool
+    gap: Optional[float]
+
+    def is_session_busy(self, session_id: str) -> bool:
+        return self.busy
+
+    def seconds_since_activity(self, session_id: str) -> Optional[float]:
+        return self.gap
 
 
 def _delivery_text_digest(text: str) -> str:
@@ -9095,6 +9109,43 @@ class WebSocketGateway:
         last_message = messages[0].timestamp if messages else session.created_at
         return max(0.0, time.time() - last_message)
 
+    def _scheduled_delivery_activity(self, delivery: "DeliveryTarget") -> "SessionActivityProtocol":
+        """Scope a legacy idle check to the same channel route used for delivery."""
+        from praisonai_bot.bots.botos import BotOS
+
+        channel, chat_id = delivery.channel, delivery.channel_id
+        if not channel or not chat_id:
+            return self
+        bot = self._resolve_channel_bot(channel)
+        if bot is None:
+            return self
+        manager = BotOS._find_session_manager(bot)
+        activity = getattr(manager, "_delivery_activity", None)
+        if not callable(activity):
+            return self
+        channel_name = channel if channel in self._channel_bots else next(
+            (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
+        )
+        adapter = getattr(bot, "_adapter", None) or bot
+        account = getattr(getattr(adapter, "config", None), "account", None) or "default"
+        thread_id = delivery.thread_id or ""
+        # Outbound routes have no peer, role or guild facts. Include possible
+        # profiles only when the known channel, account and thread match.
+        profiles = {
+            binding.profile.strip()
+            for binding in self._routing_bindings.get(channel_name, ())
+            if binding.profile
+            and binding.channel_id in (None, chat_id)
+            and binding.thread_id in (None, thread_id)
+            and binding.account in (None, account)
+        }
+        session_id = delivery.session_id
+        native_busy, native_gap = activity(session_id, chat_id, thread_id, account, profiles)
+        gaps = [gap for gap in (native_gap, self.seconds_since_activity(session_id)) if gap is not None]
+        return _DeliverySessionActivity(
+            native_busy or self.is_session_busy(session_id), min(gaps) if gaps else None,
+        )
+
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
         """Start a background task that polls the scheduler for due jobs.
 
@@ -9131,6 +9182,7 @@ class WebSocketGateway:
                 agent_resolver=_resolve_agent,
                 delivery_handler=self._deliver_scheduled_result,
                 session_activity=self,
+                _delivery_activity=self._scheduled_delivery_activity,
                 run_policy=self._build_run_policy(),
             )
             # Refresh the policy each tick from the (possibly hot-reloaded)

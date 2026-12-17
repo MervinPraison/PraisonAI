@@ -675,6 +675,7 @@ class BotSessionManager:
         chat_id: str = "",
         thread_id: str = "",
         chat_type: str = "",
+        _include_profile: bool = True,
     ) -> str:
         """Resolve a raw platform user id to the in-memory/store key.
 
@@ -737,12 +738,33 @@ class BotSessionManager:
         # ``chat()`` runs). The ContextVar never leaks across turns because
         # ``chat()`` resets it in ``finally``; the staged field is consumed by
         # the next ``chat()`` so it cannot silently persist either.
+        if not _include_profile:
+            return base
         profile_ns = _ACTIVE_PROFILE_NS.get()
         if profile_ns is None:
             profile_ns = self._staged_profile_namespace
-        if profile_ns:
-            return f"profile:{profile_ns}:{base}"
-        return base
+        return self._profile_storage_key(base, profile_ns)
+
+    @staticmethod
+    def _profile_storage_key(base: str, profile: Optional[str]) -> str:
+        return f"profile:{profile}:{base}" if profile else base
+
+    def _delivery_activity(
+        self, session_id: str, chat_id: str, thread_id: str, account: str,
+        profiles: set[str],
+    ) -> tuple[bool, Optional[float]]:
+        """Snapshot activity for a native delivery without consuming staged state."""
+        base_keys = {
+            self._storage_key(session_id, _include_profile=False),
+            self._storage_key(session_id, chat_id=chat_id, thread_id=thread_id,
+                              account=account, _include_profile=False),
+        }
+        keys = base_keys | {
+            self._profile_storage_key(base, profile) for base in base_keys for profile in profiles
+        }
+        busy = any(k in self._active_runs or self._in_flight.get(k, 0) for k in keys)
+        newest = max((self._last_active[k] for k in keys if k in self._last_active), default=None)
+        return busy, None if newest is None else max(0.0, time.monotonic() - newest)
 
     def _persist_key(self, storage_key: str) -> str:
         """Derive the persistent-store key from an in-memory storage key.
@@ -1960,6 +1982,7 @@ class BotSessionManager:
                     self._in_flight[_inflight_key] = _n
                 else:
                     self._in_flight.pop(_inflight_key, None)
+                self._last_active[_inflight_key] = time.monotonic()
             # Issue #2454: release the admission slot for this turn (frees a
             # global concurrency slot and lets a queued waiter proceed). Done
             # first so capacity is returned promptly on every exit path.
