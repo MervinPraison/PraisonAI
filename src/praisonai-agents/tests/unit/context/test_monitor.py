@@ -88,6 +88,37 @@ class TestContextMonitor:
             content = Path(path).read_text()
             assert "PRAISONAI CONTEXT SNAPSHOT" in content
     
+    def test_snapshot_overwrites_existing_file_with_windows_rename(self, monkeypatch):
+        """Later snapshots must replace the file even where rename() refuses to overwrite."""
+        from praisonaiagents.context.monitor import ContextMonitor
+        from praisonaiagents.context.models import ContextLedger, BudgetAllocation
+
+        original_rename = Path.rename
+
+        def windows_rename(self, target):
+            # Windows semantics: rename fails when the destination exists.
+            if Path(target).exists():
+                raise FileExistsError(f"Cannot create a file when that file already exists: {target}")
+            return original_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", windows_rename)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "context.txt")
+            monitor = ContextMonitor(enabled=True, path=path)
+            budget = BudgetAllocation()
+
+            for history in (1000, 2000):
+                monitor.snapshot(
+                    ledger=ContextLedger(history=history),
+                    budget=budget,
+                    messages=[{"role": "user", "content": "Hello"}],
+                    trigger="manual",
+                )
+
+            assert "2,000" in Path(path).read_text()
+            assert not os.path.exists(path + ".tmp")
+
     def test_snapshot_json_format(self):
         """Test snapshot with JSON format."""
         from praisonaiagents.context.monitor import ContextMonitor
