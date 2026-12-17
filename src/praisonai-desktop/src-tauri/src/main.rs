@@ -955,11 +955,13 @@ fn send_bridge_notification(state: &AppState, req: JsonRpcRequest) {
 fn latch_computer_emergency_stop_immediate(app: &tauri::AppHandle) -> u64 {
     if let Some(state) = app.try_state::<AppState>() {
         // Atomically advance epoch and gate native input dispatch until an explicit restart/resume clears it.
-        return latch_emergency_stop_atomic(
+        let token = latch_emergency_stop_atomic(
             &state.session_gate,
             &state.emergency_stopped,
             true,
         );
+        tray::set_computer_status(app, ComputerTrayStatus::Idle);
+        return token;
     }
     0
 }
@@ -1073,15 +1075,21 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) {
 /// so a subsequent Emergency Stop supersedes any queued guide toggle before it
 /// can clear `emergency_stopped`, open overlays, or emit `computer-toggle-guide`.
 fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
+    let next = tray::current_computer_status().toggle_guide();
+    let starting = next != ComputerTrayStatus::Idle;
     let request_epoch = if let Some(state) = app.try_state::<AppState>() {
-        if state.safe_mode
-            && tray::current_computer_status().toggle_guide() != ComputerTrayStatus::Idle
-        {
+        if state.safe_mode && starting {
             eprintln!("[praisonai] live guide disabled in Safe Mode");
             return;
         }
-        issue_session_epoch(&state.session_gate)
+        // Decide toggle direction and update tray status inline alongside epoch
+        // reservation so a rapid second toggle sees the pending state and turns
+        // Guide OFF instead of reading stale Idle and starting it again.
+        let epoch = issue_session_epoch(&state.session_gate);
+        tray::set_computer_status(app, next);
+        epoch
     } else {
+        tray::set_computer_status(app, next);
         0
     };
     let app_handle = app.clone();
@@ -1093,11 +1101,12 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                 &state.session_gate,
                 request_epoch,
                 || -> Option<(ComputerTrayStatus, bool)> {
-                    let next = tray::current_computer_status().toggle_guide();
-                    let starting = next != ComputerTrayStatus::Idle;
                     if starting {
                         if state.safe_mode {
                             eprintln!("[praisonai] live guide disabled in Safe Mode");
+                            if is_current_session_epoch(&state.session_gate, request_epoch) {
+                                tray::set_computer_status(&app_handle, ComputerTrayStatus::Idle);
+                            }
                             return None;
                         }
                         if !clear_emergency_stop_for_epoch(
@@ -1112,9 +1121,13 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                         }
                         if let Err(e) = overlay::open_overlay(&app_handle, &state.overlay) {
                             eprintln!("[praisonai] could not open overlay for live guide: {e}");
+                            if is_current_session_epoch(&state.session_gate, request_epoch) {
+                                tray::set_computer_status(&app_handle, ComputerTrayStatus::Idle);
+                            }
+                            return None;
                         } else if !is_current_session_epoch(&state.session_gate, request_epoch) {
-                            // Emergency Stop arrived while overlay windows were opening:
-                            // immediately tear them down and abort starting the session.
+                            // Emergency Stop or a second toggle arrived while overlay windows
+                            // were opening: tear them down without touching the newer state.
                             let _ = overlay::close_overlay_stopped(&app_handle, &state.overlay);
                             return None;
                         } else {
@@ -1161,9 +1174,6 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
             );
             (next, starting)
         } else {
-            let next = tray::current_computer_status().toggle_guide();
-            let starting = next != ComputerTrayStatus::Idle;
-            tray::set_computer_status(&app_handle, next);
             (next, starting)
         };
 
