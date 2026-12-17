@@ -238,7 +238,7 @@ Current messages take precedence if there's any conflict with this summary.
             return
         
         # Extract goal from first user message if not set
-        if extract_goal and not self._state.goal:
+        if extract_goal and self.track_goal and not self._state.goal:
             for msg in messages:
                 if msg.get("role") == "user":
                     content = msg.get("content", "")
@@ -246,10 +246,11 @@ Current messages take precedence if there's any conflict with this summary.
                         self._state.goal = content[:200]
                     break
         
-        # Update turn count
+        # Update turn count. Set the timestamp directly: _mark_updated() would
+        # also bump turn_count past the number of user turns.
         user_turns = sum(1 for m in messages if m.get("role") == "user")
         self._state.turn_count = user_turns
-        self._mark_updated()
+        self._state.updated_at = datetime.now(timezone.utc).isoformat()
     
     def clear(self) -> None:
         """Clear session state."""
