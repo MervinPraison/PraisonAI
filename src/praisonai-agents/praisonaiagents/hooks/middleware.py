@@ -40,6 +40,20 @@ from praisonaiagents._logging import get_logger
 logger = get_logger(__name__)
 
 
+def _resolve(value: Any) -> Any:
+    """Await a result from ``async def`` middleware on the sync hook path.
+
+    Without this an async hook's coroutine object replaces the request or
+    response (the tool never runs, or its result is a ``<coroutine>``).
+    """
+    if inspect.isawaitable(value):
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        # No timeout: the hook wraps user work (a tool or model call) that is
+        # bounded by its own timeouts.
+        return run_coroutine_from_any_context(value, timeout=None)
+    return value
+
+
 @dataclass
 class InvocationContext:
     """Context passed through middleware chain.
@@ -140,13 +154,13 @@ class MiddlewareChain:
             next_handler = build_chain(index + 1)
             
             def handler(req: Any) -> Any:
-                return middleware(req, next_handler)
-            
+                return _resolve(middleware(req, next_handler))
+
             return handler
-        
+
         chain = build_chain(0)
         return chain(request)
-    
+
     def __len__(self) -> int:
         return len(self._middlewares)
 
@@ -445,25 +459,25 @@ class MiddlewareManager:
     def run_before_model(self, request: ModelRequest) -> ModelRequest:
         """Run all before_model hooks."""
         for hook in self._categorized['before_model']:
-            request = hook(request)
+            request = _resolve(hook(request))
         return request
-    
+
     def run_after_model(self, response: ModelResponse) -> ModelResponse:
         """Run all after_model hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_model']):
-            response = hook(response)
+            response = _resolve(hook(response))
         return response
-    
+
     def run_before_tool(self, request: ToolRequest) -> ToolRequest:
         """Run all before_tool hooks."""
         for hook in self._categorized['before_tool']:
-            request = hook(request)
+            request = _resolve(hook(request))
         return request
-    
+
     def run_after_tool(self, response: ToolResponse) -> ToolResponse:
         """Run all after_tool hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_tool']):
-            response = hook(response)
+            response = _resolve(hook(response))
         return response
     
     def execute_model_call(
