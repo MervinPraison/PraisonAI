@@ -330,11 +330,9 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Issue #5929: transcribe an inbound voice note so the turn reaches
             # the agent (placeholder on disable/failure, never dropped). Runs
             # after the access gates so rejected senders trigger no STT work.
-            inbound_was_voice = False
-            if not (bot_message.content or "").strip():
+            inbound_was_voice = self._first_audio_attachment(message) is not None
+            if inbound_was_voice and not (bot_message.content or "").strip():
                 transcript = await self._transcribe_audio(message)
-                # ``None`` means no audio attachment; anything else was voice.
-                inbound_was_voice = transcript is not None
                 if transcript:
                     bot_message.content = transcript
             
@@ -1135,19 +1133,19 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             inbound_was_voice=inbound_was_voice,
         )
 
-    async def _transcribe_audio(self, message) -> Optional[str]:
-        """Transcribe the first audio attachment of a Discord message.
-
-        Returns ``None`` when the message carries no audio; otherwise the
-        transcript or the shared voice placeholder (Issue #5929).
-        """
-        audio = next(
+    @staticmethod
+    def _first_audio_attachment(message):
+        return next(
             (
                 a for a in (getattr(message, "attachments", None) or [])
                 if (getattr(a, "content_type", None) or "").lower().startswith("audio/")
             ),
             None,
         )
+
+    async def _transcribe_audio(self, message) -> Optional[str]:
+        """Transcribe the first audio attachment, or return the voice placeholder."""
+        audio = self._first_audio_attachment(message)
         if audio is None:
             return None
 

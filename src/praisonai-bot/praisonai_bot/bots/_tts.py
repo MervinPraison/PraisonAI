@@ -365,7 +365,11 @@ async def deliver_voice_reply(
     """
     if not text or not text.strip():
         return False
-    cfg = resolve_tts_config(config)
+    try:
+        cfg = resolve_tts_config(config)
+    except (TypeError, ValueError, OverflowError) as exc:
+        logger.warning("Invalid voice reply configuration: %s", type(exc).__name__)
+        return False
     if not should_voice_reply(cfg, inbound_was_voice=inbound_was_voice):
         return False
 

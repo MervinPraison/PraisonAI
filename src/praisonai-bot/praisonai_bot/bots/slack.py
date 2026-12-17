@@ -550,15 +550,14 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Issue #2721: transcribe an inbound voice/audio note so the turn
             # reaches the agent by voice. On disable/failure, fall back to a
             # visible placeholder instead of dropping an audio-only message.
-            inbound_was_voice = False
-            if not (bot_message.content or "").strip() and (event.get("files") or []):
-                inbound_was_voice = any(
-                    self._is_audio_file(f) for f in (event.get("files") or [])
-                )
+            inbound_was_voice = any(
+                self._is_audio_file(f) for f in (event.get("files") or [])
+            )
+            if inbound_was_voice and not (bot_message.content or "").strip():
                 transcript = await self._transcribe_audio(event)
                 if transcript:
                     bot_message.content = transcript
-                elif inbound_was_voice:
+                else:
                     from ._stt import DEFAULT_VOICE_PLACEHOLDER
                     bot_message.content = DEFAULT_VOICE_PLACEHOLDER
 

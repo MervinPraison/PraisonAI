@@ -152,3 +152,21 @@ class TestDiscordVoiceReply:
         channel = SimpleNamespace(send=AsyncMock())
         _run(bot._maybe_send_voice_reply(channel, "Hello.", inbound_was_voice=True))
         channel.send.assert_not_awaited()
+
+
+
+def test_invalid_voice_configuration_skips_optional_synthesis(fake_synth):
+    deliver = AsyncMock()
+    voice = _cfg({"mode": "always", "max_chars": float("inf")})
+    assert _run(deliver_voice_reply("Hello.", voice, deliver)) is False
+    assert fake_synth == []
+    deliver.assert_not_awaited()
+
+
+def test_discord_audio_attachment_detection_is_independent_of_caption():
+    from praisonai_bot.bots.discord import DiscordBot
+
+    image = SimpleNamespace(content_type="image/png")
+    audio = SimpleNamespace(content_type="audio/ogg")
+    message = SimpleNamespace(content="An audio caption", attachments=[image, audio])
+    assert DiscordBot._first_audio_attachment(message) is audio
