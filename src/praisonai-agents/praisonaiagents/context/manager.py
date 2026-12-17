@@ -70,16 +70,11 @@ class SessionDeduplicationCache:
             True if duplicate (already exists), False if new
         """
         with self._lock:
-            owner = self._cache.get(content_hash)
-            # Only another agent's content counts as a duplicate: the same
-            # agent re-sending its own history on a later call is not.
-            if owner is not None and owner != agent_name:
+            if content_hash in self._cache:
                 self._stats["duplicates_prevented"] += 1
                 self._stats["tokens_saved"] += tokens
                 return True  # Duplicate
-            if owner is not None:
-                return False  # Already registered by this agent
-
+            
             # LRU eviction if at capacity
             if len(self._cache) >= self._max_size:
                 # Remove oldest entry
