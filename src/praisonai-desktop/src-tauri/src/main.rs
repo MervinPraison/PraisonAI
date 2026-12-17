@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -302,9 +302,61 @@ struct AppState {
     /// Sliding-window restart budget (3 attempts / 5 min, 1s -> 3s -> 5s).
     watchdog_budget: Mutex<RestartBudget>,
     /// Set by Emergency Stop to reject native input dispatch until an explicit restart.
-    emergency_stopped: AtomicBool,
+    emergency_stopped: Arc<AtomicBool>,
     /// Tracks display-layout fingerprint + monotonic frame fence generation (>= 1).
     layout_fence: Mutex<(Option<String>, u64)>,
+    /// Monotonic session lifecycle epoch guarding async `stop` teardown against
+    /// tearing down a newer session's overlays, audio engine, or preemption monitor.
+    session_epoch: AtomicU64,
+    /// Serializes session lifecycle transitions (open/start vs. stop/close).
+    lifecycle_lock: Mutex<()>,
+}
+
+/// Non-blocking inline hook for `on_stop_immediate`: atomically advances
+/// `session_epoch` and returns the stop token owned by this stop request.
+fn issue_session_stop_token(session_epoch: &AtomicU64) -> u64 {
+    session_epoch.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Acquire `lifecycle_lock` and advance `session_epoch` for a session transition
+/// (such as opening overlays, starting audio, or closing overlays).
+fn begin_session_transition<'a>(
+    lifecycle_lock: &'a Mutex<()>,
+    session_epoch: &AtomicU64,
+) -> (std::sync::MutexGuard<'a, ()>, u64) {
+    let guard = lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    (guard, epoch)
+}
+
+/// Acquire `lifecycle_lock`, advance `session_epoch`, and clear `emergency_stopped`
+/// atomically so any delayed `on_stop_with_token` from an earlier stop cannot re-latch
+/// `emergency_stopped` or tear down the resumed session.
+fn resume_session_clearing_emergency_stop(
+    lifecycle_lock: &Mutex<()>,
+    session_epoch: &AtomicU64,
+    emergency_stopped: &AtomicBool,
+) -> u64 {
+    let (_guard, epoch) = begin_session_transition(lifecycle_lock, session_epoch);
+    emergency_stopped.store(false, Ordering::SeqCst);
+    epoch
+}
+
+/// Execute `teardown` while holding `lifecycle_lock` ONLY if no newer session
+/// transition has advanced `session_epoch` past `stop_token` (or if `stop_token == 0`
+/// for direct legacy callers). Returns `true` if teardown ran, `false` if skipped.
+fn run_guarded_stop_teardown<F: FnOnce()>(
+    lifecycle_lock: &Mutex<()>,
+    session_epoch: &AtomicU64,
+    stop_token: u64,
+    teardown: F,
+) -> bool {
+    let _guard = lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if stop_token != 0 && session_epoch.load(Ordering::SeqCst) != stop_token {
+        return false;
+    }
+    teardown();
+    true
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -855,12 +907,16 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> Over
     let overlay_status = if let Some(state) = app.try_state::<AppState>() {
         // Gate native input dispatch immediately until an explicit restart clears it.
         state.emergency_stopped.store(true, Ordering::SeqCst);
-        let _ = release_all_modifiers_native();
-        let _ = state.audio.stop();
-        #[cfg(target_os = "macos")]
-        stop_macos_preemption_monitor(&state.preemption_monitor);
-        let st = overlay::close_overlay_stopped(app, &state.overlay)
-            .unwrap_or_else(|_| overlay::status(app, &state.overlay));
+        let st = {
+            let (_lifecycle_guard, _epoch) =
+                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
+            let _ = release_all_modifiers_native();
+            let _ = state.audio.stop();
+            #[cfg(target_os = "macos")]
+            stop_macos_preemption_monitor(&state.preemption_monitor);
+            overlay::close_overlay_stopped(app, &state.overlay)
+                .unwrap_or_else(|_| overlay::status(app, &state.overlay))
+        };
         send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
         engine_stop_target = active_engine_target(&state);
         st
@@ -913,6 +969,8 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                 eprintln!("[praisonai] live guide disabled in Safe Mode");
                 return;
             }
+            let (_lifecycle_guard, _epoch) =
+                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
             state.emergency_stopped.store(false, Ordering::SeqCst);
             if let Err(e) = overlay::open_overlay(app, &state.overlay) {
                 eprintln!("[praisonai] could not open overlay for live guide: {e}");
@@ -921,6 +979,8 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                 start_macos_preemption_monitor(app, &state.preemption_monitor);
             }
         } else {
+            let (_lifecycle_guard, _epoch) =
+                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
             #[cfg(target_os = "macos")]
             stop_macos_preemption_monitor(&state.preemption_monitor);
             let _ = overlay::close_overlay(app, &state.overlay);
@@ -1147,6 +1207,7 @@ fn driver_error_blocked_reason(err: &DriverError) -> &'static str {
         DriverError::ElevatedTargetBlocked(_) => "elevated_target_blocked",
         DriverError::InvalidInput(_) => "invalid_input",
         DriverError::Unsupported(_) => "unsupported",
+        DriverError::Backend(msg) if msg.contains("emergency stop") => "emergency_stop",
         DriverError::Backend(_) => "driver_error",
     }
 }
@@ -1725,6 +1786,15 @@ trait BridgeRpcBackend {
     fn park_hud_for_target(&self, _x: f64, _y: f64) -> bool {
         false
     }
+    fn park_hud_for_targets(&self, targets: &[(f64, f64)]) -> bool {
+        let mut parked = false;
+        for &(x, y) in targets {
+            if self.park_hud_for_target(x, y) {
+                parked = true;
+            }
+        }
+        parked
+    }
     fn microphone_permission_status(&self) -> MicrophonePermissionState {
         check_microphone_permission()
     }
@@ -2152,18 +2222,20 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     );
                 }
             }
-            // Park the floating HUD pill away from pointer targets BEFORE injecting
-            // synthetic input so the capsule never swallows clicks or drags.
+            // Park the floating HUD pill away from all pointer targets (both endpoints
+            // for drags) BEFORE injecting synthetic input so the capsule never swallows
+            // clicks or drag destinations.
             match resolve_input_action_logical_targets(&action, &displays) {
-                (Some((x1, y1)), Some((x2, y2))) => {
-                    if !backend.park_hud_for_target(x1, y1) {
-                        let _ = backend.park_hud_for_target(x2, y2);
-                    }
+                (Some(p1), Some(p2)) => {
+                    let _ = backend.park_hud_for_targets(&[p1, p2]);
                 }
-                (Some((x1, y1)), None) => {
-                    let _ = backend.park_hud_for_target(x1, y1);
+                (Some(p1), None) => {
+                    let _ = backend.park_hud_for_targets(&[p1]);
                 }
-                _ => {}
+                (None, Some(p2)) => {
+                    let _ = backend.park_hud_for_targets(&[p2]);
+                }
+                (None, None) => {}
             }
             match backend.dispatch_input(&action, &displays, target_pid) {
                 Ok(()) => JsonRpcResponse::ok(
@@ -2413,6 +2485,7 @@ impl DesktopBridgeHandler {
         #[cfg(target_os = "macos")] preemption_monitor: Arc<
             praisonai_computer_core::macos::tap::MacPreemptionMonitor,
         >,
+        #[cfg(target_os = "macos")] emergency_stopped: Arc<AtomicBool>,
     ) -> Self {
         Self {
             app,
@@ -2423,7 +2496,8 @@ impl DesktopBridgeHandler {
             #[cfg(target_os = "macos")]
             capture: praisonai_computer_core::macos::capture::MacCaptureDriver::default(),
             #[cfg(target_os = "macos")]
-            input: praisonai_computer_core::macos::input::MacInputDriver::default(),
+            input: praisonai_computer_core::macos::input::MacInputDriver::default()
+                .with_cancel_flag(emergency_stopped),
             #[cfg(windows)]
             capture: praisonai_computer_core::windows::WinCaptureDriver::default(),
             #[cfg(windows)]
@@ -2631,6 +2705,10 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     }
 
     fn audio_start(&self, aec_enabled: Option<bool>) -> Result<AudioEngineStatus, String> {
+        let app_state = self.app.try_state::<AppState>();
+        let _lifecycle_guard = app_state
+            .as_ref()
+            .map(|state| begin_session_transition(&state.lifecycle_lock, &state.session_epoch));
         if let Some(enabled) = aec_enabled {
             self.audio.set_aec_enabled(enabled);
         }
@@ -2681,13 +2759,17 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         let (snap, state_event, transcript_event) =
             apply_voice_state_update(&state.voice_state, params);
         if snap.active && !state.safe_mode && self.app.get_webview_window(HUD_LABEL).is_none() {
-            let opened = overlay::open_overlay(&self.app, &state.overlay).is_ok();
-            #[cfg(target_os = "macos")]
-            if opened {
-                register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
+            let (_lifecycle_guard, _epoch) =
+                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
+            if self.app.get_webview_window(HUD_LABEL).is_none() {
+                let opened = overlay::open_overlay(&self.app, &state.overlay).is_ok();
+                #[cfg(target_os = "macos")]
+                if opened {
+                    register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = opened;
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = opened;
         }
         let _ = self
             .app
@@ -2707,18 +2789,26 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     }
 
     fn park_hud_for_target(&self, x: f64, y: f64) -> bool {
+        self.park_hud_for_targets(&[(x, y)])
+    }
+
+    fn park_hud_for_targets(&self, targets: &[(f64, f64)]) -> bool {
         self.app
             .try_state::<AppState>()
             .and_then(|state| {
                 #[cfg(target_os = "windows")]
-                let (lx, ly) = overlay::scale_physical_target_to_logical(
-                    x,
-                    y,
-                    state.overlay.primary_scale_factor(),
-                );
+                {
+                    let scale = state.overlay.primary_scale_factor();
+                    let scaled: Vec<(f64, f64)> = targets
+                        .iter()
+                        .map(|&(x, y)| overlay::scale_physical_target_to_logical(x, y, scale))
+                        .collect();
+                    overlay::park_hud_for_targets(&self.app, &state.overlay, &scaled)
+                }
                 #[cfg(not(target_os = "windows"))]
-                let (lx, ly) = (x, y);
-                overlay::park_hud_for_target(&self.app, &state.overlay, lx, ly)
+                {
+                    overlay::park_hud_for_targets(&self.app, &state.overlay, targets)
+                }
             })
             .is_some()
     }
@@ -2842,7 +2932,8 @@ impl BridgeHandler for DesktopBridgeHandler {
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("rpc");
-                self.on_stop(session_id, reason);
+                let stop_token = self.on_stop_immediate(session_id, reason);
+                self.on_stop_with_token(session_id, reason, stop_token);
                 JsonRpcResponse::ok(req.id, serde_json::json!({ "stopped": true }))
             }
             "overlay_open" | "overlay.open" => {
@@ -2852,6 +2943,8 @@ impl BridgeHandler for DesktopBridgeHandler {
                 if state.safe_mode {
                     return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
                 }
+                let (_lifecycle_guard, _epoch) =
+                    begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
                 match overlay::open_overlay(&self.app, &state.overlay) {
                     Ok(st) => {
                         if tray::current_computer_status() == ComputerTrayStatus::Idle {
@@ -2872,6 +2965,8 @@ impl BridgeHandler for DesktopBridgeHandler {
                 let Some(state) = self.app.try_state::<AppState>() else {
                     return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
                 };
+                let (_lifecycle_guard, _epoch) =
+                    begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
                 #[cfg(target_os = "macos")]
                 stop_macos_preemption_monitor(&self.preemption_monitor);
                 match overlay::close_overlay(&self.app, &state.overlay) {
@@ -3084,34 +3179,59 @@ impl BridgeHandler for DesktopBridgeHandler {
         }
     }
 
-    fn on_stop_immediate(&self, _session_id: &str, reason: &str) {
-        if !is_normal_user_stop_reason(reason) {
-            if let Some(state) = self.app.try_state::<AppState>() {
+    fn on_stop_immediate(&self, _session_id: &str, reason: &str) -> u64 {
+        let is_emergency = !is_normal_user_stop_reason(reason);
+        if let Some(state) = self.app.try_state::<AppState>() {
+            if is_emergency {
                 state.emergency_stopped.store(true, Ordering::SeqCst);
             }
+            return issue_session_stop_token(&state.session_epoch);
         }
+        0
     }
 
     fn on_stop(&self, session_id: &str, reason: &str) {
+        self.on_stop_with_token(session_id, reason, 0);
+    }
+
+    fn on_stop_with_token(&self, session_id: &str, reason: &str, stop_token: u64) {
         let is_emergency = !is_normal_user_stop_reason(reason);
         let app_state = self.app.try_state::<AppState>();
-        if is_emergency {
-            if let Some(ref state) = app_state {
-                state.emergency_stopped.store(true, Ordering::SeqCst);
-            }
+        let ran_teardown = if let Some(ref state) = app_state {
+            run_guarded_stop_teardown(
+                &state.lifecycle_lock,
+                &state.session_epoch,
+                stop_token,
+                || {
+                    // `on_stop_immediate` already latched `emergency_stopped` synchronously
+                    // inline when issuing a non-zero `stop_token`. Only latch here for direct
+                    // legacy `on_stop` callers (`stop_token == 0`).
+                    if stop_token == 0 && is_emergency {
+                        state.emergency_stopped.store(true, Ordering::SeqCst);
+                    }
+                    let _ = self.audio.stop();
+                    #[cfg(target_os = "macos")]
+                    stop_macos_preemption_monitor(&self.preemption_monitor);
+                    let _ = release_all_modifiers_native();
+                    if is_emergency || state.emergency_stopped.load(Ordering::SeqCst) {
+                        let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
+                    } else {
+                        let _ = overlay::close_overlay(&self.app, &state.overlay);
+                    }
+                    tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
+                },
+            )
+        } else {
+            let _ = self.audio.stop();
+            #[cfg(target_os = "macos")]
+            stop_macos_preemption_monitor(&self.preemption_monitor);
+            let _ = release_all_modifiers_native();
+            tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
+            true
+        };
+        if !ran_teardown {
+            return;
         }
-        let _ = self.audio.stop();
-        #[cfg(target_os = "macos")]
-        stop_macos_preemption_monitor(&self.preemption_monitor);
-        let _ = release_all_modifiers_native();
-        if let Some(state) = app_state {
-            if is_emergency {
-                let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
-            } else {
-                let _ = overlay::close_overlay(&self.app, &state.overlay);
-            }
-        }
-        tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
         let _ = self.app.emit_to(
             "main",
             "computer-stop",
@@ -3859,6 +3979,8 @@ async fn computer_overlay_open(
     if state.safe_mode {
         return Err("Computer overlay is disabled in Safe Mode".into());
     }
+    let (_lifecycle_guard, _epoch) =
+        begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
     state.emergency_stopped.store(false, Ordering::SeqCst);
     let st = overlay::open_overlay(&app, &state.overlay)?;
     if tray::current_computer_status() == ComputerTrayStatus::Idle {
@@ -3879,6 +4001,8 @@ fn computer_overlay_close(
     if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
         return Err("computer_overlay_close is not permitted from this window".into());
     }
+    let (_lifecycle_guard, _epoch) =
+        begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
     #[cfg(target_os = "macos")]
     stop_macos_preemption_monitor(&state.preemption_monitor);
     let st = overlay::close_overlay(&app, &state.overlay)?;
@@ -3913,7 +4037,11 @@ fn computer_resume(
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
-    state.emergency_stopped.store(false, Ordering::SeqCst);
+    let _epoch = resume_session_clearing_emergency_stop(
+        &state.lifecycle_lock,
+        &state.session_epoch,
+        &state.emergency_stopped,
+    );
     Ok(serde_json::json!({
         "ok": true,
         "emergency_stopped": false,
@@ -4219,7 +4347,11 @@ async fn hud_set_session_paused(
         if paused {
             overlay::cancel_pending_confirm(&app, &state.overlay, "paused");
         } else {
-            state.emergency_stopped.store(false, Ordering::SeqCst);
+            let _ = resume_session_clearing_emergency_stop(
+                &state.lifecycle_lock,
+                &state.session_epoch,
+                &state.emergency_stopped,
+            );
         }
         let target_hud_state = if paused {
             "paused".to_string()
@@ -4804,7 +4936,11 @@ fn restart_engine(
     require_main_window(&window)?;
     state.restarting.store(true, Ordering::SeqCst);
     let _guard = RestartGuard(&state.restarting);
-    state.emergency_stopped.store(false, Ordering::SeqCst);
+    let _ = resume_session_clearing_emergency_stop(
+        &state.lifecycle_lock,
+        &state.session_epoch,
+        &state.emergency_stopped,
+    );
 
     state
         .watchdog_budget
@@ -4942,7 +5078,11 @@ fn spawn_engine_watchdog(app: tauri::AppHandle) {
             }
 
             // 1. Immediately tear down native overlays so the screen is never locked.
-            let _ = overlay::close_overlay(&app, &state.overlay);
+            {
+                let (_lifecycle_guard, _epoch) =
+                    begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
+                let _ = overlay::close_overlay(&app, &state.overlay);
+            }
             tray::set_computer_status(&app, ComputerTrayStatus::Idle);
             mark_launch_crash();
 
@@ -5336,6 +5476,7 @@ fn main() {
             let safe_mode = should_enter_safe_mode(&health);
 
             let audio = Arc::new(AudioDuplexEngine::new(AudioPipelineConfig::default()));
+            let emergency_stopped = Arc::new(AtomicBool::new(false));
             #[cfg(target_os = "macos")]
             let preemption_monitor =
                 Arc::new(praisonai_computer_core::macos::tap::MacPreemptionMonitor::new());
@@ -5355,6 +5496,8 @@ fn main() {
                     Arc::clone(&audio),
                     #[cfg(target_os = "macos")]
                     Arc::clone(&preemption_monitor),
+                    #[cfg(target_os = "macos")]
+                    Arc::clone(&emergency_stopped),
                 ));
                 let cfg = BridgeServerConfig::new(endpoint, token.clone());
                 let bridge_handler: Arc<dyn BridgeHandler> =
@@ -5392,8 +5535,10 @@ fn main() {
                 shutting_down: AtomicBool::new(false),
                 restarting: AtomicBool::new(false),
                 watchdog_budget: Mutex::new(RestartBudget::default()),
-                emergency_stopped: AtomicBool::new(false),
+                emergency_stopped,
                 layout_fence: Mutex::new((None, 1)),
+                session_epoch: AtomicU64::new(0),
+                lifecycle_lock: Mutex::new(()),
             });
 
             spawn_engine_watchdog(app.handle().clone());
@@ -5754,6 +5899,7 @@ mod hotkey_tests {
         a11y_snap: Mutex<Option<A11ySnapshot>>,
         secure_mask_result: Mutex<SecureMaskResult>,
         parked_targets: Mutex<Vec<(f64, f64)>>,
+        parked_target_batches: Mutex<Vec<Vec<(f64, f64)>>>,
         permission_requests: Mutex<Vec<String>>,
         permission_resets: Mutex<Vec<String>>,
     }
@@ -5802,6 +5948,7 @@ mod hotkey_tests {
                     masked_rects: Vec::new(),
                 }),
                 parked_targets: Mutex::new(Vec::new()),
+                parked_target_batches: Mutex::new(Vec::new()),
                 permission_requests: Mutex::new(Vec::new()),
                 permission_resets: Mutex::new(Vec::new()),
             }
@@ -5842,8 +5989,16 @@ mod hotkey_tests {
         }
 
         fn park_hud_for_target(&self, x: f64, y: f64) -> bool {
-            self.parked_targets.lock().unwrap().push((x, y));
-            false
+            self.park_hud_for_targets(&[(x, y)])
+        }
+
+        fn park_hud_for_targets(&self, targets: &[(f64, f64)]) -> bool {
+            self.parked_target_batches
+                .lock()
+                .unwrap()
+                .push(targets.to_vec());
+            self.parked_targets.lock().unwrap().extend_from_slice(targets);
+            true
         }
 
         fn request_permission(&self, kind: &str) -> serde_json::Value {
@@ -7079,12 +7234,15 @@ mod hotkey_tests {
         assert_eq!(drag_resp.result.unwrap()["success"], true);
 
         let parked = backend.parked_targets.lock().unwrap().clone();
-        // 6 single-point actions + 2 drag endpoints (since mock returns false for first).
+        let batches = backend.parked_target_batches.lock().unwrap().clone();
+        // 6 single-point actions + 1 two-point drag batch (total 8 coordinates).
+        assert_eq!(batches.len(), 7);
+        assert_eq!(batches[6].len(), 2, "drag must pass BOTH start and end targets together");
         assert_eq!(parked.len(), 8);
         assert!((parked[0].0 - 756.0).abs() < 1e-6);
         assert!((parked[0].1 - 98.2).abs() < 1e-6);
-        assert!((parked[6].0 - 378.0).abs() < 1e-6);
-        assert!((parked[7].0 - 1134.0).abs() < 1e-6);
+        assert!((batches[6][0].0 - 378.0).abs() < 1e-6);
+        assert!((batches[6][1].0 - 1134.0).abs() < 1e-6);
 
         // Keyboard actions must not trigger HUD parking.
         let type_resp = dispatch_bridge_rpc(
@@ -7097,6 +7255,143 @@ mod hotkey_tests {
         );
         assert_eq!(type_resp.result.unwrap()["success"], true);
         assert_eq!(backend.parked_targets.lock().unwrap().len(), 8);
+        assert_eq!(backend.parked_target_batches.lock().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn stale_stop_token_does_not_teardown_new_session_after_epoch_advances() {
+        let session_epoch = Arc::new(AtomicU64::new(0));
+        let lifecycle_lock = Arc::new(Mutex::new(()));
+
+        // 1. Session 1 starts and then receives a stop whose token is issued inline.
+        {
+            let (_guard, epoch1) = begin_session_transition(&lifecycle_lock, &session_epoch);
+            assert_eq!(epoch1, 1);
+        }
+        let stale_stop_token = issue_session_stop_token(&session_epoch);
+        assert_eq!(stale_stop_token, 2);
+
+        // 2. Before Session 1's blocking stop worker runs, Session 2 opens overlays and
+        //    advances `session_epoch`.
+        {
+            let (_guard, epoch2) = begin_session_transition(&lifecycle_lock, &session_epoch);
+            assert_eq!(epoch2, 3);
+        }
+
+        // 3. Delayed Session 1 stop worker runs with `stale_stop_token`: it MUST NOT
+        //    stop Session 2's audio, preemption monitor, or overlays.
+        let mut stale_ran = false;
+        let executed = run_guarded_stop_teardown(
+            &lifecycle_lock,
+            &session_epoch,
+            stale_stop_token,
+            || {
+                stale_ran = true;
+            },
+        );
+        assert!(!executed, "stale stop_token must be skipped");
+        assert!(!stale_ran, "stale stop teardown closure must not execute");
+
+        // 4. A fresh stop for Session 2 issues a matching token and runs teardown normally.
+        let current_stop_token = issue_session_stop_token(&session_epoch);
+        assert_eq!(current_stop_token, 4);
+        let mut current_ran = false;
+        let executed_current = run_guarded_stop_teardown(
+            &lifecycle_lock,
+            &session_epoch,
+            current_stop_token,
+            || {
+                current_ran = true;
+            },
+        );
+        assert!(executed_current, "matching stop_token must execute teardown");
+        assert!(current_ran, "matching stop teardown closure must run");
+
+        // 5. While an active stop teardown holds `lifecycle_lock`, a new session transition
+        //    waits for teardown to finish before advancing `session_epoch`.
+        let active_stop_token = issue_session_stop_token(&session_epoch);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let teardown_finished = Arc::new(AtomicBool::new(false));
+        let open_saw_teardown_done = Arc::new(AtomicBool::new(false));
+
+        let lock_stop = Arc::clone(&lifecycle_lock);
+        let epoch_stop = Arc::clone(&session_epoch);
+        let td_flag = Arc::clone(&teardown_finished);
+        let stop_thread = std::thread::spawn(move || {
+            run_guarded_stop_teardown(&lock_stop, &epoch_stop, active_stop_token, || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                td_flag.store(true, Ordering::SeqCst);
+            })
+        });
+
+        entered_rx.recv().expect("stop worker acquired lifecycle_lock");
+
+        let lock_open = Arc::clone(&lifecycle_lock);
+        let epoch_open = Arc::clone(&session_epoch);
+        let td_check = Arc::clone(&teardown_finished);
+        let open_flag = Arc::clone(&open_saw_teardown_done);
+        let open_thread = std::thread::spawn(move || {
+            let (_guard, _next_epoch) = begin_session_transition(&lock_open, &epoch_open);
+            open_flag.store(td_check.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = release_tx.send(());
+
+        assert!(stop_thread.join().unwrap());
+        open_thread.join().unwrap();
+        assert!(
+            open_saw_teardown_done.load(Ordering::SeqCst),
+            "new session open must wait until in-flight stop teardown completes"
+        );
+    }
+
+    #[test]
+    fn computer_resume_after_on_stop_immediate_cannot_be_undone_by_delayed_on_stop_with_token() {
+        let session_epoch = AtomicU64::new(0);
+        let lifecycle_lock = Mutex::new(());
+        let emergency_stopped = AtomicBool::new(false);
+
+        // 1. Simulate `on_stop_immediate` for an emergency stop: latches `emergency_stopped`
+        //    synchronously inline and issues `stop_token`.
+        emergency_stopped.store(true, Ordering::SeqCst);
+        let stop_token = issue_session_stop_token(&session_epoch);
+        assert_eq!(stop_token, 1);
+        assert!(emergency_stopped.load(Ordering::SeqCst));
+
+        // 2. User explicitly calls `computer_resume` BEFORE the delayed blocking worker runs
+        //    `on_stop_with_token(..., stop_token)`.
+        let resumed_epoch = resume_session_clearing_emergency_stop(
+            &lifecycle_lock,
+            &session_epoch,
+            &emergency_stopped,
+        );
+        assert_eq!(resumed_epoch, 2);
+        assert!(!emergency_stopped.load(Ordering::SeqCst));
+
+        // 3. Delayed `on_stop_with_token` arrives with the stale `stop_token`:
+        //    - `run_guarded_stop_teardown` skips the closure because `session_epoch != stop_token`,
+        //    - and even the closure itself never re-sets `emergency_stopped` when `stop_token != 0`.
+        let mut teardown_ran = false;
+        let executed = run_guarded_stop_teardown(
+            &lifecycle_lock,
+            &session_epoch,
+            stop_token,
+            || {
+                if stop_token == 0 {
+                    emergency_stopped.store(true, Ordering::SeqCst);
+                }
+                teardown_ran = true;
+            },
+        );
+        assert!(!executed, "stale stop_token must not run after computer_resume");
+        assert!(!teardown_ran);
+        assert!(
+            !emergency_stopped.load(Ordering::SeqCst),
+            "delayed on_stop_with_token must not re-latch emergency_stopped after computer_resume"
+        );
     }
 
     #[test]

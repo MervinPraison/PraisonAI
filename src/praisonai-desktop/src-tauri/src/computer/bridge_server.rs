@@ -42,13 +42,24 @@ pub trait BridgeHandler: Send + Sync + 'static {
 
     /// Ultra-low-latency synchronous hook invoked inline on the reader loop the instant
     /// a `"stop"` frame is decoded — before reading any subsequent frame or spawning
-    /// blocking teardown in [`Self::on_stop`].
+    /// blocking teardown in [`Self::on_stop_with_token`].
     ///
-    /// Implementations MUST NOT block (e.g. only latch an `AtomicBool`).
-    fn on_stop_immediate(&self, _session_id: &str, _reason: &str) {}
+    /// Implementations MUST NOT block (e.g. only latch an `AtomicBool` and bump a
+    /// monotonic session epoch). Returning a non-zero stop token allows
+    /// [`Self::on_stop_with_token`] to detect whether a newer session took ownership
+    /// before the blocking teardown worker acquired the lifecycle lock.
+    fn on_stop_immediate(&self, _session_id: &str, _reason: &str) -> u64 {
+        0
+    }
 
     /// Handle an asynchronous `stop` cancellation teardown on the blocking thread pool.
     fn on_stop(&self, session_id: &str, reason: &str);
+
+    /// Handle an asynchronous `stop` cancellation teardown carrying the `stop_token`
+    /// returned synchronously by [`Self::on_stop_immediate`].
+    fn on_stop_with_token(&self, session_id: &str, reason: &str, _stop_token: u64) {
+        self.on_stop(session_id, reason);
+    }
 
     /// Handle an incoming binary [`MediaFrame`].
     fn on_media(&self, frame: MediaFrame);
@@ -485,12 +496,12 @@ where
                             .and_then(|v| v.as_str())
                             .unwrap_or("user")
                             .to_string();
-                        state.handler.on_stop_immediate(&session_id, &reason);
+                        let stop_token = state.handler.on_stop_immediate(&session_id, &reason);
                         let handler = Arc::clone(&state.handler);
                         let tx = ctrl_tx.clone();
                         let req_id = req.id;
                         tokio::task::spawn_blocking(move || {
-                            handler.on_stop(&session_id, &reason);
+                            handler.on_stop_with_token(&session_id, &reason, stop_token);
                             if req_id.is_some() {
                                 let resp = JsonRpcResponse::ok(
                                     req_id,
@@ -1346,10 +1357,11 @@ mod tests {
                 )
             }
 
-            fn on_stop_immediate(&self, _session_id: &str, reason: &str) {
+            fn on_stop_immediate(&self, _session_id: &str, reason: &str) -> u64 {
                 if reason == "emergency_stop" {
                     self.latched.store(true, Ordering::SeqCst);
                 }
+                1
             }
 
             fn on_stop(&self, _session_id: &str, _reason: &str) {
@@ -1406,6 +1418,73 @@ mod tests {
             Some(serde_json::json!({ "method": "execute_action", "latched": true })),
             "on_stop_immediate must latch synchronously BEFORE pipelined execute_action runs"
         );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_token_from_on_stop_immediate_is_forwarded_to_on_stop_with_token() {
+        struct TokenStopHandler {
+            epoch: AtomicU64,
+            seen_tokens: Mutex<Vec<u64>>,
+            stop_done: Notify,
+        }
+
+        impl BridgeHandler for TokenStopHandler {
+            fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+                JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
+            }
+
+            fn on_stop_immediate(&self, _session_id: &str, _reason: &str) -> u64 {
+                self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+            }
+
+            fn on_stop(&self, _session_id: &str, _reason: &str) {
+                panic!("on_stop_with_token should be called directly");
+            }
+
+            fn on_stop_with_token(&self, _session_id: &str, _reason: &str, stop_token: u64) {
+                self.seen_tokens.lock().unwrap().push(stop_token);
+                self.stop_done.notify_waiters();
+            }
+
+            fn on_media(&self, _frame: MediaFrame) {}
+        }
+
+        let sock = temp_sock_path("stop-token");
+        let dir = sock.parent().unwrap().to_path_buf();
+        let token = generate_token();
+        let handler = Arc::new(TokenStopHandler {
+            epoch: AtomicU64::new(41),
+            seen_tokens: Mutex::new(Vec::new()),
+            stop_done: Notify::new(),
+        });
+        let handle = BridgeServer::start(
+            BridgeServerConfig::new(IpcEndpoint::UnixSocket(sock.clone()), token.clone()),
+            Arc::clone(&handler) as Arc<dyn BridgeHandler>,
+        )
+        .expect("start bridge server");
+
+        let mut client = UnixStream::connect(&sock).await.expect("connect");
+        let auth = WireFrame::rpc_request(&JsonRpcRequest::auth(serde_json::json!(1), &token))
+            .unwrap();
+        write_wire_frame(&mut client, &auth).await.unwrap();
+        let _auth_resp = read_wire_frame(&mut client).await.unwrap();
+
+        let notified = handler.stop_done.notified();
+        let stop_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(2)),
+            "stop",
+            serde_json::json!({ "session_id": "s1", "reason": "user" }),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &stop_req).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("on_stop_with_token must run");
+
+        assert_eq!(handler.seen_tokens.lock().unwrap().as_slice(), &[42]);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

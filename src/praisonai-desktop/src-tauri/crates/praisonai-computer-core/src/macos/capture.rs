@@ -102,10 +102,10 @@ pub fn find_display_by_id<'a>(
         return Some(ci);
     }
 
-    let idx_str = wanted
+    let wanted_lower = wanted.to_ascii_lowercase();
+    let idx_str = wanted_lower
         .strip_prefix("display-")
-        .or_else(|| wanted.strip_prefix("DISPLAY-"))
-        .unwrap_or(wanted);
+        .unwrap_or(wanted_lower.as_str());
     if let Ok(idx) = idx_str.parse::<usize>() {
         if let Some(by_idx) = displays.get(idx) {
             return Some(by_idx);
@@ -781,6 +781,15 @@ mod tests {
         assert_eq!(
             find_display_by_id(&displays, Some("display-1")).map(|d| d.id.as_str()),
             Some("display-459012")
+        );
+        // Mixed-case `"Display-*"` index aliases behave identically to lowercase.
+        assert_eq!(
+            find_display_by_id(&displays, Some("Display-1")).map(|d| d.id.as_str()),
+            Some("display-459012")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("DiSpLaY-0")).map(|d| d.id.as_str()),
+            Some("display-69733248")
         );
         assert_eq!(
             find_display_by_id(&displays, Some("1")).map(|d| d.id.as_str()),

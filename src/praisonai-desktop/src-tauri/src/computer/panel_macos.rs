@@ -119,6 +119,37 @@ pub fn compute_macos_notch_inset(safe_area_top: f64, visible_top_inset: f64) -> 
     (vis_top - 25.0).max(0.0)
 }
 
+/// Populate `slot` lazily via `init`, caching `Some(value)` on success while leaving
+/// `None` uncached so transient installation failures can be retried on subsequent calls.
+#[cfg(any(target_os = "macos", test))]
+fn ensure_retryable_slot<T, F>(slot: &Mutex<Option<T>>, init: F) -> bool
+where
+    F: FnOnce() -> Option<T>,
+{
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return true;
+    }
+    if let Some(value) = init() {
+        *guard = Some(value);
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure helper executing a reveal closure only if `cancelled` has not been latched.
+#[cfg(any(target_os = "macos", test))]
+fn run_if_not_cancelled<F>(cancelled: &AtomicBool, action: F) -> Option<Result<(), String>>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    Some(action())
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -165,9 +196,13 @@ mod imp {
 
     /// Install the single process-wide local `NSEvent` anti-self-click monitor on the
     /// macOS main thread. Must only be called on the main thread.
-    fn ensure_anti_self_click_monitor_on_main(_mtm: MainThreadMarker) {
-        static ANTI_SELF_CLICK_MONITOR: OnceLock<Option<MonitorToken>> = OnceLock::new();
-        let _ = ANTI_SELF_CLICK_MONITOR.get_or_init(|| {
+    ///
+    /// Uses `OnceLock<Mutex<Option<MonitorToken>>>` so if AppKit ever returns `None`,
+    /// failure is not permanently cached and the next interactive overlay retries.
+    fn ensure_anti_self_click_monitor_on_main(_mtm: MainThreadMarker) -> bool {
+        static LOCAL_EVENT_MONITOR: OnceLock<Mutex<Option<MonitorToken>>> = OnceLock::new();
+        let cell = LOCAL_EVENT_MONITOR.get_or_init(|| Mutex::new(None));
+        ensure_retryable_slot(cell, || {
             let mask = NSEventMask::LeftMouseDown
                 | NSEventMask::LeftMouseUp
                 | NSEventMask::LeftMouseDragged
@@ -193,8 +228,12 @@ mod imp {
                     }
                     let mouse_or_key = is_mouse_or_key_event(event.r#type());
                     let user_data = event_user_data_tag(event);
-                    if should_drop_local_overlay_event(win_num, is_registered, mouse_or_key, user_data)
-                    {
+                    if should_drop_local_overlay_event(
+                        win_num,
+                        is_registered,
+                        mouse_or_key,
+                        user_data,
+                    ) {
                         std::ptr::null_mut()
                     } else {
                         event_ptr.as_ptr()
@@ -205,7 +244,7 @@ mod imp {
 
             unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local_block) }
                 .map(|retained| MonitorToken(objc2::rc::Retained::into_raw(retained)))
-        });
+        })
     }
 
     /// Apply native macOS floating overlay window properties atomically on the main thread
@@ -256,7 +295,9 @@ mod imp {
         let win_num = ns_window.windowNumber();
         if interactive {
             register_overlay_window_number(win_num);
-            ensure_anti_self_click_monitor_on_main(mtm);
+            if !ensure_anti_self_click_monitor_on_main(mtm) {
+                return false;
+            }
         } else {
             unregister_overlay_window_number(win_num);
         }
@@ -309,36 +350,55 @@ mod imp {
 
     /// Reveal an overlay window on macOS via `-[NSWindow orderFrontRegardless]` so it
     /// appears at its configured window level without activating the app or stealing focus.
-    pub fn show_overlay_without_activating<R: Runtime>(window: &tauri::WebviewWindow<R>) {
-        if MainThreadMarker::new().is_some() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Ok(raw_ptr) = window.ns_window() {
-                    if !raw_ptr.is_null() {
-                        let ns_window = unsafe { &*(raw_ptr.cast::<NSWindow>()) };
-                        ns_window.orderFrontRegardless();
-                    }
+    ///
+    /// Returns `Err` if main-thread dispatch fails, panics, or times out; on timeout,
+    /// sets a shared cancellation flag so a late main-thread closure skips `orderFrontRegardless`.
+    pub fn show_overlay_without_activating<R: Runtime>(
+        window: &tauri::WebviewWindow<R>,
+    ) -> Result<(), String> {
+        let reveal_on_main = |w: &tauri::WebviewWindow<R>| -> Result<(), String> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let raw_ptr = w
+                    .ns_window()
+                    .map_err(|e| format!("failed to access ns_window for reveal: {e}"))?;
+                if raw_ptr.is_null() {
+                    return Err("ns_window returned null pointer for reveal".to_string());
                 }
-            }));
-            return;
+                let ns_window = unsafe { &*(raw_ptr.cast::<NSWindow>()) };
+                ns_window.orderFrontRegardless();
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err("panic while revealing macOS overlay window".to_string()))
+        };
+
+        if MainThreadMarker::new().is_some() {
+            return reveal_on_main(window);
         }
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_on_main = Arc::clone(&cancelled);
         let win = window.clone();
-        if window
+        window
             .run_on_main_thread(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Ok(raw_ptr) = win.ns_window() {
-                        if !raw_ptr.is_null() {
-                            let ns_window = unsafe { &*(raw_ptr.cast::<NSWindow>()) };
-                            ns_window.orderFrontRegardless();
-                        }
-                    }
-                }));
-                let _ = tx.send(());
+                if let Some(res) =
+                    run_if_not_cancelled(&cancelled_on_main, || reveal_on_main(&win))
+                {
+                    let _ = tx.send(res);
+                }
             })
-            .is_ok()
-        {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            .map_err(|e| format!("failed to dispatch overlay reveal to main thread: {e}"))?;
+
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err("timed out waiting for main thread to reveal macOS overlay window".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err("main thread overlay reveal channel disconnected".to_string())
+            }
         }
     }
 
@@ -699,8 +759,12 @@ mod imp {
         false
     }
 
-    pub fn show_overlay_without_activating<R: Runtime>(window: &tauri::WebviewWindow<R>) {
-        let _ = window.show();
+    pub fn show_overlay_without_activating<R: Runtime>(
+        window: &tauri::WebviewWindow<R>,
+    ) -> Result<(), String> {
+        window
+            .show()
+            .map_err(|e| format!("failed to show overlay window: {e}"))
     }
 
     pub fn unregister_overlay_window<R: Runtime>(_window: &tauri::WebviewWindow<R>) {}
@@ -826,5 +890,60 @@ mod tests {
                 "panel_macos.rs must not contain runtime swizzling primitive `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn retryable_monitor_slot_retries_after_none_and_caches_once_installed() {
+        let slot: Mutex<Option<usize>> = Mutex::new(None);
+        let mut attempts = 0usize;
+
+        // First attempt returns None -> returns false and does NOT cache failure.
+        assert!(!ensure_retryable_slot(&slot, || {
+            attempts += 1;
+            None
+        }));
+        assert_eq!(attempts, 1);
+        assert!(slot.lock().unwrap().is_none());
+
+        // Second attempt returns Some -> returns true and caches the token.
+        assert!(ensure_retryable_slot(&slot, || {
+            attempts += 1;
+            Some(42)
+        }));
+        assert_eq!(attempts, 2);
+        assert_eq!(*slot.lock().unwrap(), Some(42));
+
+        // Third call sees cached Some and does NOT re-run initializer.
+        assert!(ensure_retryable_slot(&slot, || {
+            attempts += 1;
+            Some(99)
+        }));
+        assert_eq!(attempts, 2);
+        assert_eq!(*slot.lock().unwrap(), Some(42));
+    }
+
+    #[test]
+    fn cancellable_reveal_skips_action_once_cancelled_flag_is_set() {
+        let cancelled = AtomicBool::new(false);
+        let mut ran = false;
+        assert_eq!(
+            run_if_not_cancelled(&cancelled, || {
+                ran = true;
+                Ok(())
+            }),
+            Some(Ok(()))
+        );
+        assert!(ran);
+
+        cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut ran_after_cancel = false;
+        assert_eq!(
+            run_if_not_cancelled(&cancelled, || {
+                ran_after_cancel = true;
+                Ok(())
+            }),
+            None
+        );
+        assert!(!ran_after_cancel);
     }
 }

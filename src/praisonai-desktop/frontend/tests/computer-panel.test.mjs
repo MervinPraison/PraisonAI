@@ -2353,4 +2353,70 @@ test('Permissions hardening: 1-element duplicate_bundles, granted pill text, sin
     bWin.tauriCalls.some((c) => c.cmd === 'open_permission_settings' && c.args?.permission === 'accessibility'),
     'Open Settings must fall through to open_permission_settings when request_permission returns opened_settings: false',
   );
+
+  // Part C: relaunchResetBtn syncs selective resetKind (data-reset-perm) with tccResetBtn
+  // when screen_recording is revoked_but_cached while accessibility is granted
+  const bRev = await boot({
+    doctor: {
+      ...DEFAULT_DOCTOR,
+      os: 'Darwin',
+      platform: 'macos',
+      doctor: {
+        permissions: {
+          screen_recording: 'revoked_but_cached',
+          accessibility: 'granted',
+          microphone: 'unknown',
+        },
+        needs_restart: true,
+        signing: {
+          is_adhoc: true,
+          cdhash: 'cdhash-rev-1',
+          stale_tcc_likely: true,
+          duplicate_bundles: [],
+        },
+      },
+    },
+    permissionsResponses: [
+      {
+        ok: true,
+        os: 'Darwin',
+        platform: 'macos',
+        screen_recording: 'revoked_but_cached',
+        accessibility: 'granted',
+        microphone: 'unknown',
+        needs_restart: true,
+        signing: {
+          is_adhoc: true,
+          cdhash: 'cdhash-rev-1',
+          stale_tcc_likely: true,
+          duplicate_bundles: [],
+        },
+      },
+    ],
+    tauriHandler: async (cmd, args) => {
+      if (cmd === 'reset_permission') {
+        return { ok: true, kind: args?.kind, message: 'Reset screen_recording only.' };
+      }
+      return null;
+    },
+  });
+  t.after(() => bRev.close());
+  click(bRev.doc.getElementById('tab-computer'));
+  await settle();
+
+  const revTccResetBtn = bRev.doc.getElementById('cp-tcc-reset-btn');
+  const revRelaunchResetBtn = bRev.doc.getElementById('cp-relaunch-reset-btn');
+  assert.equal(revRelaunchResetBtn.classList.contains('is-hidden'), false);
+  assert.equal(revTccResetBtn.getAttribute('data-reset-perm'), 'screen_recording');
+  assert.equal(
+    revRelaunchResetBtn.getAttribute('data-reset-perm'),
+    'screen_recording',
+    'relaunchResetBtn must share selective reset target with tccResetBtn',
+  );
+  click(revRelaunchResetBtn);
+  await settle();
+  assert.ok(
+    bRev.tauriCalls.some((c) => c.cmd === 'reset_permission' && c.args?.kind === 'screen_recording'),
+    'Clicking relaunchResetBtn must invoke reset_permission with selective kind=screen_recording (not all)',
+  );
 });

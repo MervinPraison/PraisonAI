@@ -2591,6 +2591,34 @@ class ComputerRoutesTests(unittest.TestCase):
         # Stop session to switch drivers cleanly
         self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 
+        # 1b) Screen Recording revoked_but_cached blocks task start with screen_recording_denied BEFORE calling VLM
+        drv_sr_revoked = _HardeningDriver(
+            perms={"screen_recording": "revoked_but_cached", "accessibility": "granted", "microphone": "granted"}
+        )
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv_sr_revoked),
+            mock.patch.object(computer_mod, "_build_vlm_planner") as no_planner_sr,
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_sr, raw_sr, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "inspect screen", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_sr, 200)
+        sr_evts = self._parse_sse(raw_sr)
+        self.assertEqual(sr_evts[0][0], "error")
+        self.assertEqual(sr_evts[0][1].get("code"), "screen_recording_denied")
+        self.assertIn("Screen Recording", sr_evts[0][1].get("error", ""))
+        no_planner_sr.assert_not_called()
+
+        self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
         # 2) capture_frame raising an exception -> fail-loud SSE error, planner NOT called blind
         drv_cap_fail = _HardeningDriver(fail_capture=True)
         vlm_calls = [0]
@@ -4145,6 +4173,7 @@ class ComputerRoutesTests(unittest.TestCase):
             # 4) Duplicate bundles (>=1, since Rust excludes running bundle) on ad-hoc build triggers stale_tcc_likely even without prior cdhash
             mgr = computer_mod.get_manager(server.DATA_DIR)
             mgr._last_granted_cdhash = None
+            mgr._last_granted_cdhashes.clear()
             state["signing"] = {
                 "is_adhoc": True,
                 "cdhash": "cdhash-fresh",
@@ -4155,6 +4184,7 @@ class ComputerRoutesTests(unittest.TestCase):
 
             # 5) Guide-mode single-permission grant (screen_recording only) persists last_granted_cdhash
             mgr._last_granted_cdhash = None
+            mgr._last_granted_cdhashes.clear()
             state["screen_recording"] = "granted"
             state["accessibility"] = "denied"
             state["needs_restart"] = False
@@ -4179,6 +4209,110 @@ class ComputerRoutesTests(unittest.TestCase):
             _, perm6, _ = self._call_json("GET", "/computer/permissions", headers=self._auth_headers())
             self.assertEqual(perm6["signing"]["last_granted_cdhash"], "cdhash-guide-1")
             self.assertTrue(perm6["signing"]["stale_tcc_likely"])
+
+    def test_partial_grant_after_rebuild_preserves_stale_tcc_likely_across_polls(self):
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "partial-grant.sock")
+        state = {
+            "screen_recording": "granted",
+            "accessibility": "granted",
+            "microphone": "granted",
+            "needs_restart": False,
+            "platform": "macos",
+            "signing": {
+                "is_adhoc": True,
+                "cdhash": "cdhash-1",
+                "duplicate_bundles": [],
+            },
+        }
+
+        class _LiveBridge:
+            def get_permissions(self):
+                return dict(state)
+
+            def close(self):
+                pass
+
+        with mock.patch.object(computer_mod, "_create_bridge_driver", return_value=_LiveBridge()):
+            # Build 1: both screen_recording and accessibility are granted
+            st1, perm1, _ = self._call_json("GET", "/computer/permissions", headers=self._auth_headers())
+            self.assertEqual(st1, 200)
+            self.assertEqual(perm1["signing"]["last_granted_cdhash"], "cdhash-1")
+            self.assertFalse(perm1["signing"]["stale_tcc_likely"])
+
+            # Build 2 (ad-hoc, no duplicates): accessibility remains granted while screen_recording is denied
+            state["screen_recording"] = "denied"
+            state["accessibility"] = "granted"
+            state["signing"] = {
+                "is_adhoc": True,
+                "cdhash": "cdhash-2",
+                "duplicate_bundles": [],
+            }
+
+            # First poll must detect signature drift despite partial grant
+            st2, perm2, _ = self._call_json("GET", "/computer/permissions", headers=self._auth_headers())
+            self.assertEqual(st2, 200)
+            self.assertTrue(perm2["signing"]["stale_tcc_likely"])
+            self.assertEqual(perm2["signing"]["last_granted_cdhash"], "cdhash-1")
+
+            # Second poll must STILL detect signature drift (baseline not wiped by first check)
+            st3, perm3, _ = self._call_json("GET", "/computer/permissions", headers=self._auth_headers())
+            self.assertEqual(st3, 200)
+            self.assertTrue(perm3["signing"]["stale_tcc_likely"])
+            self.assertEqual(perm3["signing"]["last_granted_cdhash"], "cdhash-1")
+
+            # Reloading config from disk also preserves per-permission drift detection
+            reloaded = computer_mod.ComputerManager(server.DATA_DIR)
+            reloaded_signing = reloaded._enrich_signing_diagnostics(
+                state["signing"],
+                screen_recording="denied",
+                accessibility="granted",
+            )
+            self.assertIsNotNone(reloaded_signing)
+            self.assertTrue(reloaded_signing["stale_tcc_likely"])
+            self.assertEqual(reloaded_signing["last_granted_cdhash"], "cdhash-1")
+
+            # Once screen_recording is re-granted on Build 2, drift clears and baseline advances
+            state["screen_recording"] = "granted"
+            st4, perm4, _ = self._call_json("GET", "/computer/permissions", headers=self._auth_headers())
+            self.assertEqual(st4, 200)
+            self.assertFalse(perm4["signing"]["stale_tcc_likely"])
+            self.assertEqual(perm4["signing"]["last_granted_cdhash"], "cdhash-2")
+
+    def test_stdlib_run_journal_write_meta_is_atomic(self):
+        journal = computer_mod._StdlibRunJournal(
+            "run-atomic-meta",
+            root_dir=self.tmp_dir / "runs",
+            metadata={"goal": "initial"},
+        )
+        errors: list[Exception] = []
+        stop = threading.Event()
+
+        def _reader() -> None:
+            while not stop.is_set():
+                try:
+                    raw = journal.run_meta_path.read_text(encoding="utf-8")
+                    data = json.loads(raw)
+                    if not isinstance(data, dict) or data.get("run_id") != "run-atomic-meta":
+                        errors.append(ValueError(f"Unexpected payload: {data!r}"))
+                        return
+                except Exception as exc:
+                    errors.append(exc)
+                    return
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            for i in range(60):
+                journal.update_metadata({"goal": f"step-{i}"})
+        finally:
+            stop.set()
+            t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        leftover_tmps = list(journal.run_dir.glob("*.tmp"))
+        self.assertEqual(leftover_tmps, [])
+        final_meta = json.loads(journal.run_meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(final_meta["metadata"]["goal"], "step-59")
 
     def test_permissions_request_and_reset_routes_bridge_validation_and_macos_fallback(self):
         # 1) Validation: invalid kinds rejected with 400
@@ -4350,6 +4484,126 @@ class ComputerRoutesTests(unittest.TestCase):
             self.assertEqual(body_q["screen_recording"], "granted")
             self.assertTrue(created_timeouts and created_timeouts[-1] == 2.5)
             self.assertTrue(seen_timeouts and seen_timeouts[-1] == 2.5)
+
+        # 5) Bridge returns opened_settings=False AND fallback _open_os_permission_pane returns (False, err/None):
+        #    route must return ok=False and an explicit error
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", side_effect=_fake_create_driver),
+            mock.patch.object(
+                computer_mod, "_open_os_permission_pane", return_value=(False, None)
+            ) as open_fail_none,
+        ):
+            st_nf, body_nf, _ = self._call_json(
+                "POST",
+                "/computer/permissions/request",
+                {"kind": "screen_recording"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_nf, 200)
+            self.assertFalse(body_nf["ok"])
+            self.assertFalse(body_nf["opened"])
+            self.assertFalse(body_nf["opened_settings"])
+            self.assertEqual(body_nf["error"], "Unable to open OS privacy settings.")
+            open_fail_none.assert_called_once_with("screen_recording")
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", side_effect=_fake_create_driver),
+            mock.patch.object(
+                computer_mod, "_open_os_permission_pane", return_value=(False, "open exited 1")
+            ),
+        ):
+            st_ne, body_ne, _ = self._call_json(
+                "POST",
+                "/computer/permissions/request",
+                {"kind": "accessibility"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_ne, 200)
+            self.assertFalse(body_ne["ok"])
+            self.assertEqual(body_ne["error"], "open exited 1")
+
+        # 6) Connected bridge RPC failure/timeout on reset_permission MUST NOT fall back to local tccutil reset
+        class _TimeoutResetBridge:
+            def call_rpc(self, method, params, timeout_s=None):
+                raise TimeoutError("bridge timed out waiting for tccutil reply")
+
+            def close(self):
+                pass
+
+        with (
+            mock.patch.object(platform, "system", return_value="Darwin"),
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=_TimeoutResetBridge()),
+            mock.patch.object(computer_mod.subprocess, "run") as no_tcc_run,
+        ):
+            st_to, body_to, _ = self._call_json(
+                "POST",
+                "/computer/permissions/reset",
+                {"kind": "screen_recording"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_to, 502)
+            self.assertFalse(body_to["ok"])
+            self.assertEqual(body_to["kind"], "screen_recording")
+            self.assertIn("timed out", body_to.get("error", "").lower())
+            no_tcc_run.assert_not_called()
+
+        # 7) When _create_bridge_driver fails to connect (bridge unavailable), local tccutil fallback still works
+        with (
+            mock.patch.object(platform, "system", return_value="Darwin"),
+            mock.patch.object(
+                computer_mod, "_create_bridge_driver", side_effect=OSError("socket refused")
+            ),
+            mock.patch.object(computer_mod.subprocess, "run", return_value=fake_proc) as connect_fb_run,
+            mock.patch.object(computer_mod, "_open_os_permission_pane", return_value=(True, None)),
+        ):
+            st_cfb, body_cfb, _ = self._call_json(
+                "POST",
+                "/computer/permissions/reset",
+                {"kind": "accessibility"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_cfb, 200)
+            self.assertTrue(body_cfb["ok"])
+            self.assertTrue(body_cfb["fallback"])
+            connect_fb_run.assert_called_once()
+
+    def test_signing_config_dirty_retries_save_after_oserror(self):
+        mgr = computer_mod.ComputerManager(self.tmp_dir / "dirty-signing")
+        orig_save = mgr._save_config
+        calls = {"count": 0}
+
+        def _flaky_save():
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("disk temporarily full")
+            return orig_save()
+
+        raw_signing = {"is_adhoc": True, "cdhash": "cdhash-retry-1", "duplicate_bundles": []}
+        with mock.patch.object(mgr, "_save_config", side_effect=_flaky_save):
+            # First call: cdhash changes -> _save_config raises OSError -> dirty stays True
+            s1 = mgr._enrich_signing_diagnostics(
+                raw_signing, screen_recording="granted", accessibility="granted"
+            )
+            self.assertEqual(s1["last_granted_cdhash"], "cdhash-retry-1")
+            self.assertEqual(calls["count"], 1)
+            self.assertTrue(mgr._signing_config_dirty)
+            self.assertFalse(mgr._config_path.exists())
+
+            # Second call with SAME cdhash: dirty flag triggers retry -> succeeds and clears dirty
+            s2 = mgr._enrich_signing_diagnostics(
+                raw_signing, screen_recording="granted", accessibility="granted"
+            )
+            self.assertEqual(s2["last_granted_cdhash"], "cdhash-retry-1")
+            self.assertEqual(calls["count"], 2)
+            self.assertFalse(mgr._signing_config_dirty)
+            persisted = json.loads(mgr._config_path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted.get("last_granted_cdhash"), "cdhash-retry-1")
+
+            # Third call with SAME cdhash: no redundant disk write once clean
+            mgr._enrich_signing_diagnostics(
+                raw_signing, screen_recording="granted", accessibility="granted"
+            )
+            self.assertEqual(calls["count"], 2)
 
 
 if __name__ == "__main__":

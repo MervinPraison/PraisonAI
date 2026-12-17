@@ -130,6 +130,8 @@ impl LogicalRect {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorRect {
     pub display_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_name: Option<String>,
     pub index: usize,
     pub bounds: LogicalRect,
     pub work_area: LogicalRect,
@@ -252,6 +254,7 @@ pub struct OverlayState {
     pub primary_work_area: Mutex<Option<LogicalRect>>,
     pub primary_bounds: Mutex<Option<LogicalRect>>,
     pub primary_scale_factor: Mutex<f64>,
+    pub primary_notch_inset: Mutex<f64>,
     active_confirm: Mutex<Option<ActiveConfirm>>,
     pub capture_excluded: AtomicBool,
     pub hud_state: Mutex<HudTrustState>,
@@ -271,6 +274,7 @@ impl Default for OverlayState {
             primary_work_area: Mutex::new(None),
             primary_bounds: Mutex::new(None),
             primary_scale_factor: Mutex::new(1.0),
+            primary_notch_inset: Mutex::new(0.0),
             active_confirm: Mutex::new(None),
             capture_excluded: AtomicBool::new(false),
             hud_state: Mutex::new(HudTrustState::default()),
@@ -880,6 +884,88 @@ pub fn effective_extra_notch_inset(
     (raw - already_excluded).max(0.0)
 }
 
+/// Choose a parked logical `(x, y)` position for `current_hud` inside `work_area`
+/// (respecting `notch_inset_pt` on the top row) when ANY point in `targets` falls
+/// within `margin_px` (default `48.0`) of `current_hud` (`Visibility.park`).
+///
+/// Returns `None` when `targets` contains no finite points or none occlude `current_hud`.
+/// Otherwise selects the first candidate position whose padded rect avoids **all** targets
+/// (or, on tiny displays where every candidate overlaps at least one target, the candidate
+/// maximizing the minimum distance to `targets`).
+pub fn choose_hud_parking_position(
+    work_area: LogicalRect,
+    notch_inset_pt: f64,
+    current_hud: LogicalRect,
+    targets: &[(f64, f64)],
+    margin_px: f64,
+) -> Option<(f64, f64)> {
+    let finite_targets: Vec<(f64, f64)> = targets
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if finite_targets.is_empty() {
+        return None;
+    }
+
+    let margin = if margin_px.is_finite() {
+        margin_px.max(0.0)
+    } else {
+        HUD_PARK_MARGIN_PX
+    };
+    if !finite_targets
+        .iter()
+        .any(|&(tx, ty)| current_hud.contains_with_margin(tx, ty, margin))
+    {
+        return None;
+    }
+
+    let notch = if notch_inset_pt.is_finite() {
+        notch_inset_pt.max(0.0)
+    } else {
+        0.0
+    };
+    let edge = HUD_TOP_MARGIN;
+    let min_x = work_area.x + edge;
+    let max_x = (work_area.x + work_area.width - current_hud.width - edge).max(min_x);
+    let max_y = (work_area.y + work_area.height - current_hud.height - edge).max(work_area.y);
+    let min_y = (work_area.y + notch + edge).clamp(work_area.y, max_y);
+    let center_x =
+        (work_area.x + (work_area.width - current_hud.width) / 2.0).clamp(min_x, max_x);
+
+    let candidates = [
+        (center_x, max_y), // bottom-center
+        (center_x, min_y), // top-center
+        (max_x, max_y),    // bottom-right
+        (min_x, max_y),    // bottom-left
+        (max_x, min_y),    // top-right
+        (min_x, min_y),    // top-left
+    ];
+
+    for (cx, cy) in candidates {
+        let candidate_rect = LogicalRect::new(cx, cy, current_hud.width, current_hud.height);
+        if finite_targets
+            .iter()
+            .all(|&(tx, ty)| !candidate_rect.contains_with_margin(tx, ty, margin))
+        {
+            return Some((cx, cy));
+        }
+    }
+
+    // Tiny display fallback: choose the candidate maximizing the minimum distance to all targets.
+    candidates.into_iter().max_by(|(ax, ay), (bx, by)| {
+        let min_dist_sq = |cx: f64, cy: f64| {
+            let mid_x = cx + current_hud.width / 2.0;
+            let mid_y = cy + current_hud.height / 2.0;
+            finite_targets
+                .iter()
+                .map(|&(tx, ty)| (mid_x - tx).powi(2) + (mid_y - ty).powi(2))
+                .fold(f64::INFINITY, f64::min)
+        };
+        min_dist_sq(*ax, *ay).total_cmp(&min_dist_sq(*bx, *by))
+    })
+}
+
 /// Park the HUD away from a synthetic target coordinate `(target_x, target_y)` if the
 /// target falls within `margin_px` (default `48.0`) of `hud_rect` (`Visibility.park`).
 ///
@@ -892,48 +978,7 @@ pub fn park_hud_if_occluding(
     work_area: LogicalRect,
     margin_px: f64,
 ) -> Option<(f64, f64)> {
-    let margin = if margin_px.is_finite() {
-        margin_px.max(0.0)
-    } else {
-        HUD_PARK_MARGIN_PX
-    };
-    if !hud_rect.contains_with_margin(target_x, target_y, margin) {
-        return None;
-    }
-
-    let edge = HUD_TOP_MARGIN;
-    let min_x = work_area.x + edge;
-    let max_x = (work_area.x + work_area.width - hud_rect.width - edge).max(min_x);
-    let min_y = work_area.y + edge;
-    let max_y = (work_area.y + work_area.height - hud_rect.height - edge).max(min_y);
-    let center_x = (work_area.x + (work_area.width - hud_rect.width) / 2.0).clamp(min_x, max_x);
-
-    let candidates = [
-        (center_x, max_y), // bottom-center
-        (center_x, min_y), // top-center
-        (max_x, max_y),    // bottom-right
-        (min_x, max_y),    // bottom-left
-        (max_x, min_y),    // top-right
-        (min_x, min_y),    // top-left
-    ];
-
-    for (cx, cy) in candidates {
-        let candidate_rect = LogicalRect::new(cx, cy, hud_rect.width, hud_rect.height);
-        if !candidate_rect.contains_with_margin(target_x, target_y, margin) {
-            return Some((cx, cy));
-        }
-    }
-
-    // Tiny display fallback: choose the candidate maximizing distance from target.
-    candidates
-        .into_iter()
-        .max_by(|(ax, ay), (bx, by)| {
-            let da = (ax + hud_rect.width / 2.0 - target_x).powi(2)
-                + (ay + hud_rect.height / 2.0 - target_y).powi(2);
-            let db = (bx + hud_rect.width / 2.0 - target_x).powi(2)
-                + (by + hud_rect.height / 2.0 - target_y).powi(2);
-            da.total_cmp(&db)
-        })
+    choose_hud_parking_position(work_area, 0.0, hud_rect, &[(target_x, target_y)], margin_px)
 }
 
 /// Convert physical-pixel coordinates (e.g. from Windows DXGI `DisplayInfo`) into logical
@@ -961,6 +1006,7 @@ pub fn resolve_confirm_pill_position(
 ) -> ResolvedConfirmPosition {
     let fallback_monitor = MonitorRect {
         display_id: "display-0".into(),
+        native_name: None,
         index: 0,
         bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
         work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
@@ -985,17 +1031,20 @@ pub fn resolve_confirm_pill_position(
         if raw_id.eq_ignore_ascii_case("primary") || raw_id.eq_ignore_ascii_case("display-main") {
             safe_primary
         } else {
-            // Pass 1: exact / case-insensitive `display_id` or stripped `"display-"` CG ID
-            // across ALL monitors so small CG IDs (e.g. `1`, `2`) never collide with 0-based
-            // monitor indices on an earlier monitor.
+            // Pass 1: exact / case-insensitive `display_id`, preserved `native_name`, or
+            // stripped `"display-"` CG ID across ALL monitors so small CG IDs (e.g. `1`, `2`)
+            // never collide with 0-based monitor indices on an earlier monitor.
             monitors
                 .iter()
                 .position(|m| {
                     m.display_id == raw_id
                         || m.display_id.eq_ignore_ascii_case(raw_id)
+                        || m.native_name.as_deref().is_some_and(|name| {
+                            name == raw_id || name.eq_ignore_ascii_case(raw_id)
+                        })
                         || m.display_id
+                            .to_ascii_lowercase()
                             .strip_prefix("display-")
-                            .or_else(|| m.display_id.strip_prefix("DISPLAY-"))
                             .is_some_and(|num| num.eq_ignore_ascii_case(raw_id))
                 })
                 // Pass 2: only fall back to 0-based `m.index` aliases if Pass 1 found nothing.
@@ -1095,6 +1144,15 @@ pub fn canonicalize_macos_monitor_ids(
 
         if let Some(idx) = matched_idx {
             assigned[idx] = true;
+            if monitors[idx].native_name.is_none()
+                && !monitors[idx].display_id.trim().is_empty()
+                && !monitors[idx]
+                    .display_id
+                    .to_ascii_lowercase()
+                    .starts_with("display-")
+            {
+                monitors[idx].native_name = Some(monitors[idx].display_id.clone());
+            }
             monitors[idx].display_id = disp.id.clone();
         }
     }
@@ -1116,6 +1174,7 @@ fn collect_monitors_with_raw<R: Runtime>(
             (
                 vec![MonitorRect {
                     display_id: "display-0".into(),
+                    native_name: None,
                     index: 0,
                     bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
                     work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
@@ -1168,14 +1227,18 @@ fn monitor_to_rect(mon: &tauri::Monitor, idx: usize, is_primary: bool) -> Monito
     let size = mon.size();
     let wa = mon.work_area();
 
-    let display_id = mon
+    let native_name = mon
         .name()
         .cloned()
-        .filter(|n| !n.trim().is_empty())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    let display_id = native_name
+        .clone()
         .unwrap_or_else(|| format!("display-{idx}"));
 
     MonitorRect {
         display_id,
+        native_name,
         index: idx,
         bounds: LogicalRect::new(
             f64::from(pos.x) / scale,
@@ -1394,7 +1457,7 @@ pub fn open_overlay<R: Runtime>(
                 let _ = existing_canvas.set_content_protected(true);
                 apply_native_panel_config(&existing_canvas, state, false, false);
                 apply_canvas_geometry(&existing_canvas, mon_rect, available.get(idx));
-                show_overlay_without_activating(&existing_canvas);
+                show_overlay_without_activating(&existing_canvas)?;
             } else {
                 let canvas_url =
                     canvas_url_for_display_id_and_trust_state(&mon_rect.display_id, &current_trust);
@@ -1429,7 +1492,7 @@ pub fn open_overlay<R: Runtime>(
                 // positioning and revealing via orderFrontRegardless.
                 apply_native_panel_config(&canvas, state, false, false);
                 apply_canvas_geometry(&canvas, mon_rect, available.get(idx));
-                show_overlay_without_activating(&canvas);
+                show_overlay_without_activating(&canvas)?;
             }
             let _ = app.emit_to(
                 &label,
@@ -1467,6 +1530,7 @@ pub fn open_overlay<R: Runtime>(
 
     let primary_mon = monitors.get(primary_idx).cloned().unwrap_or(MonitorRect {
         display_id: "display-0".into(),
+        native_name: None,
         index: 0,
         bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
         work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
@@ -1492,6 +1556,10 @@ pub fn open_overlay<R: Runtime>(
         primary_mon.work_area,
         raw_notch_inset,
     );
+    *state
+        .primary_notch_inset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = extra_notch_inset;
     let hud_rect =
         hud_position_for_work_area(primary_mon.work_area, extra_notch_inset, HUD_WIDTH, HUD_HEIGHT);
     *state.hud_rect.lock().unwrap_or_else(|e| e.into_inner()) = Some(hud_rect);
@@ -1501,7 +1569,7 @@ pub fn open_overlay<R: Runtime>(
         apply_native_panel_config(&existing_hud, state, false, true);
         let _ = existing_hud.set_size(LogicalSize::new(hud_rect.width, hud_rect.height));
         let _ = existing_hud.set_position(LogicalPosition::new(hud_rect.x, hud_rect.y));
-        show_overlay_without_activating(&existing_hud);
+        show_overlay_without_activating(&existing_hud)?;
     } else {
         let hud = WebviewWindowBuilder::new(
             app,
@@ -1529,29 +1597,38 @@ pub fn open_overlay<R: Runtime>(
         apply_native_panel_config(&hud, state, false, true);
         let _ = hud.set_size(LogicalSize::new(hud_rect.width, hud_rect.height));
         let _ = hud.set_position(LogicalPosition::new(hud_rect.x, hud_rect.y));
-        show_overlay_without_activating(&hud);
+        show_overlay_without_activating(&hud)?;
     }
 
     state.set_active(true);
     Ok(status(app, state))
 }
 
-/// Park `computer-hud` away if a synthetic target `(target_x, target_y)` in logical desktop
-/// coordinates falls within `HUD_PARK_MARGIN_PX` (48px) of the HUD (`Visibility.park`).
-pub fn park_hud_for_target<R: Runtime>(
+/// Park `computer-hud` away if ANY synthetic target coordinate in `targets` (logical desktop
+/// coordinates) falls within `HUD_PARK_MARGIN_PX` (48px) of the HUD (`Visibility.park`),
+/// choosing a safe position that avoids ALL provided targets simultaneously.
+pub fn park_hud_for_targets<R: Runtime>(
     app: &AppHandle<R>,
     state: &OverlayState,
-    target_x: f64,
-    target_y: f64,
+    targets: &[(f64, f64)],
 ) -> Option<(f64, f64)> {
     let hud_rect = (*state.hud_rect.lock().unwrap_or_else(|e| e.into_inner()))?;
     let work_area = (*state
         .primary_work_area
         .lock()
         .unwrap_or_else(|e| e.into_inner()))?;
+    let notch_inset = *state
+        .primary_notch_inset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
-    let (park_x, park_y) =
-        park_hud_if_occluding(hud_rect, target_x, target_y, work_area, HUD_PARK_MARGIN_PX)?;
+    let (park_x, park_y) = choose_hud_parking_position(
+        work_area,
+        notch_inset,
+        hud_rect,
+        targets,
+        HUD_PARK_MARGIN_PX,
+    )?;
 
     if let Some(hud) = app.get_webview_window(HUD_LABEL) {
         let _ = hud.set_position(LogicalPosition::new(park_x, park_y));
@@ -1563,6 +1640,17 @@ pub fn park_hud_for_target<R: Runtime>(
         hud_rect.height,
     ));
     Some((park_x, park_y))
+}
+
+/// Park `computer-hud` away if a synthetic target `(target_x, target_y)` in logical desktop
+/// coordinates falls within `HUD_PARK_MARGIN_PX` (48px) of the HUD (`Visibility.park`).
+pub fn park_hud_for_target<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+    target_x: f64,
+    target_y: f64,
+) -> Option<(f64, f64)> {
+    park_hud_for_targets(app, state, &[(target_x, target_y)])
 }
 
 /// Extract a `NORM1000` `(x, y)` coordinate pair from an annotation/cursor JSON payload, if any.
@@ -1750,7 +1838,10 @@ pub fn show_confirm_pill<R: Runtime>(
         apply_native_panel_config(&existing, state, true, true);
         let _ = existing.set_size(LogicalSize::new(CONFIRM_WIDTH, CONFIRM_HEIGHT));
         let _ = existing.set_position(LogicalPosition::new(resolved.x, resolved.y));
-        show_overlay_without_activating(&existing);
+        if let Err(e) = show_overlay_without_activating(&existing) {
+            let _ = state.cancel_confirm_waiter_if_matches(&expected_action_id, "reveal_failed");
+            return Err(e);
+        }
     } else {
         let confirm = match WebviewWindowBuilder::new(
             app,
@@ -1784,7 +1875,10 @@ pub fn show_confirm_pill<R: Runtime>(
         apply_native_panel_config(&confirm, state, true, true);
         let _ = confirm.set_size(LogicalSize::new(CONFIRM_WIDTH, CONFIRM_HEIGHT));
         let _ = confirm.set_position(LogicalPosition::new(resolved.x, resolved.y));
-        show_overlay_without_activating(&confirm);
+        if let Err(e) = show_overlay_without_activating(&confirm) {
+            let _ = state.cancel_confirm_waiter_if_matches(&expected_action_id, "reveal_failed");
+            return Err(e);
+        }
     }
 
     // Start ConfirmPill-scoped passive Escape monitor (active ONLY while confirm_pill_active).
@@ -1972,6 +2066,10 @@ fn close_overlay_with_final_state<R: Runtime>(
         .primary_bounds
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .primary_notch_inset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = 0.0;
 
     state.set_confirm_pill_active(false);
     state.set_active(false);
@@ -2025,6 +2123,7 @@ mod tests {
         vec![
             MonitorRect {
                 display_id: "Built-in Retina Display".into(),
+                native_name: Some("Built-in Retina Display".into()),
                 index: 0,
                 bounds: LogicalRect::new(0.0, 0.0, 1512.0, 982.0),
                 work_area: LogicalRect::new(0.0, 38.0, 1512.0, 900.0),
@@ -2033,6 +2132,7 @@ mod tests {
             },
             MonitorRect {
                 display_id: "Studio Display".into(),
+                native_name: Some("Studio Display".into()),
                 index: 1,
                 bounds: LogicalRect::new(1512.0, 0.0, 2560.0, 1440.0),
                 work_area: LogicalRect::new(1512.0, 25.0, 2560.0, 1375.0),
@@ -2109,6 +2209,78 @@ mod tests {
             HUD_PARK_MARGIN_PX
         ));
         assert!(parked.1 > hud.y + 400.0);
+    }
+
+    #[test]
+    fn choose_hud_parking_position_for_drag_avoids_both_start_and_end_targets() {
+        let wa = LogicalRect::new(0.0, 38.0, 1512.0, 900.0);
+        let hud = hud_position_for_work_area(wa, 0.0, HUD_WIDTH, HUD_HEIGHT);
+
+        let top_center = (wa.x + wa.width / 2.0, hud.y + hud.height / 2.0);
+        let bottom_center = (
+            wa.x + wa.width / 2.0,
+            wa.y + wa.height - HUD_TOP_MARGIN - HUD_HEIGHT / 2.0,
+        );
+
+        // Drag from top-center (under HUD) to bottom-center MUST NOT park at bottom-center;
+        // it must move to a safe corner avoiding BOTH start and end points.
+        let parked = choose_hud_parking_position(
+            wa,
+            0.0,
+            hud,
+            &[top_center, bottom_center],
+            HUD_PARK_MARGIN_PX,
+        )
+        .expect("HUD must park away from top-center to bottom-center drag");
+
+        let parked_rect = LogicalRect::new(parked.0, parked.1, hud.width, hud.height);
+        assert!(
+            !parked_rect.contains_with_margin(top_center.0, top_center.1, HUD_PARK_MARGIN_PX),
+            "parked HUD {parked_rect:?} must avoid drag start {top_center:?}"
+        );
+        assert!(
+            !parked_rect.contains_with_margin(
+                bottom_center.0,
+                bottom_center.1,
+                HUD_PARK_MARGIN_PX
+            ),
+            "parked HUD {parked_rect:?} must avoid drag destination {bottom_center:?}"
+        );
+        // Must have moved off center into a safe corner inside work_area.
+        assert!((parked.0 - hud.x).abs() > 100.0);
+        assert!(parked.0 >= wa.x + HUD_TOP_MARGIN);
+        assert!(parked.0 + hud.width <= wa.x + wa.width - HUD_TOP_MARGIN + 1e-6);
+
+        // Drag where neither endpoint hits HUD -> returns None (no move).
+        assert_eq!(
+            choose_hud_parking_position(
+                wa,
+                0.0,
+                hud,
+                &[(200.0, 400.0), (1200.0, 500.0)],
+                HUD_PARK_MARGIN_PX,
+            ),
+            None
+        );
+
+        // Fullscreen notch inset is respected when parking from bottom-center back to top row.
+        let full_wa = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let bottom_hud = LogicalRect::new(
+            (1512.0 - HUD_WIDTH) / 2.0,
+            982.0 - HUD_HEIGHT - HUD_TOP_MARGIN,
+            HUD_WIDTH,
+            HUD_HEIGHT,
+        );
+        let bottom_target = (756.0, bottom_hud.y + HUD_HEIGHT / 2.0);
+        let reparked = choose_hud_parking_position(
+            full_wa,
+            32.0,
+            bottom_hud,
+            &[bottom_target],
+            HUD_PARK_MARGIN_PX,
+        )
+        .expect("HUD should park to top-center below notch");
+        assert!((reparked.1 - (32.0 + HUD_TOP_MARGIN)).abs() < 1e-6);
     }
 
     #[test]
@@ -2558,6 +2730,7 @@ mod tests {
         let mut monitors = vec![
             MonitorRect {
                 display_id: "VG2233".into(),
+                native_name: Some("VG2233".into()),
                 index: 0,
                 bounds: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
                 work_area: LogicalRect::new(0.0, 25.0, 1920.0, 1015.0),
@@ -2565,7 +2738,8 @@ mod tests {
                 is_primary: true,
             },
             MonitorRect {
-                display_id: "S34CG50".into(),
+                display_id: "Studio Display".into(),
+                native_name: Some("Studio Display".into()),
                 index: 1,
                 bounds: LogicalRect::new(1920.0, 0.0, 3440.0, 1440.0),
                 work_area: LogicalRect::new(1920.0, 25.0, 3440.0, 1375.0),
@@ -2574,6 +2748,7 @@ mod tests {
             },
             MonitorRect {
                 display_id: "DeskPad".into(),
+                native_name: None,
                 index: 2,
                 bounds: LogicalRect::new(5360.0, 0.0, 1920.0, 1080.0),
                 work_area: LogicalRect::new(5360.0, 25.0, 1920.0, 1015.0),
@@ -2655,12 +2830,28 @@ mod tests {
         assert!((resolved.x - (5360.0 + 960.0 - CONFIRM_WIDTH / 2.0)).abs() < 1e-6);
 
         // Bare numeric CG ID ("459012") also matches Display 2.
-        let mut payload2 = payload;
+        let mut payload2 = payload.clone();
         payload2.display_id = Some("459012".into());
         let resolved2 = resolve_confirm_pill_position(&payload2, &monitors, 0);
         assert_eq!(resolved2.monitor_index, 1);
         assert_eq!(resolved2.display_id, "display-459012");
         assert_eq!(resolved2.off_primary_display, Some(2));
+
+        // Preserved Tauri native monitor names ("Studio Display" and backfilled "DeskPad")
+        // STILL match in Pass 1 even after canonicalize_macos_monitor_ids replaced `display_id`.
+        let mut payload_native = payload.clone();
+        payload_native.display_id = Some("Studio Display".into());
+        let resolved_native = resolve_confirm_pill_position(&payload_native, &monitors, 0);
+        assert_eq!(resolved_native.monitor_index, 1);
+        assert_eq!(resolved_native.display_id, "display-459012");
+        assert_eq!(resolved_native.off_primary_display, Some(2));
+
+        let mut payload_backfilled = payload;
+        payload_backfilled.display_id = Some("deskpad".into());
+        let resolved_backfilled = resolve_confirm_pill_position(&payload_backfilled, &monitors, 0);
+        assert_eq!(resolved_backfilled.monitor_index, 2);
+        assert_eq!(resolved_backfilled.display_id, "display-778899");
+        assert_eq!(resolved_backfilled.off_primary_display, Some(3));
     }
 
     #[test]
@@ -2668,6 +2859,7 @@ mod tests {
         let monitors = vec![
             MonitorRect {
                 display_id: "display-2".into(),
+                native_name: None,
                 index: 0,
                 bounds: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
                 work_area: LogicalRect::new(0.0, 25.0, 1920.0, 1015.0),
@@ -2676,6 +2868,7 @@ mod tests {
             },
             MonitorRect {
                 display_id: "display-3".into(),
+                native_name: None,
                 index: 1,
                 bounds: LogicalRect::new(1920.0, 0.0, 1920.0, 1080.0),
                 work_area: LogicalRect::new(1920.0, 25.0, 1920.0, 1015.0),
@@ -2684,6 +2877,7 @@ mod tests {
             },
             MonitorRect {
                 display_id: "display-1".into(),
+                native_name: None,
                 index: 2,
                 bounds: LogicalRect::new(3840.0, 0.0, 1920.0, 1080.0),
                 work_area: LogicalRect::new(3840.0, 25.0, 1920.0, 1015.0),

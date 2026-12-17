@@ -1119,11 +1119,39 @@ class _StdlibRunJournal:
 
     def _write_meta(self) -> None:
         raw = json.dumps(scrub_recursive(self._meta), indent=2, sort_keys=True).encode("utf-8")
-        fd = os.open(str(self.run_meta_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp_path = self.run_dir / (
+            f".run.json.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp_path), flags, 0o600)
         try:
-            os.write(fd, raw)
-        finally:
-            os.close(fd)
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(raw)
+                fh.flush()
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            os.replace(tmp_path, self.run_meta_path)
+        except BaseException:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
 
     def record_event(self, kind: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         self._seq += 1
@@ -3303,6 +3331,8 @@ class ComputerManager:
         self._session_mgr.add_pause_hook(self._on_session_pause)
         self._initial_macos_sr_granted: Optional[bool] = None
         self._last_granted_cdhash: Optional[str] = None
+        self._last_granted_cdhashes: Dict[str, str] = {}
+        self._signing_config_dirty: bool = False
         self._load_config()
         self._session_mgr.mode = self._session["mode"]
         self._session["state"] = self._session_mgr.state
@@ -3488,6 +3518,12 @@ class ComputerManager:
         last_cdhash = data.get("last_granted_cdhash")
         if isinstance(last_cdhash, str) and last_cdhash.strip():
             self._last_granted_cdhash = last_cdhash.strip()
+        raw_cdhashes = data.get("last_granted_cdhashes")
+        if isinstance(raw_cdhashes, dict):
+            for perm in ("screen_recording", "accessibility"):
+                val = raw_cdhashes.get(perm)
+                if isinstance(val, str) and val.strip():
+                    self._last_granted_cdhashes[perm] = val.strip()
 
     def _save_config(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -3497,6 +3533,8 @@ class ComputerManager:
         }
         if self._last_granted_cdhash:
             payload["last_granted_cdhash"] = self._last_granted_cdhash
+        if self._last_granted_cdhashes:
+            payload["last_granted_cdhashes"] = dict(self._last_granted_cdhashes)
         tmp = self._config_path.with_name(
             f".{self._config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
@@ -3531,6 +3569,7 @@ class ComputerManager:
             except OSError:
                 pass
             raise
+        self._signing_config_dirty = False
 
     def _enrich_signing_diagnostics(
         self,
@@ -3555,18 +3594,63 @@ class ComputerManager:
         if isinstance(raw_dups, list):
             signing["duplicate_bundles"] = duplicate_bundles
 
-        with self._lock:
-            if cdhash and (screen_recording == "granted" or accessibility == "granted"):
-                if self._last_granted_cdhash != cdhash:
-                    self._last_granted_cdhash = cdhash
-                    try:
-                        self._save_config()
-                    except OSError:
-                        pass
-            last_granted = self._last_granted_cdhash
+        perm_states = {
+            "screen_recording": screen_recording,
+            "accessibility": accessibility,
+        }
+        any_granted = any(st == "granted" for st in perm_states.values())
+        both_granted = all(st == "granted" for st in perm_states.values())
+        missing_perm = not both_granted
 
-        missing_perm = (screen_recording != "granted") or (accessibility != "granted")
-        cdhash_changed = bool(last_granted and cdhash and last_granted != cdhash)
+        with self._lock:
+            cdhash_changed = False
+            drifted_baseline: Optional[str] = None
+            for perm, perm_state in perm_states.items():
+                if perm_state != "granted":
+                    baseline = self._last_granted_cdhashes.get(perm) or self._last_granted_cdhash
+                    if baseline and cdhash and baseline != cdhash:
+                        cdhash_changed = True
+                        if drifted_baseline is None:
+                            drifted_baseline = baseline
+
+            prev_display_cdhash: Optional[str] = (
+                drifted_baseline
+                if cdhash_changed
+                else (
+                    self._last_granted_cdhash
+                    or next(iter(self._last_granted_cdhashes.values()), None)
+                )
+            )
+
+            if cdhash:
+                for perm, perm_state in perm_states.items():
+                    if perm_state == "granted" and self._last_granted_cdhashes.get(perm) != cdhash:
+                        self._last_granted_cdhashes[perm] = cdhash
+                        self._signing_config_dirty = True
+                if (
+                    both_granted
+                    or (self._last_granted_cdhash is None and any_granted and not cdhash_changed)
+                ):
+                    if self._last_granted_cdhash != cdhash:
+                        self._last_granted_cdhash = cdhash
+                        self._signing_config_dirty = True
+            if self._signing_config_dirty:
+                try:
+                    self._save_config()
+                    self._signing_config_dirty = False
+                except OSError:
+                    pass
+
+            last_granted = (
+                prev_display_cdhash
+                if cdhash_changed
+                else (
+                    self._last_granted_cdhash
+                    or next(iter(self._last_granted_cdhashes.values()), None)
+                    or prev_display_cdhash
+                )
+            )
+
         has_duplicates = len(duplicate_bundles) > 0
         stale_tcc_likely = bool(is_adhoc and missing_perm and (cdhash_changed or has_duplicates))
 
@@ -3574,12 +3658,16 @@ class ComputerManager:
         signing["stale_tcc_likely"] = stale_tcc_likely
         return signing
 
+    class _BridgePermissionRpcError(RuntimeError):
+        """Raised when a connected desktop bridge RPC fails/times out mid-flight."""
+
     def _call_bridge_permission_rpc(
         self,
         method: str,
         kind: str,
         *,
         timeout_s: float = 15.0,
+        raise_on_rpc_error: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Invoke a permission action RPC on the live desktop bridge if connected."""
         socket_path, computer_token = _get_bridge_env_pair()
@@ -3603,20 +3691,30 @@ class ComputerManager:
             return None
         try:
             rpc_fn = getattr(drv, method, None)
+            call_rpc = getattr(drv, "call_rpc", None)
             if callable(rpc_fn):
                 res = rpc_fn(kind)
-            else:
-                call_rpc = getattr(drv, "call_rpc", None)
-                if not callable(call_rpc):
-                    return None
+            elif callable(call_rpc):
                 try:
                     res = call_rpc(method, {"kind": kind}, timeout_s=float(timeout_s))
                 except TypeError:
                     res = call_rpc(method, {"kind": kind})
+            else:
+                return None
             if isinstance(res, Mapping):
                 return dict(res)
+            if raise_on_rpc_error:
+                raise self._BridgePermissionRpcError(
+                    f"Desktop bridge returned an invalid response for {method}."
+                )
             return None
-        except Exception:
+        except self._BridgePermissionRpcError:
+            raise
+        except Exception as exc:
+            if raise_on_rpc_error:
+                raise self._BridgePermissionRpcError(
+                    scrub_text(f"Desktop bridge {method} RPC failed after connecting: {exc}")
+                ) from exc
             return None
         finally:
             if transient:
@@ -3913,8 +4011,10 @@ class ComputerManager:
             if not opened_val and out.get("ok") is not False:
                 fb_opened, fb_err = _open_os_permission_pane(kind)
                 opened_val = bool(fb_opened)
-                if not opened_val and fb_err and not out.get("error"):
-                    out["error"] = fb_err
+                if not opened_val:
+                    out["ok"] = False
+                    if not out.get("error"):
+                        out["error"] = fb_err or "Unable to open OS privacy settings."
             out["opened"] = opened_val
             out["opened_settings"] = opened_val
             return 200, out
@@ -3952,7 +4052,22 @@ class ComputerManager:
                 ),
             }
 
-        bridge_res = self._call_bridge_permission_rpc("reset_permission", kind, timeout_s=15.0)
+        try:
+            bridge_res = self._call_bridge_permission_rpc(
+                "reset_permission",
+                kind,
+                timeout_s=15.0,
+                raise_on_rpc_error=True,
+            )
+        except self._BridgePermissionRpcError as exc:
+            return 502, {
+                "ok": False,
+                "kind": kind,
+                "error": (
+                    f"{exc} Refusing to run local tccutil reset fallback because the "
+                    "bridge may have already executed the reset."
+                ),
+            }
         if isinstance(bridge_res, Mapping):
             out = dict(bridge_res)
             out.setdefault("ok", True)
@@ -5731,11 +5846,18 @@ class ComputerManager:
                             "code": "accessibility_denied",
                             "error": msg,
                         }
-                    if perms.get("screen_recording") == "denied":
-                        msg = (
-                            "Screen Recording permission is required. "
-                            "Grant Screen Recording in System Settings and relaunch PraisonAI."
-                        )
+                    sr_state = perms.get("screen_recording")
+                    if sr_state in ("denied", "revoked_but_cached"):
+                        if sr_state == "revoked_but_cached":
+                            msg = (
+                                "Screen Recording permission was revoked in System Settings. "
+                                "Re-grant Screen Recording in System Settings and relaunch PraisonAI."
+                            )
+                        else:
+                            msg = (
+                                "Screen Recording permission is required. "
+                                "Grant Screen Recording in System Settings and relaunch PraisonAI."
+                            )
                         emit(
                             "error",
                             {

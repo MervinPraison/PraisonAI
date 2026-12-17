@@ -1596,6 +1596,7 @@
         }
       }
       tccResetBtn.setAttribute('data-reset-perm', resetKind);
+      relaunchResetBtn.setAttribute('data-reset-perm', resetKind);
       tccRecoveryBanner.classList.toggle('is-hidden', !showTccRecovery);
       tccRecoveryBanner.hidden = !showTccRecovery;
       tccRecoveryBanner.classList.toggle('is-warn', emphasizedStale);

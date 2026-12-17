@@ -1474,16 +1474,15 @@ def _local_macos_open_permission_pane(kind: str) -> bool:
     if not url:
         return False
     try:
-        subprocess.Popen(
-            ["open", url],
+        proc = subprocess.run(
+            ["/usr/bin/open", url],
+            timeout=5,
+            check=False,
+            capture_output=True,
             shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
         )
-        return True
-    except OSError:
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -1642,8 +1641,13 @@ def _cmd_computer_permissions(args: Any, c: _client.DesktopEngineClient, as_json
                 for p in (signing.get("duplicate_bundles") or [])
                 if isinstance(p, str) and p.strip()
             ]
-            missing = (sr != "granted") or (ax != "granted")
-            if missing or stale or len(dups) > 0:
+            missing_kinds: List[str] = []
+            if sr != "granted":
+                missing_kinds.append("screen_recording")
+            if ax != "granted":
+                missing_kinds.append("accessibility")
+            tcc_issue = is_adhoc or stale or len(dups) > 0
+            if missing_kinds or stale or len(dups) > 0:
                 reasons: List[str] = []
                 if is_adhoc:
                     reasons.append("ad-hoc signed build")
@@ -1657,7 +1661,22 @@ def _cmd_computer_permissions(args: Any, c: _client.DesktopEngineClient, as_json
                     print(f"signing            {'; '.join(reasons)}")
                 if len(dups) > 0:
                     print(f"duplicate_apps     {', '.join(dups)}")
-                print("fix                praisonai-desktop computer permissions --reset all")
+                if tcc_issue:
+                    reset_target = missing_kinds[0] if len(missing_kinds) == 1 else "all"
+                    print(f"fix                praisonai-desktop computer permissions --reset {reset_target}")
+                elif len(missing_kinds) == 1:
+                    target = missing_kinds[0]
+                    print(
+                        f"fix                praisonai-desktop computer permissions --request {target} "
+                        f"(or --open-settings {target})"
+                    )
+                elif len(missing_kinds) > 1:
+                    first = missing_kinds[0]
+                    rest = ", ".join(f"--request {k}" for k in missing_kinds[1:])
+                    print(
+                        f"fix                praisonai-desktop computer permissions --request {first} "
+                        f"(or --open-settings {first}); then {rest}"
+                    )
     return _client.EXIT_OK
 
 
@@ -2057,6 +2076,19 @@ def cmd_computer(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int
     sub = args.computer_cmd
     try:
         c, _ = _get_client(args, hooks=hooks)
+    except _client.EngineClientError as exc:
+        if sub == "permissions" and exc.exit_code == _client.EXIT_NOT_FOUND:
+            fb_rc = _local_macos_permissions_fallback(
+                request_kind=getattr(args, "request_kind", None),
+                reset_kind=getattr(args, "reset_kind", None),
+                open_settings=getattr(args, "open_settings", None),
+                as_json=as_json,
+            )
+            if fb_rc is not None:
+                return fb_rc
+        return _emit_error(exc, as_json=as_json)
+
+    try:
         if sub == "doctor":
             return _cmd_computer_doctor(args, c, as_json)
         if sub == "permissions":
@@ -2075,15 +2107,6 @@ def cmd_computer(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int
             return _cmd_computer_runs(args, c, as_json)
         return _client.EXIT_USAGE
     except _client.EngineClientError as exc:
-        if sub == "permissions" and exc.exit_code == _client.EXIT_NOT_FOUND:
-            fb_rc = _local_macos_permissions_fallback(
-                request_kind=getattr(args, "request_kind", None),
-                reset_kind=getattr(args, "reset_kind", None),
-                open_settings=getattr(args, "open_settings", None),
-                as_json=as_json,
-            )
-            if fb_rc is not None:
-                return fb_rc
         return _emit_error(exc, as_json=as_json)
 
 

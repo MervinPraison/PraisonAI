@@ -316,16 +316,22 @@ pub fn probe_permissions_fast_json() -> String {
 
 #[cfg(target_os = "macos")]
 mod probe_cache {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     pub const SUBPROCESS_PROBE_TTL: Duration = Duration::from_millis(500);
     pub const SUBPROCESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    static SUBPROCESS_PROBE_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    static PROBE_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
+
+    pub fn generation() -> u64 {
+        PROBE_CACHE_GEN.load(Ordering::SeqCst)
+    }
 
     pub fn get() -> Option<bool> {
-        let guard = CACHE
+        let guard = SUBPROCESS_PROBE_CACHE
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -337,19 +343,25 @@ mod probe_cache {
         }
     }
 
-    pub fn set(value: bool) {
-        let mut guard = CACHE
+    /// Write `value` into `SUBPROCESS_PROBE_CACHE` ONLY if `PROBE_CACHE_GEN` has not
+    /// changed since `gen_before` was captured prior to running the probe subprocess.
+    pub fn set_if_generation(gen_before: u64, value: bool) -> bool {
+        let mut guard = SUBPROCESS_PROBE_CACHE
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if PROBE_CACHE_GEN.load(Ordering::SeqCst) != gen_before {
+            return false;
+        }
         *guard = Some((Instant::now(), value));
+        true
     }
 
     pub fn invalidate() {
-        if let Some(cell) = CACHE.get() {
-            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
-        }
+        let cell = SUBPROCESS_PROBE_CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        PROBE_CACHE_GEN.fetch_add(1, Ordering::SeqCst);
+        *guard = None;
     }
 }
 
@@ -447,6 +459,8 @@ fn probe_screen_capture_via_subprocess() -> Option<bool> {
         return Some(cached);
     }
 
+    let gen_before = probe_cache::generation();
+
     let mut cmd = std::process::Command::new(&exe);
     no_console(&mut cmd);
     cmd.arg("--probe-permissions")
@@ -458,7 +472,7 @@ fn probe_screen_capture_via_subprocess() -> Option<bool> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let granted = parse_probe_permissions_json(&stdout)?;
-    probe_cache::set(granted);
+    let _ = probe_cache::set_if_generation(gen_before, granted);
     Some(granted)
 }
 
@@ -1317,5 +1331,31 @@ TeamIdentifier=ABCDE12345
             t0.elapsed()
         );
         assert!(!info.bundle_id.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn probe_cache_skips_writing_stale_result_after_invalidation() {
+        invalidate_permission_probe_cache();
+        assert_eq!(probe_cache::get(), None);
+
+        // Capture generation before an in-flight probe starts.
+        let gen_before = probe_cache::generation();
+
+        // Concurrent invalidation bumps generation and clears the cache.
+        invalidate_permission_probe_cache();
+        assert!(probe_cache::generation() > gen_before);
+
+        // The stale probe finishing with `gen_before` MUST NOT repopulate the cache.
+        assert!(!probe_cache::set_if_generation(gen_before, true));
+        assert_eq!(probe_cache::get(), None);
+
+        // A fresh probe starting after invalidation caches normally.
+        let gen_after = probe_cache::generation();
+        assert!(probe_cache::set_if_generation(gen_after, true));
+        assert_eq!(probe_cache::get(), Some(true));
+
+        invalidate_permission_probe_cache();
+        assert_eq!(probe_cache::get(), None);
     }
 }

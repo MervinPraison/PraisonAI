@@ -1475,6 +1475,118 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         )
         open_fb.assert_called_once_with("all")
 
+        # 5) Mid-flight EngineClientError (even EXIT_NOT_FOUND) AFTER discovering a live engine
+        #    MUST NOT run local tccutil reset fallback
+        orig_request_json = engine_cli_mod._client.DesktopEngineClient.request_json
+        orig_subproc_run = _subprocess.run
+        tccutil_calls = []
+
+        def _drop_midflight_reset(self_client, method, path, *a, **kw):
+            if path == "/computer/permissions/reset":
+                raise engine_cli_mod._client.EngineClientError(
+                    "connection dropped mid-reset",
+                    exit_code=engine_cli_mod._client.EXIT_NOT_FOUND,
+                    code="engine_unreachable",
+                )
+            return orig_request_json(self_client, method, path, *a, **kw)
+
+        def _spy_subproc_run(argv, *a, **kw):
+            if argv and str(argv[0]).endswith("tccutil"):
+                tccutil_calls.append(list(argv))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+            return orig_subproc_run(argv, *a, **kw)
+
+        with (
+            mock.patch.object(engine_cli_mod.sys, "platform", "darwin"),
+            mock.patch.object(
+                engine_cli_mod._client.DesktopEngineClient,
+                "request_json",
+                autospec=True,
+                side_effect=_drop_midflight_reset,
+            ),
+            mock.patch.object(_subprocess, "run", side_effect=_spy_subproc_run),
+            mock.patch.object(
+                engine_cli_mod,
+                "_local_macos_permissions_fallback",
+                wraps=engine_cli_mod._local_macos_permissions_fallback,
+            ) as fb_spy,
+        ):
+            rc_mid, out_mid, err_mid = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--reset", "all"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_mid, engine_cli_mod._client.EXIT_NOT_FOUND)
+        self.assertEqual(tccutil_calls, [])
+        fb_spy.assert_not_called()
+
+        # 6) _local_macos_open_permission_pane uses bounded subprocess.run(["/usr/bin/open", url], timeout=5)
+        with mock.patch.object(
+            _subprocess, "run", return_value=mock.MagicMock(returncode=0)
+        ) as open_ok_mock:
+            self.assertTrue(engine_cli_mod._local_macos_open_permission_pane("accessibility"))
+            open_ok_mock.assert_called_once()
+            self.assertEqual(open_ok_mock.call_args[0][0][0], "/usr/bin/open")
+            self.assertIn("Privacy_Accessibility", open_ok_mock.call_args[0][0][1])
+            self.assertEqual(open_ok_mock.call_args[1].get("timeout"), 5)
+            self.assertIs(open_ok_mock.call_args[1].get("check"), False)
+            self.assertIs(open_ok_mock.call_args[1].get("capture_output"), True)
+            self.assertIs(open_ok_mock.call_args[1].get("shell"), False)
+
+        with mock.patch.object(
+            _subprocess, "run", return_value=mock.MagicMock(returncode=1)
+        ):
+            self.assertFalse(engine_cli_mod._local_macos_open_permission_pane("screen_recording"))
+
+        with mock.patch.object(
+            _subprocess, "run", side_effect=_subprocess.TimeoutExpired(["/usr/bin/open"], 5)
+        ):
+            self.assertFalse(engine_cli_mod._local_macos_open_permission_pane("screen_recording"))
+
+        # 7) Developer ID ordinary denial recommends --request / --open-settings (NOT --reset all);
+        #    single-permission ad-hoc/stale issue recommends targeted --reset <kind>
+        devid_perms = {
+            "screen_recording": "granted",
+            "accessibility": "denied",
+            "microphone": "unknown",
+            "needs_restart": False,
+            "platform": "macos",
+            "signing": {
+                "is_adhoc": False,
+                "cdhash": "hash-devid",
+                "duplicate_bundles": [],
+            },
+        }
+        with mock.patch.object(mgr, "_query_bridge_permissions", return_value=devid_perms):
+            rc_dev, out_dev, err_dev = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_dev, 0, err_dev)
+        self.assertIn("--request accessibility", out_dev)
+        self.assertIn("--open-settings accessibility", out_dev)
+        self.assertNotIn("--reset all", out_dev)
+
+        adhoc_single_perms = {
+            "screen_recording": "granted",
+            "accessibility": "denied",
+            "microphone": "unknown",
+            "needs_restart": False,
+            "platform": "macos",
+            "signing": {
+                "is_adhoc": True,
+                "cdhash": "hash-adhoc-2",
+                "duplicate_bundles": [],
+            },
+        }
+        with mock.patch.object(mgr, "_query_bridge_permissions", return_value=adhoc_single_perms):
+            rc_single, out_single, err_single = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_single, 0, err_single)
+        self.assertIn("--reset accessibility", out_single)
+        self.assertNotIn("--reset all", out_single)
+
 
 if __name__ == "__main__":
     unittest.main()
