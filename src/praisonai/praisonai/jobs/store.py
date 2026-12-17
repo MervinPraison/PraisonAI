@@ -445,6 +445,9 @@ class SqliteJobStore(JobStore):
 
     async def _save_from(self, job: Job, *states: JobStatus, create: bool = False) -> bool:
         """Commit only if the persisted status permits the transition."""
+        # Cancelling the await does not stop the SQLite worker thread.
+        job = job.model_copy()
+
         def _save() -> bool:
             accepted = tuple(state.value for state in states)
             placeholders = ", ".join("?" for _ in accepted)

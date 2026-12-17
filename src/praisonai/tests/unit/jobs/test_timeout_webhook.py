@@ -1,12 +1,75 @@
 import asyncio
 from contextlib import contextmanager
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
 from praisonai.jobs.executor import JobExecutor
 from praisonai.jobs.models import Job, JobStatus
-from praisonai.jobs.store import InMemoryJobStore
+from praisonai.jobs.store import InMemoryJobStore, SqliteJobStore
+
+
+@pytest.mark.asyncio
+async def test_pending_webhook_does_not_hold_execution_slot(monkeypatch):
+    delivery_started = asyncio.Event()
+    finish_delivery = asyncio.Event()
+    store = InMemoryJobStore()
+    executor = JobExecutor(store, max_concurrent=1)
+
+    async def run_agent(job):
+        if job.webhook_url:
+            raise asyncio.TimeoutError
+        return "finished"
+
+    async def send_webhook(job):
+        delivery_started.set()
+        await finish_delivery.wait()
+
+    monkeypatch.setattr("praisonai.jobs.models.validate_webhook_url", lambda url: url)
+    monkeypatch.setattr(executor, "_run_agent", run_agent)
+    monkeypatch.setattr(executor, "_send_webhook", send_webhook)
+    first = await executor.submit(Job(prompt="First", webhook_url="https://example.com/jobs"))
+    first_task = executor._running_tasks[first.id]
+    try:
+        await asyncio.wait_for(delivery_started.wait(), timeout=5)
+        second = await executor.submit(Job(prompt="Second"))
+        await asyncio.wait_for(executor._running_tasks[second.id], timeout=2)
+        assert (await store.get(second.id)).status == JobStatus.SUCCEEDED
+    finally:
+        finish_delivery.set()
+        await first_task
+
+
+@pytest.mark.asyncio
+async def test_sqlite_pending_progress_uses_one_status_snapshot(tmp_path, monkeypatch):
+    store = SqliteJobStore(str(tmp_path / "jobs.sqlite"))
+    job = Job(prompt="Synthetic job")
+    job.start()
+    await store.save(job)
+    serialized = Event()
+    resume_write = Event()
+    dump = Job.model_dump_json
+
+    def pause_after_dump(snapshot, *args, **kwargs):
+        data = dump(snapshot, *args, **kwargs)
+        serialized.set()
+        assert resume_write.wait(timeout=5)
+        return data
+
+    monkeypatch.setattr(Job, "model_dump_json", pause_after_dump)
+    progress = asyncio.create_task(store._save_from(job, JobStatus.RUNNING))
+    try:
+        assert await asyncio.to_thread(serialized.wait, 5)
+        job.fail("timed out")
+    finally:
+        resume_write.set()
+        await progress
+    try:
+        assert await store._save_from(job, JobStatus.RUNNING)
+        assert (await store.get(job.id)).status == JobStatus.FAILED
+    finally:
+        store._conn.close()
 
 
 @pytest.mark.asyncio

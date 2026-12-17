@@ -302,8 +302,8 @@ class JobExecutor:
                 await self._notify_progress(job)
                 logger.error(f"Job failed: {job.id} - {e}")
 
-            if job.webhook_url:
-                await self._send_webhook(job)
+        if job.webhook_url:
+            await self._send_webhook(job)
 
     async def _run_agent(self, job: Job) -> Any:
         """
