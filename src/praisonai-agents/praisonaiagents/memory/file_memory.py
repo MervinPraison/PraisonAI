@@ -398,7 +398,7 @@ class FileMemory:
                                 "Atomic short-term batch would require "
                                 "cross-file auto-promotion"
                             )
-                        items = items[-limit:]
+                        items = items[-limit:] if limit else []
                     else:
                         items.sort(key=lambda item: item.importance, reverse=True)
                         items = items[:limit]
@@ -551,7 +551,7 @@ class FileMemory:
                     self._auto_promote_to_long_term()
                 
                 # Remove oldest items
-                self._short_term = self._short_term[-limit:]
+                self._short_term = self._short_term[-limit:] if limit else []
             
             self._save_short_term()
             self._log(f"Added short-term memory: {content[:50]}...")
