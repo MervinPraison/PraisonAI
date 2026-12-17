@@ -1037,6 +1037,96 @@ class TestSessionArchive:
 class TestRetentionPolicy:
     """Tests for the non-destructive retention policy (Issue #2709)."""
 
+    def test_default_rollup_is_bounded_and_retains_recent_archive_content(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: tmpdir + "/spill")
+            store = DefaultSessionStore(session_dir=tmpdir)
+            for i in range(220):
+                store.add_user_message("s", f"archived marker {i} " + "x" * 300)
+            reloaded = DefaultSessionStore(session_dir=tmpdir)
+            session = reloaded.get_session("s")
+            row = reloaded.get_chat_history("s")[0]
+            summary = row["content"]
+            assert len(summary) < 3000
+            assert row["role"] == "user"
+            assert "archived marker 119" in summary
+            assert "archived marker 109 " not in summary
+            assert reloaded.get_working_history("s")[0] == row
+            assert reloaded._working_history_view("s")[0][0] == row
+            assert len(reloaded.get_working_history("s", max_messages=2)) == 2
+            excerpts = session.messages[0].metadata["recent_excerpts"]
+            assert len(excerpts) == 10
+            assert excerpts[-1]["content"].startswith("archived marker 119")
+            assert len(excerpts[-1]["content"]) == 200
+            assert session.messages[0].metadata["compacted_count"] == 120
+            assert len(session.archived_messages) == 120
+
+    def test_bulk_rollup_counts_empty_turns_without_displacing_excerpts(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: str(tmp_path / "spill"))
+        store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)
+        history = [{"role": "user", "content": "keep this"}]
+        history.extend({"role": "assistant", "content": ""} for _ in range(10))
+        history.extend({"role": "user", "content": f"fresh {i}"} for i in range(4))
+        assert store.set_chat_history("s", history)
+        summary = store.get_session("s").messages[0]
+        assert summary.metadata["compacted_count"] == 11
+        assert summary.metadata["recent_excerpts"] == [history[0]]
+
+    def test_rollup_after_clear_with_null_content(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(DefaultSessionStore, "_spill_dir", lambda self: str(tmp_path / "spill"))
+        store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)
+        for i in range(6):
+            store.add_user_message("s", f"old {i}")
+        assert store.clear_session("s")
+        restored = store.get_session("s")
+        restored.messages.append(SessionMessage(role="assistant", content=None))
+        assert store._save_session(restored)
+        store = DefaultSessionStore(session_dir=str(tmp_path), active_window=4)
+        assert store.get_session("s").messages[0].content is None
+        for i in range(5):
+            store.add_user_message("s", f"fresh {i}")
+        session = store.get_session("s")
+        assert session.messages[0].metadata["recent_excerpts"] == [
+            {"role": "user", "content": "fresh 0"}
+        ]
+        assert session.messages[-1].content == "fresh 4"
+
+    def test_history_readers_handle_null_metadata(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        session_dir = str(tmp_path)
+        store = DefaultSessionStore(session_dir=session_dir)
+        assert store.set_chat_history("s", [
+            {"role": "user", "content": "hello", "metadata": None}
+        ])
+
+        reloaded = DefaultSessionStore(session_dir=session_dir)
+        expected = [{"role": "user", "content": "hello"}]
+        assert reloaded.get_chat_history("s") == expected
+        assert reloaded.get_working_history("s") == expected
+
+    @pytest.mark.parametrize("max_messages", [0, None])
+    def test_compact_working_history_preserves_unlimited_store_limit(
+        self, tmp_path, monkeypatch, max_messages
+    ):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        options = {
+            "session_dir": str(tmp_path),
+            "max_messages": max_messages,
+            "active_window": 2,
+            "retention": RETENTION_COMPACT,
+        }
+        store = DefaultSessionStore(**options)
+        for content in ("archived detail", "still active", "newest"):
+            assert store.add_user_message("s", content)
+
+        reloaded = DefaultSessionStore(**options)
+        history = reloaded.get_working_history("s")
+        assert len(history) == 3
+        assert "archived detail" in history[0]["content"]
+        assert [row["content"] for row in history[1:]] == ["still active", "newest"]
+
     def test_compact_is_default_and_non_destructive(self):
         """Default retention summarises + archives overflow instead of dropping it."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1066,7 +1156,7 @@ class TestRetentionPolicy:
 
             store2 = DefaultSessionStore(session_dir=tmpdir, active_window=3)
             history = store2.get_chat_history("s")
-            assert history[0]["role"] == "system"
+            assert history[0]["role"] == "user"
             assert "Summary" in history[0]["content"] or "summary" in history[0]["content"].lower()
             assert history[-1]["content"] == "m7"
 
@@ -1713,7 +1803,7 @@ class TestCompactedHistoryRecall:
         # A low-salience specific detail set up early, then buried by
         # compaction so it lives only in archived_messages.
         store.add_user_message("s", "the deploy token is XZ99-SECRETVALUE")
-        for i in range(12):
+        for i in range(16):
             store.add_user_message("s", f"later chatter turn {i}")
         session = store.get_session("s")
         active = " ".join(m.content for m in session.messages)

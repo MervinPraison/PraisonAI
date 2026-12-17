@@ -134,10 +134,7 @@ def annotation_to_json_schema(annotation: Any) -> dict:
     # Handle Pydantic models, dataclasses and TypedDicts
     if isinstance(annotation, type):
         if hasattr(annotation, "model_json_schema"):
-            schema = annotation.model_json_schema()
-            if "$defs" in schema:
-                # Nested $refs point at the root document; keep it a plain object
-                return {"type": "object"}
+            schema = _inline_refs(annotation.model_json_schema())
             schema.pop("title", None)
             return schema
         if dataclasses.is_dataclass(annotation) or hasattr(annotation, "__required_keys__"):
@@ -173,6 +170,45 @@ _MAPPING_TYPES = (_cabc.Mapping, _cabc.MutableMapping)
 
 # Classes currently being expanded, so recursive types stop at a plain object
 _EXPANDING: contextvars.ContextVar = contextvars.ContextVar("_schema_expanding", default=frozenset())
+
+
+def _inline_refs(schema: dict) -> dict:
+    """Inline local ``$defs`` refs so nested models and Enums keep their fields.
+
+    A recursive reference stops at a plain object.
+    """
+    defs = schema.get("$defs") or {}
+
+    schema_maps = {"properties", "patternProperties", "dependentSchemas"}
+    schema_lists = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    schema_values = {
+        "additionalProperties", "contains", "contentSchema", "else", "if",
+        "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
+    }
+
+    def walk(node, seen):
+        if not isinstance(node, dict):
+            return node
+        fields = {key: value for key, value in node.items() if key != "$defs"}
+        ref = fields.get("$ref")
+        resolved = {}
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            name = ref[len("#/$defs/"):].replace("~1", "/").replace("~0", "~")
+            resolved = (
+                {"type": "object"} if name in seen or name not in defs
+                else walk(defs[name], seen | {name})
+            )
+            fields.pop("$ref")
+        for key, value in fields.items():
+            if key in schema_maps:
+                fields[key] = {name: walk(subschema, seen) for name, subschema in value.items()}
+            elif key in schema_lists:
+                fields[key] = [walk(subschema, seen) for subschema in value]
+            elif key in schema_values:
+                fields[key] = walk(value, seen)
+        return {**resolved, **fields}
+
+    return walk(schema, frozenset())
 
 
 def _object_schema_from_hints(cls: type) -> dict:

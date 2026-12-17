@@ -167,7 +167,8 @@ def __getattr__(name):
     # Protocols - lightweight
     _protocol_names = {
         'AgentProtocol', 'RunnableAgentProtocol', 'ToolAwareAgentProtocol',
-        'MemoryAwareAgentProtocol', 'FullAgentProtocol', 'ContextEngineerProtocol'
+        'MemoryAwareAgentProtocol', 'FullAgentProtocol', 'ContextEngineerProtocol',
+        'RealtimeSessionProtocol',
     }
     if name in _protocol_names:
         from . import protocols as _protocols_module
@@ -291,6 +292,7 @@ __all__ = [
     'MemoryAwareAgentProtocol',
     'FullAgentProtocol',
     'ContextEngineerProtocol',
+    'RealtimeSessionProtocol',
     # Message Steering
     'MessageSteeringProtocol',
     'AgentSteeringProtocol',

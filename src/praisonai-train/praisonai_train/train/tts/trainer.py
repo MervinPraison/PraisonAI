@@ -288,16 +288,18 @@ class TTSTrainer:
         gen = {"max_new_tokens": int(cfg["eval_max_new_tokens"]), **(cfg.get("eval_generate_kwargs") or {})}
         if self._fast is not None:
             self._fast.for_inference(model)
-        model.eval()
-        rows = self.eval_rows[: int(cfg["eval_asr_samples"])]
-        preds, clips = [], []
-        for text, speaker in rows:
-            wav = fmt.synthesize(ctx, model, str(text), speaker, **gen)
-            heard = self._asr({"raw": wav, "sampling_rate": ctx.sample_rate}) if len(wav) else {"text": ""}
-            preds.append(heard["text"])
-            clips.append((str(text), heard["text"], wav))
-        if self._fast is not None:
-            self._fast.for_training(model)
+        try:
+            model.eval()
+            rows = self.eval_rows[: int(cfg["eval_asr_samples"])]
+            preds, clips = [], []
+            for text, speaker in rows:
+                wav = fmt.synthesize(ctx, model, str(text), speaker, **gen)
+                heard = self._asr({"raw": wav, "sampling_rate": ctx.sample_rate}) if len(wav) else {"text": ""}
+                preds.append(heard["text"])
+                clips.append((str(text), heard["text"], wav))
+        finally:
+            if self._fast is not None:
+                self._fast.for_training(model)
         self.save_clips(os.path.join(common.output_dir(cfg), "eval_audio", side), ctx.sample_rate, clips)
         return intelligibility(preds, [str(t) for t, _ in rows])
 

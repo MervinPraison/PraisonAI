@@ -1379,7 +1379,7 @@ OPENAI_API_KEY=your-api-key
             return self.EXIT_SUCCESS
             
         except ImportError:
-            self._print_error("Serve dependencies not installed. Run: pip install praisonai[serve]")
+            self._print_error("Serve dependencies not installed. Run: pip install praisonai[api]")
             return self.EXIT_MISSING_DEPS
         except Exception as e:
             self._print_error(str(e))

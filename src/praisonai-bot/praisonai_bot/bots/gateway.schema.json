@@ -80,6 +80,32 @@
           "default": false,
           "title": "Auto Approve",
           "type": "boolean"
+        },
+        "max_budget": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget"
+        },
+        "max_execution_time": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Execution Time"
         }
       },
       "title": "AgentConfigSchema",

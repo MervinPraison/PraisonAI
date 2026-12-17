@@ -424,6 +424,15 @@ describe('AgentFlow.run with Include', () => {
   });
 });
 
+describe('standalone Loop', () => {
+  it('can run twice with different direct arrays', async () => {
+    const reusable = new Loop((item: string) => item.toUpperCase());
+    expect((await reusable.run(['first'])).results).toEqual(['FIRST']);
+    expect((await reusable.run(['second', 'third'])).results).toEqual(['SECOND', 'THIRD']);
+    expect(reusable.config.over).toBe('');
+  });
+});
+
 describe('AgentFlow.run with Loop and Repeat (nested through the same executor)', () => {
   it('Loop iterates a context variable, exposes {{item}} and collects loop_outputs', async () => {
     const flow = new AgentFlow({

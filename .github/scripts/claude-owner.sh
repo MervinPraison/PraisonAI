@@ -62,7 +62,7 @@ check_daily_limit() {
     default_limit=20
     max_daily="${CLAUDE_MAX_DAILY_RUNS:-}"
   elif [[ "$event" == 'pull_request' ]]; then
-    default_limit=50
+    default_limit=75
     max_daily="${CLAUDE_MAX_DAILY_PR_REVIEWS:-}"
   else
     return 0
@@ -234,7 +234,21 @@ validate_grade() {
   local first_line
   first_line=$(head -n 1 "$1")
   [[ "$first_line" =~ ^SDK\ value:\ (Strong|Marginal|Insufficient)$ ]] ||
-    { echo "Claude did not return a valid SDK value grade" >&2; return 1; }
+    {
+      echo "Claude did not return a valid SDK value grade" >&2
+      # Show what came back so the cause (empty output, usage limit, preamble) is visible.
+      # Model output is untrusted: pause workflow-command parsing with a random token.
+      local stop_token
+      stop_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+      echo "::stop-commands::$stop_token" >&2
+      # Diagnostics are best effort: under set -e a failure here must not skip the resume.
+      printf 'Output: %s bytes. First lines:\n' "$(wc -c < "$1" || true)" >&2
+      head -n 5 "$1" | cut -c1-200 | sed 's/^/| /' >&2 || true
+      # cat -v -e -t reveals a BOM, CR or trailing spaces that would fail the match.
+      printf 'First line, escaped: %s\n' "$(head -n 1 "$1" | cat -v -e -t | cut -c1-200 || true)" >&2
+      echo "::$stop_token::" >&2
+      return 1
+    }
 }
 
 read_pr_meta() {

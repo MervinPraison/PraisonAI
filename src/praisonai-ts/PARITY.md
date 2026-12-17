@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-11-28
+> **Version:** 1.7.6 | **Last Updated:** 2026-12-14
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 433 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2115 |
+| TypeScript Features | 2127 |
 | **Gap Count** | **3** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -919,7 +919,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (534 exports)</summary>
+<summary><strong>other</strong> (546 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';

@@ -2,7 +2,7 @@
  * Evaluation Framework Unit Tests
  */
 
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
 import { accuracyEval, performanceEval, reliabilityEval, EvalSuite } from '../../../src/eval';
 
 describe('Evaluation Framework', () => {
@@ -39,6 +39,35 @@ describe('Evaluation Framework', () => {
   });
 
   describe('performanceEval', () => {
+    it('rejects invalid run counts before calling the benchmark', async () => {
+      let calls = 0;
+      const func = async () => { calls += 1; };
+
+      await expect(performanceEval({ func, iterations: 0 })).rejects.toThrow('iterations');
+      await expect(performanceEval({ func, iterations: 1.5 })).rejects.toThrow('iterations');
+      await expect(performanceEval({ func, warmupRuns: -1 })).rejects.toThrow('warmupRuns');
+      expect(calls).toBe(0);
+    });
+
+    it('reports a zero p95 when only one out of forty samples is nonzero', async () => {
+      const clock = jest.spyOn(Date, 'now');
+      let now = 5;
+      let calls = 0;
+      clock.mockImplementation(() => now);
+      try {
+        const result = await performanceEval({
+          func: async () => { if (++calls === 40) now += 10; },
+          warmupRuns: 0,
+          iterations: 40,
+        });
+
+        expect(result.maxTime).toBe(10);
+        expect(result.p95Time).toBe(0);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
     it('should measure execution time', async () => {
       const result = await performanceEval({
         func: async () => {
@@ -58,6 +87,19 @@ describe('Evaluation Framework', () => {
   });
 
   describe('reliabilityEval', () => {
+    it('scores tool-name coverage once per distinct name', async () => {
+      const result = await reliabilityEval({
+        expectedToolCalls: ['search', 'search', 'calculate'],
+        actualToolCalls: ['search', 'search', 'extra', 'extra'],
+      });
+
+      expect(result.score).toBe(0.5);
+      expect(result.passed).toBe(false);
+      expect(result.details?.matched).toEqual(['search']);
+      expect(result.details?.missing).toEqual(['calculate']);
+      expect(result.details?.extra).toEqual(['extra']);
+    });
+
     it('should pass when all tools called', async () => {
       const result = await reliabilityEval({
         expectedToolCalls: ['calculator', 'search'],

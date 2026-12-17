@@ -43,11 +43,15 @@ async def test_offline_adapter_survives_tick_exit(home, monkeypatch):
 
     gateway = WebSocketGateway()
     gateway._seed_continuable_session = Mock()
-    gateway._channel_bots["relay"] = bot = Mock(send_message=AsyncMock(return_value=True))
+    gateway._channel_bots["relay"] = bot = Mock(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id="99")),
+        _record_delivery_source=AsyncMock(),
+    )
     queue = SQLiteHandoff(home)
     await gateway._drain_handoff(queue)
     await gateway._drain_handoff(queue)
     bot.send_message.assert_awaited_once_with("room", "news", thread_id="42")
+    bot._record_delivery_source.assert_awaited_once_with("room", "99", "scheduled")
     assert queue.status(f"{job.id}:123.0") == "delivered"
 
 

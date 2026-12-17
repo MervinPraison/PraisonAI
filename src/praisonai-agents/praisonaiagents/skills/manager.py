@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from typing import List, Optional, Dict, TYPE_CHECKING
+from typing import List, Optional, Dict, Set, Tuple, TYPE_CHECKING
 
 logger = logging.getLogger(__name__)
 
@@ -11,7 +11,7 @@ from .models import ParseError, SkillMetadata, SkillState, ValidationError
 if TYPE_CHECKING:
     from .bundles import BundleManifest
     from .models import SkillProperties
-from .discovery import discover_skills, get_default_skill_dirs
+from .discovery import _scan_skills, discover_skills, get_default_skill_dirs
 from .parser import _properties_from_frontmatter, find_skill_md, parse_frontmatter
 from .loader import SkillLoader, LoadedSkill
 from .prompt import generate_skills_xml
@@ -66,7 +66,10 @@ class SkillManager:
         # of band via add_skill() (which must be preserved on reload).
         self._discovered_names: set = set()
         self._validation_cache: Dict[str, ValidationResult] = {}
-        
+        # Bumped whenever the index changes so callers that cache a prompt
+        # built from it (e.g. Agent) rebuild it on the next turn.
+        self._revision = 0
+
         # Initialize capability validator
         if enforcement_level is None:
             enforcement_level = self._get_default_enforcement_level()
@@ -113,7 +116,13 @@ class SkillManager:
         Returns:
             Number of skills discovered
         """
-        props_list = discover_skills(skill_dirs, include_defaults)
+        count, _ = self._discover(skill_dirs, include_defaults)
+        return count
+
+    def _discover(
+        self, skill_dirs: Optional[List[str]], include_defaults: bool,
+    ) -> Tuple[int, Set[str]]:
+        props_list, explicit_names = _scan_skills(skill_dirs, include_defaults)
 
         for props in props_list:
             self._discovered_names.add(props.name)
@@ -127,8 +136,9 @@ class SkillManager:
         # Remember discovery scope so reload() can re-scan the same sources.
         self._discover_dirs = list(skill_dirs) if skill_dirs else None
         self._discover_include_defaults = include_defaults
+        self._revision += 1
         self._discovered = True
-        return len(props_list)
+        return len(props_list), explicit_names
 
     def reload(self) -> Dict[str, List[str]]:
         """Re-scan skill sources and refresh the in-memory index.
@@ -209,6 +219,8 @@ class SkillManager:
         self._discovered_names = new_names
         self._validation_cache.clear()
         self._discovered = True
+        if added or changed or removed:
+            self._revision += 1
 
         return {
             "added": added,
@@ -348,6 +360,8 @@ class SkillManager:
             # be surfaced in the prompt, including nested bundles.
             if name not in self._selected_bundles:
                 self._selected_bundles.append(name)
+                if manifest.instruction:
+                    self._revision += 1
             for member in manifest.skills:
                 _expand(member, stack + (name,))
 
@@ -378,6 +392,7 @@ class SkillManager:
         if skill:
             skill._source_mtime = self._current_mtime(skill.properties)
             self._skills[skill.properties.name] = skill
+            self._revision += 1
         return skill
 
     def add_skill_by_name(
@@ -743,6 +758,7 @@ version: 1.0.0
         if properties.name == skill.properties.name:
             skill.properties = properties
             self._validation_cache.pop(properties.name, None)
+            self._revision += 1
             self.activate(skill)
 
     def edit_skill(self, name: str, content: str,
@@ -917,6 +933,7 @@ version: 1.0.0
             import shutil
             shutil.rmtree(skill.properties.path)
             self._skills.pop(name, None)
+            self._revision += 1
             
             return {"success": True, "skill": name, "path": str(skill.properties.path)}
             
@@ -959,6 +976,7 @@ version: 1.0.0
 
             shutil.move(str(skill.properties.path), str(dest))
             self._skills.pop(name, None)
+            self._revision += 1
 
             return {"success": True, "skill": name, "archive_path": str(dest)}
 
@@ -1719,6 +1737,8 @@ version: 1.0.0
 
     def clear(self) -> None:
         """Clear all loaded skills."""
+        if self._skills or self._selected_bundles:
+            self._revision += 1
         self._skills.clear()
         self._bundles.clear()
         self._selected_bundles.clear()
@@ -1726,6 +1746,16 @@ version: 1.0.0
         self._validation_cache.clear()
         self._validator.clear_cache()
         self._discovered = False
+
+    def __deepcopy__(self, memo):
+        """Copy the in-memory index with a fresh lock for pending mutations."""
+        from copy import deepcopy
+
+        clone = type(self).__new__(type(self))
+        memo[id(self)] = clone
+        memo[id(self._pending_lock)] = threading.Lock()
+        clone.__dict__.update(deepcopy(self.__dict__, memo))
+        return clone
 
     def __len__(self) -> int:
         """Get number of loaded skills."""

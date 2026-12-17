@@ -57,7 +57,7 @@ import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 try:  # Core delivery-guarantee policy (Issue #3519); optional at import time.
     from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
@@ -82,6 +82,59 @@ _DEFAULT_MAX_ATTEMPTS = 5
 # quickly does not permanently drop a deliverable inbound message. 6h ≫ any
 # realistic channel incident yet well under the 30-day retention TTL.
 _DEFAULT_DEAD_LETTER_MIN_AGE_SECONDS = 6 * 3600
+
+
+if TYPE_CHECKING:
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+
+@dataclass(frozen=True)
+class _AdmittedTurn:
+    """Tool policy data persisted with an inbound journal or dead-letter row."""
+
+    agent: str = ""
+    tool_policy: Optional[ToolPolicy] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-safe form for durable storage."""
+        policy = self.tool_policy
+        return {
+            "agent": self.agent,
+            "tool_policy": None if policy is None else {
+                "allow_tools": None if policy.allow_tools is None else sorted(policy.allow_tools),
+                "deny_tools": sorted(policy.deny_tools),
+                "deny_substrings": list(policy.deny_substrings),
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["_AdmittedTurn"]:
+        """Rebuild a grant; ``None`` when absent or malformed (legacy entry)."""
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("tool_policy")
+        if raw is not None and not isinstance(raw, dict):
+            return None
+        policy = None
+        if raw is not None:
+            from praisonaiagents.gateway.protocols import ToolPolicy
+
+            def _names(value: Any) -> Optional[List[str]]:
+                if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                    return None
+                return value
+
+            allow = raw.get("allow_tools")
+            fields = {k: _names(raw.get(k) or []) for k in ("deny_tools", "deny_substrings")}
+            allow_names = None if allow is None else _names(allow)
+            if None in fields.values() or (allow is not None and allow_names is None):
+                return None
+            policy = ToolPolicy(
+                allow_tools=None if allow_names is None else set(allow_names),
+                deny_tools=set(fields["deny_tools"]),
+                deny_substrings=list(fields["deny_substrings"]),
+            )
+        return cls(agent=str(data.get("agent") or ""), tool_policy=policy)
 
 
 @dataclass(frozen=True)
@@ -317,6 +370,24 @@ class InboundJournal:
                 WHERE id = ?
             """, (time.time(), entry_id))
     
+    def get_authority(self, key: str) -> Optional[Dict[str, Any]]:
+        """Return the authority frozen with this entry at admission, if any.
+
+        Recovered/redelivered turns re-apply it instead of re-deriving scope
+        from the live config (Issue #7159). ``None`` for legacy entries.
+        """
+        entry_id = self._extract_id_from_key(key)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM ingress_journal WHERE id = ?", (entry_id,)
+            ).fetchone()
+        try:
+            payload = json.loads(row[0]) if row and row[0] else {}
+        except (ValueError, TypeError):
+            return None
+        authority = payload.get("authority") if isinstance(payload, dict) else None
+        return authority if isinstance(authority, dict) else None
+
     # ── Internal Implementation ────────────────────────────────────
     def _claim_entry(self, key: str) -> None:
         """Mark entry as claimed for processing."""
@@ -607,7 +678,12 @@ class InboundJournal:
         except (ValueError, TypeError):
             payload = {}
         try:
-            self._dlq.enqueue(
+            from ._dlq import enqueue_inbound
+
+            authority = payload.get("authority") if isinstance(payload, dict) else None
+            enqueue_inbound(
+                self._dlq,
+                authority=json.dumps(authority) if isinstance(authority, dict) else "",
                 platform=entry.platform,
                 user_id=str(payload.get("user_id", entry.channel_id)),
                 prompt=str(payload.get("text", payload.get("prompt", entry.payload))),

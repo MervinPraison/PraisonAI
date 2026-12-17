@@ -1,3 +1,8 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/praisonai-computer-core"]
+default-members = [".", "crates/praisonai-computer-core"]
+
 [package]
 name = "praisonai-desktop"
 version = "0.1.0"
@@ -17,7 +22,8 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+praisonai-computer-core = { path = "crates/praisonai-computer-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-opener = "2"
 # The window came up at the configured 980x720 on every launch, discarding
 # whatever size and position the user had chosen.
@@ -25,8 +31,29 @@ tauri-plugin-window-state = "2"
 # Without this a second launch starts a second shell against the same lockfile,
 # and the two race over one engine.
 tauri-plugin-single-instance = "2"
+# Global hotkeys for Computer Use emergency stop and Live Guide toggle.
+tauri-plugin-global-shortcut = "2"
+# Relaunch helper (macOS TCC GrantedNeedsRestart CTA) and Developer-ID-gated auto-updater.
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+getrandom = "0.3"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "process", "rt-multi-thread", "macros"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS 26 Tahoe tao#1171 crash guard and non-activating overlay NSPanel.
+objc2 = { version = "0.6", features = ["relax-sign-encoding"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "block2", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSObject"] }
+block2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # Size profile: measured at 8.27 MB default -> 2.99 MB with these five lines.
 [profile.release]

@@ -788,21 +788,20 @@ class DeliveryRouter:
         await checkpoint(payload)
         return payload["chunks"]
 
-    async def _send_outbox(self, bot, limiter, progress, channel_id, text, **kwargs):
+    async def _send_outbox(self, bot, send, limiter, progress, channel_id, text, **kwargs):
         from ._resilience import _outbox_managed_send
 
         payload, checkpoint = progress
         chunks = await self._outbox_chunks(bot, text, payload, checkpoint)
-        if len(chunks) <= 1:
-            return await bot.send_message(channel_id, text, **kwargs)
-
-        sent = payload.get("chunks_sent", 0)
         token = _outbox_managed_send.set(True)
         try:
+            if len(chunks) <= 1:
+                return await send(channel_id, text, **kwargs)
+            sent = payload.get("chunks_sent", 0)
             for index in range(sent, len(chunks)):
                 if index > sent and limiter is not None:
                     await limiter.acquire(channel_id)
-                result = await bot.send_message(channel_id, chunks[index], **kwargs)
+                result = await send(channel_id, chunks[index], **kwargs)
                 if result is False or getattr(result, "status", None) == "failed":
                     return result
                 payload["chunks_sent"] = index + 1
@@ -821,6 +820,7 @@ class DeliveryRouter:
         identity: Optional[str] = None,
         _on_delivered: Optional[Callable[[Any, SessionSource, str], None]] = None,
         _outbox_progress=None,
+        _delivery_source: Optional[str] = None,
     ) -> bool:
         """
         Deliver a message to a target.
@@ -955,11 +955,13 @@ class DeliveryRouter:
                     )
 
             try:
-                send = bot.send_message
+                from ._provenance import delivery_sender
+
+                send = delivery_sender(bot, _delivery_source)
                 if isinstance(origin, _HandoffSource):
                     origin.send_started = True
                 if _outbox_progress is not None:
-                    send = partial(self._send_outbox, bot, limiter, _outbox_progress)
+                    send = partial(self._send_outbox, bot, send, limiter, _outbox_progress)
                 # Thread the resolved thread_id through so a target that names a
                 # thread (Slack thread_ts, Telegram forum topic, Discord thread)
                 # is delivered into that thread. Passed only when present and

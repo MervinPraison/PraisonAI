@@ -109,7 +109,7 @@ export class Repeat<TStep = any> {
         // Replace {{previous}} placeholder with previous result
         let prompt = input;
         if (previousResult !== null) {
-            prompt = prompt.replace(/\{\{previous\}\}/g, previousResult);
+            prompt = prompt.replace(/\{\{previous\}\}/g, () => previousResult);
         }
 
         // Execute based on step type

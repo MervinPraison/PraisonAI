@@ -81,8 +81,31 @@ def _lockfile_fields(home=None):
     return fields or None
 
 
-def _http_json(url, timeout=4.0):
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+def _load_engine_token(home=None):
+    """Return the active engine Bearer token from env or <DATA_DIR>/engine.token."""
+    env_token = os.environ.get("PRAISONAI_ENGINE_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    data_dir = pathlib.Path(home) if home else server.default_data_dir()
+    token_path = data_dir / "engine.token"
+    try:
+        return token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _auth_headers(home=None, extra=None):
+    """Build request headers, attaching Bearer auth whenever a token is available."""
+    headers = dict(extra or {})
+    token = _load_engine_token(home)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _http_json(url, timeout=4.0, home=None):
+    req = urllib.request.Request(url, headers=_auth_headers(home))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -102,7 +125,11 @@ def _live_port(home=None):
         return None
     port = fields["port"]
     try:
-        health = _http_json(f"http://127.0.0.1:{port}/health", timeout=1.5)
+        health = (
+            _http_json(f"http://127.0.0.1:{port}/health", timeout=1.5)
+            if home is None
+            else _http_json(f"http://127.0.0.1:{port}/health", timeout=1.5, home=home)
+        )
     except (urllib.error.URLError, OSError, ValueError):
         return None
     if health.get("ok") is not True:
@@ -144,7 +171,11 @@ def cmd_engine_health(args):
         print("No running engine found (no live lockfile under the data dir).")
         print("Start one with:  praisonai-desktop engine start")
         return 1
-    health = _http_json(f"http://127.0.0.1:{port}/health")
+    health = (
+        _http_json(f"http://127.0.0.1:{port}/health")
+        if args.home is None
+        else _http_json(f"http://127.0.0.1:{port}/health", home=args.home)
+    )
     fields = _lockfile_fields(args.home) or {}
     print(f"port           {port}")
     print(f"pid            {fields.get('pid', '?')}")
@@ -181,7 +212,7 @@ def cmd_chat(args):
     }).encode()
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/chat", data=body,
-        headers={"content-type": "application/json"})
+        headers=_auth_headers(args.home, {"content-type": "application/json"}))
 
     text_chars = 0
     tools_ran = 0
@@ -204,7 +235,8 @@ def cmd_chat(args):
                     # hang: --approve to allow, otherwise deny. A denied tool is
                     # recoverable; a frozen turn is not.
                     _answer_approval(port, payload,
-                                     "allow" if args.approve else "deny")
+                                     "allow" if args.approve else "deny",
+                                     home=args.home)
                 elif event == "error":
                     error = payload.get("message", "unknown error")
     except (urllib.error.URLError, OSError) as exc:
@@ -247,7 +279,7 @@ def _iter_sse(resp):
             event = "message"
 
 
-def _answer_approval(port, payload, choice):
+def _answer_approval(port, payload, choice, home=None):
     """Answer an approval_request so a headless turn does not block on the gate.
 
     Posts the decision to /approve/{id}; failure is swallowed because the turn
@@ -260,7 +292,7 @@ def _answer_approval(port, payload, choice):
     body = json.dumps({"choice": choice}).encode()
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/approve/{aid}", data=body,
-        headers={"content-type": "application/json"})
+        headers=_auth_headers(home, {"content-type": "application/json"}))
     try:
         with urllib.request.urlopen(req, timeout=4.0):
             pass

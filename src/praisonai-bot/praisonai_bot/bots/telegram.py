@@ -218,8 +218,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         from praisonaiagents.bots import create_registry
         from ._callback_store import build_callback_store
         # Telegram puts the stable bot account ID before the token separator.
-        self._callback_store = build_callback_store(
-            "telegram", account_id=token.partition(":")[0],
+        account_id = token.partition(":")[0]
+        self._callback_store = build_callback_store("telegram", account_id=account_id)
+        self._delivery_sources = build_callback_store(
+            "telegram", account_id=account_id, filename="delivery_sources.sqlite",
         )
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
@@ -1813,6 +1815,12 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 )
                 self._record_sent(chat_id, getattr(sent, "message_id", None), chunk)
 
+    async def _record_delivery_source(self, channel_id: str, message_id: str, source: str) -> None:
+        await asyncio.to_thread(
+            self._delivery_sources.put, f"{int(channel_id)}:{message_id}", source,
+            expires_at=time.time() + 30 * 24 * 60 * 60,
+        )
+
     def _record_sent(self, chat_id: int, message_id: Optional[int], text: str) -> None:
         messages = getattr(self, "_sent_messages", None)
         if messages is None or not message_id or not text:
@@ -2637,10 +2645,10 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
         author = "user"
         if author_id is not None and bot_id and str(author_id) == str(bot_id):
             author = "bot"
+        chat_id = getattr(getattr(update.message, "chat", None), "id", None)
         if not quoted_text:
             if author_id is not None and bot_id and author != "bot":
                 return None
-            chat_id = getattr(getattr(update.message, "chat", None), "id", None)
             quoted_text = getattr(bot, "_sent_messages", {}).get((str(chat_id), ref_id))
             if not quoted_text:
                 return None
@@ -2648,6 +2656,24 @@ def _resolve_quoted_ref(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
         return QuotedRef(message_id=ref_id, text=quoted_text, author=author)
     except Exception:  # pragma: no cover — defensive
         return None
+
+
+async def _resolve_delivery_quote(update, bot: "TelegramBot") -> Optional["QuotedRef"]:
+    """Attach persisted send provenance without blocking Telegram's event loop."""
+    ref = _resolve_quoted_ref(update, bot)
+    sources = getattr(bot, "_delivery_sources", None)
+    if ref is None or ref.author != "bot" or not ref.message_id or sources is None:
+        return ref
+    chat_id = getattr(getattr(update.message, "chat", None), "id", None)
+    if chat_id is not None:
+        try:
+            source = await asyncio.to_thread(sources.get, f"{chat_id}:{ref.message_id}")
+            if source:
+                # Older Core can still resolve and render the ordinary quote.
+                ref.source = source
+        except Exception:
+            logger.debug("Could not look up delivery provenance", exc_info=True)
+    return ref
 
 
 def _is_reply_to_bot(update, bot: "TelegramBot") -> bool:
@@ -2721,7 +2747,7 @@ async def process_inbound_telegram_message(
     # Resolve reply/quote context (Issue #5223): when the user taps Reply or
     # quotes an earlier message, attach the referenced content so the agent
     # sees the referent instead of answering context-blind. Best-effort.
-    message.quoted = _resolve_quoted_ref(update, bot)
+    message.quoted = await _resolve_delivery_quote(update, bot)
 
     # Set channel type for pairing system
     message._channel_type = "telegram"

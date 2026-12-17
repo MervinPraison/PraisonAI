@@ -14,22 +14,106 @@ today — ``routes: {group: room:standup}``, ``Bot(agent=room)`` or
 * **Single writer** — the session's per-agent lock serialises turns per room.
 * **Delivery** — the combined reply is returned like any agent reply, so it
   flows through the adapter's existing (outbox-backed) delivery path.
+* **Voices (optional)** — ``voices: {member: channel}`` posts each member's
+  turn through that channel's own bot as soon as the turn finishes, so every
+  agent appears as a separate member of the group. Only a Telegram group or
+  supergroup caller that opens :func:`reply_target` gets this. A turn that is
+  not fully posted (and every turn after it, to keep the order) goes into the
+  primary reply, minus any part a voice already delivered.
+* **Turn callback (optional, async only)** — ``achat(..., on_turn=fn)`` awaits
+  ``fn(member, text)`` inline as each member finishes a non-blank turn (before
+  any voice post), so a caller such as the browser team chat can show the
+  turns one by one. Keep it quick. Without a group target, if a member fails
+  after a turn was shown, the shown turns are kept in ``chat_history`` and the
+  error is re-raised, so do not resend the same prompt on retry.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import inspect
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
 
 logger = logging.getLogger(__name__)
 
 ROOM_ROUTE_PREFIX = "room:"
+
+@dataclass(frozen=True)
+class VoicePost:
+    """Outcome of posting one turn through a member's own bot.
+
+    ``shown`` is true once any part of the turn reached the chat; ``rest`` is
+    the text the primary reply must still carry (``""`` when fully handled).
+    """
+
+    shown: bool = False
+    rest: str = ""
+
+
+# ``(channel, chat_id, thread_id, text) -> VoicePost`` — supplied by the gateway.
+VoiceSender = Callable[[str, str, str, str], Awaitable[VoicePost]]
+
+# ``(member, text) -> None`` — awaited as each member finishes a non-blank turn.
+# Async path only: ``achat(..., on_turn=fn)``.
+TurnCallback = Callable[[str, str], Awaitable[None]]
+
+# Room voices post as separate bots, which only makes sense in a shared chat.
+VOICE_CHAT_TYPES = frozenset({"group", "supergroup"})
+
+
+@dataclass
+class ReplyTarget:
+    """The chat a voiced room posts into for one turn.
+
+    ``delivered`` is set by the room when every turn was posted by its own
+    bot, telling the caller to send nothing more.
+    """
+
+    chat_id: str
+    thread_id: str = ""
+    loop: Optional[asyncio.AbstractEventLoop] = None
+    delivered: bool = False
+
+
+# Bound by :func:`reply_target` for one turn (copied into executor threads).
+# Voice delivery has a gateway-side budget. The extra second lets an expired
+# send return its partial result before the worker's cross-loop watchdog fires.
+_VOICE_POST_TIMEOUT = 60.0
+_VOICE_POST_RETURN_GRACE = 1.0
+
+REPLY_TARGET: contextvars.ContextVar[Optional[ReplyTarget]] = contextvars.ContextVar(
+    "praisonai_bot_room_reply_target", default=None
+)
+
+
+@contextlib.contextmanager
+def reply_target(
+    agent: Any, chat_id: Any, thread_id: Any = "", chat_type: str = ""
+) -> Iterator[Optional[ReplyTarget]]:
+    """Let a voiced room post into this Telegram group chat while the block runs.
+
+    Yields the :class:`ReplyTarget` (``None`` for anything but a voiced room
+    in a group or supergroup). The caller must skip its own send when
+    ``target.delivered`` is true; every other caller gets the room's normal
+    combined reply.
+    """
+    # ``str()``: PTB's ``ChatType`` enum hashes by name, not by value.
+    if not getattr(agent, "voices", None) or not chat_id or str(chat_type) not in VOICE_CHAT_TYPES:
+        yield None
+        return
+    target = ReplyTarget(str(chat_id), str(thread_id or ""), asyncio.get_running_loop())
+    token = REPLY_TARGET.set(target)
+    try:
+        yield target
+    finally:
+        REPLY_TARGET.reset(token)
 
 
 @dataclass(frozen=True)
@@ -96,9 +180,20 @@ class GatewayRoom:
         Bot("telegram", agent=room).start()
     """
 
-    def __init__(self, config: RoomConfig, agents: Mapping[str, Any], *, routing: str = "mentions") -> None:
+    def __init__(
+        self,
+        config: RoomConfig,
+        agents: Mapping[str, Any],
+        *,
+        routing: str = "mentions",
+        voices: Optional[Mapping[str, str]] = None,
+        voice_sender: Optional[VoiceSender] = None,
+    ) -> None:
         self.config = config
         self.routing = _validate_routing(routing)
+        # member id -> channel name whose bot posts that member's turns.
+        self.voices: Dict[str, str] = {str(k): str(v) for k, v in (voices or {}).items()}
+        self.voice_sender = voice_sender
         self.agents = {}
         for aid, agent in agents.items():
             member = _private(aid, agent)
@@ -244,30 +339,138 @@ class GatewayRoom:
 
         return reply
 
+    async def _post_voice(self, target: ReplyTarget, agent_id: str, content: str) -> VoicePost:
+        """Post one turn through the member's own channel bot."""
+        channel = self.voices.get(agent_id)
+        if not channel or self.voice_sender is None:
+            return VoicePost(rest=content)
+        send = self.voice_sender(channel, target.chat_id, target.thread_id, content)
+        try:
+            running = asyncio.get_running_loop()
+            if target.loop is None or target.loop is running or target.loop.is_closed():
+                post = await send
+            else:
+                # The turn runs on a worker loop; the channel bots live on the gateway loop.
+                future = asyncio.run_coroutine_threadsafe(send, target.loop)
+                try:
+                    post = await asyncio.wait_for(
+                        asyncio.wrap_future(future), _VOICE_POST_TIMEOUT + _VOICE_POST_RETURN_GRACE
+                    )
+                except asyncio.TimeoutError:
+                    future.cancel()
+                    raise
+        except Exception:
+            logger.warning(
+                "Room %r voice %r could not post via %r; keeping it in the reply",
+                self.config.name, agent_id, channel, exc_info=True,
+            )
+            return VoicePost(rest=content)
+        return post if isinstance(post, VoicePost) else VoicePost(rest=content)
+
     # ── agent-shaped surface consumed by BotSessionManager ──────────────
     async def achat(
         self,
         prompt: str,
         attachments: Optional[List[str]] = None,
         cancel_token: Any = None,
+        on_turn: Optional[TurnCallback] = None,
         **_: Any,
     ) -> str:
-        return await self._run(prompt, False, attachments, cancel_token)
+        return await self._run(prompt, False, attachments, cancel_token, on_turn)
 
     async def _run(
-        self, prompt: str, blocking: bool, attachments: Any, cancel_token: Any
+        self,
+        prompt: str,
+        blocking: bool,
+        attachments: Any,
+        cancel_token: Any,
+        on_turn: Optional[TurnCallback] = None,
     ) -> str:
         opts = {k: v for k, v in (("attachments", attachments), ("cancel_token", cancel_token)) if v}
         if cancel_token is not None and cancel_token.is_set():
             raise InterruptedError(f"room {self.config.name!r} run cancelled")
+        target = REPLY_TARGET.get() if self.voices else None
+        # One ``(speaker, rest)`` per non-blank turn, in turn order; ``rest`` is
+        # what the primary reply still carries ("" = handled by the voice).
+        outcomes: List[tuple] = []
+        shown = False  # any part of any turn reached the chat
+        viewed = False  # an on_turn callback showed a turn to its viewer
+        pending_reply = False
+        # A finished turn the room has not recorded yet: the room appends a
+        # turn only after its reply returns, so a stop while the turn is being
+        # shown would otherwise drop it from history.
+        inflight: RoomEvent | None = None
+
+        def voiced(aid: str, speak: Any) -> Any:
+            if target is None and on_turn is None:
+                return speak
+
+            async def reply(transcript: str) -> str:
+                nonlocal shown, viewed, pending_reply, inflight
+                rnd = room._scheduled_round(aid)  # the round the room tags this turn with
+                content = await speak(transcript) or ""
+                if not content.strip():
+                    return content  # a blank turn has nothing to show
+                inflight = RoomEvent(speaker=aid, content=content, round=rnd)
+                out = await show(content)
+                inflight = None  # returned normally: the room records it now
+                return out
+
+            async def show(content: str) -> str:
+                nonlocal shown, viewed, pending_reply
+                if on_turn is not None:
+                    try:
+                        await on_turn(aid, content)
+                        viewed = True
+                    except Exception:  # a viewer's error must not stop the team
+                        logger.warning("Room %r on_turn failed for %r", self.config.name, aid, exc_info=True)
+                if target is None:
+                    # No voice posted this turn: ``shown`` stays False, so the
+                    # reply below is the full combined text as before.
+                    return content
+                if pending_reply:
+                    # An earlier turn is waiting for the primary reply; posting
+                    # this one now would show the group the turns out of order.
+                    outcomes.append((aid, content))
+                    return content
+                post = await self._post_voice(target, aid, content)
+                shown = shown or post.shown
+                pending_reply = bool(post.rest)
+                outcomes.append((aid, post.rest))
+                return content
+
+            return reply
+
         room = Room(
             self.config,
-            {aid: self._speaker(aid, a, blocking, opts) for aid, a in self.agents.items()},
+            {aid: voiced(aid, self._speaker(aid, a, blocking, opts)) for aid, a in self.agents.items()},
             planner=self._planner() if self.routing == "auto" else None,
         )
         room.transcript = self._to_events(self.chat_history)
         opener = await self._opener(prompt, cancel_token)
-        turns = await room.on_message(opener)
+        stopped = False
+        failure: Optional[BaseException] = None
+        start = len(room.transcript) + 1  # first reply, after the opener
+        try:
+            turns = await room.on_message(opener)
+        except (Exception, asyncio.CancelledError) as exc:  # incl. InterruptedError
+            # A group run counts only what reached the group; a callback-only
+            # run (no target) counts what the viewer saw.
+            if not (shown or (viewed and target is None)):
+                raise  # nothing reached anyone: the turn stays retryable
+            # Someone already saw some turns: keep them (with their rounds) in
+            # history so a retry does not redo them.
+            turns = list(room.transcript[start:])
+            if inflight is not None:
+                turns.append(inflight)  # stopped while it was being shown
+            # A user's stop is normal: no traceback. A real error keeps one.
+            user_stop = isinstance(exc, (asyncio.CancelledError, InterruptedError))
+            logger.log(
+                logging.INFO if user_stop else logging.WARNING,
+                "Room %r stopped early; keeping %d finished turn(s)",
+                self.config.name, len(turns), exc_info=not user_stop,
+            )
+            stopped, failure = True, exc
 
         spoken = [t for t in turns if t.content and not t.passed]
         history = list(self.chat_history or [])
@@ -284,7 +487,22 @@ class GatewayRoom:
                 routing = history[-1].setdefault("metadata", {}).setdefault("room_routing", {})
                 routing.setdefault("silent_turns", []).append([t.speaker, t.round, t.passed])
         self.chat_history = history
-        return "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
+        combined = "\n\n".join(f"**{t.speaker}**: {t.content}" for t in spoken)
+        # Turns are saved; the caller still sees the error. A task cancel is
+        # always passed on, on the group path too.
+        if failure is not None and (target is None or isinstance(failure, asyncio.CancelledError)):
+            raise failure
+        if target is None:
+            return combined
+        # Per-turn outcomes, in turn order: only what no voice delivered
+        # (including the unsent tail of a partly posted turn) is sent again.
+        rest = [f"**{aid}**: {text}" for aid, text in outcomes if text]
+        if spoken and not rest and not stopped:
+            target.delivered = True  # the caller sends nothing more
+            return combined  # still returned for the session's records
+        if stopped:
+            rest.append("_The team stopped early; see the gateway log._")
+        return "\n\n".join(rest)
 
     async def astart(self, prompt: str, **kwargs: Any) -> str:
         return await self.achat(prompt, **kwargs)
@@ -294,9 +512,11 @@ class GatewayRoom:
         prompt: str,
         attachments: Optional[List[str]] = None,
         cancel_token: Any = None,
-        **_: Any,
+        **kwargs: Any,
     ) -> str:
         """Sync entry point (the session runs this in an executor thread)."""
+        if kwargs.get("on_turn") is not None:
+            raise TypeError("on_turn is supported by achat() only")
         return asyncio.run(self._run(prompt, True, attachments, cancel_token))
 
     def start(self, prompt: str, **kwargs: Any) -> str:
@@ -343,10 +563,31 @@ def _supported(fn: Any, opts: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in opts.items() if k in params}
 
 
+def _validate_voices(name: str, voices: Any, roster: Sequence[str]) -> Dict[str, str]:
+    """Return a ``member -> channel`` map, rejecting ids not on the roster."""
+    if voices is None:
+        return {}
+    if not isinstance(voices, Mapping):
+        raise ValueError(f"room {name!r}: voices must map member ids to channel names")
+    unknown = [str(k) for k in voices if str(k) not in roster]
+    if unknown:
+        raise ValueError(f"room {name!r}: voices {unknown} are not on the roster")
+    bad = [str(k) for k, v in voices.items() if not isinstance(v, str) or not v.strip()]
+    if bad:
+        raise ValueError(f"room {name!r}: voices {bad} need a channel name")
+    return {str(k): str(v) for k, v in voices.items()}
+
+
 def build_rooms(
-    rooms_cfg: Optional[Mapping[str, Any]], agents: Mapping[str, Any]
+    rooms_cfg: Optional[Mapping[str, Any]],
+    agents: Mapping[str, Any],
+    voice_sender: Optional[VoiceSender] = None,
 ) -> Dict[str, GatewayRoom]:
-    """Build ``{"room:<name>": GatewayRoom}`` from a parsed ``rooms:`` YAML block."""
+    """Build ``{"room:<name>": GatewayRoom}`` from a parsed ``rooms:`` YAML block.
+
+    ``voice_sender`` posts a turn through a named channel's bot; rooms with
+    ``voices`` use it (see :class:`GatewayRoom`).
+    """
     rooms: Dict[str, GatewayRoom] = {}
     for name, data in (rooms_cfg or {}).items():
         config = RoomConfig.from_dict(str(name), data or {})
@@ -359,6 +600,10 @@ def build_rooms(
             )
         members = {a: agents[a] for a in config.roster if a in agents}
         rooms[f"{ROOM_ROUTE_PREFIX}{config.name}"] = GatewayRoom(
-            config, members, routing=(data or {}).get("routing", "mentions")
+            config,
+            members,
+            routing=(data or {}).get("routing", "mentions"),
+            voices=_validate_voices(config.name, (data or {}).get("voices"), config.roster),
+            voice_sender=voice_sender,
         )
     return rooms

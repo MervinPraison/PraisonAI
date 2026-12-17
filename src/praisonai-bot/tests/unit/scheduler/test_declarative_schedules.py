@@ -116,6 +116,46 @@ def test_job_from_config_delivery():
     assert job.delivery.channel_id == "12345"
 
 
+def test_schedule_tz_is_validated_and_carried_to_the_job():
+    from praisonai_bot.bots._config_schema import ScheduleConfigSchema
+    from praisonai_bot.scheduler import schedule_job_from_config
+
+    assert ScheduleConfigSchema(**_spec(tz="Europe/London")).tz == "Europe/London"
+    with pytest.raises(ValueError, match="Unknown IANA timezone"):
+        ScheduleConfigSchema(**_spec(tz="Mars/Olympus"))
+
+    job = schedule_job_from_config("brief", _spec(every=None, at="2030-01-01T07:00:00", tz="Europe/London"))
+    assert job.schedule.tz == "Europe/London"
+    assert job.schedule.at.endswith("+00:00")  # 07:00 London in January is UTC+0
+
+    summer = schedule_job_from_config("brief", _spec(every=None, at="2030-07-01T07:00:00", tz="Europe/London"))
+    assert summer.schedule.at.endswith("+01:00")  # British Summer Time
+
+
+def test_cron_schedule_tz_fires_at_local_time_across_dst():
+    pytest.importorskip("croniter")
+    from datetime import datetime, timezone
+    from praisonaiagents.scheduler.due import next_fire_time
+    from praisonai_bot.scheduler import schedule_job_from_config
+
+    job = schedule_job_from_config("brief", _spec(every=None, cron="0 7 * * *", tz="Europe/London"))
+    assert job.schedule.tz == "Europe/London"
+
+    def next_utc(base):
+        ts = next_fire_time(job.schedule.cron_expr, base.timestamp(), job.schedule.tz)
+        return datetime.fromtimestamp(ts, timezone.utc)
+
+    # Clocks go forward on 31 Mar 2030: 07:00 London moves from 07:00 to 06:00 UTC.
+    assert next_utc(datetime(2030, 3, 29, 12, tzinfo=timezone.utc)) == datetime(2030, 3, 30, 7, tzinfo=timezone.utc)
+    assert next_utc(datetime(2030, 3, 30, 12, tzinfo=timezone.utc)) == datetime(2030, 3, 31, 6, tzinfo=timezone.utc)
+
+
+def test_schedule_without_tz_is_unchanged():
+    from praisonai_bot.scheduler import schedule_job_from_config
+
+    assert schedule_job_from_config("brief", _spec()).schedule.tz is None
+
+
 def test_job_from_config_failure_deliver():
     from praisonai_bot.scheduler import schedule_job_from_config
     from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
@@ -363,7 +403,30 @@ def test_cli_idle_schedule_uses_yaml_contract(tmp_path):
     spec = yaml.safe_load(target.read_text())["schedules"]["digest"]
     job = schedule_job_from_config("digest", spec)
     assert (job.idle_only, job.idle_threshold_seconds) == (True, 120)
-    assert (job.session_target, job.delivery.session_id) == ("main", "live")
+    assert (job.session_target, job.session_id, job.delivery.session_id) == ("main", "live", "live")
+
+
+def test_cli_rejects_new_session_binding_on_older_core(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from praisonaiagents.scheduler import models
+    from praisonai_bot.cli.commands.gateway import app
+
+    class LegacyScheduleJob:
+        pass
+
+    monkeypatch.setattr(models, "ScheduleJob", LegacyScheduleJob)
+    target = tmp_path / "gateway.yaml"
+    target.write_text("schedules: {}\n")
+    result = CliRunner().invoke(app, [
+        "schedule", "add", "digest", "--every", "10s", "--agent", "test",
+        "--prompt", "news", "--config", str(target), "--channel", "telegram",
+        "--session-id", "live", "--session-target", "main",
+    ])
+
+    assert result.exit_code != 0
+    assert "session_id requires a newer praisonaiagents package" in result.output
+    assert target.read_text() == "schedules: {}\n"
 
 
 def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
@@ -378,3 +441,35 @@ def test_idle_schedule_retains_legacy_numeric_interval_and_channel():
     assert job.schedule.every_seconds == 3600
     assert job.delivery.channel_id == "42"
     assert job.idle_only and job.session_target == "main"
+
+
+def test_yaml_session_binds_a_silent_job_without_delivery():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config(
+        "recheck", _spec(deliver=None, session_target="main", session_id="case-17"),
+    )
+    assert (job.session_target, job.session_id, job.delivery) == ("main", "case-17", None)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"session_id": "case-17"},  # isolated: delivery or session alone never binds
+    {"session_id": " ", "session_target": "main"},
+])
+def test_yaml_session_requires_main_target(overrides):
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    with pytest.raises(ValueError, match="session_id requires"):
+        schedule_job_from_config("recheck", _spec(**overrides))
+
+
+
+def test_yaml_idle_guard_accepts_silent_execution_session():
+    from praisonai_bot.scheduler.config_loader import schedule_job_from_config
+
+    job = schedule_job_from_config(
+        "recheck", _spec(deliver=None, session_target="main", session_id="case-17", idle_only=True),
+    )
+    assert job.idle_only
+    assert job.execution_session_id == "case-17"
+    assert job.delivery is None
