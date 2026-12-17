@@ -729,6 +729,30 @@ class CDPBrowserAgent:
                         "success": False,
                         "error": "type action requires a string 'value' (or 'text')",
                     }
+                if value == "":
+                    # Empty insertion does not clear a collapsed selection. Confirm
+                    # the requested editable element owns focus before using keys.
+                    focus = await self._send("Runtime.evaluate", {
+                        "expression": (
+                            f"(function(){{const el=document.querySelector({js_string(selector)});"
+                            "if(!el || !(el.isContentEditable || el.matches("
+                            "'input:not([readonly]):not([disabled]),"
+                            "textarea:not([readonly]):not([disabled])')))return false;"
+                            "el.focus();return document.activeElement===el;})()"
+                        ),
+                        "returnByValue": True,
+                    })
+                    if not focus.get("result", {}).get("value"):
+                        return {
+                            "success": False,
+                            "error": f"selector matched no focusable editable element: {selector}",
+                        }
+                    await self._send("Input.dispatchKeyEvent", {
+                        "type": "rawKeyDown",
+                        "commands": ["SelectAll", "DeleteBackward"],
+                    })
+                    return {"success": True}
+
                 # Focus element and type; verify the selector matched an element
                 focus_result = await self._send("Runtime.evaluate", {
                     "expression": (
@@ -741,14 +765,6 @@ class CDPBrowserAgent:
                     return {"success": False, "error": f"selector matched no element: {selector}"}
                 await asyncio.sleep(0.2)
                 
-                if value == "":
-                    # Empty insertion does not delete a collapsed selection in Chromium.
-                    await self._send("Input.dispatchKeyEvent", {
-                        "type": "rawKeyDown",
-                        "commands": ["SelectAll", "DeleteBackward"],
-                    })
-                    return {"success": True}
-
                 # Clear existing text
                 await self._send("Input.insertText", {"text": ""})
                 

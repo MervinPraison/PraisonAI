@@ -49,6 +49,22 @@ async def test_cdp_type_accepts_explicit_empty_value():
 
 
 @pytest.mark.asyncio
+async def test_cdp_type_clear_stops_when_target_does_not_take_focus():
+    browser = CDPBrowserAgent(port=0, record_session=False)
+    browser._send = AsyncMock(return_value={"result": {"value": False}})
+
+    result = await browser._execute_action(
+        {"action": "type", "selector": "#static", "value": ""}
+    )
+
+    assert result["success"] is False
+    assert "focusable editable" in result["error"]
+    assert browser._send.await_count == 1
+    expression = browser._send.await_args.args[1]["expression"]
+    assert "document.activeElement===el" in expression
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fields, expected", [
     ({"value": "first", "text": "ignored"}, "first"),
     ({"text": "alias"}, "alias"),
