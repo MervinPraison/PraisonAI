@@ -140,10 +140,42 @@ def test_resume_false_sets_a_new_deadline():
     past = _iso(datetime.now(timezone.utc) - timedelta(seconds=5))
     _seed(past)
     fresh = _make_agent()
-    fresh._init_session_store()  # resume=False never loads (or creates) it
-    fresh.run_autonomous = lambda task, **kw: "ok"
+    def dispatch(task, **kwargs):
+        assert 0 < kwargs["timeout_seconds"] <= 60
+        assert _persisted(fresh)["deadline_utc"] != past
+        return "ok"
+
+    fresh.run_autonomous = dispatch
     fresh.run_goal(
         "Fix the failing tests", goal=GOAL, max_turns=5,
         timeout_seconds=60, resume=False,
     )
     assert _persisted(fresh)["deadline_utc"] != past
+
+
+
+@pytest.mark.parametrize("saved", ["2027-01-01T12:00:00", "invalid", 123])
+def test_invalid_saved_deadline_keeps_the_requested_timeout(saved):
+    _seed(saved)
+    agent = _make_agent()
+
+    def dispatch(task, **kwargs):
+        assert 0 < kwargs["timeout_seconds"] <= 30
+        return "ok"
+
+    agent.run_autonomous = dispatch
+    assert agent.run_goal("Fix tests", goal=GOAL, timeout_seconds=30) == "ok"
+
+
+def test_a_shorter_resume_timeout_is_respected():
+    deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
+    _seed(deadline)
+    agent = _make_agent()
+
+    def dispatch(task, **kwargs):
+        assert kwargs["timeout_seconds"] == 5
+        return "ok"
+
+    agent.run_autonomous = dispatch
+    assert agent.run_goal("Fix tests", goal=GOAL, timeout_seconds=5) == "ok"
+    assert _persisted(agent)["deadline_utc"] == deadline

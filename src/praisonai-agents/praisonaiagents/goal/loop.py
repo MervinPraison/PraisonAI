@@ -61,16 +61,18 @@ class GoalLoopMixin:
         except Exception as exc:  # pragma: no cover - persistence is best-effort
             logger.debug("Persisting goal state failed: %s", exc)
 
-    def _load_goal_state(self) -> Optional["GoalState"]:
-        """Load a persisted GoalState from the session store, if any."""
-        # The store is created lazily on the first chat(); a fresh Agent in a
-        # new process would otherwise see no store and restart the goal.
+    def _ensure_goal_session_store(self) -> None:
+        """Initialize the lazy session store before goal metadata access."""
         init_store = getattr(self, "_init_session_store", None)
         if init_store is not None:
             try:
                 init_store()
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.debug("Initialising session store failed: %s", exc)
+
+    def _load_goal_state(self) -> Optional["GoalState"]:
+        """Load a persisted GoalState from the session store, if any."""
+        self._ensure_goal_session_store()
         store = getattr(self, "_session_store", None) or getattr(
             self, "session_store", None
         )
@@ -288,25 +290,28 @@ class GoalLoopMixin:
         from datetime import datetime, timedelta, timezone
 
         now = datetime.now(timezone.utc)
-        if state.deadline_utc is None:
-            timeout = kwargs.get("timeout_seconds")
-            if timeout:
-                deadline = now + timedelta(seconds=float(timeout))
-                state.deadline_utc = deadline.isoformat().replace("+00:00", "Z")
-                self._persist_goal_state()
-            return None
-        try:
-            deadline = datetime.fromisoformat(
-                state.deadline_utc.replace("Z", "+00:00")
-            )
-        except ValueError:
-            logger.warning(
-                "Ignoring malformed goal deadline %r", state.deadline_utc
-            )
-            return None
+        timeout = kwargs.get("timeout_seconds")
+        deadline = None
+        if state.deadline_utc is not None:
+            try:
+                deadline = datetime.fromisoformat(state.deadline_utc.replace("Z", "+00:00"))
+                if deadline.utcoffset() is None:
+                    raise ValueError("goal deadline needs a UTC offset")
+            except (AttributeError, TypeError, ValueError):
+                logger.warning("Ignoring malformed goal deadline")
+                state.deadline_utc = None
+                deadline = None
+        if deadline is None:
+            if not timeout:
+                return None
+            deadline = now + timedelta(seconds=float(timeout))
+            state.deadline_utc = deadline.isoformat().replace("+00:00", "Z")
+            self._ensure_goal_session_store()
+            self._persist_goal_state()
+        now = datetime.now(timezone.utc)
         remaining = (deadline - now).total_seconds()
         if remaining > 0:
-            kwargs["timeout_seconds"] = remaining
+            kwargs["timeout_seconds"] = min(remaining, float(timeout)) if timeout else remaining
             return None
         from ..agent.autonomy import AutonomyResult
 
