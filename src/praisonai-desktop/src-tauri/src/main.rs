@@ -329,17 +329,42 @@ fn begin_session_transition<'a>(
     (guard, epoch)
 }
 
+/// Clear `emergency_stopped` ONLY if `session_epoch` still equals `expected_epoch`.
+///
+/// Re-checks `session_epoch` immediately after storing `false` so even if a
+/// lock-free inline emergency stop raced in between the initial check and the
+/// store, the stop latch is restored immediately. Returns `true` if the clear
+/// held for `expected_epoch`, or `false` if a newer stop/transition superseded it.
+fn clear_emergency_stop_for_epoch(
+    session_epoch: &AtomicU64,
+    emergency_stopped: &AtomicBool,
+    expected_epoch: u64,
+) -> bool {
+    if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+        return false;
+    }
+    emergency_stopped.store(false, Ordering::SeqCst);
+    if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+        emergency_stopped.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 /// Acquire `lifecycle_lock`, advance `session_epoch`, and clear `emergency_stopped`
-/// atomically so any delayed `on_stop_with_token` from an earlier stop cannot re-latch
-/// `emergency_stopped` or tear down the resumed session.
+/// guarded by the resume epoch so:
+/// - any delayed `on_stop_with_token` from an earlier stop cannot re-latch
+///   `emergency_stopped` or tear down the resumed session, and
+/// - any newer lock-free emergency stop that advances `session_epoch` concurrently
+///   cannot have its `emergency_stopped` latch wiped by this older resume.
 fn resume_session_clearing_emergency_stop(
     lifecycle_lock: &Mutex<()>,
     session_epoch: &AtomicU64,
     emergency_stopped: &AtomicBool,
 ) -> u64 {
-    let (_guard, epoch) = begin_session_transition(lifecycle_lock, session_epoch);
-    emergency_stopped.store(false, Ordering::SeqCst);
-    epoch
+    let (_guard, resume_epoch) = begin_session_transition(lifecycle_lock, session_epoch);
+    clear_emergency_stop_for_epoch(session_epoch, emergency_stopped, resume_epoch);
+    resume_epoch
 }
 
 /// Execute `teardown` while holding `lifecycle_lock` ONLY if no newer session
@@ -899,27 +924,61 @@ fn send_bridge_notification(state: &AppState, req: JsonRpcRequest) {
     }
 }
 
-/// Immediately tear down all `computer-*` overlays, broadcast an async `stop`
-/// notification over `BridgeServerHandle`, reset tray status to `Idle`, and
-/// notify the `main` window with `computer-emergency-stop`.
-fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> OverlayStatus {
-    let mut engine_stop_target: Option<(u16, String)> = None;
-    let overlay_status = if let Some(state) = app.try_state::<AppState>() {
-        // Gate native input dispatch immediately until an explicit restart clears it.
+/// Lock-free inline Emergency Stop latch safe to invoke directly on the AppKit
+/// main thread (tray, global hotkey, or Tauri command entry). Gates native input
+/// dispatch immediately and issues a monotonic `session_epoch` stop token so the
+/// off-main-thread teardown can run under `lifecycle_lock` without deadlocking.
+fn latch_computer_emergency_stop_immediate(app: &tauri::AppHandle) -> u64 {
+    if let Some(state) = app.try_state::<AppState>() {
+        // Gate native input dispatch immediately until an explicit restart/resume clears it.
         state.emergency_stopped.store(true, Ordering::SeqCst);
-        let st = {
-            let (_lifecycle_guard, _epoch) =
-                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
-            let _ = release_all_modifiers_native();
-            let _ = state.audio.stop();
-            #[cfg(target_os = "macos")]
-            stop_macos_preemption_monitor(&state.preemption_monitor);
-            overlay::close_overlay_stopped(app, &state.overlay)
-                .unwrap_or_else(|_| overlay::status(app, &state.overlay))
-        };
-        send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
-        engine_stop_target = active_engine_target(&state);
-        st
+        return issue_session_stop_token(&state.session_epoch);
+    }
+    0
+}
+
+/// Blocking off-main-thread Emergency Stop teardown: acquires `lifecycle_lock`
+/// via `run_guarded_stop_teardown`, tears down all `computer-*` overlays,
+/// broadcasts an async `stop` notification over `BridgeServerHandle`, resets
+/// tray status to `Idle`, and notifies the `main` window with `computer-emergency-stop`.
+///
+/// MUST NEVER be called synchronously on the macOS AppKit main thread.
+fn run_computer_emergency_stop_teardown(
+    app: &tauri::AppHandle,
+    source: &str,
+    stop_token: u64,
+) -> OverlayStatus {
+    let mut engine_stop_target: Option<(u16, String)> = None;
+    let mut ran_teardown = true;
+    let overlay_status = if let Some(state) = app.try_state::<AppState>() {
+        let mut torn_down_status: Option<OverlayStatus> = None;
+        ran_teardown = run_guarded_stop_teardown(
+            &state.lifecycle_lock,
+            &state.session_epoch,
+            stop_token,
+            || {
+                // `run_guarded_stop_teardown` holds `lifecycle_lock` and verified
+                // `session_epoch == stop_token` (or legacy `stop_token == 0`), so
+                // unconditionally re-latching here restores the stop latch if an
+                // older racing resume cleared it without undoing any newer resume.
+                state.emergency_stopped.store(true, Ordering::SeqCst);
+                let _ = release_all_modifiers_native();
+                let _ = state.audio.stop();
+                #[cfg(target_os = "macos")]
+                stop_macos_preemption_monitor(&state.preemption_monitor);
+                torn_down_status = Some(
+                    overlay::close_overlay_stopped(app, &state.overlay)
+                        .unwrap_or_else(|_| overlay::status(app, &state.overlay)),
+                );
+            },
+        );
+        if ran_teardown {
+            send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
+            engine_stop_target = active_engine_target(&state);
+            torn_down_status.unwrap_or_else(|| overlay::status(app, &state.overlay))
+        } else {
+            overlay::status(app, &state.overlay)
+        }
     } else {
         OverlayStatus {
             active: false,
@@ -931,6 +990,10 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> Over
             generation_id: 0,
         }
     };
+
+    if !ran_teardown {
+        return overlay_status;
+    }
 
     if let Some((port, token)) = engine_stop_target {
         let reason = source.to_string();
@@ -958,59 +1021,95 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> Over
     overlay_status
 }
 
-/// Toggle Live Guide overlay + IPC bridge notification + `main` window event.
-fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
-    let next = tray::current_computer_status().toggle_guide();
-    let starting = next != ComputerTrayStatus::Idle;
+/// Non-blocking main-thread entrypoint for tray/hotkey Emergency Stop: latches
+/// `emergency_stopped` and advances `session_epoch` inline (0ms, lock-free) and
+/// offloads `lifecycle_lock` + overlay teardown onto `spawn_blocking`.
+fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) {
+    let stop_token = latch_computer_emergency_stop_immediate(app);
+    let app_handle = app.clone();
+    let src = source.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = run_computer_emergency_stop_teardown(&app_handle, &src, stop_token);
+    });
+}
 
-    if let Some(state) = app.try_state::<AppState>() {
-        if starting {
-            if state.safe_mode {
+/// Toggle Live Guide overlay + IPC bridge notification + `main` window event.
+///
+/// Offloads `lifecycle_lock` acquisition and overlay open/close onto
+/// `tauri::async_runtime::spawn_blocking` so main-thread tray/hotkey handlers
+/// never block waiting on `lifecycle_lock`.
+fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
+    let app_handle = app.clone();
+    let src = source.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (next, starting) = if let Some(state) = app_handle.try_state::<AppState>() {
+            if state.safe_mode
+                && tray::current_computer_status().toggle_guide() != ComputerTrayStatus::Idle
+            {
                 eprintln!("[praisonai] live guide disabled in Safe Mode");
                 return;
             }
-            let (_lifecycle_guard, _epoch) =
-                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
-            state.emergency_stopped.store(false, Ordering::SeqCst);
-            if let Err(e) = overlay::open_overlay(app, &state.overlay) {
-                eprintln!("[praisonai] could not open overlay for live guide: {e}");
-            } else {
-                #[cfg(target_os = "macos")]
-                start_macos_preemption_monitor(app, &state.preemption_monitor);
-            }
+            let (next, starting) = {
+                let (_lifecycle_guard, epoch) =
+                    begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
+                let next = tray::current_computer_status().toggle_guide();
+                let starting = next != ComputerTrayStatus::Idle;
+                if starting {
+                    if state.safe_mode {
+                        eprintln!("[praisonai] live guide disabled in Safe Mode");
+                        return;
+                    }
+                    clear_emergency_stop_for_epoch(
+                        &state.session_epoch,
+                        &state.emergency_stopped,
+                        epoch,
+                    );
+                    if let Err(e) = overlay::open_overlay(&app_handle, &state.overlay) {
+                        eprintln!("[praisonai] could not open overlay for live guide: {e}");
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        start_macos_preemption_monitor(&app_handle, &state.preemption_monitor);
+                    }
+                } else {
+                    #[cfg(target_os = "macos")]
+                    stop_macos_preemption_monitor(&state.preemption_monitor);
+                    let _ = overlay::close_overlay(&app_handle, &state.overlay);
+                }
+                tray::set_computer_status(&app_handle, next);
+                (next, starting)
+            };
+
+            send_bridge_notification(
+                &state,
+                JsonRpcRequest::new(
+                    None,
+                    "computer.toggle_guide",
+                    serde_json::json!({
+                        "action": if starting { "start" } else { "stop" },
+                        "active": starting,
+                        "source": &src,
+                    }),
+                ),
+            );
+            (next, starting)
         } else {
-            let (_lifecycle_guard, _epoch) =
-                begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
-            #[cfg(target_os = "macos")]
-            stop_macos_preemption_monitor(&state.preemption_monitor);
-            let _ = overlay::close_overlay(app, &state.overlay);
-        }
+            let next = tray::current_computer_status().toggle_guide();
+            let starting = next != ComputerTrayStatus::Idle;
+            tray::set_computer_status(&app_handle, next);
+            (next, starting)
+        };
 
-        send_bridge_notification(
-            &state,
-            JsonRpcRequest::new(
-                None,
-                "computer.toggle_guide",
-                serde_json::json!({
-                    "action": if starting { "start" } else { "stop" },
-                    "active": starting,
-                    "source": source,
-                }),
-            ),
+        let _ = app_handle.emit_to(
+            "main",
+            "computer-toggle-guide",
+            serde_json::json!({
+                "action": if starting { "start" } else { "stop" },
+                "active": starting,
+                "source": src,
+                "status": next.as_str(),
+            }),
         );
-    }
-
-    tray::set_computer_status(app, next);
-    let _ = app.emit_to(
-        "main",
-        "computer-toggle-guide",
-        serde_json::json!({
-            "action": if starting { "start" } else { "stop" },
-            "active": starting,
-            "source": source,
-            "status": next.as_str(),
-        }),
-    );
+    });
 }
 
 /// Toggle Computer Use pause/resume + IPC bridge notification + `main` window event.
@@ -1054,9 +1153,7 @@ fn handle_computer_tray_action(app: &tauri::AppHandle, action: TrayAction) {
     match action {
         TrayAction::ComputerToggleGuide => trigger_computer_toggle_guide(app, "tray"),
         TrayAction::ComputerTogglePause => trigger_computer_toggle_pause(app, "tray"),
-        TrayAction::ComputerEmergencyStop => {
-            let _ = trigger_computer_emergency_stop(app, "tray");
-        }
+        TrayAction::ComputerEmergencyStop => trigger_computer_emergency_stop(app, "tray"),
         TrayAction::Show | TrayAction::Settings | TrayAction::Quit => {}
     }
 }
@@ -1086,7 +1183,7 @@ fn register_computer_hotkeys(app: &tauri::AppHandle) {
         .with_handler(move |app, shortcut, event| {
             match hotkey_action_for_event(shortcut.id(), event.state, emergency_id, guide_id) {
                 Some(GlobalHotkeyAction::EmergencyStop) => {
-                    let _ = trigger_computer_emergency_stop(app, "hotkey");
+                    trigger_computer_emergency_stop(app, "hotkey");
                 }
                 Some(GlobalHotkeyAction::ToggleGuide) => {
                     trigger_computer_toggle_guide(app, "hotkey");
@@ -3203,10 +3300,15 @@ impl BridgeHandler for DesktopBridgeHandler {
                 &state.session_epoch,
                 stop_token,
                 || {
-                    // `on_stop_immediate` already latched `emergency_stopped` synchronously
-                    // inline when issuing a non-zero `stop_token`. Only latch here for direct
-                    // legacy `on_stop` callers (`stop_token == 0`).
-                    if stop_token == 0 && is_emergency {
+                    // `run_guarded_stop_teardown` holds `lifecycle_lock` and has already
+                    // verified that no newer session transition advanced `session_epoch`
+                    // past `stop_token` (or `stop_token == 0` for legacy callers).
+                    // Unconditionally restoring `emergency_stopped` here when
+                    // `is_emergency` is true cannot undo a newer `computer_resume`
+                    // (which would have skipped this closure), and guarantees the stop
+                    // latch is restored if an older racing resume cleared it right before
+                    // this newer matching stop.
+                    if is_emergency {
                         state.emergency_stopped.store(true, Ordering::SeqCst);
                     }
                     let _ = self.audio.stop();
@@ -3979,42 +4081,61 @@ async fn computer_overlay_open(
     if state.safe_mode {
         return Err("Computer overlay is disabled in Safe Mode".into());
     }
-    let (_lifecycle_guard, _epoch) =
-        begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
-    state.emergency_stopped.store(false, Ordering::SeqCst);
-    let st = overlay::open_overlay(&app, &state.overlay)?;
-    if tray::current_computer_status() == ComputerTrayStatus::Idle {
-        tray::set_computer_status(&app, ComputerTrayStatus::Observing);
-    }
-    #[cfg(target_os = "macos")]
-    start_macos_preemption_monitor(&app, &state.preemption_monitor);
-    Ok(st)
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_handle.try_state::<AppState>() else {
+            return Err("app state unavailable".into());
+        };
+        let (_lifecycle_guard, epoch) =
+            begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
+        clear_emergency_stop_for_epoch(
+            &state.session_epoch,
+            &state.emergency_stopped,
+            epoch,
+        );
+        let st = overlay::open_overlay(&app_handle, &state.overlay)?;
+        if tray::current_computer_status() == ComputerTrayStatus::Idle {
+            tray::set_computer_status(&app_handle, ComputerTrayStatus::Observing);
+        }
+        #[cfg(target_os = "macos")]
+        start_macos_preemption_monitor(&app_handle, &state.preemption_monitor);
+        Ok(st)
+    })
+    .await
+    .map_err(|e| format!("computer_overlay_open task failed: {e}"))?
 }
 
 /// Close all computer-use overlay windows and clear atomic state flags.
 #[tauri::command]
-fn computer_overlay_close(
+async fn computer_overlay_close(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
 ) -> Result<OverlayStatus, String> {
     if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
         return Err("computer_overlay_close is not permitted from this window".into());
     }
-    let (_lifecycle_guard, _epoch) =
-        begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
-    #[cfg(target_os = "macos")]
-    stop_macos_preemption_monitor(&state.preemption_monitor);
-    let st = overlay::close_overlay(&app, &state.overlay)?;
-    tray::set_computer_status(&app, ComputerTrayStatus::Idle);
-    Ok(st)
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_handle.try_state::<AppState>() else {
+            return Err("app state unavailable".into());
+        };
+        let (_lifecycle_guard, _epoch) =
+            begin_session_transition(&state.lifecycle_lock, &state.session_epoch);
+        #[cfg(target_os = "macos")]
+        stop_macos_preemption_monitor(&state.preemption_monitor);
+        let st = overlay::close_overlay(&app_handle, &state.overlay)?;
+        tray::set_computer_status(&app_handle, ComputerTrayStatus::Idle);
+        Ok(st)
+    })
+    .await
+    .map_err(|e| format!("computer_overlay_close task failed: {e}"))?
 }
 
 /// Emergency stop (permitted from `main`, floating `HUD`, or `ConfirmPill` windows)
 /// that tears down overlays, releases modifiers, broadcasts `stop` over the IPC bridge,
 /// resets tray status, and emits `computer-emergency-stop`.
 #[tauri::command]
-fn computer_emergency_stop(
+async fn computer_emergency_stop(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     reason: Option<String>,
@@ -4026,25 +4147,41 @@ fn computer_emergency_stop(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("command");
-    Ok(trigger_computer_emergency_stop(&app, src))
+        .unwrap_or("command")
+        .to_string();
+    let stop_token = latch_computer_emergency_stop_immediate(&app);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_computer_emergency_stop_teardown(&app_handle, &src, stop_token)
+    })
+    .await
+    .map_err(|e| format!("computer_emergency_stop task failed: {e}"))
 }
 
 /// Main-window-guarded explicit user resume clearing an active Emergency Stop latch.
 #[tauri::command]
-fn computer_resume(
+async fn computer_resume(
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
-    let _epoch = resume_session_clearing_emergency_stop(
-        &state.lifecycle_lock,
-        &state.session_epoch,
-        &state.emergency_stopped,
-    );
+    let app_handle = app.clone();
+    let emergency_stopped = tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_handle.try_state::<AppState>() else {
+            return Err("app state unavailable".to_string());
+        };
+        let _epoch = resume_session_clearing_emergency_stop(
+            &state.lifecycle_lock,
+            &state.session_epoch,
+            &state.emergency_stopped,
+        );
+        Ok(state.emergency_stopped.load(Ordering::SeqCst))
+    })
+    .await
+    .map_err(|e| format!("computer_resume task failed: {e}"))??;
     Ok(serde_json::json!({
-        "ok": true,
-        "emergency_stopped": false,
+        "ok": !emergency_stopped,
+        "emergency_stopped": emergency_stopped,
     }))
 }
 
@@ -4342,16 +4479,25 @@ async fn hud_set_session_paused(
     .await
     .map_err(|e| format!("HUD {action} task failed: {e}"))??;
 
+    if !paused {
+        let app_for_resume = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(state) = app_for_resume.try_state::<AppState>() {
+                let _ = resume_session_clearing_emergency_stop(
+                    &state.lifecycle_lock,
+                    &state.session_epoch,
+                    &state.emergency_stopped,
+                );
+            }
+        })
+        .await
+        .map_err(|e| format!("HUD resume lifecycle task failed: {e}"))?;
+    }
+
     let mut hud_state_name = if paused { "paused" } else { "drive" }.to_string();
     if let Some(state) = app.try_state::<AppState>() {
         if paused {
             overlay::cancel_pending_confirm(&app, &state.overlay, "paused");
-        } else {
-            let _ = resume_session_clearing_emergency_stop(
-                &state.lifecycle_lock,
-                &state.session_epoch,
-                &state.emergency_stopped,
-            );
         }
         let target_hud_state = if paused {
             "paused".to_string()
@@ -4928,46 +5074,53 @@ impl Drop for RestartGuard<'_> {
 
 /// Stop the shell-held engine and any adopted lockfile process, then spawn fresh.
 #[tauri::command]
-fn restart_engine(
+async fn restart_engine(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
 ) -> Result<EngineStatus, String> {
     require_main_window(&window)?;
-    state.restarting.store(true, Ordering::SeqCst);
-    let _guard = RestartGuard(&state.restarting);
-    let _ = resume_session_clearing_emergency_stop(
-        &state.lifecycle_lock,
-        &state.session_epoch,
-        &state.emergency_stopped,
-    );
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(state) = app_handle.try_state::<AppState>() else {
+            return Err("app state unavailable".to_string());
+        };
+        state.restarting.store(true, Ordering::SeqCst);
+        let _guard = RestartGuard(&state.restarting);
+        let _ = resume_session_clearing_emergency_stop(
+            &state.lifecycle_lock,
+            &state.session_epoch,
+            &state.emergency_stopped,
+        );
 
-    state
-        .watchdog_budget
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .reset();
-    if let Some(mut engine) = state
-        .engine
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        engine.shutdown();
-    }
-    *state
-        .adopted_port
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-    if let Some(dir) = user_data_dir() {
-        kill_and_clear_lockfile(&dir);
-    }
-    *state
-        .engine_token
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = generate_token();
+        state
+            .watchdog_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        if let Some(mut engine) = state
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            engine.shutdown();
+        }
+        *state
+            .adopted_port
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(dir) = user_data_dir() {
+            kill_and_clear_lockfile(&dir);
+        }
+        *state
+            .engine_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = generate_token();
 
-    Ok(start_or_adopt_engine(&app, &state, false))
+        Ok(start_or_adopt_engine(&app_handle, &state, false))
+    })
+    .await
+    .map_err(|e| format!("restart_engine task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -7372,17 +7525,16 @@ mod hotkey_tests {
         assert!(!emergency_stopped.load(Ordering::SeqCst));
 
         // 3. Delayed `on_stop_with_token` arrives with the stale `stop_token`:
-        //    - `run_guarded_stop_teardown` skips the closure because `session_epoch != stop_token`,
-        //    - and even the closure itself never re-sets `emergency_stopped` when `stop_token != 0`.
+        //    `run_guarded_stop_teardown` skips the closure because `session_epoch != stop_token`,
+        //    so even though the closure unconditionally re-latches `emergency_stopped` when it runs,
+        //    the stale stop cannot undo `computer_resume`.
         let mut teardown_ran = false;
         let executed = run_guarded_stop_teardown(
             &lifecycle_lock,
             &session_epoch,
             stop_token,
             || {
-                if stop_token == 0 {
-                    emergency_stopped.store(true, Ordering::SeqCst);
-                }
+                emergency_stopped.store(true, Ordering::SeqCst);
                 teardown_ran = true;
             },
         );
@@ -7392,6 +7544,142 @@ mod hotkey_tests {
             !emergency_stopped.load(Ordering::SeqCst),
             "delayed on_stop_with_token must not re-latch emergency_stopped after computer_resume"
         );
+    }
+
+    #[test]
+    fn resume_cannot_wipe_newer_emergency_stop_in_either_race_direction() {
+        // Direction A: Old emergency stop (`stop_token = 1`) -> `computer_resume` (`epoch = 2`)
+        // -> delayed `on_stop_with_token(1)` MUST leave `emergency_stopped == false`.
+        {
+            let session_epoch = AtomicU64::new(0);
+            let lifecycle_lock = Mutex::new(());
+            let emergency_stopped = AtomicBool::new(false);
+
+            emergency_stopped.store(true, Ordering::SeqCst);
+            let old_stop_token = issue_session_stop_token(&session_epoch);
+            assert_eq!(old_stop_token, 1);
+
+            let resumed_epoch = resume_session_clearing_emergency_stop(
+                &lifecycle_lock,
+                &session_epoch,
+                &emergency_stopped,
+            );
+            assert_eq!(resumed_epoch, 2);
+            assert!(!emergency_stopped.load(Ordering::SeqCst));
+
+            let executed = run_guarded_stop_teardown(
+                &lifecycle_lock,
+                &session_epoch,
+                old_stop_token,
+                || {
+                    emergency_stopped.store(true, Ordering::SeqCst);
+                },
+            );
+            assert!(!executed, "stale stop_token 1 must be skipped after resume epoch 2");
+            assert!(
+                !emergency_stopped.load(Ordering::SeqCst),
+                "stale stop worker must not re-latch emergency_stopped"
+            );
+        }
+
+        // Direction B1: Resume advances epoch to 2 under `lifecycle_lock`, then a newer
+        // lock-free emergency stop arrives inline (`stop_token = 3`) BEFORE resume calls
+        // `clear_emergency_stop_for_epoch(2)` -> `clear_emergency_stop_for_epoch(2)` must
+        // NOT wipe the latch, and the matching `on_stop_with_token(3)` runs with latch true.
+        {
+            let session_epoch = AtomicU64::new(1);
+            let lifecycle_lock = Mutex::new(());
+            let emergency_stopped = AtomicBool::new(true);
+
+            let newer_stop_token;
+            {
+                let (_guard, resume_epoch) =
+                    begin_session_transition(&lifecycle_lock, &session_epoch);
+                assert_eq!(resume_epoch, 2);
+
+                // Concurrent lock-free `on_stop_immediate` arrives before clear executes:
+                emergency_stopped.store(true, Ordering::SeqCst);
+                newer_stop_token = issue_session_stop_token(&session_epoch);
+                assert_eq!(newer_stop_token, 3);
+
+                let cleared = clear_emergency_stop_for_epoch(
+                    &session_epoch,
+                    &emergency_stopped,
+                    resume_epoch,
+                );
+                assert!(!cleared, "older resume epoch 2 must not clear newer stop epoch 3");
+                assert!(
+                    emergency_stopped.load(Ordering::SeqCst),
+                    "newer emergency stop latch must remain true immediately after raced clear"
+                );
+            }
+
+            let mut teardown_ran = false;
+            let executed = run_guarded_stop_teardown(
+                &lifecycle_lock,
+                &session_epoch,
+                newer_stop_token,
+                || {
+                    emergency_stopped.store(true, Ordering::SeqCst);
+                    teardown_ran = true;
+                },
+            );
+            assert!(executed, "matching newer stop_token 3 must run teardown");
+            assert!(teardown_ran);
+            assert!(
+                emergency_stopped.load(Ordering::SeqCst),
+                "emergency_stopped must remain true after matching stop_token 3"
+            );
+        }
+
+        // Direction B2: Resume (`epoch = 2`) clears `emergency_stopped = false` in the narrow
+        // window AFTER a newer inline stop wrote `emergency_stopped = true` but BEFORE that
+        // stop advanced `session_epoch` to `stop_token = 3` -> the matching stop worker
+        // (`on_stop_with_token(3)`) unconditionally restores `emergency_stopped = true`.
+        {
+            let session_epoch = AtomicU64::new(1);
+            let lifecycle_lock = Mutex::new(());
+            let emergency_stopped = AtomicBool::new(false);
+
+            let newer_stop_token;
+            {
+                let (_guard, resume_epoch) =
+                    begin_session_transition(&lifecycle_lock, &session_epoch);
+                assert_eq!(resume_epoch, 2);
+
+                // Newer inline stop latches `true` before advancing `session_epoch`.
+                emergency_stopped.store(true, Ordering::SeqCst);
+
+                // Resume observes `session_epoch == 2` and writes `false`.
+                let cleared = clear_emergency_stop_for_epoch(
+                    &session_epoch,
+                    &emergency_stopped,
+                    resume_epoch,
+                );
+                assert!(cleared);
+                assert!(!emergency_stopped.load(Ordering::SeqCst));
+
+                // Newer inline stop completes by issuing `stop_token = 3`.
+                newer_stop_token = issue_session_stop_token(&session_epoch);
+                assert_eq!(newer_stop_token, 3);
+            }
+
+            // Matching `on_stop_with_token(3)` acquires `lifecycle_lock`, verifies
+            // `session_epoch == 3`, and unconditionally restores `emergency_stopped = true`.
+            let executed = run_guarded_stop_teardown(
+                &lifecycle_lock,
+                &session_epoch,
+                newer_stop_token,
+                || {
+                    emergency_stopped.store(true, Ordering::SeqCst);
+                },
+            );
+            assert!(executed, "matching newer stop_token 3 must execute teardown");
+            assert!(
+                emergency_stopped.load(Ordering::SeqCst),
+                "matching on_stop_with_token(3) must restore emergency_stopped = true"
+            );
+        }
     }
 
     #[test]
