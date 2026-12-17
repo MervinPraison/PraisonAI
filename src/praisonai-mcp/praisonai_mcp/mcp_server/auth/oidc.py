@@ -145,8 +145,8 @@ class OIDCDiscovery:
             data = response.json()
             
             # Validate issuer matches
-            if data.get("issuer") != issuer and data.get("issuer") != issuer.rstrip("/"):
-                logger.warning(f"Issuer mismatch: expected {issuer}, got {data.get('issuer')}")
+            if str(data.get("issuer") or "").rstrip("/") != issuer.rstrip("/"):
+                raise ValueError(f"Issuer mismatch: expected {issuer}, got {data.get('issuer')}")
             
             return OIDCConfig.from_dict(data)
     
