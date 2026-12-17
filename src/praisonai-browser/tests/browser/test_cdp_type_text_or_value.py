@@ -47,7 +47,11 @@ async def test_cdp_type_accepts_explicit_empty_value():
     method, params = browser._send.await_args.args
     assert method == "Runtime.evaluate"
     assert params["awaitPromise"] is True
-    assert "document.querySelector(selector)===el&&isEmpty()" in params["expression"]
+    expression = params["expression"]
+    assert "document.querySelector(selector)===el" in expression
+    assert "document.activeElement===focusTarget" in expression
+    assert expression.index("focusTarget.focus()") < expression.index("beforeinput")
+    assert "return confirmed()" in expression
 
 
 @pytest.mark.asyncio

@@ -730,7 +730,7 @@ class CDPBrowserAgent:
                         "error": "type action requires a string 'value' (or 'text')",
                     }
                 if value == "":
-                    # Edit and check the selector's node in one browser operation.
+                    # Focus for a following submit, while scoping edits to the selected node.
                     cleared = await self._send("Runtime.evaluate", {
                         "expression": (
                             f"(async function(){{const selector={js_string(selector)};"
@@ -742,15 +742,26 @@ class CDPBrowserAgent:
                             "['text','search','tel','url','email','password','number','date','month',"
                             "'week','time','datetime-local'].includes(el.type)):el.isContentEditable;"
                             "const isEmpty=()=>proto?el.value==='':el.textContent==='';"
-                            "if(!canClear())return false;if(isEmpty())return true;"
+                            "if(!canClear())return false;"
+                            "let focusTarget=el;"
+                            "if(!proto)while(focusTarget.parentElement?.isContentEditable)"
+                            "focusTarget=focusTarget.parentElement;"
+                            "const stillTarget=()=>document.querySelector(selector)===el&&"
+                            "document.activeElement===focusTarget;"
+                            "focusTarget.focus();await Promise.resolve();"
+                            "if(!stillTarget()||!canClear())return false;"
+                            "const selection=proto?null:window.getSelection();"
+                            "const confirmed=()=>stillTarget()&&isEmpty()&&"
+                            "(proto!==null||(selection?.isCollapsed&&selection.anchorNode===el));"
+                            "if(isEmpty()){selection?.collapse(el,0);return confirmed();}"
                             "const eventOptions={inputType:'deleteContentBackward',bubbles:true,composed:true};"
                             "if(!el.dispatchEvent(new InputEvent('beforeinput',"
                             "{...eventOptions,cancelable:true})))return false;"
-                            "if(document.querySelector(selector)!==el||!canClear())return false;"
+                            "await Promise.resolve();if(!stillTarget()||!canClear())return false;"
                             "if(proto)Object.getOwnPropertyDescriptor(proto,'value').set.call(el,'');"
-                            "else el.replaceChildren();"
+                            "else {el.replaceChildren();selection?.collapse(el,0);}"
                             "el.dispatchEvent(new InputEvent('input',eventOptions));"
-                            "await Promise.resolve();return document.querySelector(selector)===el&&isEmpty();})()"
+                            "await Promise.resolve();return confirmed();})()"
                         ),
                         "returnByValue": True,
                         "awaitPromise": True,
