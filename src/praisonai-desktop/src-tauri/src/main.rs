@@ -1656,9 +1656,24 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             Err(e) => JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string()),
         },
         "capture_frame" => {
-            // Note: `app_scope` is enforced at action/privacy time rather than hard-failing
-            // full-display capture; window-scoped `private_target` refusal inside
-            // `MacCaptureDriver::capture_display` remains intact.
+            // Fail closed when caller restricts capture to a specific app_scope:
+            // full-display capture cannot guarantee excluding unrelated windows.
+            let has_app_scope = match req.params.get("app_scope") {
+                Some(serde_json::Value::Array(items)) => items.iter().any(|v| match v {
+                    serde_json::Value::String(s) => !s.trim().is_empty(),
+                    serde_json::Value::Null => false,
+                    _ => true,
+                }),
+                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+                _ => false,
+            };
+            if has_app_scope {
+                return JsonRpcResponse::err(
+                    req.id,
+                    -32004,
+                    "app_scope display capture is refused fail-closed until window-scoped capture is active; clear App Scope or use private window mode",
+                );
+            }
             let display_id = req
                 .params
                 .get("display_id")
@@ -2140,6 +2155,16 @@ impl DesktopBridgeHandler {
     }
 }
 
+/// Finalize `(secure_rects_masked, masked_count)` after an Accessibility secure-field scan.
+///
+/// Any discovered secure rects are always redacted in-place, but if the scan was truncated
+/// (`truncated == true`), completeness cannot be guaranteed so `secure_rects_masked` must
+/// report `false` fail-closed.
+#[cfg(any(target_os = "macos", test))]
+const fn finalize_secure_rect_mask_status(truncated: bool, masked_count: usize) -> (bool, usize) {
+    (!truncated, masked_count)
+}
+
 impl BridgeRpcBackend for DesktopBridgeHandler {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
         #[cfg(target_os = "macos")]
@@ -2218,14 +2243,15 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 });
             let snap = praisonai_computer_core::snapshot_a11y_macos_for_display(
                 None,
-                64,
+                512,
                 origin_x,
                 origin_y,
                 disp_w,
                 disp_h,
             );
+            let truncated = snap.truncated;
             if snap.secure_rects.is_empty() {
-                return (true, 0);
+                return finalize_secure_rect_mask_status(truncated, 0);
             }
             let pixel_rects: Vec<SecureRect> = snap
                 .secure_rects
@@ -2239,7 +2265,7 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
             if masked_count > 0 {
                 mask_frame_secure_rects(frame, &pixel_rects);
             }
-            (true, masked_count)
+            finalize_secure_rect_mask_status(truncated, masked_count)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -5575,10 +5601,10 @@ mod hotkey_tests {
         assert_eq!(err.code, -32601);
         assert!(err.message.contains("does_not_exist"));
 
-        // 9. capture_frame permits non-empty app_scope (enforced at action/privacy layer)
-        // and returns generation_id >= 1.
+        // 9. capture_frame rejects non-empty app_scope fail-closed (-32004) for both array
+        // and string inputs, while empty/omitted app_scope succeeds with generation_id >= 1.
         let scoped_backend = MockBridgeBackend::sample();
-        let scoped = dispatch_bridge_rpc(
+        let scoped_arr = dispatch_bridge_rpc(
             &scoped_backend,
             JsonRpcRequest::new(
                 Some(serde_json::json!(16)),
@@ -5586,12 +5612,44 @@ mod hotkey_tests {
                 serde_json::json!({ "app_scope": ["Safari"] }),
             ),
         );
-        assert!(
-            scoped.error.is_none(),
-            "capture_frame must not hard-fail on app_scope: {:?}",
-            scoped.error
+        assert!(scoped_arr.result.is_none());
+        let scoped_arr_err = scoped_arr
+            .error
+            .expect("non-empty array app_scope must fail closed");
+        assert_eq!(scoped_arr_err.code, -32004);
+        assert!(scoped_arr_err.message.contains("fail-closed"));
+
+        let scoped_str = dispatch_bridge_rpc(
+            &scoped_backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(161)),
+                "capture_frame",
+                serde_json::json!({ "app_scope": "Safari" }),
+            ),
         );
-        assert!(scoped.result.unwrap()["generation_id"].as_u64().unwrap() >= 1);
+        assert!(scoped_str.result.is_none());
+        assert_eq!(
+            scoped_str
+                .error
+                .expect("non-empty string app_scope must fail closed")
+                .code,
+            -32004
+        );
+
+        let empty_scope = dispatch_bridge_rpc(
+            &scoped_backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(162)),
+                "capture_frame",
+                serde_json::json!({ "app_scope": [] }),
+            ),
+        );
+        assert!(
+            empty_scope.error.is_none(),
+            "empty app_scope array must succeed: {:?}",
+            empty_scope.error
+        );
+        assert!(empty_scope.result.unwrap()["generation_id"].as_u64().unwrap() >= 1);
 
         let fresh_backend = MockBridgeBackend::sample();
         let fresh = dispatch_bridge_rpc(
@@ -6252,5 +6310,13 @@ mod hotkey_tests {
                 "'{emergency}' must be treated as an emergency stop"
             );
         }
+    }
+
+    #[test]
+    fn finalize_secure_rect_mask_status_fails_closed_when_truncated() {
+        assert_eq!(finalize_secure_rect_mask_status(false, 0), (true, 0));
+        assert_eq!(finalize_secure_rect_mask_status(false, 3), (true, 3));
+        assert_eq!(finalize_secure_rect_mask_status(true, 0), (false, 0));
+        assert_eq!(finalize_secure_rect_mask_status(true, 3), (false, 3));
     }
 }

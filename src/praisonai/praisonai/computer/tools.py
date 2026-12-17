@@ -321,19 +321,25 @@ class ComputerTools:
         resolved_planner = planner_fn
         is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)
         if resolved_planner is None and is_ollama_target:
-            if self.local_only and self.base_url:
+            from .realtime.ollama_vision import (
+                OllamaVisionClient,
+                OllamaVisionConfig,
+                resolve_ollama_base_url,
+            )
+
+            resolved_url = resolve_ollama_base_url(self.base_url)
+            if self.local_only:
                 from .audio.providers import _is_loopback_url
 
-                if not _is_loopback_url(self.base_url):
+                if not _is_loopback_url(resolved_url):
                     raise PermissionError(
-                        f"local_only_blocked: non-loopback endpoint {self.base_url!r} is forbidden in Local-Only mode"
+                        "local_only_blocked: remote OLLAMA_HOST is disallowed when local_only=True"
                     )
-            from .realtime.ollama_vision import OllamaVisionClient, OllamaVisionConfig
 
             self.ollama_client = OllamaVisionClient(
                 OllamaVisionConfig(
                     model=model or "qwen3-vl:8b",
-                    base_url=self.base_url,
+                    base_url=resolved_url,
                 )
             )
             resolved_planner = self.ollama_client.plan_action

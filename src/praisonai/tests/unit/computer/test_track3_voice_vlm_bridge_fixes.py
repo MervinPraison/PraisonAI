@@ -1358,8 +1358,9 @@ def test_confirm_pill_drift_tolerates_peripheral_noise_but_catches_real_drift() 
     ok_sw, reason_sw = recheck_confirmation_drift(before, after_switch, "Safari", "Safari")
     assert ok_sw is False and "pixel_drift" in reason_sw
 
-    # 4. Encoded JPEG fallback when Pillow is unavailable tolerates small compressed-size jitter
-    #    (e.g. clock tick / live-feed row) while still blocking large compressed-size shifts.
+    # 4. Encoded JPEG fallback when Pillow is unavailable must FAIL CLOSED whenever
+    #    the encoded bytes differ (even with identical or small size delta), while
+    #    still passing when the encoded bytes are identical.
     real_import = builtins.__import__
 
     def _no_pil(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -1371,9 +1372,15 @@ def test_confirm_pill_drift_tolerates_peripheral_noise_but_catches_real_drift() 
     jpeg_minor = b"\xff\xd8\xff\xe0" + (b"A" * 990) + (b"B" * 20)  # ~1% size delta
     jpeg_major = b"\xff\xd8\xff\xe0" + (b"C" * 300)  # ~70% size delta
     with patch("builtins.__import__", side_effect=_no_pil):
-        assert recheck_confirmation_drift(jpeg_a, jpeg_minor, "Safari", "Safari") == (True, "")
-        ok_big, reason_big = recheck_confirmation_drift(jpeg_a, jpeg_major, "Safari", "Safari")
-        assert ok_big is False and "frame_content_changed" in reason_big
+        assert recheck_confirmation_drift(jpeg_a, jpeg_a, "Safari", "Safari") == (True, "")
+        assert recheck_confirmation_drift(jpeg_a, jpeg_minor, "Safari", "Safari") == (
+            False,
+            "frame_content_changed",
+        )
+        assert recheck_confirmation_drift(jpeg_a, jpeg_major, "Safari", "Safari") == (
+            False,
+            "frame_content_changed",
+        )
 
 
 def test_duplex_speak_offloads_sync_tts_and_play_when_async_dispatch_enabled() -> None:
@@ -1433,3 +1440,182 @@ def test_duplex_speak_offloads_sync_tts_and_play_when_async_dispatch_enabled() -
         assert loop_ran_during_play is True
 
     asyncio.run(_run())
+
+
+def test_computer_tools_local_only_blocks_remote_ollama_host_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Greptile P1 #5: remote OLLAMA_HOST must be rejected when local_only=True and base_url=None."""
+    from praisonai.computer.tools import ComputerTools
+
+    monkeypatch.setenv("OLLAMA_HOST", "http://10.0.0.5:11434")
+    with pytest.raises(PermissionError, match="local_only_blocked"):
+        ComputerTools(
+            mode="dry_run",
+            model="qwen3-vl:8b",
+            base_url=None,
+            local_only=True,
+        )
+
+    # Loopback OLLAMA_HOST is allowed in local_only mode
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+    tools = ComputerTools(
+        mode="dry_run",
+        model="qwen3-vl:8b",
+        base_url=None,
+        local_only=True,
+    )
+    try:
+        assert tools.ollama_client is not None
+        assert tools.ollama_client.base_url == "http://127.0.0.1:11434"
+    finally:
+        tools.stop_computer_session()
+
+
+def test_send_tts_pcm24k_paces_long_audio_and_honors_cancel_event() -> None:
+    """Greptile P1 #8: send_tts_pcm24k bursts initial 75-chunk pre-buffer, paces >1.5s audio,
+    and aborts immediately when cancel_event is set.
+    """
+    driver = DesktopBridgeDriver.__new__(DesktopBridgeDriver)
+    sent_frames: List[MediaFrame] = []
+    events: List[str] = []
+
+    def _capture_frame(frame: MediaFrame) -> None:
+        sent_frames.append(frame)
+        events.append("send")
+
+    driver.send_media_frame = _capture_frame  # type: ignore[method-assign]
+
+    long_pcm = b"\x11\x22" * (480 * 320)  # 320 chunks * 960 bytes = 6.4s @ 24kHz mono
+
+    sleep_calls: List[float] = []
+
+    def _fake_sleep(dt: float) -> None:
+        sleep_calls.append(dt)
+        events.append("sleep")
+
+    with patch("praisonai.computer.drivers.bridge.time.sleep", side_effect=_fake_sleep):
+        sent = driver.send_tts_pcm24k(long_pcm, generation=42, pace=True)
+
+    assert sent == 320
+    assert len(sent_frames) == 320
+    assert all(f.kind == MediaFrameKind.PCM24K_OUT and f.seq == 42 for f in sent_frames)
+    assert len(sleep_calls) == 320 - 75
+    assert all(pytest.approx(0.018) == dt for dt in sleep_calls)
+    # First 75 chunks (1.5s pre-buffer) must be transmitted before the first sleep
+    assert events[:75] == ["send"] * 75
+    assert events[75] == "sleep"
+    assert events[76] == "send"
+
+    # pace=False and short payloads (<= 75 chunks) must not sleep
+    sleep_calls.clear()
+    sent_frames.clear()
+    with patch("praisonai.computer.drivers.bridge.time.sleep", side_effect=_fake_sleep):
+        assert driver.send_tts_pcm24k(long_pcm, generation=1, pace=False) == 320
+        assert driver.send_tts_pcm24k(b"\x01\x00" * (480 * 75), generation=2, pace=True) == 75
+    assert sleep_calls == []
+
+    # Real cancel_event must cut off long paced streaming immediately on barge-in
+    cancel_ev = threading.Event()
+    barge_frames: List[MediaFrame] = []
+    prebuffer_reached = threading.Event()
+
+    def _capture_with_signal(frame: MediaFrame) -> None:
+        barge_frames.append(frame)
+        if len(barge_frames) == 77:
+            prebuffer_reached.set()
+
+    driver.send_media_frame = _capture_with_signal  # type: ignore[method-assign]
+    result_box: List[int] = []
+
+    def _worker() -> None:
+        result_box.append(
+            driver.send_tts_pcm24k(long_pcm, generation=9, pace=True, cancel_event=cancel_ev)
+        )
+
+    t0 = time.monotonic()
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    assert prebuffer_reached.wait(timeout=1.0), "Pre-buffer chunks were not sent promptly"
+    cancel_start = time.monotonic()
+    cancel_ev.set()
+    th.join(timeout=1.0)
+    cancel_elapsed = time.monotonic() - cancel_start
+    total_elapsed = time.monotonic() - t0
+
+    assert not th.is_alive()
+    assert result_box and 77 <= result_box[0] < 100
+    assert cancel_elapsed < 0.05
+    assert total_elapsed < 1.0
+
+
+def test_recheck_confirmation_drift_fails_closed_without_pillow_for_same_size_jpeg() -> None:
+    """Greptile P1 #9: without Pillow, differing JPEG/PNG payloads of identical or similar
+    size must fail closed with 'frame_content_changed'.
+    """
+    from praisonai.computer.safety import recheck_confirmation_drift
+
+    geom = DisplayGeometry("disp-0", 0.0, 0.0, 200.0, 200.0, 200, 200, 1.0, True)
+    jpeg_before_bytes = b"\xff\xd8\xff\xe0" + (b"X" * 1000)
+    jpeg_after_same_size = b"\xff\xd8\xff\xe0" + (b"Y" * 1000)
+    jpeg_after_similar_size = b"\xff\xd8\xff\xe0" + (b"Y" * 1005)
+    png_before_bytes = b"\x89PNG\r\n\x1a\n" + (b"\x01" * 500)
+    png_after_same_size = b"\x89PNG\r\n\x1a\n" + (b"\x02" * 500)
+
+    before_env = FrameEnvelope(
+        image_bytes=jpeg_before_bytes,
+        mime_type="image/jpeg",
+        width=200,
+        height=200,
+        generation_id=1,
+        capture_ntp_ms=1000,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    after_env_same_size = FrameEnvelope(
+        image_bytes=jpeg_after_same_size,
+        mime_type="image/jpeg",
+        width=200,
+        height=200,
+        generation_id=1,
+        capture_ntp_ms=1100,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    after_env_similar_size = FrameEnvelope(
+        image_bytes=jpeg_after_similar_size,
+        mime_type="image/jpeg",
+        width=200,
+        height=200,
+        generation_id=1,
+        capture_ntp_ms=1200,
+        geometry=geom,
+        display_id="disp-0",
+    )
+
+    real_import = builtins.__import__
+
+    def _no_pil(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("No module named 'PIL'")
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=_no_pil):
+        # Identical encoded bytes still pass without Pillow
+        assert recheck_confirmation_drift(before_env, before_env, "Safari", "Safari") == (
+            True,
+            "",
+        )
+        # Different JPEG bytes of identical size MUST fail closed
+        assert recheck_confirmation_drift(
+            before_env, after_env_same_size, "Safari", "Safari"
+        ) == (False, "frame_content_changed")
+        # Different JPEG bytes of similar size (<25% delta) MUST also fail closed
+        assert recheck_confirmation_drift(
+            before_env, after_env_similar_size, "Safari", "Safari"
+        ) == (False, "frame_content_changed")
+        # Different PNG bytes of identical size MUST fail closed
+        assert recheck_confirmation_drift(
+            png_before_bytes, png_after_same_size, "Safari", "Safari"
+        ) == (False, "frame_content_changed")
+

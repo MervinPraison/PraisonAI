@@ -1644,8 +1644,20 @@ class DesktopBridgeDriver(BaseComputerDriver):
             return dict(res)
         return {"ok": True if res is None else bool(res)}
 
-    def send_tts_pcm24k(self, pcm_bytes: bytes, generation: int = 0) -> int:
+    def send_tts_pcm24k(
+        self,
+        pcm_bytes: bytes,
+        generation: int = 0,
+        *,
+        pace: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
         """Stream 24 kHz 16-bit LE mono PCM audio as 20 ms (960-byte) ``PCM24K_OUT`` frames.
+
+        When ``pace=True`` and the payload exceeds the initial 1.5 s pre-buffer
+        (75 chunks), frames after the pre-buffer are paced at 18 ms intervals so
+        long spoken replies do not overflow the native playback queue. Passing
+        ``cancel_event`` allows barge-in to interrupt streaming immediately.
 
         Returns the number of frames transmitted.
         """
@@ -1653,10 +1665,24 @@ class DesktopBridgeDriver(BaseComputerDriver):
         if not data:
             return 0
         chunk_bytes = 960  # 20 ms @ 24 kHz, 16-bit mono (480 samples * 2 bytes)
+        prebuffer_chunks = 75  # 1.5 s initial pre-buffer sent immediately
+        pace_interval_s = 0.018
         seq_tag = int(generation) & 0xFFFFFFFF
+        chunks = [
+            data[offset : offset + chunk_bytes]
+            for offset in range(0, len(data), chunk_bytes)
+        ]
+        should_pace = bool(pace) and len(chunks) > prebuffer_chunks
         sent = 0
-        for offset in range(0, len(data), chunk_bytes):
-            chunk = data[offset : offset + chunk_bytes]
+        for idx, chunk in enumerate(chunks):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if should_pace and idx >= prebuffer_chunks:
+                if cancel_event is not None:
+                    if cancel_event.wait(pace_interval_s):
+                        break
+                else:
+                    time.sleep(pace_interval_s)
             frame = MediaFrame(
                 kind=MediaFrameKind.PCM24K_OUT,
                 timestamp=time.time(),

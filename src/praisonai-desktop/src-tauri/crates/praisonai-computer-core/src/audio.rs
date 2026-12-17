@@ -49,8 +49,8 @@ pub const DEFAULT_WATCHDOG_STALL_THRESHOLD_MS: u64 = 3_000;
 /// Default macOS discrete-microphone channel selector (`[0]` avoids mixing dead channels).
 pub const MACOS_DISCRETE_MIC_CHANNEL_MAP: [usize; 1] = [0];
 
-/// Default maximum buffered 24 kHz playback frames (~2.56 s at 10 ms/frame).
-pub const DEFAULT_MAX_PLAYBACK_QUEUE_FRAMES: usize = 256;
+/// Default maximum buffered 24 kHz playback frames (~20.5 s at 20 ms/frame, ~10.24 s at 10 ms/frame).
+pub const DEFAULT_MAX_PLAYBACK_QUEUE_FRAMES: usize = 1024;
 
 /// Configuration for the pure-Rust `cpal` + `aec3` duplex audio pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2167,5 +2167,28 @@ mod tests {
         let stopped = engine.stop();
         assert!(!stopped.running);
         assert_eq!(stopped.rms_level, 0.0);
+    }
+
+    #[test]
+    fn default_playback_queue_capacity_holds_1024_frames_before_eviction() {
+        assert_eq!(DEFAULT_MAX_PLAYBACK_QUEUE_FRAMES, 1024);
+        let state = AudioDuplexState::new();
+        for i in 0..DEFAULT_MAX_PLAYBACK_QUEUE_FRAMES {
+            assert!(state.enqueue_playback_24k(0, vec![i as i16; 4]));
+        }
+        assert_eq!(
+            state.queued_playback_frames(),
+            DEFAULT_MAX_PLAYBACK_QUEUE_FRAMES
+        );
+        assert_eq!(state.dropped_stale_frames(), 0);
+
+        // One more frame evicts the oldest frame (0) while preserving cap 1024.
+        assert!(state.enqueue_playback_24k(0, vec![9999_i16; 4]));
+        assert_eq!(
+            state.queued_playback_frames(),
+            DEFAULT_MAX_PLAYBACK_QUEUE_FRAMES
+        );
+        assert_eq!(state.dropped_stale_frames(), 1);
+        assert_eq!(state.pop_playback_24k(), Some(vec![1_i16; 4]));
     }
 }

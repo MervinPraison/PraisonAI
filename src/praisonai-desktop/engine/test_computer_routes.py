@@ -3188,6 +3188,686 @@ class ComputerRoutesTests(unittest.TestCase):
 
             self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 
+    def test_task_loop_applies_secure_rect_masking_and_fails_closed_on_unmaskable_frame(self):
+        from praisonaiagents.computer.protocols import (
+            A11yNode,
+            A11yTree,
+            ActionResult,
+            ComputerAction,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormRect,
+        )
+
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        if (monorepo_wrapper / "praisonai" / "computer").is_dir() and str(monorepo_wrapper) not in sys.path:
+            sys.path.insert(0, str(monorepo_wrapper))
+
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "secure-mask.sock")
+
+        class _SecureMaskDriver:
+            def __init__(self):
+                self.frame_factory = None
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                return self.frame_factory()
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return A11yTree(
+                    app_name="Browser",
+                    pid=404,
+                    nodes=(
+                        A11yNode(
+                            ref_id="@pw1",
+                            role="AXSecureTextField",
+                            name="Password",
+                            value="[REDACTED]",
+                            bounds=NormRect(0.0, 0.0, 500.0, 500.0),
+                            secure=True,
+                        ),
+                    ),
+                )
+
+            def execute_action(self, action):
+                return ActionResult(success=True, message="ok", delivered_via="desktop_gui")
+
+            def release_all_modifiers(self):
+                pass
+
+            def frontmost_app(self):
+                return (404, "Browser")
+
+            def window_at(self, point, display_id=None):
+                return (404, "Browser")
+
+            def is_secure_input_active(self):
+                return False
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        geom = DisplayGeometry("main", 0, 0, 4, 4, 4, 4, 1.0, True)
+        drv = _SecureMaskDriver()
+
+        def _unmasked_jpeg():
+            return FrameEnvelope(
+                image_bytes=b"\xff\xd8\xff\xe0UNMASKED_PASSWORD_PIXELS\xff\xd9",
+                mime_type="image/jpeg",
+                width=4,
+                height=4,
+                generation_id=1,
+                capture_ntp_ms=int(time.time() * 1000),
+                geometry=geom,
+                display_id="main",
+            )
+
+        def _raw_rgba_frame():
+            # 4x4 RGBA solid white pixels (64 bytes)
+            return FrameEnvelope(
+                image_bytes=b"\xff" * (4 * 4 * 4),
+                mime_type="raw/rgba",
+                width=4,
+                height=4,
+                generation_id=1,
+                capture_ntp_ms=int(time.time() * 1000),
+                geometry=geom,
+                display_id="main",
+            )
+
+        drv.frame_factory = _unmasked_jpeg
+        vlm_frames = []
+
+        def _spy_planner(goal, frame, a11y, **_kw):
+            vlm_frames.append(frame)
+            return ComputerAction(verb="stop", metadata={"done": True, "final_answer": "Done."})
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_spy_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_s, body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            sid = body_s["session_id"]
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            tools = mgr._session_mgr.active_tools
+            self.assertIsNotNone(tools)
+
+            orig_mask = tools._apply_secure_rect_masking
+            mask_calls = [0]
+
+            def _wrapped_mask(frame, tree):
+                mask_calls[0] += 1
+                return orig_mask(frame, tree)
+
+            # 1) Unmasked JPEG with secure field MUST fail closed before journal.record_frame and planner_fn
+            frames_before = len(list((self.runs_dir / sid / "frames").glob("*")))
+            with mock.patch.object(tools, "_apply_secure_rect_masking", side_effect=_wrapped_mask):
+                st_fail, raw_fail, _ = self._call_raw(
+                    "POST",
+                    "/computer/task",
+                    {"goal": "inspect login form", "mode": "guide"},
+                    headers=self._auth_headers(),
+                )
+            self.assertEqual(st_fail, 200)
+            self.assertGreaterEqual(mask_calls[0], 1, "run_task_loop must call tools._apply_secure_rect_masking")
+            evts_fail = self._parse_sse(raw_fail)
+            self.assertEqual(evts_fail[0][0], "error")
+            self.assertEqual(evts_fail[0][1].get("code"), "unmaskable_secure_frame")
+            self.assertEqual(len(vlm_frames), 0, "VLM must never receive an unmasked secure frame")
+            frames_after = len(list((self.runs_dir / sid / "frames").glob("*")))
+            self.assertEqual(
+                frames_after,
+                frames_before,
+                "journal.record_frame must NOT persist an unmasked secure frame",
+            )
+
+            # 2) Fallback when active_tools is absent ALSO fails closed on unmasked secure frame
+            saved_tools = mgr._session_mgr.active_tools
+            mgr._session_mgr.active_tools = None
+            try:
+                st_fb, raw_fb, _ = self._call_raw(
+                    "POST",
+                    "/computer/task",
+                    {"goal": "inspect without tools", "mode": "guide"},
+                    headers=self._auth_headers(),
+                )
+                self.assertEqual(st_fb, 200)
+                evts_fb = self._parse_sse(raw_fb)
+                self.assertEqual(evts_fb[0][0], "error")
+                self.assertEqual(evts_fb[0][1].get("code"), "unmaskable_secure_frame")
+                self.assertEqual(len(vlm_frames), 0)
+            finally:
+                mgr._session_mgr.active_tools = saved_tools
+
+            # 3) Raw RGBA frame with secure rect gets pixel-masked in place and updates redaction_count
+            drv.frame_factory = _raw_rgba_frame
+            redactions_before = int(mgr.get_session().get("redaction_count", 0))
+            st_ok, raw_ok, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "inspect raw masked frame", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_ok, 200)
+            evts_ok = self._parse_sse(raw_ok)
+            self.assertEqual(evts_ok[-1][0], "done")
+            self.assertEqual(len(vlm_frames), 1)
+            # Top-left quadrant (0..500, 0..500) must be blacked out (pixel 0 == 0x00)
+            self.assertIn(b"\x00\x00\x00", vlm_frames[0].image_bytes)
+            self.assertNotEqual(vlm_frames[0].image_bytes, b"\xff" * (4 * 4 * 4))
+            redactions_after = int(mgr.get_session().get("redaction_count", 0))
+            self.assertGreater(
+                redactions_after,
+                redactions_before,
+                "redaction_count must be incremented when secure rects are masked",
+            )
+
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+    def test_local_only_transition_cancels_task_stops_cloud_voice_and_invalidates_cloud_tools(self):
+        import queue as _queue
+        from praisonaiagents.computer.protocols import (
+            ActionResult,
+            ComputerAction,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormPoint,
+        )
+
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        if (monorepo_wrapper / "praisonai" / "computer").is_dir() and str(monorepo_wrapper) not in sys.path:
+            sys.path.insert(0, str(monorepo_wrapper))
+
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "local-lock-cut.sock")
+
+        class _CloudSessionBridge:
+            def __init__(self):
+                self.executed_actions = []
+                self.audio_stopped = 0
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def start_audio(self, aec_enabled=True):
+                return {"ok": True, "generation": 1}
+
+            def stop_audio(self):
+                self.audio_stopped += 1
+                return {"ok": True}
+
+            def recv_audio_frame(self, timeout_s=0.08):
+                time.sleep(min(timeout_s, 0.02))
+                return None
+
+            def send_tts_pcm24k(self, pcm, generation=1):
+                pass
+
+            def barge_in_audio(self):
+                return {"ok": True, "generation": 2}
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                geom = DisplayGeometry("main", 0, 0, 800, 600, 800, 600, 1.0, True)
+                return FrameEnvelope(
+                    image_bytes=b"\x89PNG\r\n\x1a\nCLOUDFRAME",
+                    mime_type="image/png",
+                    width=800,
+                    height=600,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    geometry=geom,
+                    display_id="main",
+                )
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return None
+
+            def execute_action(self, action):
+                self.executed_actions.append(action)
+                return ActionResult(success=True, message="clicked", delivered_via="desktop_gui")
+
+            def release_all_modifiers(self):
+                pass
+
+            def frontmost_app(self):
+                return (505, "Notes")
+
+            def window_at(self, point, display_id=None):
+                return (505, "Notes")
+
+            def is_secure_input_active(self):
+                return False
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        drv = _CloudSessionBridge()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _cloud_slow_planner(goal, frame, a11y, **_kw):
+            entered.set()
+            release.wait(timeout=3.0)
+            return ComputerAction(
+                verb="click",
+                point=NormPoint(300.0, 300.0),
+                generation_id=1,
+                metadata={"label": "Cloud click that must be cancelled"},
+            )
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_cloud_slow_planner),
+            mock.patch.object(
+                computer_mod,
+                "_build_stt_provider",
+                return_value=(lambda pcm, sr=16000: "hello", "openai", None),
+            ),
+            mock.patch.object(
+                computer_mod,
+                "_build_tts_provider",
+                return_value=(lambda text: b"\x00\x01" * 16, "openai"),
+            ),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={
+                    **server.DEFAULT_SETTINGS,
+                    "model": "gpt-4o",
+                    "api_key": "sk-test-cloud-key-12345678",
+                    "openai_api_key": "sk-test-cloud-key-12345678",
+                    "base_url": "",
+                },
+            ),
+        ):
+            # 1) Start session with cloud model -> active_tools has cloud planner bound
+            st_s, _, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "drive", "local_only": False},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            tools = mgr._session_mgr.active_tools
+            self.assertIsNotNone(tools)
+            self.assertFalse(tools.local_only)
+            self.assertIsNotNone(tools.engine.planner_fn)
+            tools.planner_fn = _cloud_slow_planner
+
+            # 2) Start cloud voice session (openai STT & TTS) and subscribe to SSE queue
+            st_v, body_v, _ = self._call_json(
+                "POST",
+                "/computer/voice/start",
+                {"voice_mode": "ptt", "mode": "drive"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_v, 200)
+            self.assertTrue(body_v.get("active"))
+            self.assertEqual(body_v.get("stt_backend"), "openai")
+
+            sub_q: _queue.Queue = _queue.Queue(maxsize=64)
+            with mgr._voice._sub_lock:
+                mgr._voice._subscribers.append(sub_q)
+
+            # 3) Launch an active cloud task in the background
+            task_out = []
+
+            def _bg_task():
+                task_out.append(
+                    self._call_raw(
+                        "POST",
+                        "/computer/task",
+                        {"goal": "cloud click", "mode": "drive", "max_steps": 2},
+                        headers=self._auth_headers(),
+                    )
+                )
+
+            bg = threading.Thread(target=_bg_task, daemon=True)
+            bg.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            # 4) Toggle local_only=True -> MUST cancel task, stop cloud voice, invalidate active_tools!
+            st_lo, body_lo, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"local_only": True},
+                headers=self._auth_headers(),
+            )
+            release.set()
+            bg.join(timeout=5.0)
+
+            self.assertEqual(st_lo, 200)
+            self.assertTrue(body_lo.get("local_only"))
+
+            # Cloud task was cancelled and never executed its planned action
+            self.assertEqual(drv.executed_actions, [])
+            self.assertEqual(len(task_out), 1)
+            task_evts = self._parse_sse(task_out[0][1])
+            self.assertTrue(
+                any(ev == "done" and data.get("cancelled") is True for ev, data in task_evts),
+                f"Expected cancelled done event, got: {task_evts}",
+            )
+
+            # Cloud voice session was stopped and broadcast clear notice
+            self.assertFalse(mgr._voice.active, "Cloud voice session must stop when local_only becomes True")
+            self.assertEqual(mgr._voice.voice_state, "off")
+            self.assertGreaterEqual(drv.audio_stopped, 1)
+            voice_evts = []
+            while True:
+                try:
+                    voice_evts.append(sub_q.get_nowait())
+                except _queue.Empty:
+                    break
+            self.assertTrue(
+                any(
+                    ev == "error"
+                    and "Local-Only Privacy Lock enabled" in str(data.get("error") or "")
+                    for ev, data in voice_evts
+                ),
+                f"Expected SSE error notice when cloud voice stopped, got: {voice_evts}",
+            )
+
+            # active_tools updated to local_only=True and cloud planner invalidated
+            self.assertTrue(tools.local_only)
+            self.assertIsNone(tools.planner_fn)
+            self.assertIsNone(tools.engine.planner_fn)
+
+            with mgr._voice._sub_lock:
+                if sub_q in mgr._voice._subscribers:
+                    mgr._voice._subscribers.remove(sub_q)
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+    def test_voice_on_request_uses_live_session_mode_not_stale_startup_mode(self):
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "voice-live-mode.sock")
+
+        class _VoiceModeBridge:
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def start_audio(self, aec_enabled=True):
+                return {"ok": True, "generation": 1}
+
+            def stop_audio(self):
+                return {"ok": True}
+
+            def recv_audio_frame(self, timeout_s=0.08):
+                time.sleep(min(timeout_s, 0.02))
+                return None
+
+            def send_tts_pcm24k(self, pcm, generation=1):
+                pass
+
+            def barge_in_audio(self):
+                return {"ok": True, "generation": 2}
+
+            def close(self):
+                pass
+
+        seen_modes = []
+        done_ev = threading.Event()
+
+        def _fake_run_task_loop(goal, *, mode=None, **_kw):
+            seen_modes.append((goal, mode))
+            done_ev.set()
+            return {"ok": True, "summary": f"Handled in {mode}."}
+
+        stt_utterance = ["first command"]
+
+        def _fake_stt(_pcm, _sr=16000):
+            return stt_utterance[0]
+
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=_VoiceModeBridge()),
+            mock.patch.object(computer_mod, "_build_stt_provider", return_value=(_fake_stt, "mlx_whisper", None)),
+            mock.patch.object(computer_mod, "_build_tts_provider", return_value=(None, "unavailable")),
+            mock.patch.object(mgr, "run_task_loop", side_effect=_fake_run_task_loop),
+        ):
+            # 1) Start voice with mode="drive"
+            st_v, body_v, _ = self._call_json(
+                "POST",
+                "/computer/voice/start",
+                {"voice_mode": "ptt", "mode": "drive"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_v, 200)
+            self.assertTrue(body_v.get("active"))
+
+            # 2) Switch session mode to "guide" BEFORE speaking
+            st_g, body_g, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_g, 200)
+            self.assertEqual(body_g.get("mode"), "guide")
+
+            stt_utterance[0] = "show me settings"
+            done_ev.clear()
+            self._call_json("POST", "/computer/voice/ptt", {"active": True}, headers=self._auth_headers())
+            with mgr._voice._lock:
+                mgr._voice._ptt_buffer.extend(b"\x01\x00" * 320)
+            self._call_json("POST", "/computer/voice/ptt", {"active": False}, headers=self._auth_headers())
+            self.assertTrue(done_ev.wait(timeout=3.0), "first voice utterance did not dispatch")
+
+            # 3) Switch session mode to "review" and speak again
+            st_r, body_r, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"mode": "review"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_r, 200)
+            self.assertEqual(body_r.get("mode"), "review")
+
+            stt_utterance[0] = "submit the form"
+            done_ev.clear()
+            self._call_json("POST", "/computer/voice/ptt", {"active": True}, headers=self._auth_headers())
+            with mgr._voice._lock:
+                mgr._voice._ptt_buffer.extend(b"\x02\x00" * 320)
+            self._call_json("POST", "/computer/voice/ptt", {"active": False}, headers=self._auth_headers())
+            self.assertTrue(done_ev.wait(timeout=3.0), "second voice utterance did not dispatch")
+
+            self.assertEqual(
+                seen_modes,
+                [("show me settings", "guide"), ("submit the form", "review")],
+                "Voice _on_request must use live session mode, never stale startup 'drive' mode",
+            )
+
+            self._call_json("POST", "/computer/voice/stop", {}, headers=self._auth_headers())
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+    def test_task_with_changed_execution_target_while_host_active_refuses_fail_closed(self):
+        from praisonaiagents.computer.protocols import (
+            ActionResult,
+            ComputerAction,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormPoint,
+        )
+
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "target-mismatch.sock")
+
+        class _HostOnlyDriver:
+            def __init__(self):
+                self.captures = 0
+                self.actions = 0
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                self.captures += 1
+                geom = DisplayGeometry("main", 0, 0, 800, 600, 800, 600, 1.0, True)
+                return FrameEnvelope(
+                    image_bytes=b"\x89PNG\r\n\x1a\nHOST",
+                    mime_type="image/png",
+                    width=800,
+                    height=600,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    geometry=geom,
+                    display_id="main",
+                )
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return None
+
+            def execute_action(self, action):
+                self.actions += 1
+                return ActionResult(success=True, message="host click", delivered_via="desktop_gui")
+
+            def release_all_modifiers(self):
+                pass
+
+            def frontmost_app(self):
+                return (606, "Finder")
+
+            def window_at(self, point, display_id=None):
+                return (606, "Finder")
+
+            def is_secure_input_active(self):
+                return False
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        host_drv = _HostOnlyDriver()
+        vlm_calls = [0]
+
+        def _never_planner(*_a, **_kw):
+            vlm_calls[0] += 1
+            return ComputerAction(verb="click", point=NormPoint(100.0, 100.0), generation_id=1)
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=host_drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_never_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            # 1) Start an active host session
+            st_s, body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "drive", "execution_target": "host"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            self.assertEqual(body_s.get("state"), "running")
+            self.assertEqual(body_s.get("execution_target"), "host")
+
+            # 2) POST /computer/task requesting execution_target="docker" MUST refuse fail-closed
+            st_t, raw_t, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "run untrusted script", "mode": "drive", "execution_target": "docker"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_t, 200)
+            evts = self._parse_sse(raw_t)
+            self.assertEqual(evts[0][0], "error")
+            self.assertEqual(evts[0][1].get("code"), "execution_target_changed")
+            self.assertEqual(evts[0][1].get("active_target"), "host")
+            self.assertEqual(evts[0][1].get("requested_target"), "docker")
+            self.assertEqual(vlm_calls[0], 0, "VLM must not run on execution_target mismatch")
+            self.assertEqual(host_drv.captures, 0, "Host driver must never capture on sandbox task")
+            self.assertEqual(host_drv.actions, 0, "Host driver must never act on sandbox task")
+
+            # 3) Updating session config execution_target="docker" without restart ALSO refuses fail-closed
+            st_u, body_u, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"execution_target": "docker"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_u, 200)
+            self.assertEqual(body_u.get("execution_target"), "docker")
+
+            st_t2, raw_t2, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "run via session config target", "mode": "drive"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_t2, 200)
+            evts2 = self._parse_sse(raw_t2)
+            self.assertEqual(evts2[0][0], "error")
+            self.assertEqual(evts2[0][1].get("code"), "execution_target_changed")
+            self.assertEqual(host_drv.captures, 0)
+            self.assertEqual(host_drv.actions, 0)
+
+            # 4) While host session is paused, requesting execution_target="lume" refuses without resuming host
+            self._call_json("POST", "/computer/session", {"action": "pause"}, headers=self._auth_headers())
+            st_t3, raw_t3, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "run in lume vm", "mode": "drive", "execution_target": "lume"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_t3, 200)
+            evts3 = self._parse_sse(raw_t3)
+            self.assertEqual(evts3[0][0], "error")
+            self.assertEqual(evts3[0][1].get("code"), "execution_target_changed")
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            self.assertEqual(mgr._session_mgr.state, "paused", "Host session must stay paused on refusal")
+            self.assertEqual(host_drv.captures, 0)
+            self.assertEqual(host_drv.actions, 0)
+
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
 
 if __name__ == "__main__":
     unittest.main()

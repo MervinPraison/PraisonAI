@@ -1198,14 +1198,9 @@ def recheck_confirmation_drift(
         except Exception as exc:
             logger.debug("Encoded frame decode unavailable for drift check: %s", exc)
             # Without Pillow we cannot inspect decoded pixels on JPEG/PNG frames.
-            # When the active app & dimensions are unchanged, tolerate minor
-            # compressed-size jitter (clock ticks, blinking cursors, live-feed
-            # updates) while still catching large screen/page switches.
-            max_len = max(len(b_bytes), len(a_bytes), 1)
-            size_delta_ratio = abs(len(b_bytes) - len(a_bytes)) / float(max_len)
-            if size_delta_ratio > max(0.25, float(max_drifted_ratio)):
-                return False, f"frame_content_changed:size_delta={size_delta_ratio:.2f}"
-            return True, ""
+            # Fail closed when encoded bytes differ so changed targets cannot
+            # silently bypass the post-confirmation TOCTOU check.
+            return False, "frame_content_changed"
 
     if len(b_bytes) != len(a_bytes):
         return False, "frame_size_changed"

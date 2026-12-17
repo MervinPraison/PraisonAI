@@ -301,6 +301,30 @@ _SECURE_ROLES_FALLBACK = frozenset(
     }
 )
 
+_LOCAL_VOICE_BACKENDS = frozenset(
+    {
+        "",
+        "none",
+        "unavailable",
+        "off",
+        "mlx_whisper",
+        "faster_whisper",
+        "whisper_cli",
+        "macos_say",
+        "espeak-ng",
+        "espeak",
+        "piper",
+        "windows_sapi",
+        "local",
+    }
+)
+
+
+def _is_local_voice_backend(backend: Any) -> bool:
+    """Return True iff *backend* is an offline/local voice backend (or unavailable)."""
+    low = str(backend or "").strip().lower()
+    return low in _LOCAL_VOICE_BACKENDS or low.startswith("local")
+
 # Linear-time fallback secret scrubbers (used alongside privacy.scrub_secrets()).
 _BEARER_RE = re.compile(r"(?i)(\b(?:Bearer|Basic|Token|Digest)\s+)([^\s,;\"']+)")
 _KNOWN_TOKEN_RE = re.compile(
@@ -2634,8 +2658,15 @@ class _ComputerVoiceController:
             }
 
         # 3. Acquire persistent bridge driver & start audio capture/playback pipeline.
-        if norm_mode is not None and self._mgr._session_mgr.state == "running":
-            self._mgr._session_mgr.set_mode(norm_mode)
+        if norm_mode is not None:
+            with self._mgr._lock:
+                self._mgr._session["mode"] = norm_mode
+                self._mgr._save_config()
+            if self._mgr._session_mgr.state == "running":
+                self._mgr._session_mgr.set_mode(norm_mode)
+            else:
+                with self._mgr._session_mgr._lock:
+                    self._mgr._session_mgr.mode = norm_mode
         drv = self._mgr._session_mgr.ensure_bridge_driver(timeout_s=5.0)
         if drv is None:
             err_msg = "Desktop bridge is not connected for voice audio."
@@ -2791,11 +2822,13 @@ class _ComputerVoiceController:
                             caption=cap,
                         )
 
+            with self._mgr._lock:
+                live_mode = self._mgr._session.get("mode") or self._mgr._session_mgr.mode
             try:
                 task_res = await asyncio.to_thread(
                     self._mgr.run_task_loop,
                     cleaned,
-                    mode=norm_mode,
+                    mode=live_mode,
                     emit_fn=_forward_event,
                 )
             except Exception as exc:
@@ -3947,6 +3980,39 @@ class ComputerManager:
             "available": _computer_sdk_available(),
         }
 
+    def _invalidate_cloud_tools_locked(self) -> None:
+        """Enforce ``local_only=True`` on ``active_tools`` and clear any non-local planner."""
+        with self._session_mgr._lock:
+            tools = self._session_mgr.active_tools
+            if tools is None:
+                return
+            try:
+                tools.local_only = True
+            except Exception:
+                pass
+            tools_model = str(getattr(tools, "model", "") or "").strip()
+            tools_base = str(getattr(tools, "base_url", "") or "").strip()
+            is_strictly_local = bool(
+                tools_model and is_local_model_and_endpoint(tools_model, tools_base)
+            ) or (
+                not tools_model
+                and getattr(tools, "ollama_client", None) is not None
+                and (not tools_base or _is_loopback_url(tools_base))
+            )
+            if not is_strictly_local:
+                for attr in ("planner_fn", "api_key", "base_url", "model"):
+                    if hasattr(tools, attr):
+                        try:
+                            setattr(tools, attr, None)
+                        except Exception:
+                            pass
+                eng = getattr(tools, "engine", None)
+                if eng is not None and hasattr(eng, "planner_fn"):
+                    try:
+                        eng.planner_fn = None
+                    except Exception:
+                        pass
+
     def update_session(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(payload, Mapping):
             return 400, {"ok": False, "error": "JSON object payload required."}
@@ -3961,12 +4027,14 @@ class ComputerManager:
                 }
             action = raw_action.strip().lower()
 
+        local_only_enabled = False
         with self._lock:
             live_before = self._session_mgr.snapshot()
+            prev_local_only = bool(self._session["local_only"])
             updated = {
                 "mode": self._session["mode"],
                 "app_scope": list(self._session["app_scope"]),
-                "local_only": bool(self._session["local_only"]),
+                "local_only": prev_local_only,
                 "execution_target": self._session["execution_target"],
                 "state": live_before["state"],
                 "smart_route_stats": dict(self._session["smart_route_stats"]),
@@ -4104,16 +4172,51 @@ class ComputerManager:
 
             if mode_changed and lifecycle_res is None:
                 self._session_mgr.set_mode(updated["mode"])
-            else:
-                with self._session_mgr._lock:
+            with self._session_mgr._lock:
+                if not (mode_changed and lifecycle_res is None):
                     self._session_mgr.mode = updated["mode"]
-                    self._session_mgr.local_only = updated["local_only"]
-                    self._session_mgr.app_scope = list(updated["app_scope"])
+                self._session_mgr.local_only = updated["local_only"]
+                self._session_mgr.app_scope = list(updated["app_scope"])
+                # Never overwrite execution_target on a running/paused session without
+                # restarting the live driver; run_task_loop enforces fail-closed mismatch.
+                if self._session_mgr.state not in ("running", "paused"):
                     self._session_mgr.execution_target = updated["execution_target"]
+            local_only_enabled = (not prev_local_only) and bool(updated["local_only"])
+            if local_only_enabled:
+                self._invalidate_cloud_tools_locked()
             live_after = self._session_mgr.snapshot()
             updated["state"] = live_after["state"]
             self._session = updated
             self._save_config()
+
+        # Immediately terminate cloud-bound tasks and cloud voice sessions when
+        # Local-Only Privacy Lock transitions from False -> True.
+        if local_only_enabled:
+            self.cancel_task()
+            voice_is_cloud = False
+            with self._voice._lock:
+                if self._voice.active:
+                    voice_is_cloud = (
+                        not _is_local_voice_backend(self._voice.stt_backend)
+                        or not _is_local_voice_backend(self._voice.tts_backend)
+                    )
+            if voice_is_cloud:
+                notice = "Local-Only Privacy Lock enabled — stopped cloud voice session."
+                try:
+                    self._voice.stop()
+                except Exception:
+                    pass
+                with self._voice._lock:
+                    self._voice.last_error = notice
+                self._voice._broadcast(
+                    "error",
+                    {
+                        "code": "local_only_voice_stopped",
+                        "error": notice,
+                        "message": notice,
+                    },
+                )
+                self._voice._set_state("off", message=notice, push_hud=True)
 
         resp: Dict[str, Any] = {
             "ok": True,
@@ -4829,6 +4932,120 @@ class ComputerManager:
         _walk(root_nodes)
         return total
 
+    def _mask_secure_frame(
+        self,
+        tools: Any,
+        frame: Any,
+        tree: Any,
+    ) -> Tuple[bool, int]:
+        """Mask secure rects on *frame* via *tools* or fallback privacy checks.
+
+        Returns ``(safe_to_emit, masked_count)``; fails closed ``(False, 0)`` whenever
+        secure fields are detected on a frame that cannot be safely pixel-masked.
+        """
+        if frame is None:
+            return True, 0
+
+        frame_meta = getattr(frame, "metadata", None)
+        pre_masked = (
+            isinstance(frame_meta, Mapping)
+            and frame_meta.get("secure_rects_masked") is True
+        )
+        pre_count = 0
+        if pre_masked:
+            try:
+                pre_count = max(0, int(frame_meta.get("secure_rects_count", 0) or 0))
+            except (TypeError, ValueError):
+                pre_count = 0
+
+        raw_secure_rects: List[Any] = []
+        if isinstance(frame_meta, Mapping):
+            meta_rects = frame_meta.get("secure_rects")
+            if isinstance(meta_rects, (list, tuple)):
+                raw_secure_rects.extend(r for r in meta_rects if r is not None)
+
+        mask_fn = (
+            getattr(tools, "_apply_secure_rect_masking", None)
+            if tools is not None
+            else None
+        )
+        if callable(mask_fn):
+            try:
+                ok, masked_count = mask_fn(frame, tree)
+                safe = bool(ok)
+                count = max(0, int(masked_count or 0))
+                if not safe:
+                    return False, 0
+                if raw_secure_rects and count == 0 and not pre_masked:
+                    return False, 0
+                return True, max(count, pre_count if pre_masked else 0)
+            except Exception as exc:
+                self._log(f"_apply_secure_rect_masking failed: {scrub_text(str(exc))}")
+                return False, 0
+
+        # Fallback when tools is absent or does not implement _apply_secure_rect_masking.
+        secure_rects: List[Any] = list(raw_secure_rects)
+        has_secure_fields = bool(secure_rects)
+
+        if tree is not None:
+            try:
+                from praisonai.computer.privacy import PrivacyGuard, collect_secure_rects
+                from praisonai.computer.tools import _detect_raw_pixel_spec
+
+                collected = collect_secure_rects(tree)
+                if collected:
+                    secure_rects.extend(collected)
+                    has_secure_fields = True
+                if secure_rects:
+                    channels, _ = _detect_raw_pixel_spec(frame)
+                    img_bytes = getattr(frame, "image_bytes", b"") or b""
+                    w = int(getattr(frame, "width", 0) or 0)
+                    h = int(getattr(frame, "height", 0) or 0)
+                    if (
+                        channels is not None
+                        and w > 0
+                        and h > 0
+                        and len(img_bytes) >= w * h * channels
+                    ):
+                        frame.image_bytes = PrivacyGuard().mask_secure_rects(
+                            img_bytes, w, h, secure_rects, channels=channels
+                        )
+                        return True, len(secure_rects)
+                    if pre_masked:
+                        return True, max(pre_count, len(secure_rects))
+                    return False, 0
+                return True, pre_count
+            except Exception:
+                sec_nodes = 0
+
+                def _walk_secure(nodes: Sequence[Any]) -> None:
+                    nonlocal sec_nodes
+                    for n in nodes:
+                        if n is None:
+                            continue
+                        role = str(_node_field(n, "role", "") or "").strip().lower()
+                        if bool(_node_field(n, "secure", False)) or (
+                            role in _SECURE_ROLES_FALLBACK
+                        ):
+                            sec_nodes += 1
+                        children = _node_field(n, "children", ()) or ()
+                        if children:
+                            _walk_secure(children)
+
+                _walk_secure(_node_field(tree, "nodes", ()) or ())
+                if sec_nodes > 0:
+                    has_secure_fields = True
+                    sec_total = max(sec_nodes, len(raw_secure_rects))
+                    if pre_masked:
+                        return True, max(pre_count, sec_total)
+                    return False, 0
+
+        if has_secure_fields:
+            if pre_masked:
+                return True, max(pre_count, len(raw_secure_rects))
+            return False, 0
+        return True, pre_count
+
     def _record_route_stat(self, tier: str) -> None:
         key = str(tier or "desktop_gui").strip().lower() or "desktop_gui"
         with self._lock:
@@ -4914,6 +5131,34 @@ class ComputerManager:
                     },
                 )
                 return {"ok": False, "task_id": task_id, "error": msg}
+
+            # Fail closed if the requested execution_target differs from the live
+            # running/paused session so a sandboxed task can never act on the host.
+            with self._session_mgr._lock:
+                live_state = self._session_mgr.state
+                live_target = self._session_mgr.execution_target
+            if live_state in ("running", "paused") and effective_target != live_target:
+                msg = (
+                    f"Execution target changed from '{live_target}' to '{effective_target}' — "
+                    "stop and restart the session before running tasks on the new target."
+                )
+                emit(
+                    "error",
+                    {
+                        "task_id": task_id,
+                        "code": "execution_target_changed",
+                        "active_target": live_target,
+                        "requested_target": effective_target,
+                        "error": msg,
+                        "message": msg,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "task_id": task_id,
+                    "code": "execution_target_changed",
+                    "error": msg,
+                }
 
             if not resolved_model:
                 msg = "No vision model is configured. Select a model in Settings."
@@ -5244,14 +5489,38 @@ class ComputerManager:
                         "error": msg,
                     }
 
+                # Mask secure/password field pixels before recording or sending to model.
+                safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
+                if not safe_to_emit:
+                    msg = (
+                        "Screenshot contains unmasked password/secure fields — "
+                        "refusing to record or send to model."
+                    )
+                    emit(
+                        "error",
+                        {
+                            "task_id": task_id,
+                            "step": step,
+                            "code": "unmaskable_secure_frame",
+                            "error": msg,
+                            "message": msg,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "task_id": task_id,
+                        "code": "unmaskable_secure_frame",
+                        "error": msg,
+                    }
+
                 if tools is not None:
                     if frame is not None:
                         tools._last_frame = frame
                     if a11y_tree is not None:
                         tools._last_a11y = a11y_tree
 
-                # Count masked/redacted elements in observed A11y tree.
-                redactions = self._count_a11y_redactions(a11y_tree)
+                # Count masked/redacted elements in observed A11y tree + masked screenshot rects.
+                redactions = self._count_a11y_redactions(a11y_tree) + masked_rects
                 if redactions > 0:
                     with self._lock:
                         self._session["redaction_count"] = (
@@ -5287,6 +5556,29 @@ class ComputerManager:
                         pass
 
                 # 2. Plan next action via VLM planner.
+                if self.is_local_only() and not is_local_model_and_endpoint(
+                    resolved_model, resolved_base_url
+                ):
+                    msg = (
+                        "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
+                        "model or disable Local-Only."
+                    )
+                    emit(
+                        "error",
+                        {
+                            "task_id": task_id,
+                            "step": step,
+                            "code": "local_only_blocked",
+                            "error": msg,
+                            "message": msg,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "task_id": task_id,
+                        "code": "local_only_blocked",
+                        "error": msg,
+                    }
                 try:
                     try:
                         action = planner_fn(

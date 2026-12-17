@@ -36,6 +36,12 @@ pub const DEVICE_INDEPENDENT_MODIFIER_MASK: u64 = 0xFFFF_0000;
 /// CGEvent field `92` (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`).
 pub const CGEVENT_FIELD_HANDLING_WINDOW: i64 = 92;
 
+/// Maximum number of unread [`PreemptionEvent`] entries retained in the poll queue.
+///
+/// Oldest events are evicted via `pop_front()` once full so unread events never grow
+/// without bound.
+pub const MAX_QUEUED_PREEMPTION_EVENTS: usize = 256;
+
 /// Strip device-dependent bits from a raw `CGEventFlags` bitmask (Karabiner-safe).
 pub const fn normalize_modifier_flags(raw_flags: u64) -> u64 {
     raw_flags & DEVICE_INDEPENDENT_MODIFIER_MASK
@@ -321,7 +327,6 @@ impl MacPreemptionMonitor {
             let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<usize, String>>(1);
             let running = Arc::clone(&self.running);
             let state = Arc::clone(&self.state);
-            let queue = Arc::clone(&self.queue);
             let stop_requested = Arc::new(AtomicBool::new(false));
             let exited = Arc::new(AtomicBool::new(false));
             let stop_req_thread = Arc::clone(&stop_requested);
@@ -333,7 +338,6 @@ impl MacPreemptionMonitor {
                     run_macos_event_tap_loop(
                         running,
                         state,
-                        queue,
                         on_preempt,
                         stop_req_thread,
                         exited_thread,
@@ -390,25 +394,32 @@ impl Drop for MacPreemptionMonitor {
     }
 }
 
+fn classify_raw_event_shared(
+    running: &AtomicBool,
+    state: &Mutex<PreemptionStateMachine>,
+    event: &TapRawEvent,
+) -> Option<PreemptionEvent> {
+    if !running.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut guard = state.lock().ok()?;
+    guard.classify(event)
+}
+
 fn ingest_raw_event_shared(
     running: &AtomicBool,
     state: &Mutex<PreemptionStateMachine>,
     queue: &Mutex<VecDeque<PreemptionEvent>>,
     event: &TapRawEvent,
 ) -> Option<PreemptionEvent> {
-    if !running.load(Ordering::SeqCst) {
-        return None;
-    }
-    let emitted = {
-        let mut guard = state.lock().ok()?;
-        guard.classify(event)
-    };
-    if let Some(ref ev) = emitted {
-        if let Ok(mut q) = queue.lock() {
-            q.push_back(ev.clone());
+    let emitted = classify_raw_event_shared(running, state, event)?;
+    if let Ok(mut q) = queue.lock() {
+        while q.len() >= MAX_QUEUED_PREEMPTION_EVENTS {
+            q.pop_front();
         }
+        q.push_back(emitted.clone());
     }
-    emitted
+    Some(emitted)
 }
 
 impl NativePreemptionMonitor for MacPreemptionMonitor {
@@ -503,7 +514,6 @@ mod tap_ffi {
 struct TapCallbackContext {
     running: Arc<AtomicBool>,
     state: Arc<Mutex<PreemptionStateMachine>>,
-    queue: Arc<Mutex<VecDeque<PreemptionEvent>>>,
     on_preempt: Arc<dyn Fn(PreemptionTrigger) + Send + Sync>,
     tap_port: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
 }
@@ -543,7 +553,7 @@ unsafe extern "C" fn cg_event_tap_callback(
                 modifier_flags: 0,
                 handling_window_number: 0,
             };
-            let _ = ingest_raw_event_shared(&ctx.running, &ctx.state, &ctx.queue, &raw);
+            let _ = classify_raw_event_shared(&ctx.running, &ctx.state, &raw);
             if let Ok(mut s) = ctx.state.lock() {
                 s.clear_reenable_flag();
             }
@@ -557,7 +567,9 @@ unsafe extern "C" fn cg_event_tap_callback(
         let cg_event = unsafe { &*(event.cast::<objc2_core_graphics::CGEvent>()) };
         let cg_type = objc2_core_graphics::CGEventType(event_type);
         let raw = extract_raw_event_from_cg(cg_type, cg_event, now_epoch_ms());
-        if let Some(ev) = ingest_raw_event_shared(&ctx.running, &ctx.state, &ctx.queue, &raw) {
+        // Live callback path delivers directly to `on_preempt` without accumulating unread
+        // events into `MacPreemptionMonitor::queue`.
+        if let Some(ev) = classify_raw_event_shared(&ctx.running, &ctx.state, &raw) {
             if is_user_preemption_trigger(&ev) {
                 (ctx.on_preempt)(ev);
             }
@@ -582,7 +594,6 @@ impl Drop for TapExitGuard {
 fn run_macos_event_tap_loop(
     running: Arc<AtomicBool>,
     state: Arc<Mutex<PreemptionStateMachine>>,
-    queue: Arc<Mutex<VecDeque<PreemptionEvent>>>,
     on_preempt: Arc<dyn Fn(PreemptionTrigger) + Send + Sync>,
     stop_requested: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -607,7 +618,6 @@ fn run_macos_event_tap_loop(
     let ctx = Box::new(TapCallbackContext {
         running: Arc::clone(&running),
         state,
-        queue,
         on_preempt,
         tap_port: AtomicPtr::new(std::ptr::null_mut()),
     });
@@ -938,12 +948,10 @@ mod tests {
 
         let running = Arc::new(AtomicBool::new(true));
         let state = Arc::new(Mutex::new(PreemptionStateMachine::new()));
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
         // Prime first Escape press so the next Escape press immediately fires `on_preempt`.
-        let _ = ingest_raw_event_shared(
+        let _ = classify_raw_event_shared(
             &running,
             &state,
-            &queue,
             &TapRawEvent {
                 kind: TapRawEventKind::KeyDown {
                     keycode: MACOS_KEYCODE_ESCAPE,
@@ -958,7 +966,6 @@ mod tests {
         let ctx = TapCallbackContext {
             running,
             state,
-            queue,
             on_preempt: Arc::new(|_| panic!("simulated panic inside preemption callback")),
             tap_port: AtomicPtr::new(std::ptr::null_mut()),
         };
@@ -992,5 +999,69 @@ mod tests {
             t.join().expect("concurrent start/stop thread panicked");
         }
         assert!(!monitor.is_running());
+    }
+
+    #[test]
+    fn preemption_event_queue_stays_bounded_at_256_after_1000_events() {
+        let monitor = MacPreemptionMonitor::new();
+        monitor.start().expect("start monitor");
+
+        // Establish initial mouse anchor at x = 0.0.
+        assert_eq!(
+            monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 0.0, y: 0.0 },
+                timestamp_ms: 1,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            }),
+            None
+        );
+
+        // Emit 1,000 physical mouse takeover events with monotonically increasing step size
+        // so we can verify both the <= 256 cap and oldest-first eviction.
+        let mut x = 0.0;
+        for i in 1..=1_000usize {
+            let step = 30.0 + i as f64;
+            x += step;
+            let emitted = monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x, y: 0.0 },
+                timestamp_ms: 1 + i as u64,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            });
+            assert!(matches!(
+                emitted,
+                Some(PreemptionEvent::PhysicalMouseTakeover { .. })
+            ));
+        }
+
+        let queued_len = monitor.queue.lock().unwrap().len();
+        assert!(
+            queued_len <= MAX_QUEUED_PREEMPTION_EVENTS,
+            "queue length {queued_len} exceeded MAX_QUEUED_PREEMPTION_EVENTS ({MAX_QUEUED_PREEMPTION_EVENTS})"
+        );
+        assert_eq!(queued_len, MAX_QUEUED_PREEMPTION_EVENTS);
+
+        let mut drained = Vec::new();
+        while let Some(ev) = monitor.poll_event() {
+            drained.push(ev);
+        }
+        assert_eq!(drained.len(), MAX_QUEUED_PREEMPTION_EVENTS);
+        // Oldest surviving event should be iteration 1_000 - 256 + 1 = 745 (step = 775.0).
+        match drained.first() {
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) => {
+                assert!((distance_pt - 775.0).abs() < 1e-6, "got {distance_pt}");
+            }
+            other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
+        }
+        // Newest surviving event should be iteration 1_000 (step = 1030.0).
+        match drained.last() {
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) => {
+                assert!((distance_pt - 1030.0).abs() < 1e-6, "got {distance_pt}");
+            }
+            other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
+        }
     }
 }
