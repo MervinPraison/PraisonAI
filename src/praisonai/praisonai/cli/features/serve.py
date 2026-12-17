@@ -558,6 +558,17 @@ Launch PraisonAI servers with unified discovery support.
             message: Optional[str] = Field(None, max_length=_MAX_QUERY_CHARS)
             agent: Optional[str] = Field(None, max_length=256)  # Accepted for compatibility; ignored
 
+            @model_validator(mode="before")
+            @classmethod
+            def _ignore_unused_message(cls, data: Any) -> Any:
+                # Legacy callers can include extra fields alongside a valid query.
+                if isinstance(data, dict) and "message" in data:
+                    query = data.get("query")
+                    if isinstance(query, str) and query:
+                        data = data.copy()
+                        data.pop("message")
+                return data
+
             @model_validator(mode="after")
             def _require_query_or_message(self):
                 if self.query is None and self.message is None:

@@ -63,6 +63,28 @@ def test_post_agents_query_preferred_over_message(agents_file, echo_arun):
     assert resp.json()["response"] == "echo:from-query"
 
 
+@pytest.mark.parametrize("unused_message", [{"invalid": True}, "x" * (_MAX_QUERY_CHARS + 1)])
+def test_post_agents_ignores_invalid_message_when_query_wins(agents_file, echo_arun, unused_message):
+    client = TestClient(_agents_app(agents_file))
+    resp = client.post("/agents", json={"query": "canonical", "message": unused_message})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["response"] == "echo:canonical"
+
+
+def test_post_agents_still_validates_selected_alias(agents_file, echo_arun):
+    client = TestClient(_agents_app(agents_file))
+    resp = client.post("/agents", json={"query": "", "message": {"invalid": True}})
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"][0]["loc"] == ["body", "message"]
+
+
+def test_post_agents_still_validates_selected_query(agents_file, echo_arun):
+    client = TestClient(_agents_app(agents_file))
+    resp = client.post("/agents", json={"query": "x" * (_MAX_QUERY_CHARS + 1), "message": "valid"})
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"][0]["loc"] == ["body", "query"]
+
+
 def test_post_agents_empty_query_falls_through_to_message(agents_file, echo_arun):
     client = TestClient(_agents_app(agents_file))
     resp = client.post("/agents", json={"query": "", "message": "fallback"})
