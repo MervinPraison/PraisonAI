@@ -723,54 +723,11 @@ class CDPBrowserAgent:
                 from ._protocol_bridge import resolve_type_value
 
                 value = resolve_type_value(action)
-                if not isinstance(value, str):
+                if not isinstance(value, str) or not value:
                     return {
                         "success": False,
-                        "error": "type action requires a string 'value' (or 'text')",
+                        "error": "type action requires nonempty 'value' or 'text'",
                     }
-                if value == "":
-                    # Focus for a following submit, while scoping edits to the selected node.
-                    cleared = await self._send("Runtime.evaluate", {
-                        "expression": (
-                            f"(async function(){{const selector={js_string(selector)};"
-                            "const el=document.querySelector(selector);if(!el)return false;"
-                            "const proto=el instanceof HTMLInputElement?HTMLInputElement.prototype:"
-                            "el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:null;"
-                            "const canClear=()=>proto?!el.readOnly&&!el.matches(':disabled')&&"
-                            "(proto===HTMLTextAreaElement.prototype||"
-                            "['text','search','tel','url','email','password','number','date','month',"
-                            "'week','time','datetime-local'].includes(el.type)):el.isContentEditable;"
-                            "const isEmpty=()=>proto?el.value==='':!el.hasChildNodes();"
-                            "if(!canClear())return false;"
-                            "let focusTarget=el;"
-                            "if(!proto)while(focusTarget.parentElement?.isContentEditable)"
-                            "focusTarget=focusTarget.parentElement;"
-                            "const stillTarget=()=>document.querySelector(selector)===el&&"
-                            "document.activeElement===focusTarget;"
-                            "focusTarget.focus();await Promise.resolve();"
-                            "if(!stillTarget()||!canClear())return false;"
-                            "const selection=proto?null:window.getSelection();"
-                            "const confirmed=()=>stillTarget()&&isEmpty()&&"
-                            "(proto!==null||(selection?.isCollapsed&&selection.anchorNode===el));"
-                            "if(isEmpty()){selection?.collapse(el,0);return confirmed();}"
-                            "const eventOptions={inputType:'deleteContentBackward',bubbles:true,composed:true};"
-                            "if(!el.dispatchEvent(new InputEvent('beforeinput',"
-                            "{...eventOptions,cancelable:true})))return false;"
-                            "await Promise.resolve();if(!stillTarget()||!canClear())return false;"
-                            "if(proto)Object.getOwnPropertyDescriptor(proto,'value').set.call(el,'');"
-                            "else {el.replaceChildren();selection?.collapse(el,0);}"
-                            "el.dispatchEvent(new InputEvent('input',eventOptions));"
-                            "await Promise.resolve();if(!confirmed())return false;"
-                            "if(proto){el.dispatchEvent(new Event('change',{bubbles:true}));"
-                            "await Promise.resolve();}return confirmed();})()"
-                        ),
-                        "returnByValue": True,
-                        "awaitPromise": True,
-                    })
-                    if cleared.get("result", {}).get("value") is not True:
-                        return {"success": False, "error": f"Could not clear editable element: {selector}"}
-                    return {"success": True}
-
                 # Focus element and type; verify the selector matched an element
                 focus_result = await self._send("Runtime.evaluate", {
                     "expression": (
@@ -1445,7 +1402,10 @@ Respond in this exact JSON format:
                 retry_count = 0
                 action_success = False
                 original_action = action.copy()
-                is_clear = action.get("action") == "type" and resolve_type_value(action) == ""
+                invalid_type = False
+                if action.get("action") == "type":
+                    value = resolve_type_value(action)
+                    invalid_type = not isinstance(value, str) or not value
                 
                 # Phase 1: Capture BEFORE screenshot for action verification (if enabled)
                 screenshot_before = None
@@ -1466,8 +1426,8 @@ Respond in this exact JSON format:
                         action_success = True
                         break
                     
-                    if is_clear:
-                        logger.warning(f"Clear failed for the requested selector: {result.get('error')}")
+                    if invalid_type:
+                        logger.warning(f"Invalid type action: {result.get('error')}")
                         break
 
                     # Retry with alternative strategies

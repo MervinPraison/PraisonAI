@@ -136,10 +136,10 @@ class PlaywrightBrowserAgent:
                 from ._protocol_bridge import resolve_type_value
 
                 value = resolve_type_value(action)
-                if not isinstance(value, str):
+                if not isinstance(value, str) or not value:
                     return {
                         "success": False,
-                        "error": "type action requires a string 'value' (or 'text')",
+                        "error": "type action requires nonempty 'value' or 'text'",
                     }
                 # Clear and type
                 await self.page.fill(selector, value)
