@@ -346,8 +346,10 @@ def estimate_message_tokens(message: Dict[str, Any], use_accurate: bool = False)
             # Function name and arguments
             func = tool_call.get("function") or {}
             total += estimate_fn(str(func.get("name") or ""))
-            arguments = func.get("arguments") or ""
-            if not isinstance(arguments, str):
+            arguments = func.get("arguments")
+            if arguments is None:
+                arguments = ""
+            elif not isinstance(arguments, str):
                 arguments = json.dumps(arguments, default=str)
             total += estimate_fn(arguments)
             total += 10  # Overhead for tool call structure

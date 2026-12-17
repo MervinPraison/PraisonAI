@@ -178,6 +178,18 @@ class TestTokenEstimation:
         }
         assert estimate_message_tokens(as_dict) == estimate_message_tokens(as_str)
 
+        empty_dict = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"function": {"name": "ping", "arguments": {}}}],
+        }
+        empty_str = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"function": {"name": "ping", "arguments": "{}"}}],
+        }
+        assert estimate_message_tokens(empty_dict) == estimate_message_tokens(empty_str)
+
     def test_get_estimator(self):
         """Test get_estimator factory."""
         from praisonaiagents.context.tokens import get_estimator
