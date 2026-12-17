@@ -275,6 +275,49 @@ class GoalLoopMixin:
         self._goal_state = state
         return state
 
+    def _apply_goal_deadline(self, state: "GoalState", kwargs: dict):
+        """Pin the goal's absolute UTC deadline and bound this run by it.
+
+        The first run with ``timeout_seconds`` records ``deadline_utc`` once
+        (persisted immediately so a crash keeps it). A resumed run gets only
+        the remaining time, so pausing or restarting never resets the clock;
+        start with ``resume=False`` to set a new deadline. Returns a
+        ``timeout`` :class:`AutonomyResult` when the deadline has already
+        passed (no new work is dispatched), else ``None``.
+        """
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        if state.deadline_utc is None:
+            timeout = kwargs.get("timeout_seconds")
+            if timeout:
+                deadline = now + timedelta(seconds=float(timeout))
+                state.deadline_utc = deadline.isoformat().replace("+00:00", "Z")
+                self._persist_goal_state()
+            return None
+        try:
+            deadline = datetime.fromisoformat(
+                state.deadline_utc.replace("Z", "+00:00")
+            )
+        except ValueError:
+            logger.warning(
+                "Ignoring malformed goal deadline %r", state.deadline_utc
+            )
+            return None
+        remaining = (deadline - now).total_seconds()
+        if remaining > 0:
+            kwargs["timeout_seconds"] = remaining
+            return None
+        from ..agent.autonomy import AutonomyResult
+
+        return AutonomyResult(
+            success=False,
+            output="Goal deadline expired",
+            completion_reason="timeout",
+            started_at=now.isoformat().replace("+00:00", "Z"),
+            metadata={"deadline_utc": state.deadline_utc},
+        )
+
     def run_goal(
         self,
         task: str,
@@ -301,14 +344,20 @@ class GoalLoopMixin:
             resume: When ``True`` (default), a previously persisted ``paused``
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
                 of restarting at ``turns_used=0``.
+            **kwargs: Passed to ``run_autonomous``. ``timeout_seconds`` is
+                pinned as an absolute UTC deadline on the goal state; a
+                resumed run only gets the time remaining before it.
 
         Returns:
             :class:`~praisonaiagents.agent.autonomy.AutonomyResult`.
         """
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
+        state = self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
         self._goal_judge_model = judge_model
         try:
+            expired = self._apply_goal_deadline(state, kwargs)
+            if expired is not None:
+                return expired
             return self.run_autonomous(task, **kwargs)
         finally:
             # Persist a terminal/paused state before clearing so a later call
@@ -340,9 +389,12 @@ class GoalLoopMixin:
     ):
         """Async variant of :meth:`run_goal`."""
         self._ensure_goal_autonomy()
-        self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
+        state = self._resume_or_new_goal_state(goal, criteria, max_turns, resume)
         self._goal_judge_model = judge_model
         try:
+            expired = self._apply_goal_deadline(state, kwargs)
+            if expired is not None:
+                return expired
             return await self.run_autonomous_async(task, **kwargs)
         finally:
             self._persist_goal_state()

@@ -189,6 +189,8 @@ class GoalState:
         last_verdict: Most recent judge verdict (``done`` | ``continue``).
         last_reason: Most recent judge reason.
         consecutive_parse_failures: Consecutive unparseable judge responses.
+        deadline_utc: Absolute ISO 8601 UTC deadline (``...Z``), set once from
+            the first run's ``timeout_seconds`` so a resume does not reset it.
     """
 
     goal: str
@@ -199,6 +201,7 @@ class GoalState:
     last_verdict: str = ""
     last_reason: str = ""
     consecutive_parse_failures: int = 0
+    deadline_utc: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -210,6 +213,7 @@ class GoalState:
             "last_verdict": self.last_verdict,
             "last_reason": self.last_reason,
             "consecutive_parse_failures": self.consecutive_parse_failures,
+            "deadline_utc": self.deadline_utc,
         }
 
     @classmethod
@@ -228,6 +232,7 @@ class GoalState:
             consecutive_parse_failures=int(
                 data.get("consecutive_parse_failures", 0)
             ),
+            deadline_utc=data.get("deadline_utc"),
         )
 
 
