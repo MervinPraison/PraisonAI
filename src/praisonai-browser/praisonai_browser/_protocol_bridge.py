@@ -41,7 +41,12 @@ def action_from_agent_dict(data: Dict[str, Any]) -> BrowserAction:
     """Convert agent/runtime action dict to agents-tier ``BrowserAction``."""
     raw = data.get("action", "wait")
     action_type = _action_type_from_name(str(raw))
-    text = data.get("text") or data.get("value")
+    if action_type == BrowserActionType.TYPE:
+        text = data.get("value")
+        if text is None:
+            text = data.get("text")
+    else:
+        text = data.get("text") or data.get("value")
     return BrowserAction(
         action=action_type,
         selector=data.get("selector"),

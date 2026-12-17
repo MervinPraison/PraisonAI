@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from praisonai_browser.cdp_agent import CDPBrowserAgent
+from praisonai_browser.agent import BrowserAgent
+from praisonai_browser.cdp_agent import CDPBrowserAgent, CDPPageState
 from praisonai_browser.playwright_agent import PlaywrightBrowserAgent
 
 
@@ -42,26 +43,23 @@ async def test_cdp_type_accepts_explicit_empty_value():
     )
 
     assert result == {"success": True}
-    assert browser._send.await_count == 2
-    browser._send.assert_awaited_with(
-        "Input.dispatchKeyEvent", {"type": "rawKeyDown", "commands": ["SelectAll", "DeleteBackward"]}
-    )
+    assert browser._send.await_count == 1
+    method, params = browser._send.await_args.args
+    assert method == "Runtime.evaluate"
+    assert params["awaitPromise"] is True
+    assert "document.querySelector(selector)===el&&isEmpty()" in params["expression"]
 
 
 @pytest.mark.asyncio
-async def test_cdp_type_clear_stops_when_target_does_not_take_focus():
+async def test_cdp_type_requires_confirmed_clear():
     browser = CDPBrowserAgent(port=0, record_session=False)
     browser._send = AsyncMock(return_value={"result": {"value": False}})
 
-    result = await browser._execute_action(
-        {"action": "type", "selector": "#static", "value": ""}
-    )
+    result = await browser._execute_action({"action": "type", "selector": "#static", "value": ""})
 
     assert result["success"] is False
-    assert "focusable editable" in result["error"]
+    assert "Could not clear" in result["error"]
     assert browser._send.await_count == 1
-    expression = browser._send.await_args.args[1]["expression"]
-    assert "document.activeElement===el" in expression
 
 
 @pytest.mark.asyncio
@@ -85,3 +83,39 @@ async def test_playwright_type_preserves_explicit_clear(fields, expected):
     else:
         assert result == {"success": True}
         browser.page.fill.assert_awaited_once_with("#name", expected)
+
+
+def _mock_model_action(monkeypatch, payload):
+    monkeypatch.setattr(BrowserAgent, "_process_observation_dict", lambda self, observation: payload.copy())
+
+
+@pytest.mark.asyncio
+async def test_playwright_run_preserves_empty_text_alias(monkeypatch):
+    _mock_model_action(monkeypatch, {"action": "type", "selector": "#name", "text": ""})
+    browser = PlaywrightBrowserAgent(max_steps=1)
+    browser.page = SimpleNamespace(goto=AsyncMock(), fill=AsyncMock())
+    browser._launch = AsyncMock()
+    browser._get_page_state = AsyncMock(return_value=SimpleNamespace(url="about:blank", title="", elements=[]))
+
+    await browser.run("Clear name", start_url="about:blank")
+
+    browser.page.fill.assert_awaited_once_with("#name", "")
+
+
+@pytest.mark.asyncio
+async def test_cdp_run_keeps_failed_clear_bound_to_original_selector(monkeypatch):
+    _mock_model_action(monkeypatch, {"action": "type", "selector": "#name", "value": "", "thought": "other field"})
+    browser = CDPBrowserAgent(port=0, record_session=False, max_steps=1, max_retries=1)
+    browser._connect_to_page = AsyncMock(return_value="about:blank")
+    browser._require_initial_document = AsyncMock()
+    browser._get_page_state = AsyncMock(return_value=CDPPageState(
+        url="about:blank", title="", elements=[{"text": "other field", "selector": "#other"}], viewport={},
+    ))
+    browser._send = AsyncMock(return_value={"result": {"value": False}})
+
+    await browser.run("Clear name", start_url="about:blank")
+
+    assert browser._send.await_count == 1
+    assert browser._action_history[-1]["selector"] == "#name"
+    assert browser._action_history[-1]["success"] is False
+    assert browser._total_retries == 0

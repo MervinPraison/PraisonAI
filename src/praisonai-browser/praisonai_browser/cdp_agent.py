@@ -730,27 +730,33 @@ class CDPBrowserAgent:
                         "error": "type action requires a string 'value' (or 'text')",
                     }
                 if value == "":
-                    # Empty insertion does not clear a collapsed selection. Confirm
-                    # the requested editable element owns focus before using keys.
-                    focus = await self._send("Runtime.evaluate", {
+                    # Edit and check the selector's node in one browser operation.
+                    cleared = await self._send("Runtime.evaluate", {
                         "expression": (
-                            f"(function(){{const el=document.querySelector({js_string(selector)});"
-                            "if(!el || !(el.isContentEditable || el.matches("
-                            "'input:not([readonly]):not([disabled]),"
-                            "textarea:not([readonly]):not([disabled])')))return false;"
-                            "el.focus();return document.activeElement===el;})()"
+                            f"(async function(){{const selector={js_string(selector)};"
+                            "const el=document.querySelector(selector);if(!el)return false;"
+                            "const proto=el instanceof HTMLInputElement?HTMLInputElement.prototype:"
+                            "el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:null;"
+                            "const canClear=()=>proto?!el.readOnly&&!el.matches(':disabled')&&"
+                            "(proto===HTMLTextAreaElement.prototype||"
+                            "['text','search','tel','url','email','password','number','date','month',"
+                            "'week','time','datetime-local'].includes(el.type)):el.isContentEditable;"
+                            "const isEmpty=()=>proto?el.value==='':el.textContent==='';"
+                            "if(!canClear())return false;if(isEmpty())return true;"
+                            "const eventOptions={inputType:'deleteContentBackward',bubbles:true,composed:true};"
+                            "if(!el.dispatchEvent(new InputEvent('beforeinput',"
+                            "{...eventOptions,cancelable:true})))return false;"
+                            "if(document.querySelector(selector)!==el||!canClear())return false;"
+                            "if(proto)Object.getOwnPropertyDescriptor(proto,'value').set.call(el,'');"
+                            "else el.replaceChildren();"
+                            "el.dispatchEvent(new InputEvent('input',eventOptions));"
+                            "await Promise.resolve();return document.querySelector(selector)===el&&isEmpty();})()"
                         ),
                         "returnByValue": True,
+                        "awaitPromise": True,
                     })
-                    if not focus.get("result", {}).get("value"):
-                        return {
-                            "success": False,
-                            "error": f"selector matched no focusable editable element: {selector}",
-                        }
-                    await self._send("Input.dispatchKeyEvent", {
-                        "type": "rawKeyDown",
-                        "commands": ["SelectAll", "DeleteBackward"],
-                    })
+                    if cleared.get("result", {}).get("value") is not True:
+                        return {"success": False, "error": f"Could not clear editable element: {selector}"}
                     return {"success": True}
 
                 # Focus element and type; verify the selector matched an element
@@ -1426,6 +1432,10 @@ Respond in this exact JSON format:
                 retry_count = 0
                 action_success = False
                 original_action = action.copy()
+                value = action.get("value")
+                if value is None:
+                    value = action.get("text")
+                is_clear = action.get("action") == "type" and value == ""
                 
                 # Phase 1: Capture BEFORE screenshot for action verification (if enabled)
                 screenshot_before = None
@@ -1446,6 +1456,10 @@ Respond in this exact JSON format:
                         action_success = True
                         break
                     
+                    if is_clear:
+                        logger.warning(f"Clear failed for the requested selector: {result.get('error')}")
+                        break
+
                     # Retry with alternative strategies
                     retry_count += 1
                     self._total_retries += 1
