@@ -4295,6 +4295,9 @@ class ComputerRoutesTests(unittest.TestCase):
                     if not isinstance(data, dict) or data.get("run_id") != "run-atomic-meta":
                         errors.append(ValueError(f"Unexpected payload: {data!r}"))
                         return
+                    if os.name == "nt":
+                        # Avoid starving Windows MoveFileExW on 2-vCPU runners with a 0-sleep tight loop.
+                        time.sleep(0.001)
                 except PermissionError:
                     # Windows NTFS can raise transient sharing-violation PermissionError
                     # while os.replace swaps the target; never yields partial/corrupt JSON.
