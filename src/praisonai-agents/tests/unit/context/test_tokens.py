@@ -148,6 +148,36 @@ class TestTokenEstimation:
         assert estimator.estimate_messages([{"role": "user", "content": "Hi"}]) > 0
         assert estimator.estimate_tools([]) == 0
     
+    def test_estimate_message_tokens_tool_calls_none(self):
+        """tool_calls=None (OpenAI SDK model_dump()) must not raise."""
+        from praisonaiagents.context.tokens import (
+            estimate_message_tokens,
+            estimate_messages_tokens,
+        )
+        msg = {"role": "assistant", "content": "Hello there", "tool_calls": None}
+        plain = {"role": "assistant", "content": "Hello there"}
+        assert estimate_message_tokens(msg) == estimate_message_tokens(plain)
+        assert estimate_messages_tokens([msg]) > 0
+
+    def test_estimate_message_tokens_dict_arguments(self):
+        """Tool call arguments given as a dict are counted like their JSON."""
+        from praisonaiagents.context.tokens import estimate_message_tokens
+        as_dict = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"function": {"name": "search", "arguments": {"query": "weather in Paris"}}}
+            ],
+        }
+        as_str = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"function": {"name": "search", "arguments": '{"query": "weather in Paris"}'}}
+            ],
+        }
+        assert estimate_message_tokens(as_dict) == estimate_message_tokens(as_str)
+
     def test_get_estimator(self):
         """Test get_estimator factory."""
         from praisonaiagents.context.tokens import get_estimator

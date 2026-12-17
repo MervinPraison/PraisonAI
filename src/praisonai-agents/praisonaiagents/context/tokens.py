@@ -339,14 +339,18 @@ def estimate_message_tokens(message: Dict[str, Any], use_accurate: bool = False)
                 total += estimate_fn(str(part))
     
     # Tool calls
-    if "tool_calls" in message:
-        for tool_call in message.get("tool_calls", []):
-            if isinstance(tool_call, dict):
-                # Function name and arguments
-                func = tool_call.get("function", {})
-                total += estimate_fn(func.get("name", ""))
-                total += estimate_fn(func.get("arguments", ""))
-                total += 10  # Overhead for tool call structure
+    # ``tool_calls`` may be present but None (e.g. OpenAI SDK ``model_dump()``),
+    # and some providers return ``arguments`` as a dict rather than a JSON string.
+    for tool_call in message.get("tool_calls") or []:
+        if isinstance(tool_call, dict):
+            # Function name and arguments
+            func = tool_call.get("function") or {}
+            total += estimate_fn(str(func.get("name") or ""))
+            arguments = func.get("arguments") or ""
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, default=str)
+            total += estimate_fn(arguments)
+            total += 10  # Overhead for tool call structure
     
     # Tool call ID (for tool responses)
     if "tool_call_id" in message:
