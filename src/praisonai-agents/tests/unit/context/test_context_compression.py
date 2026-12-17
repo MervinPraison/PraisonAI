@@ -114,6 +114,28 @@ def test_compressor_keeps_results_of_a_call_in_the_protected_head():
     _assert_tool_results_follow_their_call(result.messages)
 
 
+def test_compressor_keeps_first_tool_exchange_ahead_of_summary():
+    compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "Find the configuration."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "first", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+            {"id": "second", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "first", "content": "large result " * 60},
+        {"role": "tool", "tool_call_id": "second", "content": "configuration.yaml"},
+        {"role": "assistant", "content": "Older explanation " * 60},
+        {"role": "user", "content": "What was the filename?"},
+    ]
+
+    result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=40))
+
+    assert result.middle_compressed_count == 1
+    assert result.messages[:5] == messages[:5]
+    assert result.messages[-1] == messages[-1]
+
+
 def test_llm_context_compressor_optimizer():
     """Test the LLMContextCompressorOptimizer class."""
     

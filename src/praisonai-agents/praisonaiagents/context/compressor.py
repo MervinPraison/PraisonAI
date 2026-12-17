@@ -213,7 +213,7 @@ class ContextCompressor:
         """
         Protect head messages (system prompt + initial framing).
         
-        Returns first system message and first user/assistant exchange.
+        Returns first system message and first complete user/assistant exchange.
         """
         head = []
         
@@ -225,17 +225,23 @@ class ContextCompressor:
         
         # Include first framing exchange (first user + first assistant response)
         user_found = False
-        assistant_found = False
-        
-        for msg in messages:
+
+        for index, msg in enumerate(messages):
             role = msg.get("role")
-            
+
             if role == "user" and not user_found:
                 head.append(msg)
                 user_found = True
-            elif role == "assistant" and user_found and not assistant_found:
+            elif role == "assistant" and user_found:
                 head.append(msg)
-                assistant_found = True
+                if msg.get("tool_calls"):
+                    # Keep results next to the protected call, ahead of any
+                    # summary inserted between the head and the recent tail.
+                    for result_index in range(index + 1, len(messages)):
+                        result = messages[result_index]
+                        if result.get("role") != "tool":
+                            break
+                        head.append(result)
                 break
         
         return head
@@ -273,25 +279,12 @@ class ContextCompressor:
             else:
                 break
 
-        # Never start the preserved tail on a tool result whose assistant
-        # ``tool_calls`` message fell outside the budget: strict providers
-        # reject an orphaned tool message (Issue #3089). The dropped results
-        # are compressed with their call instead. Results of a call that the
-        # protected head keeps stay with it.
-        head_call_ids = {
-            call.get("id")
-            for msg in self._protect_head(messages)
-            for call in (msg.get("tool_calls") or [])
-            if isinstance(call, dict) and call.get("id")
-        }
-        while (
-            tail
-            and tail[0].get("role") == "tool"
-            and tail[0].get("tool_call_id") not in head_call_ids
-        ):
-            tail.pop(0)
-
-        return tail
+        # Protected calls already include their results in the head. Any
+        # leading result in the tail needs to be summarized with its call.
+        start = 0
+        while start < len(tail) and tail[start].get("role") == "tool":
+            start += 1
+        return tail[start:]
     
     async def _summarize_with_llm(
         self, 
