@@ -801,6 +801,7 @@ version: 1.0.0
             self._save_backup(skill.properties.path, existing_content)
             
             # Extract frontmatter (preserve verbatim, only strip leading fence)
+            existing_content = existing_content.removeprefix("\ufeff")
             frontmatter = ""
             if existing_content.startswith('---\n'):
                 parts = existing_content.split('\n---\n', 1)
@@ -1265,6 +1266,7 @@ version: 1.0.0
             content = skill_md.read_text(encoding="utf-8")
         except OSError:
             return
+        content = content.removeprefix("\ufeff")
         if not content.startswith("---"):
             return
         # Split only on a fence that sits on its own line so embedded "---"

@@ -245,3 +245,41 @@ class TestRollback:
             res = manager.rollback_skill("my-skill")
             assert res["success"] is False
             assert "No rollback snapshot" in res["error"]
+
+
+class TestBomPrefixedSkill:
+    """A SKILL.md saved as UTF-8 with a byte order mark keeps its frontmatter
+    through the manager's write paths."""
+
+    def _make_bom_manager(self, tmpdir):
+        from praisonaiagents.skills.manager import SkillManager
+
+        skill_dir = Path(tmpdir) / "bom-skill"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: bom-skill\ndescription: Saved with a BOM\n---\n\nOriginal body.\n",
+            encoding="utf-8-sig",
+        )
+        manager = SkillManager()
+        manager.add_skill(str(skill_dir))
+        return manager, skill_dir / "SKILL.md"
+
+    def test_edit_keeps_frontmatter(self):
+        from praisonaiagents.skills.parser import read_properties
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager, skill_md = self._make_bom_manager(tmpdir)
+            res = manager.edit_skill("bom-skill", "Replacement body.", propose=False)
+            assert res["success"] is True
+
+            props = read_properties(skill_md.parent)
+            assert props.name == "bom-skill"
+            assert props.description == "Saved with a BOM"
+            assert "Replacement body." in manager.get_instructions("bom-skill")
+
+    def test_use_count_persists_to_frontmatter(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager, skill_md = self._make_bom_manager(tmpdir)
+            manager.get_instructions("bom-skill")
+            content = skill_md.read_text(encoding="utf-8-sig")
+            assert "use-count: 1" in content
