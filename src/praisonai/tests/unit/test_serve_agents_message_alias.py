@@ -89,22 +89,19 @@ def test_discovery_lists_message_alias(agents_file, echo_arun):
     client = TestClient(_agents_app(agents_file))
     resp = client.get("/__praisonai__/discovery")
     assert resp.status_code == 200
-    body = resp.json()
-    endpoints = body.get("endpoints") or body.get("services") or []
-    # Shape varies; locate agents invoke schema properties.
-    props = None
-    for ep in endpoints if isinstance(endpoints, list) else []:
-        if not isinstance(ep, dict):
-            continue
-        name = ep.get("name") or ""
-        if name in ("agents", "/agents") or name.lstrip("/") == "agents":
-            schema = ep.get("input_schema") or {}
-            props = schema.get("properties") or {}
-            break
-    if props is None:
-        # Fall back: search nested discovery document.
-        text = resp.text
-        assert '"message"' in text
-        return
-    assert "query" in props
-    assert "message" in props
+    endpoints = resp.json()["endpoints"]
+    main, = [endpoint for endpoint in endpoints if endpoint["name"] == "agents"]
+    alias, = [endpoint for endpoint in endpoints if endpoint["name"] == "agents/{agent_name}"]
+    for endpoint in (main, alias):
+        assert endpoint["provider_type"] == "agents-api"
+        props = endpoint["input_schema"]["properties"]
+        assert props["query"]["type"] == "string"
+        assert props["message"]["type"] == "string"
+    assert main["input_schema"]["properties"]["agent"]["type"] == "string"
+
+
+def test_post_agents_preserves_blank_query(agents_file, echo_arun):
+    client = TestClient(_agents_app(agents_file))
+    resp = client.post("/agents", json={"query": ""})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["response"] == "echo:"
