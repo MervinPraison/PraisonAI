@@ -7,7 +7,9 @@ extensibility without vendor lock-in to litellm or any specific provider.
 No heavy imports - only stdlib and typing.
 """
 
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Protocol, Union, runtime_checkable
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
+
+from ..errors import PraisonAIError
 
 
 @runtime_checkable
@@ -253,6 +255,40 @@ class ContextLengthExceededError(LLMProviderError):
         self.tokens = tokens
         self.max_tokens = max_tokens
         super().__init__(f"Input length ({tokens} tokens) exceeds model limit ({max_tokens} tokens)", provider=provider, model=model)
+
+
+class LLMTransportError(RuntimeError, PraisonAIError):
+    """A transport could not complete one HTTP attempt (raise it ``from`` the OS error).
+
+    ``kind`` names the httpx error the openai SDK would see: ``connect``,
+    ``connect_timeout``, ``read_timeout``, ``write_timeout``, ``pool_timeout``,
+    ``read``, ``write`` or ``protocol``.
+    """
+
+    def __init__(self, kind: str, message: str = ""):
+        super().__init__(message or kind)
+        self.kind = kind
+
+
+@runtime_checkable
+class LLMTransportProtocol(Protocol):
+    """Sends one OpenAI-wire HTTP request; used only when ``PRAISONAI_NATIVE=1``.
+
+    One attempt, no retries (the caller owns them). Redirects are followed as
+    httpx does. ``timeout`` is ``(connect, read)`` seconds, each per phase
+    (``None`` = no limit). Non-2xx answers are returned, not raised; failures
+    to get any answer raise :class:`LLMTransportError`.
+    """
+
+    def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,
+             timeout: Tuple[Optional[float], Optional[float]]) -> Tuple[int, Sequence[Tuple[str, str]], bytes]:
+        """Return ``(status, headers, body)``."""
+        ...
+
+    async def asend(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,
+                    timeout: Tuple[Optional[float], Optional[float]]) -> Tuple[int, Sequence[Tuple[str, str]], bytes]:
+        """Async twin of :meth:`send`; must not block the event loop."""
+        ...
 
 
 @runtime_checkable
