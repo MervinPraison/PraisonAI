@@ -78,6 +78,16 @@ pub fn canvas_url_for_display_id(display_id: &str) -> String {
     )
 }
 
+/// Build the URL-safe `overlay-canvas.html?display_id=...&trust_state=...` path for a monitor.
+pub fn canvas_url_for_display_id_and_trust_state(display_id: &str, trust_state: &str) -> String {
+    let norm = normalize_hud_trust_state(trust_state);
+    format!(
+        "overlay-canvas.html?display_id={}&trust_state={}",
+        url_encode_query_component(display_id),
+        url_encode_query_component(&norm)
+    )
+}
+
 /// Logical-coordinate rectangle in virtual desktop space.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LogicalRect {
@@ -205,6 +215,8 @@ pub fn has_hud_state_update(params: &serde_json::Value) -> bool {
 pub fn normalize_hud_trust_state(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "guide" | "observing" => "guide".into(),
+        "review" => "review".into(),
+        "dry-run" | "dry_run" | "dryrun" => "dry-run".into(),
         "confirm" | "waiting" => "confirm".into(),
         "drive" | "acting" | "active" | "running" => "drive".into(),
         "paused" => "paused".into(),
@@ -220,6 +232,8 @@ pub struct OverlayState {
     pub confirm_pill_active: Arc<AtomicBool>,
     pub generation_id: AtomicU64,
     pub display_canvases: Mutex<HashMap<String, String>>,
+    /// Maps each canvas window label (`computer-canvas-{idx}`) to its canonical `display_id`.
+    pub canvas_display_ids: Mutex<HashMap<String, String>>,
     pub primary_canvas_label: Mutex<Option<String>>,
     pub hud_rect: Mutex<Option<LogicalRect>>,
     pub primary_work_area: Mutex<Option<LogicalRect>>,
@@ -237,6 +251,7 @@ impl Default for OverlayState {
             confirm_pill_active: Arc::new(AtomicBool::new(false)),
             generation_id: AtomicU64::new(0),
             display_canvases: Mutex::new(HashMap::new()),
+            canvas_display_ids: Mutex::new(HashMap::new()),
             primary_canvas_label: Mutex::new(None),
             hud_rect: Mutex::new(None),
             primary_work_area: Mutex::new(None),
@@ -306,13 +321,51 @@ impl OverlayState {
             .unwrap_or_else(|e| e.into_inner());
 
         let explicit_paused = params.get("paused").and_then(|v| v.as_bool());
-        let raw_state = params
+        let trust_state_param = params
             .get("trust_state")
-            .or_else(|| params.get("state"))
-            .or_else(|| params.get("mode"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let state_param = params
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mode_param = params
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_generic_running = |s: &str| {
+            let lower = s.to_ascii_lowercase();
+            matches!(lower.as_str(), "running" | "active")
+        };
+        let is_explicit_override_state = |s: &str| {
+            let lower = s.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "paused" | "stopped" | "confirm" | "waiting" | "idle"
+            )
+        };
+
+        let raw_state = if let Some(ts) = trust_state_param {
+            if is_generic_running(ts) {
+                mode_param.or(Some(ts))
+            } else {
+                Some(ts)
+            }
+        } else if let Some(st) = state_param {
+            if is_explicit_override_state(st) {
+                Some(st)
+            } else if is_generic_running(st) {
+                mode_param.or(Some(st))
+            } else {
+                Some(st)
+            }
+        } else {
+            mode_param
+        };
 
         if explicit_paused == Some(true) {
             cur.state = "paused".into();
@@ -411,6 +464,10 @@ impl OverlayState {
             if let Some(label) = guard.get(raw_id) {
                 return label.clone();
             }
+            let lower = raw_id.to_ascii_lowercase();
+            if let Some(label) = guard.get(&lower) {
+                return label.clone();
+            }
         }
         if let Some(primary) = self
             .primary_canvas_label
@@ -421,6 +478,15 @@ impl OverlayState {
             return primary;
         }
         canvas_label_for_index(0)
+    }
+
+    /// Return the canonical `display_id` registered for a canvas window label.
+    pub fn canonical_display_id_for_label(&self, label: &str) -> Option<String> {
+        self.canvas_display_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(label)
+            .cloned()
     }
 
     /// Snapshot the currently pending `ConfirmPillPayload` for pull-on-mount hydration.
@@ -1043,6 +1109,58 @@ pub fn should_spawn_fullscreen_canvases() -> bool {
     }
 }
 
+/// Register macOS `CGDirectDisplayID` aliases (`"display-{cg_id}"` and `"{cg_id}"`) onto
+/// `display_map` by matching CoreGraphics display geometries against `monitors`.
+#[cfg(target_os = "macos")]
+fn register_macos_display_aliases(
+    monitors: &[MonitorRect],
+    primary_idx: usize,
+    display_map: &mut HashMap<String, String>,
+) {
+    use praisonai_computer_core::driver::NativeCaptureDriver;
+    use praisonai_computer_core::macos::capture::MacCaptureDriver;
+
+    let Ok(cg_displays) = MacCaptureDriver::default().list_displays() else {
+        return;
+    };
+
+    for (cg_idx, disp) in cg_displays.iter().enumerate() {
+        let matched_idx = monitors
+            .iter()
+            .position(|m| {
+                (m.bounds.x - disp.origin_x).abs() <= 4.0
+                    && (m.bounds.y - disp.origin_y).abs() <= 4.0
+                    && (m.bounds.width - disp.width_pt).abs() <= 4.0
+                    && (m.bounds.height - disp.height_pt).abs() <= 4.0
+            })
+            .or(disp.is_primary.then_some(primary_idx))
+            .or((cg_idx < monitors.len()).then_some(cg_idx));
+
+        if let Some(idx) = matched_idx {
+            let label = canvas_label_for_index(idx);
+            display_map.insert(disp.id.clone(), label.clone());
+            display_map.insert(format!("display-{}", disp.numeric_id), label.clone());
+            display_map.insert(disp.numeric_id.to_string(), label);
+        }
+    }
+}
+
+/// Rewrite `payload["display_id"]` to the target canvas window's canonical `display_id`
+/// so `overlay-canvas.js:matchesDisplay` always accepts annotations routed to that canvas.
+pub fn rewrite_payload_display_id(
+    payload: &mut serde_json::Value,
+    canonical_display_id: Option<&str>,
+) {
+    if let (Some(obj), Some(cid)) = (payload.as_object_mut(), canonical_display_id) {
+        if !cid.is_empty() {
+            obj.insert(
+                "display_id".to_string(),
+                serde_json::Value::String(cid.to_string()),
+            );
+        }
+    }
+}
+
 /// Dynamically spawn the Multi-Monitor Overlay Split (`computer-canvas-{idx}` per display
 /// plus `computer-hud` on the primary display).
 pub fn open_overlay<R: Runtime>(
@@ -1052,16 +1170,20 @@ pub fn open_overlay<R: Runtime>(
     let _gen = state.bump_generation_id();
     let available = app.available_monitors().unwrap_or_default();
     let (monitors, primary_idx) = collect_monitors(app);
+    let current_trust = state.hud_state().state;
 
     let mut display_map: HashMap<String, String> = HashMap::new();
+    let mut canvas_id_map: HashMap<String, String> = HashMap::new();
     let mut primary_canvas = canvas_label_for_index(primary_idx);
 
     if should_spawn_fullscreen_canvases() {
         for (idx, mon_rect) in monitors.iter().enumerate() {
             let label = canvas_label_for_index(idx);
             display_map.insert(mon_rect.display_id.clone(), label.clone());
+            display_map.insert(mon_rect.display_id.to_ascii_lowercase(), label.clone());
             display_map.insert(format!("display-{idx}"), label.clone());
             display_map.insert(idx.to_string(), label.clone());
+            canvas_id_map.insert(label.clone(), mon_rect.display_id.clone());
             if idx == primary_idx {
                 primary_canvas = label.clone();
                 display_map.insert("primary".into(), label.clone());
@@ -1069,7 +1191,8 @@ pub fn open_overlay<R: Runtime>(
             }
 
             if app.get_webview_window(&label).is_none() {
-                let canvas_url = canvas_url_for_display_id(&mon_rect.display_id);
+                let canvas_url =
+                    canvas_url_for_display_id_and_trust_state(&mon_rect.display_id, &current_trust);
                 let canvas = WebviewWindowBuilder::new(
                     app,
                     &label,
@@ -1089,27 +1212,47 @@ pub fn open_overlay<R: Runtime>(
                 .build()
                 .map_err(|e| format!("failed to spawn {label}: {e}"))?;
 
+                // Permanently click-through and capture-excluded.
+                canvas
+                    .set_ignore_cursor_events(true)
+                    .map_err(|e| format!("failed to set click-through on {label}: {e}"))?;
+                let _ = canvas.set_content_protected(true);
+
+                // Configure native panel level (NSWindow level 1000 on macOS) BEFORE final
+                // position/size so AppKit constrainFrameRect:toScreen: does not clamp the
+                // fullscreen canvas down by the menu bar / notch height.
+                apply_native_panel_config(&canvas, state, false);
+
                 // Apply exact physical bounds when available for mixed-DPI multi-monitor accuracy.
                 if let Some(raw_mon) = available.get(idx) {
                     let p = raw_mon.position();
                     let s = raw_mon.size();
                     let _ = canvas.set_position(PhysicalPosition::new(p.x, p.y));
                     let _ = canvas.set_size(PhysicalSize::new(s.width, s.height));
+                } else {
+                    let _ = canvas.set_position(LogicalPosition::new(
+                        mon_rect.bounds.x,
+                        mon_rect.bounds.y,
+                    ));
+                    let _ = canvas.set_size(LogicalSize::new(
+                        mon_rect.bounds.width,
+                        mon_rect.bounds.height,
+                    ));
                 }
-
-                // Permanently click-through and capture-excluded.
-                canvas
-                    .set_ignore_cursor_events(true)
-                    .map_err(|e| format!("failed to set click-through on {label}: {e}"))?;
-                let _ = canvas.set_content_protected(true);
-                apply_native_panel_config(&canvas, state, false);
             }
             let _ = app.emit_to(
                 &label,
                 "computer-canvas-init",
-                serde_json::json!({ "display_id": mon_rect.display_id }),
+                serde_json::json!({
+                    "display_id": mon_rect.display_id,
+                    "trust_state": current_trust,
+                    "state": current_trust,
+                }),
             );
         }
+
+        #[cfg(target_os = "macos")]
+        register_macos_display_aliases(&monitors, primary_idx, &mut display_map);
     }
 
     {
@@ -1118,6 +1261,13 @@ pub fn open_overlay<R: Runtime>(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *map_guard = display_map;
+    }
+    {
+        let mut id_guard = state
+            .canvas_display_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *id_guard = canvas_id_map;
     }
     *state
         .primary_canvas_label
@@ -1228,7 +1378,7 @@ fn extract_norm_point(payload: &serde_json::Value) -> Option<(f64, f64)> {
 pub fn emit_annotation<R: Runtime>(
     app: &AppHandle<R>,
     state: &OverlayState,
-    payload: serde_json::Value,
+    mut payload: serde_json::Value,
 ) -> Result<(), String> {
     if let Some(batch) = payload.get("annotations").and_then(|v| v.as_array()) {
         let top_display = payload
@@ -1252,6 +1402,8 @@ pub fn emit_annotation<R: Runtime>(
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let target_label = state.canvas_label_for(display_id.as_deref());
+    let canonical_id = state.canonical_display_id_for_label(&target_label);
+    rewrite_payload_display_id(&mut payload, canonical_id.as_deref());
 
     if let Some((nx, ny)) = extract_norm_point(&payload) {
         if let Some(bounds) = *state
@@ -1577,6 +1729,11 @@ fn close_overlay_with_final_state<R: Runtime>(
 
     state
         .display_canvases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .canvas_display_ids
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -1997,5 +2154,85 @@ mod tests {
             canvas_url_for_display_id("LG 5K #1&2"),
             "overlay-canvas.html?display_id=LG%205K%20%231%262"
         );
+        assert_eq!(
+            canvas_url_for_display_id_and_trust_state("Built-in Retina Display", "dry_run"),
+            "overlay-canvas.html?display_id=Built-in%20Retina%20Display&trust_state=dry-run"
+        );
+    }
+
+    #[test]
+    fn hud_trust_state_prefers_mode_over_generic_running_and_preserves_review_dry_run() {
+        assert_eq!(normalize_hud_trust_state("review"), "review");
+        assert_eq!(normalize_hud_trust_state("dry-run"), "dry-run");
+        assert_eq!(normalize_hud_trust_state("dry_run"), "dry-run");
+
+        let st = OverlayState::default();
+
+        // Generic `state: "running"` with `mode: "guide"` MUST remain guide (not green drive).
+        let (snap, payload) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "running",
+            "mode": "guide",
+        }));
+        assert_eq!(snap.state, "guide");
+        assert_eq!(payload["trust_state"], "guide");
+        assert_eq!(st.last_active_hud_state(), "guide");
+
+        // `review` and `dry-run` stay distinct even when paired with `state: "running"`.
+        let (snap_rev, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "running",
+            "mode": "review",
+        }));
+        assert_eq!(snap_rev.state, "review");
+
+        let (snap_dry, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "running",
+            "mode": "dry_run",
+        }));
+        assert_eq!(snap_dry.state, "dry-run");
+
+        // Explicit paused / confirm / stopped / idle MUST override `mode`.
+        let (snap_paused, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "paused",
+            "mode": "guide",
+        }));
+        assert_eq!(snap_paused.state, "paused");
+
+        let (snap_confirm, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "confirm",
+            "mode": "review",
+        }));
+        assert_eq!(snap_confirm.state, "confirm");
+
+        let (snap_stopped, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "stopped",
+            "mode": "drive",
+        }));
+        assert_eq!(snap_stopped.state, "stopped");
+
+        let (snap_idle, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "idle",
+            "mode": "guide",
+        }));
+        assert_eq!(snap_idle.state, "stopped");
+
+        // Bare `state: "running"` with no mode still normalizes to `"drive"`.
+        let (snap_drive, _) = st.apply_hud_state_update(&serde_json::json!({
+            "state": "running",
+        }));
+        assert_eq!(snap_drive.state, "drive");
+    }
+
+    #[test]
+    fn rewrite_payload_display_id_canonicalizes_aliases_for_canvas_matching() {
+        let mut payload = serde_json::json!({
+            "type": "box",
+            "display_id": "display-69733248",
+            "x": 100,
+            "y": 100,
+            "width": 200,
+            "height": 80,
+        });
+        rewrite_payload_display_id(&mut payload, Some("Built-in Retina Display"));
+        assert_eq!(payload["display_id"], "Built-in Retina Display");
     }
 }

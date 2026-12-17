@@ -9,24 +9,33 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use praisonai_computer_core::driver::{
-    CaptureError, CapturedFrame, DisplayInfo, DriverError, InputAction, KeyModifier, MouseButton,
-    NativeCaptureDriver, NativeInputDriver,
+use praisonai_computer_core::audio::{
+    list_audio_devices, AudioDeviceInfo, AudioDuplexEngine, AudioEngineStatus, AudioPipelineConfig,
 };
+use praisonai_computer_core::driver::{
+    A11ySnapshot, AppWindowInfo, CaptureError, CapturedFrame, DisplayInfo, DriverError,
+    InputAction, KeyModifier, MouseButton, NativeCaptureDriver, NativeInputDriver, NormalizedRect,
+};
+#[cfg(any(target_os = "macos", test))]
+use praisonai_computer_core::driver::PermissionState;
 use praisonai_computer_core::schema::ConfirmPillPayload;
+use praisonai_computer_core::{
+    check_microphone_permission, request_microphone_permission, MicrophonePermissionState,
+};
 use praisonai_desktop_core::adopt::{Decision, Observed};
 use praisonai_desktop_core::computer::bridge_server::{
     BridgeHandler, BridgeServer, BridgeServerConfig, BridgeServerHandle,
 };
 use praisonai_desktop_core::computer::ipc::{
     current_ipc_endpoint, generate_token, IpcEndpoint, JsonRpcRequest, JsonRpcResponse, MediaFrame,
+    MediaFrameKind,
 };
 use praisonai_desktop_core::computer::overlay::{
     self, ConfirmDecision, ConfirmPillRequest, HudTrustState, OverlayState, OverlayStatus,
-    CONFIRM_LABEL, HUD_LABEL,
+    CANVAS_LABEL, CANVAS_LABEL_PREFIX, CONFIRM_LABEL, HUD_LABEL,
 };
 use praisonai_desktop_core::engine_paths::{
     app_bundle, data_dir, python_candidates, resolve_engine, RealFs as PathFs,
@@ -237,6 +246,23 @@ enum EngineStatus {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct VoiceHudSnapshot {
+    active: bool,
+    voice_state: String,
+    caption: String,
+}
+
+impl Default for VoiceHudSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            voice_state: "off".to_string(),
+            caption: String::new(),
+        }
+    }
+}
+
 struct AppState {
     /// The child is *held*, not forgotten. `std::mem::forget` left one orphaned
     /// Python per launch: quitting the app dropped every handle to it without
@@ -253,7 +279,14 @@ struct AppState {
     /// Resolved socket path / Windows named pipe string for the live bridge.
     computer_socket: String,
     /// Running Tokio IPC bridge server handle (shut down cleanly on app exit).
-    bridge_server: Mutex<Option<BridgeServerHandle>>,
+    bridge_server: Mutex<Option<Arc<BridgeServerHandle>>>,
+    /// Full-duplex pure-Rust audio engine (`cpal` + `aec3`).
+    audio: Arc<AudioDuplexEngine>,
+    /// Live voice HUD state snapshot (`{ active, voice_state, caption }`).
+    voice_state: Mutex<VoiceHudSnapshot>,
+    /// Passive macOS `CGEventTap` preemption monitor (started while overlay is active).
+    #[cfg(target_os = "macos")]
+    preemption_monitor: Arc<praisonai_computer_core::macos::tap::MacPreemptionMonitor>,
     /// True when Startup Safe Mode was triggered by 2+ consecutive fast crashes.
     safe_mode: bool,
     /// Tracks dynamically spawned computer overlay windows and ConfirmPill state.
@@ -272,6 +305,281 @@ struct AppState {
     emergency_stopped: AtomicBool,
     /// Tracks display-layout fingerprint + monotonic frame fence generation (>= 1).
     layout_fence: Mutex<(Option<String>, u64)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn permission_state_to_str(state: PermissionState) -> &'static str {
+    match state {
+        PermissionState::Granted => "granted",
+        PermissionState::GrantedNeedsRestart => "granted_needs_restart",
+        PermissionState::RevokedButCached | PermissionState::Denied => "denied",
+        PermissionState::Unknown => "prompt",
+    }
+}
+
+fn mic_permission_to_str(state: MicrophonePermissionState) -> &'static str {
+    match state {
+        MicrophonePermissionState::Granted => "granted",
+        MicrophonePermissionState::Denied => "denied",
+        MicrophonePermissionState::NotDetermined => "not_determined",
+        MicrophonePermissionState::Restricted => "restricted",
+        MicrophonePermissionState::Unavailable => "unavailable",
+    }
+}
+
+fn os_permissions_snapshot_json() -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    {
+        use praisonai_computer_core::macos::permissions::{
+            check_accessibility_permission, check_screen_capture_permission,
+        };
+
+        let screen = check_screen_capture_permission();
+        let a11y = check_accessibility_permission();
+        let mic = check_microphone_permission();
+        let needs_restart = matches!(
+            screen,
+            PermissionState::GrantedNeedsRestart | PermissionState::RevokedButCached
+        );
+        serde_json::json!({
+            "screen_recording": permission_state_to_str(screen),
+            "accessibility": permission_state_to_str(a11y),
+            "microphone": mic_permission_to_str(mic),
+            "needs_restart": needs_restart,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        serde_json::json!({
+            "screen_recording": "granted",
+            "accessibility": "granted",
+            "microphone": "unavailable",
+            "needs_restart": false,
+        })
+    }
+}
+
+fn apply_voice_state_update(
+    tracker: &Mutex<VoiceHudSnapshot>,
+    params: &serde_json::Value,
+) -> (VoiceHudSnapshot, serde_json::Value, Option<serde_json::Value>) {
+    let mut cur = tracker.lock().unwrap_or_else(|e| e.into_inner());
+
+    let raw_voice = params
+        .get("voice_state")
+        .or_else(|| params.get("state"))
+        .or_else(|| params.get("status"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let explicit_active = params.get("active").and_then(|v| v.as_bool());
+    let next_active = if let Some(a) = explicit_active {
+        a
+    } else if let Some(ref rv) = raw_voice {
+        match rv.as_str() {
+            "listening" | "thinking" | "speaking" | "active" | "ready" => true,
+            "off" | "idle" | "stopped" | "mic_denied" | "no_stt" => false,
+            _ => cur.active,
+        }
+    } else {
+        cur.active
+    };
+
+    let next_voice_state = if let Some(rv) = raw_voice {
+        rv
+    } else if next_active != cur.active {
+        if next_active {
+            "listening".to_string()
+        } else {
+            "off".to_string()
+        }
+    } else {
+        cur.voice_state.clone()
+    };
+
+    let provided_caption = params
+        .get("caption")
+        .or_else(|| params.get("transcript"))
+        .or_else(|| params.get("text"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
+
+    cur.active = next_active;
+    cur.voice_state = next_voice_state;
+    if let Some(cap) = provided_caption {
+        cur.caption = cap;
+    } else if !cur.active {
+        cur.caption.clear();
+    }
+
+    let snap = cur.clone();
+    drop(cur);
+
+    let state_event = serde_json::json!({
+        "active": snap.active,
+        "voice_state": snap.voice_state,
+        "state": snap.voice_state,
+        "caption": snap.caption,
+    });
+
+    let transcript_event = if !snap.caption.is_empty() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("text".into(), serde_json::Value::String(snap.caption.clone()));
+        obj.insert(
+            "transcript".into(),
+            serde_json::Value::String(snap.caption.clone()),
+        );
+        obj.insert(
+            "caption".into(),
+            serde_json::Value::String(snap.caption.clone()),
+        );
+        for key in ["role", "is_final", "ttl_ms"] {
+            if let Some(v) = params.get(key) {
+                obj.insert(key.into(), v.clone());
+            }
+        }
+        Some(serde_json::Value::Object(obj))
+    } else {
+        None
+    };
+
+    (snap, state_event, transcript_event)
+}
+
+#[cfg(target_os = "macos")]
+fn register_overlay_windows_for_preemption(
+    app: &tauri::AppHandle,
+    monitor: &praisonai_computer_core::macos::tap::MacPreemptionMonitor,
+) {
+    use praisonai_desktop_core::computer::panel_macos::macos_window_number;
+
+    for label in [HUD_LABEL, CONFIRM_LABEL] {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Some(win_num) = macos_window_number(&win) {
+                monitor.register_own_hud_window(win_num);
+            }
+        }
+    }
+}
+
+fn active_engine_target(state: &AppState) -> Option<(u16, String)> {
+    let port = state
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|e| e.port)
+        .or_else(|| {
+            *state
+                .adopted_port
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        })?;
+    let tok = state
+        .engine_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Some((port, tok))
+}
+
+#[cfg(target_os = "macos")]
+fn start_macos_preemption_monitor(
+    app: &tauri::AppHandle,
+    monitor: &praisonai_computer_core::macos::tap::MacPreemptionMonitor,
+) {
+    use praisonai_computer_core::driver::PreemptionEvent;
+
+    register_overlay_windows_for_preemption(app, monitor);
+
+    let app_cb = app.clone();
+    let on_preempt: Arc<dyn Fn(praisonai_computer_core::PreemptionTrigger) + Send + Sync> =
+        Arc::new(move |trigger| {
+            let (reason, trigger_kind) = match &trigger {
+                PreemptionEvent::DoubleEscape { .. } => ("double_escape", "double_escape"),
+                PreemptionEvent::PhysicalMouseTakeover { .. } => {
+                    ("physical_mouse_takeover", "physical_mouse_takeover")
+                }
+                PreemptionEvent::PhysicalKeyInterrupt { .. } => {
+                    ("physical_key_interrupt", "physical_key_interrupt")
+                }
+                PreemptionEvent::SecureInputActivated => ("secure_input", "secure_input"),
+                PreemptionEvent::TapReenabledAfterTimeout => return,
+            };
+
+            let _ = release_all_modifiers_native();
+
+            let mut engine_pause_target: Option<(u16, String)> = None;
+            if let Some(st) = app_cb.try_state::<AppState>() {
+                engine_pause_target = active_engine_target(&st);
+                let _ = overlay::emit_hud_state(
+                    &app_cb,
+                    &st.overlay,
+                    &serde_json::json!({
+                        "state": "paused",
+                        "paused": true,
+                        "message": "Paused — you have control",
+                    }),
+                );
+                send_bridge_notification(
+                    &st,
+                    JsonRpcRequest::new(
+                        None,
+                        "preempt",
+                        serde_json::json!({
+                            "reason": reason,
+                            "trigger": trigger_kind,
+                            "detail": trigger,
+                        }),
+                    ),
+                );
+            }
+
+            if let Some((port, token)) = engine_pause_target {
+                let reason_owned = reason.to_string();
+                std::thread::spawn(move || {
+                    let body = serde_json::json!({
+                        "action": "pause",
+                        "state": "paused",
+                        "reason": reason_owned,
+                    });
+                    let _ = post_engine_json(
+                        port,
+                        "/computer/session",
+                        &token,
+                        &body,
+                        Duration::from_secs(2),
+                    );
+                });
+            }
+
+            tray::set_computer_status(&app_cb, ComputerTrayStatus::Paused);
+            let _ = app_cb.emit_to(
+                "main",
+                "computer-preempt",
+                serde_json::json!({
+                    "reason": reason,
+                    "trigger": trigger_kind,
+                    "paused": true,
+                    "synced": true,
+                }),
+            );
+        });
+
+    if let Err(err) = monitor.start_with_callback(on_preempt) {
+        if err != "accessibility_required" {
+            eprintln!("[praisonai] macOS preemption monitor unavailable: {err}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stop_macos_preemption_monitor(
+    monitor: &praisonai_computer_core::macos::tap::MacPreemptionMonitor,
+) {
+    use praisonai_computer_core::driver::NativePreemptionMonitor;
+    let _ = monitor.stop();
 }
 
 fn display_layout_fingerprint(displays: &[DisplayInfo]) -> String {
@@ -360,29 +668,13 @@ fn trigger_computer_emergency_stop(app: &tauri::AppHandle, source: &str) -> Over
         // Gate native input dispatch immediately until an explicit restart clears it.
         state.emergency_stopped.store(true, Ordering::SeqCst);
         let _ = release_all_modifiers_native();
+        let _ = state.audio.stop();
+        #[cfg(target_os = "macos")]
+        stop_macos_preemption_monitor(&state.preemption_monitor);
         let st = overlay::close_overlay_stopped(app, &state.overlay)
             .unwrap_or_else(|_| overlay::status(app, &state.overlay));
         send_bridge_notification(&state, JsonRpcRequest::stop("global", source));
-        let port = state
-            .engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|e| e.port)
-            .or_else(|| {
-                *state
-                    .adopted_port
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
-        if let Some(p) = port {
-            let tok = state
-                .engine_token
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            engine_stop_target = Some((p, tok));
-        }
+        engine_stop_target = active_engine_target(&state);
         st
     } else {
         OverlayStatus {
@@ -436,8 +728,13 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
             state.emergency_stopped.store(false, Ordering::SeqCst);
             if let Err(e) = overlay::open_overlay(app, &state.overlay) {
                 eprintln!("[praisonai] could not open overlay for live guide: {e}");
+            } else {
+                #[cfg(target_os = "macos")]
+                start_macos_preemption_monitor(app, &state.preemption_monitor);
             }
         } else {
+            #[cfg(target_os = "macos")]
+            stop_macos_preemption_monitor(&state.preemption_monitor);
             let _ = overlay::close_overlay(app, &state.overlay);
         }
 
@@ -694,6 +991,158 @@ fn overlay_status_response_json(st: &OverlayStatus, hud: &HudTrustState) -> serd
     })
 }
 
+/// Split a `+`-delimited key combination string while preserving a literal trailing `+`
+/// key (e.g. `"cmd++"` -> `["cmd", "+"]`, `"ctrl+shift++"` -> `["ctrl", "shift", "+"]`).
+fn split_key_combo_tokens(raw_key: &str) -> Vec<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed == "+" {
+        return vec!["+".to_string()];
+    }
+    let mut trailing_plus = false;
+    let prefix = if let Some(stripped) = trimmed.strip_suffix('+') {
+        let stripped_end = stripped.trim_end();
+        if let Some(before_sep) = stripped_end.strip_suffix('+') {
+            trailing_plus = true;
+            before_sep
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let mut tokens: Vec<String> = prefix
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if trailing_plus {
+        tokens.push("+".to_string());
+    }
+    tokens
+}
+
+/// Maximum duration allowed for an `execute_action` `"wait"` verb (5 seconds).
+const MAX_WAIT_ACTION_MS: u64 = 5_000;
+
+/// Parse a `"wait"` action duration in milliseconds, clamped to `[0, MAX_WAIT_ACTION_MS]`.
+fn parse_wait_duration_ms(params: &serde_json::Value) -> u64 {
+    if let Some(ms) = params
+        .get("duration_ms")
+        .or_else(|| params.get("ms"))
+        .and_then(|v| v.as_u64())
+    {
+        return ms.min(MAX_WAIT_ACTION_MS);
+    }
+    if let Some(ms_f) = params
+        .get("duration_ms")
+        .or_else(|| params.get("ms"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        return (ms_f.round() as u64).min(MAX_WAIT_ACTION_MS);
+    }
+    if let Some(secs) = params
+        .get("seconds")
+        .or_else(|| params.get("duration_s"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        return ((secs * 1000.0).round() as u64).min(MAX_WAIT_ACTION_MS);
+    }
+    0
+}
+
+/// Maximum length of an application name accepted by the `"launch"` verb.
+const MAX_LAUNCH_APP_NAME_CHARS: usize = 128;
+
+/// Strictly validate an application name for `execute_action` `"launch"` so no
+/// flag injection (`-a`), path traversal (`..`, `/`, `\`), or shell metacharacters can pass.
+fn validate_launch_app_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("launch requires a non-empty 'app_name'".to_string());
+    }
+    if trimmed.chars().count() > MAX_LAUNCH_APP_NAME_CHARS {
+        return Err(format!(
+            "launch app_name exceeds {MAX_LAUNCH_APP_NAME_CHARS} characters"
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err("launch app_name contains forbidden path or flag characters".to_string());
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '+' | '(' | ')' | '-')
+    }) {
+        return Err("launch app_name contains unsupported characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Launch a validated native desktop application by name.
+fn launch_application_native(app_name: &str) -> Result<(), DriverError> {
+    let clean_name = validate_launch_app_name(app_name).map_err(DriverError::InvalidInput)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        no_console(&mut cmd);
+        cmd.arg("-a").arg(&clean_name);
+        let status = cmd
+            .status()
+            .map_err(|e| DriverError::Backend(format!("failed to launch '{clean_name}': {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(DriverError::Backend(format!(
+                "failed to launch '{clean_name}' (exit status: {status})"
+            )))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(DriverError::Unsupported(format!(
+            "native launch verb is unsupported on {} for '{clean_name}'",
+            std::env::consts::OS
+        )))
+    }
+}
+
+enum ParsedExecuteAction {
+    Input(InputAction),
+    Wait(u64),
+    Launch(String),
+}
+
+fn parse_execute_action_or_wait(params: &serde_json::Value) -> Result<ParsedExecuteAction, String> {
+    let verb = params
+        .get("verb")
+        .or_else(|| params.get("action"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "execute_action requires a non-empty 'verb'".to_string())?;
+    if verb == "wait" {
+        return Ok(ParsedExecuteAction::Wait(parse_wait_duration_ms(params)));
+    }
+    if verb == "launch" {
+        let raw_app = params
+            .get("app_name")
+            .or_else(|| params.get("target"))
+            .or_else(|| params.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return validate_launch_app_name(raw_app).map(ParsedExecuteAction::Launch);
+    }
+    parse_execute_action(params).map(ParsedExecuteAction::Input)
+}
+
 fn parse_key_modifier(token: &str) -> Option<KeyModifier> {
     match token.trim().to_ascii_lowercase().as_str() {
         "shift" | "lshift" | "rshift" | "shift_l" | "shift_r" => Some(KeyModifier::Shift),
@@ -895,17 +1344,13 @@ fn parse_execute_action(params: &serde_json::Value) -> Result<InputAction, Strin
                 .filter(|s| !s.is_empty())
             {
                 if raw_key.contains('+') && raw_key.len() > 1 {
-                    for part in raw_key.split('+') {
-                        let tok = part.trim();
-                        if tok.is_empty() {
-                            continue;
-                        }
-                        if let Some(m) = parse_key_modifier(tok) {
+                    for tok in split_key_combo_tokens(raw_key) {
+                        if let Some(m) = parse_key_modifier(&tok) {
                             if !modifiers.contains(&m) {
                                 modifiers.push(m);
                             }
                         } else {
-                            primary_key = Some(tok.to_string());
+                            primary_key = Some(tok);
                         }
                     }
                 } else {
@@ -998,6 +1443,7 @@ fn release_all_modifiers_native() -> Result<(), DriverError> {
 trait BridgeRpcBackend {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError>;
     fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError>;
+    fn mask_capture_secure_rects(&self, _frame: &mut CapturedFrame, _displays: &[DisplayInfo]) {}
     fn dispatch_input(
         &self,
         action: &InputAction,
@@ -1006,6 +1452,68 @@ trait BridgeRpcBackend {
     ) -> Result<(), DriverError>;
     fn release_all_modifiers(&self) -> Result<(), DriverError>;
     fn is_secure_input_active(&self) -> bool;
+    fn frontmost_app(&self) -> AppWindowInfo {
+        AppWindowInfo::default()
+    }
+    fn window_at(&self, _x: f64, _y: f64) -> AppWindowInfo {
+        AppWindowInfo::default()
+    }
+    fn snapshot_a11y(
+        &self,
+        _pid: Option<u32>,
+        _max_nodes: usize,
+        _origin_x: f64,
+        _origin_y: f64,
+        _display_width: f64,
+        _display_height: f64,
+    ) -> A11ySnapshot {
+        A11ySnapshot::default()
+    }
+    fn launch_application(&self, _app_name: &str) -> Result<(), DriverError> {
+        Err(DriverError::Unsupported(
+            "application launch unavailable".into(),
+        ))
+    }
+    fn audio_start(&self, _aec_enabled: Option<bool>) -> Result<AudioEngineStatus, String> {
+        Err("audio engine unavailable".into())
+    }
+    fn audio_stop(&self) -> AudioEngineStatus {
+        AudioEngineStatus {
+            running: false,
+            input_device: None,
+            output_device: None,
+            input_sample_rate: praisonai_computer_core::audio::AUDIO_IN_SAMPLE_RATE_HZ,
+            output_sample_rate: praisonai_computer_core::audio::AUDIO_OUT_SAMPLE_RATE_HZ,
+            rms_level: 0.0,
+            aec_enabled: true,
+            generation: 0,
+            last_error: None,
+        }
+    }
+    fn audio_barge_in(&self) -> u64 {
+        0
+    }
+    fn audio_devices(&self) -> Result<Vec<AudioDeviceInfo>, String> {
+        Ok(Vec::new())
+    }
+    fn audio_status(&self) -> AudioEngineStatus {
+        self.audio_stop()
+    }
+    fn voice_status_update(
+        &self,
+        _params: &serde_json::Value,
+    ) -> Result<VoiceHudSnapshot, (i32, String)> {
+        Err((-32000, "voice state unavailable".into()))
+    }
+    fn permissions_status(&self) -> serde_json::Value {
+        os_permissions_snapshot_json()
+    }
+    fn microphone_permission_status(&self) -> MicrophonePermissionState {
+        check_microphone_permission()
+    }
+    fn request_microphone_permission_status(&self) -> MicrophonePermissionState {
+        request_microphone_permission()
+    }
     fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)>;
     fn overlay_status_update(
         &self,
@@ -1019,6 +1527,92 @@ trait BridgeRpcBackend {
     }
     fn active_layout_generation(&self, _displays: &[DisplayInfo]) -> Option<u64> {
         None
+    }
+}
+
+fn app_window_info_to_json(info: &AppWindowInfo) -> serde_json::Value {
+    serde_json::json!({
+        "pid": info.pid,
+        "app_name": info.app_name,
+        "bundle_id": info.bundle_id,
+        "window_title": info.window_title,
+    })
+}
+
+fn a11y_snapshot_to_json(
+    snap: &A11ySnapshot,
+    origin_x: f64,
+    origin_y: f64,
+    display_width: f64,
+    display_height: f64,
+) -> serde_json::Value {
+    let ox = if origin_x.is_finite() { origin_x } else { 0.0 };
+    let oy = if origin_y.is_finite() { origin_y } else { 0.0 };
+    let nodes: Vec<serde_json::Value> = snap
+        .nodes
+        .iter()
+        .map(|node| {
+            let bounds = NormalizedRect::from_logical_bounds(
+                node.x - ox,
+                node.y - oy,
+                node.width,
+                node.height,
+                display_width,
+                display_height,
+            );
+            serde_json::json!({
+                "node_id": node.node_id,
+                "ref_id": node.node_id,
+                "role": node.role,
+                "title": node.title,
+                "name": node.title,
+                "value": node.value,
+                "x": node.x,
+                "y": node.y,
+                "width": node.width,
+                "height": node.height,
+                "bounds": bounds,
+                "enabled": node.enabled,
+                "focused": node.focused,
+                "secure": node.secure,
+                "pid": snap.pid,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "app_name": snap.app_name,
+        "bundle_id": snap.bundle_id,
+        "pid": snap.pid,
+        "nodes": nodes,
+        "truncated": snap.truncated,
+        "secure_rects": snap.secure_rects,
+    })
+}
+
+fn resolve_display_bounds(
+    displays: &[DisplayInfo],
+    display_id: Option<&str>,
+) -> (f64, f64, f64, f64) {
+    let target = display_id
+        .and_then(|wanted| {
+            displays
+                .iter()
+                .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
+        })
+        .or_else(|| displays.iter().find(|d| d.is_primary))
+        .or_else(|| displays.first());
+    match target {
+        Some(d)
+            if d.width_pt.is_finite()
+                && d.width_pt > 0.0
+                && d.height_pt.is_finite()
+                && d.height_pt > 0.0 =>
+        {
+            let ox = if d.origin_x.is_finite() { d.origin_x } else { 0.0 };
+            let oy = if d.origin_y.is_finite() { d.origin_y } else { 0.0 };
+            (ox, oy, d.width_pt, d.height_pt)
+        }
+        _ => (0.0, 0.0, 1440.0, 900.0),
     }
 }
 
@@ -1040,34 +1634,24 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             Err(e) => JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string()),
         },
         "capture_frame" => {
-            // Fail closed when caller restricts capture to a specific app_scope:
-            // full-display capture cannot guarantee excluding unrelated windows.
-            let has_app_scope = match req.params.get("app_scope") {
-                Some(serde_json::Value::Array(items)) => items
-                    .iter()
-                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
-                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-                _ => false,
-            };
-            if has_app_scope {
-                return JsonRpcResponse::err(
-                    req.id,
-                    -32004,
-                    "app_scope capture cannot be enforced by full-display native capture; clear app_scope or use window-scoped capture",
-                );
-            }
+            // Note: `app_scope` is enforced at action/privacy time rather than hard-failing
+            // full-display capture; window-scoped `private_target` refusal inside
+            // `MacCaptureDriver::capture_display` remains intact.
             let display_id = req
                 .params
                 .get("display_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let frame = match backend.capture_display(display_id) {
+            let mut frame = match backend.capture_display(display_id) {
                 Ok(f) => f,
                 Err(e) => {
                     return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
                 }
             };
+            let displays = backend.list_displays().unwrap_or_default();
+            // Redact password/secure fields in the raw RGBA/BGRA buffer BEFORE downscale/JPEG.
+            backend.mask_capture_secure_rects(&mut frame, &displays);
             let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1080,7 +1664,6 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
                 }
             };
-            let displays = backend.list_displays().unwrap_or_default();
             let generation_id = backend.current_generation_for_displays(&displays).max(1);
             let geom_json = displays
                 .iter()
@@ -1121,16 +1704,30 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 }),
             )
         }
-        "snapshot_a11y" => JsonRpcResponse::ok(
-            req.id,
-            serde_json::json!({
-                "nodes": [],
-                "app_name": "",
-                "bundle_id": "",
-                "pid": serde_json::Value::Null,
-                "truncated": false,
-            }),
-        ),
+        "snapshot_a11y" => {
+            let max_nodes = req
+                .params
+                .get("max_nodes")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 512))
+                .unwrap_or(128);
+            let pid = req
+                .params
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 0);
+            let display_id = req
+                .params
+                .get("display_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let displays = backend.list_displays().unwrap_or_default();
+            let (ox, oy, w, h) = resolve_display_bounds(&displays, display_id);
+            let snap = backend.snapshot_a11y(pid, max_nodes, ox, oy, w, h);
+            JsonRpcResponse::ok(req.id, a11y_snapshot_to_json(&snap, ox, oy, w, h))
+        }
         "execute_action" => {
             let action_id = req
                 .params
@@ -1154,9 +1751,77 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     }),
                 );
             }
-            let action = match parse_execute_action(&req.params) {
+            let parsed = match parse_execute_action_or_wait(&req.params) {
                 Ok(a) => a,
                 Err(e) => return JsonRpcResponse::err(req.id, -32602, e),
+            };
+            let action = match parsed {
+                ParsedExecuteAction::Wait(ms) => {
+                    let deadline = Instant::now() + Duration::from_millis(ms);
+                    while Instant::now() < deadline {
+                        if backend.is_emergency_stopped() {
+                            return JsonRpcResponse::ok(
+                                req.id,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "success": false,
+                                    "action_id": action_id,
+                                    "message": "Emergency Stop active — wait aborted",
+                                    "delivered_via": "native_driver",
+                                    "stale_fence": false,
+                                    "blocked_reason": "emergency_stop",
+                                    "metadata": {},
+                                }),
+                            );
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem.min(Duration::from_millis(50)));
+                    }
+                    return JsonRpcResponse::ok(
+                        req.id,
+                        serde_json::json!({
+                            "ok": true,
+                            "success": true,
+                            "action_id": action_id,
+                            "message": "ok",
+                            "delivered_via": "native_driver",
+                            "stale_fence": false,
+                            "blocked_reason": "",
+                            "metadata": { "waited_ms": ms },
+                        }),
+                    );
+                }
+                ParsedExecuteAction::Launch(app_name) => {
+                    return match backend.launch_application(&app_name) {
+                        Ok(()) => JsonRpcResponse::ok(
+                            req.id,
+                            serde_json::json!({
+                                "ok": true,
+                                "success": true,
+                                "action_id": action_id,
+                                "message": "ok",
+                                "delivered_via": "native_driver",
+                                "stale_fence": false,
+                                "blocked_reason": "",
+                                "metadata": { "app_name": app_name },
+                            }),
+                        ),
+                        Err(err) => JsonRpcResponse::ok(
+                            req.id,
+                            serde_json::json!({
+                                "ok": false,
+                                "success": false,
+                                "action_id": action_id,
+                                "message": err.to_string(),
+                                "delivered_via": "native_driver",
+                                "stale_fence": false,
+                                "blocked_reason": driver_error_blocked_reason(&err),
+                                "metadata": { "app_name": app_name },
+                            }),
+                        ),
+                    };
+                }
+                ParsedExecuteAction::Input(a) => a,
             };
             let target_pid = req
                 .params
@@ -1231,13 +1896,127 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
         "is_secure_input_active" => {
             JsonRpcResponse::ok(req.id, serde_json::Value::Bool(backend.is_secure_input_active()))
         }
-        "frontmost_app" | "window_at" => JsonRpcResponse::ok(
-            req.id,
-            serde_json::json!({
-                "pid": serde_json::Value::Null,
-                "app_name": "",
-            }),
-        ),
+        "frontmost_app" => {
+            let info = backend.frontmost_app();
+            JsonRpcResponse::ok(req.id, app_window_info_to_json(&info))
+        }
+        "window_at" => {
+            let raw_pt = req
+                .params
+                .get("point")
+                .and_then(extract_xy)
+                .or_else(|| extract_xy(&req.params));
+            let Some((raw_x, raw_y)) = raw_pt else {
+                return JsonRpcResponse::ok(req.id, app_window_info_to_json(&AppWindowInfo::default()));
+            };
+            let normalized = req.params.get("normalized").and_then(|v| v.as_bool());
+            let should_convert_norm = match normalized {
+                Some(true) => true,
+                Some(false) => false,
+                None => (0.0..=1000.0).contains(&raw_x) && (0.0..=1000.0).contains(&raw_y),
+            };
+            let (lx, ly) = if should_convert_norm {
+                let display_id = req
+                    .params
+                    .get("display_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let displays = backend.list_displays().unwrap_or_default();
+                let target = display_id
+                    .and_then(|wanted| {
+                        displays
+                            .iter()
+                            .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
+                    })
+                    .or_else(|| displays.iter().find(|d| d.is_primary))
+                    .or_else(|| displays.first());
+                match target {
+                    Some(d) => d.norm1000_to_point(raw_x, raw_y),
+                    None => (raw_x, raw_y),
+                }
+            } else {
+                (raw_x, raw_y)
+            };
+            let info = backend.window_at(lx, ly);
+            JsonRpcResponse::ok(req.id, app_window_info_to_json(&info))
+        }
+        "audio_start" | "start_audio" => {
+            let aec_enabled = req.params.get("aec_enabled").and_then(|v| v.as_bool());
+            match backend.audio_start(aec_enabled) {
+                Ok(st) => JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(st)
+                        .unwrap_or_else(|_| serde_json::json!({ "running": true })),
+                ),
+                Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+            }
+        }
+        "audio_stop" | "stop_audio" => {
+            let st = backend.audio_stop();
+            JsonRpcResponse::ok(
+                req.id,
+                serde_json::to_value(st)
+                    .unwrap_or_else(|_| serde_json::json!({ "running": false })),
+            )
+        }
+        "audio_barge_in" | "barge_in_audio" => {
+            let generation = backend.audio_barge_in();
+            JsonRpcResponse::ok(
+                req.id,
+                serde_json::json!({ "ok": true, "generation": generation }),
+            )
+        }
+        "audio_devices" => match backend.audio_devices() {
+            Ok(devices) => JsonRpcResponse::ok(
+                req.id,
+                serde_json::to_value(devices).unwrap_or_else(|_| serde_json::json!([])),
+            ),
+            Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+        },
+        "audio_status" => {
+            let st = backend.audio_status();
+            JsonRpcResponse::ok(
+                req.id,
+                serde_json::to_value(st)
+                    .unwrap_or_else(|_| serde_json::json!({ "running": false })),
+            )
+        }
+        "voice_status" | "overlay_voice" => match backend.voice_status_update(&req.params) {
+            Ok(snap) => JsonRpcResponse::ok(
+                req.id,
+                serde_json::json!({
+                    "ok": true,
+                    "active": snap.active,
+                    "voice_state": snap.voice_state,
+                    "caption": snap.caption,
+                }),
+            ),
+            Err((code, msg)) => JsonRpcResponse::err(req.id, code, msg),
+        },
+        "permissions" | "get_permissions" => {
+            JsonRpcResponse::ok(req.id, backend.permissions_status())
+        }
+        "microphone_permission" => {
+            let mic = backend.microphone_permission_status();
+            JsonRpcResponse::ok(
+                req.id,
+                serde_json::json!({
+                    "microphone": mic_permission_to_str(mic),
+                    "granted": mic == MicrophonePermissionState::Granted,
+                }),
+            )
+        }
+        "request_microphone_permission" => {
+            let mic = backend.request_microphone_permission_status();
+            JsonRpcResponse::ok(
+                req.id,
+                serde_json::json!({
+                    "microphone": mic_permission_to_str(mic),
+                    "granted": mic == MicrophonePermissionState::Granted,
+                }),
+            )
+        }
         "overlay_status" | "overlay.status" => {
             let res = if overlay::has_hud_state_update(&req.params) {
                 backend.overlay_status_update(&req.params)
@@ -1288,6 +2067,10 @@ fn confirm_decision_to_json(decision: &ConfirmDecision) -> serde_json::Value {
 /// Holds long-lived platform capture/input drivers initialized once at startup.
 struct DesktopBridgeHandler {
     app: tauri::AppHandle,
+    audio: Arc<AudioDuplexEngine>,
+    bridge_handle: OnceLock<Weak<BridgeServerHandle>>,
+    #[cfg(target_os = "macos")]
+    preemption_monitor: Arc<praisonai_computer_core::macos::tap::MacPreemptionMonitor>,
     #[cfg(target_os = "macos")]
     capture: praisonai_computer_core::macos::capture::MacCaptureDriver,
     #[cfg(target_os = "macos")]
@@ -1301,9 +2084,19 @@ struct DesktopBridgeHandler {
 }
 
 impl DesktopBridgeHandler {
-    fn new(app: tauri::AppHandle) -> Self {
+    fn new(
+        app: tauri::AppHandle,
+        audio: Arc<AudioDuplexEngine>,
+        #[cfg(target_os = "macos")] preemption_monitor: Arc<
+            praisonai_computer_core::macos::tap::MacPreemptionMonitor,
+        >,
+    ) -> Self {
         Self {
             app,
+            audio,
+            bridge_handle: OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            preemption_monitor,
             #[cfg(target_os = "macos")]
             capture: praisonai_computer_core::macos::capture::MacCaptureDriver::default(),
             #[cfg(target_os = "macos")]
@@ -1315,6 +2108,10 @@ impl DesktopBridgeHandler {
             #[cfg(target_os = "linux")]
             driver: praisonai_computer_core::linux::LinuxDriver::default(),
         }
+    }
+
+    fn set_bridge_handle(&self, handle: Weak<BridgeServerHandle>) {
+        let _ = self.bridge_handle.set(handle);
     }
 }
 
@@ -1360,6 +2157,184 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 "native capture driver unavailable on this platform".into(),
             ))
         }
+    }
+
+    fn mask_capture_secure_rects(&self, frame: &mut CapturedFrame, displays: &[DisplayInfo]) {
+        #[cfg(target_os = "macos")]
+        {
+            use praisonai_computer_core::macos::permissions::check_accessibility_permission;
+            use praisonai_computer_core::macos::security::{mask_frame_secure_rects, SecureRect};
+
+            if check_accessibility_permission() != PermissionState::Granted {
+                return;
+            }
+            let (origin_x, origin_y, disp_w, disp_h) = displays
+                .iter()
+                .find(|d| d.id == frame.display_id || d.numeric_id.to_string() == frame.display_id)
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first())
+                .map(|d| (d.origin_x, d.origin_y, d.width_pt, d.height_pt))
+                .unwrap_or_else(|| {
+                    let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.0 {
+                        frame.scale_factor
+                    } else {
+                        1.0
+                    };
+                    (
+                        0.0,
+                        0.0,
+                        f64::from(frame.width) / scale,
+                        f64::from(frame.height) / scale,
+                    )
+                });
+            let snap = praisonai_computer_core::snapshot_a11y_macos_for_display(
+                None,
+                64,
+                origin_x,
+                origin_y,
+                disp_w,
+                disp_h,
+            );
+            if snap.secure_rects.is_empty() {
+                return;
+            }
+            let pixel_rects: Vec<SecureRect> = snap
+                .secure_rects
+                .into_iter()
+                .filter_map(|nr| {
+                    let (px, py, pw, ph) = nr.to_pixel_bounds(frame.width, frame.height);
+                    (pw > 0 && ph > 0).then_some(SecureRect::new(px, py, pw, ph))
+                })
+                .collect();
+            if !pixel_rects.is_empty() {
+                mask_frame_secure_rects(frame, &pixel_rects);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (frame, displays);
+        }
+    }
+
+    fn frontmost_app(&self) -> AppWindowInfo {
+        #[cfg(target_os = "macos")]
+        {
+            praisonai_computer_core::frontmost_app_macos()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            AppWindowInfo::default()
+        }
+    }
+
+    fn window_at(&self, x: f64, y: f64) -> AppWindowInfo {
+        #[cfg(target_os = "macos")]
+        {
+            praisonai_computer_core::window_at_macos(x, y)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (x, y);
+            AppWindowInfo::default()
+        }
+    }
+
+    fn snapshot_a11y(
+        &self,
+        pid: Option<u32>,
+        max_nodes: usize,
+        origin_x: f64,
+        origin_y: f64,
+        display_width: f64,
+        display_height: f64,
+    ) -> A11ySnapshot {
+        #[cfg(target_os = "macos")]
+        {
+            praisonai_computer_core::snapshot_a11y_macos_for_display(
+                pid,
+                max_nodes,
+                origin_x,
+                origin_y,
+                display_width,
+                display_height,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, max_nodes, origin_x, origin_y, display_width, display_height);
+            A11ySnapshot::default()
+        }
+    }
+
+    fn launch_application(&self, app_name: &str) -> Result<(), DriverError> {
+        launch_application_native(app_name)
+    }
+
+    fn audio_start(&self, aec_enabled: Option<bool>) -> Result<AudioEngineStatus, String> {
+        if let Some(enabled) = aec_enabled {
+            self.audio.set_aec_enabled(enabled);
+        }
+        let weak_handle = self.bridge_handle.get().cloned();
+        let app = self.app.clone();
+        let on_mic_frame: Arc<dyn Fn(MediaFrame) + Send + Sync> = Arc::new(move |frame| {
+            if let Some(handle) = weak_handle.as_ref().and_then(Weak::upgrade) {
+                let _ = handle.send_audio(frame);
+                return;
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Some(handle) = state
+                    .bridge_server
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    let _ = handle.send_audio(frame);
+                }
+            }
+        });
+        self.audio.start(on_mic_frame)
+    }
+
+    fn audio_stop(&self) -> AudioEngineStatus {
+        self.audio.stop()
+    }
+
+    fn audio_barge_in(&self) -> u64 {
+        self.audio.flush_barge_in()
+    }
+
+    fn audio_devices(&self) -> Result<Vec<AudioDeviceInfo>, String> {
+        list_audio_devices()
+    }
+
+    fn audio_status(&self) -> AudioEngineStatus {
+        self.audio.status()
+    }
+
+    fn voice_status_update(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<VoiceHudSnapshot, (i32, String)> {
+        let Some(state) = self.app.try_state::<AppState>() else {
+            return Err((-32000, "app state unavailable".into()));
+        };
+        let (snap, state_event, transcript_event) =
+            apply_voice_state_update(&state.voice_state, params);
+        let _ = self
+            .app
+            .emit_to(HUD_LABEL, "computer-voice-state", &state_event);
+        let _ = self
+            .app
+            .emit_to("main", "computer-voice-state", &state_event);
+        if let Some(ref tr_event) = transcript_event {
+            let _ = self
+                .app
+                .emit_to(HUD_LABEL, "computer-voice-transcript", tr_event);
+            let _ = self
+                .app
+                .emit_to("main", "computer-voice-transcript", tr_event);
+        }
+        Ok(snap)
     }
 
     fn dispatch_input(
@@ -1496,6 +2471,8 @@ impl BridgeHandler for DesktopBridgeHandler {
                         if tray::current_computer_status() == ComputerTrayStatus::Idle {
                             tray::set_computer_status(&self.app, ComputerTrayStatus::Observing);
                         }
+                        #[cfg(target_os = "macos")]
+                        start_macos_preemption_monitor(&self.app, &self.preemption_monitor);
                         JsonRpcResponse::ok(
                             req.id,
                             serde_json::to_value(st)
@@ -1509,6 +2486,8 @@ impl BridgeHandler for DesktopBridgeHandler {
                 let Some(state) = self.app.try_state::<AppState>() else {
                     return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
                 };
+                #[cfg(target_os = "macos")]
+                stop_macos_preemption_monitor(&self.preemption_monitor);
                 match overlay::close_overlay(&self.app, &state.overlay) {
                     Ok(st) => {
                         tray::set_computer_status(&self.app, ComputerTrayStatus::Idle);
@@ -1529,6 +2508,42 @@ impl BridgeHandler for DesktopBridgeHandler {
                     return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
                 }
                 match overlay::emit_annotation(&self.app, &state.overlay, req.params) {
+                    Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "overlay_highlight" | "overlay.highlight" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                let mut payload = req.params;
+                if let Some(obj) = payload.as_object_mut() {
+                    if !obj.contains_key("type") && !obj.contains_key("kind") {
+                        obj.insert("type".into(), serde_json::Value::String("highlight".into()));
+                    }
+                }
+                match overlay::emit_annotation(&self.app, &state.overlay, payload) {
+                    Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                    Err(e) => JsonRpcResponse::err(req.id, -32000, e),
+                }
+            }
+            "overlay_point" | "overlay.point" => {
+                let Some(state) = self.app.try_state::<AppState>() else {
+                    return JsonRpcResponse::err(req.id, -32000, "app state unavailable");
+                };
+                if state.safe_mode {
+                    return JsonRpcResponse::err(req.id, -32003, "overlay disabled in safe mode");
+                }
+                let mut payload = req.params;
+                if let Some(obj) = payload.as_object_mut() {
+                    if !obj.contains_key("type") && !obj.contains_key("kind") {
+                        obj.insert("type".into(), serde_json::Value::String("point".into()));
+                    }
+                }
+                match overlay::emit_annotation(&self.app, &state.overlay, payload) {
                     Ok(()) => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
                     Err(e) => JsonRpcResponse::err(req.id, -32000, e),
                 }
@@ -1591,6 +2606,8 @@ impl BridgeHandler for DesktopBridgeHandler {
                     Ok((_st, rx)) => rx,
                     Err(e) => return JsonRpcResponse::err(req.id, -32000, e),
                 };
+                #[cfg(target_os = "macos")]
+                register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
 
                 let waited =
                     tauri::async_runtime::block_on(async move { tokio::time::timeout(timeout, rx).await });
@@ -1682,10 +2699,20 @@ impl BridgeHandler for DesktopBridgeHandler {
     }
 
     fn on_stop(&self, session_id: &str, reason: &str) {
+        let _ = self.audio.stop();
+        #[cfg(target_os = "macos")]
+        stop_macos_preemption_monitor(&self.preemption_monitor);
+        let is_emergency = !is_normal_user_stop_reason(reason);
         if let Some(state) = self.app.try_state::<AppState>() {
-            state.emergency_stopped.store(true, Ordering::SeqCst);
+            if is_emergency {
+                state.emergency_stopped.store(true, Ordering::SeqCst);
+            }
             let _ = release_all_modifiers_native();
-            let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
+            if is_emergency {
+                let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
+            } else {
+                let _ = overlay::close_overlay(&self.app, &state.overlay);
+            }
         } else {
             let _ = release_all_modifiers_native();
         }
@@ -1700,9 +2727,24 @@ impl BridgeHandler for DesktopBridgeHandler {
         );
     }
 
-    fn on_media(&self, _frame: MediaFrame) {
-        // Binary media frames are accepted without blocking control RPCs.
+    fn on_media(&self, frame: MediaFrame) {
+        if frame.kind == MediaFrameKind::Pcm24kOut {
+            if let Err(err) = self.audio.enqueue_playback_media_frame(&frame) {
+                eprintln!("[praisonai] failed to enqueue playback PCM24k frame: {err}");
+            }
+        }
     }
+}
+
+/// Returns `true` for normal, non-emergency session stop reasons (such as the user
+/// clicking Stop in the session controls) so they do not latch a stale `emergency_stopped`
+/// flag across future sessions, while real emergency stops (`emergency_stop`, `hotkey`,
+/// `tray`, `hud`, `command`, `rpc`, etc.) always latch fail-closed.
+fn is_normal_user_stop_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "user" | "normal" | "session_stop" | "completed"
+    )
 }
 
 fn endpoint_to_string(endpoint: &IpcEndpoint) -> String {
@@ -2322,6 +3364,9 @@ fn relaunch_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(
     mark_clean_exit();
     if let Some(state) = app.try_state::<AppState>() {
         state.shutting_down.store(true, Ordering::SeqCst);
+        let _ = state.audio.stop();
+        #[cfg(target_os = "macos")]
+        stop_macos_preemption_monitor(&state.preemption_monitor);
         let _ = overlay::close_overlay(&app, &state.overlay);
         if let Some(handle) = state
             .bridge_server
@@ -2410,7 +3455,7 @@ fn engine_auth_token(
 
 /// Dynamically open the two-window computer-use overlay split (`computer-canvas` + `computer-hud`).
 #[tauri::command]
-fn computer_overlay_open(
+async fn computer_overlay_open(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -2424,6 +3469,8 @@ fn computer_overlay_open(
     if tray::current_computer_status() == ComputerTrayStatus::Idle {
         tray::set_computer_status(&app, ComputerTrayStatus::Observing);
     }
+    #[cfg(target_os = "macos")]
+    start_macos_preemption_monitor(&app, &state.preemption_monitor);
     Ok(st)
 }
 
@@ -2437,6 +3484,8 @@ fn computer_overlay_close(
     if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
         return Err("computer_overlay_close is not permitted from this window".into());
     }
+    #[cfg(target_os = "macos")]
+    stop_macos_preemption_monitor(&state.preemption_monitor);
     let st = overlay::close_overlay(&app, &state.overlay)?;
     tray::set_computer_status(&app, ComputerTrayStatus::Idle);
     Ok(st)
@@ -2487,7 +3536,7 @@ fn computer_overlay_status(
 
 /// Show or reposition the target-anchored `ConfirmPill` (`computer-confirm`).
 #[tauri::command]
-fn computer_confirm_show(
+async fn computer_confirm_show(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -2498,7 +3547,144 @@ fn computer_confirm_show(
         return Err("Computer overlay is disabled in Safe Mode".into());
     }
     let on_escape = make_escape_cancel_callback(app.clone(), request.action_id.clone());
-    overlay::show_confirm(&app, &state.overlay, request, on_escape)
+    let st = overlay::show_confirm(&app, &state.overlay, request, on_escape)?;
+    #[cfg(target_os = "macos")]
+    register_overlay_windows_for_preemption(&app, &state.preemption_monitor);
+    Ok(st)
+}
+
+/// Pull the current HUD & voice state snapshot on cold mount so `overlay-hud.js`
+/// renders the live trust state, sigil, privacy shield, and voice status immediately.
+#[tauri::command]
+fn computer_hud_current_state(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
+        return Err("computer_hud_current_state is not permitted from this window".into());
+    }
+    let hud = state.overlay.hud_state();
+    let voice = state
+        .voice_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    Ok(serde_json::json!({
+        "trust_state": hud.state,
+        "state": hud.state,
+        "mode": hud.state,
+        "status": hud.message,
+        "message": hud.message,
+        "session_sigil": hud.session_sigil,
+        "paused": hud.state == "paused",
+        "privacy_masked": hud.privacy_masked,
+        "voice_active": voice.active,
+        "voice_state": voice.voice_state,
+        "caption": voice.caption,
+    }))
+}
+
+/// Pull the current canvas display identity and trust state on cold mount so
+/// `overlay-canvas.js` renders the perimeter border and accepts annotations immediately.
+#[tauri::command]
+fn computer_canvas_current_state(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let label = window.label();
+    let allowed = label == "main"
+        || label == CANVAS_LABEL
+        || label.starts_with(CANVAS_LABEL_PREFIX);
+    if !allowed {
+        return Err("computer_canvas_current_state is not permitted from this window".into());
+    }
+    let hud = state.overlay.hud_state();
+    let display_id = state.overlay.canonical_display_id_for_label(label);
+    let mut obj = serde_json::Map::new();
+    if let Some(did) = display_id {
+        obj.insert("display_id".into(), serde_json::Value::String(did));
+    }
+    obj.insert("trust_state".into(), serde_json::Value::String(hud.state.clone()));
+    obj.insert("state".into(), serde_json::Value::String(hud.state.clone()));
+    obj.insert("mode".into(), serde_json::Value::String(hud.state));
+    Ok(serde_json::Value::Object(obj))
+}
+
+/// Toggle live voice capture from the floating HUD or main window.
+#[tauri::command]
+fn computer_voice_toggle(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    active: bool,
+) -> Result<serde_json::Value, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL | CONFIRM_LABEL) {
+        return Err("computer_voice_toggle is not permitted from this window".into());
+    }
+    let next_voice_state = if active { "listening" } else { "off" };
+    let (snap, state_event, _transcript_event) = apply_voice_state_update(
+        &state.voice_state,
+        &serde_json::json!({
+            "active": active,
+            "voice_state": next_voice_state,
+        }),
+    );
+    let _ = app.emit_to(
+        "main",
+        "computer-voice-toggle",
+        serde_json::json!({
+            "source": "hud",
+            "active": snap.active,
+        }),
+    );
+    let _ = app.emit_to(HUD_LABEL, "computer-voice-state", &state_event);
+    let _ = app.emit_to("main", "computer-voice-state", &state_event);
+    send_bridge_notification(
+        &state,
+        JsonRpcRequest::new(
+            None,
+            "computer.voice_toggle",
+            serde_json::json!({
+                "source": "hud",
+                "active": snap.active,
+                "voice_state": snap.voice_state,
+            }),
+        ),
+    );
+    Ok(serde_json::json!({
+        "active": snap.active,
+        "voice_state": snap.voice_state,
+    }))
+}
+
+/// Check OS microphone TCC permission state (`granted`, `denied`, `not_determined`, `restricted`, `unavailable`).
+#[tauri::command]
+fn computer_microphone_permission(
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL) {
+        return Err("computer_microphone_permission is not permitted from this window".into());
+    }
+    let mic = check_microphone_permission();
+    Ok(serde_json::json!({
+        "microphone": mic_permission_to_str(mic),
+    }))
+}
+
+/// Trigger OS microphone TCC permission prompt and return the updated permission state.
+#[tauri::command]
+fn computer_request_microphone_permission(
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    if !matches!(window.label(), "main" | HUD_LABEL) {
+        return Err(
+            "computer_request_microphone_permission is not permitted from this window".into(),
+        );
+    }
+    let mic = request_microphone_permission();
+    Ok(serde_json::json!({
+        "microphone": mic_permission_to_str(mic),
+    }))
 }
 
 /// Pull the active `ConfirmPillPayload` on cold mount so `overlay-hud.js` never misses it.
@@ -2688,6 +3874,7 @@ async fn hud_set_session_paused(
             "paused": paused,
             "source": "hud",
             "status": tray_next.as_str(),
+            "synced": true,
         }),
     );
 
@@ -2921,6 +4108,23 @@ fn kill_and_clear_lockfile(dir: &Path) {
     remove_engine_token(dir);
 }
 
+/// Inject `PRAISONAI_COMPUTER_SOCKET` / `PRAISONAI_COMPUTER_TOKEN` when the bridge is active,
+/// and explicitly scrub any inherited values when in Safe Mode or when the bridge is unavailable.
+fn apply_computer_bridge_env(
+    spawn: &mut std::collections::BTreeMap<String, String>,
+    safe_mode: bool,
+    computer_socket: &str,
+    computer_token: &str,
+) {
+    if !safe_mode && !computer_socket.is_empty() && !computer_token.is_empty() {
+        spawn.insert("PRAISONAI_COMPUTER_SOCKET".into(), computer_socket.to_string());
+        spawn.insert("PRAISONAI_COMPUTER_TOKEN".into(), computer_token.to_string());
+    } else {
+        spawn.remove("PRAISONAI_COMPUTER_SOCKET");
+        spawn.remove("PRAISONAI_COMPUTER_TOKEN");
+    }
+}
+
 /// Core engine spawn / deterministic adoption flow shared by `engine_status`,
 /// `restart_engine`, and the background runtime watchdog.
 fn start_or_adopt_engine(
@@ -3075,16 +4279,12 @@ fn start_or_adopt_engine(
         .clone();
     spawn.insert("PRAISONAI_ENGINE_TOKEN".into(), current_token.clone());
     spawn.insert("EXIT_WITH_PARENT".into(), "1".into());
-    if !state.safe_mode && !state.computer_socket.is_empty() && !state.computer_token.is_empty() {
-        spawn.insert(
-            "PRAISONAI_COMPUTER_SOCKET".into(),
-            state.computer_socket.clone(),
-        );
-        spawn.insert(
-            "PRAISONAI_COMPUTER_TOKEN".into(),
-            state.computer_token.clone(),
-        );
-    }
+    apply_computer_bridge_env(
+        &mut spawn,
+        state.safe_mode,
+        &state.computer_socket,
+        &state.computer_token,
+    );
 
     if let Some(dir) = user_data.as_deref() {
         if let Err(e) = write_engine_token(dir, &current_token) {
@@ -3468,6 +4668,11 @@ fn main() {
             let _ = save_launch_health(&health_path, &health);
             let safe_mode = should_enter_safe_mode(&health);
 
+            let audio = Arc::new(AudioDuplexEngine::new(AudioPipelineConfig::default()));
+            #[cfg(target_os = "macos")]
+            let preemption_monitor =
+                Arc::new(praisonai_computer_core::macos::tap::MacPreemptionMonitor::new());
+
             // Start the live Tokio computer-use IPC bridge server unless Safe Mode is active.
             let (bridge_server, computer_socket, computer_token) = if safe_mode {
                 eprintln!(
@@ -3478,10 +4683,23 @@ fn main() {
                 let endpoint = current_ipc_endpoint();
                 let socket_str = endpoint_to_string(&endpoint);
                 let token = generate_token();
-                let handler = Arc::new(DesktopBridgeHandler::new(app.handle().clone()));
+                let handler = Arc::new(DesktopBridgeHandler::new(
+                    app.handle().clone(),
+                    Arc::clone(&audio),
+                    #[cfg(target_os = "macos")]
+                    Arc::clone(&preemption_monitor),
+                ));
                 let cfg = BridgeServerConfig::new(endpoint, token.clone());
-                match tauri::async_runtime::block_on(async { BridgeServer::start(cfg, handler) }) {
-                    Ok(handle) => (Some(handle), socket_str, token),
+                let bridge_handler: Arc<dyn BridgeHandler> =
+                    Arc::clone(&handler) as Arc<dyn BridgeHandler>;
+                match tauri::async_runtime::block_on(async {
+                    BridgeServer::start(cfg, bridge_handler)
+                }) {
+                    Ok(handle) => {
+                        let shared_handle = Arc::new(handle);
+                        handler.set_bridge_handle(Arc::downgrade(&shared_handle));
+                        (Some(shared_handle), socket_str, token)
+                    }
                     Err(e) => {
                         eprintln!("[praisonai] computer bridge server unavailable: {e}");
                         (None, String::new(), String::new())
@@ -3496,6 +4714,10 @@ fn main() {
                 computer_token,
                 computer_socket,
                 bridge_server: Mutex::new(bridge_server),
+                audio,
+                voice_state: Mutex::new(VoiceHudSnapshot::default()),
+                #[cfg(target_os = "macos")]
+                preemption_monitor,
                 safe_mode,
                 overlay: OverlayState::default(),
                 provision_child_pid: Mutex::new(None),
@@ -3570,6 +4792,11 @@ fn main() {
             computer_resume,
             computer_hud_pause,
             computer_hud_resume,
+            computer_hud_current_state,
+            computer_canvas_current_state,
+            computer_voice_toggle,
+            computer_microphone_permission,
+            computer_request_microphone_permission,
             open_permission_settings,
             computer_confirm_show,
             computer_confirm_pending,
@@ -3623,6 +4850,9 @@ fn main() {
                 }
                 if let Some(state) = app.try_state::<AppState>() {
                     state.shutting_down.store(true, Ordering::SeqCst);
+                    let _ = state.audio.stop();
+                    #[cfg(target_os = "macos")]
+                    stop_macos_preemption_monitor(&state.preemption_monitor);
                     let _ = overlay::close_overlay(app, &state.overlay);
                     if let Some(handle) = state
                         .bridge_server
@@ -3809,6 +5039,16 @@ mod hotkey_tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
+    #[derive(Debug, PartialEq)]
+    struct A11yCallRecord {
+        pid: Option<u32>,
+        max_nodes: usize,
+        origin_x: f64,
+        origin_y: f64,
+        display_width: f64,
+        display_height: f64,
+    }
+
     struct MockBridgeBackend {
         displays: Mutex<Result<Vec<DisplayInfo>, CaptureError>>,
         frame: Mutex<Option<Result<CapturedFrame, CaptureError>>>,
@@ -3819,6 +5059,10 @@ mod hotkey_tests {
         overlay: OverlayState,
         status_updates: Mutex<Vec<serde_json::Value>>,
         layout_fence: Mutex<(Option<String>, u64)>,
+        launched_apps: Mutex<Vec<String>>,
+        audio_start_aec: Mutex<Vec<Option<bool>>>,
+        a11y_calls: Mutex<Vec<A11yCallRecord>>,
+        a11y_snap: Mutex<Option<A11ySnapshot>>,
     }
 
     impl MockBridgeBackend {
@@ -3854,6 +5098,10 @@ mod hotkey_tests {
                 overlay: OverlayState::default(),
                 status_updates: Mutex::new(Vec::new()),
                 layout_fence: Mutex::new((None, 1)),
+                launched_apps: Mutex::new(Vec::new()),
+                audio_start_aec: Mutex::new(Vec::new()),
+                a11y_calls: Mutex::new(Vec::new()),
+                a11y_snap: Mutex::new(None),
             }
         }
 
@@ -3927,6 +5175,50 @@ mod hotkey_tests {
 
         fn active_layout_generation(&self, displays: &[DisplayInfo]) -> Option<u64> {
             current_layout_fence_if_captured(&self.layout_fence, displays)
+        }
+
+        fn launch_application(&self, app_name: &str) -> Result<(), DriverError> {
+            self.launched_apps.lock().unwrap().push(app_name.to_string());
+            Ok(())
+        }
+
+        fn audio_start(&self, aec_enabled: Option<bool>) -> Result<AudioEngineStatus, String> {
+            self.audio_start_aec.lock().unwrap().push(aec_enabled);
+            Ok(AudioEngineStatus {
+                running: true,
+                input_device: Some("Mock Mic".into()),
+                output_device: Some("Mock Speaker".into()),
+                input_sample_rate: praisonai_computer_core::audio::AUDIO_IN_SAMPLE_RATE_HZ,
+                output_sample_rate: praisonai_computer_core::audio::AUDIO_OUT_SAMPLE_RATE_HZ,
+                rms_level: 0.0,
+                aec_enabled: aec_enabled.unwrap_or(true),
+                generation: 0,
+                last_error: None,
+            })
+        }
+
+        fn snapshot_a11y(
+            &self,
+            pid: Option<u32>,
+            max_nodes: usize,
+            origin_x: f64,
+            origin_y: f64,
+            display_width: f64,
+            display_height: f64,
+        ) -> A11ySnapshot {
+            self.a11y_calls.lock().unwrap().push(A11yCallRecord {
+                pid,
+                max_nodes,
+                origin_x,
+                origin_y,
+                display_width,
+                display_height,
+            });
+            self.a11y_snap
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
         }
     }
 
@@ -4214,17 +5506,23 @@ mod hotkey_tests {
         assert_eq!(err.code, -32601);
         assert!(err.message.contains("does_not_exist"));
 
-        // 9. capture_frame rejects non-empty app_scope fail-closed and returns generation_id >= 1.
+        // 9. capture_frame permits non-empty app_scope (enforced at action/privacy layer)
+        // and returns generation_id >= 1.
+        let scoped_backend = MockBridgeBackend::sample();
         let scoped = dispatch_bridge_rpc(
-            &backend,
+            &scoped_backend,
             JsonRpcRequest::new(
                 Some(serde_json::json!(16)),
                 "capture_frame",
                 serde_json::json!({ "app_scope": ["Safari"] }),
             ),
         );
-        assert!(scoped.result.is_none());
-        assert_eq!(scoped.error.as_ref().unwrap().code, -32004);
+        assert!(
+            scoped.error.is_none(),
+            "capture_frame must not hard-fail on app_scope: {:?}",
+            scoped.error
+        );
+        assert!(scoped.result.unwrap()["generation_id"].as_u64().unwrap() >= 1);
 
         let fresh_backend = MockBridgeBackend::sample();
         let fresh = dispatch_bridge_rpc(
@@ -4462,5 +5760,404 @@ mod hotkey_tests {
         )
         .is_err());
         err_server.join().unwrap();
+    }
+
+    #[test]
+    fn key_combo_preserves_trailing_plus_and_wait_verb_succeeds() {
+        assert_eq!(split_key_combo_tokens("cmd++"), vec!["cmd", "+"]);
+        assert_eq!(split_key_combo_tokens("ctrl++"), vec!["ctrl", "+"]);
+        assert_eq!(
+            split_key_combo_tokens("cmd+shift++"),
+            vec!["cmd", "shift", "+"]
+        );
+        assert_eq!(split_key_combo_tokens("+"), vec!["+"]);
+
+        let cmd_plus = parse_execute_action(&serde_json::json!({
+            "verb": "key_combo",
+            "key": "cmd++",
+        }))
+        .expect("cmd++ must parse");
+        assert_eq!(
+            cmd_plus,
+            InputAction::KeyCombo {
+                key: "+".into(),
+                modifiers: vec![KeyModifier::CommandSuper],
+            }
+        );
+
+        let ctrl_plus = parse_execute_action(&serde_json::json!({
+            "verb": "press",
+            "key": "ctrl++",
+        }))
+        .expect("ctrl++ must parse");
+        assert_eq!(
+            ctrl_plus,
+            InputAction::KeyCombo {
+                key: "+".into(),
+                modifiers: vec![KeyModifier::Control],
+            }
+        );
+
+        let backend = MockBridgeBackend::sample();
+        let wait_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(50)),
+                "execute_action",
+                serde_json::json!({ "verb": "wait", "duration_ms": 10 }),
+            ),
+        );
+        assert!(wait_resp.error.is_none());
+        let val = wait_resp.result.unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["success"], true);
+        assert_eq!(val["metadata"]["waited_ms"], 10);
+        assert_eq!(parse_wait_duration_ms(&serde_json::json!({ "duration_ms": 99_999 })), 5_000);
+    }
+
+    #[test]
+    fn safe_mode_scrubs_inherited_computer_bridge_env_vars() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PRAISONAI_COMPUTER_SOCKET".into(), "/tmp/stale.sock".into());
+        env.insert("PRAISONAI_COMPUTER_TOKEN".into(), "stale-token".into());
+        env.insert("PATH".into(), "/usr/bin".into());
+
+        // Safe Mode scrubs inherited vars.
+        apply_computer_bridge_env(&mut env, true, "/tmp/live.sock", "live-token");
+        assert!(!env.contains_key("PRAISONAI_COMPUTER_SOCKET"));
+        assert!(!env.contains_key("PRAISONAI_COMPUTER_TOKEN"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+
+        // Normal mode with active bridge sets live values.
+        apply_computer_bridge_env(&mut env, false, "/tmp/live.sock", "live-token");
+        assert_eq!(
+            env.get("PRAISONAI_COMPUTER_SOCKET").map(String::as_str),
+            Some("/tmp/live.sock")
+        );
+        assert_eq!(
+            env.get("PRAISONAI_COMPUTER_TOKEN").map(String::as_str),
+            Some("live-token")
+        );
+
+        // Bridge unavailable (empty socket/token) also scrubs stale values.
+        apply_computer_bridge_env(&mut env, false, "", "");
+        assert!(!env.contains_key("PRAISONAI_COMPUTER_SOCKET"));
+        assert!(!env.contains_key("PRAISONAI_COMPUTER_TOKEN"));
+    }
+
+    #[test]
+    fn voice_state_and_audio_permissions_rpcs_return_expected_schemas() {
+        let tracker = Mutex::new(VoiceHudSnapshot::default());
+        let (snap, state_ev, tr_ev) = apply_voice_state_update(
+            &tracker,
+            &serde_json::json!({
+                "active": true,
+                "voice_state": "listening",
+                "caption": "Open Safari",
+            }),
+        );
+        assert!(snap.active);
+        assert_eq!(snap.voice_state, "listening");
+        assert_eq!(snap.caption, "Open Safari");
+        assert_eq!(state_ev["voice_state"], "listening");
+        assert_eq!(tr_ev.as_ref().unwrap()["text"], "Open Safari");
+
+        let (off_snap, _, no_tr) = apply_voice_state_update(
+            &tracker,
+            &serde_json::json!({ "active": false, "voice_state": "off" }),
+        );
+        assert!(!off_snap.active);
+        assert_eq!(off_snap.voice_state, "off");
+        assert!(off_snap.caption.is_empty());
+        assert!(no_tr.is_none());
+
+        assert_eq!(permission_state_to_str(PermissionState::Granted), "granted");
+        assert_eq!(
+            permission_state_to_str(PermissionState::GrantedNeedsRestart),
+            "granted_needs_restart"
+        );
+        assert_eq!(
+            permission_state_to_str(PermissionState::RevokedButCached),
+            "denied"
+        );
+        assert_eq!(permission_state_to_str(PermissionState::Denied), "denied");
+        assert_eq!(permission_state_to_str(PermissionState::Unknown), "prompt");
+
+        assert_eq!(
+            mic_permission_to_str(MicrophonePermissionState::Granted),
+            "granted"
+        );
+        assert_eq!(
+            mic_permission_to_str(MicrophonePermissionState::NotDetermined),
+            "not_determined"
+        );
+
+        let backend = MockBridgeBackend::sample();
+        let perms = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(60)),
+                "permissions",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert!(perms.get("screen_recording").is_some());
+        assert!(perms.get("accessibility").is_some());
+        assert!(perms.get("microphone").is_some());
+        assert!(perms.get("needs_restart").is_some());
+
+        let barge = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(61)),
+                "audio_barge_in",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(barge["ok"], true);
+        assert_eq!(barge["generation"], 0);
+
+        let audio_st = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(62)),
+                "audio_status",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(audio_st["running"], false);
+
+        let devices = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(63)),
+                "audio_devices",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        assert!(devices.is_array());
+    }
+
+    #[test]
+    fn launch_verb_validates_app_name_and_dispatches_safely() {
+        for valid in [
+            "Safari",
+            "Visual Studio Code",
+            "1Password 8",
+            "Notes.app",
+            "C++ Builder (Pro)",
+            "App_Name-1.2+3",
+        ] {
+            assert_eq!(validate_launch_app_name(valid).unwrap(), valid);
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "-a",
+            "--args",
+            "../Safari",
+            "Safari/../../bin/sh",
+            "C:\\Windows\\cmd.exe",
+            "Safari; rm -rf /",
+            "Safari$(whoami)",
+            "Safari`id`",
+            &"A".repeat(129),
+        ] {
+            assert!(
+                validate_launch_app_name(invalid).is_err(),
+                "launch validator must reject '{invalid}'"
+            );
+        }
+
+        let backend = MockBridgeBackend::sample();
+        let ok_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(70)),
+                "execute_action",
+                serde_json::json!({ "verb": "launch", "app_name": "Safari" }),
+            ),
+        );
+        assert!(ok_resp.error.is_none());
+        let val = ok_resp.result.unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["success"], true);
+        assert_eq!(val["metadata"]["app_name"], "Safari");
+        assert_eq!(backend.launched_apps.lock().unwrap().as_slice(), &["Safari"]);
+
+        // Also accepts `target` and `text` aliases.
+        let target_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(71)),
+                "execute_action",
+                serde_json::json!({ "verb": "launch", "target": "Notes" }),
+            ),
+        );
+        assert_eq!(target_resp.result.unwrap()["success"], true);
+
+        let text_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(72)),
+                "execute_action",
+                serde_json::json!({ "verb": "launch", "text": "Calculator" }),
+            ),
+        );
+        assert_eq!(text_resp.result.unwrap()["success"], true);
+        assert_eq!(
+            backend.launched_apps.lock().unwrap().as_slice(),
+            &["Safari", "Notes", "Calculator"]
+        );
+
+        // Injection attempt fails closed with JSON-RPC -32602 without calling launch_application.
+        let bad_resp = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(73)),
+                "execute_action",
+                serde_json::json!({ "verb": "launch", "app_name": "-a Safari" }),
+            ),
+        );
+        assert!(bad_resp.result.is_none());
+        assert_eq!(bad_resp.error.unwrap().code, -32602);
+        assert_eq!(backend.launched_apps.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn audio_start_wires_aec_enabled_and_snapshot_a11y_wires_pid_and_secondary_display_origin() {
+        let backend = MockBridgeBackend::sample();
+        // Add a secondary display at offset (1512, -98).
+        backend.displays.lock().unwrap().as_mut().unwrap().push(DisplayInfo {
+            id: "display-2".into(),
+            numeric_id: 2,
+            name: "External 1080p".into(),
+            origin_x: 1512.0,
+            origin_y: -98.0,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            scale_factor: 1.0,
+            is_primary: false,
+        });
+
+        // audio_start forwards `aec_enabled: false` and `aec_enabled: true`.
+        let r1 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(80)),
+                "audio_start",
+                serde_json::json!({ "aec_enabled": false }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(r1["running"], true);
+        assert_eq!(r1["aec_enabled"], false);
+
+        let r2 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(81)),
+                "audio_start",
+                serde_json::json!({ "aec_enabled": true }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(r2["aec_enabled"], true);
+        assert_eq!(
+            backend.audio_start_aec.lock().unwrap().as_slice(),
+            &[Some(false), Some(true)]
+        );
+
+        // snapshot_a11y forwards `pid` and secondary display `(origin_x, origin_y, width, height)`,
+        // and adjusts node `bounds` by subtracting `(origin_x, origin_y)`.
+        *backend.a11y_snap.lock().unwrap() = Some(A11ySnapshot {
+            app_name: "Notes".into(),
+            bundle_id: "com.apple.Notes".into(),
+            pid: Some(4321),
+            nodes: vec![praisonai_computer_core::A11yNodeInfo {
+                node_id: "ax-0".into(),
+                role: "AXButton".into(),
+                title: "Save".into(),
+                value: String::new(),
+                x: 1512.0 + 480.0,
+                y: -98.0 + 540.0,
+                width: 192.0,
+                height: 54.0,
+                enabled: true,
+                focused: false,
+                secure: false,
+            }],
+            truncated: false,
+            secure_rects: vec![],
+        });
+        let snap_json = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(82)),
+                "snapshot_a11y",
+                serde_json::json!({
+                    "pid": 4321,
+                    "max_nodes": 32,
+                    "display_id": "display-2",
+                }),
+            ),
+        )
+        .result
+        .unwrap();
+        let calls = backend.a11y_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            A11yCallRecord {
+                pid: Some(4321),
+                max_nodes: 32,
+                origin_x: 1512.0,
+                origin_y: -98.0,
+                display_width: 1920.0,
+                display_height: 1080.0,
+            }
+        );
+        let bounds = &snap_json["nodes"][0]["bounds"];
+        assert!((bounds["x"].as_f64().unwrap() - 250.0).abs() < 1e-6);
+        assert!((bounds["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+        assert!((bounds["width"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+        assert!((bounds["height"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normal_user_stop_is_distinguished_from_emergency_stop_reasons() {
+        assert!(is_normal_user_stop_reason("user"));
+        assert!(is_normal_user_stop_reason("USER"));
+        assert!(is_normal_user_stop_reason("normal"));
+        assert!(is_normal_user_stop_reason("session_stop"));
+        assert!(is_normal_user_stop_reason("completed"));
+
+        for emergency in [
+            "emergency_stop",
+            "hotkey",
+            "tray",
+            "hud",
+            "command",
+            "rpc",
+            "",
+        ] {
+            assert!(
+                !is_normal_user_stop_reason(emergency),
+                "'{emergency}' must be treated as an emergency stop"
+            );
+        }
     }
 }

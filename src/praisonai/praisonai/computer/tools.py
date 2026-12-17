@@ -222,6 +222,9 @@ class ComputerTools:
         telemetry: Any = None,
         model: Optional[str] = None,
         ollama_base_url: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        local_only: bool = False,
         motor: Any = None,
         decider: Any = None,
         planner_fn: Optional[Callable[..., Any]] = None,
@@ -240,6 +243,9 @@ class ComputerTools:
         self.app_scope: TupleOrNone = tuple(app_scope) if app_scope else None
         self.model: Optional[str] = model
         self.ollama_base_url: Optional[str] = ollama_base_url
+        self.base_url: Optional[str] = base_url or ollama_base_url
+        self.api_key: Optional[str] = api_key
+        self.local_only: bool = bool(local_only)
         self.ollama_client: Any = None
         self.smart_screenshot: bool = bool(smart_screenshot)
 
@@ -312,6 +318,35 @@ class ComputerTools:
         self.preemption = preemption
         self.journal = journal
 
+        resolved_planner = planner_fn
+        is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)
+        if resolved_planner is None and is_ollama_target:
+            if self.local_only and self.base_url:
+                from .audio.providers import _is_loopback_url
+
+                if not _is_loopback_url(self.base_url):
+                    raise PermissionError(
+                        f"local_only_blocked: non-loopback endpoint {self.base_url!r} is forbidden in Local-Only mode"
+                    )
+            from .realtime.ollama_vision import OllamaVisionClient, OllamaVisionConfig
+
+            self.ollama_client = OllamaVisionClient(
+                OllamaVisionConfig(
+                    model=model or "qwen3-vl:8b",
+                    base_url=self.base_url,
+                )
+            )
+            resolved_planner = self.ollama_client.plan_action
+        elif resolved_planner is None and model:
+            from .audio.providers import build_vlm_action_planner
+
+            resolved_planner = build_vlm_action_planner(
+                model=model,
+                api_key=self.api_key,
+                base_url=self.base_url,
+                local_only=self.local_only,
+            )
+
         register_notif = getattr(self.driver, "register_notification_handler", None)
         if callable(register_notif):
             def _on_bridge_stop(params: Dict[str, Any]) -> None:
@@ -320,24 +355,23 @@ class ComputerTools:
                 except Exception as exc:
                     logger.warning("bridge emergency stop handler failed: %s", exc)
 
+            def _on_bridge_preempt(params: Dict[str, Any]) -> None:
+                try:
+                    reason = str((params or {}).get("reason") or "bridge_preempt")
+                    preempt_fn = getattr(self.preemption, "preempt", None)
+                    if callable(preempt_fn):
+                        preempt_fn(reason)
+                    else:
+                        self.stop_computer_session()
+                except Exception as exc:
+                    logger.warning("bridge preempt handler failed: %s", exc)
+
             try:
                 register_notif("stop", _on_bridge_stop)
+                register_notif("preempt", _on_bridge_preempt)
                 register_notif("computer.emergency_stop", _on_bridge_stop)
-            except Exception:
-                pass
-
-        resolved_planner = planner_fn
-        is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)
-        if resolved_planner is None and is_ollama_target:
-            from .realtime.ollama_vision import OllamaVisionClient, OllamaVisionConfig
-
-            self.ollama_client = OllamaVisionClient(
-                OllamaVisionConfig(
-                    model=model or "qwen3-vl:8b",
-                    base_url=ollama_base_url,
-                )
-            )
-            resolved_planner = self.ollama_client.plan_action
+            except Exception as exc:
+                logger.debug("bridge notification registration skipped: %s", exc)
 
         self.engine = latency_engine or LatencyEngine(
             mode=self.mode,
@@ -588,10 +622,24 @@ class ComputerTools:
             self.stop_computer_session,
         ]
 
+    def get_tools(self, *, visual: bool = True) -> List[Callable[..., Any]]:
+        """Return agent-ready tools, including ``observe_screen_visual`` when ``visual=True``."""
+        if not visual:
+            return self.as_tools()
+        return [
+            self.observe_screen_visual,
+            self.observe_screen,
+            self.guide_highlight,
+            self.perform_action,
+            self.run_batched_plan,
+            self.stop_computer_session,
+        ]
+
     def as_all_tools(self) -> List[Callable[..., Any]]:
-        """Return the full list of callable tools including ``observe_region`` and ``wait_for_change``."""
+        """Return the full list of callable tools including visual observation, ROI crop, and change wait."""
         return [
             *self.as_tools(),
+            self.observe_screen_visual,
             self.observe_region,
             self.wait_for_change,
         ]
@@ -915,6 +963,22 @@ class ComputerTools:
                 output=summary,
             )
         return summary
+
+    def observe_screen_visual(
+        self,
+        display_id: Optional[str] = None,
+        include_a11y: bool = True,
+    ) -> Any:
+        """Capture the current screen as a multimodal screenshot + redacted A11y summary.
+
+        Returns a ``ToolResult`` containing both structured metadata text and the
+        encoded screenshot ``image_part`` so vision-capable Chat agents can see the screen.
+        """
+        return self.observe_screen(
+            display_id=display_id,
+            include_a11y=include_a11y,
+            return_image=True,
+        )
 
     def observe(
         self,
@@ -1679,7 +1743,10 @@ def computer_tools_from_config(config: Mapping[str, Any]) -> ComputerTools:
     driver = create_driver(driver_name)
 
     model = section.get("model")
-    ollama_base_url = section.get("ollama_base_url") or section.get("base_url")
+    ollama_base_url = section.get("ollama_base_url")
+    base_url = section.get("base_url")
+    api_key = section.get("api_key")
+    local_only = bool(section.get("local_only", False))
     smart_screenshot = bool(section.get("smart_screenshot", False))
     verify_post_action = bool(section.get("verify_post_action", False))
 
@@ -1690,6 +1757,9 @@ def computer_tools_from_config(config: Mapping[str, Any]) -> ComputerTools:
         safety=safety,
         model=str(model) if model else None,
         ollama_base_url=str(ollama_base_url) if ollama_base_url else None,
+        base_url=str(base_url) if base_url else None,
+        api_key=str(api_key) if api_key else None,
+        local_only=local_only,
         smart_screenshot=smart_screenshot,
         verify_post_action=verify_post_action,
     )

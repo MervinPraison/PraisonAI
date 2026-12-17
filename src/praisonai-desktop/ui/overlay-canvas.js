@@ -28,9 +28,11 @@
 
   const TRUST_STATE_COLORS = {
     guide: '#38bdf8',
+    review: '#6366f1',
     confirm: '#6366f1',
     drive: '#22c55e',
     paused: '#f59e0b',
+    'dry-run': '#64748b',
   };
 
   const annotations = [];
@@ -50,7 +52,9 @@
     ? String(initialDisplayParam)
     : null;
 
-  let trustState = 'idle';
+  const initialTrustParam = params.get('trust_state') || params.get('state') || params.get('mode');
+  let trustState = initialTrustParam ? normalizeTrustState(initialTrustParam) : 'idle';
+  let canvasStateReceivedFromEvent = false;
   let ws = null;
   let wsAuthenticated = false;
   let rafId = null;
@@ -92,9 +96,11 @@
   function normalizeTrustState(raw) {
     const s = String(raw || '').trim().toLowerCase();
     if (s === 'guide' || s === 'observing') return 'guide';
+    if (s === 'review') return 'review';
     if (s === 'confirm' || s === 'waiting') return 'confirm';
-    if (s === 'drive' || s === 'acting' || s === 'active') return 'drive';
+    if (s === 'drive' || s === 'acting' || s === 'active' || s === 'running') return 'drive';
     if (s === 'paused') return 'paused';
+    if (s === 'dry-run' || s === 'dry_run' || s === 'dryrun') return 'dry-run';
     return 'idle';
   }
 
@@ -248,7 +254,13 @@
       return;
     }
     const now = performance.now();
-    const kind = String(msg.type || msg.kind || '');
+    const rawKind = String(msg.type || msg.kind || '');
+    const hasHighlightRect =
+      (msg.rect && typeof msg.rect === 'object') ||
+      msg.x1 !== undefined ||
+      msg.x2 !== undefined ||
+      (msg.width !== undefined && msg.height !== undefined);
+    const kind = rawKind === 'highlight' ? (hasHighlightRect ? 'box' : 'pulse') : rawKind;
 
     if (kind === 'init') {
       if (msg.display_id !== undefined) {
@@ -400,6 +412,7 @@
         y1: Number(msg.y1 !== undefined ? msg.y1 : (p1 ? p1.y : 0)) || 0,
         x2: Number(msg.x2 !== undefined ? msg.x2 : (p2 ? p2.x : 0)) || 0,
         y2: Number(msg.y2 !== undefined ? msg.y2 : (p2 ? p2.y : 0)) || 0,
+        label: typeof msg.label === 'string' ? msg.label.slice(0, 64) : '',
         color: typeof msg.color === 'string' ? msg.color : '#f59e0b',
         createdAt: now,
         ttlMs,
@@ -415,6 +428,7 @@
         type: 'pulse',
         x: Number(pt.x) || 0,
         y: Number(pt.y) || 0,
+        label: typeof msg.label === 'string' ? msg.label.slice(0, 64) : '',
         color: typeof msg.color === 'string' ? msg.color : '#22c55e',
         createdAt: now,
         ttlMs: pulseTtl,
@@ -631,6 +645,9 @@
     );
     ctx.closePath();
     ctx.fill();
+    if (item.label) {
+      drawLabelPill(item.label, end.x + 8, end.y - 8, width);
+    }
     ctx.restore();
   }
 
@@ -646,6 +663,9 @@
       ctx.beginPath();
       ctx.arc(center.x, center.y, 22, 0, Math.PI * 2);
       ctx.stroke();
+      if (item.label) {
+        drawLabelPill(item.label, center.x + 26, center.y - 12, width);
+      }
       ctx.restore();
       return;
     }
@@ -659,6 +679,10 @@
       ctx.beginPath();
       ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
       ctx.stroke();
+    }
+    if (item.label) {
+      ctx.globalAlpha = progress > 0.75 ? Math.max(0, (1 - progress) / 0.25) : 1;
+      drawLabelPill(item.label, center.x + 26, center.y - 12, width);
     }
     ctx.restore();
   }
@@ -875,6 +899,36 @@
     return socket;
   }
 
+  async function pullCurrentCanvasState() {
+    if (
+      !window.__TAURI__ ||
+      !window.__TAURI__.core ||
+      typeof window.__TAURI__.core.invoke !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const current = await window.__TAURI__.core.invoke('computer_canvas_current_state');
+      if (!canvasStateReceivedFromEvent && current && typeof current === 'object') {
+        if (current.display_id !== undefined && myDisplayId === null) {
+          setDisplayId(current.display_id);
+        }
+        if (current.trust_state !== undefined || current.state !== undefined || current.mode !== undefined) {
+          setTrustState(
+            current.trust_state !== undefined
+              ? current.trust_state
+              : (current.state !== undefined ? current.state : current.mode),
+          );
+        }
+        if (current.ws_url && current.token && !ws) {
+          connect(current.ws_url, current.token);
+        }
+        return current;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   initDirection();
   window.addEventListener('resize', resize);
   resize();
@@ -900,6 +954,7 @@
       }
     });
     safeListen('computer-canvas-init', (event) => {
+      canvasStateReceivedFromEvent = true;
       const payload = event.payload || {};
       if (payload.display_id !== undefined) {
         setDisplayId(payload.display_id);
@@ -909,16 +964,20 @@
       }
     });
     safeListen('computer-canvas-state', (event) => {
+      canvasStateReceivedFromEvent = true;
       const payload = event.payload || {};
       setTrustState(payload.trust_state !== undefined ? payload.trust_state : (payload.state !== undefined ? payload.state : payload.mode));
     });
     safeListen('computer-hud-status', (event) => {
+      canvasStateReceivedFromEvent = true;
       const payload = event.payload || {};
       if (payload.trust_state !== undefined || payload.state !== undefined || payload.mode !== undefined) {
         setTrustState(payload.trust_state !== undefined ? payload.trust_state : (payload.state !== undefined ? payload.state : payload.mode));
       }
     });
   }
+
+  const canvasStateReady = pullCurrentCanvasState();
 
   window.__PRAISONAI_OVERLAY_CANVAS__ = {
     TRUST_STATE_COLORS,
@@ -934,6 +993,8 @@
     getTrustState: () => trustState,
     setDisplayId,
     getDisplayId: () => myDisplayId,
+    pullCurrentCanvasState,
+    canvasStateReady,
     isReducedMotion,
     isLoopRunning: () => rafId !== null,
     getCursor: () => ({ ...cursor }),

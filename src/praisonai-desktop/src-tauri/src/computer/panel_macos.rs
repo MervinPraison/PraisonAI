@@ -242,6 +242,14 @@ mod imp {
             let mut builder = ClassBuilder::new(sub_name.as_c_str(), orig_cls)?;
             unsafe {
                 builder.add_method(
+                    sel!(canBecomeKeyWindow),
+                    panel_can_become_key_window as extern "C" fn(_, _) -> _,
+                );
+                builder.add_method(
+                    sel!(canBecomeMainWindow),
+                    panel_can_become_main_window as extern "C" fn(_, _) -> _,
+                );
+                builder.add_method(
                     sel!(sendEvent:),
                     filtered_window_send_event as extern "C" fn(_, _, _),
                 );
@@ -693,6 +701,45 @@ mod imp {
             .unwrap_or_else(|_| MacosEscapeMonitorGuard::inactive())
     }
 
+    /// Query the native macOS `NSWindow.windowNumber` for a Tauri window (used for
+    /// `CGEvent` field-92 own-HUD preemption exemption).
+    pub fn macos_window_number<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Option<i64> {
+        if MainThreadMarker::new().is_some() {
+            let raw_ptr = window.ns_window().ok()?;
+            if raw_ptr.is_null() {
+                return None;
+            }
+            let num = unsafe {
+                let ns_window = &*(raw_ptr.cast::<NSWindow>());
+                ns_window.windowNumber() as i64
+            };
+            return (num > 0).then_some(num);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<i64>>(1);
+        let w = window.clone();
+        if window
+            .run_on_main_thread(move || {
+                let num = w.ns_window().ok().and_then(|raw_ptr| {
+                    if raw_ptr.is_null() {
+                        return None;
+                    }
+                    let n = unsafe {
+                        let ns_window = &*(raw_ptr.cast::<NSWindow>());
+                        ns_window.windowNumber() as i64
+                    };
+                    (n > 0).then_some(n)
+                });
+                let _ = tx.send(num);
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .ok()
+            .flatten()
+    }
+
     /// Expose the registered panel class name for macOS runtime verification tests.
     #[cfg(test)]
     pub(super) fn registered_panel_class_name() -> &'static CStr {
@@ -707,12 +754,22 @@ mod imp {
     }
 
     #[cfg(test)]
-    pub(super) fn filtered_nswindow_fallback_info() -> Option<(&'static CStr, usize, usize)> {
+    pub(super) fn filtered_nswindow_fallback_info() -> Option<(&'static CStr, usize, usize, bool)> {
         let orig = NSWindow::class();
         let sub = filtered_window_subclass_for(orig)?;
         let orig_size = unsafe { ffi::class_getInstanceSize(orig as *const AnyClass) };
         let sub_size = unsafe { ffi::class_getInstanceSize(sub as *const AnyClass) };
-        Some((sub.name(), sub_size, orig_size))
+        let sub_key_m = sub.instance_method(sel!(canBecomeKeyWindow));
+        let orig_key_m = orig.instance_method(sel!(canBecomeKeyWindow));
+        let sub_main_m = sub.instance_method(sel!(canBecomeMainWindow));
+        let orig_main_m = orig.instance_method(sel!(canBecomeMainWindow));
+        let non_activating_overridden = match (sub_key_m, orig_key_m, sub_main_m, orig_main_m) {
+            (Some(sk), Some(ok), Some(sm), Some(om)) => {
+                !std::ptr::eq(sk, ok) && !std::ptr::eq(sm, om)
+            }
+            _ => false,
+        };
+        Some((sub.name(), sub_size, orig_size, non_activating_overridden))
     }
 }
 
@@ -749,6 +806,10 @@ mod imp {
         0.0
     }
 
+    pub fn macos_window_number<R: Runtime>(_window: &tauri::WebviewWindow<R>) -> Option<i64> {
+        None
+    }
+
     pub fn start_macos_escape_monitor(
         _confirm_pill_active: Arc<AtomicBool>,
         _on_escape: Arc<dyn Fn() + Send + Sync + 'static>,
@@ -767,7 +828,8 @@ mod imp {
 
 pub use imp::{
     configure_macos_overlay_panel, macos_notch_top_inset, macos_notch_top_inset_for_app,
-    start_macos_escape_monitor, start_macos_escape_monitor_for_app, MacosEscapeMonitorGuard,
+    macos_window_number, start_macos_escape_monitor, start_macos_escape_monitor_for_app,
+    MacosEscapeMonitorGuard,
 };
 
 #[cfg(test)]
@@ -828,13 +890,18 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_filtered_window_fallback_registers_zero_ivar_subclass_with_safe_size() {
-        let (name, sub_size, orig_size) = imp::filtered_nswindow_fallback_info()
-            .expect("filtered fallback subclass must register for NSWindow");
+        let (name, sub_size, orig_size, non_activating_overridden) =
+            imp::filtered_nswindow_fallback_info()
+                .expect("filtered fallback subclass must register for NSWindow");
         assert_eq!(name, c"PraisonAIFilteredWindow_NSWindow");
         assert!(
             is_safe_class_swizzle_size(sub_size, orig_size),
             "zero-ivar fallback subclass size ({sub_size}) must fit in orig size ({orig_size})"
         );
         assert_eq!(sub_size, orig_size);
+        assert!(
+            non_activating_overridden,
+            "fallback subclass must override canBecomeKeyWindow and canBecomeMainWindow"
+        );
     }
 }

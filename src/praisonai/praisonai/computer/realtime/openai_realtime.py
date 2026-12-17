@@ -1,4 +1,4 @@
-"""OpenAI Realtime session (gpt-realtime-2.1) implementing RealtimeSessionProtocol."""
+"""OpenAI Realtime session (gpt-4o-mini-realtime-preview) implementing RealtimeSessionProtocol."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ ROLLOVER_INTERVAL_S: float = 25.0 * 60.0  # 25 minutes (before 30-min hard sessi
 class OpenAIRealtimeConfig:
     """Configuration for :class:`OpenAIRealtimeSession`."""
 
-    model: str = "gpt-realtime-2.1"
+    model: str = "gpt-4o-mini-realtime-preview"
     api_key: Optional[str] = None
     endpoint: str = "wss://api.openai.com/v1/realtime"
     voice: str = "alloy"
@@ -36,6 +36,37 @@ class OpenAIRealtimeConfig:
     max_fps: float = 0.5
     keep_images: int = 2
     rollover_s: float = ROLLOVER_INTERVAL_S
+
+
+class _AiohttpWSAdapter:
+    """Thin adapter exposing ``send``/``recv``/``close`` over an ``aiohttp`` WebSocket."""
+
+    def __init__(self, session: Any, ws: Any, ws_msg_type: Any) -> None:
+        self._session = session
+        self._ws = ws
+        self._WSMsgType = ws_msg_type
+
+    async def send(self, data: Any) -> None:
+        if isinstance(data, (bytes, bytearray)):
+            await self._ws.send_bytes(bytes(data))
+        else:
+            await self._ws.send_str(str(data))
+
+    async def recv(self) -> Any:
+        msg = await self._ws.receive()
+        if msg.type in (self._WSMsgType.TEXT, self._WSMsgType.BINARY):
+            return msg.data
+        if msg.type in (self._WSMsgType.CLOSE, self._WSMsgType.CLOSING, self._WSMsgType.CLOSED):
+            return None
+        if msg.type == self._WSMsgType.ERROR:
+            raise ConnectionError(f"aiohttp WebSocket error: {self._ws.exception()}")
+        return None
+
+    async def close(self) -> None:
+        try:
+            await self._ws.close()
+        finally:
+            await self._session.close()
 
 
 class OpenAIRealtimeSession:
@@ -128,21 +159,39 @@ class OpenAIRealtimeSession:
                 logger.warning("Failed to release modifiers during rollover/disconnect: %s", exc)
 
     async def _open_websocket(self) -> Any:
-        try:
-            import websockets  # type: ignore
-        except ImportError as exc:
-            self.state = "disconnected"
-            raise ImportError(
-                "websockets is required for live OpenAI Realtime connections. "
-                "Install with: pip install websockets"
-            ) from exc
         api_key = self.config.api_key or os.environ.get("OPENAI_API_KEY") or ""
         url = f"{self.config.endpoint}?model={self.config.model}"
         headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
-        ws = await websockets.connect(url, additional_headers=headers)
-        self._transport = ws
+        try:
+            import websockets  # type: ignore
+
+            ws = await websockets.connect(url, additional_headers=headers)
+            self._transport = ws
+            self._owns_transport = True
+            return ws
+        except ImportError:
+            pass
+
+        try:
+            import aiohttp
+        except ImportError as exc:
+            self.state = "disconnected"
+            raise ImportError(
+                "websockets or aiohttp is required for live OpenAI Realtime connections. "
+                "Install with: pip install websockets"
+            ) from exc
+
+        session = aiohttp.ClientSession()
+        try:
+            ws = await session.ws_connect(url, headers=headers)
+        except Exception:
+            await session.close()
+            self.state = "disconnected"
+            raise
+        adapter = _AiohttpWSAdapter(session, ws, aiohttp.WSMsgType)
+        self._transport = adapter
         self._owns_transport = True
-        return ws
+        return adapter
 
     async def _close_transport(self) -> None:
         if self._transport is not None:

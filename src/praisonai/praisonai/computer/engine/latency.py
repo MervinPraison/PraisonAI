@@ -1055,6 +1055,10 @@ class LatencyEngine:
             risk_level = "medium"
 
         if decision in {"confirm", "require_confirmation"}:
+            # GUIDE and DRY_RUN never dispatch OS input; skip Stage-5 ConfirmPill
+            # prompts while keeping Stage-1/2 hard deny blocks above intact.
+            if self.mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
+                return None, frontmost_app, target_window_app
             pill_blocked = self._run_confirmation_pill(
                 action,
                 action_id=action_id,

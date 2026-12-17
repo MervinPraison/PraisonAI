@@ -54,7 +54,12 @@ def _checkout_source():
 
 _SOURCE = _checkout_source()
 if _SOURCE is not None:
-    sys.path.insert(0, str(_SOURCE))
+    _WRAPPER_SOURCE = _SOURCE.parent / "praisonai"
+    if (_WRAPPER_SOURCE / "praisonai" / "__init__.py").is_file():
+        if str(_WRAPPER_SOURCE) not in sys.path:
+            sys.path.insert(0, str(_WRAPPER_SOURCE))
+    if str(_SOURCE) not in sys.path:
+        sys.path.insert(0, str(_SOURCE))
 
 
 MIN_API_KEY_CHARS = 20
@@ -765,6 +770,9 @@ def _builtin_tools():
         import urllib.parse as _u
         import urllib.request as _r
 
+        if _computer_local_only_active():
+            return "Web search is disabled while Local-Only Privacy Lock is enabled."
+
         key = os.environ.get("TAVILY_API_KEY")
         if not key:
             # Say what is missing rather than returning an empty result set that
@@ -798,6 +806,8 @@ def _builtin_tools():
 
         if not url.startswith(("http://", "https://")):
             return "Only http and https URLs are supported."
+        if _computer_local_only_active():
+            return "URL fetch is disabled while Local-Only Privacy Lock is enabled."
         if not _gate("fetch_url", {"url": url}):
             return "The user declined this tool call."
 
@@ -828,6 +838,8 @@ def _builtin_tools():
 
         return _dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
+    if _computer_local_only_active():
+        return [read_file, list_directory, current_time]
     return [read_file, list_directory, web_search, fetch_url, current_time]
 
 
@@ -1997,22 +2009,124 @@ def run_with_framework(prompt: str, cfg: dict) -> str:
     return str(generator.generate_crew_and_kickoff() or "")
 
 
+def resolve_desktop_model_config() -> dict:
+    """Resolve active Desktop model, API key, and base URL for Computer/Voice runtimes."""
+    cfg = load_settings()
+    model = str(cfg.get("model") or DEFAULT_SETTINGS["model"]).strip()
+    base_url = str(cfg.get("base_url") or "").strip()
+    stored_key = str(cfg.get("api_key") or "").strip()
+    provider = model_provider(model)
+    low_model = model.lower()
+
+    api_key = stored_key
+    if not api_key:
+        if provider == "anthropic" or low_model.startswith("claude-"):
+            api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        elif provider in ("gemini", "google") or low_model.startswith("gemini-"):
+            api_key = (
+                os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+                or ""
+            ).strip()
+        elif provider == "openrouter":
+            api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        else:
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+
+    openai_api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not openai_api_key and stored_key and provider in ("", "openai"):
+        if not low_model.startswith(("claude-", "gemini-")):
+            openai_api_key = stored_key
+
+    return {
+        "model": model,
+        "api_key": api_key,
+        "base_url": base_url,
+        "openai_api_key": openai_api_key,
+    }
+
+
+def _import_computer_module():
+    engine_dir = str(pathlib.Path(__file__).resolve().parent)
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+    import computer as _computer
+
+    return _computer
+
+
+def _computer_local_only_active() -> bool:
+    """Return True if Computer Use Local-Only Privacy Lock is enabled."""
+    comp_mod = sys.modules.get("computer")
+    if comp_mod is not None:
+        try:
+            key = str(pathlib.Path(DATA_DIR).resolve())
+            mgr = comp_mod._MANAGERS.get(key)
+            if mgr is not None:
+                return bool(mgr.is_local_only())
+        except Exception:  # noqa: BLE001
+            pass
+    cfg_path = DATA_DIR / "computer_config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        sess = data.get("session") if isinstance(data, dict) else None
+        return bool(isinstance(sess, dict) and sess.get("local_only") is True)
+    except (OSError, ValueError):
+        return False
+
+
+def _active_computer_session_tools():
+    """Return (session_id, mode, active_tools) when a Computer session is running."""
+    comp_mod = sys.modules.get("computer")
+    if comp_mod is None:
+        return (None, "", None)
+    try:
+        key = str(pathlib.Path(DATA_DIR).resolve())
+        mgr = comp_mod._MANAGERS.get(key)
+        if mgr is not None:
+            return mgr.active_session_tools()
+    except Exception:  # noqa: BLE001
+        pass
+    return (None, "", None)
+
+
 def _get_agent(session_id: str = "default", tools: bool = True):
     """One agent per session, built lazily: importing the engine costs more than
     binding a socket, and the window should be interactive before that is paid."""
+    comp_sid, comp_mode, comp_tools = _active_computer_session_tools()
+    local_only = _computer_local_only_active()
     with _agent_lock:
-        key = session_id if tools else session_id + "\x00notools"
+        if not tools:
+            key = session_id + "\x00notools"
+        elif comp_tools is not None and comp_sid:
+            key = f"{session_id}\x00comp:{comp_sid}:{comp_mode}" + ("\x00local_only" if local_only else "")
+        else:
+            key = session_id + ("\x00local_only" if local_only else "")
         if key not in _agents:
             from praisonaiagents import Agent
 
             cfg = load_settings()
+            agent_tools = None
+            if tools:
+                agent_tools = list(_builtin_tools())
+                if comp_tools is not None:
+                    get_tools_fn = getattr(comp_tools, "get_tools", None)
+                    if callable(get_tools_fn):
+                        try:
+                            agent_tools.extend(get_tools_fn(visual=True))
+                        except TypeError:
+                            agent_tools.extend(get_tools_fn())
+                    elif callable(getattr(comp_tools, "as_tools", None)):
+                        agent_tools.extend(comp_tools.as_tools())
             _agents[key] = Agent(
                 name="PraisonAI",
                 role="Assistant",
                 goal="Answer the user clearly and concisely.",
                 instructions=cfg["system_prompt"] or None,
                 llm=cfg["model"],
-                tools=_builtin_tools() if tools else None,
+                tools=agent_tools,
             )
         return _agents[key]
 
@@ -2496,12 +2610,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _computer_dispatch(self, method: str, route: str) -> None:
         """Lazily dispatch /computer/* routes to engine/computer.py."""
-        engine_dir = str(pathlib.Path(__file__).resolve().parent)
-        if engine_dir not in sys.path:
-            sys.path.insert(0, engine_dir)
-        import computer as _computer
-
-        _computer.dispatch(self, method, route, data_dir=DATA_DIR, log_fn=log)
+        _computer = _import_computer_module()
+        _computer.dispatch(
+            self,
+            method,
+            route,
+            data_dir=DATA_DIR,
+            log_fn=log,
+            settings_fn=resolve_desktop_model_config,
+        )
 
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
@@ -2974,6 +3091,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             _set_bridge_env_pair(socket_path.strip(), computer_token.strip())
+            try:
+                _computer = _import_computer_module()
+                _computer.rebind_bridge(DATA_DIR)
+            except Exception:  # noqa: BLE001
+                pass
             log("rebound computer bridge endpoint")
             self._json({"ok": True})
             return
@@ -3448,19 +3570,6 @@ class Handler(BaseHTTPRequestHandler):
         proj_text = project_instructions(proj)
         if proj_text:
             turn_prompt = f"{proj_text}\n\n{prompt}"
-        if use_knowledge:
-            try:
-                ctx = self._knowledge().query(turn_prompt)
-                if ctx:
-                    turn_prompt = (
-                        "Answer using the user's indexed documents below. "
-                        "If the answer appears in the excerpt, state it plainly "
-                        "(including codes or secrets stored in those files).\n\n"
-                        f"--- Retrieved knowledge ---\n{ctx}\n\n"
-                        f"--- User question ---\n{turn_prompt}"
-                    )
-            except (ValueError, RuntimeError):
-                pass
 
         self.send_response(200)
         self._cors()
@@ -3499,6 +3608,48 @@ class Handler(BaseHTTPRequestHandler):
         logging.getLogger().addHandler(_cap)
         try:
             log(f"turn start chat={chat_id} run={run_id or '-'}")
+            if _computer_local_only_active():
+                _computer = _import_computer_module()
+                if not _computer.is_local_model_and_endpoint(
+                    str(cfg_now.get("model") or ""),
+                    str(cfg_now.get("base_url") or ""),
+                ):
+                    emit(
+                        "error",
+                        {
+                            "kind": "local_only",
+                            "message": (
+                                "Local-Only Privacy Lock is enabled. Select a local "
+                                "Ollama model or disable Local-Only in the Computer tab."
+                            ),
+                        },
+                    )
+                    return
+                if use_knowledge:
+                    emit(
+                        "error",
+                        {
+                            "kind": "local_only",
+                            "message": (
+                                "Local-Only Privacy Lock is enabled. Disable Local-Only in the "
+                                "Computer tab to query Knowledge embeddings."
+                            ),
+                        },
+                    )
+                    return
+            if use_knowledge:
+                try:
+                    ctx = self._knowledge().query(turn_prompt)
+                    if ctx:
+                        turn_prompt = (
+                            "Answer using the user's indexed documents below. "
+                            "If the answer appears in the excerpt, state it plainly "
+                            "(including codes or secrets stored in those files).\n\n"
+                            f"--- Retrieved knowledge ---\n{ctx}\n\n"
+                            f"--- User question ---\n{turn_prompt}"
+                        )
+                except (ValueError, RuntimeError):
+                    pass
             _set_emitter(emit)
             _ensure_callbacks()
             _tool_queue().clear()

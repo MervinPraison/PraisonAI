@@ -291,6 +291,21 @@ def _json_media_part(part):
     return {**part, "data": image["image_url"]["url"] if image else None}
 
 
+def _has_multimodal_tool_content(value: Any) -> bool:
+    """Return True when a tool result carries structured multimodal parts."""
+    if value is None:
+        return False
+    if getattr(value, "is_multimodal", False):
+        return True
+    content = getattr(value, "content", None)
+    if isinstance(content, list) and content:
+        return any(
+            isinstance(p, dict) and p.get("type") in ("image", "image_url", "file", "resource")
+            for p in content
+        )
+    return False
+
+
 def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
     if isinstance(value, BaseModel) or is_dataclass(value):
@@ -2856,21 +2871,31 @@ class OpenAIClient:
                         tool_result, messages, _tool_call_id, function_name,
                         history_sink=deferred_history_sink,
                     )
+                    _serialized_ok = True
                     try:
                         results_str = (
                             _serialize_tool_result(tool_result)
                             if tool_result is not None else "Function returned an empty output"
                         )
                     except (TypeError, ValueError):
-                        tool_result = {"result": str(tool_result)}
-                        results_str = json.dumps(tool_result)
+                        _serialized_ok = False
+                        if not _has_multimodal_tool_content(tool_result):
+                            tool_result = {"result": str(tool_result)}
+                            results_str = json.dumps(tool_result)
+                        else:
+                            results_str = json.dumps({"result": str(tool_result)})
                     
                     # Trigger callback with result
                     display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=console if verbose else None)
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
+                    _tool_result_for_mm = (
+                        _with_media_metadata(tool_result, results_str)
+                        if _serialized_ok
+                        else tool_result
+                    )
                     if not _try_append_multimodal_tool_result(
-                        messages, _with_media_metadata(tool_result, results_str), _tc_id,
+                        messages, _tool_result_for_mm, _tc_id,
                         function_name=function_name,
                         deferred_followups=_deferred_media_followups,
                     ):
@@ -3109,14 +3134,19 @@ class OpenAIClient:
                         # misreported as an execution error -- parity with the
                         # sync/async non-streaming loops' (TypeError, ValueError)
                         # fallback.
+                        _serialized_ok = True
                         try:
                             results_str = (
                                 _serialize_tool_result(tool_result)
                                 if tool_result is not None else "Function returned an empty output"
                             )
                         except (TypeError, ValueError):
-                            tool_result = {"result": str(tool_result)}
-                            results_str = json.dumps(tool_result)
+                            _serialized_ok = False
+                            if not _has_multimodal_tool_content(tool_result):
+                                tool_result = {"result": str(tool_result)}
+                                results_str = json.dumps(tool_result)
+                            else:
+                                results_str = json.dumps({"result": str(tool_result)})
                         
                         # Trigger callback with result
                         display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=None)
@@ -3125,7 +3155,11 @@ class OpenAIClient:
                             yield f"\n[Function result: {results_str}]"
                         
                         _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                        _tool_result_for_mm = _with_media_metadata(tool_result, results_str)
+                        _tool_result_for_mm = (
+                            _with_media_metadata(tool_result, results_str)
+                            if _serialized_ok
+                            else tool_result
+                        )
                         if not _try_append_multimodal_tool_result(
                             messages, _tool_result_for_mm, _tc_id,
                             function_name=function_name,

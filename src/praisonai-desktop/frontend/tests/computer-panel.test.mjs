@@ -111,6 +111,64 @@ function createNdjsonStream(chunks, opts) {
   };
 }
 
+function createSseStream(events, opts) {
+  const enc = new TextEncoder();
+  let idx = 0;
+  let aborted = false;
+  let abortReject = null;
+  const abortError = () => {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return err;
+  };
+  const triggerAbort = () => {
+    aborted = true;
+    if (abortReject) {
+      const fn = abortReject;
+      abortReject = null;
+      fn(abortError());
+    }
+  };
+  if (opts && opts.signal) {
+    if (opts.signal.aborted) aborted = true;
+    else opts.signal.addEventListener('abort', triggerAbort, { once: true });
+  }
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (aborted) throw abortError();
+            if (idx >= events.length) return { done: true, value: undefined };
+            const item = events[idx++];
+            if (item && typeof item.delayMs === 'number') {
+              await new Promise((resolve, reject) => {
+                abortReject = reject;
+                const t = setTimeout(() => {
+                  abortReject = null;
+                  resolve();
+                }, item.delayMs);
+                if (opts && opts.signal) {
+                  opts.signal.addEventListener('abort', () => { clearTimeout(t); }, { once: true });
+                }
+              });
+            }
+            if (aborted) throw abortError();
+            const evName = item && item.event ? `event: ${item.event}\n` : '';
+            const payload = item && item.data !== undefined ? item.data : item;
+            return { done: false, value: enc.encode(`${evName}data: ${JSON.stringify(payload)}\n\n`) };
+          },
+          async cancel() {
+            triggerAbort();
+          },
+        };
+      },
+    },
+  };
+}
+
 async function boot({
   doctor = DEFAULT_DOCTOR,
   runs = [],
@@ -120,6 +178,10 @@ async function boot({
   pullChunks = null,
   workWithAppsResponse = null,
   sessionHandler = null,
+  taskEvents = null,
+  voiceStartHandler = null,
+  voiceEvents = null,
+  micRequestHandler = null,
   mcpBridgeHandler = null,
   mcpBridgeVerifyResponses = null,
   token = 'computer-secret-token-99',
@@ -207,6 +269,34 @@ async function boot({
         }
         if (path === '/computer/permissions/open') {
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (path === '/computer/permissions/microphone/request' && method === 'POST') {
+          if (micRequestHandler) return micRequestHandler(parsedBody);
+          return { ok: true, status: 200, json: async () => ({ ok: true, microphone: 'granted' }) };
+        }
+        if (path === '/computer/task' && method === 'POST') {
+          const evs = taskEvents || [
+            { event: 'step', data: { task_id: 'task-1', label: 'Inspect screen', thought: 'Reading active window' } },
+            { event: 'done', data: { task_id: 'task-1', summary: 'Completed task.' } },
+          ];
+          return createSseStream(evs, opts);
+        }
+        if (path === '/computer/task/cancel' && method === 'POST') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, cancelled: true }) };
+        }
+        if (path === '/computer/voice/start' && method === 'POST') {
+          if (voiceStartHandler) return voiceStartHandler(parsedBody);
+          return { ok: true, status: 200, json: async () => ({ ok: true, voice_mode: parsedBody.voice_mode, state: 'listening' }) };
+        }
+        if (path === '/computer/voice/stop' && method === 'POST') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, state: 'off' }) };
+        }
+        if (path === '/computer/voice/ptt' && method === 'POST') {
+          return { ok: true, status: 200, json: async () => ({ ok: true, active: parsedBody.active, state: parsedBody.active ? 'listening' : 'thinking' }) };
+        }
+        if (path === '/computer/voice/events' && method === 'GET') {
+          const evs = voiceEvents || [];
+          return createSseStream(evs, opts);
         }
         if (path === '/computer/relaunch') {
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
@@ -1508,4 +1598,325 @@ test('computer-panel.css and overlay.css ensure .is-hidden overrides component d
     /\.is-hidden\s*\{\s*display:\s*none\s*!important;/,
     'overlay.css must mark .is-hidden display:none !important over later display:flex rules',
   );
+});
+
+// --- 11. Live Mode Sync, Task Runner SSE, Voice Controls, Mic Permission & Tray Sync ---
+
+test('Mode clarity banner updates on mode change and syncs live mode via POST /computer/session when active', async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const modeSel = b.doc.getElementById('cp-mode');
+  const hint = b.doc.getElementById('cp-mode-hint');
+  assert.ok(hint, '#cp-mode-hint missing');
+  assert.match(hint.textContent, /never moves your mouse/i);
+
+  // While idle, changing mode updates hint without posting /computer/session
+  const postsBefore = b.calls.filter((c) => c.path === '/computer/session' && c.method === 'POST').length;
+  modeSel.value = 'review';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.match(hint.textContent, /ConfirmPill/i);
+  assert.equal(b.calls.filter((c) => c.path === '/computer/session' && c.method === 'POST').length, postsBefore);
+
+  // Start session -> now changing mode immediately POSTs /computer/session with { mode }
+  click(b.doc.getElementById('cp-btn-start'));
+  await settle();
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Running');
+
+  modeSel.value = 'drive';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.match(hint.textContent, /autonomously/i);
+  const liveModePost = b.calls.find(
+    (c) => c.path === '/computer/session' && c.method === 'POST' && c.body?.mode === 'drive' && !c.body?.action,
+  );
+  assert.ok(liveModePost, 'changing mode while session active must immediately POST /computer/session { mode }');
+
+  modeSel.value = 'dry-run';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.match(hint.textContent, /without moving your mouse/i);
+});
+
+test('Live Task runner auto-starts idle session, streams SSE events into #cp-live-feed, supports Enter, Clear, and Cancel', async (t) => {
+  const b = await boot({
+    taskEvents: [
+      { delayMs: 10, event: 'step', data: { task_id: 't-101', label: 'Observe', thought: 'Looking at Safari' } },
+      { delayMs: 10, event: 'annotation', data: { label: 'Highlight Submit', detail: 'Drawing pulse ring' } },
+      { delayMs: 10, event: 'action', data: { verb: 'click', summary: '<img src=x> Click Submit', route_tier: 'browser_cdp' } },
+      { delayMs: 10, event: 'transcript', data: { speaker: 'Assistant', text: 'Click the blue button.' } },
+      { delayMs: 10, event: 'done', data: { summary: 'All done.' } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const input = b.doc.getElementById('cp-task-input');
+  const feed = b.doc.getElementById('cp-live-feed');
+  assert.ok(input, '#cp-task-input missing');
+  assert.ok(feed, '#cp-live-feed missing');
+
+  input.value = 'Help me submit the form';
+  input.dispatchEvent(new b.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await settle(220);
+
+  // Auto-started session first, then called POST /computer/task
+  const startCall = b.calls.find((c) => c.path === '/computer/session' && c.body?.action === 'start');
+  const taskCall = b.calls.find((c) => c.path === '/computer/task' && c.method === 'POST');
+  assert.ok(startCall, 'running task from idle should auto-start session first');
+  assert.ok(taskCall, 'running task did not POST /computer/task');
+  assert.equal(taskCall.headers.Authorization, 'Bearer computer-secret-token-99');
+  assert.equal(taskCall.body.goal, 'Help me submit the form');
+
+  // Feed rendered safely via textContent only
+  assert.equal(feed.querySelectorAll('img').length, 0, 'live feed must never render HTML tags');
+  assert.match(feed.textContent, /Looking at Safari/);
+  assert.match(feed.textContent, /Highlight Submit/);
+  assert.match(feed.textContent, /<img src=x> Click Submit/);
+  assert.match(feed.textContent, /Click the blue button/);
+  assert.match(feed.textContent, /All done/);
+
+  // Clear button resets feed
+  click(b.doc.getElementById('cp-live-feed-clear'));
+  assert.equal(feed.querySelectorAll('.cp-feed-item').length, 0);
+
+  // Cancel aborts in-flight task stream and calls POST /computer/task/cancel
+  const bCancel = await boot({
+    taskEvents: [
+      { delayMs: 10, event: 'step', data: { task_id: 't-cancel-9', label: 'Planning', thought: 'Working…' } },
+      { delayMs: 400, event: 'done', data: { summary: 'Should not finish' } },
+    ],
+  });
+  t.after(() => bCancel.close());
+  click(bCancel.doc.getElementById('tab-computer'));
+  await settle();
+
+  bCancel.doc.getElementById('cp-task-input').value = 'Long task';
+  click(bCancel.doc.getElementById('cp-task-run-btn'));
+  await settle(70);
+
+  const cancelBtn = bCancel.doc.getElementById('cp-task-cancel-btn');
+  assert.equal(cancelBtn.classList.contains('is-hidden'), false, 'Cancel button must appear while task is running');
+  click(cancelBtn);
+  await settle(80);
+
+  const cancelCall = bCancel.calls.find((c) => c.path === '/computer/task/cancel' && c.method === 'POST');
+  assert.ok(cancelCall, 'Cancel did not POST /computer/task/cancel');
+  assert.equal(cancelCall.body.task_id, 't-cancel-9');
+  assert.equal(cancelBtn.classList.contains('is-hidden'), true);
+});
+
+test('Voice controls start/stop/PTT, stream audio meter classes and transcripts, and expose Microphone permission row', async (t) => {
+  const b = await boot({
+    voiceEvents: [
+      { delayMs: 10, event: 'level', data: { level: 0.75 } },
+      { delayMs: 10, event: 'state', data: { state: 'listening' } },
+      { delayMs: 10, event: 'transcript', data: { text: 'Open System Settings', final: true } },
+      { delayMs: 10, event: 'state', data: { state: 'speaking' } },
+    ],
+    permissionsResponses: [
+      { permissions: { screen_recording: 'granted', accessibility: 'denied', microphone: 'denied' } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const voiceModeSel = b.doc.getElementById('cp-voice-mode');
+  const voiceToggle = b.doc.getElementById('cp-voice-toggle-btn');
+  const voiceStatus = b.doc.getElementById('cp-voice-status');
+  const voiceMeter = b.doc.getElementById('cp-voice-meter');
+  const voiceTranscript = b.doc.getElementById('cp-voice-transcript');
+
+  assert.equal(voiceModeSel.value, 'off');
+  assert.equal(voiceToggle.disabled, true);
+  assert.equal(voiceStatus.textContent, 'Voice Off');
+  assert.ok(voiceMeter.classList.contains('level-0'));
+  // Microphone row hidden while voice is off
+  assert.equal(b.doc.querySelector('[data-permission="microphone"]'), null);
+
+  // Switch to hands-free -> Microphone permission row appears with Request Access + Open Settings
+  voiceModeSel.value = 'hands-free';
+  voiceModeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+
+  const micRow = b.doc.querySelector('[data-permission="microphone"]');
+  assert.ok(micRow, 'Microphone row must appear when voice mode != off');
+  const reqMicBtn = b.doc.querySelector('[data-request-perm="microphone"]');
+  const openMicBtn = b.doc.querySelector('[data-open-perm="microphone"]');
+  assert.ok(reqMicBtn, 'Microphone Request Access button missing');
+  assert.ok(openMicBtn, 'Microphone Open Settings button missing');
+
+  // Open Settings calls POST /computer/permissions/open { permission: 'microphone' }
+  click(openMicBtn);
+  await settle();
+  assert.ok(b.calls.some((c) => c.path === '/computer/permissions/open' && c.body?.permission === 'microphone'));
+
+  // Request Access calls POST /computer/permissions/microphone/request and updates pill to Granted
+  click(reqMicBtn);
+  await settle();
+  assert.ok(b.calls.some((c) => c.path === '/computer/permissions/microphone/request' && c.method === 'POST'));
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().permissions.microphone, 'granted');
+
+  // Start Listening -> POST /computer/voice/start + GET /computer/voice/events SSE
+  assert.equal(voiceToggle.disabled, false);
+  click(voiceToggle);
+  await settle(150);
+
+  const voiceStartCall = b.calls.find((c) => c.path === '/computer/voice/start' && c.method === 'POST');
+  const voiceEventsCall = b.calls.find((c) => c.path === '/computer/voice/events' && c.method === 'GET');
+  assert.ok(voiceStartCall, 'Start Listening did not POST /computer/voice/start');
+  assert.equal(voiceStartCall.body.voice_mode, 'hands-free');
+  assert.ok(voiceEventsCall, 'Start Listening did not open GET /computer/voice/events SSE');
+  assert.equal(voiceEventsCall.headers.Authorization, 'Bearer computer-secret-token-99');
+
+  // Audio meter updated via CSS class level-6 (0.75 * 8 = 6) with zero inline styles
+  assert.ok(voiceMeter.classList.contains('level-6'), 'expected .level-6 class on #cp-voice-meter');
+  assert.equal(voiceMeter.getAttribute('aria-valuenow'), '6');
+  assert.equal(voiceStatus.textContent, 'Speaking');
+  assert.equal(voiceTranscript.textContent, 'Open System Settings');
+  assert.match(b.doc.getElementById('cp-live-feed').textContent, /Open System Settings/);
+  assert.equal(voiceToggle.textContent, 'Stop Listening');
+
+  // Stop Listening -> POST /computer/voice/stop and resets UI
+  click(voiceToggle);
+  await settle();
+  assert.ok(b.calls.some((c) => c.path === '/computer/voice/stop' && c.method === 'POST'));
+  assert.equal(voiceStatus.textContent, 'Voice Off');
+  assert.ok(voiceMeter.classList.contains('level-0'));
+
+  // Push-to-Talk -> mousedown / mouseup sends POST /computer/voice/ptt { active: true/false }
+  voiceModeSel.value = 'ptt';
+  voiceModeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+  assert.equal(voiceToggle.textContent, 'Hold to Talk');
+
+  voiceToggle.dispatchEvent(new b.window.MouseEvent('mousedown', { bubbles: true }));
+  await settle(80);
+  voiceToggle.dispatchEvent(new b.window.MouseEvent('mouseup', { bubbles: true }));
+  await settle(80);
+
+  assert.ok(b.calls.some((c) => c.path === '/computer/voice/ptt' && c.body?.active === true));
+  assert.ok(b.calls.some((c) => c.path === '/computer/voice/ptt' && c.body?.active === false));
+});
+
+test('Tray/hotkey events map observing/acting to running cleanly and sync engine via POST /computer/session', async (t) => {
+  const b = await boot();
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // Tray triggers Start Live Guide with status="observing"
+  b.tauriListeners['computer-toggle-guide'][0]({
+    payload: { action: 'start', active: true, source: 'tray', status: 'observing' },
+  });
+  await settle();
+
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Running');
+  assert.equal(b.doc.getElementById('cp-btn-pause').disabled, false, 'Pause must be enabled for observing state');
+  assert.equal(b.doc.getElementById('cp-btn-stop').disabled, false, 'Stop must be enabled for observing state');
+  assert.ok(
+    b.calls.some((c) => c.path === '/computer/session' && c.method === 'POST' && c.body?.action === 'start'),
+    'computer-toggle-guide must POST /computer/session when engine is not yet in sync',
+  );
+
+  // Tray triggers Pause then Resume with status="acting"
+  b.tauriListeners['computer-toggle-pause'][0]({
+    payload: { action: 'pause', paused: true, source: 'tray', status: 'paused' },
+  });
+  await settle();
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Paused');
+  assert.ok(
+    b.calls.some((c) => c.path === '/computer/session' && c.method === 'POST' && c.body?.action === 'pause'),
+    'computer-toggle-pause must POST /computer/session pause',
+  );
+
+  b.tauriListeners['computer-toggle-pause'][0]({
+    payload: { action: 'resume', paused: false, source: 'tray', status: 'acting' },
+  });
+  await settle();
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Running');
+  assert.equal(b.doc.getElementById('cp-btn-pause').disabled, false, 'Pause must stay enabled for acting state');
+  assert.equal(b.doc.getElementById('cp-btn-stop').disabled, false, 'Stop must stay enabled for acting state');
+  assert.ok(
+    b.calls.some((c) => c.path === '/computer/session' && c.method === 'POST' && c.body?.action === 'resume'),
+    'computer-toggle-pause must POST /computer/session resume',
+  );
+});
+
+test('Hardening: local_only 403 error mapping, Accessibility pre-flight warning, computer-preempt listener, and PTT ready/transient voice error state', async (t) => {
+  const b = await boot({
+    permissionsResponses: [
+      { permissions: { screen_recording: 'granted', accessibility: 'denied', microphone: 'granted' } },
+    ],
+    voiceEvents: [
+      { delayMs: 10, event: 'state', data: { state: 'ready', active: true, voice_mode: 'ptt' } },
+      { delayMs: 10, event: 'error', data: { error: 'Transient planner timeout' } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const panel = b.window.__PRAISONAI_COMPUTER_PANEL__;
+
+  // 1) Local-Only 403 provider error displays real Local-Only message (not "Access denied by OpenAI")
+  const loErr = panel.mapProviderError('openai', 403, {
+    ok: false,
+    error: 'Local-Only Privacy Lock is enabled. Disable Local-Only to test cloud providers.',
+  });
+  assert.match(loErr, /Local-Only Privacy Lock/i);
+  assert.doesNotMatch(loErr, /Access denied by OpenAI/i);
+
+  const generic403 = panel.mapProviderError('openai', 403, { ok: false, error: 'Forbidden' });
+  assert.match(generic403, /Access denied by OpenAI/i);
+
+  // 2) Drive mode with Accessibility denied warns immediately in #cp-perm-feedback and #cp-live-feed without calling /computer/task
+  const modeSel = b.doc.getElementById('cp-mode');
+  modeSel.value = 'drive';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+
+  b.doc.getElementById('cp-task-input').value = 'Click Submit';
+  click(b.doc.getElementById('cp-task-run-btn'));
+  await settle();
+
+  assert.match(b.doc.getElementById('cp-perm-feedback').textContent, /Accessibility/i);
+  assert.match(b.doc.getElementById('cp-live-feed').textContent, /Accessibility/i);
+  assert.equal(
+    b.calls.some((c) => c.path === '/computer/task' && c.method === 'POST'),
+    false,
+    'Drive mode must not call /computer/task when Accessibility is known denied',
+  );
+
+  // 3) computer-preempt Tauri event pauses session, appends live-feed notice, and calls GET /computer/session
+  b.tauriListeners['computer-toggle-guide'][0]({
+    payload: { action: 'start', active: true, source: 'tray', status: 'running' },
+  });
+  await settle();
+  const callsBeforePreempt = b.calls.filter((c) => c.path === '/computer/session' && c.method === 'GET').length;
+
+  assert.ok(b.tauriListeners['computer-preempt']?.length >= 1, 'computer-preempt listener must be registered');
+  b.tauriListeners['computer-preempt'][0]({ payload: { reason: 'mouse_move' } });
+  assert.equal(b.doc.getElementById('cp-session-status').textContent, 'Paused');
+  assert.match(b.doc.getElementById('cp-live-feed').textContent, /Preempted by user input — session paused/);
+  await settle();
+  const callsAfterPreempt = b.calls.filter((c) => c.path === '/computer/session' && c.method === 'GET').length;
+  assert.ok(callsAfterPreempt > callsBeforePreempt, 'computer-preempt must call refreshSession()');
+
+  // 4) PTT ready pill shows "PTT Ready — Hold to Talk" and transient voice error keeps voiceActive=true
+  const voiceModeSel = b.doc.getElementById('cp-voice-mode');
+  voiceModeSel.value = 'ptt';
+  voiceModeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+
+  await panel.startVoice('ptt');
+  await settle(100);
+  assert.equal(panel.getState().voiceActive, true, 'transient voice error must keep voiceActive=true');
+  assert.equal(b.doc.getElementById('cp-voice-status').textContent, 'PTT Ready — Hold to Talk');
+  assert.match(b.doc.getElementById('cp-voice-transcript').textContent, /Transient planner timeout/);
 });

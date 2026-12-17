@@ -52,6 +52,7 @@ class DuplexConfig:
     tts_sample_rate: int = 24000
     echo_overlap_threshold: float = 0.6
     max_spoken_history: int = 4
+    async_dispatch: bool = False
 
 
 class LocalDuplexSession:
@@ -92,6 +93,7 @@ class LocalDuplexSession:
         self._speaking: bool = False
         self._spoken_history: List[str] = []
         self._active_request: Optional[str] = None
+        self._dispatch_tasks: set[asyncio.Task[Any]] = set()
 
         self.echo_rejected_count: int = 0
         self.stop_count: int = 0
@@ -138,10 +140,14 @@ class LocalDuplexSession:
         self._active_request = None
 
     def stop(self, reason: str = "stop") -> None:
-        """Immediately halt TTS output, interrupt EchoGate, and clear active turn."""
+        """Immediately halt TTS output, interrupt EchoGate, cancel background dispatches, and clear active turn."""
         self._stop_event.set()
         self._speaking = False
         self._active_request = None
+        for task in list(self._dispatch_tasks):
+            if not task.done():
+                task.cancel()
+        self._dispatch_tasks.clear()
         self.echo_gate.interrupted()
         self.vad.reset()
         self.stop_count += 1
@@ -298,14 +304,49 @@ class LocalDuplexSession:
         await self._emit(ev)
         return ev
 
-    async def feed_audio(
+    async def _run_stt_and_dispatch(
+        self,
+        audio_bytes: bytes,
+        sample_rate: int,
+        *,
+        offload_sync_stt: bool = False,
+    ) -> Optional[RealtimeEvent]:
+        """Run STT and ``process_transcript`` for a VAD-segmented utterance."""
+        assert self._stt_fn is not None
+        try:
+            if offload_sync_stt and not asyncio.iscoroutinefunction(self._stt_fn):
+                stt_res = await asyncio.to_thread(self._stt_fn, audio_bytes, sample_rate)
+            else:
+                stt_res = self._stt_fn(audio_bytes, sample_rate)
+            if asyncio.iscoroutine(stt_res):
+                transcript = str(await stt_res or "")
+            else:
+                transcript = str(stt_res or "")
+            return await self.process_transcript(transcript)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("LocalDuplexSession STT/dispatch failed: %s", exc)
+            await self._emit(RealtimeEvent(kind="error", text=f"stt_dispatch_error:{exc}"))
+            return None
+
+    def _schedule_stt_dispatch(self, audio_bytes: bytes, sample_rate: int) -> asyncio.Task[Any]:
+        task = asyncio.create_task(
+            self._run_stt_and_dispatch(audio_bytes, sample_rate, offload_sync_stt=True),
+            name="local-duplex-stt-dispatch",
+        )
+        self._dispatch_tasks.add(task)
+        task.add_done_callback(self._dispatch_tasks.discard)
+        return task
+
+    async def _handle_audio_frame(
         self,
         pcm_bytes: bytes,
         *,
         sample_rate: Optional[int] = None,
         now: Optional[float] = None,
+        nonblocking: bool = False,
     ) -> Optional[RealtimeEvent]:
-        """Feed one microphone PCM16 chunk through EchoGate -> NoiseEscapeVAD -> STT."""
         sr = int(sample_rate or self.config.sample_rate)
         gate_dec = self.echo_gate.evaluate(pcm_bytes, now=now)
         if not gate_dec.allow:
@@ -315,6 +356,11 @@ class LocalDuplexSession:
             self._stop_event.set()
             self._speaking = False
             self.echo_gate.interrupted(now=now)
+            if self._on_stop is not None:
+                try:
+                    self._on_stop("barge_in")
+                except Exception as exc:
+                    logger.warning("LocalDuplexSession on_stop barge_in callback failed: %s", exc)
             await self._emit(RealtimeEvent(kind="barge_in"))
 
         vad_ev: VADEvent = self.vad.process_chunk(pcm_bytes)
@@ -325,14 +371,48 @@ class LocalDuplexSession:
                     audio_bytes=vad_ev.audio_bytes,
                     raw={"vad_state": vad_ev.state, "duration_ms": vad_ev.duration_ms},
                 )
-            stt_res = self._stt_fn(vad_ev.audio_bytes, sr)
-            if asyncio.iscoroutine(stt_res):
-                transcript = str(await stt_res or "")
-            else:
-                transcript = str(stt_res or "")
-            return await self.process_transcript(transcript)
+            if nonblocking:
+                self._schedule_stt_dispatch(vad_ev.audio_bytes, sr)
+                return RealtimeEvent(
+                    kind="speech_dispatched",
+                    audio_bytes=vad_ev.audio_bytes,
+                    raw={"vad_state": vad_ev.state, "duration_ms": vad_ev.duration_ms},
+                )
+            return await self._run_stt_and_dispatch(
+                vad_ev.audio_bytes, sr, offload_sync_stt=False
+            )
 
         return None
+
+    async def feed_audio(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> Optional[RealtimeEvent]:
+        """Feed one microphone PCM16 chunk through EchoGate -> NoiseEscapeVAD -> STT."""
+        return await self._handle_audio_frame(
+            pcm_bytes,
+            sample_rate=sample_rate,
+            now=now,
+            nonblocking=bool(self.config.async_dispatch),
+        )
+
+    async def feed_audio_nonblocking(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> Optional[RealtimeEvent]:
+        """Feed one microphone PCM16 chunk, dispatching STT + ``on_request`` on a background task."""
+        return await self._handle_audio_frame(
+            pcm_bytes,
+            sample_rate=sample_rate,
+            now=now,
+            nonblocking=True,
+        )
 
 
 __all__ = [

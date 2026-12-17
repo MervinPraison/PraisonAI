@@ -12,14 +12,17 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aec3::api::{EchoCanceller3Config, EchoControl};
 use aec3::audio_processing::aec3::echo_canceller3::EchoCanceller3;
 use aec3::audio_processing::audio_buffer::AudioBuffer;
 use aec3::audio_processing::audio_util::float_s16_to_s16;
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::Sample;
 use serde::{Deserialize, Serialize};
 
 use crate::driver::RuntimeFeatureFlags;
@@ -277,6 +280,12 @@ pub struct SoftwareAecProcessor {
     resampler: Resampler24kTo16k,
     render_pending_16k: Vec<i16>,
 }
+
+// SAFETY: `SoftwareAecProcessor` constructs `EchoCanceller3::new(...)`, which always uses the
+// pure-Rust `BlockProcessor` backend (zero `Rc`/thread-local state; `aec3` only omits `+ Send`
+// on its private `dyn BlockProcessorBackend` trait object for unit-test mocks). Exclusive `&mut`
+// access is enforced by `Mutex<SoftwareAecProcessor>` whenever shared across threads.
+unsafe impl Send for SoftwareAecProcessor {}
 
 impl Default for SoftwareAecProcessor {
     fn default() -> Self {
@@ -837,6 +846,736 @@ pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
     Ok(result)
 }
 
+/// Linearly resample mono signed 16-bit PCM from `in_rate` Hz to `out_rate` Hz.
+///
+/// Handles standard OS hardware capture rates (`48_000` / `44_100` -> `16_000`) and
+/// playback rates (`24_000` -> `48_000` / `44_100`) cleanly without panicking on empty
+/// slices or zero rates.
+pub fn resample_mono_i16(samples: &[i16], in_rate: u32, out_rate: u32) -> Vec<i16> {
+    if samples.is_empty() || in_rate == 0 || out_rate == 0 {
+        return Vec::new();
+    }
+    if in_rate == out_rate {
+        return samples.to_vec();
+    }
+
+    let out_len = ((samples.len() as f64 * f64::from(out_rate)) / f64::from(in_rate))
+        .round()
+        .max(0.0) as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+
+    let ratio = f64::from(in_rate) / f64::from(out_rate);
+    let last_idx = samples.len() - 1;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = (i as f64) * ratio;
+        let idx0 = (src_pos.floor() as usize).min(last_idx);
+        let idx1 = (idx0 + 1).min(last_idx);
+        let frac = (src_pos - idx0 as f64).clamp(0.0, 1.0);
+        let interp =
+            f64::from(samples[idx0]) * (1.0 - frac) + f64::from(samples[idx1]) * frac;
+        out.push(quantize_f64_to_i16(interp));
+    }
+    out
+}
+
+/// Compute the normalized Root-Mean-Square (RMS) amplitude of mono `i16` PCM samples in `0.0..=1.0`.
+pub fn compute_rms_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let norm = f64::from(s) / 32_768.0;
+            norm * norm
+        })
+        .sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    (rms as f32).clamp(0.0, 1.0)
+}
+
+/// Runtime status snapshot of [`AudioDuplexEngine`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioEngineStatus {
+    pub running: bool,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub input_sample_rate: u32,
+    pub output_sample_rate: u32,
+    pub rms_level: f32,
+    pub aec_enabled: bool,
+    pub generation: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct EngineStatusMeta {
+    running: bool,
+    input_device: Option<String>,
+    output_device: Option<String>,
+    input_sample_rate: u32,
+    output_sample_rate: u32,
+    last_error: Option<String>,
+}
+
+struct AudioWorkerHandle {
+    stop_tx: mpsc::Sender<()>,
+    join_handle: thread::JoinHandle<()>,
+}
+
+struct AudioInitInfo {
+    input_device: String,
+    output_device: Option<String>,
+    input_sample_rate: u32,
+    output_sample_rate: u32,
+    output_warning: Option<String>,
+}
+
+/// Thread-safe full-duplex pure-Rust audio engine (`cpal 0.18` + `aec3 0.5`).
+///
+/// Owns non-`Send` `cpal::Stream` handles on a dedicated background audio-owner thread so
+/// `AudioDuplexEngine` itself is `Send + Sync` across macOS, Windows, and Linux.
+pub struct AudioDuplexEngine {
+    config: AudioPipelineConfig,
+    state: Arc<AudioDuplexState>,
+    aec: Arc<Mutex<SoftwareAecProcessor>>,
+    rms_bits: Arc<AtomicU32>,
+    mic_seq: Arc<AtomicU32>,
+    meta: Arc<Mutex<EngineStatusMeta>>,
+    worker: Mutex<Option<AudioWorkerHandle>>,
+}
+
+impl AudioDuplexEngine {
+    /// Create a new [`AudioDuplexEngine`] configured with `config` (stopped until [`Self::start`]).
+    pub fn new(config: AudioPipelineConfig) -> Self {
+        Self {
+            config,
+            state: Arc::new(AudioDuplexState::new()),
+            aec: Arc::new(Mutex::new(SoftwareAecProcessor::with_config(config))),
+            rms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            mic_seq: Arc::new(AtomicU32::new(0)),
+            meta: Arc::new(Mutex::new(EngineStatusMeta {
+                running: false,
+                input_device: None,
+                output_device: None,
+                input_sample_rate: config.input_sample_rate_hz,
+                output_sample_rate: config.output_sample_rate_hz,
+                last_error: None,
+            })),
+            worker: Mutex::new(None),
+        }
+    }
+
+    /// Return a handle to the underlying [`AudioDuplexState`].
+    pub fn state(&self) -> Arc<AudioDuplexState> {
+        Arc::clone(&self.state)
+    }
+
+    /// Start full-duplex microphone capture and best-effort speaker playback on a dedicated
+    /// audio-owner thread.
+    ///
+    /// Captured channel-0 audio is resampled to 16 kHz, buffered into exact 10 ms (`160`-sample)
+    /// frames, processed through [`SoftwareAecProcessor::process_capture_16k`], and emitted via
+    /// `on_mic_frame` as [`MediaFrameKind::Pcm16kIn`].
+    pub fn start(
+        &self,
+        on_mic_frame: Arc<dyn Fn(MediaFrame) + Send + Sync>,
+    ) -> Result<AudioEngineStatus, String> {
+        let mut worker_guard = self
+            .worker
+            .lock()
+            .map_err(|_| "audio engine worker lock poisoned".to_string())?;
+        if worker_guard.is_some() {
+            drop(worker_guard);
+            return Ok(self.status());
+        }
+
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<AudioInitInfo, String>>(1);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let state = Arc::clone(&self.state);
+        let aec = Arc::clone(&self.aec);
+        let rms_bits = Arc::clone(&self.rms_bits);
+        let mic_seq = Arc::clone(&self.mic_seq);
+        let meta_for_err = Arc::clone(&self.meta);
+
+        let join_handle = thread::Builder::new()
+            .name("praisonai-audio-duplex".to_string())
+            .spawn(move || {
+                run_audio_duplex_worker(
+                    state,
+                    aec,
+                    rms_bits,
+                    mic_seq,
+                    meta_for_err,
+                    on_mic_frame,
+                    init_tx,
+                    stop_rx,
+                );
+            })
+            .map_err(|err| format!("failed to spawn audio duplex thread: {err}"))?;
+
+        match init_rx.recv() {
+            Ok(Ok(info)) => {
+                if let Ok(mut meta) = self.meta.lock() {
+                    meta.running = true;
+                    meta.input_device = Some(info.input_device);
+                    meta.output_device = info.output_device;
+                    meta.input_sample_rate = info.input_sample_rate;
+                    meta.output_sample_rate = info.output_sample_rate;
+                    meta.last_error = info.output_warning;
+                }
+                *worker_guard = Some(AudioWorkerHandle {
+                    stop_tx,
+                    join_handle,
+                });
+                drop(worker_guard);
+                Ok(self.status())
+            }
+            Ok(Err(reason)) => {
+                let _ = join_handle.join();
+                if let Ok(mut meta) = self.meta.lock() {
+                    meta.running = false;
+                    meta.last_error = Some(reason.clone());
+                }
+                Err(reason)
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                let reason = "audio duplex thread exited unexpectedly during startup".to_string();
+                if let Ok(mut meta) = self.meta.lock() {
+                    meta.running = false;
+                    meta.last_error = Some(reason.clone());
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    /// Stop both input and output audio streams and join the audio-owner thread cleanly.
+    pub fn stop(&self) -> AudioEngineStatus {
+        if let Ok(mut worker_guard) = self.worker.lock() {
+            if let Some(handle) = worker_guard.take() {
+                let _ = handle.stop_tx.send(());
+                drop(handle.stop_tx);
+                let _ = handle.join_handle.join();
+            }
+        }
+        self.rms_bits.store(0.0_f32.to_bits(), Ordering::Release);
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.running = false;
+        }
+        self.status()
+    }
+
+    /// Dynamically enable or disable pure-Rust `aec3` echo cancellation.
+    pub fn set_aec_enabled(&self, enabled: bool) {
+        if let Ok(mut aec) = self.aec.lock() {
+            aec.set_aec_enabled(enabled);
+        }
+    }
+
+    /// Decode and enqueue a [`MediaFrameKind::Pcm24kOut`] playback frame under the current
+    /// generation. Drops stale pre-barge-in frames whose non-zero `frame.seq` trails
+    /// `self.state.current_generation()`. Returns the number of 24 kHz `i16` samples enqueued.
+    pub fn enqueue_playback_media_frame(&self, frame: &MediaFrame) -> Result<usize, String> {
+        let samples = media_frame_to_pcm24k(frame).map_err(|err| err.to_string())?;
+        let count = samples.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let current_gen = self.state.current_generation();
+        if frame.seq > 0 && u64::from(frame.seq) < current_gen {
+            return Ok(0);
+        }
+        self.state.enqueue_playback_24k(current_gen, samples);
+        Ok(count)
+    }
+
+    /// Enqueue raw little-endian 24 kHz mono signed 16-bit PCM bytes into the speaker queue.
+    pub fn enqueue_playback_pcm24k(&self, pcm_le: &[u8]) {
+        if pcm_le.len() < 2 {
+            return;
+        }
+        let mut samples = Vec::with_capacity(pcm_le.len() / 2);
+        for pair in pcm_le.as_chunks::<2>().0 {
+            samples.push(i16::from_le_bytes(*pair));
+        }
+        if !samples.is_empty() {
+            let gen = self.state.current_generation();
+            self.state.enqueue_playback_24k(gen, samples);
+        }
+    }
+
+    /// Flush all queued speaker playback immediately (barge-in) and return the new generation.
+    pub fn flush_barge_in(&self) -> u64 {
+        self.state.flush_barge_in()
+    }
+
+    /// Return the current [`AudioEngineStatus`] snapshot.
+    pub fn status(&self) -> AudioEngineStatus {
+        let meta = self.meta.lock().ok();
+        let aec_enabled = self
+            .aec
+            .lock()
+            .map(|a| a.is_aec_enabled())
+            .unwrap_or(self.config.aec_enabled);
+        let rms_level = f32::from_bits(self.rms_bits.load(Ordering::Acquire));
+        let generation = self.state.current_generation();
+        match meta {
+            Some(m) => AudioEngineStatus {
+                running: m.running,
+                input_device: m.input_device.clone(),
+                output_device: m.output_device.clone(),
+                input_sample_rate: m.input_sample_rate,
+                output_sample_rate: m.output_sample_rate,
+                rms_level,
+                aec_enabled,
+                generation,
+                last_error: m.last_error.clone(),
+            },
+            None => AudioEngineStatus {
+                running: false,
+                input_device: None,
+                output_device: None,
+                input_sample_rate: self.config.input_sample_rate_hz,
+                output_sample_rate: self.config.output_sample_rate_hz,
+                rms_level,
+                aec_enabled,
+                generation,
+                last_error: Some("audio engine status lock poisoned".to_string()),
+            },
+        }
+    }
+}
+
+impl Drop for AudioDuplexEngine {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn now_epoch_secs_and_ms() -> (f64, u64) {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs_f64(), d.as_millis() as u64))
+        .unwrap_or((0.0, 0))
+}
+
+fn device_display_name(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|desc| desc.name().to_string())
+        .unwrap_or_else(|_| device.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_audio_duplex_worker(
+    state: Arc<AudioDuplexState>,
+    aec: Arc<Mutex<SoftwareAecProcessor>>,
+    rms_bits: Arc<AtomicU32>,
+    mic_seq: Arc<AtomicU32>,
+    meta_for_err: Arc<Mutex<EngineStatusMeta>>,
+    on_mic_frame: Arc<dyn Fn(MediaFrame) + Send + Sync>,
+    init_tx: mpsc::SyncSender<Result<AudioInitInfo, String>>,
+    stop_rx: mpsc::Receiver<()>,
+) {
+    let host = cpal::default_host();
+
+    let input_device = match host.default_input_device() {
+        Some(dev) => dev,
+        None => {
+            let _ = init_tx.send(Err("no default audio input device available".to_string()));
+            return;
+        }
+    };
+    let input_device_name = device_display_name(&input_device);
+    let input_supported = match input_device.default_input_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = init_tx.send(Err(format!(
+                "failed to query default input config for '{input_device_name}': {err}"
+            )));
+            return;
+        }
+    };
+    let input_format = input_supported.sample_format();
+    let input_config: cpal::StreamConfig = input_supported.into();
+    let input_sample_rate = input_config.sample_rate;
+    let input_channels = usize::from(input_config.channels).max(1);
+
+    let input_stream = match open_input_stream(
+        &input_device,
+        input_config,
+        input_format,
+        input_channels,
+        input_sample_rate,
+        Arc::clone(&state),
+        Arc::clone(&aec),
+        Arc::clone(&rms_bits),
+        Arc::clone(&mic_seq),
+        Arc::clone(&meta_for_err),
+        on_mic_frame,
+    ) {
+        Ok(stream) => stream,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+
+    if let Err(err) = input_stream.play() {
+        let _ = init_tx.send(Err(format!(
+            "failed to start audio input stream on '{input_device_name}': {err}"
+        )));
+        return;
+    }
+
+    // Best-effort output stream: capture remains usable even if no speaker is attached.
+    let mut output_device_name: Option<String> = None;
+    let mut output_sample_rate: u32 = AUDIO_OUT_SAMPLE_RATE_HZ;
+    let mut output_warning: Option<String> = None;
+    let mut _output_stream: Option<cpal::Stream> = None;
+
+    if let Some(output_device) = host.default_output_device() {
+        let out_name = device_display_name(&output_device);
+        match output_device.default_output_config() {
+            Ok(out_supported) => {
+                let out_format = out_supported.sample_format();
+                let out_config: cpal::StreamConfig = out_supported.into();
+                let out_rate = out_config.sample_rate;
+                let out_channels = usize::from(out_config.channels).max(1);
+                match open_output_stream(
+                    &output_device,
+                    out_config,
+                    out_format,
+                    out_channels,
+                    out_rate,
+                    Arc::clone(&state),
+                    Arc::clone(&aec),
+                    Arc::clone(&meta_for_err),
+                ) {
+                    Ok(stream) => match stream.play() {
+                        Ok(()) => {
+                            output_device_name = Some(out_name);
+                            output_sample_rate = out_rate;
+                            _output_stream = Some(stream);
+                        }
+                        Err(err) => {
+                            output_warning = Some(format!(
+                                "failed to start audio output stream on '{out_name}': {err}"
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        output_warning = Some(err);
+                    }
+                }
+            }
+            Err(err) => {
+                output_warning = Some(format!(
+                    "failed to query default output config for '{out_name}': {err}"
+                ));
+            }
+        }
+    } else {
+        output_warning = Some("no default audio output device available".to_string());
+    }
+
+    let _ = init_tx.send(Ok(AudioInitInfo {
+        input_device: input_device_name,
+        output_device: output_device_name,
+        input_sample_rate,
+        output_sample_rate,
+        output_warning,
+    }));
+
+    // Park cleanly until `AudioDuplexEngine::stop()` signals shutdown, then drop both streams
+    // on this owning thread.
+    let _ = stop_rx.recv();
+    drop(_output_stream);
+    drop(input_stream);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_input_stream(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    channels: usize,
+    in_rate: u32,
+    state: Arc<AudioDuplexState>,
+    aec: Arc<Mutex<SoftwareAecProcessor>>,
+    rms_bits: Arc<AtomicU32>,
+    mic_seq: Arc<AtomicU32>,
+    meta_for_err: Arc<Mutex<EngineStatusMeta>>,
+    on_mic_frame: Arc<dyn Fn(MediaFrame) + Send + Sync>,
+) -> Result<cpal::Stream, String> {
+    match sample_format {
+        cpal::SampleFormat::F32 => build_typed_input_stream::<f32>(
+            device,
+            config,
+            channels,
+            in_rate,
+            state,
+            aec,
+            rms_bits,
+            mic_seq,
+            meta_for_err,
+            on_mic_frame,
+        ),
+        cpal::SampleFormat::I16 => build_typed_input_stream::<i16>(
+            device,
+            config,
+            channels,
+            in_rate,
+            state,
+            aec,
+            rms_bits,
+            mic_seq,
+            meta_for_err,
+            on_mic_frame,
+        ),
+        cpal::SampleFormat::U16 => build_typed_input_stream::<u16>(
+            device,
+            config,
+            channels,
+            in_rate,
+            state,
+            aec,
+            rms_bits,
+            mic_seq,
+            meta_for_err,
+            on_mic_frame,
+        ),
+        cpal::SampleFormat::I32 => build_typed_input_stream::<i32>(
+            device,
+            config,
+            channels,
+            in_rate,
+            state,
+            aec,
+            rms_bits,
+            mic_seq,
+            meta_for_err,
+            on_mic_frame,
+        ),
+        cpal::SampleFormat::F64 => build_typed_input_stream::<f64>(
+            device,
+            config,
+            channels,
+            in_rate,
+            state,
+            aec,
+            rms_bits,
+            mic_seq,
+            meta_for_err,
+            on_mic_frame,
+        ),
+        other => Err(format!("unsupported cpal input sample format: {other:?}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_typed_input_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: usize,
+    in_rate: u32,
+    state: Arc<AudioDuplexState>,
+    aec: Arc<Mutex<SoftwareAecProcessor>>,
+    rms_bits: Arc<AtomicU32>,
+    mic_seq: Arc<AtomicU32>,
+    meta_for_err: Arc<Mutex<EngineStatusMeta>>,
+    on_mic_frame: Arc<dyn Fn(MediaFrame) + Send + Sync>,
+) -> Result<cpal::Stream, String>
+where
+    T: cpal::SizedSample,
+    i16: cpal::FromSample<T>,
+{
+    let mut pending_16k: Vec<i16> = Vec::with_capacity(SAMPLES_PER_10MS_16K * 4);
+
+    let err_fn = move |err: cpal::Error| {
+        if let Ok(mut meta) = meta_for_err.lock() {
+            meta.last_error = Some(format!("audio input stream error: {err}"));
+        }
+    };
+
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _info: &cpal::InputCallbackInfo| {
+                let (ts_secs, now_ms) = now_epoch_secs_and_ms();
+                state.input_watchdog.record_callback(now_ms);
+
+                // Extract channel 0 (macOS discrete-mic safe, avoids dead auxiliary channels).
+                let frame_count = data.len() / channels;
+                if frame_count == 0 {
+                    return;
+                }
+                let mut ch0 = Vec::with_capacity(frame_count);
+                for frame in data.chunks_exact(channels) {
+                    ch0.push(i16::from_sample(frame[0]));
+                }
+
+                let resampled = resample_mono_i16(&ch0, in_rate, AUDIO_IN_SAMPLE_RATE_HZ);
+                pending_16k.extend_from_slice(&resampled);
+
+                let full_chunks = pending_16k.len() / SAMPLES_PER_10MS_16K;
+                if full_chunks == 0 {
+                    return;
+                }
+
+                for chunk_idx in 0..full_chunks {
+                    let start = chunk_idx * SAMPLES_PER_10MS_16K;
+                    let raw_chunk = &pending_16k[start..start + SAMPLES_PER_10MS_16K];
+                    let processed = match aec.lock() {
+                        Ok(mut proc) => proc.process_capture_16k(raw_chunk),
+                        Err(_) => raw_chunk.to_vec(),
+                    };
+                    let rms = compute_rms_i16(&processed);
+                    rms_bits.store(rms.to_bits(), Ordering::Release);
+                    let seq = mic_seq.fetch_add(1, Ordering::Relaxed);
+                    let frame = pcm16k_to_media_frame(&processed, ts_secs, seq);
+                    on_mic_frame(frame);
+                }
+
+                let consumed = full_chunks * SAMPLES_PER_10MS_16K;
+                pending_16k.drain(..consumed);
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|err| format!("failed to build audio input stream: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_output_stream(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    sample_format: cpal::SampleFormat,
+    channels: usize,
+    out_rate: u32,
+    state: Arc<AudioDuplexState>,
+    aec: Arc<Mutex<SoftwareAecProcessor>>,
+    meta_for_err: Arc<Mutex<EngineStatusMeta>>,
+) -> Result<cpal::Stream, String> {
+    match sample_format {
+        cpal::SampleFormat::F32 => build_typed_output_stream::<f32>(
+            device,
+            config,
+            channels,
+            out_rate,
+            state,
+            aec,
+            meta_for_err,
+        ),
+        cpal::SampleFormat::I16 => build_typed_output_stream::<i16>(
+            device,
+            config,
+            channels,
+            out_rate,
+            state,
+            aec,
+            meta_for_err,
+        ),
+        cpal::SampleFormat::U16 => build_typed_output_stream::<u16>(
+            device,
+            config,
+            channels,
+            out_rate,
+            state,
+            aec,
+            meta_for_err,
+        ),
+        cpal::SampleFormat::I32 => build_typed_output_stream::<i32>(
+            device,
+            config,
+            channels,
+            out_rate,
+            state,
+            aec,
+            meta_for_err,
+        ),
+        cpal::SampleFormat::F64 => build_typed_output_stream::<f64>(
+            device,
+            config,
+            channels,
+            out_rate,
+            state,
+            aec,
+            meta_for_err,
+        ),
+        other => Err(format!("unsupported cpal output sample format: {other:?}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_typed_output_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: usize,
+    out_rate: u32,
+    state: Arc<AudioDuplexState>,
+    aec: Arc<Mutex<SoftwareAecProcessor>>,
+    meta_for_err: Arc<Mutex<EngineStatusMeta>>,
+) -> Result<cpal::Stream, String>
+where
+    T: cpal::SizedSample + cpal::FromSample<i16>,
+{
+    let mut local_out: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_10MS_24K * 8);
+    let mut last_gen: u64 = state.current_generation();
+
+    let err_fn = move |err: cpal::Error| {
+        if let Ok(mut meta) = meta_for_err.lock() {
+            meta.last_error = Some(format!("audio output stream error: {err}"));
+        }
+    };
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+                let (_, now_ms) = now_epoch_secs_and_ms();
+                state.output_watchdog.record_callback(now_ms);
+
+                // Instant barge-in cutoff: clear any residual locally buffered samples whenever
+                // playback_generation advances.
+                let cur_gen = state.current_generation();
+                if cur_gen != last_gen {
+                    local_out.clear();
+                    last_gen = cur_gen;
+                }
+
+                let frames_needed = data.len() / channels;
+                while local_out.len() < frames_needed {
+                    let Some(pcm24k) = state.pop_playback_24k() else {
+                        break;
+                    };
+                    if let Ok(mut proc) = aec.lock() {
+                        proc.feed_render_24k(&pcm24k);
+                    }
+                    let resampled = resample_mono_i16(&pcm24k, AUDIO_OUT_SAMPLE_RATE_HZ, out_rate);
+                    local_out.extend(resampled);
+                }
+
+                for frame in data.chunks_exact_mut(channels) {
+                    let sample_out = match local_out.pop_front() {
+                        Some(s) => T::from_sample(s),
+                        None => T::EQUILIBRIUM,
+                    };
+                    frame.fill(sample_out);
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|err| format!("failed to build audio output stream: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,5 +1962,150 @@ mod tests {
                 assert!(!err.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn resample_mono_i16_handles_48k_44100_16k_and_24k_48k() {
+        assert!(resample_mono_i16(&[], 48_000, 16_000).is_empty());
+        assert!(resample_mono_i16(&[100, 200], 0, 16_000).is_empty());
+        assert!(resample_mono_i16(&[100, 200], 48_000, 0).is_empty());
+
+        // Identity pass-through.
+        let same = vec![10, -20, 30, -40];
+        assert_eq!(resample_mono_i16(&same, 16_000, 16_000), same);
+
+        // 48 kHz -> 16 kHz (3:1 exact: 480 samples / 10 ms -> 160 samples / 10 ms).
+        let in_48k = vec![12_000_i16; 480];
+        let out_16k = resample_mono_i16(&in_48k, 48_000, 16_000);
+        assert_eq!(out_16k.len(), 160);
+        assert!(out_16k.iter().all(|&s| s == 12_000));
+
+        // 44.1 kHz -> 16 kHz (441 samples / 10 ms -> 160 samples / 10 ms).
+        let in_441: Vec<i16> = (0..441)
+            .map(|n| {
+                let t = n as f64 / 44_100.0;
+                (10_000.0 * (2.0 * PI * 500.0 * t).sin()).round() as i16
+            })
+            .collect();
+        let out_from_441 = resample_mono_i16(&in_441, 44_100, 16_000);
+        assert_eq!(out_from_441.len(), 160);
+        assert!(compute_rms_i16(&out_from_441) > 0.15);
+
+        // 24 kHz -> 48 kHz (1:2 upsample: 240 samples / 10 ms -> 480 samples / 10 ms).
+        let in_24k: Vec<i16> = (0..240).map(|i| (i as i16) * 50).collect();
+        let out_48k = resample_mono_i16(&in_24k, 24_000, 48_000);
+        assert_eq!(out_48k.len(), 480);
+        assert_eq!(out_48k[0], 0);
+        assert_eq!(out_48k[1], 25);
+        assert_eq!(out_48k[2], 50);
+
+        // 24 kHz -> 44.1 kHz (240 samples -> 441 samples).
+        let out_441 = resample_mono_i16(&vec![-5_000_i16; 240], 24_000, 44_100);
+        assert_eq!(out_441.len(), 441);
+        assert!(out_441.iter().all(|&s| s == -5_000));
+    }
+
+    #[test]
+    fn compute_rms_i16_is_normalized_between_zero_and_one() {
+        assert_eq!(compute_rms_i16(&[]), 0.0);
+        assert_eq!(compute_rms_i16(&[0; 160]), 0.0);
+
+        let full_neg = compute_rms_i16(&[i16::MIN; 160]);
+        assert!((full_neg - 1.0).abs() < 1e-5);
+
+        let half_dc = compute_rms_i16(&[16_384; 160]);
+        assert!((half_dc - 0.5).abs() < 1e-4);
+
+        // Full-scale sine has RMS = 1 / sqrt(2) ≈ 0.7071.
+        let sine: Vec<i16> = (0..1600)
+            .map(|n| (32_767.0 * (2.0 * PI * 400.0 * n as f64 / 16_000.0).sin()).round() as i16)
+            .collect();
+        let sine_rms = compute_rms_i16(&sine);
+        assert!((sine_rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+    }
+
+    #[test]
+    fn audio_duplex_engine_is_send_sync_and_handles_enqueue_and_barge_in_without_hardware() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AudioDuplexEngine>();
+
+        let engine = AudioDuplexEngine::new(AudioPipelineConfig {
+            input_sample_rate_hz: AUDIO_IN_SAMPLE_RATE_HZ,
+            output_sample_rate_hz: AUDIO_OUT_SAMPLE_RATE_HZ,
+            aec_enabled: true,
+        });
+        let initial = engine.status();
+        assert!(!initial.running);
+        assert!(initial.aec_enabled);
+        assert_eq!(initial.generation, 0);
+        assert_eq!(initial.rms_level, 0.0);
+
+        // Enqueue via MediaFrame (Pcm24kOut).
+        let pcm_frame = pcm24k_to_media_frame(&[1_000_i16; SAMPLES_PER_10MS_24K], 1.0, 1);
+        let enqueued = engine
+            .enqueue_playback_media_frame(&pcm_frame)
+            .expect("enqueue valid Pcm24kOut frame");
+        assert_eq!(enqueued, SAMPLES_PER_10MS_24K);
+        assert_eq!(engine.state().queued_playback_frames(), 1);
+
+        // Reject wrong MediaFrameKind cleanly.
+        let wrong_frame = pcm16k_to_media_frame(&[100_i16; 10], 1.0, 2);
+        assert!(engine.enqueue_playback_media_frame(&wrong_frame).is_err());
+
+        // Enqueue raw LE PCM bytes.
+        let mut raw_bytes = Vec::with_capacity(16);
+        for s in [100_i16, -100, 200, -200] {
+            raw_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        engine.enqueue_playback_pcm24k(&raw_bytes);
+        assert_eq!(engine.state().queued_playback_frames(), 2);
+
+        // Barge-in flush clears all queued frames and increments generation.
+        let next_gen = engine.flush_barge_in();
+        assert_eq!(next_gen, 1);
+        assert_eq!(engine.state().queued_playback_frames(), 0);
+        assert_eq!(engine.status().generation, 1);
+
+        // Advance to generation 2 and verify stale `frame.seq < current_generation` is dropped,
+        // while matching generation and untagged `seq == 0` frames are accepted.
+        let gen2 = engine.flush_barge_in();
+        assert_eq!(gen2, 2);
+        let stale_frame = pcm24k_to_media_frame(&[2_000_i16; SAMPLES_PER_10MS_24K], 1.1, 1);
+        assert_eq!(
+            engine
+                .enqueue_playback_media_frame(&stale_frame)
+                .expect("stale frame returns Ok(0)"),
+            0
+        );
+        assert_eq!(engine.state().queued_playback_frames(), 0);
+
+        let fresh_frame = pcm24k_to_media_frame(&[3_000_i16; SAMPLES_PER_10MS_24K], 1.2, 2);
+        assert_eq!(
+            engine
+                .enqueue_playback_media_frame(&fresh_frame)
+                .expect("current-generation frame accepted"),
+            SAMPLES_PER_10MS_24K
+        );
+        assert_eq!(engine.state().queued_playback_frames(), 1);
+
+        let untagged_frame = pcm24k_to_media_frame(&[4_000_i16; SAMPLES_PER_10MS_24K], 1.3, 0);
+        assert_eq!(
+            engine
+                .enqueue_playback_media_frame(&untagged_frame)
+                .expect("untagged seq=0 frame accepted"),
+            SAMPLES_PER_10MS_24K
+        );
+        assert_eq!(engine.state().queued_playback_frames(), 2);
+
+        // Toggle AEC dynamically via set_aec_enabled.
+        engine.set_aec_enabled(false);
+        assert!(!engine.status().aec_enabled);
+        engine.set_aec_enabled(true);
+        assert!(engine.status().aec_enabled);
+
+        // Idempotent stop when never started.
+        let stopped = engine.stop();
+        assert!(!stopped.running);
+        assert_eq!(stopped.rms_level, 0.0);
     }
 }

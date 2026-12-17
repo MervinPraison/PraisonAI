@@ -869,14 +869,264 @@
   padding: 0.65rem 0.25rem;
 }
 
+/* Mode clarity banner */
+.cp-mode-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--soft);
+  padding-block: 0.42rem;
+  padding-inline: 0.65rem;
+  border-radius: 0.42rem;
+  border: 1px solid var(--rule);
+  background: var(--code);
+}
+
+.cp-mode-hint[data-mode="drive"] {
+  border-color: var(--cp-warn);
+  background: var(--cp-warn-bg);
+  color: var(--ink);
+}
+
+.cp-mode-hint[data-mode="review"] {
+  border-color: var(--cp-info);
+  background: var(--cp-info-bg);
+}
+
+/* Live Task / Goal runner bar */
+.cp-task-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.cp-task-input {
+  flex: 1 1 16rem;
+  min-width: 10rem;
+}
+
+/* Live Voice / Microphone controls */
+.cp-voice-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-block: 0.55rem;
+  padding-inline: 0.65rem;
+  border-radius: 0.48rem;
+  border: 1px solid var(--rule);
+  background: var(--ground);
+}
+
+.cp-voice-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.cp-voice-select {
+  width: auto;
+  min-width: 10.5rem;
+  flex: 0 1 12.5rem;
+}
+
+.cp-btn.is-active {
+  border-color: var(--cp-ok);
+  background: var(--cp-ok-bg);
+  color: var(--cp-ok);
+}
+
+.cp-voice-meter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 0.16rem;
+  height: 1.15rem;
+  padding-inline: 0.35rem;
+  padding-block: 0.15rem;
+  border-radius: 0.35rem;
+  border: 1px solid var(--rule);
+  background: var(--panel);
+}
+
+.cp-meter-bar {
+  width: 0.22rem;
+  border-radius: 0.1rem;
+  background: var(--rule-strong);
+  opacity: 0.4;
+  transition: background-color 0.08s ease, opacity 0.08s ease;
+}
+
+.cp-meter-bar-1 { height: 0.24rem; }
+.cp-meter-bar-2 { height: 0.32rem; }
+.cp-meter-bar-3 { height: 0.42rem; }
+.cp-meter-bar-4 { height: 0.52rem; }
+.cp-meter-bar-5 { height: 0.62rem; }
+.cp-meter-bar-6 { height: 0.72rem; }
+.cp-meter-bar-7 { height: 0.82rem; }
+.cp-meter-bar-8 { height: 0.92rem; }
+
+.cp-voice-meter.level-1 .cp-meter-bar-1,
+.cp-voice-meter.level-2 .cp-meter-bar-1,
+.cp-voice-meter.level-2 .cp-meter-bar-2,
+.cp-voice-meter.level-3 .cp-meter-bar-1,
+.cp-voice-meter.level-3 .cp-meter-bar-2,
+.cp-voice-meter.level-3 .cp-meter-bar-3,
+.cp-voice-meter.level-4 .cp-meter-bar-1,
+.cp-voice-meter.level-4 .cp-meter-bar-2,
+.cp-voice-meter.level-4 .cp-meter-bar-3,
+.cp-voice-meter.level-4 .cp-meter-bar-4,
+.cp-voice-meter.level-5 .cp-meter-bar-1,
+.cp-voice-meter.level-5 .cp-meter-bar-2,
+.cp-voice-meter.level-5 .cp-meter-bar-3,
+.cp-voice-meter.level-5 .cp-meter-bar-4,
+.cp-voice-meter.level-5 .cp-meter-bar-5,
+.cp-voice-meter.level-6 .cp-meter-bar-1,
+.cp-voice-meter.level-6 .cp-meter-bar-2,
+.cp-voice-meter.level-6 .cp-meter-bar-3,
+.cp-voice-meter.level-6 .cp-meter-bar-4,
+.cp-voice-meter.level-6 .cp-meter-bar-5,
+.cp-voice-meter.level-6 .cp-meter-bar-6,
+.cp-voice-meter.level-7 .cp-meter-bar-1,
+.cp-voice-meter.level-7 .cp-meter-bar-2,
+.cp-voice-meter.level-7 .cp-meter-bar-3,
+.cp-voice-meter.level-7 .cp-meter-bar-4,
+.cp-voice-meter.level-7 .cp-meter-bar-5,
+.cp-voice-meter.level-7 .cp-meter-bar-6,
+.cp-voice-meter.level-7 .cp-meter-bar-7,
+.cp-voice-meter.level-8 .cp-meter-bar-1,
+.cp-voice-meter.level-8 .cp-meter-bar-2,
+.cp-voice-meter.level-8 .cp-meter-bar-3,
+.cp-voice-meter.level-8 .cp-meter-bar-4,
+.cp-voice-meter.level-8 .cp-meter-bar-5,
+.cp-voice-meter.level-8 .cp-meter-bar-6,
+.cp-voice-meter.level-8 .cp-meter-bar-7,
+.cp-voice-meter.level-8 .cp-meter-bar-8 {
+  background: var(--cp-ok);
+  opacity: 1;
+}
+
+.cp-voice-meter.level-7 .cp-meter-bar-7,
+.cp-voice-meter.level-8 .cp-meter-bar-7,
+.cp-voice-meter.level-8 .cp-meter-bar-8 {
+  background: var(--cp-warn);
+}
+
+.cp-voice-transcript {
+  font-size: 0.76rem;
+  color: var(--ink);
+  padding-block: 0.32rem;
+  padding-inline: 0.55rem;
+  border-radius: 0.38rem;
+  background: var(--code);
+  border: 1px solid var(--rule);
+  line-height: 1.4;
+}
+
+.cp-voice-transcript.is-error {
+  color: var(--bad);
+  border-color: var(--bad);
+  background: var(--cp-err-bg);
+}
+
+/* Compact scrollable live feed */
+.cp-live-feed-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  border: 1px solid var(--rule);
+  border-radius: 0.48rem;
+  padding: 0.55rem 0.65rem;
+  background: var(--ground);
+}
+
+.cp-live-feed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.cp-live-feed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  max-height: 11rem;
+  overflow-y: auto;
+}
+
+.cp-feed-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding-block: 0.32rem;
+  padding-inline: 0.48rem;
+  border-radius: 0.38rem;
+  border: 1px solid var(--rule);
+  background: var(--panel);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.cp-feed-item.is-error {
+  border-color: var(--bad);
+  background: var(--cp-err-bg);
+}
+
+.cp-feed-item.is-done {
+  border-color: var(--cp-ok);
+  background: var(--cp-ok-bg);
+}
+
+.cp-feed-icon {
+  flex: 0 0 auto;
+  color: var(--soft);
+  font-weight: 700;
+}
+
+.cp-feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.cp-feed-label {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.cp-feed-detail {
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+
+.cp-feed-status {
+  flex: 0 0 auto;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--soft);
+  padding-block: 0.08rem;
+  padding-inline: 0.38rem;
+  border-radius: 999rem;
+  border: 1px solid var(--rule-strong);
+  background: var(--ground);
+}
+
 .no-motion .cp-switch-track,
-.no-motion .cp-switch-thumb {
+.no-motion .cp-switch-thumb,
+.no-motion .cp-meter-bar {
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .cp-switch-track,
-  .cp-switch-thumb {
+  .cp-switch-thumb,
+  .cp-meter-bar {
     transition: none;
   }
 }
@@ -889,7 +1139,12 @@
   .cp-code-pre,
   .cp-target-option,
   .cp-run-item,
-  .cp-step-btn {
+  .cp-step-btn,
+  .cp-mode-hint,
+  .cp-voice-bar,
+  .cp-voice-meter,
+  .cp-live-feed-wrap,
+  .cp-feed-item {
     border: 1px solid CanvasText;
   }
 }
