@@ -19,9 +19,11 @@ import asyncio
 import logging
 import sqlite3
 import time
+from contextlib import AsyncExitStack
 from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
 logger = logging.getLogger(__name__)
+_MAX_RECOVERING = 4  # also bounds delivery-only hooks and gateways without an agent gate
 
 # ``dispatch(hook, latest_payload, count)`` runs the coalesced turn.
 Dispatch = Callable[[Any, Dict[str, Any], int], Awaitable[Any]]
@@ -39,6 +41,18 @@ def _policy(gateway, hook) -> str:
     if not hook.agent and hook.action == "agent" and not hook.deliver_only:
         policy["default_agent"] = next(iter(gateway._agents), None)
     return compute_idempotency_key(None, policy)
+
+
+async def _delivery_ready(gateway, deliver_to: str) -> bool:
+    """Check local channel readiness only; never probe a provider or retry a send."""
+    channel, _, target = deliver_to.partition(":")
+    bot = gateway._resolve_channel_bot(channel.strip())
+    if bot is None or getattr(bot, "is_running", True) is False:
+        return False
+    if getattr(bot, "platform", None) == "discord":
+        # DiscordBot.get_channel reads the same cache as send_message.
+        return await bot.get_channel(target.partition(":")[0].strip()) is not None
+    return True
 
 
 class _Group:
@@ -69,6 +83,7 @@ class HookCoalescer:
         # Every timer/dispatch task, including groups already removed from
         # ``_groups`` whose run is in progress, so shutdown can cancel them.
         self._tasks: Set[asyncio.Task] = set()
+        self._recovering: set[asyncio.Task] = set()
         self._worker: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._closing = False
@@ -116,22 +131,8 @@ class HookCoalescer:
                 getattr(group.hook, "path", "?"), e,
             )
 
-    @staticmethod
-    async def _store(gateway):
-        from ..bots._idempotency import SqliteIdempotencyStore
-
-        store = gateway._hook_idem
-        if store is None:
-            store = await asyncio.to_thread(gateway._get_hook_idem_store)
-        if not isinstance(store, SqliteIdempotencyStore):
-            # Ordinary hooks can fall back to memory. A durable 202 cannot.
-            if gateway._hook_idem is store and gateway._sqlite_hooks():
-                gateway._hook_idem = None
-            raise sqlite3.OperationalError("SQLite hook store unavailable")
-        return store
-
     async def submit_durable(
-        self, gateway, key: str, group: str, hook, payload: dict,
+        self, gateway, store, key: str, group: str, hook, payload: dict,
     ) -> tuple[str, int | None, bool] | None:
         from praisonaiagents.gateway.hooks import compute_idempotency_key
 
@@ -140,15 +141,11 @@ class HookCoalescer:
         policy = _policy(gateway, hook)
         group = compute_idempotency_key(None, {"group": group})
         session, message = gateway._prepare_hook(hook, payload)
-        try:
-            store = await self._store(gateway)
-            receipt = await asyncio.to_thread(
-                store.accept_hook, key, group, hook, policy, session, message, self._max_groups,
-            )
-        except (sqlite3.Error, OSError):
-            logger.error("Could not persist coalesced hook admission")
-            return None
-        self.start_recovery(gateway)
+        receipt = await asyncio.to_thread(
+            store.accept_hook, key, group, hook, policy, session, message, self._max_groups,
+        )
+        if not self._closing:
+            self.start_recovery(gateway)
         return receipt
 
     def start_recovery(self, gateway) -> None:
@@ -157,54 +154,92 @@ class HookCoalescer:
             self._worker = asyncio.create_task(self._recover(gateway))
         self._wake.set()
 
+    def _finished(self, task: asyncio.Task) -> None:
+        self._recovering.discard(task)
+        self._wake.set()
+
     async def _recover(self, gateway) -> None:
+        from ..bots._idempotency import SqliteIdempotencyStore
+
         while not self._closing and gateway._sqlite_hooks():
             self._wake.clear()
+            if len(self._recovering) >= _MAX_RECOVERING:
+                await self._wake.wait()
+                continue
             try:
-                store = await self._store(gateway)
+                store = await gateway._sqlite_hook_store()
+                if not isinstance(store, SqliteIdempotencyStore):
+                    raise sqlite3.OperationalError("SQLite hook store unavailable")
                 item = await asyncio.to_thread(store.claim_due_hook)
                 if item is None:
                     if self._wake.is_set():  # a submission raced the final scan
                         continue
                     return
                 if isinstance(item, sqlite3.Row):
+                    if self._closing or gateway._hook_idem is not store:
+                        await asyncio.to_thread(store.finish_hook, item, "accepted")
+                        continue  # a reload may already have woken this worker
                     task = asyncio.create_task(self._execute(gateway, store, item))
-                    self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
+                    self._recovering.add(task)
+                    task.add_done_callback(self._finished)
                     continue
                 delay = item
             except (sqlite3.Error, OSError):
                 logger.error("Could not recover coalesced hooks; retrying")
                 delay = 30.0
+            timer = asyncio.get_running_loop().call_later(delay, self._wake.set)
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=delay)
-            except asyncio.TimeoutError:  # noqa: UP041 - distinct on Python 3.10
-                continue
+                await self._wake.wait()
+            finally:
+                timer.cancel()
 
     async def _execute(self, gateway, store, work: sqlite3.Row) -> None:
-        state = "uncertain"
+        from ..bots._admission import AdmissionRejected
+
+        state, delay = "accepted", 0.0
         try:
             hook = gateway.get_hook(work["path"])
-            if (
-                not gateway._sqlite_hooks() or not hook or not hook.enabled
-                or _policy(gateway, hook) != work["policy"]
-            ):
+            if not hook or not hook.enabled or _policy(gateway, hook) != work["policy"]:
                 state = "failed"
                 return
-            result = await gateway._run_prepared_hook(
-                hook, work["session"], work["message"], work["count"], durable=True,
-            )
-            if result.get("ok"):
-                state = "completed"
-            elif result.get("delivered") is not False:
-                state = "failed"
-        except Exception as exc:  # noqa: BLE001 - lost response, no automatic replay
+            async with AsyncExitStack() as stack:
+                gate = getattr(gateway, "_admission_gate", None)
+                if hook.action == "agent" and not hook.deliver_only and gate and gate.enabled:
+                    try:
+                        await stack.enter_async_context(gate.admit(session_id=work["session"]))
+                    except AdmissionRejected as exc:
+                        delay = exc.retry_after or 1.0
+                        return
+                if hook.deliver_to and not await _delivery_ready(gateway, hook.deliver_to):
+                    delay = 1.0
+                    return
+                if self._closing or gateway._hook_idem is not store:
+                    return
+                if not await asyncio.to_thread(store.begin_hook, work):
+                    return  # a different worker owns the claim now
+                # Admission and SQLite may both have suspended through a reload.
+                if self._closing or gateway._hook_idem is not store:
+                    return
+                hook = gateway.get_hook(work["path"])
+                if not hook or not hook.enabled or _policy(gateway, hook) != work["policy"]:
+                    state = "failed"
+                    return
+                state = "uncertain"
+                result = await gateway._run_prepared_hook(
+                    hook, work["session"], work["message"], work["count"], policy=work["policy"],
+                )
+                if result.get("ok"):
+                    state = "completed"
+                elif result.get("delivered") is not False:
+                    state = "failed"
+        except Exception as exc:  # noqa: BLE001 - never replay an attempted effect
+            delay = 30.0
             logger.warning("Coalesced hook execution interrupted: %s", type(exc).__name__)
         finally:
-            if state != "completed":
+            if state in ("failed", "uncertain"):
                 logger.warning("Coalesced hook batch %s: %s", work["batch"], state)
             try:
-                await asyncio.to_thread(store.finish_hook, work["batch"], state)
+                await asyncio.to_thread(store.finish_hook, work, state, delay)
             except (sqlite3.Error, OSError):
                 logger.error("Coalesced hook receipt unavailable; outcome uncertain")
 
@@ -217,7 +252,7 @@ class HookCoalescer:
             self._worker = None
         pending = len(self._groups)
         self._groups.clear()
-        tasks = list(self._tasks)
+        tasks = list(self._tasks | self._recovering)
         if tasks:
             logger.warning(
                 "Cancelling %d coalesced hook task(s) on shutdown "

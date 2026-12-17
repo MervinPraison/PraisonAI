@@ -16,6 +16,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1379,6 +1380,7 @@ class WebSocketGateway:
         
         # Set bind_host for bind-aware authentication
         self.config.bind_host = self.config.host
+        self._temporary_auth_generation = None
         
         if hasattr(self.config, 'auth_token') and not self.config.auth_token:
             # Prefer a user-configured token (persisted by `praisonai onboard`
@@ -1396,6 +1398,7 @@ class WebSocketGateway:
 
                 if is_loopback(self.config.bind_host):
                     self.config.auth_token = secrets.token_hex(16)
+                    self._temporary_auth_generation = self._auth_generation()
                     fingerprint = get_auth_token_fingerprint(self.config.auth_token)
                     logger.warning(
                         f"No auth_token provided for Gateway server. Generated temporary token: {fingerprint}. "
@@ -1425,6 +1428,7 @@ class WebSocketGateway:
         
         self._is_running = False
         self._draining = False
+        self._managed_shutdown = False
         self._started_at: Optional[float] = None
         self._server = None
         # Issue #3410: opt-in event-loop liveness watchdog. Armed around the
@@ -1616,18 +1620,20 @@ class WebSocketGateway:
         self._hooks: Dict[str, Any] = {}  # path -> HookConfig
         # Inbound webhook/trigger dedup store (#4208). Built lazily via
         # ``_hook_idem`` from the ``hooks.idempotency.store_backend`` config
-        # knob: ``"memory"`` (default, per-process) or ``"sqlite"`` (durable,
+        # knob: ``"memory"`` (per-process) or ``"sqlite"`` (default, durable,
         # survives a restart within a provider's retry window). The store
         # implements the core ``IdempotencyStoreProtocol`` reserve/record/release
         # contract; the durable backend makes the atomic "already seen or in
         # flight" claim a crash-safe ``UNIQUE`` insert.
         self._hook_idem: Any = None
+        self._hook_idem_generation = object()
+        self._hook_fallback = None
         # Lazily-built burst coalescer for hooks with ``coalesce`` (#5867).
         self._hook_coalescer: Any = None
         self._hook_idempotency_max = 10_000
         self._hook_idempotency_ttl = 86_400.0  # 24h
         # Backend selected by ``hooks.idempotency.store_backend`` in the parsed
-        # YAML (``"memory"`` default, ``"sqlite"`` for restart durability). It is
+        # YAML (``"sqlite"`` by default for restart durability). It is
         # captured in ``_apply_hooks_from_config`` — the only path that sees the
         # raw ``hooks`` dict — because ``GatewayConfig`` carries no idempotency
         # field. ``None`` until a config with a ``hooks:`` block is applied.
@@ -2852,6 +2858,9 @@ class WebSocketGateway:
             verify = getattr(hook, "verify_signature", None)
             signed = callable(verify) and bool(getattr(hook, "secret", None))
             signature_only = signed and getattr(hook, "signature_only", False) is True
+            generation = None
+            if hook.coalesce and not hook.auth and not signature_only:
+                generation = self._auth_generation()
             if not signature_only or getattr(hook, "auth", None):
                 auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
@@ -2909,28 +2918,58 @@ class WebSocketGateway:
             ):
                 return JSONResponse({"ok": True, "skipped": "event"})
 
-            idem = hook.resolve_idempotency_key(payload)
-            group = hook.resolve_coalesce_key(payload)
-            receipt = None
-            if group is not None and self._sqlite_hooks():
-                # A separate reservation could outlive a crash before the
-                # pending group was committed. SQLite admits both or neither.
-                receipt = await self._get_hook_coalescer().submit_durable(
-                    self, idem, group, hook, payload,
+            from ..bots._idempotency import SqliteIdempotencyStore
+
+            def unavailable(error="coalesced hook storage unavailable or full"):
+                return JSONResponse(
+                    {"ok": False, "error": error}, status_code=503, headers={"Retry-After": "30"},
                 )
-                if receipt is None:
-                    return JSONResponse(
-                        {"ok": False, "error": "coalesced hook storage unavailable or full"},
-                        status_code=503, headers={"Retry-After": "30"},
+
+            duplicate = {"ok": True, "deduplicated": True}
+            try:
+                idem = hook.resolve_idempotency_key(payload)
+                group = hook.resolve_coalesce_key(payload)
+                durable = self._sqlite_hooks()
+                if (group is not None and durable and generation is not None
+                        and self._temporary_auth_generation == generation):
+                    return unavailable("Set GATEWAY_AUTH_TOKEN or hook auth for durable coalescing")
+
+                store = await self._sqlite_hook_store() if durable else self._get_hook_idem_store()
+                if self._hook_fallback_hit(idem):
+                    return JSONResponse(duplicate)
+
+                receipt = None
+                if durable and group is not None:
+                    # SQLite admits both the event and the pending group or neither.
+                    if not isinstance(store, SqliteIdempotencyStore):
+                        return unavailable()
+                    if self.get_hook(path) is not hook or (
+                        generation is not None and generation != self._auth_generation()
+                    ):
+                        return unavailable("Hook configuration changed; retry")
+                    receipt = await self._get_hook_coalescer().submit_durable(
+                        self, store, idem, group, hook, payload,
                     )
-            elif not self._hook_reserve(idem):
-                # A retry with the same ID can omit a grouping field. Don't
-                # report terminal success while the original batch is pending.
-                lookup = getattr(self._hook_idem, "coalesced_receipt", None)
-                if lookup:
-                    receipt = await asyncio.to_thread(lookup, idem)
-                if receipt is None:
-                    return JSONResponse({"ok": True, "deduplicated": True})
+                    if receipt is None:
+                        return unavailable()
+                    if receipt[0] == "immediate":
+                        return JSONResponse(duplicate)
+                elif isinstance(store, SqliteIdempotencyStore):
+                    # Retries can omit the grouping field. Read any prior
+                    # receipt atomically with the reservation decision.
+                    reserved, receipt = await asyncio.to_thread(store.reserve_hook, idem)
+                    if not reserved and receipt is None:
+                        return JSONResponse(duplicate)
+                elif durable and hook.coalesce and await asyncio.to_thread(self._has_hook_history):
+                    # An unreadable earlier batch must not run as an immediate retry.
+                    return unavailable()
+                elif not store.reserve(idem):
+                    return JSONResponse(duplicate)
+            except UnicodeEncodeError:
+                return JSONResponse({"error": "hook text must be valid UTF-8"}, status_code=400)
+            except (sqlite3.Error, OSError):
+                logger.error("Could not persist hook admission")
+                return unavailable()
 
             if receipt is not None:
                 state, count, duplicate = receipt
@@ -2946,12 +2985,12 @@ class WebSocketGateway:
             if group is not None:
                 pending = self._get_hook_coalescer().submit(group, hook, payload)
                 if pending is None:
-                    self._hook_release(idem)
+                    store.release(idem)
                     return JSONResponse(
                         {"ok": False, "error": "too many pending coalesced groups"},
                         status_code=503, headers={"Retry-After": "30"},
                     )
-                self._hook_record(idem)
+                store.record(idem)
                 return JSONResponse(
                     {"ok": True, "coalesced": True, "pending": pending},
                     status_code=202,
@@ -2960,17 +2999,19 @@ class WebSocketGateway:
             try:
                 result = await self._run_hook(hook, payload)
             except Exception as e:  # noqa: BLE001
-                self._hook_release(idem)
+                store.release(idem)
                 logger.error("Hook '%s' execution error: %s", path, e)
                 return JSONResponse(
                     {"ok": False, "error": str(e)}, status_code=500,
                 )
 
             ok = result.get("ok", False)
-            if ok:
-                self._hook_record(idem)
+            if isinstance(store, SqliteIdempotencyStore) and ok:
+                await asyncio.to_thread(store.record, idem, immediate=True)
+            elif ok:
+                store.record(idem)
             else:
-                self._hook_release(idem)
+                store.release(idem)
             status = 200 if ok else 500
             return JSONResponse(result, status_code=status)
 
@@ -3211,7 +3252,17 @@ class WebSocketGateway:
         finally:
             self._disarm_watchdog()
             if self._hook_coalescer is not None:
-                await self._hook_coalescer.aclose()
+                # SIGTERM can unwind serve() without ever calling stop().
+                own_deadline = self._watchdog is not None and not self._watchdog.deadline_armed
+                if own_deadline:
+                    self._arm_shutdown_deadline(
+                        (self._lifecycle_drain_timeout or 0) + self._resolve_shutdown_grace(None)
+                    )
+                try:
+                    await self._hook_coalescer.aclose()
+                finally:
+                    if own_deadline and not self._managed_shutdown:
+                        self._cancel_shutdown_deadline()
             await self._cancel_liveness_task()
             await self._cancel_sd_notify_task()
             # #6140: SIGINT/SIGTERM unwinds here without ``stop()``; idempotent.
@@ -4967,8 +5018,11 @@ class WebSocketGateway:
                         fingerprint = hashlib.sha256(
                             str(content).encode("utf-8", "replace")
                         ).hexdigest()
+                        # Enqueue can suspend while HTTP intake recovers SQLite.
+                        # Resolve this claim on the store that granted it.
+                        request_store = self._get_hook_idem_store()
                         try:
-                            fresh = self._get_hook_idem_store().reserve(rid_key)
+                            fresh = not self._hook_fallback_hit(rid_key) and request_store.reserve(rid_key)
                         except Exception:  # pragma: no cover - defensive
                             fresh = True
                         if not fresh:
@@ -5014,7 +5068,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                self._get_hook_idem_store().release(rid_key)
+                                request_store.release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         await self._send_to_client(client_id, payload)
@@ -5039,7 +5093,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                self._get_hook_idem_store().release(rid_key)
+                                request_store.release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         await self._send_to_client(client_id, {
@@ -5061,7 +5115,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                self._get_hook_idem_store().release(rid_key)
+                                request_store.release(rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         raise
@@ -5070,7 +5124,7 @@ class WebSocketGateway:
                     # resend of the same request_id dedups instead of re-running.
                     if request_id is not None:
                         try:
-                            self._get_hook_idem_store().record(rid_key)
+                            request_store.record(rid_key)
                         except Exception:  # pragma: no cover - defensive
                             pass
 
@@ -7024,6 +7078,10 @@ class WebSocketGateway:
         if backend != self._hook_idempotency_backend:
             self._hook_idempotency_backend = backend
             self._hook_idem = None  # rebuild lazily under the new backend
+            self._hook_idem_generation = object()
+            self._hook_fallback = None
+            if getattr(self, "_is_running", False) and self._sqlite_hooks():
+                self._get_hook_coalescer().start_recovery(self)
 
         self._hooks.clear()
         self._apply_outbound_hooks_from_config(cfg)
@@ -7129,13 +7187,48 @@ class WebSocketGateway:
             self._outbound_hook_ids = []
 
     def _sqlite_hooks(self) -> bool:
-        return (self._hook_idempotency_backend or "sqlite").lower() == "sqlite"
+        backend = self._hook_idempotency_backend
+        return backend is None or backend.lower() == "sqlite"
 
     @staticmethod
     def _hook_db_path():
-        from pathlib import Path
+        from ..bots._idempotency import hook_db_path
 
-        return Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite"
+        return hook_db_path()
+
+    def _has_hook_history(self) -> bool:
+        try:
+            return self._hook_db_path().stat().st_size > 0
+        except FileNotFoundError:
+            return False
+
+    def _hook_fallback_hit(self, key: str) -> bool:
+        """Honor HTTP and WebSocket IDs from an outage until their normal expiry."""
+        fallback = self._hook_fallback
+        if fallback is None:
+            return False
+        if not fallback.reserve(key):
+            return True
+        fallback.release(key)
+        return False
+
+    async def _sqlite_hook_store(self) -> Any:
+        """Build off-loop; publish only while the same backend is selected."""
+        from ..bots._idempotency import SqliteIdempotencyStore
+
+        if isinstance(self._hook_idem, SqliteIdempotencyStore):
+            return self._hook_idem
+        generation = self._hook_idem_generation
+        candidate = await asyncio.to_thread(self._build_hook_idem_store, self._hook_idempotency_backend)
+        if generation is not self._hook_idem_generation:
+            raise sqlite3.OperationalError("hook backend changed")
+        if self._hook_idem is None:
+            self._hook_idem = candidate
+        elif (isinstance(candidate, SqliteIdempotencyStore)
+              and not isinstance(self._hook_idem, SqliteIdempotencyStore)):
+            self._hook_fallback = self._hook_idem
+            self._hook_idem = candidate
+        return self._hook_idem
 
     def _get_hook_idem_store(self) -> Any:
         """Build (once) and return the inbound idempotency store (#4208).
@@ -7146,8 +7239,11 @@ class WebSocketGateway:
         ingress journal and outbound queue do. Falls back to the in-memory
         default on any build failure so inbound delivery keeps working.
         """
-        if self._hook_idem is not None:
-            return self._hook_idem
+        if self._hook_idem is None:
+            self._hook_idem = self._build_hook_idem_store(self._hook_idempotency_backend)
+        return self._hook_idem
+
+    def _build_hook_idem_store(self, backend: str | None) -> Any:
         # Backend is captured from the parsed ``hooks.idempotency`` config in
         # ``_apply_hooks_from_config`` (``GatewayConfig`` carries no field for
         # it). Durable by default (Issue #4339): when no config selected a
@@ -7155,7 +7251,6 @@ class WebSocketGateway:
         # SQLite store so an out-of-box gateway survives a restart rather than
         # silently re-processing a redelivered webhook. ``"memory"`` stays an
         # explicit opt-in for ephemeral runs.
-        backend = self._hook_idempotency_backend
         try:
             from praisonai_bot.bots import build_idempotency_store
 
@@ -7164,7 +7259,7 @@ class WebSocketGateway:
             # admission (#5154). Non-redis backends ignore it.
             push = getattr(getattr(self, "config", None), "push", None)
             redis_config = getattr(push, "redis", None)
-            self._hook_idem = build_idempotency_store(
+            return build_idempotency_store(
                 backend,
                 path=self._hook_db_path(),
                 max_size=self._hook_idempotency_max,
@@ -7177,11 +7272,10 @@ class WebSocketGateway:
             logger.debug(
                 "build_idempotency_store unavailable, using in-memory dedup: %s", e
             )
-            self._hook_idem = InMemoryIdempotencyStore(
+            return InMemoryIdempotencyStore(
                 max_entries=self._hook_idempotency_max,
                 ttl_seconds=self._hook_idempotency_ttl,
             )
-        return self._hook_idem
 
     def _duplicate_request_reply(
         self, session: GatewaySession, client_id: str, request_id: str, fingerprint: str,
@@ -7218,27 +7312,6 @@ class WebSocketGateway:
                 frame.pop("seq", None)
                 return frame
         return reply
-
-    def _hook_reserve(self, key: str) -> bool:
-        """Atomically claim ``key`` for processing.
-
-        Returns ``True`` when the caller may proceed, ``False`` when the key was
-        already recorded *or* is currently being processed by a concurrent
-        request. Delegates to the configured :class:`IdempotencyStoreProtocol`
-        store, whose durable backend makes the claim survive a restart.
-
-        On a falsy outcome the caller must release the reservation via
-        :meth:`_hook_release`; on success it must call :meth:`_hook_record`.
-        """
-        return self._get_hook_idem_store().reserve(key)
-
-    def _hook_release(self, key: str) -> None:
-        """Release an in-flight reservation so the delivery can be retried."""
-        self._get_hook_idem_store().release(key)
-
-    def _hook_record(self, key: str) -> None:
-        """Record ``key`` as processed after a successful run."""
-        self._get_hook_idem_store().record(key)
 
     def _get_hook_coalescer(self) -> Any:
         if self._hook_coalescer is None:
@@ -7278,7 +7351,7 @@ class WebSocketGateway:
         return await self._run_prepared_hook(hook, session, message, coalesced)
 
     async def _run_prepared_hook(
-        self, hook: Any, session_key: str, message: str, coalesced: int, *, durable: bool = False,
+        self, hook: Any, session_key: str, message: str, coalesced: int, *, policy: str | None = None,
     ) -> dict[str, Any]:
         # deliver_only (#3165): the rendered message *is* the delivered content
         # — route it straight through ``deliver_to`` with no LLM turn, for
@@ -7356,7 +7429,7 @@ class WebSocketGateway:
 
         try:
             gate = getattr(self, "_admission_gate", None)
-            if gate is not None and getattr(gate, "enabled", False):
+            if policy is None and gate is not None and getattr(gate, "enabled", False):
                 # Gateway-wide inbound admission ceiling (#2454). Hook-triggered
                 # runs are a distinct inbound surface; route them through the
                 # shared gate so a burst of POST /hooks/<path> requests cannot
@@ -7377,7 +7450,7 @@ class WebSocketGateway:
             else:
                 reply = await self._dispatch_agent_turn(agent, message)
         except Exception as e:
-            if durable:
+            if policy is not None:
                 raise  # Don't log a possible payload or infer that no effect occurred.
             logger.error("Hook '%s' agent run failed: %s", hook.path, e)
             return {"ok": False, "error": str(e), "session": session_key}
@@ -7386,6 +7459,12 @@ class WebSocketGateway:
 
         delivered = None
         if hook.deliver_to and reply_text:
+            if policy is not None:
+                from .hook_coalescer import _policy
+
+                current = self.get_hook(hook.path)
+                if not current or not current.enabled or _policy(self, current) != policy:
+                    return {"ok": False, "delivered": False}
             delivered = await self._deliver_hook_reply(hook.deliver_to, reply_text)
             if not delivered:
                 # Configured delivery failed: surface as a failure so the key is
@@ -13980,9 +14059,13 @@ class WebSocketGateway:
         # Claim the state root BEFORE channels start: channel setup replays the
         # inbound journal, which a rejected second gateway must never touch.
         self._acquire_state_lock()
+        self._managed_shutdown = True
         try:
             await _run_all()
         finally:
+            # Keep the deadline armed by serve() through the entire channel
+            # drain. LoopWatchdog.arm_deadline is idempotent while armed.
+            self._managed_shutdown = False
             # Issue #5079: this ``finally`` is the *real* supervisor-driven
             # teardown (SIGINT/SIGTERM flips ``should_exit``; ``serve()``
             # returns; ``start()`` disarms the liveness watchdog). It never

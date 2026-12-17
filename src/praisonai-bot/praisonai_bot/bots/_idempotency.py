@@ -14,7 +14,7 @@ is shared, across replicas.
 Design constraints (per PraisonAI principles):
   - Wrapper-only — heavy implementation stays out of core SDK
   - Lazy: sqlite3 is stdlib so no extra dependency
-  - Optional: the gateway uses the in-memory default unless this is configured
+  - Optional: memory remains available for ephemeral runs
   - Bounded: TTL + max_size prevent unbounded disk growth
   - Thread-safe: per-instance threading.Lock guards SQLite writes
   - Atomic: reserve is a durable ``UNIQUE`` insert, so "already seen or in
@@ -26,7 +26,7 @@ Storage schema::
     hook_idempotency(
         key TEXT PRIMARY KEY,
         ts REAL,          -- reservation/record time (seconds)
-        status TEXT,      -- 'inflight' | 'recorded' or a coalesced receipt
+        status TEXT,      -- 'inflight' | 'recorded' | 'immediate' or a coalesced receipt
         batch TEXT        -- unique burst id for coalesced events
     )
 
@@ -39,6 +39,7 @@ Public API mirrors ``IdempotencyStoreProtocol``:
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -51,6 +52,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_SIZE = 10_000
 _MAX_PENDING_BYTES = 64 * 1024 * 1024  # combined rendered messages and session keys
+_CLAIM_SECONDS = 30.0  # no effect yet: another worker may recover a stalled admission
 _DEFAULT_TTL_SECONDS = 86_400.0  # 24h, matching the in-memory default
 # An ``inflight`` reservation whose run neither recorded nor released it — the
 # only durable cause is a process crash *during* the hook — is reclaimable after
@@ -84,6 +86,20 @@ def _watch_error_type():
         return _NoWatchError
 
 
+def hook_db_path() -> Path:
+    return Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite"
+
+
+def _owner_only(path: Path, mode: int) -> None:
+    if path.is_symlink():
+        raise PermissionError("Hook state must not be a symlink")
+    if path.stat().st_mode & 0o777 == mode:
+        return
+    path.chmod(mode)
+    if path.stat().st_mode & 0o077:
+        raise PermissionError("Cannot restrict hook state to its owner")
+
+
 class SqliteIdempotencyStore:
     """SQLite-backed durable :class:`IdempotencyStoreProtocol`.
 
@@ -114,6 +130,21 @@ class SqliteIdempotencyStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    def _protect_hook_input(self) -> None:
+        """Require private storage for rendered input, not ordinary dedup keys."""
+        if os.name != "posix":
+            return
+        # Never change permissions on a caller-supplied shared directory.
+        if self.path == hook_db_path():
+            _owner_only(self.path.parent, 0o700)
+        _owner_only(self.path, 0o600)
+        # New sidecars inherit the database mode. Restrict existing ones on upgrade.
+        for suffix in ("-wal", "-shm"):
+            try:
+                _owner_only(Path(str(self.path) + suffix), 0o600)
+            except FileNotFoundError:
+                continue  # disappears when the last connection closes
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=30)
         conn.execute("PRAGMA journal_mode=WAL")
@@ -140,18 +171,23 @@ class SqliteIdempotencyStore:
                 conn.execute("ALTER TABLE hook_idempotency ADD COLUMN batch TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_batch ON hook_idempotency(batch)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_state ON hook_idempotency(status,ts)")
-            # Only pending work holds rendered input. Claiming deletes it and
-            # moves every event in that burst to executing in one transaction.
+            # A short, fenced claim covers admission. Only begin_hook marks
+            # the execution boundary, after which replay would be unsafe.
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS hook_pending(
                     batch TEXT PRIMARY KEY, group_key TEXT NOT NULL, path TEXT NOT NULL,
                     policy TEXT NOT NULL, session TEXT NOT NULL, message TEXT NOT NULL,
                     input_bytes INTEGER NOT NULL, count INTEGER NOT NULL,
-                    first_at REAL NOT NULL, due REAL NOT NULL
+                    first_at REAL NOT NULL, due REAL NOT NULL,
+                    claim TEXT, available REAL DEFAULT 0
                 )
             """)
+            if "claim" not in {r[1] for r in conn.execute("PRAGMA table_info(hook_pending)")}:
+                conn.execute("ALTER TABLE hook_pending ADD COLUMN claim TEXT")
+                conn.execute("ALTER TABLE hook_pending ADD COLUMN available REAL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_group ON hook_pending(group_key)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_due ON hook_pending(due)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_ready ON hook_pending(max(due,available))")
             conn.commit()
 
     def _prune(self, conn: sqlite3.Connection, now: float) -> None:
@@ -171,7 +207,7 @@ class SqliteIdempotencyStore:
         )
         # Enforce max size on recorded entries (drop oldest).
         row = conn.execute(
-            "SELECT COUNT(*) FROM hook_idempotency WHERE status = 'recorded'"
+            "SELECT COUNT(*) FROM hook_idempotency WHERE status IN ('recorded','immediate')"
         ).fetchone()
         count = int(row[0]) if row else 0
         if count > self.max_size:
@@ -180,7 +216,7 @@ class SqliteIdempotencyStore:
                 """
                 DELETE FROM hook_idempotency WHERE key IN (
                     SELECT key FROM hook_idempotency
-                    WHERE status = 'recorded'
+                    WHERE status IN ('recorded','immediate')
                     ORDER BY ts ASC LIMIT ?
                 )
                 """,
@@ -197,37 +233,38 @@ class SqliteIdempotencyStore:
             self._prune(db, now)
             # A worker may have completed a remote effect before disappearing.
             # Never turn an expired execution lease back into runnable work.
-            db.execute(
+            expired = db.execute(
                 "UPDATE hook_idempotency SET status='uncertain', ts=? "
                 "WHERE status='executing' AND ts < ?",
                 (now, now - self.inflight_lease_seconds),
             )
+            if expired.rowcount:
+                db.execute(
+                    "DELETE FROM hook_pending WHERE batch IN "
+                    "(SELECT batch FROM hook_idempotency WHERE status='uncertain')"
+                )
             cutoff = now - self.ttl_seconds
             db.execute(
                 "UPDATE hook_idempotency SET status='failed', ts=? WHERE batch IN "
-                "(SELECT batch FROM hook_pending WHERE due < ?)", (now, cutoff),
+                "(SELECT batch FROM hook_pending WHERE available IS NOT NULL AND due < ?)", (now, cutoff),
             )
-            db.execute("DELETE FROM hook_pending WHERE due < ?", (cutoff,))
+            db.execute("DELETE FROM hook_pending WHERE available IS NOT NULL AND due < ?", (cutoff,))
             yield db, now
 
     @staticmethod
     def _receipt(db, key):
         return db.execute(
-            "SELECT status, count, batch FROM hook_idempotency LEFT JOIN hook_pending USING(batch) "
+            "SELECT status, CASE WHEN status='accepted' THEN count END AS count, batch "
+            "FROM hook_idempotency LEFT JOIN hook_pending USING(batch) "
             "WHERE key=?", (key,),
         ).fetchone()
-
-    def coalesced_receipt(self, key: str) -> tuple[str, int | None, bool] | None:
-        """A retry may retain the event ID but omit the original grouping field."""
-        with closing(self._connect()) as db:
-            row = self._receipt(db, key)
-            return (row[0], row[1], True) if row and row[2] else None
 
     def accept_hook(
         self, key: str, group: str, hook, policy: str, session: str, message: str,
         max_groups: int = _DEFAULT_MAX_SIZE,
     ) -> tuple[str, int | None, bool] | None:
         """Atomically update a burst and its receipt, or refuse without reserving."""
+        size = len(session.encode()) + len(message.encode())
         with self._batch_write() as (db, now):
             old = self._receipt(db, key)
             if old:
@@ -235,15 +272,15 @@ class SqliteIdempotencyStore:
                 state = "uncertain" if old["status"] in ("recorded", "inflight") else old["status"]
                 return state, old["count"], True
 
+            self._protect_hook_input()
             row = db.execute(
                 "SELECT batch, first_at, count, input_bytes FROM hook_pending "
-                "WHERE group_key=? AND policy=? AND due > ?", (group, policy, now),
+                "WHERE group_key=? AND policy=? AND due > ? AND claim IS NULL", (group, policy, now),
             ).fetchone()
             batch, first_at, count, prior = row or (uuid4().hex, now, 0, 0)
             groups, used = db.execute(
                 "SELECT count(*), coalesce(sum(input_bytes), 0) FROM hook_pending"
             ).fetchone()
-            size = len(session.encode()) + len(message.encode())
             if (not row and groups >= max_groups) or used - prior + size > _MAX_PENDING_BYTES:
                 return None
 
@@ -279,63 +316,88 @@ class SqliteIdempotencyStore:
     def claim_due_hook(self) -> sqlite3.Row | float | None:
         """Claim one burst or return seconds until the next check (None when idle)."""
         with self._batch_write() as (db, now):
-            row = db.execute("SELECT batch, due FROM hook_pending ORDER BY due LIMIT 1").fetchone()
+            row = db.execute(
+                "SELECT batch, max(due,available) AS ready FROM hook_pending "
+                "WHERE available IS NOT NULL ORDER BY ready LIMIT 1"
+            ).fetchone()
             if not row:
                 active = db.execute("SELECT 1 FROM hook_idempotency WHERE status='executing' LIMIT 1")
                 return 30.0 if active.fetchone() else None
+            self._protect_hook_input()
             batch, due = row
             if due > now:
                 return min(due - now, 30.0)
-            work = db.execute("SELECT * FROM hook_pending WHERE batch=?", (batch,)).fetchone()
-            db.execute("DELETE FROM hook_pending WHERE batch=?", (batch,))
             db.execute(
-                "UPDATE hook_idempotency SET status='executing', ts=? WHERE batch=?", (now, batch),
+                "UPDATE hook_pending SET claim=?, available=? WHERE batch=?",
+                (uuid4().hex, now + _CLAIM_SECONDS, batch),
             )
-            return work
+            return db.execute("SELECT * FROM hook_pending WHERE batch=?", (batch,)).fetchone()
 
-    def finish_hook(self, batch: str, state: str) -> None:
-        """Only the unique claimant of this burst can resolve its receipts."""
+    def begin_hook(self, work: sqlite3.Row) -> bool:
+        """Fence a stale waiter and discard the input only at execution.
+
+        Keep charging its bytes until completion or execution lease expiry.
+        """
+        with self._batch_write() as (db, now):
+            if not db.execute(
+                "UPDATE hook_pending SET available=NULL, session='', message='' "
+                "WHERE batch=? AND claim=? AND available IS NOT NULL",
+                (work["batch"], work["claim"]),
+            ).rowcount:
+                return False
+            db.execute(
+                "UPDATE hook_idempotency SET status='executing', ts=? WHERE batch=?",
+                (now, work["batch"]),
+            )
+            return True
+
+    def finish_hook(self, work: sqlite3.Row, state: str, delay: float = 0) -> None:
+        """Return an unstarted burst to the queue or resolve its receipts."""
+        owner = work["batch"], work["claim"]
         with self._lock, closing(self._connect()) as db, db:
             db.execute("PRAGMA synchronous=FULL")
-            db.execute(
-                "UPDATE hook_idempotency SET status=?, ts=? WHERE batch=? "
-                "AND status IN ('executing','uncertain')", (state, time.time(), batch),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            if state == "accepted":
+                changed = db.execute(
+                    "UPDATE hook_pending SET claim=NULL, available=?, session=?, message=? "
+                    "WHERE batch=? AND claim=?",
+                    (now + delay, work["session"], work["message"], *owner),
+                )
+            else:
+                changed = db.execute("DELETE FROM hook_pending WHERE batch=? AND claim=?", owner)
+            if changed.rowcount:
+                db.execute(
+                    "UPDATE hook_idempotency SET status=?, ts=? WHERE batch=?",
+                    (state, now, work["batch"]),
+                )
 
     def reserve(self, key: str) -> bool:
-        """Atomically claim ``key`` via a durable ``UNIQUE`` insert.
+        """Claim a fresh key, reclaiming stale in-flight reservations first."""
+        return self.reserve_hook(key)[0]
 
-        Returns ``False`` when the key was already recorded *or* is currently in
-        flight — the insert fails on the primary-key constraint, so both a
-        redelivery and a concurrent duplicate are rejected crash-safely. A
-        ``inflight`` reservation orphaned by a crash is first reclaimed by
-        :meth:`_prune` once it outlives ``inflight_lease_seconds``, so the insert
-        can then succeed and the provider's retry re-runs.
-        """
-        now = time.time()
-        with self._lock, closing(self._connect()) as conn:
-            self._prune(conn, now)
-            try:
-                conn.execute(
-                    "INSERT INTO hook_idempotency(key, ts, status) "
-                    "VALUES (?, ?, 'inflight')",
-                    (key, now),
-                )
-                conn.commit()
-                return True
-            except sqlite3.IntegrityError:
-                return False
+    def reserve_hook(self, key: str) -> tuple[bool, tuple[str, int | None, bool] | None]:
+        """Return a duplicate batch receipt in the same transaction as reservation."""
+        with self._batch_write() as (db, now):
+            row = self._receipt(db, key)
+            if row:
+                return False, (row["status"], row["count"], True) if row["batch"] else None
+            db.execute(
+                "INSERT INTO hook_idempotency(key, ts, status) VALUES (?, ?, 'inflight')",
+                (key, now),
+            )
+            return True, None
 
-    def record(self, key: str) -> None:
+    def record(self, key: str, *, immediate: bool = False) -> None:
         """Commit ``key`` as processed after a successful run."""
         now = time.time()
         with self._lock, closing(self._connect()) as conn:
             conn.execute(
                 "INSERT INTO hook_idempotency(key, ts, status) "
-                "VALUES (?, ?, 'recorded') "
+                "VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET ts = excluded.ts, "
-                "status = 'recorded'",
-                (key, now),
+                "status = excluded.status WHERE hook_idempotency.batch IS NULL",
+                (key, now, "immediate" if immediate else "recorded"),
             )
             conn.commit()
 
@@ -372,8 +434,7 @@ class RedisIdempotencyStore:
 
     The heavy Redis client lives in the wrapper (as with ``RedisTurnLock``);
     core owns only the protocol. This store is *synchronous* to match the
-    synchronous :class:`IdempotencyStoreProtocol` seam (the gateway's
-    ``_hook_reserve``/``_hook_record``/``_hook_release`` are sync), so it takes a
+    synchronous :class:`IdempotencyStoreProtocol` seam, so it takes a
     synchronous ``redis.Redis`` client, not the async one the turn lock uses.
     """
 
@@ -714,9 +775,6 @@ def build_idempotency_store(
             max_entries=max_size, ttl_seconds=ttl_seconds
         )
 
-    def _default_path() -> Path:
-        return Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite"
-
     def _sqlite():
         """Build the durable SQLite store, returning ``(store, durable)``.
 
@@ -727,7 +785,7 @@ def build_idempotency_store(
         overwrite that in-memory fact when ``durable`` is ``False``.
         """
         try:
-            store_path = Path(path) if path else _default_path()
+            store_path = Path(path) if path else hook_db_path()
             store = SqliteIdempotencyStore(
                 store_path,
                 max_size=max_size,
