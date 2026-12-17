@@ -119,6 +119,43 @@ class TestContextMonitor:
             assert "2,000" in Path(path).read_text()
             assert not os.path.exists(path + ".tmp")
 
+    def test_concurrent_snapshots_replace_their_own_temp_files(self, tmp_path, monkeypatch):
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+        from praisonaiagents.context.monitor import ContextMonitor
+
+        path = tmp_path / "context.json"
+        ready_to_replace = Barrier(2, timeout=5)
+        replace = os.replace
+
+        def replace_after_both_writes(source, destination):
+            if Path(destination) == path:
+                ready_to_replace.wait()
+            return replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", replace_after_both_writes)
+
+        def snapshot(session):
+            monitor = ContextMonitor(enabled=True, path=str(path), format="json")
+            return monitor.snapshot(
+                ledger=ContextLedger(),
+                budget=BudgetAllocation(),
+                messages=[{"role": "user", "content": session}],
+                session_id=session,
+                trigger="manual",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            assert list(executor.map(snapshot, ("first", "second"))) == [str(path), str(path)]
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["session_id"] in ("first", "second")
+        assert data["history"][0]["content"] == data["session_id"]
+        assert list(tmp_path.iterdir()) == [path]
+
     def test_snapshot_json_format(self):
         """Test snapshot with JSON format."""
         from praisonaiagents.context.monitor import ContextMonitor

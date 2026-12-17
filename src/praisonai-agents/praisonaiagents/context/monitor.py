@@ -9,9 +9,9 @@ from pathlib import Path
 from datetime import datetime
 import json
 import logging
-import os
 import re
 
+from ..utils.atomic_io import atomic_write_text
 from .models import (
     ContextSnapshot, ContextLedger, BudgetAllocation, MonitorConfig, ContextSegment
 )
@@ -615,23 +615,9 @@ class ContextMonitor:
         return warnings
     
     def _atomic_write(self, path: Path, content: str) -> None:
-        """Write content atomically using temp file + rename."""
-        # Ensure parent directory exists
+        """Write the snapshot with a distinct temporary file per writer."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        
-        # Write to temp file
-        temp_path = path.with_suffix(path.suffix + ".tmp")
-        
-        try:
-            temp_path.write_text(content, encoding="utf-8")
-            # Atomic replace. Path.rename() fails on Windows when the target
-            # exists, so every snapshot after the first would raise there.
-            os.replace(temp_path, path)
-        except Exception:
-            # Clean up temp file on error
-            if temp_path.exists():
-                temp_path.unlink()
-            raise
+        atomic_write_text(str(path), content)
     
     def get_last_snapshot(self) -> Optional[ContextSnapshot]:
         """Get the last snapshot."""
