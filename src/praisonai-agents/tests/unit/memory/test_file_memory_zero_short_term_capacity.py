@@ -1,5 +1,6 @@
 """A zero-sized short-term buffer should retain no records."""
 
+from pathlib import Path
 import time
 
 import pytest
@@ -46,17 +47,24 @@ def test_zero_capacity_discards_atomic_batch(tmp_path):
     assert FileMemory(user_id="zero-batch", base_path=str(tmp_path)).get_short_term() == []
 
 
-
-def test_failed_promotion_preserves_source_for_retry(tmp_path, monkeypatch):
-    from pathlib import Path
+@pytest.mark.parametrize("limit", [0, 2])
+def test_failed_promotion_leaves_both_stores_unchanged_until_retry(tmp_path, monkeypatch, limit):
+    from praisonaiagents.memory import file_memory
 
     memory = FileMemory(
         user_id="promotion-retry",
         base_path=str(tmp_path),
-        config={"short_term_limit": 0, "auto_promote": True},
+        config={"short_term_limit": limit, "auto_promote": True},
     )
-    from praisonaiagents.memory import file_memory
+    long_id = memory.add_long_term("existing long-term item")
+    eligible_id = None
+    if limit:
+        eligible_id = memory.add_short_term("older important item", importance=0.9)
+        memory.add_short_term("older ordinary item", importance=0.1)
 
+    old_short_ids = [item.id for item in memory.get_short_term()]
+    old_short_bytes = memory.short_term_file.read_bytes() if limit else None
+    old_long_bytes = memory.long_term_file.read_bytes()
     replace = file_memory.os.replace
 
     def fail_long_term_replace(source, destination):
@@ -66,13 +74,23 @@ def test_failed_promotion_preserves_source_for_retry(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(file_memory.os, "replace", fail_long_term_replace)
-        with pytest.raises(OSError, match="auto-promoted long-term memory"):
-            memory.add_short_term("important", importance=1.0)
-        assert memory.get_long_term() == []
+        for _ in range(2):
+            with pytest.raises(OSError, match="auto-promoted long-term memory"):
+                memory.add_short_term("important new item", importance=1.0)
 
-    reopened = FileMemory(user_id="promotion-retry", base_path=str(tmp_path))
-    assert [item.content for item in reopened.get_short_term()] == ["important"]
-    assert reopened.get_long_term() == []
-    reopened.add_short_term("ordinary", importance=0.1)
-    assert reopened.get_short_term() == []
-    assert [item.content for item in reopened.get_long_term()] == ["important"]
+            assert [item.id for item in memory.get_short_term()] == old_short_ids
+            assert [item.id for item in memory.get_long_term()] == [long_id]
+            actual = memory.short_term_file.read_bytes() if memory.short_term_file.exists() else None
+            assert actual == old_short_bytes
+            assert memory.long_term_file.read_bytes() == old_long_bytes
+
+            reopened = FileMemory(user_id="promotion-retry", base_path=str(tmp_path))
+            assert [item.id for item in reopened.get_short_term()] == old_short_ids
+            assert [item.id for item in reopened.get_long_term()] == [long_id]
+
+    retried_id = reopened.add_short_term("important new item", importance=1.0)
+    saved = FileMemory(user_id="promotion-retry", base_path=str(tmp_path))
+    expected_short = [retried_id, old_short_ids[0]] if limit else []
+    expected_long = [retried_id, eligible_id, long_id] if limit else [retried_id, long_id]
+    assert [item.id for item in saved.get_short_term()] == expected_short
+    assert [item.id for item in saved.get_long_term()] == expected_long

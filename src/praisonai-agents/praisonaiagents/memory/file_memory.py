@@ -550,9 +550,9 @@ class FileMemory:
                 if self.config["auto_promote"]:
                     try:
                         self._auto_promote_to_long_term()
-                    except OSError:
-                        # Keep the source on disk so a later write can retry promotion.
-                        self._save_short_term()
+                    except Exception:
+                        # No short-term write has committed, so the caller can retry this insert.
+                        self._short_term.pop()
                         raise
                 
                 # Remove oldest items
@@ -583,35 +583,29 @@ class FileMemory:
             MemoryItem.from_dict(i)
             for i in self._read_json(self.long_term_file, [])
         ]
-        previous_items = self._long_term[:]
+        previous_items = self._long_term
         threshold = self.config["importance_threshold"]
+        existing_ids = {item.id for item in previous_items}
         promoted = []
-        
         for item in self._short_term:
-            if item.importance >= threshold:
-                # Check if not already in long-term
-                existing_ids = {m.id for m in self._long_term}
-                if item.id not in existing_ids:
-                    self._long_term.append(item)
-                    promoted.append(item.id)
-        
+            if item.importance >= threshold and item.id not in existing_ids:
+                promoted.append(item)
+                existing_ids.add(item.id)
+
         if promoted:
-            # Promotion writes the same store as add_long_term, so retain the
-            # same highest-importance, newest-first items within its capacity.
+            # Apply the long-term limit to the proposed view before committing it.
             limit = self.config["long_term_limit"]
-            if len(self._long_term) > limit:
-                self._long_term.sort(
-                    key=lambda item: (item.importance, item.created_at), reverse=True
-                )
-                self._long_term = self._long_term[:limit]
+            items = previous_items + promoted
+            if len(items) > limit:
+                items.sort(key=lambda item: (item.importance, item.created_at), reverse=True)
+                items = items[:limit]
+            self._long_term = items
             try:
-                saved = self._save_long_term()
-            except OSError:
+                if self._save_long_term() is False:
+                    raise OSError("Failed to persist auto-promoted long-term memory")
+            except Exception:
                 self._long_term = previous_items
                 raise
-            if saved is False:
-                self._long_term = previous_items
-                raise OSError("Failed to persist auto-promoted long-term memory")
             self._log(f"Auto-promoted {len(promoted)} items to long-term memory")
     
     # -------------------------------------------------------------------------
