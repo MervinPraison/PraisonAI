@@ -461,7 +461,11 @@ def get_estimator(use_accurate: bool = False, model: str = "gpt-4") -> TokenEsti
     """Get or create a token estimator."""
     global _default_estimator
     
-    if _default_estimator is None or _default_estimator.use_accurate != use_accurate:
+    if (
+        _default_estimator is None
+        or _default_estimator.use_accurate != use_accurate
+        or _default_estimator.model != model
+    ):
         _default_estimator = TokenEstimatorImpl(use_accurate, model)
     
     return _default_estimator

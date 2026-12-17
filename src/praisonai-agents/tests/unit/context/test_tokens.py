@@ -157,6 +157,16 @@ class TestTokenEstimation:
         assert estimator.estimate("test") > 0
 
 
+    def test_get_estimator_respects_model(self):
+        """A different model must not reuse the cached estimator of another model."""
+        from praisonaiagents.context.tokens import get_estimator
+
+        assert get_estimator(use_accurate=True, model="gpt-4").model == "gpt-4"
+        assert get_estimator(use_accurate=True, model="gpt-4o").model == "gpt-4o"
+        assert get_estimator(use_accurate=True, model="gpt-4o") is get_estimator(
+            use_accurate=True, model="gpt-4o"
+        )
+
 class TestTokenEstimationAccuracy:
     """Tests for estimation accuracy."""
     
