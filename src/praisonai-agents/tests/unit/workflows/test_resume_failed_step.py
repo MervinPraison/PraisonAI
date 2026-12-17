@@ -65,3 +65,19 @@ def test_legacy_checkpoint_with_failed_step_is_rewound(tmp_path, monkeypatch):
     assert r["resumed_from_step"] == 1
     assert any("charge the card" in c for c in calls)
     assert [s["status"] for s in r["results"]] == ["success", "success", "success"]
+
+
+def test_can_resume_after_failure_of_first_step(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mgr = _make(tmp_path)
+    calls = []
+
+    def fail_first(prompt):
+        raise RuntimeError("service unavailable")
+
+    failed = mgr.execute("pipe", executor=fail_first, checkpoint="first")
+    assert failed["success"] is False
+    resumed = mgr.execute("pipe", executor=_executor(calls, {"on": False}), resume="first")
+    assert resumed["success"] is True
+    assert resumed["resumed_from_step"] == 0
+    assert [step["status"] for step in resumed["results"]] == ["success"] * 3

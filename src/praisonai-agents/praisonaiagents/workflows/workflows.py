@@ -6377,15 +6377,14 @@ class WorkflowManager:
                 self._log(f"Workflow stopped early at step '{step.name}'")
                 break
 
-            # Save checkpoint after each step if enabled. A step that failed
-            # and stops the workflow is not completed: leave the checkpoint at
-            # the previous step so resume re-runs it.
-            if checkpoint and (step_result["success"] or step.on_error != "stop"):
+            if checkpoint:
+                # Save even on the first failure so resume can retry it.
+                retry_step = not step_result["success"] and step.on_error == "stop"
                 self._save_checkpoint(
                     name=checkpoint,
                     workflow_name=workflow_name,
-                    completed_steps=i + 1,
-                    results=results,
+                    completed_steps=i if retry_step else i + 1,
+                    results=results[:-1] if retry_step else results,
                     variables=all_variables,
                     definition_fingerprint=state.get("definition_fingerprint")
                 )
