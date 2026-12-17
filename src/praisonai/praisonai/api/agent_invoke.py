@@ -388,6 +388,8 @@ def _swap_llm(agent: Any, model: Any) -> None:
     silently continue on the panel model. Falls back to mirroring the SDK's
     invalidation contract when the method is absent.
     """
+    if not isinstance(model, str) or not model.strip():
+        raise AgentConfigError("The agent_config 'llm' override must be a non-empty model name string.")
     apply = getattr(agent, "_apply_default_llm", None)
     if callable(apply):
         had_explicit = getattr(agent, "_llm_explicit", None)

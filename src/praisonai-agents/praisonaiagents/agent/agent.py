@@ -402,13 +402,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             model, self._openai_base_url, self._openai_api_key, self.auth,
             options, self._get_default_model, has_failover=has_failover,
         )
-        if resolved is not None:
-            model, params = resolved
-        elif self.auth or has_failover:
-            # Subscription auth and profile rotation require the custom path.
+        model, params = resolved or (model, None)
+        if params is None and (self.auth or has_failover):
             params = provider_llm_params(model, self._openai_api_key, self.auth, options)
-        else:
-            params = None
+        # Only reflection that tracked the previous model adopts the default.
+        if (isinstance(model, str) and self.reflect_llm == self.llm
+                and not getattr(self._reflection_config, "llm", None)):
+            self.reflect_llm = model
         self.llm = model
         self._llm_init_params = params
         self._using_custom_llm = params is not None

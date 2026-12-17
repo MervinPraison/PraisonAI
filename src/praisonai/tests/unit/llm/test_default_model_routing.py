@@ -280,3 +280,58 @@ def test_api_bare_model_override_keeps_subscription_route(clean_env, monkeypatch
     assert member.llm == "claude-sonnet-5-5"
     assert member._using_custom_llm
     assert member.llm_instance._auth_provider_id == "claude-code"
+
+
+@pytest.mark.parametrize("value", [{"model": "gpt-4o-mini"}, [], 2, False, None, " "])
+def test_api_model_override_accepts_only_a_model_name(clean_env, value):
+    from praisonai.api.agent_invoke import AgentConfigError, _apply_agent_config
+
+    member = Agent(model="gpt-4o", instructions="Reply ok.")
+    with pytest.raises(AgentConfigError, match="model name string"):
+        _apply_agent_config(member, {"llm": value})
+    assert member.llm == "gpt-4o"
+
+
+@pytest.mark.parametrize("container", ["team", "flow"])
+@pytest.mark.parametrize("explicit_reflection", [False, True])
+def test_reflection_follows_only_an_implicit_model(clean_env, monkeypatch, container, explicit_reflection):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from praisonaiagents import AgentTeam
+    from praisonaiagents.config import ReflectionConfig
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.main import ReflectionOutput
+    from praisonaiagents.workflows import AgentFlow
+
+    initial_model = "ollama/llama3.2"
+    adopted_model = "gpt-4o-mini"
+    monkeypatch.setenv("PRAISONAI_MODEL", initial_model)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    member = Agent(
+        instructions="Reply ok.", output="silent", rules=False,
+        reflection=ReflectionConfig(min_iterations=1, max_iterations=1,
+                                    llm=initial_model if explicit_reflection else None),
+    )
+    member._chat_completion = MagicMock(return_value=SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+    ))
+    client = OpenAIClient(api_key="test-key")
+    client._sync_client = MagicMock()
+    reflector = client._sync_client.beta.chat.completions.parse
+    reflector.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(
+            parsed=ReflectionOutput(reflection="fine", satisfactory="yes"),
+        ))],
+    )
+    member._Agent__openai_client = client
+    assert member.reflect_llm == initial_model
+
+    if container == "team":
+        AgentTeam(agents=[member], model=adopted_model, output="silent")
+        assert member.chat("Reply ok.", stream=False) == "ok"
+    else:
+        assert AgentFlow(steps=[member], model=adopted_model).run("Reply ok.", stream=False)["output"] == "ok"
+
+    reflector.assert_called_once()
+    assert reflector.call_args.kwargs["model"] == (initial_model if explicit_reflection else adopted_model)
