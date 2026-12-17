@@ -720,6 +720,14 @@ class CDPBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
+                # Accept ``value`` (canonical) or ``text`` (LLM / history alias).
+                # Returning success while typing nothing hid empty-``text`` mistakes.
+                value = action.get("value") or action.get("text") or value
+                if not value:
+                    return {
+                        "success": False,
+                        "error": "type action requires non-empty 'value' (or 'text')",
+                    }
                 # Focus element and type; verify the selector matched an element
                 focus_result = await self._send("Runtime.evaluate", {
                     "expression": (
