@@ -157,10 +157,13 @@ class TestTokenEstimation:
         assert estimator.estimate("test") > 0
 
 
-    def test_get_estimator_respects_model(self):
+    def test_get_estimator_respects_model(self, monkeypatch):
         """A different model must not reuse the cached estimator of another model."""
+        from praisonaiagents.context import tokens
         from praisonaiagents.context.tokens import get_estimator
 
+        # Restore the module-level cache on teardown.
+        monkeypatch.setattr(tokens, "_default_estimator", None)
         assert get_estimator(use_accurate=True, model="gpt-4").model == "gpt-4"
         assert get_estimator(use_accurate=True, model="gpt-4o").model == "gpt-4o"
         assert get_estimator(use_accurate=True, model="gpt-4o") is get_estimator(
