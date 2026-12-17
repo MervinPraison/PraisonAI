@@ -846,13 +846,9 @@ class LLMContextCompressorOptimizer(BaseOptimizer):
             enable_session_tracking=False,
         )
         
-        # Apply compression logic
-        head = compressor._protect_head(messages)
-        tail = compressor._find_tail_by_tokens(messages, self.protect_last_n_tokens)
-        
-        head_count = len(head)
-        tail_start = len(messages) - len(tail)
-        middle = messages[head_count:tail_start] if tail_start > head_count else []
+        head, middle, tail = compressor._partition_messages(
+            messages, self.protect_last_n_tokens
+        )
         
         if middle:
             # Create enhanced deterministic summary
