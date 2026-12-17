@@ -262,7 +262,7 @@ class SqliteIdempotencyStore:
     @staticmethod
     def _duplicate(row):
         # Pre-upgrade recorded keys alone cannot prove execution.
-        state = "uncertain" if row["status"] in ("recorded", "inflight") else row["status"]
+        state = "uncertain" if row["status"] == "recorded" else row["status"]
         return state, row["count"], True
 
     def hook_receipt(self, key: str, *, groups_only: bool = False):

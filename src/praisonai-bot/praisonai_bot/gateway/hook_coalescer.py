@@ -62,10 +62,7 @@ def _fits_render_budget(hook, payload: dict) -> bool:
 
     from ..bots._idempotency import _MAX_PENDING_BYTES
 
-    remaining = _MAX_PENDING_BYTES
-    session = hook.session_key or hook.resolve_session_key(payload)
-    message = hook.message if hook.deliver_only or hook.action != "wake" else ""
-    for template, fence in ((session, False), (message or "", not hook.deliver_only)):
+    def fits(template: str, remaining: int, fence: bool = False) -> bool:
         end = notice = 0
         sizes = {}
         for match in _PLACEHOLDER.finditer(template):
@@ -80,8 +77,15 @@ def _fits_render_budget(hook, payload: dict) -> bool:
             if remaining < 0:
                 return False
             end = match.end()
-        remaining -= len(template[end:].encode())
-    return remaining >= 0
+        return len(template[end:].encode()) <= remaining
+
+    # Bound the raw expansion before resolving the key. Only the trimmed key
+    # (or the SDK's default for an empty result) counts against stored bytes.
+    if hook.session_key and not fits(hook.session_key, _MAX_PENDING_BYTES):
+        return False
+    remaining = _MAX_PENDING_BYTES - len(hook.resolve_session_key(payload).encode())
+    message = hook.message if hook.deliver_only or hook.action != "wake" else ""
+    return fits(message or "", remaining, fence=not hook.deliver_only)
 
 
 async def _renew_execution(store, work: sqlite3.Row) -> None:
@@ -174,13 +178,12 @@ class HookCoalescer:
             )
 
     async def submit_durable(
-        self, gateway, store, key: str, group: str, hook, payload: dict,
+        self, gateway, store, key: str, group: str, hook, payload: dict, policy: str,
     ) -> tuple[str, int | None, bool] | None:
         from praisonaiagents.gateway.hooks import compute_idempotency_key
 
         # Retain only what the configured templates consume, never the HTTP
         # body, headers, credentials or raw group key.
-        policy = _policy(gateway, hook)
         group = compute_idempotency_key(None, {"group": group})
 
         def admit():
@@ -195,7 +198,8 @@ class HookCoalescer:
 
         # Bound concurrent expansions and let a hot switch wait for this commit.
         async with self._intake:
-            if gateway._hook_idem is not store:
+            if (gateway._hook_idem is not store or gateway.get_hook(hook.path) is not hook
+                    or _policy(gateway, hook) != policy):
                 return None
             self._ledger = store
             write = asyncio.create_task(asyncio.to_thread(admit))

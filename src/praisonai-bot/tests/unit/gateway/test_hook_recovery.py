@@ -244,8 +244,23 @@ async def test_ordinary_history_survives_unavailable_input_protection(clock):
 
 async def test_immediate_success_is_not_a_legacy_receipt(clock):
     runs, hook = [], _hook(idempotency_key="{id}")
-    async with _gateway(runs, hook=hook) as (_, client):
-        assert (await client.post("/hooks/github", json={"id": "a"})).status_code == 200
+    release = asyncio.Event()
+
+    async def turn(agent, message):
+        runs.append(message)
+        await release.wait()
+        return "ok"
+
+    async with _gateway(runs, hook=hook, turn=turn) as (_, client):
+        first = asyncio.create_task(client.post("/hooks/github", json={"id": "a"}))
+        try:
+            await _until(lambda: runs)
+            pending = await client.post("/hooks/github", json={"id": "a", "pr": 17})
+            assert pending.status_code == 202 and pending.json()["state"] == "executing"
+            assert pending.json()["deduplicated"]
+        finally:
+            release.set()
+            assert (await first).status_code == 200
     async with _gateway(runs, hook=hook) as (_, client):
         retry = await client.post("/hooks/github", json={"id": "a", "pr": 17})
         assert retry.status_code == 200 and retry.json()["deduplicated"]
@@ -354,7 +369,8 @@ async def test_missing_group_retry_cannot_bypass_unavailable_store(clock, remove
 
 @pytest.mark.parametrize("websocket", [False, True])
 @pytest.mark.parametrize("already_owned", [False, True])
-async def test_cancelled_sqlite_reservation_releases_only_a_fresh_claim(websocket, already_owned):
+@pytest.mark.parametrize("change", ["cancel", "disable_or_close", "replace", "identity"])
+async def test_interrupted_sqlite_reservation_releases_only_a_fresh_claim(websocket, already_owned, change):
     runs = []
     async with _gateway(runs) as (gw, client):
         store = gw._get_hook_idem_store()
@@ -381,14 +397,92 @@ async def test_cancelled_sqlite_reservation_releases_only_a_fresh_claim(websocke
             task = asyncio.create_task(send)
             try:
                 assert await asyncio.to_thread(entered.wait, 3)
-                task.cancel()
-                await asyncio.sleep(0)
+                if change == "cancel":
+                    task.cancel()
+                    await asyncio.sleep(0)
+                elif change == "identity":
+                    if websocket:
+                        gw._client_principals["c"] = "new-principal"
+                    else:
+                        gw.get_hook("github").auth = "rotated"
+                elif websocket:
+                    assert gw.close_session(session.session_id)
+                    if change == "replace":
+                        gw.create_session("triage", client_id="c", session_id=session.session_id)
+                elif change == "replace":
+                    gw.register_hook(_hook())
+                else:
+                    gw.get_hook("github").enabled = False
             finally:
                 db.rollback()
-            with pytest.raises(asyncio.CancelledError):
+            if change == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            elif websocket:
                 await task
+                gw._send_to_client.assert_not_awaited()
+            else:
+                assert (await task).status_code == 503
         assert not runs and (not websocket or not gw._process_agent_message.await_count)
         assert await asyncio.to_thread(store.reserve, key) is not already_owned
+
+
+async def test_closed_session_cannot_run_or_ack_while_recording():
+    async with _gateway([]) as (gw, _):
+        session = gw.create_session("triage", client_id="c")
+        gw._client_sessions["c"] = session.session_id
+        gw._send_to_client = AsyncMock()
+        gw._drive_turn = AsyncMock(return_value="ok")
+        store = gw._get_hook_idem_store()
+        record = store.record
+
+        def replace():
+            assert gw.close_session(session.session_id)
+            gw.create_session("triage", client_id="c", session_id=session.session_id)
+
+        loop = asyncio.get_running_loop()
+
+        def record_and_replace(key):
+            record(key)
+            loop.call_soon_threadsafe(replace)
+
+        with patch.object(store, "record", record_and_replace):
+            await gw._handle_client_message("c", {"type": "message", "content": "x", "request_id": "a"})
+        await _until(lambda: not session._queue_running)
+        assert gw.get_session(session.session_id) is not session
+        gw._drive_turn.assert_not_awaited()
+        gw._send_to_client.assert_not_awaited()
+        assert not store.reserve(f"op:{session.session_id}:a")
+
+
+async def test_history_probe_failure_keeps_serving_and_recovers(clock, monkeypatch):
+    await _overdue(clock)
+    path, stat = WebSocketGateway._hook_db_path(), Path.stat
+    connect = SqliteIdempotencyStore._connect
+    blocked, runs = True, []
+
+    def probe(file, *args, **kwargs):
+        if file == path and blocked:
+            raise OSError("temporary storage failure")
+        return stat(file, *args, **kwargs)
+
+    def open_db(store):
+        if blocked:
+            raise sqlite3.OperationalError()
+        return connect(store)
+
+    loop = asyncio.get_running_loop()
+    later = loop.call_later
+    monkeypatch.setattr(loop, "call_later", lambda delay, *a, **kw:
+                        later(0.05 if delay == 30 else delay, *a, **kw))
+    monkeypatch.setattr(Path, "stat", probe)
+    monkeypatch.setattr(SqliteIdempotencyStore, "_connect", open_db)
+    async with _gateway(runs) as (_, client):
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.post("/hooks/github", json={})).status_code == 503
+        blocked = False
+        await _receipts("completed")
+        assert len(runs) == 1
 
 
 async def test_reload_before_boot_scan_does_not_bypass_old_receipt(clock):
@@ -514,6 +608,23 @@ async def test_waiting_for_admission_is_not_execution(change, clock):
         async with _gateway(runs, gate=gate):
             await _receipts("completed")
             assert len(runs) == 1
+
+
+@pytest.mark.parametrize("change", ["route", "target"])
+async def test_immediate_hook_rechecks_after_admission(change):
+    runs, gate = [], build_admission_gate(max_concurrent_runs=1, queue_depth=1)
+    async with _gateway(runs, gate=gate) as (gw, client):
+        async with gate.admit():
+            post = asyncio.create_task(client.post("/hooks/github", json={}))
+            await _until(lambda: gate.queued)
+            if change == "route":
+                gw.unregister_hook("github")
+            else:
+                gw._agents["triage"] = object()
+        assert (await post).status_code == 503 and not runs
+        gw.register_hook(_hook())
+        assert (await client.post("/hooks/github", json={})).status_code == 200
+        assert len(runs) == 1
 
 
 @pytest.mark.parametrize("borrow", [False, True])
@@ -832,17 +943,20 @@ async def test_duplicates_and_overflow_skip_full_render(clock, monkeypatch):
         assert rendered == [("a", True)]
 
 
-async def test_render_budget_counts_fences_once_and_preserves_immediate_output(clock, monkeypatch):
-    hook, runs = _hook(), []
+@pytest.mark.parametrize("session", [None, " A ", " {sha} ", " {missing} "])
+async def test_render_budget_counts_fences_once_and_preserves_immediate_output(clock, monkeypatch, session):
+    hook, runs = _hook(session_key=session), []
     hook.message = "rev: {sha} / {{ payload.sha }}"
     event = {"sha": "新"}
     rendered = hook.resolve_message(event)
     size = len(rendered.encode()) + len(hook.resolve_session_key(event).encode())
-    async with _gateway(runs, hook=hook) as (_, client):
+    async with _gateway(runs, hook=hook) as (gw, client):
         monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size - 1)
         assert (await client.post("/hooks/github", json=event)).status_code == 200
         assert runs == [rendered]
-        assert (await client.post("/hooks/github", json={**event, "pr": 1})).status_code == 503
+        with patch.object(gw, "_prepare_hook", wraps=gw._prepare_hook) as render:
+            assert (await client.post("/hooks/github", json={**event, "pr": 1})).status_code == 503
+            render.assert_not_called()
         monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size)
         assert (await client.post("/hooks/github", json={**event, "pr": 1})).status_code == 202
 

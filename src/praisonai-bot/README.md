@@ -18,8 +18,12 @@ when the installed core supports that budget.
 
 ### Recover a coalesced webhook after a restart
 
-Keep `~/.praisonai/state/hook_idempotency.sqlite` across restarts. With the
-default SQLite store, `POST /hooks/<path>` returns **202** for a grouped event
+Persist the entire `~/.praisonai/state/` directory across restarts. Keep
+`hook_idempotency.sqlite` together with `hook_idempotency.sqlite-wal` when
+present: the [SQLite write-ahead log](https://www.sqlite.org/wal.html#the_wal_file)
+can contain committed work that has not reached the main file.
+
+With the default SQLite store, `POST /hooks/<path>` returns **202** for a grouped event
 only after saving its ID and updating its group together. If the hook relies
 on gateway authentication, set `GATEWAY_AUTH_TOKEN` or `GatewayConfig.auth_token`
 explicitly. A temporary SDK token cannot support durable intake. A hook with

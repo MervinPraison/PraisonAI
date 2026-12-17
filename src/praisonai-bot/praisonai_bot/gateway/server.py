@@ -301,30 +301,35 @@ _RETRYABLE_TURN_ERRORS = frozenset({"rate_limit", "overloaded", "transient", "id
 _HOOK_MAX_BODY_BYTES = 25 * 1024 * 1024
 
 
-async def _reserve_sqlite_hook(store, key: str):
-    """Cancellation before dispatch cannot stop a SQLite thread already waiting for a lock."""
+async def _reserve_sqlite_hook(store, key: str, current=None):
+    """Keep a reservation only if the caller still owns the route or session."""
     claim = asyncio.create_task(asyncio.to_thread(store._reserve_with_stamp, key))
+    keep = False
     try:
         stamp, receipt = await asyncio.shield(claim)
-    except asyncio.CancelledError:
-        try:
-            stamp, _ = await claim
-            if stamp is not None:
-                await asyncio.to_thread(store.release, key, reserved_at=stamp)
-        except (sqlite3.Error, OSError):
-            logger.warning("Could not settle cancelled hook reservation")
-        raise
-    return stamp is not None, receipt
+        keep = current is None or current()
+        return (stamp, receipt) if keep else None
+    finally:
+        if not keep:
+            # Cancellation cannot stop a thread waiting for a SQLite writer.
+            # Release only a new claim, never a duplicate or replacement lease.
+            try:
+                stamp, _ = await claim
+                if stamp is not None:
+                    await asyncio.to_thread(store.release, key, reserved_at=stamp)
+            except (sqlite3.Error, OSError):
+                logger.warning("Could not settle interrupted hook reservation")
 
 
-async def _hook_store_call(store, operation: str, key: str):
+async def _hook_store_call(store, operation: str, key: str, current=None):
     """SQLite can wait for another writer; memory reservations stay on the loop."""
     from ..bots._idempotency import SqliteIdempotencyStore
 
     method = getattr(store, operation)
     if isinstance(store, SqliteIdempotencyStore):
         if operation == "reserve":
-            return (await _reserve_sqlite_hook(store, key))[0]
+            claim = await _reserve_sqlite_hook(store, key, current)
+            return None if claim is None else claim[0] is not None
         return await asyncio.to_thread(method, key)
     return method(key)
 
@@ -2879,6 +2884,9 @@ class WebSocketGateway:
             if hook is None or not getattr(hook, "enabled", True):
                 return JSONResponse({"error": "hook not found"}, status_code=404)
 
+            from .hook_coalescer import _policy
+
+            policy = _policy(self, hook)
             # Token auth (gateway ``auth_token`` or hook ``auth``) is required
             # unless the hook explicitly opted into ``signature_only`` (#6034);
             # ``HookConfig`` only allows that with a secret and a replay-bounded
@@ -2964,6 +2972,15 @@ class WebSocketGateway:
                     return unavailable("Set GATEWAY_AUTH_TOKEN or hook auth for durable coalescing")
 
                 store = await self._sqlite_hook_store() if durable else self._get_hook_idem_store()
+
+                def route_current():
+                    return (
+                        self._hook_idem is store and self.get_hook(path) is hook and hook.enabled
+                        and _policy(self, hook) == policy
+                    )
+
+                if not route_current():
+                    return unavailable("Hook configuration changed; retry")
                 if self._hook_fallback_hit(idem):
                     return JSONResponse(duplicate)
 
@@ -2972,32 +2989,35 @@ class WebSocketGateway:
                     # SQLite admits both the event and the pending group or neither.
                     if not isinstance(store, SqliteIdempotencyStore):
                         return unavailable()
-                    if self.get_hook(path) is not hook or (
-                        generation is not None and generation != self._auth_generation()
-                    ):
-                        return unavailable("Hook configuration changed; retry")
                     receipt = await self._get_hook_coalescer().submit_durable(
-                        self, store, idem, group, hook, payload,
+                        self, store, idem, group, hook, payload, policy,
                     )
                     if receipt is None:
                         return unavailable()
                     if receipt[0] == "immediate":
                         return JSONResponse(duplicate)
+                    if receipt[0] == "inflight":
+                        return JSONResponse({**duplicate, "state": "executing"}, status_code=202)
                 elif not durable and self._hook_coalescer is not None:
                     receipt = await self._hook_coalescer.retained_receipt(idem)
-                    if self._hook_idem is not store:
+                    if not route_current():
                         return unavailable("Hook configuration changed; retry")
 
                 if receipt is None:
                     if isinstance(store, SqliteIdempotencyStore):
                         # A retry can omit the grouping field. Read its receipt
                         # atomically with the reservation decision.
-                        reserved, receipt = await _reserve_sqlite_hook(store, idem)
-                        if not reserved and receipt is None:
+                        claim = await _reserve_sqlite_hook(store, idem, route_current)
+                        if claim is None:
+                            return unavailable("Hook configuration changed; retry")
+                        stamp, receipt = claim
+                        if stamp is None and receipt is None:
                             return JSONResponse(duplicate)
                     elif durable and await asyncio.to_thread(self._has_hook_history):
                         # The route may no longer coalesce; its prior receipts still count.
                         return unavailable()
+                    elif not route_current():
+                        return unavailable("Hook configuration changed; retry")
                     elif not store.reserve(idem):
                         return JSONResponse(duplicate)
             except UnicodeEncodeError:
@@ -3016,11 +3036,17 @@ class WebSocketGateway:
                     body["pending"] = count
                 return JSONResponse(body, status_code=status)
 
+            async def release():
+                if isinstance(store, SqliteIdempotencyStore):
+                    await asyncio.to_thread(store.release, idem, reserved_at=stamp)
+                else:
+                    store.release(idem)
+
             # Memory and Redis retain the process-local burst buffer (#5867).
             if group is not None:
                 pending = self._get_hook_coalescer().submit(group, hook, payload)
                 if pending is None:
-                    await _hook_store_call(store, "release", idem)
+                    await release()
                     return JSONResponse(
                         {"ok": False, "error": "too many pending coalesced groups"},
                         status_code=503, headers={"Retry-After": "30"},
@@ -3032,9 +3058,9 @@ class WebSocketGateway:
                 )
 
             try:
-                result = await self._run_hook(hook, payload)
+                result = await self._run_hook(hook, payload, route_current=route_current)
             except Exception as e:  # noqa: BLE001
-                await _hook_store_call(store, "release", idem)
+                await release()
                 logger.error("Hook '%s' execution error: %s", path, e)
                 return JSONResponse(
                     {"ok": False, "error": str(e)}, status_code=500,
@@ -3046,7 +3072,9 @@ class WebSocketGateway:
             elif ok:
                 store.record(idem)
             else:
-                await _hook_store_call(store, "release", idem)
+                await release()
+                if result.get("configuration_changed"):
+                    return unavailable("Hook configuration changed; retry")
             status = 200 if ok else 500
             return JSONResponse(result, status_code=status)
 
@@ -5054,13 +5082,28 @@ class WebSocketGateway:
                         ).hexdigest()
                         # Enqueue can suspend while HTTP intake recovers SQLite.
                         # Resolve this claim on the store that granted it.
+                        principal = self._client_principals.get(client_id)
                         request_store = await self._websocket_request_store()
+
+                        def session_current():
+                            return (
+                                self._sessions.get(session_id) is session and session.is_active
+                                and self._client_sessions.get(client_id) == session_id
+                                and self._client_principals.get(client_id) == principal
+                                and self._client_has_scope(client_id, OperatorScope.WRITE)
+                            )
+
+                        if not session_current():
+                            return True
                         try:
                             fresh = not self._hook_fallback_hit(rid_key) and await _hook_store_call(
                                 request_store, "reserve", rid_key,
+                                lambda: self._hook_idem is request_store and session_current(),
                             )
                         except Exception:  # pragma: no cover - defensive
-                            fresh = True
+                            fresh = True if session_current() else None
+                        if fresh is None:
+                            return True
                         if not fresh:
                             await self._send_to_client(
                                 client_id,
@@ -5071,9 +5114,7 @@ class WebSocketGateway:
                             return True
                         receipts = session._request_receipts
                         receipts.pop(request_id, None)
-                        request_receipt = _RequestReceipt(
-                            fingerprint, principal=self._client_principals.get(client_id)
-                        )
+                        request_receipt = _RequestReceipt(fingerprint, principal=principal)
                         receipts[request_id] = request_receipt
                         if len(receipts) > _MAX_REQUEST_RECEIPTS:
                             receipts.pop(next(iter(receipts)))
@@ -5168,6 +5209,8 @@ class WebSocketGateway:
                         finally:
                             request_receipt.recording.set()
                             request_receipt.recording = None
+                        if not session_current():
+                            return True  # never send this ack to a replacement session
 
                     # Provisional acknowledgement: the turn was accepted/enqueued
                     # but is not yet resolved. A distinct status lets clients tell
@@ -5693,8 +5736,11 @@ class WebSocketGateway:
                 session._inflight_unstarted = True
                 # The off-loop record must not let a fast turn overtake its
                 # accepted frame. Keep this wait inside the stop-epoch checks.
-                if receipt is not None and receipt.recording is not None:
-                    await receipt.recording.wait()
+                if receipt is not None:
+                    if receipt.recording is not None:
+                        await receipt.recording.wait()
+                    if not session.is_active or self._sessions.get(session.session_id) is not session:
+                        return
 
                 # Wire streaming relay if agent has a stream_emitter.
                 # ``relay_futures`` collects the cross-thread sends the relay
@@ -7246,6 +7292,9 @@ class WebSocketGateway:
             return self._hook_db_path().stat().st_size > 0
         except FileNotFoundError:
             return False
+        except OSError:
+            # Unknown is not empty. Let recovery retry without preventing serve().
+            return True
 
     def _hook_fallback_hit(self, key: str) -> bool:
         """Honor HTTP and WebSocket IDs from an outage until their normal expiry."""
@@ -7401,7 +7450,7 @@ class WebSocketGateway:
         return hook.resolve_session_key(payload), message or ""
 
     async def _run_hook(
-        self, hook: Any, payload: Dict[str, Any], *, coalesced: int = 1
+        self, hook: Any, payload: Dict[str, Any], *, coalesced: int = 1, route_current=None,
     ) -> Dict[str, Any]:
         """Execute a hook: resolve session, run agent (or wake), deliver.
 
@@ -7411,10 +7460,11 @@ class WebSocketGateway:
         Returns a JSON-serializable result dict describing what happened.
         """
         session, message = self._prepare_hook(hook, payload)
-        return await self._run_prepared_hook(hook, session, message, coalesced)
+        return await self._run_prepared_hook(hook, session, message, coalesced, route_current=route_current)
 
     async def _run_prepared_hook(
-        self, hook: Any, session_key: str, message: str, coalesced: int, *, policy: str | None = None,
+        self, hook: Any, session_key: str, message: str, coalesced: int, *,
+        policy: str | None = None, route_current=None,
     ) -> dict[str, Any]:
         # deliver_only (#3165): the rendered message *is* the delivered content
         # — route it straight through ``deliver_to`` with no LLM turn, for
@@ -7500,6 +7550,10 @@ class WebSocketGateway:
                 from ..bots._admission import AdmissionRejected
                 try:
                     async with gate.admit(session_id=session_key):
+                        if route_current is not None and (
+                            not route_current() or self._agents.get(agent_id) is not agent
+                        ):
+                            return {"ok": False, "configuration_changed": True}
                         reply = await self._dispatch_agent_turn(agent, message)
                 except AdmissionRejected as rej:
                     return {
