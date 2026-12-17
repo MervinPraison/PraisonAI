@@ -11,10 +11,12 @@
  * one that fails, because nobody notices. Each check below locks in a real
  * regression guard for Stage 2D and earlier release incidents.
  */
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { releaseVersion } from '../../tools/set-release-version.mjs';
+import { releaseVersion, setReleaseVersion } from '../../tools/set-release-version.mjs';
 
 const root = new URL('../../../../', import.meta.url);
 const workflow = readFileSync(new URL('.github/workflows/desktop-release.yml', root), 'utf8');
@@ -587,6 +589,8 @@ test('homebrew-cask job updates Casks/praisonai.rb safely for stable releases on
                'homebrew-cask URL must preserve original tag prefix');
   assert.match(caskJob, /~\/Library\/Application Support\/PraisonAI/,
                'homebrew-cask zap must clean up ~/Library/Application Support/PraisonAI');
+  assert.match(caskJob, /binary "#\{appdir\}\/PraisonAI\.app\/Contents\/MacOS\/praisonai-desktop"/,
+               'homebrew-cask must expose the praisonai-desktop CLI binary symlink');
   assert.match(caskJob, /Casks\/praisonai\.rb/,
                'homebrew-cask must write Casks/praisonai.rb');
   assert.match(caskJob, /git commit -m "chore\(cask\): bump praisonai to \$\{TAG\}"/,
@@ -597,4 +601,68 @@ test('homebrew-cask job updates Casks/praisonai.rb safely for stable releases on
                       'homebrew-cask must not embed HOMEBREW_TAP_TOKEN directly in git remote URLs');
   assert.ok(install.includes('brew install --cask mervinpraison/tap/praisonai'),
             'INSTALL.md must document the Homebrew Cask install command');
+});
+
+test('tauri.windows.conf.json uses object-map bundle.resources for engine and CLI shim', () => {
+  const winConf = JSON.parse(
+    readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.windows.conf.json', root), 'utf8'));
+  assert.equal(winConf.$schema, 'https://schema.tauri.app/config/2',
+               'tauri.windows.conf.json must declare the Tauri v2 $schema');
+  const resources = winConf.bundle?.resources;
+  assert.ok(resources && typeof resources === 'object' && !Array.isArray(resources),
+            'tauri.windows.conf.json bundle.resources must be an object map');
+  assert.equal(resources['../engine'], 'engine',
+               'tauri.windows.conf.json must keep "../engine": "engine"');
+  assert.equal(resources['bin/praisonai-desktop.cmd'], 'bin/praisonai-desktop.cmd',
+               'tauri.windows.conf.json must bundle bin/praisonai-desktop.cmd');
+});
+
+test('Windows CLI shim hardens CWD PATH lookup, skips WindowsApps stub, and reads desktop_version.txt', () => {
+  const cmd = readFileSync(
+    new URL('src/praisonai-desktop/src-tauri/bin/praisonai-desktop.cmd', root), 'utf8');
+  assert.match(cmd, /set\s+"NoDefaultCurrentDirectoryInExePath=1"/,
+               'praisonai-desktop.cmd must set NoDefaultCurrentDirectoryInExePath=1 to prevent CWD hijack');
+  assert.match(cmd, /WindowsApps/,
+               'praisonai-desktop.cmd must skip Microsoft\\WindowsApps Python alias stubs');
+  assert.match(cmd, /desktop_version\.txt/,
+               'praisonai-desktop.cmd must read engine\\desktop_version.txt');
+});
+
+test('Windows NSIS hooks register PATH safely with CreateSubKey, escaped $$ vars, and native SendMessage', () => {
+  assert.match(nsisHooks, /!macro\s+NSIS_HOOK_POSTINSTALL/,
+               'hooks.nsh must define NSIS_HOOK_POSTINSTALL');
+  assert.match(nsisHooks, /CreateSubKey\('Environment'\)/,
+               'NSIS_HOOK_POSTINSTALL must use CreateSubKey so fresh profiles without HKCU\\Environment work');
+  assert.match(nsisHooks, /\$\$b=\$\$env:PRAISONAI_BIN_DIR/,
+               'hooks.nsh must escape PowerShell $ variables as $$ for makensis');
+  assert.match(nsisHooks, /SendMessage\s+0xffff\s+0x1a\s+0\s+"STR:Environment"\s+\/TIMEOUT=5000/,
+               'hooks.nsh must broadcast WM_SETTINGCHANGE with native SendMessage 0xffff 0x1a');
+  // Ensure no unescaped PowerShell $var remains inside the PowerShell command lines.
+  for (const line of nsisHooks.split('\n')) {
+    if (line.includes('powershell.exe')) {
+      const stripped = line.replace(/\$\$/g, '');
+      assert.doesNotMatch(stripped, /\$[A-Za-z_]/,
+                          `unescaped PowerShell variable found in NSIS hook line: ${line}`);
+    }
+  }
+});
+
+test('tools/set-release-version.mjs stamps engine/desktop_version.txt', () => {
+  const toolSrc = readFileSync(
+    new URL('src/praisonai-desktop/tools/set-release-version.mjs', root), 'utf8');
+  assert.match(toolSrc, /desktop_version\.txt/,
+               'set-release-version.mjs must reference desktop_version.txt');
+
+  const dir = mkdtempSync(join(tmpdir(), 'praisonai-ver-'));
+  try {
+    const cfgPath = join(dir, 'tauri.conf.json');
+    const verPath = join(dir, 'desktop_version.txt');
+    writeFileSync(cfgPath, JSON.stringify({ version: '0.1.0' }, null, 2));
+    const version = setReleaseVersion('v4.9.1', cfgPath, verPath);
+    assert.equal(version, '4.9.1');
+    assert.equal(JSON.parse(readFileSync(cfgPath, 'utf8')).version, '4.9.1');
+    assert.equal(readFileSync(verPath, 'utf8').trim(), '4.9.1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

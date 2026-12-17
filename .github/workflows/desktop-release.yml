@@ -756,6 +756,7 @@ jobs:
             depends_on macos: ">= :ventura"
 
             app "PraisonAI.app"
+            binary "#{appdir}/PraisonAI.app/Contents/MacOS/praisonai-desktop"
 
             zap trash: [
               "~/Library/Application Support/PraisonAI",

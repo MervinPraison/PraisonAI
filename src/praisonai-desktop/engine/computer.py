@@ -2665,6 +2665,8 @@ class _ComputerVoiceController:
         mode: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         norm_vm = str(voice_mode or "hands-free").strip().lower().replace("_", "-")
+        if norm_vm == "push-to-talk":
+            norm_vm = "ptt"
         if norm_vm not in VALID_VOICE_MODES:
             return 400, {
                 "ok": False,
@@ -4093,10 +4095,13 @@ class ComputerManager:
         sess = self.get_session()
         with self._lock:
             retention = self._retention
+        with self._task_lock:
+            active_task_id = self._active_task_id
         return {
             **sess,
             "retention": retention,
             "available": _computer_sdk_available(),
+            "active_task_id": active_task_id,
         }
 
     def _invalidate_cloud_tools_locked(self) -> None:
@@ -6014,6 +6019,7 @@ class ComputerManager:
                 exec_summary = label
                 route_tier = "desktop_gui"
                 blocked_reason = ""
+                requires_confirmation = False
                 engine_recorded_action = False
                 if tools is not None and getattr(tools, "engine", None) is not None:
                     engine_obj = tools.engine
@@ -6029,6 +6035,9 @@ class ComputerManager:
                         )
                         exec_summary = scrub_text(str(getattr(res, "message", "") or label))
                         blocked_reason = str(getattr(res, "blocked_reason", "") or "")
+                        requires_confirmation = bool(
+                            (getattr(res, "metadata", None) or {}).get("requires_confirmation")
+                        )
                         delivered = str(getattr(res, "delivered_via", "") or "")
                         route_tier = (
                             delivered
@@ -6068,6 +6077,7 @@ class ComputerManager:
                                 "thought": thought,
                                 "status": exec_status,
                                 "blocked_reason": blocked_reason,
+                                "requires_confirmation": requires_confirmation,
                                 "route_target": route_tier,
                             },
                         )
@@ -6083,13 +6093,26 @@ class ComputerManager:
                         "thought": thought,
                         "status": exec_status,
                         "blocked_reason": blocked_reason,
+                        "requires_confirmation": requires_confirmation,
                         "route_tier": route_tier,
                     },
                 )
                 history.append(f"Step {step}: {verb} -> {exec_status} ({exec_summary})")
                 low_blocked = blocked_reason.lower()
-                if any(tok in low_blocked for tok in ("preempt", "denied", "stopped", "timeout")):
-                    final_summary = f"Stopped after step {step} ({blocked_reason})."
+                no_overlay = getattr(tools, "overlay", None) is None and self._session_mgr.active_overlay is None
+                if any(
+                    tok in low_blocked
+                    for tok in ("preempt", "denied", "stopped", "timeout", "timed_out", "tools_unavailable")
+                ) or (
+                    no_overlay
+                    and (
+                        requires_confirmation
+                        or "confirmation" in low_blocked
+                        or "review_mode_mutation" in low_blocked
+                    )
+                ):
+                    stop_reason = blocked_reason or ("confirmation_required" if requires_confirmation else exec_status)
+                    final_summary = f"Stopped after step {step} ({stop_reason})."
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,

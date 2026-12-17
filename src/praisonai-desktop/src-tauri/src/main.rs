@@ -4723,7 +4723,203 @@ fn ensure_data_dir() {
     }
 }
 
+/// Fast CLI dispatch before booting GTK/X11/WebKit/Tauri.
+///
+/// Handles `--version`, `open`, and (on Unix) `exec`s the bundled venv Python
+/// with `engine/cli.py` so `praisonai-desktop <cmd>` works natively via
+/// Homebrew Cask `binary` and Linux `/usr/bin/praisonai-desktop` with zero
+/// binary-name collisions and intact macOS notarization.
+fn maybe_dispatch_cli() {
+    use praisonai_desktop_core::engine_paths::{
+        expand_tilde, parse_cli_dispatch, should_dispatch_cli, CliDispatchAction,
+    };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !should_dispatch_cli(&args) {
+        return;
+    }
+
+    match parse_cli_dispatch(&args) {
+        // Instant Rust-side --version / -V (no Python startup, works pre-venv).
+        CliDispatchAction::Version { json } => {
+            let ver = env!("PRAISONAI_DESKTOP_VERSION");
+            if json {
+                println!("{{\"name\":\"praisonai-desktop\",\"version\":\"{ver}\"}}");
+            } else {
+                println!("praisonai-desktop {ver}");
+            }
+            std::process::exit(0);
+        }
+        // `praisonai-desktop open` launches or focuses the GUI cleanly.
+        CliDispatchAction::Open { home, help } => {
+            if help {
+                println!(
+                    "usage: praisonai-desktop open\n\nLaunch or focus the PraisonAI Desktop window."
+                );
+                std::process::exit(0);
+            }
+            let expanded_home = home.map(|h| expand_tilde(&h, home_dir().as_deref()));
+            if let Some(ref h) = expanded_home {
+                std::env::set_var("PRAISONAI_DESKTOP_HOME", h);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+                    if let Some(bundle) = praisonai_desktop_core::engine_paths::app_bundle(&canon) {
+                        let mut cmd = std::process::Command::new("/usr/bin/open");
+                        if let Some(ref h) = expanded_home {
+                            cmd.arg("--env")
+                                .arg(format!("PRAISONAI_DESKTOP_HOME={}", h.display()));
+                        }
+                        cmd.arg("-a").arg(&bundle);
+                        praisonai_desktop_core::reclaim::no_console(&mut cmd);
+                        let code = cmd.status().ok().and_then(|s| s.code()).unwrap_or(1);
+                        std::process::exit(code);
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                use std::process::Stdio;
+
+                let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                    || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+                if !has_display {
+                    eprintln!(
+                        "error: cannot open PraisonAI Desktop GUI: neither DISPLAY nor WAYLAND_DISPLAY is set."
+                    );
+                    std::process::exit(1);
+                }
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("error: could not locate executable path: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let mut cmd = std::process::Command::new(&exe);
+                if let Some(ref h) = expanded_home {
+                    cmd.env("PRAISONAI_DESKTOP_HOME", h);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                praisonai_desktop_core::reclaim::no_console(&mut cmd);
+                // Detach into a new session so the CLI returns immediately.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                match cmd.spawn() {
+                    Ok(_) => std::process::exit(0),
+                    Err(e) => {
+                        eprintln!("error: failed to launch {}: {e}", exe.display());
+                        std::process::exit(1);
+                    }
+                }
+            }
+            // Bare macOS dev binaries or Windows fall through to Tauri (single-instance focuses GUI).
+        }
+        CliDispatchAction::Python { home } => {
+            #[cfg(unix)]
+            {
+                use praisonai_desktop_core::engine_paths::{
+                    resolve_cli, resolve_cli_python, resource_dir_candidates, RealFs as EngineFs,
+                };
+                use std::collections::BTreeMap;
+                use std::os::unix::process::CommandExt;
+
+                let exe = match std::env::current_exe() {
+                    Ok(p) => std::fs::canonicalize(&p).unwrap_or(p),
+                    Err(e) => {
+                        eprintln!("error: could not locate executable path: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let appdir = env_path("APPDIR");
+                let res_dirs =
+                    resource_dir_candidates(&exe, appdir.as_deref(), Platform::current());
+                let cli_layout = match resolve_cli(
+                    env_path("PRAISONAI_CLI").as_deref(),
+                    &res_dirs,
+                    checkout_root().as_deref(),
+                    &EngineFs,
+                ) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+
+                let user_home = home_dir();
+                let effective_home = home.or_else(|| env_path("PRAISONAI_DESKTOP_HOME"));
+                let default_data = data_dir(
+                    None,
+                    user_home.as_deref(),
+                    Platform::current(),
+                    app_data_root().as_deref(),
+                );
+                let path_env = std::env::var("PATH").ok();
+                let python = match resolve_cli_python(
+                    effective_home.as_deref(),
+                    default_data.as_deref(),
+                    env_path("PRAISONAI_PYTHON").as_deref(),
+                    checkout_root().as_deref(),
+                    user_home.as_deref(),
+                    path_env.as_deref(),
+                    Platform::current(),
+                    &EngineFs,
+                ) {
+                    Ok(py) => py,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+
+                let mut cmd = std::process::Command::new(&python);
+                cmd.arg(&cli_layout.script).args(&args);
+                if let Ok(layout) = venv_root_for_python(&python, &RealFs, Platform::current()) {
+                    let inherited: BTreeMap<String, String> = std::env::vars().collect();
+                    let clean = praisonai_desktop_core::venv_resolve::spawn_env(
+                        &layout,
+                        &inherited,
+                        Platform::current(),
+                    );
+                    cmd.env_clear();
+                    for (k, v) in clean {
+                        cmd.env(k, v);
+                    }
+                } else {
+                    cmd.env_remove("PYTHONPATH");
+                    cmd.env_remove("PYTHONHOME");
+                    cmd.env_remove("PYTHONSTARTUP");
+                }
+                cmd.env("PYTHONUTF8", "1");
+                cmd.env("PYTHONIOENCODING", "utf-8");
+                cmd.env("PRAISONAI_DESKTOP_VERSION", env!("PRAISONAI_DESKTOP_VERSION"));
+                praisonai_desktop_core::reclaim::no_console(&mut cmd);
+                let err = cmd.exec();
+                eprintln!("error: failed to exec {}: {err}", python.display());
+                std::process::exit(1);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = home;
+            }
+        }
+    }
+}
+
 fn main() {
+    maybe_dispatch_cli();
     breadcrumb(false);
     // Apply defensive Linux NVIDIA/Wayland WebKitGTK environment before GTK init.
     praisonai_desktop_core::computer::linux_webkit_env::configure_linux_webkit_env();

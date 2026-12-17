@@ -486,6 +486,193 @@ def run_start_session(
     }
 
 
+def _resolve_target(explicit: Optional[str]) -> str:
+    if explicit is not None:
+        raw = explicit.strip().lower()
+    else:
+        raw = (os.environ.get("PRAISONAI_COMPUTER_TARGET") or "").strip().lower() or "local"
+    if raw not in ("local", "desktop"):
+        raise ValueError(f"Unsupported --target {raw!r}; expected 'local' or 'desktop'.")
+    return raw
+
+
+def _resolve_target_option(explicit: Optional[str]) -> str:
+    try:
+        return _resolve_target(explicit)
+    except ValueError as exc:
+        import typer  # type: ignore
+
+        raise typer.BadParameter(str(exc), param_hint="'--target'") from exc
+
+
+def _validate_desktop_candidate(path: str) -> Optional[List[str]]:
+    """Validate a candidate ``praisonai-desktop`` CLI entrypoint across platforms."""
+    if not path:
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.isfile(expanded):
+        return None
+    lower = expanded.lower()
+    if lower.endswith(".py"):
+        return [sys.executable, expanded]
+
+    if sys.platform.startswith("win"):
+        # Tauri GUI subsystem .exe has no console/CLI dispatch.
+        if lower.endswith(".exe"):
+            return None
+        if lower.endswith((".cmd", ".bat")):
+            real = os.path.realpath(expanded)
+            sibling_cli = os.path.join(
+                os.path.dirname(os.path.dirname(real)), "engine", "cli.py"
+            )
+            if not os.path.isfile(sibling_cli):
+                alt_cli = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(expanded))),
+                    "engine",
+                    "cli.py",
+                )
+                if os.path.isfile(alt_cli):
+                    sibling_cli = alt_cli
+            if os.path.isfile(sibling_cli):
+                py_candidates: List[str] = []
+                env_py = (os.environ.get("PRAISONAI_PYTHON") or "").strip()
+                if env_py:
+                    py_candidates.append(os.path.expanduser(env_py))
+                appdata = (os.environ.get("APPDATA") or "").strip()
+                if appdata:
+                    py_candidates.append(
+                        os.path.join(appdata, "PraisonAI", "venv", "Scripts", "python.exe")
+                    )
+                for py_cand in py_candidates:
+                    if py_cand and os.path.isfile(py_cand):
+                        return [py_cand, sibling_cli]
+                return [sys.executable, sibling_cli]
+            return [expanded]
+        return [expanded]
+
+    if sys.platform == "darwin":
+        real = os.path.realpath(expanded)
+        marker = f"{os.sep}Contents{os.sep}MacOS{os.sep}"
+        if marker in real:
+            bundle_root = real.split(marker, 1)[0]
+            if bundle_root.endswith(".app"):
+                # Only dispatch into an installed .app bundle that actually ships engine/cli.py
+                # (pre-CLI-parity <=v4.9.4 bundles would otherwise launch the GUI window).
+                bundled_cli = os.path.join(
+                    bundle_root, "Contents", "Resources", "engine", "cli.py"
+                )
+                if not os.path.isfile(bundled_cli):
+                    return None
+        return [expanded]
+
+    # Linux and other POSIX platforms
+    real = os.path.realpath(expanded)
+    parent_dir = os.path.dirname(real)
+    if os.path.basename(parent_dir) == "bin":
+        prefix = os.path.dirname(parent_dir)
+        prefix_cli = os.path.join(prefix, "lib", "PraisonAI", "engine", "cli.py")
+        system_cli = "/usr/lib/PraisonAI/engine/cli.py"
+        if not (os.path.isfile(prefix_cli) or os.path.isfile(system_cli)):
+            return None
+    return [expanded]
+
+
+def resolve_desktop_cli_command() -> Optional[List[str]]:
+    """Locate the installed ``praisonai-desktop`` CLI entrypoint without network I/O."""
+    import shutil
+
+    override = (os.environ.get("PRAISONAI_DESKTOP_CLI") or "").strip()
+    if override:
+        resolved = _validate_desktop_candidate(override)
+        if resolved is not None:
+            return resolved
+
+    which_name = (
+        "praisonai-desktop.cmd"
+        if sys.platform.startswith("win")
+        else "praisonai-desktop"
+    )
+    on_path = shutil.which(which_name)
+    if on_path:
+        resolved = _validate_desktop_candidate(on_path)
+        if resolved is not None:
+            return resolved
+
+    if sys.platform == "darwin":
+        for app_bundle in (
+            "/Applications/PraisonAI.app",
+            os.path.expanduser("~/Applications/PraisonAI.app"),
+        ):
+            app_bin = os.path.join(app_bundle, "Contents", "MacOS", "praisonai-desktop")
+            resolved = _validate_desktop_candidate(app_bin)
+            if resolved is not None:
+                return resolved
+    elif sys.platform.startswith("win"):
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            cmd_path = os.path.join(local_app, "PraisonAI", "bin", "praisonai-desktop.cmd")
+            resolved = _validate_desktop_candidate(cmd_path)
+            if resolved is not None:
+                return resolved
+    else:
+        resolved = _validate_desktop_candidate("/usr/bin/praisonai-desktop")
+        if resolved is not None:
+            return resolved
+
+    # Monorepo checkout fallback (never touches network).
+    here = os.path.abspath(__file__)
+    # .../src/praisonai/praisonai/cli/commands/computer.py -> .../src/praisonai-desktop/engine/cli.py
+    src_dir = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
+    )
+    checkout_cli = os.path.join(src_dir, "praisonai-desktop", "engine", "cli.py")
+    return _validate_desktop_candidate(checkout_cli)
+
+
+def delegate_to_desktop_cli(cli_args: Sequence[str]) -> int:
+    """Delegate a ``praisonai computer --target desktop`` call to ``praisonai-desktop``."""
+    import subprocess
+
+    cmd = resolve_desktop_cli_command()
+    if not cmd:
+        raise FileNotFoundError(
+            "PraisonAI Desktop CLI was not found on PATH or in standard install locations. "
+            "Install PraisonAI Desktop (e.g. `brew install --cask mervinpraison/tap/praisonai`) "
+            "or omit `--target desktop` to run locally."
+        )
+    proc = subprocess.run([*cmd, *cli_args], check=False)
+    return int(proc.returncode)
+
+
+def _run_desktop_delegate(
+    cli_args: Sequence[str],
+    *,
+    json_output: bool = False,
+) -> int:
+    """Delegate to ``praisonai-desktop`` and convert missing/unexec binary errors to exit 4."""
+    import typer  # type: ignore
+
+    try:
+        return int(delegate_to_desktop_cli(cli_args))
+    except (FileNotFoundError, OSError) as exc:
+        if json_output:
+            typer.echo(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": "desktop_cli_not_found",
+                        "error": str(exc),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                ),
+                err=True,
+            )
+        else:
+            typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=4) from exc
+
+
 def _build_typer_app() -> Any:
     try:
         import typer  # type: ignore
@@ -500,12 +687,22 @@ def _build_typer_app() -> Any:
 
     @typer_app.command("doctor")
     def doctor_cmd(
+        target: Optional[str] = typer.Option(
+            None,
+            "--target",
+            help="Execution target: local (default, zero-egress) | desktop (live PraisonAI Desktop app).",
+        ),
         json_output: bool = typer.Option(
             False,
             "--json",
-            help="Emit machine-readable zero-egress diagnostic JSON.",
+            help="Emit machine-readable diagnostic JSON.",
         ),
     ) -> None:
+        if _resolve_target_option(target) == "desktop":
+            d_args = ["computer", "doctor"]
+            if json_output:
+                d_args.append("--json")
+            raise typer.Exit(code=_run_desktop_delegate(d_args, json_output=json_output))
         report = collect_doctor_report()
         if json_output:
             typer.echo(json.dumps(report, indent=2, sort_keys=True))
@@ -533,12 +730,28 @@ def _build_typer_app() -> Any:
             "--show/--no-show",
             help="Display active SYSTEM_UI blocklist and privacy rules.",
         ),
+        target: Optional[str] = typer.Option(
+            None,
+            "--target",
+            help="Execution target: local (default) | desktop (live PraisonAI Desktop TCC status).",
+        ),
         json_output: bool = typer.Option(
             False,
             "--json",
             help="Emit permissions policy as JSON.",
         ),
     ) -> None:
+        if _resolve_target_option(target) == "desktop":
+            if app_scope:
+                typer.echo(
+                    "warning: --app-scope is ignored for `permissions --target desktop` "
+                    "(Desktop reports OS TCC status; pass --app/--app-scope to `start`).",
+                    err=True,
+                )
+            d_args = ["computer", "permissions"]
+            if json_output:
+                d_args.append("--json")
+            raise typer.Exit(code=_run_desktop_delegate(d_args, json_output=json_output))
         report = collect_permissions_report(app_scope=app_scope)
         if json_output:
             typer.echo(json.dumps(report, indent=2, sort_keys=True))
@@ -570,11 +783,12 @@ def _build_typer_app() -> Any:
         driver: str = typer.Option(
             "auto",
             "--driver",
-            help="Driver backend: auto | python | bridge | mock | docker | lume.",
+            help="Driver backend: auto | python | bridge | mock | host | docker | lume.",
         ),
         app_names: Optional[List[str]] = typer.Option(
             None,
             "--app",
+            "--app-scope",
             help="Allowed app name(s) for app-scope enforcement (repeatable).",
         ),
         goal: str = typer.Option(
@@ -582,8 +796,8 @@ def _build_typer_app() -> Any:
             "--goal",
             help="Optional natural-language desktop goal to run for up to --max-steps.",
         ),
-        max_steps: int = typer.Option(
-            1,
+        max_steps: Optional[int] = typer.Option(
+            None,
             "--max-steps",
             min=1,
             max=MAX_START_STEPS,
@@ -594,19 +808,103 @@ def _build_typer_app() -> Any:
             "--ollama-base-url",
             help="Optional Ollama server URL (defaults to OLLAMA_HOST or http://127.0.0.1:11434).",
         ),
+        allow_drive: bool = typer.Option(
+            False,
+            "--allow-drive",
+            help="Confirm live OS input in non-interactive --mode drive (desktop target).",
+        ),
+        local_only: Optional[bool] = typer.Option(
+            None,
+            "--local-only/--no-local-only",
+            help="Enforce or relax Local-Only Privacy Lock (desktop target).",
+        ),
+        target: Optional[str] = typer.Option(
+            None,
+            "--target",
+            help="Execution target: local (default) | desktop (delegate to live PraisonAI Desktop app).",
+        ),
         json_output: bool = typer.Option(
             False,
             "--json",
             help="Emit session startup result as JSON.",
         ),
     ) -> None:
+        if _resolve_target_option(target) == "desktop":
+            norm_mode = mode.strip().lower().replace("_", "-")
+            if norm_mode not in ("guide", "review", "drive", "dry-run"):
+                raise typer.BadParameter(
+                    f"Unsupported --mode {mode!r} for --target desktop; "
+                    "expected one of: guide, review, drive, dry-run.",
+                    param_hint="'--mode'",
+                )
+            goal_text = goal.strip()
+            driver_key = str(driver or "auto").strip().lower()
+            if driver_key not in ("auto", "host", "docker", "lume"):
+                typer.echo(
+                    f"warning: --driver {driver!r} is ignored for --target desktop "
+                    "(supported desktop targets: host, docker, lume).",
+                    err=True,
+                )
+            if ollama_base_url:
+                typer.echo(
+                    "warning: --ollama-base-url is ignored for --target desktop "
+                    "(Desktop manages its own Ollama configuration).",
+                    err=True,
+                )
+            if goal_text:
+                d_args: List[str] = ["computer", "task", "--mode", norm_mode]
+                if max_steps is not None:
+                    d_args.extend(["--max-steps", str(max_steps)])
+                if model:
+                    d_args.extend(["--model", model])
+                if driver_key in ("host", "docker", "lume"):
+                    d_args.extend(["--target", driver_key])
+                for a in (app_names or []):
+                    d_args.extend(["--scope", a])
+                if local_only is True:
+                    d_args.append("--local-only")
+                elif local_only is False:
+                    d_args.append("--no-local-only")
+                if allow_drive:
+                    d_args.append("--allow-drive")
+                if json_output:
+                    d_args.append("--json")
+                d_args.extend(["--", goal_text])
+            else:
+                if model:
+                    typer.echo(
+                        "warning: --model is ignored for --target desktop when --goal is not provided.",
+                        err=True,
+                    )
+                if max_steps is not None:
+                    typer.echo(
+                        "warning: --max-steps is ignored for --target desktop when --goal is not provided.",
+                        err=True,
+                    )
+                if allow_drive:
+                    typer.echo(
+                        "warning: --allow-drive is ignored for --target desktop when --goal is not provided.",
+                        err=True,
+                    )
+                d_args = ["computer", "session", "start", "--mode", norm_mode]
+                if driver_key in ("host", "docker", "lume"):
+                    d_args.extend(["--target", driver_key])
+                for a in (app_names or []):
+                    d_args.extend(["--scope", a])
+                if local_only is True:
+                    d_args.append("--local-only")
+                elif local_only is False:
+                    d_args.append("--no-local-only")
+                if json_output:
+                    d_args.append("--json")
+            raise typer.Exit(code=_run_desktop_delegate(d_args, json_output=json_output))
         result = run_start_session(
             mode=mode,
             model=model,
             driver=driver,
             apps=app_names,
             goal=goal,
-            max_steps=max_steps,
+            max_steps=max_steps if max_steps is not None else 1,
             ollama_base_url=ollama_base_url,
         )
         if json_output:
@@ -630,12 +928,29 @@ def _build_typer_app() -> Any:
             "--root-dir",
             help="Optional custom runs root directory.",
         ),
+        target: Optional[str] = typer.Option(
+            None,
+            "--target",
+            help="Execution target: local (default) | desktop (fetch replay from live Desktop app).",
+        ),
         json_output: bool = typer.Option(
             False,
             "--json",
             help="Emit structured replay timeline JSON.",
         ),
     ) -> None:
+        if _resolve_target_option(target) == "desktop":
+            if root_dir:
+                typer.echo(
+                    "warning: --root-dir is ignored for `replay --target desktop` "
+                    "(Desktop reads runs from its own data directory).",
+                    err=True,
+                )
+            d_args = ["computer", "runs", "replay"]
+            if json_output:
+                d_args.append("--json")
+            d_args.extend(["--", run_id])
+            raise typer.Exit(code=_run_desktop_delegate(d_args, json_output=json_output))
         data = run_replay_command(run_id, root_dir=root_dir)
         if json_output:
             typer.echo(json.dumps(data, indent=2, sort_keys=True))
@@ -659,12 +974,22 @@ def _build_typer_app() -> Any:
             max=5000,
             help="Iterations per benchmark.",
         ),
+        target: Optional[str] = typer.Option(
+            None,
+            "--target",
+            help="Execution target: local (default; benchmarks run locally only).",
+        ),
         json_output: bool = typer.Option(
             False,
             "--json",
             help="Emit benchmark timings as JSON.",
         ),
     ) -> None:
+        if target is not None and _resolve_target_option(target) == "desktop":
+            raise typer.BadParameter(
+                "Benchmarks run locally only; omit --target or pass --target local.",
+                param_hint="'--target'",
+            )
         if not offline:
             raise typer.BadParameter("Only --offline mode is supported for local micro-benchmarks.")
         data = run_offline_benchmark(iterations=iterations)
@@ -708,10 +1033,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entrypoint supporting both Typer and stdlib fallback."""
     resolved = _build_typer_app()
     if resolved is not None:
-        if argv is not None:
-            resolved(args=list(argv), standalone_mode=False)
-        else:
+        import click  # type: ignore
+
+        try:
+            if argv is not None:
+                ret = resolved(args=list(argv), standalone_mode=False)
+                if isinstance(ret, int) and not isinstance(ret, bool):
+                    return ret
+                return 0
             resolved()
+        except click.exceptions.Exit as exc:
+            return int(exc.exit_code)
+        except click.exceptions.ClickException as exc:
+            exc.show()
+            return int(exc.exit_code)
+        except SystemExit as exc:
+            if exc.code is None:
+                return 0
+            if isinstance(exc.code, int):
+                return exc.code
+            print(str(exc.code), file=sys.stderr)
+            return 1
         return 0
 
     # Minimal stdlib fallback when typer is not installed
