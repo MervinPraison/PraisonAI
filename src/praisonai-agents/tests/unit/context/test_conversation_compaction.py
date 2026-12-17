@@ -230,6 +230,36 @@ class TestConversationCompactor:
         analyze.assert_not_called()
         assert result == messages[-2:]
 
+    @pytest.mark.parametrize("legacy_tail_fits", [True, False], ids=["fits", "over_budget"])
+    def test_joining_tool_exchange_does_not_trigger_new_emergency_truncation(self, legacy_tail_fits):
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        analyze = Mock(return_value='{"main_topic": "Configuration lookup"}')
+        compactor = IntelligentConversationCompactor(
+            HybridConversationAnalyzer(llm_analyze_fn=analyze), min_compaction_ratio=1.0
+        )
+        messages = [
+            {"role": "system", "content": "Help the user inspect their project."},
+            {"role": "user", "content": "Find the latest configuration."},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "config", "type": "function", "function": {
+                    "name": "lookup", "arguments": '{"query": "' + "x" * 1000 + '"}',
+                }},
+            ]},
+            {"role": "tool", "tool_call_id": "config", "content": "configuration.yaml"},
+            {"role": "user", "content": "Use the file the lookup found."},
+        ]
+        legacy_tokens = estimate_messages_tokens(messages[:1]) + estimate_messages_tokens(messages[-2:])
+        target_tokens = legacy_tokens + int(legacy_tail_fits)
+
+        result, context = compactor.compact_conversation(messages, target_tokens, preserve_recent=2)
+
+        if legacy_tail_fits:
+            assert result == messages
+            assert context.original_message_count == len(messages)
+        else:
+            assert result == [messages[0], messages[-1]]
+
     def test_emergency_truncation_does_not_orphan_tool_results(self):
         """The emergency path must not keep a tool result without its call either."""
         compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())

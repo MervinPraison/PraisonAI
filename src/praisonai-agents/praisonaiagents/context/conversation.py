@@ -518,7 +518,8 @@ class IntelligentConversationCompactor:
         # Calculate tokens used by system messages and recent messages
         system_tokens = estimate_messages_tokens(system_msgs) if self.preserve_system_messages else 0
         # Normalize the legacy ``other_msgs[-preserve_recent:]`` boundary.
-        split = slice(-preserve_recent, None).indices(len(other_msgs))[0]
+        legacy_split = slice(-preserve_recent, None).indices(len(other_msgs))[0]
+        split = legacy_split
         # Shift a split inside a tool exchange back to its assistant call.
         # This keeps the result available even when the older context is
         # summarized by an analyzer that doesn't read tool messages.
@@ -540,6 +541,13 @@ class IntelligentConversationCompactor:
         available_tokens = target_tokens - system_tokens - recent_tokens
         
         if available_tokens <= 0:
+            # Rejoining a complete exchange can exhaust a budget that would
+            # otherwise allow ordinary compaction. Keep that conversation
+            # intact instead of newly falling back to destructive truncation.
+            if split < legacy_split and (
+                system_tokens + estimate_messages_tokens(other_msgs[legacy_split:]) < target_tokens
+            ):
+                return messages, ConversationContext(original_message_count=len(messages))
             # Emergency: truncate to fit
             if self.preserve_system_messages:
                 result = system_msgs + _skip_leading_tool_messages(recent_msgs[-2:])  # Keep last 2
