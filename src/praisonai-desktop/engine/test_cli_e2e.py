@@ -1252,6 +1252,59 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
                 self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8"))["version"], "4.9.1")
                 self.assertEqual(ver_p.read_text(encoding="utf-8"), "4.9.1\n")
 
+    def test_retried_same_task_id_does_not_clear_newer_cancel_event(self):
+        mgr = computer_mod.get_manager(self.data_dir)
+        shared_tid = "task-retry-dup-01"
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
+        release_second = threading.Event()
+        call_num = [0]
+
+        def _fake_planner(_goal, _frame, _a11y, **_kw):
+            call_num[0] += 1
+            if call_num[0] == 1:
+                first_started.set()
+                release_first.wait(timeout=3.0)
+                return {"verb": "stop", "summary": "first done"}
+            second_started.set()
+            release_second.wait(timeout=3.0)
+            return {"verb": "stop", "summary": "second done"}
+
+        with mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_fake_planner):
+            t1 = threading.Thread(
+                target=mgr.run_task_loop,
+                args=("first",),
+                kwargs={"mode": "dry-run", "max_steps": 1, "task_id": shared_tid},
+                daemon=True,
+            )
+            t1.start()
+            self.assertTrue(first_started.wait(timeout=3.0))
+
+            t2 = threading.Thread(
+                target=mgr.run_task_loop,
+                args=("second",),
+                kwargs={"mode": "dry-run", "max_steps": 1, "task_id": shared_tid},
+                daemon=True,
+            )
+            t2.start()
+            self.assertTrue(second_started.wait(timeout=3.0))
+
+            # Let t1 finish while t2 is still active with the same task_id
+            release_first.set()
+            t1.join(timeout=3.0)
+            self.assertFalse(t1.is_alive())
+
+            # t2 MUST still own _active_task_id and remain cancellable
+            st = mgr.get_status()
+            self.assertEqual(st.get("active_task_id"), shared_tid)
+            cancel_res = mgr.cancel_task(task_id=shared_tid)
+            self.assertTrue(cancel_res.get("cancelled"))
+
+            release_second.set()
+            t2.join(timeout=3.0)
+            self.assertFalse(t2.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()

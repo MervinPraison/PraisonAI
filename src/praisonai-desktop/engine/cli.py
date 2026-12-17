@@ -594,19 +594,25 @@ def cmd_engine_start(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) ->
         stderr_thread.start()
 
     try:
-        for line in proc.stdout:
-            if line.startswith("PRAISONAI_PORT="):
-                raw_port = line.strip().split("=", 1)[-1]
-                try:
-                    port_found = int(raw_port)
-                except ValueError:
-                    port_found = None
-                if as_json:
-                    _emit_ndjson({"event": "ready", "port": port_found, "pid": proc.pid})
-                else:
-                    print(line, end="", flush=True)
-            elif not as_json:
-                print(_client.scrub_text(line, extra_secrets=(env_tok,)), end="", flush=True)
+        try:
+            for line in proc.stdout:
+                if line.startswith("PRAISONAI_PORT="):
+                    raw_port = line.strip().split("=", 1)[-1]
+                    try:
+                        port_found = int(raw_port)
+                    except ValueError:
+                        port_found = None
+                    if as_json:
+                        _emit_ndjson({"event": "ready", "port": port_found, "pid": proc.pid})
+                    else:
+                        print(line, end="", flush=True)
+                elif not as_json:
+                    print(_client.scrub_text(line, extra_secrets=(env_tok,)), end="", flush=True)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:  # noqa: BLE001
+                pass
         rc = proc.wait()
         if stderr_thread is not None:
             stderr_thread.join(timeout=2.0)
@@ -1526,36 +1532,47 @@ def _cmd_computer_task(args: Any, c: _client.DesktopEngineClient, as_json: bool)
         )
 
     mode = getattr(args, "mode", None)
-    effective_mode = mode
-    if effective_mode is None and not getattr(args, "allow_drive", False):
-        try:
-            _st, status_data = c.request_json("GET", "/computer/status")
-            if isinstance(status_data, Mapping):
-                sess_mode = str(status_data.get("mode") or "").strip().lower()
-                if sess_mode == "drive":
-                    effective_mode = "drive"
-        except _client.EngineClientError:
-            pass
-
-    if effective_mode == "drive" and not getattr(args, "allow_drive", False):
+    allow_drive = bool(getattr(args, "allow_drive", False))
+    is_tty = False
+    try:
+        is_tty = sys.stdin.isatty()
+    except Exception:  # noqa: BLE001
         is_tty = False
-        try:
-            is_tty = sys.stdin.isatty()
-        except Exception:  # noqa: BLE001
-            is_tty = False
-        if not is_tty:
-            source = "--mode drive" if mode == "drive" else "saved session mode 'drive'"
-            raise _client.EngineClientError(
-                f"Refusing {source} in non-interactive mode without --allow-drive.",
-                exit_code=_client.EXIT_POLICY,
-                code="drive_confirmation_required",
-                hint="Pass --allow-drive to confirm live OS input, or use --mode guide / --mode dry-run.",
-            )
+
+    effective_mode = mode
+    pinned_mode = mode
+    if effective_mode is None and not allow_drive:
+        _st, status_data = c.request_json("GET", "/computer/status")
+        sess_mode = (
+            str(status_data.get("mode") or "").strip().lower()
+            if isinstance(status_data, Mapping)
+            else ""
+        )
+        if sess_mode == "drive":
+            effective_mode = "drive"
+        elif sess_mode in ("guide", "review", "dry-run"):
+            effective_mode = sess_mode
+            # Pin verified non-drive mode on non-interactive runs so a concurrent GUI
+            # toggle to drive cannot bypass --allow-drive (TOCTOU protection).
+            if not is_tty:
+                pinned_mode = sess_mode
+        elif not is_tty:
+            effective_mode = "guide"
+            pinned_mode = "guide"
+
+    if effective_mode == "drive" and not allow_drive and not is_tty:
+        source = "--mode drive" if mode == "drive" else "saved session mode 'drive'"
+        raise _client.EngineClientError(
+            f"Refusing {source} in non-interactive mode without --allow-drive.",
+            exit_code=_client.EXIT_POLICY,
+            code="drive_confirmation_required",
+            hint="Pass --allow-drive to confirm live OS input, or use --mode guide / --mode dry-run.",
+        )
 
     client_task_id = f"task-{uuid.uuid4().hex[:10]}"
     payload: Dict[str, Any] = {"goal": goal, "task_id": client_task_id}
-    if mode is not None:
-        payload["mode"] = mode
+    if pinned_mode is not None:
+        payload["mode"] = pinned_mode
     if getattr(args, "max_steps", None) is not None:
         payload["max_steps"] = int(args.max_steps)
     if getattr(args, "model", None):

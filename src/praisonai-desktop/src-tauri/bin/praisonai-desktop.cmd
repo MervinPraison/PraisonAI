@@ -105,25 +105,40 @@ echo Launch or focus the PraisonAI Desktop window.
 exit /b 0
 
 :inspect_args
-if "%~1"=="" goto :inspect_done
-if "%~1"=="--" goto :arg_stop
-if "%~1"=="--version" goto :arg_version
-if "%~1"=="-V" goto :arg_version
-if "%~1"=="--json" goto :arg_json
-if /I "%~1"=="--format" goto :arg_format
-if /I "%~1"=="--format=json" goto :arg_format_json
-if /I "%~1"=="--format=text" goto :arg_format_text
-if "%~1"=="--home" goto :arg_home
-if "%~1"=="--port" goto :arg_skip_val
-if "%~1"=="--timeout" goto :arg_skip_val
-if /I "%~1"=="--help" goto :arg_help
-if /I "%~1"=="-h" goto :arg_help
-if /I "%~1"=="open" goto :arg_open
+setlocal EnableDelayedExpansion
+set "SCAN_HOME_ONLY=0"
+
+:inspect_loop
+set "RAW=%1"
+if not defined RAW goto :inspect_done
 set "ARG=%~1"
-if /I "%ARG:~0,7%"=="--home=" goto :arg_home_eq
-if /I "%ARG:~0,7%"=="--port=" goto :arg_next
-if /I "%ARG:~0,10%"=="--timeout=" goto :arg_next
-goto :arg_stop
+if "!ARG!"=="--" goto :inspect_done
+if "!SCAN_HOME_ONLY!"=="1" goto :scan_home_arg
+if "!ARG!"=="--version" goto :arg_version
+if "!ARG!"=="-V" goto :arg_version
+if "!ARG!"=="--json" goto :arg_json
+if /I "!ARG!"=="--format" goto :arg_format
+if /I "!ARG!"=="--format=json" goto :arg_format_json
+if /I "!ARG!"=="--format=text" goto :arg_format_text
+if "!ARG!"=="--home" goto :arg_home
+if "!ARG!"=="--port" goto :arg_skip_val
+if "!ARG!"=="--timeout" goto :arg_skip_val
+if /I "!ARG!"=="--help" goto :arg_help
+if /I "!ARG!"=="-h" goto :arg_help
+if /I "!ARG!"=="open" goto :arg_open
+if /I "!ARG:~0,7!"=="--home=" goto :arg_home_eq
+if /I "!ARG:~0,7!"=="--port=" goto :arg_next
+if /I "!ARG:~0,10!"=="--timeout=" goto :arg_next
+rem Hit a non-open subcommand (e.g. engine, api, chat, computer): stop checking
+rem version/open flags, but keep scanning safely for trailing --home until --.
+set "ONLY_VERSION_FLAGS=0"
+set "SCAN_HOME_ONLY=1"
+goto :arg_next
+
+:scan_home_arg
+if "!ARG!"=="--home" goto :arg_home
+if /I "!ARG:~0,7!"=="--home=" goto :arg_home_eq
+goto :arg_next
 
 :arg_version
 set "WANTS_VERSION=1"
@@ -134,10 +149,13 @@ set "WANTS_JSON=1"
 goto :arg_next
 
 :arg_format
-if /I "%~2"=="json" set "WANTS_JSON=1"
-if /I "%~2"=="text" set "WANTS_JSON=0"
-if /I not "%~2"=="json" if /I not "%~2"=="text" set "ONLY_VERSION_FLAGS=0"
-if not "%~2"=="" shift
+set "NEXT_RAW=%2"
+if not defined NEXT_RAW goto :arg_next
+set "NEXT_ARG=%~2"
+if /I "!NEXT_ARG!"=="json" set "WANTS_JSON=1"
+if /I "!NEXT_ARG!"=="text" set "WANTS_JSON=0"
+if /I not "!NEXT_ARG!"=="json" if /I not "!NEXT_ARG!"=="text" set "ONLY_VERSION_FLAGS=0"
+shift
 goto :arg_next
 
 :arg_format_json
@@ -149,18 +167,19 @@ set "WANTS_JSON=0"
 goto :arg_next
 
 :arg_home
-if not "%~2"=="" (
-    set "CLI_HOME=%~2"
-    shift
-)
+set "NEXT_RAW=%2"
+if not defined NEXT_RAW goto :arg_next
+set "CLI_HOME=%~2"
+shift
 goto :arg_next
 
 :arg_home_eq
-set "CLI_HOME=%ARG:~7%"
+set "CLI_HOME=!ARG:~7!"
 goto :arg_next
 
 :arg_skip_val
-if not "%~2"=="" shift
+set "NEXT_RAW=%2"
+if defined NEXT_RAW shift
 goto :arg_next
 
 :arg_help
@@ -169,20 +188,37 @@ set "ONLY_VERSION_FLAGS=0"
 goto :arg_next
 
 :arg_open
-if "%WANTS_VERSION%"=="0" if "%WANTS_OPEN%"=="0" if "%ONLY_VERSION_FLAGS%"=="1" (
+if "!WANTS_VERSION!"=="0" if "!WANTS_OPEN!"=="0" if "!ONLY_VERSION_FLAGS!"=="1" (
     set "WANTS_OPEN=1"
     set "ONLY_VERSION_FLAGS=0"
     goto :arg_next
 )
-goto :arg_stop
-
-:arg_stop
 set "ONLY_VERSION_FLAGS=0"
-goto :inspect_done
+set "SCAN_HOME_ONLY=1"
+goto :arg_next
 
 :arg_next
 shift
-goto :inspect_args
+goto :inspect_loop
 
 :inspect_done
+if defined CLI_HOME (
+    for /f "delims=" %%H in ("!CLI_HOME!") do (
+        endlocal
+        set "WANTS_VERSION=%WANTS_VERSION%"
+        set "WANTS_JSON=%WANTS_JSON%"
+        set "WANTS_OPEN=%WANTS_OPEN%"
+        set "WANTS_HELP=%WANTS_HELP%"
+        set "ONLY_VERSION_FLAGS=%ONLY_VERSION_FLAGS%"
+        set "CLI_HOME=%%H"
+        goto :eof
+    )
+)
+endlocal & (
+    set "WANTS_VERSION=%WANTS_VERSION%"
+    set "WANTS_JSON=%WANTS_JSON%"
+    set "WANTS_OPEN=%WANTS_OPEN%"
+    set "WANTS_HELP=%WANTS_HELP%"
+    set "ONLY_VERSION_FLAGS=%ONLY_VERSION_FLAGS%"
+)
 goto :eof

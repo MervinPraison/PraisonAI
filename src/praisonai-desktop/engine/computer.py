@@ -6131,7 +6131,7 @@ class ComputerManager:
             return {"ok": True, "task_id": task_id, "summary": final_summary, "steps": steps_cap}
         finally:
             with self._task_lock:
-                if self._active_task_id == task_id:
+                if self._active_task_cancel is cancel_ev:
                     self._active_task_id = None
                     self._active_task_cancel = None
 
