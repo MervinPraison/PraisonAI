@@ -389,22 +389,31 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """
         if not model or self._llm_explicit or self._panel_descriptor is not None:
             return
+        # Resolve the adopted model as if it had been supplied at construction.
+        # A provider-prefixed process default does not pin the custom route
+        # when the container selects a bare model.
+        options = self._llm_option_kwargs.copy()
+        if self.reasoning_effort is None:
+            options.pop("reasoning_effort", None)
+        else:
+            options["reasoning_effort"] = self.reasoning_effort
+        has_failover = getattr(self, "_failover_manager", None) is not None
+        resolved = resolve_agent_llm_init_params(
+            model, self._openai_base_url, self._openai_api_key, self.auth,
+            options, self._get_default_model, has_failover=has_failover,
+        )
+        if resolved is not None:
+            model, params = resolved
+        elif has_failover:
+            # Profile rotation also requires the custom path for bare models.
+            params = provider_llm_params(model, self._openai_api_key, self.auth, options)
+        else:
+            params = None
         self.llm = model
+        self._llm_init_params = params
+        self._using_custom_llm = params is not None
         self._llm_instance = None
-        # A used agent caches a dispatcher (chat_mixin) bound to the old model --
-        # the OpenAI path bakes model= into it, the custom path wraps the old
-        # llm_instance. Drop it so the next chat rebuilds against the new model.
-        if getattr(self, '_unified_dispatcher', None) is not None:
-            self._unified_dispatcher = None
-        if self._llm_init_params is not None:
-            # base_url path: keep the connection settings, swap the model.
-            self._llm_init_params = {**self._llm_init_params, 'model': model}
-        elif isinstance(model, str) and "/" in model:
-            params = {'model': model, **self._llm_option_kwargs}
-            if self.api_key:
-                params['api_key'] = self.api_key
-            self._llm_init_params = params
-            self._using_custom_llm = True
+        self._unified_dispatcher = None
 
     def _wire_deferred_history_callback(self):
         """Point the LLM instance's deferred re-injection at the Agent's own history.

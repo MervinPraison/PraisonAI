@@ -189,3 +189,72 @@ def test_non_string_llm_argument_does_not_raise(clean_env, monkeypatch):
     agent = Agent(instructions="test", llm={"temperature": 0.5})
 
     assert agent._using_custom_llm is False
+
+
+@pytest.mark.parametrize("container", ["team", "flow"])
+def test_bare_container_model_replaces_custom_env_route(clean_env, monkeypatch, container):
+    from types import SimpleNamespace
+
+    from praisonaiagents import AgentTeam, Task
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.workflows import AgentFlow
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_MODEL", "ollama/llama3.2")
+    models = []
+    completion = SimpleNamespace(
+        id="chatcmpl-test", usage=None,
+        choices=[SimpleNamespace(
+            index=0, finish_reason="stop",
+            message=SimpleNamespace(role="assistant", content="ok", tool_calls=None),
+        )],
+    )
+
+    async def respond(_client, messages, *, model, **kwargs):
+        models.append(model)
+        return completion
+
+    ensure_llm = Agent._ensure_llm_instance
+
+    def require_native(agent):
+        if agent._using_custom_llm:
+            pytest.fail("A bare container model unexpectedly used the custom LLM route")
+        return ensure_llm(agent)
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", respond)
+    monkeypatch.setattr(Agent, "_ensure_llm_instance", require_native)
+    member = Agent(name="member", instructions="Reply ok.", output="silent")
+    assert member.llm == "ollama/llama3.2"
+    assert member._using_custom_llm
+
+    if container == "team":
+        task = Task(description="Reply ok.", expected_output="ok", agent=member)
+        AgentTeam(agents=[member], tasks=[task], model="gpt-4o-mini", output="silent").start()
+        assert task.result.raw == "ok"
+    else:
+        flow = AgentFlow(steps=[member], model="gpt-4o-mini")
+        result = flow.run("Reply ok.", stream=False)
+        assert result["output"] == "ok"
+
+    assert models == ["gpt-4o-mini"]
+    assert member._llm_init_params is None
+
+
+def test_default_adoption_preserves_native_endpoint_without_litellm(clean_env, monkeypatch):
+    import importlib.util
+
+    from praisonaiagents import AgentTeam
+
+    monkeypatch.setenv("PRAISONAI_MODEL", "ollama/llama3.2")
+    find_spec = importlib.util.find_spec
+    def without_litellm(name, *args, **kwargs):
+        return None if name == "litellm" else find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", without_litellm)
+    member = Agent(instructions="Reply ok.", base_url="http://127.0.0.1:8123/v1", api_key="test-key")
+    assert member._using_custom_llm
+    AgentTeam(agents=[member], model="gpt-4o-mini")
+
+    assert not member._using_custom_llm
+    assert member._openai_client.base_url == "http://127.0.0.1:8123/v1"
+    assert member._openai_client.api_key == "test-key"
