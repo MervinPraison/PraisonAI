@@ -451,7 +451,7 @@ Launch PraisonAI servers with unified discovery support.
 
         from fastapi import FastAPI, HTTPException, Request
         from fastapi.responses import JSONResponse
-        from pydantic import BaseModel, Field
+        from pydantic import BaseModel, Field, model_validator
         
         from praisonai.endpoints.discovery import (
             create_discovery_document,
@@ -548,12 +548,27 @@ Launch PraisonAI servers with unified discovery support.
         except ImportError as e:
             logging.getLogger(__name__).warning(f"Could not load agent invoke router: {e}")
         
-        # Request model. ``agent`` is accepted for backward/n8n compatibility but
-        # is not used to select a single role: POST /agents runs the full YAML
-        # workflow through the cached generator (see invoke_agents).
+        # Request model. ``message`` is an alias for ``query`` (same as
+        # ``_query_from_body`` / POST /agents/{name}). ``agent`` is accepted for
+        # backward/n8n compatibility but is not used to select a single role:
+        # POST /agents runs the full YAML workflow through the cached generator
+        # (see invoke_agents).
         class AgentQuery(BaseModel):
-            query: str = Field(..., max_length=_MAX_QUERY_CHARS)
+            query: Optional[str] = Field(None, max_length=_MAX_QUERY_CHARS)
+            message: Optional[str] = Field(None, max_length=_MAX_QUERY_CHARS)
             agent: Optional[str] = Field(None, max_length=256)  # Accepted for compatibility; ignored
+
+            @model_validator(mode="after")
+            def _require_query_or_message(self):
+                if self.query is None and self.message is None:
+                    raise ValueError("Either 'query' or 'message' is required")
+                return self
+
+            @property
+            def resolved_query(self) -> str:
+                # Mirror ``_query_from_body``: empty ``query`` falls through to ``message``.
+                text = (self.query or "") or (self.message or "")
+                return text if isinstance(text, str) else ""
         
         # Create endpoint for agents
         path = config["path"]
@@ -610,7 +625,7 @@ Launch PraisonAI servers with unified discovery support.
                     raise HTTPException(status_code=400, detail="Invalid request")
                 query = _query_from_body(body)
             else:
-                query = query_data.query
+                query = query_data.resolved_query
 
             try:
                 result = await _run_query(request, query)
@@ -651,7 +666,14 @@ Launch PraisonAI servers with unified discovery support.
             name=path.lstrip("/"),
             description="Invoke agents workflow",
             provider_type="agents-api",
-            input_schema={"type": "object", "properties": {"query": {"type": "string"}, "agent": {"type": "string", "description": "Accepted for compatibility; ignored"}}},
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "message": {"type": "string", "description": "Alias for query"},
+                    "agent": {"type": "string", "description": "Accepted for compatibility; ignored"},
+                },
+            },
             streaming=["none"],
         ))
         
@@ -662,7 +684,13 @@ Launch PraisonAI servers with unified discovery support.
                 "agent_name does not select an individual role"
             ),
             provider_type="agents-api",
-            input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "message": {"type": "string", "description": "Alias for query"},
+                },
+            },
             streaming=["none"],
         ))
         
