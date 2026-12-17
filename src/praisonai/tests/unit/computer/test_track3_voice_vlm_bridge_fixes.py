@@ -1059,3 +1059,377 @@ def test_bridge_named_pipe_cleanup_and_audio_voice_wrappers(
         finally:
             driver.close()
             srv.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Validator 2 Polish Fixes: VLM launch, Pre-Masked JPEG, ConfirmPill Drift, Async TTS
+# ---------------------------------------------------------------------------
+
+
+def test_vlm_launch_parsing_and_bridge_execute_action_app_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from praisonai.computer.audio.providers import (
+        DEFAULT_VLM_SYSTEM_PROMPT,
+        _parse_vlm_response_to_action,
+    )
+
+    assert '"app_name"' in DEFAULT_VLM_SYSTEM_PROMPT
+
+    # 1. VLM responds with {"verb": "launch", "text": "Calculator"} -> populates both app_name and text
+    act_from_text = _parse_vlm_response_to_action(
+        json.dumps({"verb": "launch", "text": "Calculator"})
+    )
+    assert act_from_text is not None
+    assert act_from_text.verb == "launch"
+    assert act_from_text.app_name == "Calculator"
+    assert act_from_text.text == "Calculator"
+
+    # 2. VLM responds with {"verb": "launch", "app_name": "Calculator"} -> populates both app_name and text
+    act_from_app = _parse_vlm_response_to_action(
+        json.dumps({"verb": "launch", "app_name": "Calculator"})
+    )
+    assert act_from_app is not None
+    assert act_from_app.verb == "launch"
+    assert act_from_app.app_name == "Calculator"
+    assert act_from_app.text == "Calculator"
+
+    # 3. VLM responds with {"verb": "launch", "target": "Safari"} -> populates both app_name and text
+    act_from_target = _parse_vlm_response_to_action(
+        json.dumps({"verb": "launch", "target": "Safari"})
+    )
+    assert act_from_target is not None
+    assert act_from_target.verb == "launch"
+    assert act_from_target.app_name == "Safari"
+    assert act_from_target.text == "Safari"
+
+    # 4. DesktopBridgeDriver.execute_action payload omits empty app_name and falls back to text for launch
+    monkeypatch.setenv("PRAISONAI_ALLOW_NETWORK", "1")
+    with tempfile.TemporaryDirectory(prefix="prai-launch-") as tmpdir:
+        sock_path = Path(tmpdir) / "b.sock"
+
+        def _handler(method: str, params: Dict[str, Any], req_id: Any) -> Dict[str, Any]:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"success": True, "action_id": "a1", "delivered_via": "desktop_bridge"},
+            }
+
+        srv = _MiniBridgeServer(sock_path, token="t-launch", handler=_handler)
+        driver = DesktopBridgeDriver(endpoint=str(sock_path), token="t-launch", timeout_s=2.0, framed=True)
+        try:
+            # Non-launch action with empty app_name -> app_name omitted from JSON-RPC payload
+            r_click = driver.execute_action(
+                ComputerAction(verb="click", point=NormPoint(100.0, 200.0), app_name="")
+            )
+            assert r_click.success is True
+
+            # Launch action with empty app_name but text="Calculator" -> serialized as app_name="Calculator"
+            r_launch_text = driver.execute_action(
+                ComputerAction(verb="launch", app_name="", text="Calculator")
+            )
+            assert r_launch_text.success is True
+
+            # Launch action with explicit app_name="Notes" -> serialized as app_name="Notes"
+            r_launch_app = driver.execute_action(
+                ComputerAction(verb="launch", app_name="Notes")
+            )
+            assert r_launch_app.success is True
+
+            exec_rpcs = [p for m, p in srv.received_rpcs if m == "execute_action"]
+            assert len(exec_rpcs) == 3
+            assert "app_name" not in exec_rpcs[0]
+            assert exec_rpcs[1]["app_name"] == "Calculator"
+            assert exec_rpcs[2]["app_name"] == "Notes"
+        finally:
+            driver.close()
+            srv.close()
+
+
+def test_observe_screen_visual_honors_premasked_jpeg_and_fails_closed_when_unmasked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    geom = DisplayGeometry("disp-0", 0.0, 0.0, 100.0, 100.0, 100, 100, 1.0, True)
+    secure_tree = A11yTree(
+        nodes=(
+            A11yNode(
+                ref_id="pw-1",
+                role="AXSecureTextField",
+                name="Password",
+                bounds=NormRect(300.0, 300.0, 400.0, 60.0),
+                secure=True,
+            ),
+        ),
+        app_name="Safari",
+        bundle_id="com.apple.Safari",
+        pid=1001,
+    )
+
+    # 1. Pre-masked JPEG (frame.metadata["secure_rects_masked"] is True) succeeds in observe_screen_visual
+    pre_masked_frame = FrameEnvelope(
+        image_bytes=b"\xff\xd8\xff\xe0pre-masked-jpeg",
+        mime_type="image/jpeg",
+        width=100,
+        height=100,
+        generation_id=1,
+        capture_ntp_ms=1000,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    pre_masked_frame.metadata = {  # type: ignore[attr-defined]
+        "secure_rects_masked": True,
+        "secure_rects_count": 1,
+    }
+    driver_ok = MockComputerDriver(frontmost=(1001, "Safari"))
+    driver_ok.set_a11y_tree(secure_tree)
+    driver_ok.capture_frame = lambda display_id=None, app_scope=None: pre_masked_frame  # type: ignore[method-assign]
+    tools_ok = ComputerTools(mode="guide", driver=driver_ok)
+
+    visual_ok = tools_ok.observe_screen_visual(include_a11y=True)
+    assert visual_ok.output["paused"] is False
+    assert visual_ok.output["secure_rects_masked"] == 1
+    img_parts = [p for p in visual_ok.content if isinstance(p, dict) and p.get("type") == "image"]
+    assert len(img_parts) == 1
+    assert img_parts[0]["mime"] == "image/jpeg"
+
+    # 2. Unmasked JPEG (secure_rects_masked=False) MUST still fail closed!
+    unmasked_false = FrameEnvelope(
+        image_bytes=b"\xff\xd8\xff\xe0unmasked-jpeg",
+        mime_type="image/jpeg",
+        width=100,
+        height=100,
+        generation_id=1,
+        capture_ntp_ms=1000,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    unmasked_false.metadata = {"secure_rects_masked": False, "secure_rects_count": 0}  # type: ignore[attr-defined]
+    driver_fail1 = MockComputerDriver(frontmost=(1001, "Safari"))
+    driver_fail1.set_a11y_tree(secure_tree)
+    driver_fail1.capture_frame = lambda display_id=None, app_scope=None: unmasked_false  # type: ignore[method-assign]
+    tools_fail1 = ComputerTools(mode="guide", driver=driver_fail1)
+    visual_fail1 = tools_fail1.observe_screen_visual(include_a11y=True)
+    assert visual_fail1.output["paused"] is True
+    assert visual_fail1.output["reason"] == "unmaskable_secure_frame"
+
+    # 3. JPEG with NO metadata attribute at all MUST also still fail closed!
+    unmasked_absent = FrameEnvelope(
+        image_bytes=b"\xff\xd8\xff\xe0no-meta-jpeg",
+        mime_type="image/jpeg",
+        width=100,
+        height=100,
+        generation_id=1,
+        capture_ntp_ms=1000,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    driver_fail2 = MockComputerDriver(frontmost=(1001, "Safari"))
+    driver_fail2.set_a11y_tree(secure_tree)
+    driver_fail2.capture_frame = lambda display_id=None, app_scope=None: unmasked_absent  # type: ignore[method-assign]
+    tools_fail2 = ComputerTools(mode="guide", driver=driver_fail2)
+    visual_fail2 = tools_fail2.observe_screen_visual(include_a11y=True)
+    assert visual_fail2.output["paused"] is True
+    assert visual_fail2.output["reason"] == "unmaskable_secure_frame"
+
+    # 4. DesktopBridgeDriver.capture_frame populates frame.metadata["secure_rects_masked"] & count
+    monkeypatch.setenv("PRAISONAI_ALLOW_NETWORK", "1")
+    with tempfile.TemporaryDirectory(prefix="prai-cap-") as tmpdir:
+        sock_path = Path(tmpdir) / "b.sock"
+
+        def _handler(method: str, params: Dict[str, Any], req_id: Any) -> Dict[str, Any]:
+            if method == "capture_frame":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "geometry": {
+                            "display_id": "disp-0",
+                            "x": 0.0,
+                            "y": 0.0,
+                            "width_pt": 100.0,
+                            "height_pt": 100.0,
+                            "width_px": 100,
+                            "height_px": 100,
+                            "scale_factor": 1.0,
+                            "is_primary": True,
+                        },
+                        "image_b64": base64.b64encode(b"\xff\xd8\xff\xe0bridge-jpeg").decode("ascii"),
+                        "mime_type": "image/jpeg",
+                        "width": 100,
+                        "height": 100,
+                        "generation_id": 2,
+                        "capture_ntp_ms": 12345,
+                        "display_id": "disp-0",
+                        "secure_rects_masked": True,
+                        "secure_rects_count": 2,
+                    },
+                }
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        srv = _MiniBridgeServer(sock_path, token="t-cap", handler=_handler)
+        bridge_drv = DesktopBridgeDriver(endpoint=str(sock_path), token="t-cap", timeout_s=2.0, framed=True)
+        try:
+            captured = bridge_drv.capture_frame()
+            meta = getattr(captured, "metadata", {})
+            assert meta["secure_rects_masked"] is True
+            assert meta["secure_rects_count"] == 2
+        finally:
+            bridge_drv.close()
+            srv.close()
+
+
+def test_confirm_pill_drift_tolerates_peripheral_noise_but_catches_real_drift() -> None:
+    from praisonai.computer.safety import recheck_confirmation_drift
+
+    geom = DisplayGeometry("disp-0", 0.0, 0.0, 200.0, 200.0, 200, 200, 1.0, True)
+    w, h = 200, 200
+    base = bytearray([100] * (w * h * 3))
+    before = FrameEnvelope(
+        image_bytes=bytes(base),
+        mime_type="image/x-raw-rgb",
+        width=w,
+        height=h,
+        generation_id=1,
+        capture_ntp_ms=1000,
+        geometry=geom,
+        display_id="disp-0",
+    )
+
+    # 1. Peripheral noise (e.g. top-right clock tick / #cp-live-feed row, ~2% of screen)
+    #    must NOT trigger false-positive pixel_drift!
+    noisy = bytearray(base)
+    for row in range(0, 20):
+        for col in range(160, 200):
+            off = (row * w + col) * 3
+            noisy[off : off + 3] = b"\xff\xff\xff"
+    after_noise = FrameEnvelope(
+        image_bytes=bytes(noisy),
+        mime_type="image/x-raw-rgb",
+        width=w,
+        height=h,
+        generation_id=1,
+        capture_ntp_ms=1100,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    assert recheck_confirmation_drift(before, after_noise, "Safari", "Safari") == (True, "")
+    assert (
+        recheck_confirmation_drift(
+            before, after_noise, "Safari", "Safari", anchor_norm=NormPoint(200.0, 500.0)
+        )
+        == (True, "")
+    )
+
+    # 2. A local modal popping up right over the anchor_norm target MUST still abort!
+    over_target = bytearray(base)
+    for row in range(80, 120):
+        for col in range(80, 120):
+            off = (row * w + col) * 3
+            over_target[off : off + 3] = b"\x00\x00\x00"
+    after_modal = FrameEnvelope(
+        image_bytes=bytes(over_target),
+        mime_type="image/x-raw-rgb",
+        width=w,
+        height=h,
+        generation_id=1,
+        capture_ntp_ms=1200,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    ok_modal, reason_modal = recheck_confirmation_drift(
+        before, after_modal, "Safari", "Safari", anchor_norm=NormPoint(500.0, 500.0)
+    )
+    assert ok_modal is False and "pixel_drift" in reason_modal
+
+    # 3. Full-screen switch (>50% changed) without anchor MUST still abort!
+    switched = bytearray([20] * (w * h * 3))
+    after_switch = FrameEnvelope(
+        image_bytes=bytes(switched),
+        mime_type="image/x-raw-rgb",
+        width=w,
+        height=h,
+        generation_id=1,
+        capture_ntp_ms=1300,
+        geometry=geom,
+        display_id="disp-0",
+    )
+    ok_sw, reason_sw = recheck_confirmation_drift(before, after_switch, "Safari", "Safari")
+    assert ok_sw is False and "pixel_drift" in reason_sw
+
+    # 4. Encoded JPEG fallback when Pillow is unavailable tolerates small compressed-size jitter
+    #    (e.g. clock tick / live-feed row) while still blocking large compressed-size shifts.
+    real_import = builtins.__import__
+
+    def _no_pil(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("No module named 'PIL'")
+        return real_import(name, *args, **kwargs)
+
+    jpeg_a = b"\xff\xd8\xff\xe0" + (b"A" * 1000)
+    jpeg_minor = b"\xff\xd8\xff\xe0" + (b"A" * 990) + (b"B" * 20)  # ~1% size delta
+    jpeg_major = b"\xff\xd8\xff\xe0" + (b"C" * 300)  # ~70% size delta
+    with patch("builtins.__import__", side_effect=_no_pil):
+        assert recheck_confirmation_drift(jpeg_a, jpeg_minor, "Safari", "Safari") == (True, "")
+        ok_big, reason_big = recheck_confirmation_drift(jpeg_a, jpeg_major, "Safari", "Safari")
+        assert ok_big is False and "frame_content_changed" in reason_big
+
+
+def test_duplex_speak_offloads_sync_tts_and_play_when_async_dispatch_enabled() -> None:
+    async def _run() -> None:
+        tts_threads: List[int] = []
+        play_threads: List[int] = []
+        main_tid = threading.get_ident()
+
+        tts_entered = threading.Event()
+        tts_release = threading.Event()
+        play_entered = threading.Event()
+        play_release = threading.Event()
+        loop_ran_during_tts = False
+        loop_ran_during_play = False
+
+        def _blocking_sync_tts(sentence: str) -> bytes:
+            tts_threads.append(threading.get_ident())
+            tts_entered.set()
+            assert tts_release.wait(timeout=2.0), "Event loop was blocked during sync tts_fn"
+            return b"\x01\x00" * 160
+
+        def _blocking_sync_play(pcm: bytes, sr: int) -> None:
+            play_threads.append(threading.get_ident())
+            play_entered.set()
+            assert play_release.wait(timeout=2.0), "Event loop was blocked during sync play_fn"
+
+        async def _concurrent_loop_task() -> None:
+            nonlocal loop_ran_during_tts, loop_ran_during_play
+            while not tts_entered.is_set():
+                await asyncio.sleep(0.001)
+            loop_ran_during_tts = True
+            tts_release.set()
+
+            while not play_entered.is_set():
+                await asyncio.sleep(0.001)
+            loop_ran_during_play = True
+            play_release.set()
+
+        session = LocalDuplexSession(
+            DuplexConfig(async_dispatch=True),
+            tts_fn=_blocking_sync_tts,
+            play_fn=_blocking_sync_play,
+        )
+        helper_task = asyncio.create_task(_concurrent_loop_task())
+        try:
+            delivered = await asyncio.wait_for(session.speak("Hello world."), timeout=3.0)
+            assert delivered == ["Hello world."]
+        finally:
+            tts_release.set()
+            play_release.set()
+            await helper_task
+
+        # Sync tts_fn & play_fn must have run off the event-loop thread so concurrent tasks ran freely
+        assert tts_threads and tts_threads[0] != main_tid
+        assert play_threads and play_threads[0] != main_tid
+        assert loop_ran_during_tts is True
+        assert loop_ran_during_play is True
+
+    asyncio.run(_run())

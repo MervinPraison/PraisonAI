@@ -45,6 +45,7 @@ DEFAULT_VLM_SYSTEM_PROMPT: str = (
     '  "end_x": number or null,\n'
     '  "end_y": number or null,\n'
     '  "text": string or "",\n'
+    '  "app_name": "<optional app name for launch>",\n'
     '  "keys": [string, ...],\n'
     '  "delta_y": integer or 0,\n'
     '  "label": "short human-readable label for overlay",\n'
@@ -680,6 +681,14 @@ def _parse_vlm_response_to_action(
     if verb == "stop" and not text and final_answer:
         text = final_answer
 
+    app_name = str(data.get("app_name") or "").strip()
+    if verb == "launch":
+        app_name = str(
+            data.get("app_name") or data.get("target") or data.get("text") or ""
+        ).strip()
+        if app_name:
+            text = app_name
+
     delta_x = int(data.get("delta_x") or 0)
     delta_y = int(data.get("delta_y") or 0)
     duration_ms = int(data.get("duration_ms") or 0)
@@ -711,6 +720,7 @@ def _parse_vlm_response_to_action(
         delta_x=delta_x,
         delta_y=delta_y,
         target_ref=target_ref,
+        app_name=app_name,
         generation_id=frame.generation_id if frame is not None else None,
         display_id=frame_disp or None,
         duration_ms=duration_ms,

@@ -508,33 +508,44 @@ fn start_macos_preemption_monitor(
                 PreemptionEvent::TapReenabledAfterTimeout => return,
             };
 
+            let Some(st) = app_cb.try_state::<AppState>() else {
+                return;
+            };
+
+            let hud_state = st.overlay.hud_state();
+            if !st.overlay.is_drive_mode_active()
+                || !overlay::should_preempt_for_state(
+                    &hud_state.state,
+                    st.overlay.has_active_confirm(),
+                )
+            {
+                return;
+            }
+
             let _ = release_all_modifiers_native();
 
-            let mut engine_pause_target: Option<(u16, String)> = None;
-            if let Some(st) = app_cb.try_state::<AppState>() {
-                engine_pause_target = active_engine_target(&st);
-                let _ = overlay::emit_hud_state(
-                    &app_cb,
-                    &st.overlay,
-                    &serde_json::json!({
-                        "state": "paused",
-                        "paused": true,
-                        "message": "Paused — you have control",
+            let engine_pause_target = active_engine_target(&st);
+            let _ = overlay::emit_hud_state(
+                &app_cb,
+                &st.overlay,
+                &serde_json::json!({
+                    "state": "paused",
+                    "paused": true,
+                    "message": "Paused — you have control",
+                }),
+            );
+            send_bridge_notification(
+                &st,
+                JsonRpcRequest::new(
+                    None,
+                    "preempt",
+                    serde_json::json!({
+                        "reason": reason,
+                        "trigger": trigger_kind,
+                        "detail": trigger,
                     }),
-                );
-                send_bridge_notification(
-                    &st,
-                    JsonRpcRequest::new(
-                        None,
-                        "preempt",
-                        serde_json::json!({
-                            "reason": reason,
-                            "trigger": trigger_kind,
-                            "detail": trigger,
-                        }),
-                    ),
-                );
-            }
+                ),
+            );
 
             if let Some((port, token)) = engine_pause_target {
                 let reason_owned = reason.to_string();
@@ -1114,6 +1125,7 @@ fn launch_application_native(app_name: &str) -> Result<(), DriverError> {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum ParsedExecuteAction {
     Input(InputAction),
     Wait(u64),
@@ -1132,11 +1144,15 @@ fn parse_execute_action_or_wait(params: &serde_json::Value) -> Result<ParsedExec
         return Ok(ParsedExecuteAction::Wait(parse_wait_duration_ms(params)));
     }
     if verb == "launch" {
-        let raw_app = params
-            .get("app_name")
-            .or_else(|| params.get("target"))
-            .or_else(|| params.get("text"))
-            .and_then(|v| v.as_str())
+        let raw_app = ["app_name", "target", "text"]
+            .iter()
+            .find_map(|k| {
+                params
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("");
         return validate_launch_app_name(raw_app).map(ParsedExecuteAction::Launch);
     }
@@ -1443,7 +1459,13 @@ fn release_all_modifiers_native() -> Result<(), DriverError> {
 trait BridgeRpcBackend {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError>;
     fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError>;
-    fn mask_capture_secure_rects(&self, _frame: &mut CapturedFrame, _displays: &[DisplayInfo]) {}
+    fn mask_capture_secure_rects(
+        &self,
+        _frame: &mut CapturedFrame,
+        _displays: &[DisplayInfo],
+    ) -> (bool, usize) {
+        (false, 0)
+    }
     fn dispatch_input(
         &self,
         action: &InputAction,
@@ -1651,7 +1673,8 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             };
             let displays = backend.list_displays().unwrap_or_default();
             // Redact password/secure fields in the raw RGBA/BGRA buffer BEFORE downscale/JPEG.
-            backend.mask_capture_secure_rects(&mut frame, &displays);
+            let (secure_rects_masked, secure_rects_count) =
+                backend.mask_capture_secure_rects(&mut frame, &displays);
             let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1701,6 +1724,8 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     "generation_id": generation_id,
                     "capture_ntp_ms": frame.timestamp_ms,
                     "display_id": frame.display_id,
+                    "secure_rects_masked": secure_rects_masked,
+                    "secure_rects_count": secure_rects_count,
                 }),
             )
         }
@@ -2159,14 +2184,18 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         }
     }
 
-    fn mask_capture_secure_rects(&self, frame: &mut CapturedFrame, displays: &[DisplayInfo]) {
+    fn mask_capture_secure_rects(
+        &self,
+        frame: &mut CapturedFrame,
+        displays: &[DisplayInfo],
+    ) -> (bool, usize) {
         #[cfg(target_os = "macos")]
         {
             use praisonai_computer_core::macos::permissions::check_accessibility_permission;
             use praisonai_computer_core::macos::security::{mask_frame_secure_rects, SecureRect};
 
             if check_accessibility_permission() != PermissionState::Granted {
-                return;
+                return (false, 0);
             }
             let (origin_x, origin_y, disp_w, disp_h) = displays
                 .iter()
@@ -2196,7 +2225,7 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 disp_h,
             );
             if snap.secure_rects.is_empty() {
-                return;
+                return (true, 0);
             }
             let pixel_rects: Vec<SecureRect> = snap
                 .secure_rects
@@ -2206,13 +2235,16 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                     (pw > 0 && ph > 0).then_some(SecureRect::new(px, py, pw, ph))
                 })
                 .collect();
-            if !pixel_rects.is_empty() {
+            let masked_count = pixel_rects.len();
+            if masked_count > 0 {
                 mask_frame_secure_rects(frame, &pixel_rects);
             }
+            (true, masked_count)
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (frame, displays);
+            (false, 0)
         }
     }
 
@@ -2320,6 +2352,15 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         };
         let (snap, state_event, transcript_event) =
             apply_voice_state_update(&state.voice_state, params);
+        if snap.active && !state.safe_mode && self.app.get_webview_window(HUD_LABEL).is_none() {
+            let opened = overlay::open_overlay(&self.app, &state.overlay).is_ok();
+            #[cfg(target_os = "macos")]
+            if opened {
+                register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = opened;
+        }
         let _ = self
             .app
             .emit_to(HUD_LABEL, "computer-voice-state", &state_event);
@@ -5063,6 +5104,7 @@ mod hotkey_tests {
         audio_start_aec: Mutex<Vec<Option<bool>>>,
         a11y_calls: Mutex<Vec<A11yCallRecord>>,
         a11y_snap: Mutex<Option<A11ySnapshot>>,
+        secure_mask_result: Mutex<(bool, usize)>,
     }
 
     impl MockBridgeBackend {
@@ -5102,6 +5144,7 @@ mod hotkey_tests {
                 audio_start_aec: Mutex::new(Vec::new()),
                 a11y_calls: Mutex::new(Vec::new()),
                 a11y_snap: Mutex::new(None),
+                secure_mask_result: Mutex::new((true, 0)),
             }
         }
 
@@ -5129,6 +5172,14 @@ mod hotkey_tests {
                 .unwrap()
                 .clone()
                 .unwrap_or(Err(CaptureError::PermissionDenied))
+        }
+
+        fn mask_capture_secure_rects(
+            &self,
+            _frame: &mut CapturedFrame,
+            _displays: &[DisplayInfo],
+        ) -> (bool, usize) {
+            *self.secure_mask_result.lock().unwrap()
         }
 
         fn dispatch_input(
@@ -5244,7 +5295,9 @@ mod hotkey_tests {
         assert_eq!(displays[0]["width_px"], 3024);
         assert_eq!(displays[0]["is_primary"], true);
 
-        // 2. capture_frame encodes JPEG + base64 and fails cleanly on error.
+        // 2. capture_frame encodes JPEG + base64, includes secure_rects_masked metadata,
+        //    and fails cleanly on error.
+        *backend.secure_mask_result.lock().unwrap() = (true, 2);
         let cap_resp = dispatch_bridge_rpc(
             &backend,
             JsonRpcRequest::new(
@@ -5260,10 +5313,26 @@ mod hotkey_tests {
         assert_eq!(cap_val["height"], 8);
         assert_eq!(cap_val["display_id"], "display-1");
         assert_eq!(cap_val["geometry"]["width_pt"], 1512.0);
+        assert_eq!(cap_val["secure_rects_masked"], true);
+        assert_eq!(cap_val["secure_rects_count"], 2);
         assert!(
             cap_val["image_b64"].as_str().unwrap().starts_with("/9j/"),
             "JPEG base64 should start with /9j/"
         );
+
+        *backend.secure_mask_result.lock().unwrap() = (false, 0);
+        let unmasked_val = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(201)),
+                "capture_frame",
+                serde_json::json!({ "display_id": "display-1" }),
+            ),
+        )
+        .result
+        .unwrap();
+        assert_eq!(unmasked_val["secure_rects_masked"], false);
+        assert_eq!(unmasked_val["secure_rects_count"], 0);
 
         *backend.frame.lock().unwrap() = Some(Err(CaptureError::PermissionDenied));
         let cap_err = dispatch_bridge_rpc(
@@ -6031,6 +6100,30 @@ mod hotkey_tests {
         assert!(bad_resp.result.is_none());
         assert_eq!(bad_resp.error.unwrap().code, -32602);
         assert_eq!(backend.launched_apps.lock().unwrap().len(), 3);
+
+        // Empty or whitespace `app_name` falls through to `target` / `text`.
+        let fallback_parsed = parse_execute_action_or_wait(&serde_json::json!({
+            "verb": "launch",
+            "app_name": "",
+            "text": "Calculator",
+        }))
+        .expect("empty app_name must fall back to text");
+        assert_eq!(
+            fallback_parsed,
+            ParsedExecuteAction::Launch("Calculator".to_string())
+        );
+
+        let ws_fallback = parse_execute_action_or_wait(&serde_json::json!({
+            "verb": "launch",
+            "app_name": "   ",
+            "target": "Notes",
+            "text": "Calculator",
+        }))
+        .expect("whitespace app_name must fall back to target");
+        assert_eq!(
+            ws_fallback,
+            ParsedExecuteAction::Launch("Notes".to_string())
+        );
     }
 
     #[test]

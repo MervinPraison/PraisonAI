@@ -555,9 +555,9 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // workflow surface (AgentsGenerator, AgentTeam, AgentFlow). Without it the
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
-// Computer-use SDK and bridge drivers ship in praisonaiagents>=1.9.4 and
-// praisonai>=4.9.3.
-pub const ENGINE_PACKAGES: &[&str] = &["praisonaiagents>=1.9.4", "praisonai>=4.9.3"];
+// Computer-use live voice, multimodal tool results, and VLM planner ship in
+// praisonaiagents>=1.9.5 and praisonai>=4.9.4.
+pub const ENGINE_PACKAGES: &[&str] = &["praisonaiagents>=1.9.5", "praisonai>=4.9.4"];
 
 #[cfg(test)]
 mod tests {

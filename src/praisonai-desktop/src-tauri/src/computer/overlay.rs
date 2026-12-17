@@ -226,6 +226,16 @@ pub fn normalize_hud_trust_state(raw: &str) -> String {
     }
 }
 
+/// Decide whether physical user preemption (`PhysicalMouseTakeover`, `DoubleEscape`, etc.)
+/// should fire for the given HUD `trust_state` and `has_confirm` flag.
+///
+/// Preemption fires ONLY when the session is actively in `"drive"` mode AND no `ConfirmPill`
+/// is currently open — never in `guide`, `review`, `dry-run`, `paused`, `stopped`, `idle`,
+/// `confirm`, or while the user is moving the mouse to click Allow on a `ConfirmPill`.
+pub fn should_preempt_for_state(trust_state: &str, has_confirm: bool) -> bool {
+    !has_confirm && trust_state.trim().eq_ignore_ascii_case("drive")
+}
+
 /// Shared atomic and synchronized overlay tracking state managed by Tauri.
 pub struct OverlayState {
     pub active: AtomicBool,
@@ -271,6 +281,22 @@ impl OverlayState {
 
     pub fn is_confirm_pill_active(&self) -> bool {
         self.confirm_pill_active.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` when a `ConfirmPill` confirmation prompt is currently active.
+    pub fn has_active_confirm(&self) -> bool {
+        self.is_confirm_pill_active()
+            || self
+                .active_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    /// Returns `true` only when the HUD trust state is actively `"drive"` (not paused,
+    /// stopped, guide, review, dry-run, or confirm).
+    pub fn is_drive_mode_active(&self) -> bool {
+        self.hud_state().state == "drive"
     }
 
     pub fn set_active(&self, value: bool) {
@@ -2234,5 +2260,76 @@ mod tests {
         });
         rewrite_payload_display_id(&mut payload, Some("Built-in Retina Display"));
         assert_eq!(payload["display_id"], "Built-in Retina Display");
+    }
+
+    #[test]
+    fn should_preempt_only_in_drive_mode_without_active_confirm() {
+        assert!(should_preempt_for_state("drive", false));
+        assert!(should_preempt_for_state("DRIVE", false));
+        assert!(!should_preempt_for_state("drive", true));
+
+        for non_drive in [
+            "guide",
+            "review",
+            "dry-run",
+            "paused",
+            "stopped",
+            "idle",
+            "confirm",
+            "",
+        ] {
+            assert!(
+                !should_preempt_for_state(non_drive, false),
+                "must not preempt in '{non_drive}' without confirm"
+            );
+            assert!(
+                !should_preempt_for_state(non_drive, true),
+                "must not preempt in '{non_drive}' with confirm"
+            );
+        }
+
+        let st = OverlayState::default();
+        assert!(!st.is_drive_mode_active());
+        assert!(!st.has_active_confirm());
+
+        st.apply_hud_state_update(&serde_json::json!({ "state": "drive" }));
+        assert!(st.is_drive_mode_active());
+        assert!(should_preempt_for_state(
+            &st.hud_state().state,
+            st.has_active_confirm()
+        ));
+
+        // Opening a ConfirmPill suppresses preemption even while HUD state is still "drive".
+        let payload = ConfirmPillPayload {
+            request_id: "confirm-1".into(),
+            reason: "Delete file".into(),
+            app_name: "Finder".into(),
+            anchor_norm: None,
+            timeout_s: 30.0,
+            display_id: None,
+            action_id: "confirm-1".into(),
+            summary: "Delete file".into(),
+            target_app: "Finder".into(),
+            x: 100.0,
+            y: 100.0,
+            grace_ms: MIN_CONFIRM_GRACE_MS,
+            locale: None,
+            session_sigil: "sig".into(),
+        };
+        let _rx = st.begin_confirm_waiter(payload);
+        assert!(st.has_active_confirm());
+        assert!(!should_preempt_for_state(
+            &st.hud_state().state,
+            st.has_active_confirm()
+        ));
+
+        let _ = st.cancel_confirm_waiter("done");
+        assert!(!st.has_active_confirm());
+
+        // Pausing or switching to Guide disables drive mode immediately.
+        st.apply_hud_state_update(&serde_json::json!({ "paused": true }));
+        assert!(!st.is_drive_mode_active());
+        st.apply_hud_state_update(&serde_json::json!({ "state": "guide" }));
+        assert!(!st.is_drive_mode_active());
     }
 }

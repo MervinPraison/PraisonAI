@@ -711,8 +711,20 @@ class ComputerTools:
         from .privacy import collect_secure_rects
 
         secure_rects = collect_secure_rects(tree)
+        frame_meta = getattr(frame, "metadata", None)
+        pre_masked = (
+            isinstance(frame_meta, Mapping)
+            and frame_meta.get("secure_rects_masked") is True
+        )
+        pre_count = 0
+        if pre_masked:
+            try:
+                pre_count = max(0, int(frame_meta.get("secure_rects_count", 0) or 0))
+            except (TypeError, ValueError):
+                pre_count = 0
+
         if not secure_rects:
-            return True, 0
+            return True, pre_count
 
         channels, _ = _detect_raw_pixel_spec(frame)
         if (
@@ -729,6 +741,11 @@ class ComputerTools:
                 channels=channels,
             )
             return True, len(secure_rects)
+
+        # Native Rust bridge pixel-masks AXSecureTextField rects prior to JPEG
+        # encoding and attests via frame.metadata["secure_rects_masked"] = True.
+        if pre_masked:
+            return True, max(pre_count, len(secure_rects))
 
         # Fail closed: encoded or malformed frame with secure fields cannot be pixel-masked safely.
         logger.warning(

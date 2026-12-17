@@ -176,7 +176,10 @@ class LocalDuplexSession:
             delivered.append(s)
             audio_bytes = b""
             if self._tts_fn is not None:
-                res = self._tts_fn(s)
+                if self.config.async_dispatch and not asyncio.iscoroutinefunction(self._tts_fn):
+                    res = await asyncio.to_thread(self._tts_fn, s)
+                else:
+                    res = self._tts_fn(s)
                 if asyncio.iscoroutine(res):
                     res = await res
                 audio_bytes = bytes(res) if res else b""
@@ -188,7 +191,12 @@ class LocalDuplexSession:
                     sample_rate=self.config.tts_sample_rate,
                 )
                 if self._play_fn is not None:
-                    play_res = self._play_fn(audio_bytes, self.config.tts_sample_rate)
+                    if self.config.async_dispatch and not asyncio.iscoroutinefunction(self._play_fn):
+                        play_res = await asyncio.to_thread(
+                            self._play_fn, audio_bytes, self.config.tts_sample_rate
+                        )
+                    else:
+                        play_res = self._play_fn(audio_bytes, self.config.tts_sample_rate)
                     if asyncio.iscoroutine(play_res):
                         await play_res
             await self._emit(

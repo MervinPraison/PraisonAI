@@ -1379,6 +1379,100 @@ fn open_input_stream(
     }
 }
 
+#[inline(never)]
+fn record_stream_error(meta_for_err: &Mutex<EngineStatusMeta>, prefix: &str, err: cpal::Error) {
+    if let Ok(mut meta) = meta_for_err.lock() {
+        meta.last_error = Some(format!("{prefix}: {err}"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn process_mono_capture_chunk(
+    ch0: &[i16],
+    in_rate: u32,
+    state: &AudioDuplexState,
+    aec: &Mutex<SoftwareAecProcessor>,
+    rms_bits: &AtomicU32,
+    mic_seq: &AtomicU32,
+    pending_16k: &mut Vec<i16>,
+    on_mic_frame: &(dyn Fn(MediaFrame) + Send + Sync),
+) {
+    let (ts_secs, now_ms) = now_epoch_secs_and_ms();
+    state.input_watchdog.record_callback(now_ms);
+
+    if ch0.is_empty() {
+        return;
+    }
+
+    let resampled = resample_mono_i16(ch0, in_rate, AUDIO_IN_SAMPLE_RATE_HZ);
+    pending_16k.extend_from_slice(&resampled);
+
+    let full_chunks = pending_16k.len() / SAMPLES_PER_10MS_16K;
+    if full_chunks == 0 {
+        return;
+    }
+
+    for chunk_idx in 0..full_chunks {
+        let start = chunk_idx * SAMPLES_PER_10MS_16K;
+        let raw_chunk = &pending_16k[start..start + SAMPLES_PER_10MS_16K];
+        let processed = match aec.lock() {
+            Ok(mut proc) => proc.process_capture_16k(raw_chunk),
+            Err(_) => raw_chunk.to_vec(),
+        };
+        let rms = compute_rms_i16(&processed);
+        rms_bits.store(rms.to_bits(), Ordering::Release);
+        let seq = mic_seq.fetch_add(1, Ordering::Relaxed);
+        let frame = pcm16k_to_media_frame(&processed, ts_secs, seq);
+        on_mic_frame(frame);
+    }
+
+    let consumed = full_chunks * SAMPLES_PER_10MS_16K;
+    pending_16k.drain(..consumed);
+}
+
+#[inline(never)]
+fn fill_mono_playback_chunk(
+    frames_needed: usize,
+    out_rate: u32,
+    state: &AudioDuplexState,
+    aec: &Mutex<SoftwareAecProcessor>,
+    local_out: &mut VecDeque<i16>,
+    last_gen: &mut u64,
+    mono_out: &mut Vec<i16>,
+) {
+    let (_, now_ms) = now_epoch_secs_and_ms();
+    state.output_watchdog.record_callback(now_ms);
+
+    // Instant barge-in cutoff: clear any residual locally buffered samples whenever
+    // playback_generation advances.
+    let cur_gen = state.current_generation();
+    if cur_gen != *last_gen {
+        local_out.clear();
+        *last_gen = cur_gen;
+    }
+
+    while local_out.len() < frames_needed {
+        let Some(pcm24k) = state.pop_playback_24k() else {
+            break;
+        };
+        if let Ok(mut proc) = aec.lock() {
+            proc.feed_render_24k(&pcm24k);
+        }
+        let resampled = resample_mono_i16(&pcm24k, AUDIO_OUT_SAMPLE_RATE_HZ, out_rate);
+        local_out.extend(resampled);
+    }
+
+    mono_out.clear();
+    let avail = local_out.len().min(frames_needed);
+    mono_out.reserve(avail);
+    for _ in 0..avail {
+        if let Some(s) = local_out.pop_front() {
+            mono_out.push(s);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_typed_input_stream<T>(
     device: &cpal::Device,
@@ -1397,54 +1491,33 @@ where
     i16: cpal::FromSample<T>,
 {
     let mut pending_16k: Vec<i16> = Vec::with_capacity(SAMPLES_PER_10MS_16K * 4);
+    let mut ch0_scratch: Vec<i16> = Vec::new();
 
     let err_fn = move |err: cpal::Error| {
-        if let Ok(mut meta) = meta_for_err.lock() {
-            meta.last_error = Some(format!("audio input stream error: {err}"));
-        }
+        record_stream_error(&meta_for_err, "audio input stream error", err);
     };
 
     device
         .build_input_stream(
             config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
-                let (ts_secs, now_ms) = now_epoch_secs_and_ms();
-                state.input_watchdog.record_callback(now_ms);
-
                 // Extract channel 0 (macOS discrete-mic safe, avoids dead auxiliary channels).
+                ch0_scratch.clear();
                 let frame_count = data.len() / channels;
-                if frame_count == 0 {
-                    return;
-                }
-                let mut ch0 = Vec::with_capacity(frame_count);
+                ch0_scratch.reserve(frame_count);
                 for frame in data.chunks_exact(channels) {
-                    ch0.push(i16::from_sample(frame[0]));
+                    ch0_scratch.push(i16::from_sample(frame[0]));
                 }
-
-                let resampled = resample_mono_i16(&ch0, in_rate, AUDIO_IN_SAMPLE_RATE_HZ);
-                pending_16k.extend_from_slice(&resampled);
-
-                let full_chunks = pending_16k.len() / SAMPLES_PER_10MS_16K;
-                if full_chunks == 0 {
-                    return;
-                }
-
-                for chunk_idx in 0..full_chunks {
-                    let start = chunk_idx * SAMPLES_PER_10MS_16K;
-                    let raw_chunk = &pending_16k[start..start + SAMPLES_PER_10MS_16K];
-                    let processed = match aec.lock() {
-                        Ok(mut proc) => proc.process_capture_16k(raw_chunk),
-                        Err(_) => raw_chunk.to_vec(),
-                    };
-                    let rms = compute_rms_i16(&processed);
-                    rms_bits.store(rms.to_bits(), Ordering::Release);
-                    let seq = mic_seq.fetch_add(1, Ordering::Relaxed);
-                    let frame = pcm16k_to_media_frame(&processed, ts_secs, seq);
-                    on_mic_frame(frame);
-                }
-
-                let consumed = full_chunks * SAMPLES_PER_10MS_16K;
-                pending_16k.drain(..consumed);
+                process_mono_capture_chunk(
+                    &ch0_scratch,
+                    in_rate,
+                    &state,
+                    &aec,
+                    &rms_bits,
+                    &mic_seq,
+                    &mut pending_16k,
+                    &*on_mic_frame,
+                );
             },
             err_fn,
             None,
@@ -1528,43 +1601,30 @@ where
 {
     let mut local_out: VecDeque<i16> = VecDeque::with_capacity(SAMPLES_PER_10MS_24K * 8);
     let mut last_gen: u64 = state.current_generation();
+    let mut mono_scratch: Vec<i16> = Vec::new();
 
     let err_fn = move |err: cpal::Error| {
-        if let Ok(mut meta) = meta_for_err.lock() {
-            meta.last_error = Some(format!("audio output stream error: {err}"));
-        }
+        record_stream_error(&meta_for_err, "audio output stream error", err);
     };
 
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-                let (_, now_ms) = now_epoch_secs_and_ms();
-                state.output_watchdog.record_callback(now_ms);
-
-                // Instant barge-in cutoff: clear any residual locally buffered samples whenever
-                // playback_generation advances.
-                let cur_gen = state.current_generation();
-                if cur_gen != last_gen {
-                    local_out.clear();
-                    last_gen = cur_gen;
-                }
-
                 let frames_needed = data.len() / channels;
-                while local_out.len() < frames_needed {
-                    let Some(pcm24k) = state.pop_playback_24k() else {
-                        break;
-                    };
-                    if let Ok(mut proc) = aec.lock() {
-                        proc.feed_render_24k(&pcm24k);
-                    }
-                    let resampled = resample_mono_i16(&pcm24k, AUDIO_OUT_SAMPLE_RATE_HZ, out_rate);
-                    local_out.extend(resampled);
-                }
+                fill_mono_playback_chunk(
+                    frames_needed,
+                    out_rate,
+                    &state,
+                    &aec,
+                    &mut local_out,
+                    &mut last_gen,
+                    &mut mono_scratch,
+                );
 
-                for frame in data.chunks_exact_mut(channels) {
-                    let sample_out = match local_out.pop_front() {
-                        Some(s) => T::from_sample(s),
+                for (idx, frame) in data.chunks_exact_mut(channels).enumerate() {
+                    let sample_out = match mono_scratch.get(idx) {
+                        Some(&s) => T::from_sample(s),
                         None => T::EQUILIBRIUM,
                     };
                     frame.fill(sample_out);

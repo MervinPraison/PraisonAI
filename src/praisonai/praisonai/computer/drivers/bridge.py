@@ -1748,7 +1748,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
             gen_id = raw_gen
         else:
             gen_id = self.fence.current_generation
-        return FrameEnvelope(
+        frame = FrameEnvelope(
             image_bytes=img_bytes,
             mime_type=str(res.get("mime_type", "image/jpeg")),
             width=int(res["width"]),
@@ -1758,6 +1758,17 @@ class DesktopBridgeDriver(BaseComputerDriver):
             geometry=geom,
             display_id=str(res.get("display_id", geom.display_id)),
         )
+        secure_rects_masked = bool(res.get("secure_rects_masked", False))
+        raw_secure_count = res.get("secure_rects_count", 0)
+        try:
+            secure_rects_count = max(0, int(raw_secure_count or 0))
+        except (TypeError, ValueError):
+            secure_rects_count = 0
+        frame.metadata = {  # type: ignore[attr-defined]
+            "secure_rects_masked": secure_rects_masked,
+            "secure_rects_count": secure_rects_count,
+        }
+        return frame
 
     def snapshot_a11y(
         self,
@@ -1810,6 +1821,9 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 blocked_reason="stale_fence",
                 message="stale_generation_id",
             )
+        resolved_app_name = (action.app_name or "").strip()
+        if not resolved_app_name and (action.verb or "").strip().lower() == "launch":
+            resolved_app_name = (action.text or "").strip()
         params: Dict[str, Any] = {
             "verb": action.verb,
             "point": {"x": action.point.x, "y": action.point.y}
@@ -1825,12 +1839,13 @@ class DesktopBridgeDriver(BaseComputerDriver):
             "delta_y": action.delta_y,
             "target_ref": action.target_ref,
             "target_pid": action.target_pid,
-            "app_name": action.app_name,
             "display_id": action.display_id,
             "generation_id": action.generation_id,
             "duration_ms": action.duration_ms,
             "metadata": action.metadata,
         }
+        if resolved_app_name:
+            params["app_name"] = resolved_app_name
         try:
             res = self.call_rpc("execute_action", params) or {}
         except DesktopBridgeRPCError as exc:

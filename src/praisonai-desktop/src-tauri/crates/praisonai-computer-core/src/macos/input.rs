@@ -220,6 +220,7 @@ impl MacInputDriver {
 }
 
 /// Fail-closed Accessibility permission guard enforced before posting any synthetic `CGEvent`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn require_accessibility_permission(state: PermissionState) -> Result<(), DriverError> {
     if state == PermissionState::Granted {
         Ok(())

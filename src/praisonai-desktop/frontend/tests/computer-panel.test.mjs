@@ -1920,3 +1920,106 @@ test('Hardening: local_only 403 error mapping, Accessibility pre-flight warning,
   assert.equal(b.doc.getElementById('cp-voice-status').textContent, 'PTT Ready — Hold to Talk');
   assert.match(b.doc.getElementById('cp-voice-transcript').textContent, /Transient planner timeout/);
 });
+
+test('Polish regressions: PTT quick press/release race, voice/task computer_resume + paused resume, and replay auto-selects first frame step', async (t) => {
+  let resolveVoiceStart = null;
+  const b = await boot({
+    runs: [
+      {
+        run_id: 'run-session-first',
+        metadata: { mode: 'guide', goal: 'Inspect Settings' },
+      },
+    ],
+    replays: {
+      'run-session-first': {
+        run_id: 'run-session-first',
+        metadata: { run_id: 'run-session-first', metadata: { goal: 'Inspect Settings' } },
+        timeline: [
+          { seq: 1, kind: 'session_start', payload: { session_id: 'run-session-first', mode: 'guide' } },
+          { seq: 2, kind: 'frame', payload: { filename: 'frame-0002.png', width: 1280, height: 800 } },
+          { seq: 3, kind: 'annotation', payload: { label: 'Highlight Wi-Fi' } },
+        ],
+      },
+    },
+    voiceStartHandler: async () => new Promise((resolve) => {
+      resolveVoiceStart = () => resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, active: true, voice_mode: 'ptt', voice_state: 'ready' }),
+      });
+    }),
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  // 1) Replay Viewer auto-selects step index 1 (first step with a frame) instead of step 0 (session_start)
+  click(b.doc.querySelector('#cp-runs-list .cp-run-item[data-run-id="run-session-first"]'));
+  await settle(80);
+  assert.equal(
+    b.window.__PRAISONAI_COMPUTER_PANEL__.getState().selectedStepIndex,
+    1,
+    'Replay Viewer must auto-select the first step containing a screenshot frame instead of session_start',
+  );
+  assert.ok(
+    b.calls.some((c) => c.path === '/computer/runs/run-session-first/frames/frame-0002.png'),
+    'Replay Viewer must fetch frame from the first frame-bearing step automatically',
+  );
+  const frameImg = b.doc.getElementById('cp-frame-img');
+  assert.equal(frameImg.classList.contains('is-hidden'), false);
+  assert.match(frameImg.getAttribute('src'), /^blob:/);
+
+  // 2) PTT quick press & release while /computer/voice/start is in flight:
+  //    - invokes computer_resume via Tauri IPC when starting from idle
+  //    - does NOT send POST /computer/voice/ptt { active: true } after early release
+  const voiceModeSel = b.doc.getElementById('cp-voice-mode');
+  const voiceToggle = b.doc.getElementById('cp-voice-toggle-btn');
+  voiceModeSel.value = 'ptt';
+  voiceModeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+
+  const resumesBeforeVoice = b.tauriCalls.filter((c) => c.cmd === 'computer_resume').length;
+  voiceToggle.dispatchEvent(new b.window.MouseEvent('mousedown', { bubbles: true }));
+  await settle(20);
+  // Release BEFORE /computer/voice/start finishes
+  voiceToggle.dispatchEvent(new b.window.MouseEvent('mouseup', { bubbles: true }));
+  await settle(20);
+  assert.ok(resolveVoiceStart, 'expected /computer/voice/start to be in flight');
+  resolveVoiceStart();
+  await settle(80);
+
+  const resumesAfterVoice = b.tauriCalls.filter((c) => c.cmd === 'computer_resume').length;
+  assert.ok(
+    resumesAfterVoice > resumesBeforeVoice,
+    'startVoiceSession from idle must invoke computer_resume to clear any prior emergency stop',
+  );
+  assert.equal(
+    b.calls.some((c) => c.path === '/computer/voice/ptt' && c.body?.active === true),
+    false,
+    'PTT quick press/release must abort sending { active: true } when released during startVoiceSession',
+  );
+  assert.equal(
+    b.window.__PRAISONAI_COMPUTER_PANEL__.getState().voiceState,
+    'ready',
+    'PTT state must settle to ready (not stuck in listening)',
+  );
+
+  // 3) Running a task while session is paused calls sendSessionAction("resume") + computer_resume before /computer/task
+  click(b.doc.getElementById('cp-btn-start'));
+  await settle();
+  click(b.doc.getElementById('cp-btn-pause'));
+  await settle();
+  assert.equal(b.window.__PRAISONAI_COMPUTER_PANEL__.getState().sessionStatus, 'paused');
+
+  const resumesBeforeTask = b.tauriCalls.filter((c) => c.cmd === 'computer_resume').length;
+  b.doc.getElementById('cp-task-input').value = 'Continue after pause';
+  click(b.doc.getElementById('cp-task-run-btn'));
+  await settle(120);
+
+  const resumesAfterTask = b.tauriCalls.filter((c) => c.cmd === 'computer_resume').length;
+  assert.ok(resumesAfterTask > resumesBeforeTask, 'running a task from paused must invoke computer_resume');
+  const resumeIdx = b.calls.findIndex((c) => c.path === '/computer/session' && c.body?.action === 'resume');
+  const taskIdx = b.calls.findIndex((c) => c.path === '/computer/task' && c.body?.goal === 'Continue after pause');
+  assert.ok(resumeIdx >= 0, 'running a task while paused must POST /computer/session { action: "resume" }');
+  assert.ok(taskIdx > resumeIdx, 'POST /computer/session resume must precede POST /computer/task');
+});

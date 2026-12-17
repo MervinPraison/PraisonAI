@@ -1147,6 +1147,14 @@ class _StdlibRunJournal:
             snap.update(dict(extra))
         return self.record_event("frame", snap)
 
+    def update_metadata(self, updates: Mapping[str, Any]) -> None:
+        if not isinstance(updates, Mapping):
+            return
+        inner = self._meta.setdefault("metadata", {})
+        if isinstance(inner, dict):
+            inner.update(scrub_recursive(dict(updates)))
+        self._write_meta()
+
     def finalize(
         self,
         status: str = "completed",
@@ -1174,6 +1182,38 @@ def _create_run_journal(
         return ComputerRunJournal(run_id=run_id, root_dir=root_dir, metadata=metadata)
     except Exception:
         return _StdlibRunJournal(run_id=run_id, root_dir=root_dir, metadata=metadata)
+
+
+def _update_journal_metadata(journal: Any, updates: Mapping[str, Any]) -> None:
+    """Best-effort update of ``run.json`` metadata (e.g. task goal) on an active journal."""
+    if journal is None or not isinstance(updates, Mapping):
+        return
+    clean_updates = scrub_recursive(dict(updates))
+    upd_fn = getattr(journal, "update_metadata", None)
+    if callable(upd_fn):
+        try:
+            upd_fn(clean_updates)
+            return
+        except Exception:
+            pass
+    meta_dict = getattr(journal, "_meta", None)
+    write_fn = getattr(journal, "_write_run_meta", None) or getattr(journal, "_write_meta", None)
+    if isinstance(meta_dict, dict) and callable(write_fn):
+        lock = getattr(journal, "_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    inner = meta_dict.setdefault("metadata", {})
+                    if isinstance(inner, dict):
+                        inner.update(clean_updates)
+                    write_fn()
+            else:
+                inner = meta_dict.setdefault("metadata", {})
+                if isinstance(inner, dict):
+                    inner.update(clean_updates)
+                write_fn()
+        except Exception:
+            pass
 
 
 def _node_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -1666,6 +1706,7 @@ class _ComputerSessionManager:
         self.last_error: Optional[str] = None
         self._pre_stop_hooks: List[Callable[[str], None]] = []
         self._preempt_hooks: List[Callable[[str], None]] = []
+        self._pause_hooks: List[Callable[[], None]] = []
 
     def add_pre_stop_hook(self, fn: Callable[[str], None]) -> None:
         with self._lock:
@@ -1676,6 +1717,20 @@ class _ComputerSessionManager:
         with self._lock:
             if fn not in self._preempt_hooks:
                 self._preempt_hooks.append(fn)
+
+    def add_pause_hook(self, fn: Callable[[], None]) -> None:
+        with self._lock:
+            if fn not in self._pause_hooks:
+                self._pause_hooks.append(fn)
+
+    def _is_driver_usable_locked(self, drv: Any) -> bool:
+        if drv is None:
+            return False
+        if getattr(drv, "_closing", False) is True:
+            return False
+        if getattr(drv, "_connected", True) is False:
+            return False
+        return True
 
     def _attach_bridge_notifications_locked(self, drv: Any) -> None:
         reg_fn = getattr(drv, "register_notification_handler", None)
@@ -1837,8 +1892,14 @@ class _ComputerSessionManager:
     def ensure_bridge_driver(self, *, timeout_s: float = 5.0) -> Optional[Any]:
         """Return a live persistent bridge driver, creating one when the bridge socket is set."""
         with self._lock:
-            if self.active_driver is not None and self._is_bridge_driver:
+            if (
+                self.active_driver is not None
+                and self._is_bridge_driver
+                and self._is_driver_usable_locked(self.active_driver)
+            ):
                 return self.active_driver
+            if self.active_driver is not None:
+                self._teardown_driver_locked(close_overlay=False)
             socket_path, computer_token = _get_bridge_env_pair()
             if not socket_path:
                 return None
@@ -2038,7 +2099,8 @@ class _ComputerSessionManager:
                     except Exception:
                         pass
                 self.active_tools = None
-            self._teardown_driver_locked(close_overlay=False)
+            if self.active_driver is not None and not self._is_driver_usable_locked(self.active_driver):
+                self._teardown_driver_locked(close_overlay=False)
 
             target_runs = (
                 pathlib.Path(runs_dir).expanduser() if runs_dir is not None else _runs_dir()
@@ -2083,24 +2145,40 @@ class _ComputerSessionManager:
                     self.active_journal = None
                     self.last_error = scrub_text(str(exc))
 
-            # Establish persistent bridge driver + open visual overlay when running on host.
+            # Establish or reuse persistent bridge driver + open visual overlay when running on host.
             socket_path, computer_token = _get_bridge_env_pair()
             if socket_path and execution_target == "host" and mode != "dry-run":
-                try:
-                    drv = _create_bridge_driver(
-                        endpoint=socket_path,
-                        token=computer_token,
-                        timeout_s=5.0,
-                        session_id=sid,
-                    )
-                except Exception as exc:
-                    drv = None
-                    self.last_error = scrub_text(str(exc))
+                if (
+                    self.active_driver is not None
+                    and self._is_bridge_driver
+                    and self._is_driver_usable_locked(self.active_driver)
+                ):
+                    drv = self.active_driver
+                    reused_drv = True
+                else:
+                    reused_drv = False
+                    if self.active_driver is not None:
+                        self._teardown_driver_locked(close_overlay=False)
+                    try:
+                        drv = _create_bridge_driver(
+                            endpoint=socket_path,
+                            token=computer_token,
+                            timeout_s=5.0,
+                            session_id=sid,
+                        )
+                    except Exception as exc:
+                        drv = None
+                        self.last_error = scrub_text(str(exc))
                 if drv is not None:
                     self.active_driver = drv
                     self._is_bridge_driver = True
-                    self._attach_bridge_notifications_locked(drv)
-                    overlay = _create_bridge_overlay(drv)
+                    if not reused_drv:
+                        self._attach_bridge_notifications_locked(drv)
+                    overlay = (
+                        self.active_overlay
+                        if (reused_drv and self.active_overlay is not None)
+                        else _create_bridge_overlay(drv)
+                    )
                     self.active_overlay = overlay
                     if overlay is not None:
                         try:
@@ -2232,6 +2310,13 @@ class _ComputerSessionManager:
                 }
             self.state = "paused"
             self.paused_at = time.time()
+            hooks = list(self._pause_hooks)
+        for hook in hooks:
+            try:
+                hook()
+            except Exception:
+                pass
+        with self._lock:
             if self.active_journal is not None:
                 try:
                     self.active_journal.record_event(
@@ -2364,7 +2449,7 @@ class _ComputerVoiceController:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._duplex: Optional[Any] = None
         self._driver: Optional[Any] = None
-        self._tts_gen: int = 0
+        self._tts_gen: int = 1
         self._ptt_active: bool = False
         self._ptt_buffer = bytearray()
 
@@ -2610,6 +2695,13 @@ class _ComputerVoiceController:
                 "error": err_msg,
             }
 
+        init_gen = 1
+        if isinstance(audio_res, Mapping):
+            try:
+                init_gen = max(1, int(audio_res.get("generation") or 1))
+            except (TypeError, ValueError):
+                init_gen = 1
+
         # 4. Launch background asyncio duplex loop.
         try:
             from praisonai.computer.realtime.duplex import DuplexConfig, LocalDuplexSession
@@ -2642,6 +2734,7 @@ class _ComputerVoiceController:
             self.tts_backend = tts_backend
             self.last_error = None
             self._driver = drv
+            self._tts_gen = init_gen
             self._ptt_active = False
             self._ptt_buffer = bytearray()
 
@@ -2649,19 +2742,27 @@ class _ComputerVoiceController:
         worker_error: List[str] = []
 
         def _play_fn(pcm_bytes: bytes, _sample_rate: int = 24000) -> None:
-            send_tts = getattr(drv, "send_tts_pcm24k", None)
+            live_drv = self._mgr._session_mgr.active_driver or drv
+            send_tts = getattr(live_drv, "send_tts_pcm24k", None)
             if callable(send_tts) and pcm_bytes:
-                send_tts(pcm_bytes, generation=self._tts_gen)
+                with self._lock:
+                    gen = max(1, self._tts_gen)
+                send_tts(pcm_bytes, generation=gen)
 
         def _on_stop(reason: str) -> None:
-            self._tts_gen += 1
+            live_drv = self._mgr._session_mgr.active_driver or drv
             self._mgr.cancel_task()
-            barge_fn = getattr(drv, "barge_in_audio", None)
+            rust_gen = 0
+            barge_fn = getattr(live_drv, "barge_in_audio", None)
             if callable(barge_fn):
                 try:
-                    barge_fn()
+                    barge_res = barge_fn()
+                    if isinstance(barge_res, Mapping):
+                        rust_gen = int(barge_res.get("generation") or 0)
                 except Exception:
                     pass
+            with self._lock:
+                self._tts_gen = max(self._tts_gen + 1, rust_gen)
             next_st = "listening" if self.voice_mode == "hands-free" else "ready"
             self._set_state(next_st, caption=f"Stopped ({reason})")
 
@@ -2757,10 +2858,11 @@ class _ComputerVoiceController:
 
             async def _pump() -> None:
                 last_level_ts = 0.0
-                recv_fn = getattr(drv, "recv_audio_frame", None)
                 feed_nb = getattr(duplex, "feed_audio_nonblocking", None)
                 feed_sync = getattr(duplex, "feed_audio", None)
                 while not self._stop_event.is_set():
+                    live_drv = self._mgr._session_mgr.active_driver or drv
+                    recv_fn = getattr(live_drv, "recv_audio_frame", None)
                     if not callable(recv_fn):
                         await asyncio.sleep(0.05)
                         continue
@@ -2883,14 +2985,47 @@ class _ComputerVoiceController:
                 duplex = self._duplex
 
         self._set_state(self.voice_state)
-        if not is_on and flushed and loop is not None and duplex is not None and not loop.is_closed():
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    duplex._run_stt_and_dispatch(flushed, 16000, offload_sync_stt=True),
-                    loop,
-                )
-            except Exception as exc:
-                self._broadcast("error", {"error": scrub_text(str(exc))})
+        if not is_on and flushed:
+            if loop is not None and duplex is not None and not loop.is_closed():
+                async def _dispatch_ptt() -> None:
+                    try:
+                        await duplex._run_stt_and_dispatch(
+                            flushed, 16000, offload_sync_stt=True
+                        )
+                    except Exception as exc:
+                        self._broadcast("error", {"error": scrub_text(str(exc))})
+                    finally:
+                        if not self._stop_event.is_set():
+                            with self._lock:
+                                still_active = self.active
+                                ptt_pressed = self._ptt_active
+                                cur_vm = self.voice_mode
+                                cur_vs = self.voice_state
+                            if still_active and not ptt_pressed and cur_vs == "thinking":
+                                next_st = "listening" if cur_vm == "hands-free" else "ready"
+                                self._set_state(next_st, caption="")
+
+                try:
+                    asyncio.run_coroutine_threadsafe(_dispatch_ptt(), loop)
+                except Exception as exc:
+                    self._broadcast("error", {"error": scrub_text(str(exc))})
+                    if not self._stop_event.is_set():
+                        with self._lock:
+                            still_active = self.active
+                            ptt_pressed = self._ptt_active
+                            cur_vm = self.voice_mode
+                        if still_active and not ptt_pressed:
+                            next_st = "listening" if cur_vm == "hands-free" else "ready"
+                            self._set_state(next_st, caption="")
+            else:
+                if not self._stop_event.is_set():
+                    with self._lock:
+                        still_active = self.active
+                        ptt_pressed = self._ptt_active
+                        cur_vm = self.voice_mode
+                    if still_active and not ptt_pressed:
+                        next_st = "listening" if cur_vm == "hands-free" else "ready"
+                        self._set_state(next_st, caption="")
 
         return 200, {
             "ok": True,
@@ -2920,8 +3055,9 @@ class _ComputerVoiceController:
                 pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=1.0)
-        if drv is not None:
-            stop_audio = getattr(drv, "stop_audio", None)
+        stop_drv = self._mgr._session_mgr.active_driver or drv
+        if stop_drv is not None:
+            stop_audio = getattr(stop_drv, "stop_audio", None)
             if callable(stop_audio):
                 try:
                     stop_audio()
@@ -3001,6 +3137,7 @@ class ComputerManager:
         self._voice = _ComputerVoiceController(self)
         self._session_mgr.add_pre_stop_hook(self._on_session_pre_stop)
         self._session_mgr.add_preempt_hook(self._on_session_preempt)
+        self._session_mgr.add_pause_hook(self._on_session_pause)
         self._initial_macos_sr_granted: Optional[bool] = None
         self._load_config()
         self._session_mgr.mode = self._session["mode"]
@@ -3017,6 +3154,12 @@ class ComputerManager:
                 pass
 
     def _on_session_preempt(self, _reason: str) -> None:
+        self.cancel_task()
+        with self._lock:
+            if self._session.get("state") == "running":
+                self._session["state"] = "paused"
+
+    def _on_session_pause(self) -> None:
         self.cancel_task()
         with self._lock:
             if self._session.get("state") == "running":
@@ -4609,17 +4752,56 @@ class ComputerManager:
 
     # --- Live Computer Task Runner & Voice Controller -------------------
 
+    def _dismiss_confirm_best_effort(self, reason: str = "cancelled") -> None:
+        """Best-effort dismiss of any pending ConfirmPill on the overlay/bridge."""
+        with self._session_mgr._lock:
+            overlay = self._session_mgr.active_overlay
+            drv = self._session_mgr.active_driver
+            tools = self._session_mgr.active_tools
+        if overlay is None and tools is not None:
+            overlay = getattr(tools, "overlay", None)
+        if drv is None and tools is not None:
+            drv = getattr(tools, "driver", None)
+
+        dismissed = False
+        if overlay is not None:
+            dismiss_fn = getattr(overlay, "dismiss_confirm", None)
+            if callable(dismiss_fn):
+                try:
+                    try:
+                        dismiss_fn(reason=reason)
+                    except TypeError:
+                        dismiss_fn()
+                    dismissed = True
+                except Exception:
+                    pass
+        if not dismissed and drv is not None:
+            call_rpc = getattr(drv, "call_rpc", None)
+            if callable(call_rpc):
+                try:
+                    call_rpc("dismiss_confirm", {"reason": reason})
+                except Exception:
+                    pass
+
     def cancel_task(self, task_id: Optional[str] = None) -> Dict[str, Any]:
         """Cancel the currently running computer task (if any)."""
+        should_dismiss = False
         with self._task_lock:
             active_id = self._active_task_id
             ev = self._active_task_cancel
             if ev is None or active_id is None:
-                return {"ok": True, "cancelled": False, "task_id": None}
-            if task_id and str(task_id).strip() and str(task_id).strip() != active_id:
+                res = {"ok": True, "cancelled": False, "task_id": None}
+                if not (task_id and str(task_id).strip()):
+                    should_dismiss = True
+            elif task_id and str(task_id).strip() and str(task_id).strip() != active_id:
                 return {"ok": True, "cancelled": False, "task_id": active_id}
-            ev.set()
-            return {"ok": True, "cancelled": True, "task_id": active_id}
+            else:
+                ev.set()
+                should_dismiss = True
+                res = {"ok": True, "cancelled": True, "task_id": active_id}
+        if should_dismiss:
+            self._dismiss_confirm_best_effort("cancelled")
+        return res
 
     def _count_a11y_redactions(self, tree: Any) -> int:
         if tree is None:
@@ -4738,8 +4920,16 @@ class ComputerManager:
                 emit("error", {"task_id": task_id, "error": msg, "message": msg})
                 return {"ok": False, "task_id": task_id, "error": msg}
 
-            # Auto-start session cleanly when idle/stopped, or align live mode.
-            if self._session_mgr.state != "running":
+            # Resume cleanly when paused, auto-start when idle/stopped, or align live mode.
+            if self._session_mgr.state == "paused":
+                self._session_mgr.resume()
+                if self._session_mgr.mode != effective_mode:
+                    self._session_mgr.set_mode(effective_mode)
+                with self._lock:
+                    self._session["mode"] = effective_mode
+                    self._session["state"] = self._session_mgr.state
+                    self._save_config()
+            elif self._session_mgr.state != "running":
                 self._session_mgr.start(
                     mode=effective_mode,
                     app_scope=effective_scope,
@@ -4765,6 +4955,13 @@ class ComputerManager:
                 with self._lock:
                     self._session["mode"] = effective_mode
                     self._save_config()
+
+            scrubbed_goal = scrub_text(str(goal or "").strip())
+            if scrubbed_goal and self._session_mgr.active_journal is not None:
+                _update_journal_metadata(
+                    self._session_mgr.active_journal,
+                    {"goal": scrubbed_goal, "title": scrubbed_goal},
+                )
 
             # Pre-flight OS permission checks on real non-mock host before calling VLM.
             if effective_target == "host" and effective_mode != "dry-run":
@@ -4953,6 +5150,100 @@ class ComputerManager:
                         except Exception as exc:
                             self._log(f"snapshot_a11y failed: {scrub_text(str(exc))}")
 
+                # Enforce PrivacyGuard before persisting frame or sending to VLM.
+                privacy_guard = getattr(tools, "privacy", None) if tools is not None else None
+                should_pause_fn = (
+                    getattr(privacy_guard, "should_pause_capture", None)
+                    if privacy_guard is not None
+                    else None
+                )
+                app_name = ""
+                bundle_id = ""
+                window_title = ""
+                secure_input = False
+                if driver is not None:
+                    fm_fn = getattr(driver, "frontmost_app", None)
+                    if callable(fm_fn):
+                        try:
+                            fm = fm_fn()
+                            if isinstance(fm, tuple) and len(fm) >= 2:
+                                app_name = str(fm[1] or "")
+                                if len(fm) >= 3 and fm[2]:
+                                    bundle_id = str(fm[2])
+                            elif isinstance(fm, Mapping):
+                                app_name = str(fm.get("app_name") or fm.get("name") or "")
+                                bundle_id = str(fm.get("bundle_id") or "")
+                                window_title = str(fm.get("window_title") or fm.get("title") or "")
+                            elif isinstance(fm, str):
+                                app_name = fm
+                        except Exception:
+                            pass
+                    sec_fn = getattr(driver, "is_secure_input_active", None)
+                    if callable(sec_fn):
+                        try:
+                            secure_input = bool(sec_fn())
+                        except Exception:
+                            pass
+                if a11y_tree is not None:
+                    if not app_name:
+                        app_name = str(_node_field(a11y_tree, "app_name", "") or "")
+                    if not bundle_id:
+                        bundle_id = str(_node_field(a11y_tree, "bundle_id", "") or "")
+                    if not window_title:
+                        window_title = str(_node_field(a11y_tree, "window_title", "") or "")
+                if frame is not None:
+                    fmeta = getattr(frame, "metadata", None)
+                    if isinstance(fmeta, Mapping):
+                        if not app_name:
+                            app_name = str(fmeta.get("app_name") or "")
+                        if not bundle_id:
+                            bundle_id = str(fmeta.get("bundle_id") or "")
+                        if not window_title:
+                            window_title = str(fmeta.get("window_title") or fmeta.get("title") or "")
+                        if not secure_input and fmeta.get("secure_input_active"):
+                            secure_input = True
+
+                privacy_paused = False
+                privacy_reason = ""
+                if callable(should_pause_fn):
+                    try:
+                        privacy_paused, privacy_reason = should_pause_fn(
+                            app_name=app_name,
+                            bundle_id=bundle_id,
+                            window_title=window_title,
+                            secure_input_active=secure_input,
+                        )
+                    except TypeError:
+                        privacy_paused, privacy_reason = should_pause_fn(app_name)
+                    except Exception:
+                        privacy_paused, privacy_reason = False, ""
+                else:
+                    if secure_input:
+                        privacy_paused, privacy_reason = True, "secure_input_active"
+                    elif app_name and any(s in app_name.lower() for s in _SENSITIVE_APPS_FALLBACK):
+                        privacy_paused, privacy_reason = True, f"sensitive_app:{app_name}"
+
+                if privacy_paused:
+                    msg = "Capture paused: sensitive app or secure password input is active."
+                    emit(
+                        "error",
+                        {
+                            "task_id": task_id,
+                            "step": step,
+                            "code": "privacy_paused",
+                            "reason": scrub_text(str(privacy_reason or "")),
+                            "error": msg,
+                            "message": msg,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "task_id": task_id,
+                        "code": "privacy_paused",
+                        "reason": scrub_text(str(privacy_reason or "")),
+                        "error": msg,
+                    }
+
                 if tools is not None:
                     if frame is not None:
                         tools._last_frame = frame
@@ -5041,6 +5332,17 @@ class ComputerManager:
                         "steps": step,
                     }
 
+                cur_state_post_plan = self._session_mgr.state
+                if cur_state_post_plan != "running":
+                    final_summary = f"Session {cur_state_post_plan}; task stopped."
+                    emit("done", {"task_id": task_id, "summary": final_summary})
+                    return {
+                        "ok": True,
+                        "task_id": task_id,
+                        "summary": final_summary,
+                        "steps": step,
+                    }
+
                 if action is None:
                     final_summary = "No further actions needed."
                     emit("done", {"task_id": task_id, "summary": final_summary})
@@ -5099,7 +5401,32 @@ class ComputerManager:
                         "steps": step,
                     }
 
-                # 3. Execute action respecting mode.
+                # 3. Execute action respecting mode — re-check cancel/pause right before dispatch.
+                if cancel_ev.is_set():
+                    final_summary = "Task cancelled."
+                    emit(
+                        "done",
+                        {"task_id": task_id, "cancelled": True, "summary": final_summary},
+                    )
+                    return {
+                        "ok": True,
+                        "task_id": task_id,
+                        "cancelled": True,
+                        "summary": final_summary,
+                        "steps": step,
+                    }
+
+                cur_state_pre_exec = self._session_mgr.state
+                if cur_state_pre_exec != "running":
+                    final_summary = f"Session {cur_state_pre_exec}; task stopped."
+                    emit("done", {"task_id": task_id, "summary": final_summary})
+                    return {
+                        "ok": True,
+                        "task_id": task_id,
+                        "summary": final_summary,
+                        "steps": step,
+                    }
+
                 if effective_mode == "guide":
                     pt = getattr(action, "point", None)
                     end_pt = getattr(action, "end_point", None)
@@ -5211,9 +5538,13 @@ class ComputerManager:
                 exec_summary = label
                 route_tier = "desktop_gui"
                 blocked_reason = ""
+                engine_recorded_action = False
                 if tools is not None and getattr(tools, "engine", None) is not None:
+                    engine_obj = tools.engine
+                    engine_journal = getattr(engine_obj, "journal", None)
+                    seq_before = getattr(journal, "_seq", None) if journal is not None else None
                     try:
-                        res = tools.engine.execute_action(
+                        res = engine_obj.execute_action(
                             action,
                             frame=frame,
                             a11y_tree=a11y_tree,
@@ -5233,6 +5564,12 @@ class ComputerManager:
                             if getattr(res, "success", False)
                             else (blocked_reason or "blocked")
                         )
+                        if journal is not None and engine_journal is journal:
+                            seq_after = getattr(journal, "_seq", None)
+                            if seq_before is not None and seq_after is not None:
+                                engine_recorded_action = seq_after > seq_before
+                            else:
+                                engine_recorded_action = True
                     except Exception as exc:
                         exec_status = "error"
                         blocked_reason = "execution_error"
@@ -5243,7 +5580,7 @@ class ComputerManager:
                     exec_summary = "ComputerTools engine is unavailable."
 
                 self._record_route_stat(route_tier)
-                if journal is not None:
+                if journal is not None and not engine_recorded_action:
                     try:
                         journal.record_event(
                             "action",

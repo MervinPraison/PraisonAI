@@ -405,6 +405,8 @@
       voiceLevel: 0,
       voiceTranscript: '',
       voicePttPressed: false,
+      pttHeld: false,
+      pttSeq: 0,
       voiceController: null,
       voiceReader: null,
       needsRestart: false,
@@ -2017,6 +2019,20 @@
       relaunchBtn.disabled = false;
     }
 
+    async function invokeComputerResumeBestEffort() {
+      if (
+        window.__TAURI__
+        && window.__TAURI__.core
+        && typeof window.__TAURI__.core.invoke === 'function'
+      ) {
+        try {
+          await window.__TAURI__.core.invoke('computer_resume');
+        } catch (_) {
+          // Non-fatal in non-Tauri test environments; engine POST remains authoritative.
+        }
+      }
+    }
+
     async function sendSessionAction(action) {
       sessionFeedback.classList.remove('is-error', 'is-ok');
       if (action === 'start') {
@@ -2028,17 +2044,8 @@
         .map((s) => s.trim())
         .filter(Boolean);
       const nextState = action === 'stop' ? 'idle' : (action === 'pause' ? 'paused' : 'running');
-      if (
-        (action === 'start' || action === 'resume')
-        && window.__TAURI__
-        && window.__TAURI__.core
-        && typeof window.__TAURI__.core.invoke === 'function'
-      ) {
-        try {
-          await window.__TAURI__.core.invoke('computer_resume');
-        } catch (_) {
-          // Non-fatal in non-Tauri test environments; engine POST remains authoritative.
-        }
+      if (action === 'start' || action === 'resume') {
+        await invokeComputerResumeBestEffort();
       }
       const payload = {
         action,
@@ -2269,8 +2276,10 @@
       }
 
       sessionFeedback.classList.remove('is-error', 'is-ok');
-      const activeSession = state.sessionStatus === 'running' || state.sessionStatus === 'paused';
-      if (!activeSession) {
+      if (state.sessionStatus === 'paused') {
+        const resumed = await sendSessionAction('resume');
+        if (!resumed) return;
+      } else if (state.sessionStatus !== 'running') {
         const started = await sendSessionAction('start');
         if (!started) return;
       }
@@ -2506,6 +2515,14 @@
       voiceModeSelect.value = targetMode;
       renderPermissions();
 
+      if (
+        state.sessionStatus === 'idle'
+        || state.sessionStatus === 'stopped'
+        || state.sessionStatus === 'paused'
+      ) {
+        await invokeComputerResumeBestEffort();
+      }
+
       const res = await safeEngineJson('/computer/voice/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2559,6 +2576,8 @@
       closeVoiceEventsStream();
       state.voiceActive = false;
       state.voicePttPressed = false;
+      state.pttHeld = false;
+      state.pttSeq += 1;
       state.voiceState = 'off';
       state.voiceLevel = 0;
       renderVoiceControls();
@@ -2571,15 +2590,33 @@
 
     async function sendVoicePtt(active) {
       const nextActive = Boolean(active);
+      state.pttSeq += 1;
+      const seq = state.pttSeq;
+      state.pttHeld = nextActive;
       state.voicePttPressed = nextActive;
       renderVoiceControls();
       if (nextActive && !state.voiceActive) {
         const ok = await startVoiceSession('ptt');
         if (!ok) {
+          if (seq === state.pttSeq) {
+            state.pttHeld = false;
+            state.voicePttPressed = false;
+            renderVoiceControls();
+          }
+          return;
+        }
+        if (!state.pttHeld || seq !== state.pttSeq) {
           state.voicePttPressed = false;
+          state.voiceState = state.voiceActive ? 'ready' : 'off';
           renderVoiceControls();
           return;
         }
+      }
+      if (!nextActive && !state.voiceActive) {
+        state.voicePttPressed = false;
+        state.voiceState = 'off';
+        renderVoiceControls();
+        return;
       }
       state.voiceState = nextActive ? 'listening' : 'thinking';
       renderVoiceControls();
@@ -2588,6 +2625,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ active: nextActive }),
       });
+      if (seq !== state.pttSeq) return;
       if (res.ok && res.data && (res.data.voice_state || res.data.state)) {
         const rawPttState = String(res.data.voice_state || res.data.state).trim().toLowerCase().replace(/[\s-]+/g, '_');
         state.voiceState = (rawPttState === 'idle' && state.voiceActive)
@@ -2904,7 +2942,13 @@
         return;
       }
       const data = res.data;
-      replayTitle.textContent = data.title || data.goal || data.metadata?.title || `Run ${runId}`;
+      replayTitle.textContent = data.title
+        || data.goal
+        || data.metadata?.title
+        || data.metadata?.goal
+        || data.metadata?.metadata?.title
+        || data.metadata?.metadata?.goal
+        || `Run ${runId}`;
       state.selectedRunSteps = Array.isArray(data.steps)
         ? data.steps
         : (Array.isArray(data.timeline) ? data.timeline : []);
@@ -2922,7 +2966,8 @@
       renderRoutePill();
       renderReplaySteps();
       if (state.selectedRunSteps.length > 0) {
-        await selectReplayStep(0);
+        const firstFrameIdx = state.selectedRunSteps.findIndex((s) => Boolean(resolveFramePath(runId, s)));
+        await selectReplayStep(firstFrameIdx >= 0 ? firstFrameIdx : 0);
       }
     }
 
