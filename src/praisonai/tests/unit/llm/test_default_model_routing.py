@@ -258,3 +258,25 @@ def test_default_adoption_preserves_native_endpoint_without_litellm(clean_env, m
     assert not member._using_custom_llm
     assert member._openai_client.base_url == "http://127.0.0.1:8123/v1"
     assert member._openai_client.api_key == "test-key"
+
+
+
+def test_api_bare_model_override_keeps_subscription_route(clean_env, monkeypatch):
+    from praisonai.api.agent_invoke import _apply_agent_config
+    from praisonaiagents import auth
+    from praisonaiagents.auth.subscription.protocols import SubscriptionCredentials
+
+    credentials = SubscriptionCredentials(
+        api_key="test-token", base_url="https://api.anthropic.com", headers={},
+        auth_scheme="bearer", source="unit-test",
+    )
+    monkeypatch.setattr(auth, "resolve_subscription_credentials", lambda provider: credentials)
+    member = Agent(auth="claude-code", instructions="Reply ok.")
+    assert member._using_custom_llm
+    assert member.base_url is None
+
+    _apply_agent_config(member, {"llm": "claude-sonnet-5-5"})
+
+    assert member.llm == "claude-sonnet-5-5"
+    assert member._using_custom_llm
+    assert member.llm_instance._auth_provider_id == "claude-code"

@@ -404,8 +404,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         )
         if resolved is not None:
             model, params = resolved
-        elif has_failover:
-            # Profile rotation also requires the custom path for bare models.
+        elif self.auth or has_failover:
+            # Subscription auth and profile rotation require the custom path.
             params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         else:
             params = None
