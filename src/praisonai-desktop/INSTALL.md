@@ -38,6 +38,8 @@ To upgrade later:
 brew upgrade --cask praisonai
 ```
 
+> **Note:** On ad-hoc signed releases (when Apple Developer ID notarization is not configured), see the quarantine note below if Gatekeeper blocks the first launch.
+
 ### Signed & notarized releases
 
 Official releases built with Apple Developer ID credentials are signed,

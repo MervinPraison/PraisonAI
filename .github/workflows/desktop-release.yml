@@ -652,7 +652,7 @@ jobs:
 
   homebrew-cask:
     needs: verify
-    if: success() && (github.event_name == 'release' || inputs.channel == 'stable')
+    if: success() && ((github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.channel == 'stable'))
     runs-on: ubuntu-latest
     steps:
       - name: Update Homebrew Cask tap (conditional)
@@ -667,9 +667,23 @@ jobs:
             echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew Cask update."
             exit 0
           fi
-          ver="${TAG#v}"
-          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Refusing invalid release version: $ver" >&2
+          if ! [[ "$HOMEBREW_TAP_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "Refusing invalid HOMEBREW_TAP_REPO: $HOMEBREW_TAP_REPO" >&2
+            exit 1
+          fi
+          if [[ "$TAG" == v* ]]; then
+            tag_prefix="v"
+            ver="${TAG#v}"
+          else
+            tag_prefix=""
+            ver="$TAG"
+          fi
+          if [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Skipping prerelease ${TAG} for stable Homebrew Cask."
+            exit 0
+          fi
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing invalid stable release version: $ver" >&2
             exit 1
           fi
           work="$(mktemp -d)"
@@ -685,9 +699,27 @@ jobs:
           echo "Prepared Homebrew Cask update for ${ver} (arm64=${arm_sha}, intel=${intel_sha})"
 
           auth_b64="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth_b64}"
           tap_dir="$work/tap"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
             clone --depth 1 "https://github.com/${HOMEBREW_TAP_REPO}.git" "$tap_dir"
+
+          if [ -f "$tap_dir/Casks/praisonai.rb" ]; then
+            cur_ver="$(sed -nE 's/^[[:space:]]*version[[:space:]]+"([^"]+)".*/\1/p' "$tap_dir/Casks/praisonai.rb" | head -n 1)"
+            if [ -n "$cur_ver" ] && python3 - "$cur_ver" "$ver" <<'PY'
+          import re, sys
+          def parse(v):
+              m = re.match(r'^(\d+)\.(\d+)\.(\d+)', v)
+              return tuple(int(x) for x in m.groups()) if m else None
+          cur, nxt = parse(sys.argv[1]), parse(sys.argv[2])
+          sys.exit(0 if (cur is not None and nxt is not None and nxt < cur) else 1)
+          PY
+            then
+              echo "Skipping older release ${ver} (tap already at ${cur_ver})."
+              exit 0
+            fi
+          fi
+
           mkdir -p "$tap_dir/Casks"
           cat > "$tap_dir/Casks/praisonai.rb" <<EOF
           cask "praisonai" do
@@ -697,7 +729,7 @@ jobs:
             sha256 arm:   "${arm_sha}",
                    intel: "${intel_sha}"
 
-            url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v#{version}/PraisonAI-v#{version}-macos-#{arch}.dmg"
+            url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag_prefix}#{version}/PraisonAI-${tag_prefix}#{version}-macos-#{arch}.dmg"
             name "PraisonAI"
             desc "Multi-agent AI desktop app with local-first Computer Use and voice control"
             homepage "https://github.com/${GITHUB_REPOSITORY}"
@@ -713,6 +745,7 @@ jobs:
             app "PraisonAI.app"
 
             zap trash: [
+              "~/Library/Application Support/PraisonAI",
               "~/Library/Application Support/ai.praison.desktop",
               "~/Library/Caches/ai.praison.desktop",
               "~/Library/Preferences/ai.praison.desktop.plist",
@@ -726,10 +759,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/praisonai.rb
           if git diff --cached --quiet; then
-            echo "Homebrew Cask already up to date for v${ver}."
+            echo "Homebrew Cask already up to date for ${TAG}."
             exit 0
           fi
-          git commit -m "chore(cask): bump praisonai to v${ver}"
+          git commit -m "chore(cask): bump praisonai to ${TAG}"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_b64}" \
             push origin HEAD:main
 
