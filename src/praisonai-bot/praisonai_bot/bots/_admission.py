@@ -472,7 +472,7 @@ class AdmissionGate:
                     shed_task.cancel()
                     acquired, _ = await asyncio.gather(acquire_task, shed_task, return_exceptions=True)
                     if acquired is True:
-                        sem.release()
+                        self._release(sem)
                     raise
                 for t in pending:
                     t.cancel()
@@ -481,7 +481,7 @@ class AdmissionGate:
                 # in the same wakeup. Release any acquired slot and reject.
                 if shed_event.is_set():
                     if acquire_task in done and not acquire_task.cancelled():
-                        sem.release()
+                        self._release(sem)
                     self.shed += 1
                     raise AdmissionRejected()
                 # Not evicted: ensure we hold a slot (consume the settled task or

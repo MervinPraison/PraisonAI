@@ -301,6 +301,34 @@ _RETRYABLE_TURN_ERRORS = frozenset({"rate_limit", "overloaded", "transient", "id
 _HOOK_MAX_BODY_BYTES = 25 * 1024 * 1024
 
 
+async def _reserve_sqlite_hook(store, key: str):
+    """Cancellation before dispatch cannot stop a SQLite thread already waiting for a lock."""
+    claim = asyncio.create_task(asyncio.to_thread(store._reserve_with_stamp, key))
+    try:
+        stamp, receipt = await asyncio.shield(claim)
+    except asyncio.CancelledError:
+        try:
+            stamp, _ = await claim
+            if stamp is not None:
+                await asyncio.to_thread(store.release, key, reserved_at=stamp)
+        except (sqlite3.Error, OSError):
+            logger.warning("Could not settle cancelled hook reservation")
+        raise
+    return stamp is not None, receipt
+
+
+async def _hook_store_call(store, operation: str, key: str):
+    """SQLite can wait for another writer; memory reservations stay on the loop."""
+    from ..bots._idempotency import SqliteIdempotencyStore
+
+    method = getattr(store, operation)
+    if isinstance(store, SqliteIdempotencyStore):
+        if operation == "reserve":
+            return (await _reserve_sqlite_hook(store, key))[0]
+        return await asyncio.to_thread(method, key)
+    return method(key)
+
+
 def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
     """Project a failed turn's exception onto a stable wire error envelope.
 
@@ -671,6 +699,7 @@ class _RequestReceipt:
     fingerprint: str
     principal: Optional[str] = None
     cursor: Optional[int] = None
+    recording: asyncio.Event | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -2954,17 +2983,23 @@ class WebSocketGateway:
                         return unavailable()
                     if receipt[0] == "immediate":
                         return JSONResponse(duplicate)
-                elif isinstance(store, SqliteIdempotencyStore):
-                    # Retries can omit the grouping field. Read any prior
-                    # receipt atomically with the reservation decision.
-                    reserved, receipt = await asyncio.to_thread(store.reserve_hook, idem)
-                    if not reserved and receipt is None:
+                elif not durable and self._hook_coalescer is not None:
+                    receipt = await self._hook_coalescer.retained_receipt(idem)
+                    if self._hook_idem is not store:
+                        return unavailable("Hook configuration changed; retry")
+
+                if receipt is None:
+                    if isinstance(store, SqliteIdempotencyStore):
+                        # A retry can omit the grouping field. Read its receipt
+                        # atomically with the reservation decision.
+                        reserved, receipt = await _reserve_sqlite_hook(store, idem)
+                        if not reserved and receipt is None:
+                            return JSONResponse(duplicate)
+                    elif durable and await asyncio.to_thread(self._has_hook_history):
+                        # The route may no longer coalesce; its prior receipts still count.
+                        return unavailable()
+                    elif not store.reserve(idem):
                         return JSONResponse(duplicate)
-                elif durable and hook.coalesce and await asyncio.to_thread(self._has_hook_history):
-                    # An unreadable earlier batch must not run as an immediate retry.
-                    return unavailable()
-                elif not store.reserve(idem):
-                    return JSONResponse(duplicate)
             except UnicodeEncodeError:
                 return JSONResponse({"error": "hook text must be valid UTF-8"}, status_code=400)
             except (sqlite3.Error, OSError):
@@ -2985,12 +3020,12 @@ class WebSocketGateway:
             if group is not None:
                 pending = self._get_hook_coalescer().submit(group, hook, payload)
                 if pending is None:
-                    store.release(idem)
+                    await _hook_store_call(store, "release", idem)
                     return JSONResponse(
                         {"ok": False, "error": "too many pending coalesced groups"},
                         status_code=503, headers={"Retry-After": "30"},
                     )
-                store.record(idem)
+                await _hook_store_call(store, "record", idem)
                 return JSONResponse(
                     {"ok": True, "coalesced": True, "pending": pending},
                     status_code=202,
@@ -2999,7 +3034,7 @@ class WebSocketGateway:
             try:
                 result = await self._run_hook(hook, payload)
             except Exception as e:  # noqa: BLE001
-                store.release(idem)
+                await _hook_store_call(store, "release", idem)
                 logger.error("Hook '%s' execution error: %s", path, e)
                 return JSONResponse(
                     {"ok": False, "error": str(e)}, status_code=500,
@@ -3011,7 +3046,7 @@ class WebSocketGateway:
             elif ok:
                 store.record(idem)
             else:
-                store.release(idem)
+                await _hook_store_call(store, "release", idem)
             status = 200 if ok else 500
             return JSONResponse(result, status_code=status)
 
@@ -3246,8 +3281,8 @@ class WebSocketGateway:
             )
         try:
             # Lock cleanup on failure is handled by ``start()``.
-            if self._sqlite_hooks() and await asyncio.to_thread(self._hook_db_path().is_file):
-                self._get_hook_coalescer().start_recovery(self)
+            if self._sqlite_hooks() and await asyncio.to_thread(self._has_hook_history):
+                self._get_hook_coalescer().start_recovery(self, self._hook_db_path())
             await self._server.serve()
         finally:
             self._disarm_watchdog()
@@ -3532,15 +3567,19 @@ class WebSocketGateway:
         and no-op when the watchdog is unconfigured; fail-open on any error.
         """
         watchdog = self._watchdog
-        if watchdog is None:
+        if watchdog is None or watchdog.deadline_armed:
             return
         try:
+            deadline_at = time.monotonic() + deadline_s
             watchdog.arm_deadline(deadline_s)
+            if watchdog.deadline_armed:
+                self._shutdown_deadline_at = deadline_at
         except Exception:  # pragma: no cover - fail open, never block stop
             logger.debug("Could not arm shutdown deadline", exc_info=True)
 
     def _cancel_shutdown_deadline(self) -> None:
         """Cancel the shutdown deadline so a clean stop never self-exits."""
+        self._shutdown_deadline_at = None
         watchdog = self._watchdog
         if watchdog is None:
             return
@@ -4394,11 +4433,6 @@ class WebSocketGateway:
         # healthy shutdown never self-exits. No-op unless a watchdog is set.
         shutdown_grace = self._resolve_shutdown_grace(grace)
         self._arm_shutdown_deadline(drain_timeout + shutdown_grace)
-        # #6140: outbound gateway_stop hooks must finish inside this budget.
-        self._shutdown_deadline_at = (
-            time.monotonic() + drain_timeout + shutdown_grace
-            if self._watchdog is not None else None
-        )
         try:
             await self._stop_inner(drain_timeout)
         finally:
@@ -5020,9 +5054,11 @@ class WebSocketGateway:
                         ).hexdigest()
                         # Enqueue can suspend while HTTP intake recovers SQLite.
                         # Resolve this claim on the store that granted it.
-                        request_store = self._get_hook_idem_store()
+                        request_store = await self._websocket_request_store()
                         try:
-                            fresh = not self._hook_fallback_hit(rid_key) and request_store.reserve(rid_key)
+                            fresh = not self._hook_fallback_hit(rid_key) and await _hook_store_call(
+                                request_store, "reserve", rid_key,
+                            )
                         except Exception:  # pragma: no cover - defensive
                             fresh = True
                         if not fresh:
@@ -5035,9 +5071,10 @@ class WebSocketGateway:
                             return True
                         receipts = session._request_receipts
                         receipts.pop(request_id, None)
-                        receipts[request_id] = _RequestReceipt(
+                        request_receipt = _RequestReceipt(
                             fingerprint, principal=self._client_principals.get(client_id)
                         )
+                        receipts[request_id] = request_receipt
                         if len(receipts) > _MAX_REQUEST_RECEIPTS:
                             receipts.pop(next(iter(receipts)))
                     # Issue #3467: portable stop command. A chat/operator client
@@ -5068,7 +5105,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                request_store.release(rid_key)
+                                await _hook_store_call(request_store, "release", rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         await self._send_to_client(client_id, payload)
@@ -5093,7 +5130,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                request_store.release(rid_key)
+                                await _hook_store_call(request_store, "release", rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         await self._send_to_client(client_id, {
@@ -5115,7 +5152,7 @@ class WebSocketGateway:
                         if request_id is not None:
                             try:
                                 session._request_receipts.pop(request_id, None)
-                                request_store.release(rid_key)
+                                await _hook_store_call(request_store, "release", rid_key)
                             except Exception:  # pragma: no cover - defensive
                                 pass
                         raise
@@ -5123,10 +5160,14 @@ class WebSocketGateway:
                     # The turn was accepted/enqueued: commit the reservation so a
                     # resend of the same request_id dedups instead of re-running.
                     if request_id is not None:
+                        request_receipt.recording = asyncio.Event()
                         try:
-                            request_store.record(rid_key)
+                            await _hook_store_call(request_store, "record", rid_key)
                         except Exception:  # pragma: no cover - defensive
                             pass
+                        finally:
+                            request_receipt.recording.set()
+                            request_receipt.recording = None
 
                     # Provisional acknowledgement: the turn was accepted/enqueued
                     # but is not yet resolved. A distinct status lets clients tell
@@ -5650,6 +5691,10 @@ class WebSocketGateway:
                 # Mark this message as in-flight-but-unstarted so a SESSION stop
                 # in the gap below counts it toward ``pending_cancelled``.
                 session._inflight_unstarted = True
+                # The off-loop record must not let a fast turn overtake its
+                # accepted frame. Keep this wait inside the stop-epoch checks.
+                if receipt is not None and receipt.recording is not None:
+                    await receipt.recording.wait()
 
                 # Wire streaming relay if agent has a stream_emitter.
                 # ``relay_futures`` collects the cross-thread sends the relay
@@ -7212,22 +7257,40 @@ class WebSocketGateway:
         fallback.release(key)
         return False
 
+    async def _websocket_request_store(self) -> Any:
+        """A reload before reservation can safely restart store selection."""
+        while self._hook_idem is None and self._sqlite_hooks():
+            generation = self._hook_idem_generation
+            try:
+                return await self._sqlite_hook_store()
+            except sqlite3.OperationalError:
+                if generation is self._hook_idem_generation:
+                    raise
+        return self._get_hook_idem_store()
+
     async def _sqlite_hook_store(self) -> Any:
         """Build off-loop; publish only while the same backend is selected."""
-        from ..bots._idempotency import SqliteIdempotencyStore
+        from ..bots._idempotency import (
+            SqliteIdempotencyStore,
+            _publish_sqlite_health,
+            _sqlite_candidate,
+        )
 
         if isinstance(self._hook_idem, SqliteIdempotencyStore):
             return self._hook_idem
         generation = self._hook_idem_generation
-        candidate = await asyncio.to_thread(self._build_hook_idem_store, self._hook_idempotency_backend)
+        candidate = await asyncio.to_thread(
+            _sqlite_candidate, self._hook_db_path(), self._hook_idempotency_max, self._hook_idempotency_ttl,
+        )
         if generation is not self._hook_idem_generation:
             raise sqlite3.OperationalError("hook backend changed")
-        if self._hook_idem is None:
-            self._hook_idem = candidate
-        elif (isinstance(candidate, SqliteIdempotencyStore)
-              and not isinstance(self._hook_idem, SqliteIdempotencyStore)):
+        if self._hook_idem is not None:
+            if (isinstance(self._hook_idem, SqliteIdempotencyStore)
+                    or not isinstance(candidate, SqliteIdempotencyStore)):
+                return self._hook_idem
             self._hook_fallback = self._hook_idem
-            self._hook_idem = candidate
+        self._hook_idem = candidate
+        _publish_sqlite_health(candidate)
         return self._hook_idem
 
     def _get_hook_idem_store(self) -> Any:

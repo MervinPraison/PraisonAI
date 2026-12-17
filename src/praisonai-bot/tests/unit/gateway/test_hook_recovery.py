@@ -14,8 +14,7 @@ import httpx
 import pytest
 
 # Exercise the standalone bot package, not the wrapper shims.
-from praisonai_bot import bots
-from praisonai_bot.bots import SqliteIdempotencyStore, _idempotency
+from praisonai_bot.bots import SqliteIdempotencyStore, _idempotency, _session
 from praisonai_bot.bots._admission import AdmissionRejected, build_admission_gate
 from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -340,22 +339,94 @@ async def test_websocket_reservations_survive_sqlite_recovery(clock):
         assert [call.args[1].metadata["request_id"] for call in calls] == ["done", "retry", "retry"]
 
 
-async def test_missing_group_retry_cannot_bypass_unavailable_store(clock):
+@pytest.mark.parametrize("remove_coalesce", [False, True])
+async def test_missing_group_retry_cannot_bypass_unavailable_store(clock, remove_coalesce):
     runs, hook = [], _hook(idempotency_key="{id}")
     async with _gateway(runs, hook=hook) as (_, client):
         assert (await client.post("/hooks/github", json={"id": "a", "pr": 1})).status_code == 202
+    if remove_coalesce:
+        hook.coalesce = None
     with patch.object(SqliteIdempotencyStore, "_connect", side_effect=sqlite3.OperationalError()):
         async with _gateway(runs, hook=hook) as (_, client):
             retry = await client.post("/hooks/github", json={"id": "a"})
             assert retry.status_code == 503 and not runs
 
 
-@pytest.mark.parametrize("change", ["backend", "credential"])
+@pytest.mark.parametrize("websocket", [False, True])
+@pytest.mark.parametrize("already_owned", [False, True])
+async def test_cancelled_sqlite_reservation_releases_only_a_fresh_claim(websocket, already_owned):
+    runs = []
+    async with _gateway(runs) as (gw, client):
+        store = gw._get_hook_idem_store()
+        key = gw.get_hook("github").resolve_idempotency_key({})
+        if websocket:
+            session = gw.create_session("triage", client_id="c")
+            gw._client_sessions["c"] = session.session_id
+            gw._send_to_client = AsyncMock()
+            gw._process_agent_message = AsyncMock(return_value="accepted")
+            key = f"op:{session.session_id}:a"
+        if already_owned:
+            assert store.reserve(key)
+        entered, connect = threading.Event(), store._connect
+
+        def traced():
+            db = connect()
+            db.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+            return db
+
+        with closing(connect()) as db, patch.object(store, "_connect", traced):
+            db.execute("BEGIN IMMEDIATE")
+            frame = {"type": "message", "content": "test", "request_id": "a"}
+            send = gw._handle_client_message("c", frame) if websocket else client.post("/hooks/github", json={})
+            task = asyncio.create_task(send)
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                task.cancel()
+                await asyncio.sleep(0)
+            finally:
+                db.rollback()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not runs and (not websocket or not gw._process_agent_message.await_count)
+        assert await asyncio.to_thread(store.reserve, key) is not already_owned
+
+
+async def test_reload_before_boot_scan_does_not_bypass_old_receipt(clock):
+    event, runs = {"pr": 1}, []
+    async with _gateway(runs) as (_, client):
+        assert (await client.post("/hooks/github", json=event)).status_code == 202
+    started, resume = threading.Event(), threading.Event()
+    candidate = _idempotency._sqlite_candidate
+
+    def delayed(*args):
+        started.set()
+        assert resume.wait(5)
+        return candidate(*args)
+
+    with patch.object(_idempotency, "_sqlite_candidate", delayed):
+        async with _gateway(runs) as (gw, client):
+            try:
+                assert await asyncio.to_thread(started.wait, 3)
+                gw._apply_hooks_from_config({"hooks": [_hook()], "hooks_idempotency": "memory"})
+                retry = await client.post("/hooks/github", json=event)
+                assert retry.status_code == 503 and "Retry-After" in retry.headers
+            finally:
+                resume.set()
+            await _until(lambda: gw._hook_coalescer._worker.done())
+            checked = await client.post("/hooks/github", json=event)
+            assert checked.status_code == 202 and checked.json()["deduplicated"]
+            clock.return_value += 1
+            gw._apply_hooks_from_config({"hooks": [_hook()]})
+            await _receipts("completed")
+            assert len(runs) == 1
+
+
+@pytest.mark.parametrize("change", ["backend", "credential", "websocket"])
 async def test_reload_during_lazy_build(change, clock):
     from praisonaiagents.gateway import InMemoryIdempotencyStore
 
     started, resume = threading.Event(), threading.Event()
-    build = bots.build_idempotency_store
+    build = _idempotency._sqlite_candidate
 
     def delayed(*args, **kwargs):
         started.set()
@@ -365,17 +436,30 @@ async def test_reload_during_lazy_build(change, clock):
     hook = _hook(auth=None)
     async with _gateway([], hook=hook) as (gw, client):
         client.headers["Authorization"] = "Bearer fixture"
-        with patch.object(bots, "build_idempotency_store", delayed):
-            post = asyncio.create_task(client.post("/hooks/github", json={"pr": 1}))
+        with patch.object(_idempotency, "_sqlite_candidate", delayed):
+            if change == "websocket":
+                gw._client_sessions["c"] = gw.create_session("triage", client_id="c").session_id
+                gw._process_agent_message = AsyncMock(return_value="accepted")
+                gw._send_to_client = AsyncMock()
+                frame = {"type": "message", "content": "once", "request_id": "a"}
+                post = asyncio.create_task(gw._handle_client_message("c", frame))
+            else:
+                post = asyncio.create_task(client.post("/hooks/github", json={"pr": 1}))
             try:
                 assert await asyncio.to_thread(started.wait, 3)
-                if change == "backend":
+                if change != "credential":
                     gw._apply_hooks_from_config({"hooks": [hook], "hooks_idempotency": "memory"})
                 else:
                     gw.config.auth_token = "rotated"
                     client.headers["Authorization"] = "Bearer rotated"
             finally:
                 resume.set()
+            if change == "websocket":
+                await post
+                await gw._handle_client_message("c", frame)
+                assert gw._send_to_client.await_args.args[1]["status"] == "duplicate"
+                gw._process_agent_message.assert_awaited_once()
+                return
             assert (await post).status_code == 503
         if change == "backend":
             assert isinstance(gw._get_hook_idem_store(), InMemoryIdempotencyStore)
@@ -432,7 +516,10 @@ async def test_waiting_for_admission_is_not_execution(change, clock):
             assert len(runs) == 1
 
 
-async def test_cancelled_queue_waiter_gives_back_the_next_slot():
+@pytest.mark.parametrize("borrow", [False, True])
+async def test_cancelled_queue_waiter_gives_back_the_next_slot(borrow):
+    from praisonaiagents.approval.registry import HUMAN_WAIT_SCOPE
+
     gate = build_admission_gate(max_concurrent_runs=1, queue_depth=1)
 
     async def admit():
@@ -442,9 +529,14 @@ async def test_cancelled_queue_waiter_gives_back_the_next_slot():
     async with gate.admit():
         waiter = asyncio.create_task(admit())
         await _until(lambda: gate.queued)
+        if borrow:
+            async with HUMAN_WAIT_SCOPE.get()():
+                # The waiter acquires the lent permit, but has not entered its body yet.
+                await asyncio.sleep(0)
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
+        assert gate._sem.locked() and gate.in_flight == 1
     assert await asyncio.wait_for(admit(), 1)
 
 
@@ -613,15 +705,202 @@ async def test_serve_exit_covers_recovery_with_shutdown_deadline():
     covered = []
     async with _gateway([]) as (gw, _):
         gw._configure_watchdog({"enabled": True, "shutdown_grace": 10})
+        gw._managed_shutdown = True
         coalescer = gw._get_hook_coalescer()
         close = coalescer.aclose
 
         async def observe():
-            covered.append(gw._watchdog.deadline_armed)
+            covered.append(gw._watchdog.deadline_armed and getattr(gw, "_shutdown_deadline_at", None))
             await close()
 
         coalescer.aclose = observe
     assert covered[0] and not gw._watchdog.deadline_armed
+    assert gw._shutdown_deadline_at is None
+
+
+@pytest.mark.parametrize("wake", [True, False])
+async def test_no_send_does_not_require_a_channel(wake, clock):
+    hook = _hook(action="wake" if wake else "agent", deliver_only=not wake,
+                 session_key="warm", deliver_to="absent:1")
+    hook.message = "   "
+    async with _gateway([], hook=hook) as (gw, client):
+        session = gw.create_session("triage", session_id="warm")
+        session._last_activity = 0
+        assert (await client.post("/hooks/github", json={"pr": 1})).status_code == 202
+        clock.return_value += 1
+        await _receipts("completed")
+        assert (session._last_activity > 0) == wake
+
+
+async def test_hot_switch_consults_retained_sqlite_receipts(clock):
+    runs, hook = [], _hook(idempotency_key="{id}")
+    async with _gateway(runs, hook=hook) as (gw, client):
+        event = {"id": "a", "pr": 1, "sha": "durable"}
+        assert (await client.post("/hooks/github", json=event)).status_code == 202
+        gw._apply_hooks_from_config({"hooks": [hook], "hooks_idempotency": "memory"})
+        retry = await client.post("/hooks/github", json=event)
+        assert retry.status_code == 202 and retry.json()["deduplicated"]
+        assert len(gw._get_hook_coalescer()) == 0
+        new = await client.post("/hooks/github", json={"id": "b", "pr": 2, "sha": "local"})
+        assert new.status_code == 202 and "state" not in new.json()
+        await _until(lambda: runs)
+        clock.return_value += 1
+        gw._apply_hooks_from_config({"hooks": [hook]})
+        await _receipts("completed")
+        assert len(runs) == 2 and "local" in runs[0] and "durable" in runs[1]
+        gw._apply_hooks_from_config({"hooks": [hook], "hooks_idempotency": "memory"})
+        retry = await client.post("/hooks/github", json={"id": "a"})
+        assert retry.status_code == 200 and retry.json()["state"] == "completed"
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_hot_switch_waits_for_an_inflight_sqlite_admission(clock, disconnect):
+    started, resume = threading.Event(), threading.Event()
+    async with _gateway([]) as (gw, client):
+        store = gw._get_hook_idem_store()
+        accept = store.accept_hook
+
+        def delay(*args):
+            started.set()
+            assert resume.wait(5)
+            return accept(*args)
+
+        with patch.object(store, "accept_hook", delay):
+            post = asyncio.create_task(client.post("/hooks/github", json={"pr": 1}))
+            try:
+                assert await asyncio.to_thread(started.wait, 3)
+                gw._apply_hooks_from_config({"hooks": [_hook()], "hooks_idempotency": "memory"})
+                if disconnect:
+                    post.cancel()
+                retry = asyncio.create_task(client.post("/hooks/github", json={"pr": 1}))
+                await asyncio.wait([retry], timeout=0.1)
+                assert not retry.done()
+            finally:
+                resume.set()
+            if disconnect:
+                with pytest.raises(asyncio.CancelledError):
+                    await post
+            else:
+                assert (await post).status_code == 202
+            assert (await retry).json()["deduplicated"]
+            assert len(gw._get_hook_coalescer()) == 0
+
+
+async def test_live_execution_renews_lease_across_store_scans(clock):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def turn(*args):
+        started.set()
+        await release.wait()
+        return "ok"
+
+    async with _gateway([], turn=turn) as (gw, client):
+        store = gw._get_hook_idem_store()
+        store.inflight_lease_seconds = 0.3
+        await client.post("/hooks/github", json={"pr": 1})
+        clock.return_value += 1
+        await asyncio.wait_for(started.wait(), 3)
+        clock.return_value += 0.2
+        with closing(sqlite3.connect(store.path)) as db:
+            await _until(lambda: db.execute("SELECT ts FROM hook_idempotency").fetchone()[0] == clock())
+        clock.return_value += 0.2  # past the original lease
+        other = SqliteIdempotencyStore(store.path, inflight_lease_seconds=0.3)
+        assert await asyncio.to_thread(other.claim_due_hook) == 30.0
+        await _receipts("executing")
+        release.set()
+        await _receipts("completed")
+
+
+async def test_duplicates_and_overflow_skip_full_render(clock, monkeypatch):
+    hook = _hook(deliver_only=True, deliver_to="alerts:1", idempotency_key="{id}")
+    hook.message = "{sha}" * 32
+    monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", 128)
+    loop_thread, rendered = threading.get_ident(), []
+    async with _gateway([], hook=hook) as (gw, client):
+        prepare = gw._prepare_hook
+
+        def observe(route, event):
+            rendered.append((event["id"], threading.get_ident() != loop_thread))
+            return prepare(route, event)
+
+        gw._prepare_hook = observe
+        event = {"id": "a", "pr": 1, "sha": "x"}
+        assert (await client.post("/hooks/github", json=event)).status_code == 202
+        assert (await client.post("/hooks/github", json=event)).json()["deduplicated"]
+        rejected = await client.post("/hooks/github", json={**event, "id": "b", "sha": "text"})
+        assert rejected.status_code == 503
+        assert rendered == [("a", True)]
+
+
+async def test_render_budget_counts_fences_once_and_preserves_immediate_output(clock, monkeypatch):
+    hook, runs = _hook(), []
+    hook.message = "rev: {sha} / {{ payload.sha }}"
+    event = {"sha": "新"}
+    rendered = hook.resolve_message(event)
+    size = len(rendered.encode()) + len(hook.resolve_session_key(event).encode())
+    async with _gateway(runs, hook=hook) as (_, client):
+        monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size - 1)
+        assert (await client.post("/hooks/github", json=event)).status_code == 200
+        assert runs == [rendered]
+        assert (await client.post("/hooks/github", json={**event, "pr": 1})).status_code == 503
+        monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size)
+        assert (await client.post("/hooks/github", json={**event, "pr": 1})).status_code == 202
+
+
+async def test_websocket_and_http_sqlite_io_runs_off_loop(monkeypatch):
+    connect = SqliteIdempotencyStore._connect
+    loop_thread, threads = threading.get_ident(), []
+
+    def observe(store):
+        threads.append(threading.get_ident())
+        return connect(store)
+
+    monkeypatch.setattr(SqliteIdempotencyStore, "_connect", observe)
+    async with _gateway([]) as (gw, client):
+        gw._client_sessions["c"] = gw.create_session("triage", client_id="c").session_id
+        gw._send_to_client = AsyncMock()
+        gw._process_agent_message = AsyncMock(return_value="accepted")
+        for key in ("accepted", "released"):
+            await gw._handle_client_message("c", {"type": "message", "request_id": key, "content": key})
+            gw._agents.clear()
+        assert (await client.post("/hooks/github", json={})).status_code == 500
+        gw._run_hook = AsyncMock(side_effect=RuntimeError("not started"))
+        assert (await client.post("/hooks/github", json={"id": "b"})).status_code == 500
+        assert threads and loop_thread not in threads
+
+
+@pytest.mark.parametrize("reload", [True, False])
+async def test_discarded_sqlite_candidate_cannot_publish_degradation(monkeypatch, reload):
+    from praisonaiagents.gateway import DegradedCapabilityRegistry
+
+    monkeypatch.setattr(_session, "_DURABILITY_REGISTRY", DegradedCapabilityRegistry())
+    started, resume = threading.Event(), threading.Event()
+    connect = SqliteIdempotencyStore._connect
+
+    def first_fails(store):
+        if not started.is_set():
+            started.set()
+            assert resume.wait(5)
+            raise sqlite3.OperationalError()
+        return connect(store)
+
+    monkeypatch.setattr(SqliteIdempotencyStore, "_connect", first_fails)
+    async with _gateway([]) as (gw, _):
+        old = asyncio.create_task(gw._sqlite_hook_store())
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            if reload:
+                gw._apply_hooks_from_config({"hooks_idempotency": "memory"})
+            else:
+                assert isinstance(await gw._sqlite_hook_store(), SqliteIdempotencyStore)
+        finally:
+            resume.set()
+        if reload:
+            with pytest.raises(sqlite3.OperationalError):
+                await old
+        else:
+            assert await old is gw._hook_idem
+        assert not _session.durability_degraded_owners()
 
 
 async def test_failed_write_and_full_queue_do_not_poison_retries(clock):

@@ -29,19 +29,23 @@ The gateway resumes pending groups without a sender retry. It preserves the
 quiet window, original maximum deadline, count and latest rendered message.
 Busy agents and channels still starting up can delay execution beyond that
 deadline. A pre-execution claim expires after 30 seconds. The gateway checks
-the current route, credentials and target before acting.
+the current route, credentials and target before acting. In Python, use
+`gateway.register_agent(agent, agent_id="assistant")` on each startup so
+the target ID stays the same across restarts.
 
 Retry with the same event ID to check the receipt:
 
 - **202**: `accepted` (waiting) or `executing`.
 - **200**: `completed`.
-- **409**: `failed` or `uncertain`. A lost response or an expired 15-minute
-  execution lease can leave an unknown outcome. While the receipt is retained,
-  the same ID keeps returning 409 without starting work. Check downstream
-  first. Only if you confirm no effect occurred and choose to resubmit, use
-  a new idempotency key.
+- **409**: `failed` or `uncertain`. A live execution renews its 15-minute lease.
+  A lost response or an expired lease can leave an unknown outcome. While the
+  receipt is retained, the same ID keeps returning 409 without starting work.
+  Check downstream first. Only if you confirm no effect occurred and choose
+  to resubmit, use a new idempotency key.
 - **503**: check the configuration, available storage and capacity, then
-  retry after the indicated delay.
+  retry after the indicated delay. If an existing SQLite database is
+  unreadable, even a retry without a grouping key may need to wait: the
+  gateway cannot tell whether that event was already accepted.
 
 Include only needed fields in templates. SQLite retains the rendered message
 and session key until execution starts. The default limits are 64 MiB of
@@ -52,6 +56,9 @@ expire after 24 hours; completed or failed receipts may be evicted earlier.
 
 With `hooks_idempotency: memory` the buffer and deduplication are process-local.
 With Redis, deduplication is shared but the burst buffer remains in memory.
+After a hot switch away from SQLite, the running gateway still checks retained
+SQLite group receipts. Finish or reconcile those groups on the original store
+before restarting with another backend. Switching stores does not migrate work.
 
 ### Give each room member its own bot
 

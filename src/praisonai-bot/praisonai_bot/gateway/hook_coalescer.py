@@ -55,6 +55,45 @@ async def _delivery_ready(gateway, deliver_to: str) -> bool:
     return True
 
 
+def _fits_render_budget(hook, payload: dict) -> bool:
+    """Size substitutions with the SDK renderer before joining repeated fields."""
+    from praisonaiagents.gateway.hooks import _PLACEHOLDER, render_template
+    from praisonaiagents.tools.trust import request_payload_notice
+
+    from ..bots._idempotency import _MAX_PENDING_BYTES
+
+    remaining = _MAX_PENDING_BYTES
+    session = hook.session_key or hook.resolve_session_key(payload)
+    message = hook.message if hook.deliver_only or hook.action != "wake" else ""
+    for template, fence in ((session, False), (message or "", not hook.deliver_only)):
+        end = notice = 0
+        sizes = {}
+        for match in _PLACEHOLDER.finditer(template):
+            token = match[0]
+            if token not in sizes:
+                sizes[token] = len(render_template(token, payload, fence_values=fence).encode())
+            remaining -= len(template[end:match.start()].encode()) + sizes[token]
+            if fence and sizes[token]:
+                # The full message includes one notice, not one per placeholder.
+                remaining += notice
+                notice = notice or len(request_payload_notice().encode()) + 2
+            if remaining < 0:
+                return False
+            end = match.end()
+        remaining -= len(template[end:].encode())
+    return remaining >= 0
+
+
+async def _renew_execution(store, work: sqlite3.Row) -> None:
+    while True:
+        await asyncio.sleep(max(0.01, store.inflight_lease_seconds / 3))
+        try:
+            if not await asyncio.to_thread(store.renew_hook, work):
+                return
+        except (sqlite3.Error, OSError):
+            logger.warning("Could not renew coalesced hook execution lease")
+
+
 class _Group:
     __slots__ = ("hook", "payload", "count", "first_at", "last_at", "task")
 
@@ -84,6 +123,9 @@ class HookCoalescer:
         # ``_groups`` whose run is in progress, so shutdown can cancel them.
         self._tasks: Set[asyncio.Task] = set()
         self._recovering: set[asyncio.Task] = set()
+        self._ledger = None
+        self._history_path = None
+        self._intake = asyncio.Lock()
         self._worker: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._closing = False
@@ -140,15 +182,49 @@ class HookCoalescer:
         # body, headers, credentials or raw group key.
         policy = _policy(gateway, hook)
         group = compute_idempotency_key(None, {"group": group})
-        session, message = gateway._prepare_hook(hook, payload)
-        receipt = await asyncio.to_thread(
-            store.accept_hook, key, group, hook, policy, session, message, self._max_groups,
-        )
-        if not self._closing:
-            self.start_recovery(gateway)
-        return receipt
 
-    def start_recovery(self, gateway) -> None:
+        def admit():
+            old = store.hook_receipt(key)
+            if old:
+                return old
+            if not _fits_render_budget(hook, payload):
+                return None
+            session, message = gateway._prepare_hook(hook, payload)
+            # accept_hook rechecks the key in its write transaction.
+            return store.accept_hook(key, group, hook, policy, session, message, self._max_groups)
+
+        # Bound concurrent expansions and let a hot switch wait for this commit.
+        async with self._intake:
+            if gateway._hook_idem is not store:
+                return None
+            self._ledger = store
+            write = asyncio.create_task(asyncio.to_thread(admit))
+            try:
+                return await asyncio.shield(write)
+            finally:
+                # Disconnecting the HTTP client cannot stop the SQLite thread.
+                # Keep the intake lock until a retry can see its committed result.
+                await write
+                if not self._closing:
+                    self.start_recovery(gateway)
+
+    async def retained_receipt(self, key: str):
+        """Only a gateway that has used SQLite consults it after a backend switch."""
+        if self._ledger is None and self._history_path is None:
+            return None
+        async with self._intake:
+            if self._ledger is None:
+                # A reload can race boot. Never treat an unopened ledger as empty.
+                if self._worker is not None and not self._worker.done():
+                    raise sqlite3.OperationalError("Previous hook receipts not yet available")
+                from ..bots._idempotency import SqliteIdempotencyStore
+
+                self._ledger = await asyncio.to_thread(SqliteIdempotencyStore, self._history_path)
+            return await asyncio.to_thread(self._ledger.hook_receipt, key, groups_only=True)
+
+    def start_recovery(self, gateway, history_path=None) -> None:
+        if history_path is not None:
+            self._history_path = history_path
         if self._worker is None or self._worker.done():
             self._closing = False
             self._worker = asyncio.create_task(self._recover(gateway))
@@ -170,6 +246,7 @@ class HookCoalescer:
                 store = await gateway._sqlite_hook_store()
                 if not isinstance(store, SqliteIdempotencyStore):
                     raise sqlite3.OperationalError("SQLite hook store unavailable")
+                self._ledger = store
                 item = await asyncio.to_thread(store.claim_due_hook)
                 if item is None:
                     if self._wake.is_set():  # a submission raced the final scan
@@ -185,6 +262,8 @@ class HookCoalescer:
                     continue
                 delay = item
             except (sqlite3.Error, OSError):
+                if self._closing or not gateway._sqlite_hooks():
+                    return
                 logger.error("Could not recover coalesced hooks; retrying")
                 delay = 30.0
             timer = asyncio.get_running_loop().call_later(delay, self._wake.set)
@@ -197,6 +276,7 @@ class HookCoalescer:
         from ..bots._admission import AdmissionRejected
 
         state, delay = "accepted", 0.0
+        renewal = None
         try:
             hook = gateway.get_hook(work["path"])
             if not hook or not hook.enabled or _policy(gateway, hook) != work["policy"]:
@@ -210,7 +290,8 @@ class HookCoalescer:
                     except AdmissionRejected as exc:
                         delay = exc.retry_after or 1.0
                         return
-                if hook.deliver_to and not await _delivery_ready(gateway, hook.deliver_to):
+                sends = bool(work["message"].strip()) if hook.deliver_only else hook.action == "agent"
+                if sends and hook.deliver_to and not await _delivery_ready(gateway, hook.deliver_to):
                     delay = 1.0
                     return
                 if self._closing or gateway._hook_idem is not store:
@@ -225,6 +306,7 @@ class HookCoalescer:
                     state = "failed"
                     return
                 state = "uncertain"
+                renewal = asyncio.create_task(_renew_execution(store, work))
                 result = await gateway._run_prepared_hook(
                     hook, work["session"], work["message"], work["count"], policy=work["policy"],
                 )
@@ -236,6 +318,9 @@ class HookCoalescer:
             delay = 30.0
             logger.warning("Coalesced hook execution interrupted: %s", type(exc).__name__)
         finally:
+            if renewal is not None:
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
             if state in ("failed", "uncertain"):
                 logger.warning("Coalesced hook batch %s: %s", work["batch"], state)
             try:
@@ -245,8 +330,8 @@ class HookCoalescer:
 
     async def aclose(self) -> None:
         """Cancel pending groups and in-progress runs (gateway shutdown)."""
+        self._closing = True
         if self._worker is not None:
-            self._closing = True
             self._wake.set()
             await self._worker
             self._worker = None

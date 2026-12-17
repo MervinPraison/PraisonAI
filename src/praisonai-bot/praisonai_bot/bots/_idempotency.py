@@ -259,6 +259,20 @@ class SqliteIdempotencyStore:
             "WHERE key=?", (key,),
         ).fetchone()
 
+    @staticmethod
+    def _duplicate(row):
+        # Pre-upgrade recorded keys alone cannot prove execution.
+        state = "uncertain" if row["status"] in ("recorded", "inflight") else row["status"]
+        return state, row["count"], True
+
+    def hook_receipt(self, key: str, *, groups_only: bool = False):
+        """Look up an unexpired receipt without reserving an unseen ID."""
+        with self._batch_write() as (db, _):
+            row = self._receipt(db, key)
+            if row and (row["batch"] or not groups_only):
+                return self._duplicate(row)
+            return None
+
     def accept_hook(
         self, key: str, group: str, hook, policy: str, session: str, message: str,
         max_groups: int = _DEFAULT_MAX_SIZE,
@@ -268,9 +282,7 @@ class SqliteIdempotencyStore:
         with self._batch_write() as (db, now):
             old = self._receipt(db, key)
             if old:
-                # Pre-upgrade recorded keys alone cannot prove execution.
-                state = "uncertain" if old["status"] in ("recorded", "inflight") else old["status"]
-                return state, old["count"], True
+                return self._duplicate(old)
 
             self._protect_hook_input()
             row = db.execute(
@@ -351,6 +363,15 @@ class SqliteIdempotencyStore:
             )
             return True
 
+    def renew_hook(self, work: sqlite3.Row) -> bool:
+        """Refresh only the current owner's active execution, never a terminal receipt."""
+        with self._lock, closing(self._connect()) as db, db:
+            return bool(db.execute(
+                "UPDATE hook_idempotency SET ts=? WHERE status='executing' AND batch IN "
+                "(SELECT batch FROM hook_pending WHERE batch=? AND claim=?)",
+                (time.time(), work["batch"], work["claim"]),
+            ).rowcount)
+
     def finish_hook(self, work: sqlite3.Row, state: str, delay: float = 0) -> None:
         """Return an unstarted burst to the queue or resolve its receipts."""
         owner = work["batch"], work["claim"]
@@ -378,15 +399,20 @@ class SqliteIdempotencyStore:
 
     def reserve_hook(self, key: str) -> tuple[bool, tuple[str, int | None, bool] | None]:
         """Return a duplicate batch receipt in the same transaction as reservation."""
+        stamp, receipt = self._reserve_with_stamp(key)
+        return stamp is not None, receipt
+
+    def _reserve_with_stamp(self, key: str):
+        """Keep the reservation time so cancellation cannot release a later lease."""
         with self._batch_write() as (db, now):
             row = self._receipt(db, key)
             if row:
-                return False, (row["status"], row["count"], True) if row["batch"] else None
+                return None, (row["status"], row["count"], True) if row["batch"] else None
             db.execute(
                 "INSERT INTO hook_idempotency(key, ts, status) VALUES (?, ?, 'inflight')",
                 (key, now),
             )
-            return True, None
+            return now, None
 
     def record(self, key: str, *, immediate: bool = False) -> None:
         """Commit ``key`` as processed after a successful run."""
@@ -401,12 +427,13 @@ class SqliteIdempotencyStore:
             )
             conn.commit()
 
-    def release(self, key: str) -> None:
+    def release(self, key: str, *, reserved_at: float | None = None) -> None:
         """Drop an in-flight reservation so a failed delivery can be retried."""
         with self._lock, closing(self._connect()) as conn:
             conn.execute(
-                "DELETE FROM hook_idempotency WHERE key = ? AND status = 'inflight'",
-                (key,),
+                "DELETE FROM hook_idempotency WHERE key=? AND status='inflight' "
+                "AND (? IS NULL OR ts=?)",
+                (key, reserved_at, reserved_at),
             )
             conn.commit()
 
@@ -741,6 +768,32 @@ def _build_redis_client(redis_config, url):
         return None
 
 
+def _sqlite_candidate(path, max_size, ttl_seconds, inflight_lease_seconds=_DEFAULT_INFLIGHT_LEASE_SECONDS):
+    """Build without publishing health: a gateway reload may discard this result."""
+    try:
+        return SqliteIdempotencyStore(
+            path or hook_db_path(), max_size=max_size, ttl_seconds=ttl_seconds,
+            inflight_lease_seconds=inflight_lease_seconds,
+        )
+    except Exception as exc:
+        from praisonaiagents.gateway import InMemoryIdempotencyStore
+
+        logger.warning("Could not open SQLite inbound deduplication store: %s", exc)
+        return InMemoryIdempotencyStore(max_entries=max_size, ttl_seconds=ttl_seconds)
+
+
+def _publish_sqlite_health(store) -> None:
+    from ._session import clear_durability_degraded, record_durability_degraded
+
+    if isinstance(store, SqliteIdempotencyStore):
+        clear_durability_degraded("idempotency")
+    else:
+        # Keep filesystem paths and other exception details out of health().
+        record_durability_degraded(
+            "idempotency", reason="durable idempotency store unavailable (running in-memory)",
+        )
+
+
 def build_idempotency_store(
     backend: Union[str, None] = None,
     *,
@@ -784,37 +837,9 @@ def build_idempotency_store(
         that layer their own degraded fact (e.g. the redis fallback) must not
         overwrite that in-memory fact when ``durable`` is ``False``.
         """
-        try:
-            store_path = Path(path) if path else hook_db_path()
-            store = SqliteIdempotencyStore(
-                store_path,
-                max_size=max_size,
-                ttl_seconds=ttl_seconds,
-                inflight_lease_seconds=inflight_lease_seconds,
-            )
-            # The durable store came up (fresh start, or a recovery after a
-            # prior failure/hot-reload): clear any stale degraded fact so a
-            # recovered gateway stops reporting non-durable idempotency (#4339).
-            from ._session import clear_durability_degraded
-
-            clear_durability_degraded("idempotency")
-            return store, True
-        except Exception as e:
-            # Keep the raw exception (which may embed a filesystem path) in the
-            # log only; the operator-facing reason stays redacted so health()
-            # and ``gateway status`` never echo backend paths (#4339).
-            logger.warning(
-                "SqliteIdempotencyStore unavailable, falling back to in-memory "
-                "inbound dedup: %s",
-                e,
-            )
-            from ._session import record_durability_degraded
-
-            record_durability_degraded(
-                "idempotency",
-                reason="durable idempotency store unavailable (running in-memory)",
-            )
-            return _memory(), False
+        store = _sqlite_candidate(path, max_size, ttl_seconds, inflight_lease_seconds)
+        _publish_sqlite_health(store)
+        return store, isinstance(store, SqliteIdempotencyStore)
 
     # ``None`` means "no explicit choice" → durable by default. ``"memory"``
     # must be asked for; only then do we run non-durably by intent.
