@@ -224,6 +224,33 @@ def test_oversize_first_tool_exchange_is_summarized_together(synchronous, monkey
     assert all(message.get("role") != "tool" and not message.get("tool_calls") for message in result.messages)
 
 
+@pytest.mark.parametrize("use_optimizer", [False, True], ids=["compressor", "optimizer"])
+def test_preserves_completed_first_turn_when_there_is_no_middle_context(use_optimizer):
+    messages = [
+        {"role": "system", "content": "Help with configuration."},
+        {"role": "user", "content": "What code did the tool report?"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "lookup", "type": "function", "function": {
+                "name": "lookup", "arguments": '{"query": "' + "nested query " * 100 + '"}',
+            },
+        }]},
+        {"role": "tool", "tool_call_id": "lookup", "name": "lookup",
+         "content": "Arbitrary tool value: bluestone 307"},
+    ]
+    budget = 80
+    assert estimate_messages_tokens(messages[-1:]) < budget < estimate_messages_tokens(messages[-2:])
+
+    if use_optimizer:
+        optimizer = LLMContextCompressorOptimizer(llm_client=None, protect_last_n_tokens=budget)
+        result_messages, _ = optimizer.optimize(messages, target_tokens=budget)
+    else:
+        compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+        result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=budget))
+        result_messages = result.messages
+
+    assert result_messages == messages
+
+
 def test_optimizer_keeps_current_user_when_larger_than_optimization_target():
     latest = {"role": "user", "content": "Current instructions and context. " * 40}
     messages = [

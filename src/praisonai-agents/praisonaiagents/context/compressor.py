@@ -235,7 +235,17 @@ class ContextCompressor:
                 while end < len(messages) and messages[end].get("role") == "tool":
                     end += 1
                 head = [messages[position] for position in head_indexes]
-                if self._count_tokens(head + messages[index:end]) <= protect_tokens:
+                exchange = messages[index:end]
+                fits_protection_budget = self._count_tokens(head + exchange) <= protect_tokens
+                # The old tail budget excluded the framing call. Keep a
+                # first-turn transcript intact if each reply still fits and
+                # there is no middle context to summarize.
+                if fits_protection_budget or (
+                    end == len(messages)
+                    and len(head_indexes) == index
+                    and len(exchange) > 1
+                    and sum(self._count_tokens([reply]) for reply in exchange[1:]) <= protect_tokens
+                ):
                     head_indexes.extend(range(index, end))
                 break
         return head_indexes
