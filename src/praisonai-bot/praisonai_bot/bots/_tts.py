@@ -25,10 +25,12 @@ plain text; voice is a transport concern the gateway owns, exactly like STT.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Awaitable, Callable, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -336,8 +338,76 @@ def stream_voice_reply_clips(
             yield path
 
 
+def _discard(path: Optional[str]) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError as e:
+            logger.debug("Could not remove voice clip %s: %s", path, e)
+
+
+async def deliver_voice_reply(
+    text: str,
+    config: Any,
+    deliver: Callable[[str], Awaitable[Any]],
+    *,
+    inbound_was_voice: bool = False,
+) -> bool:
+    """Synthesise ``text`` per the ``voice`` policy and hand clips to ``deliver``.
+
+    The platform-neutral outbound-voice path shared by every adapter: the
+    adapter only supplies ``deliver(path)`` (its native voice/audio send). With
+    ``stream`` on, multi-sentence replies are delivered clip by clip; if nothing
+    has played yet a failure falls back to one whole-file clip, and once audio
+    has played it is never replayed. Best-effort: errors are logged, the text
+    reply already sent stands, and clips are deleted after delivery. Returns
+    ``True`` when at least one clip was delivered.
+    """
+    if not text or not text.strip():
+        return False
+    cfg = resolve_tts_config(config)
+    if not should_voice_reply(cfg, inbound_was_voice=inbound_was_voice):
+        return False
+
+    delivered_any = False
+    over_cap = bool(cfg.max_chars and cfg.max_chars > 0 and len(text) > cfg.max_chars)
+    if cfg.stream and not over_cap:
+        sentences = split_sentences(text)
+        if len(sentences) > 1:
+            try:
+                for sentence in sentences:
+                    clip = await asyncio.to_thread(synthesize_voice_reply, sentence, cfg)
+                    if not clip or not os.path.exists(clip):
+                        if delivered_any:
+                            continue
+                        break
+                    try:
+                        await deliver(clip)
+                    finally:
+                        _discard(clip)
+                    delivered_any = True
+            except Exception as e:
+                logger.error("Failed to stream voice reply: %s", e)
+            if delivered_any:
+                return True
+
+    audio_path: Optional[str] = None
+    try:
+        audio_path = await asyncio.to_thread(synthesize_voice_reply, text, cfg)
+        if not audio_path or not os.path.exists(audio_path):
+            return False
+        await deliver(audio_path)
+        return True
+    except Exception as e:
+        logger.error("Failed to send voice reply: %s", e)
+        return False
+    finally:
+        _discard(audio_path)
+
+
 __all__ = [
     "TtsConfig",
+    "deliver_voice_reply",
     "MODE_OFF",
     "MODE_ALWAYS",
     "MODE_MATCH_INBOUND",

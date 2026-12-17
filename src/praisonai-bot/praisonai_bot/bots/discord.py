@@ -330,8 +330,11 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Issue #5929: transcribe an inbound voice note so the turn reaches
             # the agent (placeholder on disable/failure, never dropped). Runs
             # after the access gates so rejected senders trigger no STT work.
+            inbound_was_voice = False
             if not (bot_message.content or "").strip():
                 transcript = await self._transcribe_audio(message)
+                # ``None`` means no audio attachment; anything else was voice.
+                inbound_was_voice = transcript is not None
                 if transcript:
                     bot_message.content = transcript
             
@@ -581,6 +584,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 # Over-cap answers are chunked by the shared
                                 # streamer (Issue #6078).
                                 await streamer.finalize(final_content)
+                                await self._maybe_send_voice_reply(
+                                    message.channel, final_content,
+                                    inbound_was_voice=inbound_was_voice,
+                                )
                                 self.fire_message_sent(channel_id, final_content)
                             except Exception:
                                 await streamer.abort()
@@ -605,6 +612,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         if send_result["cancel"]:
                             return
                         await self._send_long_message(message.channel, send_result["content"], reference=message)
+                        await self._maybe_send_voice_reply(
+                            message.channel, send_result["content"],
+                            inbound_was_voice=inbound_was_voice,
+                        )
                         self.fire_message_sent(channel_id, send_result["content"])
                         # Done reaction - show completion
                         if ack_ctx:
@@ -1107,6 +1118,21 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         extra = {cmd: "Custom command" for cmd in self._command_handlers}
         return format_help(self._agent, self.platform, extra)
     
+    async def _maybe_send_voice_reply(
+        self, channel, text: str, *, inbound_was_voice: bool = False
+    ) -> None:
+        """Send ``text`` as a spoken audio attachment per the ``voice`` policy."""
+        from ._tts import deliver_voice_reply
+
+        async def _send(path: str) -> None:
+            import discord
+
+            await channel.send(file=discord.File(path))
+
+        await deliver_voice_reply(
+            text, self.config, _send, inbound_was_voice=inbound_was_voice
+        )
+
     async def _transcribe_audio(self, message) -> Optional[str]:
         """Transcribe the first audio attachment of a Discord message.
 
