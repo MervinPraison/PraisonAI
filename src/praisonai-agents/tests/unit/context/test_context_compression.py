@@ -51,6 +51,46 @@ def test_context_compressor():
     assert result.tokens_saved > 0
 
 
+def _tool_exchange_conversation():
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "Find the config file."},
+        {"role": "assistant", "content": "Sure, let me look."},
+    ]
+    for i in range(5):
+        messages.append({"role": "user", "content": f"Question {i}: " + "details " * 60})
+        messages.append({"role": "assistant", "content": f"Answer {i}: " + "explanation " * 60})
+    messages.append({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "search_files", "arguments": '{"pattern": "' + "x" * 2000 + '"}'},
+        }],
+    })
+    messages.append({"role": "tool", "tool_call_id": "call_1", "content": "config.yaml"})
+    messages.append({"role": "assistant", "content": "Found config.yaml."})
+    return messages
+
+
+def _assert_tool_results_follow_their_call(messages):
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "tool":
+            prev = messages[idx - 1]
+            assert prev.get("role") == "tool" or prev.get("tool_calls"), messages
+
+
+def test_compressor_tail_does_not_start_on_orphaned_tool_result():
+    """The protected tail must not keep a tool result whose call is compressed."""
+    compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+    messages = _tool_exchange_conversation()
+    # Budget fits the tool result and the final reply, not the large call.
+    result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=60))
+    assert result.middle_compressed_count > 0
+    _assert_tool_results_follow_their_call(result.messages)
+
+
 def test_llm_context_compressor_optimizer():
     """Test the LLMContextCompressorOptimizer class."""
     

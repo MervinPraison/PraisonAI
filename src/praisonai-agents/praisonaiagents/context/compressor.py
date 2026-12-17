@@ -272,7 +272,14 @@ class ContextCompressor:
                 current_tokens += msg_tokens
             else:
                 break
-        
+
+        # Never start the preserved tail on a tool result whose assistant
+        # ``tool_calls`` message fell outside the budget: strict providers
+        # reject an orphaned tool message (Issue #3089). The dropped results
+        # are compressed with their call instead.
+        while tail and tail[0].get("role") == "tool":
+            tail.pop(0)
+
         return tail
     
     async def _summarize_with_llm(
