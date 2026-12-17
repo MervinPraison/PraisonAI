@@ -133,12 +133,14 @@ class PlaywrightBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
-                # Accept ``value`` (canonical) or ``text`` (LLM alias), same as CDP.
-                value = action.get("value") or action.get("text") or value
-                if not value:
+                # Prefer the canonical value, including an explicit clear.
+                value = action.get("value")
+                if value is None:
+                    value = action.get("text")
+                if not isinstance(value, str):
                     return {
                         "success": False,
-                        "error": "type action requires non-empty 'value' (or 'text')",
+                        "error": "type action requires a string 'value' (or 'text')",
                     }
                 # Clear and type
                 await self.page.fill(selector, value)

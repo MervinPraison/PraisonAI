@@ -720,13 +720,14 @@ class CDPBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
-                # Accept ``value`` (canonical) or ``text`` (LLM / history alias).
-                # Returning success while typing nothing hid empty-``text`` mistakes.
-                value = action.get("value") or action.get("text") or value
-                if not value:
+                # Prefer the canonical value, including an explicit clear.
+                value = action.get("value")
+                if value is None:
+                    value = action.get("text")
+                if not isinstance(value, str):
                     return {
                         "success": False,
-                        "error": "type action requires non-empty 'value' (or 'text')",
+                        "error": "type action requires a string 'value' (or 'text')",
                     }
                 # Focus element and type; verify the selector matched an element
                 focus_result = await self._send("Runtime.evaluate", {
@@ -740,6 +741,14 @@ class CDPBrowserAgent:
                     return {"success": False, "error": f"selector matched no element: {selector}"}
                 await asyncio.sleep(0.2)
                 
+                if value == "":
+                    # Empty insertion does not delete a collapsed selection in Chromium.
+                    await self._send("Input.dispatchKeyEvent", {
+                        "type": "rawKeyDown",
+                        "commands": ["SelectAll", "DeleteBackward"],
+                    })
+                    return {"success": True}
+
                 # Clear existing text
                 await self._send("Input.insertText", {"text": ""})
                 
