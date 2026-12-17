@@ -550,8 +550,14 @@ class FileMemory:
                 if self.config["auto_promote"]:
                     try:
                         self._auto_promote_to_long_term()
+                    except OSError as exc:
+                        if limit <= 0:
+                            # A zero-sized buffer cannot retain an insert for retry.
+                            self._short_term.pop()
+                            raise
+                        # A healthy short-term store can still accept the insert.
+                        logger.warning("Could not auto-promote short-term memory: %s", exc)
                     except Exception:
-                        # No short-term write has committed, so the caller can retry this insert.
                         self._short_term.pop()
                         raise
                 

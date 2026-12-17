@@ -47,24 +47,9 @@ def test_zero_capacity_discards_atomic_batch(tmp_path):
     assert FileMemory(user_id="zero-batch", base_path=str(tmp_path)).get_short_term() == []
 
 
-@pytest.mark.parametrize("limit", [0, 2])
-def test_failed_promotion_leaves_both_stores_unchanged_until_retry(tmp_path, monkeypatch, limit):
+def _fail_promotion(memory, patch):
     from praisonaiagents.memory import file_memory
 
-    memory = FileMemory(
-        user_id="promotion-retry",
-        base_path=str(tmp_path),
-        config={"short_term_limit": limit, "auto_promote": True},
-    )
-    long_id = memory.add_long_term("existing long-term item")
-    eligible_id = None
-    if limit:
-        eligible_id = memory.add_short_term("older important item", importance=0.9)
-        memory.add_short_term("older ordinary item", importance=0.1)
-
-    old_short_ids = [item.id for item in memory.get_short_term()]
-    old_short_bytes = memory.short_term_file.read_bytes() if limit else None
-    old_long_bytes = memory.long_term_file.read_bytes()
     replace = file_memory.os.replace
 
     def fail_long_term_replace(source, destination):
@@ -72,25 +57,85 @@ def test_failed_promotion_leaves_both_stores_unchanged_until_retry(tmp_path, mon
             raise OSError("injected long-term write failure")
         return replace(source, destination)
 
+    patch.setattr(file_memory.os, "replace", fail_long_term_replace)
+
+
+def test_zero_capacity_failed_promotion_rolls_back_until_retry(tmp_path, monkeypatch):
+    memory = FileMemory(
+        user_id="promotion-retry",
+        base_path=str(tmp_path),
+        config={"short_term_limit": 0, "auto_promote": True},
+    )
+    long_id = memory.add_long_term("existing long-term item")
+    old_long_bytes = memory.long_term_file.read_bytes()
+
     with monkeypatch.context() as patch:
-        patch.setattr(file_memory.os, "replace", fail_long_term_replace)
+        _fail_promotion(memory, patch)
         for _ in range(2):
             with pytest.raises(OSError, match="auto-promoted long-term memory"):
                 memory.add_short_term("important new item", importance=1.0)
-
-            assert [item.id for item in memory.get_short_term()] == old_short_ids
+            assert memory.get_short_term() == []
             assert [item.id for item in memory.get_long_term()] == [long_id]
-            actual = memory.short_term_file.read_bytes() if memory.short_term_file.exists() else None
-            assert actual == old_short_bytes
+            assert not memory.short_term_file.exists()
             assert memory.long_term_file.read_bytes() == old_long_bytes
 
-            reopened = FileMemory(user_id="promotion-retry", base_path=str(tmp_path))
-            assert [item.id for item in reopened.get_short_term()] == old_short_ids
-            assert [item.id for item in reopened.get_long_term()] == [long_id]
-
+    reopened = FileMemory(user_id=memory.user_id, base_path=str(tmp_path))
+    assert reopened.get_short_term() == []
+    assert [item.id for item in reopened.get_long_term()] == [long_id]
     retried_id = reopened.add_short_term("important new item", importance=1.0)
-    saved = FileMemory(user_id="promotion-retry", base_path=str(tmp_path))
-    expected_short = [retried_id, old_short_ids[0]] if limit else []
-    expected_long = [retried_id, eligible_id, long_id] if limit else [retried_id, long_id]
-    assert [item.id for item in saved.get_short_term()] == expected_short
-    assert [item.id for item in saved.get_long_term()] == expected_long
+    saved = FileMemory(user_id=memory.user_id, base_path=str(tmp_path))
+    assert saved.get_short_term() == []
+    assert [item.id for item in saved.get_long_term()] == [retried_id, long_id]
+
+
+@pytest.mark.parametrize("eligible_is_oldest", [False, True])
+def test_positive_capacity_still_commits_bounded_insert_after_failed_promotion(
+    tmp_path, monkeypatch, eligible_is_oldest,
+):
+    memory = FileMemory(
+        user_id="positive-capacity",
+        base_path=str(tmp_path),
+        config={"short_term_limit": 2, "auto_promote": True},
+    )
+    long_id = memory.add_long_term("existing long-term item")
+    old_long_bytes = memory.long_term_file.read_bytes()
+    memory.add_short_term("oldest item", importance=0.9 if eligible_is_oldest else 0.1)
+    retained_id = memory.add_short_term(
+        "newer item", importance=0.1 if eligible_is_oldest else 0.9
+    )
+
+    with monkeypatch.context() as patch:
+        _fail_promotion(memory, patch)
+        new_id = memory.add_short_term("new ordinary item", importance=0.1)
+
+    assert [item.id for item in memory.get_short_term()] == [new_id, retained_id]
+    assert [item.id for item in memory.get_long_term()] == [long_id]
+    assert memory.long_term_file.read_bytes() == old_long_bytes
+
+    reopened = FileMemory(user_id=memory.user_id, base_path=str(tmp_path))
+    assert [item.id for item in reopened.get_short_term()] == [new_id, retained_id]
+    reopened.add_short_term("ordinary write after recovery", importance=0.1)
+    expected_long = [long_id] if eligible_is_oldest else [retained_id, long_id]
+    assert [item.id for item in reopened.get_long_term()] == expected_long
+
+
+def test_unexpected_promotion_error_does_not_commit_positive_capacity_insert(
+    tmp_path, monkeypatch,
+):
+    memory = FileMemory(
+        user_id="unexpected-promotion-failure",
+        base_path=str(tmp_path),
+        config={"short_term_limit": 1, "auto_promote": True},
+    )
+    prior_id = memory.add_short_term("prior item", importance=0.9)
+    previous_bytes = memory.short_term_file.read_bytes()
+
+    def fail():
+        raise RuntimeError("unexpected failure")
+
+    monkeypatch.setattr(memory, "_save_long_term", fail)
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        memory.add_short_term("new ordinary item", importance=0.1)
+    assert [item.id for item in memory.get_short_term()] == [prior_id]
+    assert memory.short_term_file.read_bytes() == previous_bytes
+    assert memory.get_long_term() == []
