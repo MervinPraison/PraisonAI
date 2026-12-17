@@ -427,6 +427,45 @@ async def test_interrupted_sqlite_reservation_releases_only_a_fresh_claim(websoc
         assert await asyncio.to_thread(store.reserve, key) is not already_owned
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_websocket_reload_during_reservation_answers_the_current_session(duplicate):
+    async with _gateway([]) as (gw, _):
+        session = gw.create_session("triage", client_id="c")
+        gw._client_sessions["c"] = session.session_id
+        gw._send_to_client = AsyncMock()
+        gw._process_agent_message = AsyncMock(return_value="accepted")
+        store = gw._get_hook_idem_store()
+        reserve = store._reserve_with_stamp
+        key = f"op:{session.session_id}:a"
+        if duplicate:
+            store.record(key)
+        loop = asyncio.get_running_loop()
+
+        def reserve_and_reload(key):
+            claim = reserve(key)
+            loop.call_soon_threadsafe(gw._apply_hooks_from_config, {"hooks_idempotency": "memory"})
+            return claim
+
+        frame = {"type": "message", "content": "once", "request_id": "a"}
+        with patch.object(store, "_reserve_with_stamp", reserve_and_reload):
+            await gw._handle_client_message("c", frame)
+        gw._process_agent_message.assert_not_awaited()
+        gw._send_to_client.assert_awaited_once()
+        response = gw._send_to_client.await_args.args[1]
+        assert response["request_id"] == "a" and response["session_id"] == session.session_id
+        assert bool(await asyncio.to_thread(store.hook_receipt, key)) is duplicate
+        if duplicate:
+            assert response["status"] == "duplicate"
+            return
+        assert response["status"] == "final" and response["outcome"]["status"] == "error"
+        assert response["outcome"]["error"]["code"] == "transient"
+        assert response["outcome"]["error"]["retryable"] is True
+        for status in ("accepted", "duplicate"):
+            await gw._handle_client_message("c", frame)
+            assert gw._send_to_client.await_args.args[1]["status"] == status
+        gw._process_agent_message.assert_awaited_once()
+
+
 async def test_closed_session_cannot_run_or_ack_while_recording():
     async with _gateway([]) as (gw, _):
         session = gw.create_session("triage", client_id="c")
@@ -810,6 +849,36 @@ async def test_claim_survives_shutdown_or_reload(change, clock, monkeypatch):
     async with _gateway(runs):
         await _receipts("completed")
         assert len(runs) == 1
+
+
+@pytest.mark.parametrize("phase", ["_drain_active_sessions", "_stop_outbound_hooks"])
+@pytest.mark.parametrize("pending", [False, True])
+async def test_reload_during_stop_defers_recovery_until_restart(clock, pending, phase):
+    await _overdue(clock)
+    runs = []
+    async with _gateway(runs, backend="memory") as (gw, client):
+        if pending:
+            assert (await client.post("/hooks/github", json={"pr": 2})).status_code == 202
+
+        async def reload_during_stop(**kwargs):
+            gw._apply_hooks_from_config({"hooks": [_hook()]})
+            if gw._hook_coalescer is not None and gw._hook_coalescer._worker is not None:
+                await asyncio.wait_for(gw._hook_coalescer._worker, 3)
+
+        with patch.object(gw, phase, reload_during_stop):
+            await gw.stop()
+        assert not runs
+        await _receipts("accepted")
+
+    async def serve(server):
+        await _receipts("completed")
+
+    with patch("uvicorn.Server.serve", serve):
+        try:
+            await gw._start_locked()
+        finally:
+            await gw.stop()
+    assert len(runs) == 1
 
 
 async def test_serve_exit_covers_recovery_with_shutdown_deadline():

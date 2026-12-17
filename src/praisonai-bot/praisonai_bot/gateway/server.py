@@ -302,12 +302,12 @@ _HOOK_MAX_BODY_BYTES = 25 * 1024 * 1024
 
 
 async def _reserve_sqlite_hook(store, key: str, current=None):
-    """Keep a reservation only if the caller still owns the route or session."""
+    """Check route or session ownership, telling the caller whether this claim is new."""
     claim = asyncio.create_task(asyncio.to_thread(store._reserve_with_stamp, key))
     keep = False
     try:
         stamp, receipt = await asyncio.shield(claim)
-        keep = current is None or current()
+        keep = current is None or current(stamp is not None)
         return (stamp, receipt) if keep else None
     finally:
         if not keep:
@@ -1662,7 +1662,7 @@ class WebSocketGateway:
         self._hook_idem: Any = None
         self._hook_idem_generation = object()
         self._hook_fallback = None
-        # Lazily-built burst coalescer for hooks with ``coalesce`` (#5867).
+        # Burst coalescer for hooks with ``coalesce`` (#5867).
         self._hook_coalescer: Any = None
         self._hook_idempotency_max = 10_000
         self._hook_idempotency_ttl = 86_400.0  # 24h
@@ -3007,7 +3007,7 @@ class WebSocketGateway:
                     if isinstance(store, SqliteIdempotencyStore):
                         # A retry can omit the grouping field. Read its receipt
                         # atomically with the reservation decision.
-                        claim = await _reserve_sqlite_hook(store, idem, route_current)
+                        claim = await _reserve_sqlite_hook(store, idem, lambda _: route_current())
                         if claim is None:
                             return unavailable("Hook configuration changed; retry")
                         stamp, receipt = claim
@@ -3228,6 +3228,8 @@ class WebSocketGateway:
         # Clear shutdown state so a stopped-then-restarted instance reports
         # ready again instead of being stuck reporting "draining".
         self._draining = False
+        # Stop and reload must share the same close state even before the first hook.
+        self._get_hook_coalescer().reopen()
         self._is_running = True
         self._started_at = time.time()
         
@@ -4472,6 +4474,8 @@ class WebSocketGateway:
         # routing new traffic while in-flight sessions finish. Keep _is_running
         # True so liveness (/live) still reports the process as alive during drain.
         self._draining = True
+        if self._hook_coalescer is not None:
+            self._hook_coalescer.begin_close()
         # Issue #6123: tell systemd this is a clean drain, not a hang/crash.
         # The notifier keeps feeding WATCHDOG=1 until serve() unwinds.
         if self._sd_notify_task is not None:
@@ -5098,11 +5102,24 @@ class WebSocketGateway:
                         try:
                             fresh = not self._hook_fallback_hit(rid_key) and await _hook_store_call(
                                 request_store, "reserve", rid_key,
-                                lambda: self._hook_idem is request_store and session_current(),
+                                # A duplicate still belongs to the same session, but
+                                # a fresh claim cannot cross a backend change.
+                                lambda new: session_current() and (not new or self._hook_idem is request_store),
                             )
                         except Exception:  # pragma: no cover - defensive
-                            fresh = True if session_current() else None
+                            fresh = True if self._hook_idem is request_store and session_current() else None
                         if fresh is None:
+                            if not session_current():
+                                return True
+                            error = {
+                                "code": "transient", "retryable": True,
+                                "retry_after_seconds": None, "message": _TURN_ERROR_MESSAGES["transient"],
+                            }
+                            await self._send_to_client(client_id, {
+                                "type": "response", "status": "final", "content": error["message"],
+                                "session_id": session_id, "request_id": request_id,
+                                "outcome": {"status": "error", "error": error},
+                            })
                             return True
                         if not fresh:
                             await self._send_to_client(

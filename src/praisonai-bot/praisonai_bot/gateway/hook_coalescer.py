@@ -209,8 +209,7 @@ class HookCoalescer:
                 # Disconnecting the HTTP client cannot stop the SQLite thread.
                 # Keep the intake lock until a retry can see its committed result.
                 await write
-                if not self._closing:
-                    self.start_recovery(gateway)
+                self.start_recovery(gateway)
 
     async def retained_receipt(self, key: str):
         """Only a gateway that has used SQLite consults it after a backend switch."""
@@ -226,11 +225,20 @@ class HookCoalescer:
                 self._ledger = await asyncio.to_thread(SqliteIdempotencyStore, self._history_path)
             return await asyncio.to_thread(self._ledger.hook_receipt, key, groups_only=True)
 
+    def reopen(self) -> None:
+        """Only gateway startup may undo aclose(), never a configuration reload."""
+        self._closing = False
+
+    def begin_close(self) -> None:
+        """Stop admitting recovery work while active gateway sessions drain."""
+        self._closing = True
+
     def start_recovery(self, gateway, history_path=None) -> None:
+        if self._closing:
+            return
         if history_path is not None:
             self._history_path = history_path
         if self._worker is None or self._worker.done():
-            self._closing = False
             self._worker = asyncio.create_task(self._recover(gateway))
         self._wake.set()
 
@@ -334,7 +342,7 @@ class HookCoalescer:
 
     async def aclose(self) -> None:
         """Cancel pending groups and in-progress runs (gateway shutdown)."""
-        self._closing = True
+        self.begin_close()
         if self._worker is not None:
             self._wake.set()
             await self._worker
