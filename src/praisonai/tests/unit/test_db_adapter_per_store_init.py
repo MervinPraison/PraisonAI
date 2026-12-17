@@ -102,3 +102,31 @@ def test_fatal_error_is_not_memoized():
             with pytest.raises(ValueError):
                 db._init_stores("knowledge")
     assert mk.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_state_init_outage_preserves_async_conversation_history(tmp_path):
+    from praisonai.persistence.conversation.sqlite import SQLiteConversationStore
+
+    store = SQLiteConversationStore(str(tmp_path / "conversation.db"))
+    db = PraisonAIDB(
+        database_backend="sqlite",
+        state_backend="temporarily-unavailable",
+    )
+    with patch("praisonai.persistence.factory.create_conversation_store", return_value=store):
+        assert db.on_agent_start("agent", "session") == []
+        db.on_user_message("session", "previous message")
+
+    try:
+        with patch(
+            "praisonai.persistence.factory.create_state_store",
+            side_effect=ConnectionError("temporary outage"),
+        ) as state:
+            messages = await db.aon_agent_start("agent", "session")
+            assert [message.content for message in messages] == ["previous message"]
+            await db.aon_agent_end("session")
+            session = db._conversation_store.get_session("session")
+            assert "ended_at" in session.metadata
+            state.assert_called_once()
+    finally:
+        await db.aclose()

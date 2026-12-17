@@ -291,11 +291,9 @@ class PraisonAIDB:
     def _init_failure_active(self, kinds: Optional[Tuple[str, ...]] = None) -> Optional[Exception]:
         """Return a cached init failure for ``kinds`` still within the cool-down.
 
-        Failures are tracked per store. A failure older than
-        ``_init_retry_cooldown`` seconds is cleared so the next caller
-        re-attempts construction — this lets persistence recover automatically
-        after a transient DB/network outage instead of staying permanently
-        disabled for the adapter's lifetime. ``kinds=None`` checks every store.
+        An expired failure allows another construction attempt. The caller
+        updates the cache under the initialization lock. ``kinds=None`` checks
+        every store.
         """
         failures = self._store_init_failures
         for kind in kinds or self._STORE_KINDS:
@@ -303,10 +301,8 @@ class PraisonAIDB:
             if entry is None:
                 continue
             exc, failed_at = entry
-            if (time.monotonic() - failed_at) >= self._init_retry_cooldown:
-                failures.pop(kind, None)
-                continue
-            return exc
+            if time.monotonic() - failed_at < self._init_retry_cooldown:
+                return exc
         return None
 
     def _init_stores(self, *kinds: str):
@@ -1315,6 +1311,16 @@ class PraisonAIDB:
             return await fn(*args, **kwargs)
         return await asyncio.to_thread(fn, *args, **kwargs)
 
+    async def _ainit_agent_lifecycle_stores(self) -> None:
+        """Keep conversation hooks usable during transient state startup failures."""
+        await self._ainit_stores("conversation")
+        try:
+            await self._ainit_stores("state")
+        except Exception as exc:
+            if self._conversation_store is None or not self._is_transient_init_error(exc):
+                raise
+            logger.warning("State store temporarily unavailable during agent lifecycle (%s)", type(exc).__name__)
+
     async def aon_agent_start(
         self,
         agent_name: str,
@@ -1327,7 +1333,7 @@ class PraisonAIDB:
         Signature matches ``AsyncDbAdapter.on_agent_start`` so the async surface
         stays protocol-aligned and ``user_id`` is persisted rather than dropped.
         """
-        await self._ainit_stores("conversation", "state")
+        await self._ainit_agent_lifecycle_stores()
 
         messages: List = []
 
@@ -1508,7 +1514,7 @@ class PraisonAIDB:
 
         Signature matches ``AsyncDbAdapter.on_agent_end``.
         """
-        await self._ainit_stores("conversation", "state")
+        await self._ainit_agent_lifecycle_stores()
 
         if self._conversation_store:
             session = await self._dispatch_async(
