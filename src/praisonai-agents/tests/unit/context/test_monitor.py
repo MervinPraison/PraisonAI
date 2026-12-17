@@ -156,6 +156,47 @@ class TestContextMonitor:
         assert data["history"][0]["content"] == data["session_id"]
         assert list(tmp_path.iterdir()) == [path]
 
+    def test_snapshot_overwrites_long_basename(self, tmp_path):
+        import errno
+
+        import pytest
+
+        from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+        from praisonaiagents.context.monitor import ContextMonitor
+
+        path = tmp_path / ("x" * 250)
+        try:
+            path.write_text("previous snapshot", encoding="utf-8")
+        except OSError as error:
+            if error.errno == errno.ENAMETOOLONG or getattr(error, "winerror", None) == 206:
+                pytest.skip("This path exceeds the filesystem or platform limit")
+            raise
+
+        monitor = ContextMonitor(enabled=True, path=str(path))
+        assert monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual") == str(path)
+        assert "PRAISONAI CONTEXT SNAPSHOT" in path.read_text(encoding="utf-8")
+        assert list(tmp_path.iterdir()) == [path]
+
+    def test_snapshot_preserves_umask_derived_access_on_replace(self, tmp_path):
+        import stat
+
+        import pytest
+
+        from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+        from praisonaiagents.context.monitor import ContextMonitor
+
+        if os.name == "nt":
+            pytest.skip("Windows does not publish POSIX file modes")
+        path = tmp_path / "context.txt"
+        path.write_text("previous snapshot", encoding="utf-8")
+        expected_mode = stat.S_IMODE(path.stat().st_mode)
+        monitor = ContextMonitor(enabled=True, path=str(path))
+
+        monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+
+        assert stat.S_IMODE(path.stat().st_mode) == expected_mode
+        assert list(tmp_path.iterdir()) == [path]
+
     def test_snapshot_json_format(self):
         """Test snapshot with JSON format."""
         from praisonaiagents.context.monitor import ContextMonitor

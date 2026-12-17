@@ -9,9 +9,10 @@ from pathlib import Path
 from datetime import datetime
 import json
 import logging
+import os
 import re
+from tempfile import TemporaryDirectory
 
-from ..utils.atomic_io import atomic_write_text
 from .models import (
     ContextSnapshot, ContextLedger, BudgetAllocation, MonitorConfig, ContextSegment
 )
@@ -615,9 +616,13 @@ class ContextMonitor:
         return warnings
     
     def _atomic_write(self, path: Path, content: str) -> None:
-        """Write the snapshot with a distinct temporary file per writer."""
+        """Publish a complete snapshot from a private staging directory."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(str(path), content)
+        with TemporaryDirectory(dir=path.parent, prefix=".ctx-") as staging:
+            temp_path = Path(staging) / "snapshot"
+            # Match the existing published file mode under the writer's umask.
+            temp_path.write_text(content, encoding="utf-8")
+            os.replace(temp_path, path)
     
     def get_last_snapshot(self) -> Optional[ContextSnapshot]:
         """Get the last snapshot."""
