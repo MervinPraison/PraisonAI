@@ -4295,6 +4295,13 @@ class ComputerRoutesTests(unittest.TestCase):
                     if not isinstance(data, dict) or data.get("run_id") != "run-atomic-meta":
                         errors.append(ValueError(f"Unexpected payload: {data!r}"))
                         return
+                except PermissionError:
+                    # Windows NTFS can raise transient sharing-violation PermissionError
+                    # while os.replace swaps the target; never yields partial/corrupt JSON.
+                    if os.name != "nt":
+                        errors.append(PermissionError("Unexpected PermissionError on POSIX"))
+                        return
+                    time.sleep(0.001)
                 except Exception as exc:
                     errors.append(exc)
                     return

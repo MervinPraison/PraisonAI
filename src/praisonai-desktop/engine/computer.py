@@ -1145,7 +1145,16 @@ class _StdlibRunJournal:
                 pass
             raise
         try:
-            os.replace(tmp_path, self.run_meta_path)
+            for attempt in range(6):
+                try:
+                    os.replace(tmp_path, self.run_meta_path)
+                    break
+                except PermissionError:
+                    # Windows NTFS raises sharing-violation PermissionError when a
+                    # concurrent reader holds run.json open during MoveFileExW.
+                    if os.name != "nt" or attempt >= 5:
+                        raise
+                    time.sleep(0.002 * (attempt + 1))
         except BaseException:
             try:
                 tmp_path.unlink()
