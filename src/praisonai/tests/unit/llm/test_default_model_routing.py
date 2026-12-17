@@ -35,8 +35,16 @@ _CREDENTIAL_VARS = (
 
 
 @pytest.fixture
-def clean_env(monkeypatch):
-    """Remove every credential var, and reset Agent's cached default model."""
+def clean_env(tmp_path, monkeypatch):
+    """Isolate model resolution from both environment and cached project defaults."""
+    from praisonaiagents.config import loader
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(loader, "_discover_config_files", lambda: [])
+    monkeypatch.setattr(loader, "_config_cache", None)
+    monkeypatch.setattr(loader, "_config_loaded", False)
+    monkeypatch.setattr(loader, "_defaults_has_values", None)
     for var in _CREDENTIAL_VARS:
         monkeypatch.delenv(var, raising=False)
     # The default model is memoised on the class; without this the first test to
