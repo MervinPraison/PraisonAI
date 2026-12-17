@@ -1732,6 +1732,30 @@ class ComputerRoutesTests(unittest.TestCase):
             cfg_mode = (server.DATA_DIR / "computer_config.json").stat().st_mode & 0o777
             self.assertEqual(cfg_mode, 0o600)
 
+    def test_find_cli_binary_searches_standard_macos_paths_under_minimal_gui_path(self):
+        captured: list[str] = []
+
+        def fake_which(name, path=None):
+            captured.append(str(path or ""))
+            if name == "ollama" and path and "/usr/local/bin" in path:
+                return "/usr/local/bin/ollama"
+            return None
+
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=False),
+            mock.patch.object(platform, "system", return_value="Darwin"),
+            mock.patch.object(shutil, "which", side_effect=fake_which),
+        ):
+            found = computer_mod._find_cli_binary(
+                "ollama",
+                extra_dirs=("/Applications/Ollama.app/Contents/Resources",),
+            )
+        self.assertEqual(found, "/usr/local/bin/ollama")
+        self.assertTrue(captured)
+        self.assertIn("/opt/homebrew/bin", captured[0])
+        self.assertIn("/usr/local/bin", captured[0])
+        self.assertIn("/Applications/Ollama.app/Contents/Resources", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

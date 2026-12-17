@@ -459,9 +459,30 @@ def _computer_sdk_available() -> bool:
         return False
 
 
+def _find_cli_binary(name: str, extra_dirs: Sequence[str] = ()) -> Optional[str]:
+    """Locate a CLI binary even under minimal GUI app PATH (e.g. macOS .app)."""
+    current = os.environ.get("PATH") or ""
+    parts = [p for p in current.split(os.pathsep) if p]
+    candidates: List[str] = list(parts)
+    if platform.system() != "Windows":
+        home_local = os.path.join(os.path.expanduser("~"), ".local", "bin")
+        for d in ("/opt/homebrew/bin", "/usr/local/bin", home_local, *extra_dirs):
+            if d and d not in candidates:
+                candidates.append(d)
+    else:
+        for d in extra_dirs:
+            if d and d not in candidates:
+                candidates.append(d)
+    search_path = os.pathsep.join(candidates) if candidates else None
+    return shutil.which(name, path=search_path)
+
+
 def _probe_ollama(timeout: float = 0.6, *, local_only: bool = False) -> Dict[str, Any]:
     """Probe local Ollama daemon with a bounded offline-safe timeout."""
-    ollama_bin = shutil.which("ollama")
+    ollama_bin = _find_cli_binary(
+        "ollama",
+        extra_dirs=("/Applications/Ollama.app/Contents/Resources",),
+    )
     base, err = _resolve_ollama_base(local_only=local_only)
     if err or not base:
         return {
@@ -497,7 +518,10 @@ def _probe_ollama(timeout: float = 0.6, *, local_only: bool = False) -> Dict[str
 
 def _probe_sandboxes(timeout: float = 0.5) -> Dict[str, Dict[str, bool]]:
     """Probe Docker and Lume sandbox availability offline with bounded timeouts."""
-    docker_bin = shutil.which("docker")
+    docker_bin = _find_cli_binary(
+        "docker",
+        extra_dirs=("/Applications/Docker.app/Contents/Resources/bin",),
+    )
     docker_installed = bool(docker_bin)
     docker_running = False
     if docker_bin:
@@ -515,7 +539,7 @@ def _probe_sandboxes(timeout: float = 0.5) -> Dict[str, Dict[str, bool]]:
     sys_name = platform.system()
     arch = platform.machine().lower()
     lume_supported = sys_name == "Darwin" and arch in ("arm64", "aarch64")
-    lume_installed = bool(shutil.which("lume"))
+    lume_installed = bool(_find_cli_binary("lume"))
     return {
         "docker": {
             "available": docker_running,

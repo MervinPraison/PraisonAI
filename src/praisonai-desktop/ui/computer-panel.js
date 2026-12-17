@@ -1168,6 +1168,8 @@
       } else {
         permsReqPill.textContent = '2 permissions required: Screen Recording + Accessibility';
       }
+      const allRequiredGranted = required.every((p) => state.permissions[p] === 'granted');
+      permsReqPill.classList.toggle('is-ok', allRequiredGranted);
 
       const anyNeedsRestart = required.some((p) => state.permissions[p] === 'granted_needs_restart')
         || (state.needsRestart && required.includes('screen_recording'));
