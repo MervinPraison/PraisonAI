@@ -8,6 +8,8 @@ silently (``compress()`` is async, and the estimator method is
 
 import asyncio
 
+import pytest
+
 from praisonaiagents.context.compressor import ContextCompressor
 from praisonaiagents.context.optimizer import LLMContextCompressorOptimizer
 from praisonaiagents.context.tokens import estimate_messages_tokens, get_estimator
@@ -123,17 +125,103 @@ def test_compressor_keeps_first_tool_exchange_ahead_of_summary():
             {"id": "first", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
             {"id": "second", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
         ]},
-        {"role": "tool", "tool_call_id": "first", "content": "large result " * 60},
+        {"role": "tool", "tool_call_id": "first", "content": "first result"},
         {"role": "tool", "tool_call_id": "second", "content": "configuration.yaml"},
         {"role": "assistant", "content": "Older explanation " * 60},
         {"role": "user", "content": "What was the filename?"},
     ]
 
-    result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=40))
+    result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=150))
 
     assert result.middle_compressed_count == 1
     assert result.messages[:5] == messages[:5]
     assert result.messages[-1] == messages[-1]
+
+
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+def test_noncontiguous_protected_head_summarizes_skipped_messages(synchronous, monkeypatch):
+    messages = [
+        {"role": "system", "content": "Initial policy"},
+        {"role": "user", "content": "Find the configuration."},
+        {"role": "system", "content": "Additional detail"},
+        {"role": "system", "content": "Another detail"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "config", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "config", "content": "config.yaml"},
+        {"role": "assistant", "content": "Older explanation " * 60},
+        {"role": "user", "content": "What was the filename?"},
+    ]
+    summarized = []
+
+    def summarize(middle):
+        summarized.extend(middle)
+        return "A short summary"
+
+    if synchronous:
+        optimizer = LLMContextCompressorOptimizer(protect_last_n_tokens=150)
+        monkeypatch.setattr(optimizer, "_create_enhanced_summary", summarize)
+        result = optimizer._sync_compress(messages, target_tokens=200)
+    else:
+        compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+        monkeypatch.setattr(compressor, "_create_fallback_summary", summarize)
+        result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=150))
+
+    assert summarized == [messages[2], messages[3], messages[6]]
+    assert result.messages[:4] == [messages[0], messages[1], messages[4], messages[5]]
+    assert result.messages[-1] == messages[-1]
+
+
+def test_compressor_keeps_reused_message_objects_at_distinct_positions(monkeypatch):
+    compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+    repeated = {"role": "assistant", "content": "The configuration is ready."}
+    first_request = {"role": "user", "content": "Find the configuration."}
+    older = {"role": "assistant", "content": "Detailed explanation " * 60}
+    latest = {"role": "user", "content": "Can you repeat the filename?"}
+    messages = [first_request, repeated, repeated, older, repeated, latest]
+    summarized = []
+
+    def summarize(middle):
+        summarized.extend(middle)
+        return "A short summary"
+
+    monkeypatch.setattr(compressor, "_create_fallback_summary", summarize)
+    result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=45))
+
+    assert summarized == [repeated, older]
+    assert result.messages[:2] == [first_request, repeated]
+    assert result.messages[-2:] == [repeated, latest]
+
+
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+def test_oversize_first_tool_exchange_is_summarized_together(synchronous, monkeypatch):
+    messages = [
+        {"role": "user", "content": "Find the configuration."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "config", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "config", "content": "Oversized tool response " * 80},
+        {"role": "user", "content": "What was the filename?"},
+    ]
+    summarized = []
+
+    def summarize(middle):
+        summarized.extend(middle)
+        return "The filename is config.yaml."
+
+    if synchronous:
+        optimizer = LLMContextCompressorOptimizer(protect_last_n_tokens=2000)
+        monkeypatch.setattr(optimizer, "_create_enhanced_summary", summarize)
+        result = optimizer._sync_compress(messages, target_tokens=150)
+    else:
+        compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+        monkeypatch.setattr(compressor, "_create_fallback_summary", summarize)
+        result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=150))
+
+    assert summarized == messages[1:3]
+    assert result.messages[0] == messages[0]
+    assert result.messages[-1] == messages[-1]
+    assert all(message.get("role") != "tool" and not message.get("tool_calls") for message in result.messages)
 
 
 def test_llm_context_compressor_optimizer():

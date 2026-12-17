@@ -814,7 +814,7 @@ class LLMContextCompressorOptimizer(BaseOptimizer):
                 result = run_coroutine_from_any_context(self.compressor.compress(
                     messages,
                     summary_target_tokens=self.summary_target_tokens,
-                    protect_last_n_tokens=self.protect_last_n_tokens,
+                    protect_last_n_tokens=min(self.protect_last_n_tokens, target_tokens),
                 ))
             except Exception as e:
                 # Fallback to deterministic compression if LLM compression fails
@@ -846,13 +846,9 @@ class LLMContextCompressorOptimizer(BaseOptimizer):
             enable_session_tracking=False,
         )
         
-        # Apply compression logic
-        head = compressor._protect_head(messages)
-        tail = compressor._find_tail_by_tokens(messages, self.protect_last_n_tokens)
-        
-        head_count = len(head)
-        tail_start = len(messages) - len(tail)
-        middle = messages[head_count:tail_start] if tail_start > head_count else []
+        head, middle, tail = compressor._partition_messages(
+            messages, min(self.protect_last_n_tokens, target_tokens)
+        )
         
         if middle:
             # Create enhanced deterministic summary

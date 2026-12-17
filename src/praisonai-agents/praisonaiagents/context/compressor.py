@@ -122,7 +122,8 @@ class ContextCompressor:
         
         Args:
             messages: Messages to compress
-            protect_last_n_tokens: Tokens to preserve at end (recent context)
+            protect_last_n_tokens: Recent context token budget. Also caps
+                verbatim protection of the first tool exchange.
             summary_target_tokens: Target token count for summary
             auxiliary_model: Override model for summarization
             parent_session_id: Parent session ID for lineage tracking
@@ -132,16 +133,7 @@ class ContextCompressor:
         """
         original_tokens = self._count_tokens(messages)
         
-        # Protect head (system prompt + initial framing)
-        head = self._protect_head(messages)
-        
-        # Find tail boundary (protect recent context)
-        tail = self._find_tail_by_tokens(messages, protect_last_n_tokens)
-        
-        # Extract middle for compression
-        head_count = len(head)
-        tail_start = len(messages) - len(tail)
-        middle = messages[head_count:tail_start] if tail_start > head_count else []
+        head, middle, tail = self._partition_messages(messages, protect_last_n_tokens)
         
         # Create session tracking
         session_id = None
@@ -209,83 +201,70 @@ class ContextCompressor:
             middle_compressed_count=len(middle),
         )
     
-    def _protect_head(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """
-        Protect head messages (system prompt + initial framing).
-        
-        Returns first system message and first complete user/assistant exchange.
-        """
-        head = []
-        
-        # Always include first system message
-        for msg in messages:
-            if msg.get("role") == "system":
-                head.append(msg)
+    def _partition_messages(self, messages: List[Dict[str, Any]], protect_tokens: int):
+        head_indexes = self._protected_head_indexes(messages, protect_tokens)
+        head_positions = set(head_indexes)
+        tail_indexes = self._tail_indexes_by_tokens(messages, protect_tokens, head_positions)
+        protected_positions = head_positions.union(tail_indexes)
+        head = [messages[index] for index in head_indexes]
+        middle = [message for index, message in enumerate(messages) if index not in protected_positions]
+        tail = [messages[index] for index in tail_indexes]
+        return head, middle, tail
+
+    def _protected_head_indexes(self, messages: List[Dict[str, Any]], protect_tokens: int) -> List[int]:
+        """Return indexes for the first system message and framing exchange."""
+        head_indexes = []
+        for index, message in enumerate(messages):
+            if message.get("role") == "system":
+                head_indexes.append(index)
                 break
-        
-        # Include first framing exchange (first user + first assistant response)
+
         user_found = False
-
-        for index, msg in enumerate(messages):
-            role = msg.get("role")
-
+        for index, message in enumerate(messages):
+            role = message.get("role")
             if role == "user" and not user_found:
-                head.append(msg)
+                head_indexes.append(index)
                 user_found = True
             elif role == "assistant" and user_found:
-                head.append(msg)
-                if msg.get("tool_calls"):
-                    # Keep results next to the protected call, ahead of any
-                    # summary inserted between the head and the recent tail.
-                    for result_index in range(index + 1, len(messages)):
-                        result = messages[result_index]
-                        if result.get("role") != "tool":
-                            break
-                        head.append(result)
+                if not message.get("tool_calls"):
+                    head_indexes.append(index)
+                    break
+                # Keep a call and its contiguous results together. An
+                # oversized exchange belongs in the summary as a unit.
+                end = index + 1
+                while end < len(messages) and messages[end].get("role") == "tool":
+                    end += 1
+                head = [messages[position] for position in head_indexes]
+                if self._count_tokens(head + messages[index:end]) <= protect_tokens:
+                    head_indexes.extend(range(index, end))
                 break
-        
-        return head
-    
-    def _find_tail_by_tokens(
-        self, 
-        messages: List[Dict[str, Any]], 
-        protect_tokens: int
-    ) -> List[Dict[str, Any]]:
-        """
-        Find tail messages to preserve based on token count.
-        
-        Args:
-            messages: All messages
-            protect_tokens: Number of tokens to preserve from end
-            
-        Returns:
-            Tail messages within token budget
-        """
-        tail = []
+        return head_indexes
+
+    def _tail_indexes_by_tokens(
+        self,
+        messages: List[Dict[str, Any]],
+        protect_tokens: int,
+        head_indexes: set[int],
+    ) -> List[int]:
+        """Return recent message indexes that fit the tail budget."""
+        tail_indexes = []
         current_tokens = 0
-        
-        # Work backwards from end, but don't include head messages
-        head_msg_ids = {id(msg) for msg in self._protect_head(messages)}
-        
-        for msg in reversed(messages):
-            # Skip if this message is already in head
-            if id(msg) in head_msg_ids:
+        for index in range(len(messages) - 1, -1, -1):
+            if index in head_indexes:
                 continue
-                
-            msg_tokens = self._count_tokens([msg])
-            if current_tokens + msg_tokens <= protect_tokens:
-                tail.insert(0, msg)  # Insert at beginning to maintain order
-                current_tokens += msg_tokens
-            else:
+            message_tokens = self._count_tokens([messages[index]])
+            if current_tokens + message_tokens > protect_tokens:
                 break
+            tail_indexes.append(index)
+            current_tokens += message_tokens
 
         # Protected calls already include their results in the head. Any
         # leading result in the tail needs to be summarized with its call.
-        start = 0
-        while start < len(tail) and tail[start].get("role") == "tool":
-            start += 1
-        return tail[start:]
-    
+        while tail_indexes and messages[tail_indexes[-1]].get("role") == "tool":
+            tail_indexes.pop()
+        tail_indexes.reverse()
+        return tail_indexes
+
     async def _summarize_with_llm(
         self, 
         messages: List[Dict[str, Any]], 
