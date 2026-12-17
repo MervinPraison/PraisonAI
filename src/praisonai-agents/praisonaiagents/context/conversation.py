@@ -22,6 +22,14 @@ from .tokens import estimate_messages_tokens, estimate_message_tokens
 logger = logging.getLogger(__name__)
 
 
+def _skip_leading_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop leading ``role="tool"`` messages that lost their ``tool_calls`` message."""
+    start = 0
+    while start < len(messages) and messages[start].get("role") == "tool":
+        start += 1
+    return messages[start:]
+
+
 class HybridConversationAnalyzer:
     """
     Hybrid conversation analyzer using both LLM and rule-based analysis.
@@ -509,7 +517,14 @@ class IntelligentConversationCompactor:
         
         # Calculate tokens used by system messages and recent messages
         system_tokens = estimate_messages_tokens(system_msgs) if self.preserve_system_messages else 0
-        recent_msgs = other_msgs[-preserve_recent:] if other_msgs else []
+        # Start the preserved tail after any tool results whose assistant
+        # ``tool_calls`` message falls in the compacted part; otherwise the
+        # tail begins on an orphaned tool message, which strict providers
+        # reject (same rule as the window optimizers, Issue #3089).
+        split = max(0, len(other_msgs) - preserve_recent) if preserve_recent > 0 else 0
+        while split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+            split += 1
+        recent_msgs = other_msgs[split:]
         recent_tokens = estimate_messages_tokens(recent_msgs)
         
         # Available space for summary
@@ -518,9 +533,9 @@ class IntelligentConversationCompactor:
         if available_tokens <= 0:
             # Emergency: truncate to fit
             if self.preserve_system_messages:
-                result = system_msgs + recent_msgs[-2:]  # Keep last 2
+                result = system_msgs + _skip_leading_tool_messages(recent_msgs[-2:])  # Keep last 2
             else:
-                result = recent_msgs[-3:]  # Keep last 3
+                result = _skip_leading_tool_messages(recent_msgs[-3:])  # Keep last 3
             
             context = ConversationContext(
                 original_message_count=len(messages),
@@ -529,7 +544,7 @@ class IntelligentConversationCompactor:
             return result, context
         
         # Find messages to compact (exclude recent ones)
-        compact_msgs = other_msgs[:-preserve_recent] if len(other_msgs) > preserve_recent else []
+        compact_msgs = other_msgs[:split]
         
         if not compact_msgs:
             # Nothing to compact

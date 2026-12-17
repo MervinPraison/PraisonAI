@@ -142,6 +142,63 @@ class TestConversationCompactor:
         assert result == messages
         assert context.original_message_count == len(messages)
     
+    @staticmethod
+    def _tool_heavy_conversation():
+        messages = []
+        for i in range(10):
+            messages.append({"role": "user", "content": f"Look up record {i} and report its status in detail please"})
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": f"call_{i}",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": f'{{"id": {i}}}'},
+                }],
+            })
+            messages.append({"role": "tool", "tool_call_id": f"call_{i}", "content": f"record {i}: status ok " * 5})
+            messages.append({"role": "assistant", "content": f"Record {i} is ok and needs no further action today"})
+        return messages
+
+    @staticmethod
+    def _assert_no_orphaned_tool_results(result):
+        for idx, msg in enumerate(result):
+            if msg.get("role") == "tool":
+                assert idx > 0
+                prev = result[idx - 1]
+                assert prev.get("role") in ("assistant", "tool")
+                assert prev.get("role") == "tool" or prev.get("tool_calls")
+
+    def test_compaction_does_not_orphan_tool_results(self):
+        """The preserved tail must not start on a tool result whose call was compacted."""
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
+        messages = self._tool_heavy_conversation()
+        # The last 3 messages are [assistant(tool_calls), tool, assistant];
+        # preserve_recent=2 would cut between the call and its result.
+        result, _ = compactor.compact_conversation(
+            messages=messages, target_tokens=300, preserve_recent=2
+        )
+        assert len(result) < len(messages)
+        self._assert_no_orphaned_tool_results(result)
+
+    def test_emergency_truncation_does_not_orphan_tool_results(self):
+        """The emergency path must not keep a tool result without its call either."""
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
+        messages = self._tool_heavy_conversation()
+        messages.append({"role": "user", "content": "Now check record 10"})
+        messages.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_10", "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"id": 10}'}}],
+        })
+        messages.append({"role": "tool", "tool_call_id": "call_10", "content": "record 10: status ok"})
+        messages.append({"role": "assistant", "content": "Record 10 is ok"})
+        result, _ = compactor.compact_conversation(
+            messages=messages, target_tokens=10, preserve_recent=5
+        )
+        self._assert_no_orphaned_tool_results(result)
+
     def test_min_compaction_ratio(self):
         """Test minimum compaction ratio enforcement."""
         analyzer = HybridConversationAnalyzer()
