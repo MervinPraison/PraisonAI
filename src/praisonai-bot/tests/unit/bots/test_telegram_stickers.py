@@ -88,7 +88,9 @@ async def test_sticker_only_message_is_not_dropped():
 
 
 @pytest.mark.asyncio
-async def test_static_sticker_cached_as_image():
+async def test_static_sticker_cached_as_image(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     paths = await _bot()._cache_inbound_telegram_media(_update(_sticker()))
     try:
         assert len(paths) == 1

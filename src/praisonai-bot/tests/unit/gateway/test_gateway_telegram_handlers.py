@@ -483,18 +483,19 @@ def test_gateway_stream_cleanup_and_media(fake_ptb, monkeypatch, tmp_path, outco
 
 
 @pytest.mark.parametrize(
-    "content,should_buffer",
+    "content,sticker,should_buffer",
     [
         # A plain control word must not be hidden behind the quote block.
-        ("stop", False),
-        ("cancel", False),
-        ("status", False),
+        ("stop", None, False),
+        ("cancel", None, False),
+        ("status", None, False),
         # Ordinary text still coalesces, quoted or not.
-        ("hello bot", True),
+        ("hello bot", None, True),
+        ("[sticker: cats]", object(), False),
     ],
 )
 def test_gateway_debounce_eligibility_uses_raw_content(
-    fake_ptb, monkeypatch, content, should_buffer
+    fake_ptb, monkeypatch, content, sticker, should_buffer
 ):
     """A quoted reply keeps its rendered payload but is judged on raw content.
 
@@ -547,6 +548,7 @@ def test_gateway_debounce_eligibility_uses_raw_content(
                 document=None,
                 voice=None,
                 audio=None,
+                sticker=sticker,
                 chat_id=4242,
                 message_id=7,
             )
@@ -797,6 +799,7 @@ def test_gateway_burst_runs_one_turn_and_none_path_skips(fake_ptb, monkeypatch):
                     document=None,
                     voice=None,
                     audio=None,
+                    sticker=None,
                     chat_id=4242,
                     message_id=message_id,
                 )
@@ -870,6 +873,7 @@ def test_gateway_debounce_window_is_per_conversation(fake_ptb, monkeypatch):
                     document=None,
                     voice=None,
                     audio=None,
+                    sticker=None,
                     chat_id=chat_id,
                     message_id=1,
                 )
@@ -937,6 +941,7 @@ def test_gateway_new_drops_a_batch_buffered_before_the_reset(fake_ptb, monkeypat
                     document=None,
                     voice=None,
                     audio=None,
+                    sticker=None,
                     chat_id=4242,
                     message_id=1,
                 )
@@ -1016,6 +1021,7 @@ def test_gateway_new_from_another_user_keeps_the_buffered_message(
                     document=None,
                     voice=None,
                     audio=None,
+                    sticker=None,
                     chat_id=chat_id,
                     message_id=1,
                 )
@@ -1094,6 +1100,7 @@ def test_gateway_new_in_another_chat_drops_the_same_users_buffered_text(
                     document=None,
                     voice=None,
                     audio=None,
+                    sticker=None,
                     chat_id=chat_id,
                     message_id=1,
                 )
@@ -1159,6 +1166,7 @@ def test_gateway_new_in_a_group_drops_another_members_buffered_text(
                     document=None,
                     voice=None,
                     audio=None,
+                    sticker=None,
                     chat_id=chat_id,
                     message_id=1,
                 )
