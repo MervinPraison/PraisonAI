@@ -577,6 +577,10 @@ test('homebrew-cask job updates Casks/praisonai.rb safely for stable releases on
                'homebrew-cask must refuse downgrading a newer tap version');
   assert.match(caskJob, /echo "::add-mask::\$\{auth_b64\}"/,
                'homebrew-cask must mask derived base64 auth header');
+  assert.match(caskJob, /HOMEBREW_TAP_DEPLOY_KEY:.*secrets\.HOMEBREW_TAP_DEPLOY_KEY/,
+               'homebrew-cask must support repo-scoped HOMEBREW_TAP_DEPLOY_KEY SSH deploy key');
+  assert.match(caskJob, /StrictHostKeyChecking=yes/,
+               'homebrew-cask SSH deploy key auth must enforce StrictHostKeyChecking=yes');
   assert.match(caskJob, /HOMEBREW_TAP_REPO:.*MervinPraison\/homebrew-tap/,
                'homebrew-cask must default HOMEBREW_TAP_REPO to MervinPraison/homebrew-tap');
   assert.match(caskJob, /\$\{tag_prefix\}#\{version\}\/PraisonAI-\$\{tag_prefix\}#\{version\}-macos-#\{arch\}\.dmg/,
