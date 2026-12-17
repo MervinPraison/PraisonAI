@@ -280,6 +280,12 @@ class _DeliverySessionActivity:
         return self.gap
 
 
+def _routing_bot_account(bot: Any) -> Optional[str]:
+    """Match route bindings against the platform identity, not the storage label."""
+    user_id = getattr(getattr(bot, "bot_user", None), "user_id", None)
+    return str(user_id) if user_id is not None else None
+
+
 def _delivery_text_digest(text: str) -> str:
     """Short, stable digest of a delivery body for idempotency keys.
 
@@ -9113,7 +9119,8 @@ class WebSocketGateway:
         """Scope a legacy idle check to the same channel route used for delivery."""
         from praisonai_bot.bots.botos import BotOS
 
-        channel, chat_id = delivery.channel, delivery.channel_id
+        channel = delivery.channel
+        chat_id = str(delivery.channel_id) if delivery.channel_id is not None else ""
         if not channel or not chat_id:
             return self
         bot = self._resolve_channel_bot(channel)
@@ -9127,23 +9134,37 @@ class WebSocketGateway:
             (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
         )
         adapter = getattr(bot, "_adapter", None) or bot
-        account = getattr(getattr(adapter, "config", None), "account", None) or "default"
-        thread_id = delivery.thread_id or ""
+        storage_account = getattr(getattr(adapter, "config", None), "account", None) or "default"
+        route_account = _routing_bot_account(bot)
+        thread_id = str(delivery.thread_id) if delivery.thread_id is not None else ""
+        native_chat_id, native_thread_id = chat_id, thread_id
+        if thread_id and type(adapter).__name__ == "DiscordBot":
+            # Discord ingress uses the thread's own channel ID for storage.
+            native_chat_id, native_thread_id = thread_id, ""
         # Outbound routes have no peer, role or guild facts. Include possible
         # profiles only when the known channel, account and thread match.
         profiles = {
             binding.profile.strip()
             for binding in self._routing_bindings.get(channel_name, ())
             if binding.profile
-            and binding.channel_id in (None, chat_id)
+            and binding.channel_id in (None, native_chat_id)
             and binding.thread_id in (None, thread_id)
-            and binding.account in (None, account)
+            and binding.account in (None, route_account)
         }
         session_id = delivery.session_id
-        native_busy, native_gap = activity(session_id, chat_id, thread_id, account, profiles)
-        gaps = [gap for gap in (native_gap, self.seconds_since_activity(session_id)) if gap is not None]
+        native_busy, native_gap = activity(
+            session_id, native_chat_id, native_thread_id, storage_account, profiles,
+        )
+        gaps = [native_gap, self.seconds_since_activity(session_id)]
+        if thread_id and self._is_telegram_bot(bot):
+            # Gateway polling stores Telegram topic turns under the chat key.
+            # Keep observing those existing keys alongside thread-aware activity.
+            chat_busy, chat_gap = activity(session_id, chat_id, "", storage_account, profiles)
+            native_busy = native_busy or chat_busy
+            gaps.append(chat_gap)
         return _DeliverySessionActivity(
-            native_busy or self.is_session_busy(session_id), min(gaps) if gaps else None,
+            native_busy or self.is_session_busy(session_id),
+            min((gap for gap in gaps if gap is not None), default=None),
         )
 
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
@@ -11560,8 +11581,7 @@ class WebSocketGateway:
                 if isinstance(raw_roles, list):
                     roles = [str(r) for r in raw_roles]
             channel_id = getattr(message.channel, "channel_id", None) if message.channel else None
-            bot_user = getattr(bot, "bot_user", None)
-            account = getattr(bot_user, "user_id", None) if bot_user else None
+            account = _routing_bot_account(bot)
             # Thread / guild / parent facts for finer routing (Issue #4839).
             # ``thread_id`` is on the envelope already; guild id and thread
             # parent, where a platform surfaces them (e.g. Discord), ride in
@@ -11746,7 +11766,7 @@ class WebSocketGateway:
                 if update.message.chat is not None
                 else None
             )
-            account = bot.bot_user.user_id if getattr(bot, "bot_user", None) else None
+            account = _routing_bot_account(bot)
             # Forum-topic id doubles as the thread fact for per-thread routing
             # (Issue #4839); the parent is the chat the topic lives under.
             thread_id = getattr(message, "thread_id", None)

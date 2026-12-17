@@ -239,13 +239,14 @@ async def test_native_channel_gate_observes_only_the_delivery_route(run, activit
     gateway = WebSocketGateway()
     manager = BotSessionManager(platform="telegram", session_scope="per_chat")
     gateway._channel_bots["Work"] = SimpleNamespace(
-        config=SimpleNamespace(account="work"), _session=manager
+        config=SimpleNamespace(account="work"), bot_user=SimpleNamespace(user_id=17),
+        _session=manager,
     )
     gateway._channel_bots["Other"] = SimpleNamespace(
         _session=BotSessionManager(platform="telegram", session_scope="per_chat")
     )
     gateway._routing_bindings["Work"] = [
-        RouteBinding(agent="first", profile="operations", role="admin", account="work",
+        RouteBinding(agent="first", profile="operations", role="admin", account="17",
                      channel_id="-42", thread_id="7"),
         RouteBinding(agent="second", profile="other-thread", channel_id="-42", thread_id="8"),
     ]
@@ -345,3 +346,81 @@ async def test_legacy_delivery_keeps_observing_the_native_user_session(run):
 
     assert (result.status, result.error) == ("skipped", "session_active")
     agent.chat.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding_account, skipped", [("work", False), (None, True)])
+async def test_missing_inbound_identity_matches_only_unqualified_route(run, binding_account, skipped):
+    from praisonaiagents.gateway import RouteBinding
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="telegram", session_scope="per_chat")
+    gateway._channel_bots["telegram"] = SimpleNamespace(
+        config=SimpleNamespace(account="work"), _session=manager
+    )
+    gateway._routing_bindings["telegram"] = [
+        RouteBinding(agent="worker", account=binding_account, profile="operations"),
+    ]
+    key = manager._storage_key("writer", chat_id="-42", account="work")
+    manager._active_runs[f"profile:operations:{key}"] = object()
+    target = DeliveryTarget(channel="telegram", channel_id="-42", session_id="writer")
+
+    result, agent, _, _ = await run(
+        make_job(delivery=target), gateway, delivery_activity=gateway._scheduled_delivery_activity
+    )
+    assert result.status == ("skipped" if skipped else "succeeded")
+    assert agent.chat.call_count == (0 if skipped else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack"])
+@pytest.mark.parametrize("active_target", [True, False])
+async def test_threaded_delivery_observes_the_native_ingress_key(run, platform, active_target):
+    from praisonaiagents.gateway import RouteBinding
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    # Gateway-managed Telegram polling stores a chat-wide key. Discord
+    # stores the thread as a channel. Slack stores a separate thread ID.
+    class TelegramBot(SimpleNamespace):
+        pass
+
+    class DiscordBot(SimpleNamespace):
+        pass
+
+    adapter = {"telegram": TelegramBot, "discord": DiscordBot, "slack": SimpleNamespace}[platform]
+    parent_id = "C42" if platform == "slack" else "-42"
+    thread_id = "7"
+    ingress_chat_id = thread_id if platform == "discord" else parent_id
+    ingress_thread_id = thread_id if platform == "slack" else ""
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform=platform, session_scope="per_chat")
+    gateway._channel_bots[platform] = adapter(
+        config=SimpleNamespace(account="work"), bot_user=SimpleNamespace(user_id=17),
+        _session=manager,
+    )
+    gateway._routing_bindings[platform] = [
+        RouteBinding(agent="worker", profile="operations", account="17",
+                     channel_id=ingress_chat_id, thread_id=None if platform == "discord" else thread_id),
+    ]
+    if not active_target:
+        if platform == "slack":
+            ingress_thread_id = "8"
+        else:
+            ingress_chat_id = parent_id if platform == "discord" else "-43"
+    key = manager._storage_key(
+        "writer", chat_id=ingress_chat_id, thread_id=ingress_thread_id, account="work",
+    )
+    manager._active_runs[f"profile:operations:{key}"] = object()
+    target = DeliveryTarget.from_dict({
+        "channel": platform, "channel_id": -42 if platform != "slack" else parent_id,
+        "thread_id": 7, "session_id": "writer",
+    })
+
+    result, agent, _, _ = await run(
+        make_job(delivery=target), gateway, delivery_activity=gateway._scheduled_delivery_activity
+    )
+    assert result.status == ("skipped" if active_target else "succeeded")
+    assert agent.chat.call_count == (0 if active_target else 1)
