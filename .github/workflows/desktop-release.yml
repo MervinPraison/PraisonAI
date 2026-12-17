@@ -400,7 +400,7 @@ jobs:
           if [ -n "${updater_sig:-}" ] && [ -f "${updater_sig}" ]; then
             files+=("${updater_sig}")
           fi
-          gh release upload "$tag" "${files[@]}" --clobber
+          gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
   build-linux:
     # Build inside Debian 12 (glibc 2.36 floor) on ubuntu-latest rather than on
@@ -519,7 +519,7 @@ jobs:
               files+=("$sig")
             fi
           done
-          gh release upload "$tag" "${files[@]}" --clobber
+          gh release upload "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
   verify:
     # A release with a missing platform is worse than an obviously failed

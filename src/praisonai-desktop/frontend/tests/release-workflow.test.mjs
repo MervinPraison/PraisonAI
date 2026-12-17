@@ -547,3 +547,17 @@ test('tauri.conf.json defines plugins.updater for release auto-updates', () => {
   assert.equal(typeof updater.pubkey, 'string',
                'tauri.conf.json plugins.updater.pubkey must be a string');
 });
+
+test('every gh release upload passes --repo "$GITHUB_REPOSITORY" for container builds without .git', () => {
+  const runnable = stripComments(workflow);
+  const uploadLines = runnable
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('gh release upload '));
+  assert.ok(uploadLines.length >= 3,
+            `expected at least 3 gh release upload lines, found ${uploadLines.length}`);
+  for (const line of uploadLines) {
+    assert.match(line, /--repo\s+"\$GITHUB_REPOSITORY"/,
+                 `gh release upload must pass --repo "$GITHUB_REPOSITORY": ${line}`);
+  }
+});
