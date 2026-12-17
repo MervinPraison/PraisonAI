@@ -9011,7 +9011,16 @@ class WebSocketGateway:
         channel_id: str,
         thread_id: str | None,
     ) -> list[str]:
-        """Resolve route profile namespaces from the delivery's route facts."""
+        """Resolve route profile namespaces from the delivery's route facts.
+
+        Bindings that constrain on inbound-only facts -- ``peer``, ``role`` or
+        ``guild_id`` -- describe the sender or the server, which an outbound
+        delivery cannot carry. Such a binding can never match the facts built
+        here, so its profile would be invisible to the idle gate. Fall back to
+        the binding's profile namespace anyway: the check only ever widens the
+        candidate keys, and a wrong extra key fails toward "still observing
+        activity", never toward a missed in-flight turn.
+        """
         bindings = self._routing_bindings.get(channel_name) or []
         if not bindings:
             return []
@@ -9036,10 +9045,25 @@ class WebSocketGateway:
             thread_id=str(thread_id) if thread_id else None,
             parent_channel_id=str(channel_id) if thread_id else None,
         )
-        if facts is None:
-            return []
-        profile = self._resolve_profile_for_message(channel_name, facts=facts)
-        return [profile] if profile else []
+        namespaces: list[str] = []
+        profile = None
+        if facts is not None:
+            profile = self._resolve_profile_for_message(channel_name, facts=facts)
+        if profile:
+            namespaces.append(profile)
+        # Bindings whose match depends on facts a delivery cannot reproduce:
+        # include their profiles so a peer/role/guild-routed turn and its
+        # completion-time idle window are still observed by the idle gate.
+        for binding in bindings:
+            if (
+                getattr(binding, "peer", None) is not None
+                or getattr(binding, "role", None) is not None
+                or getattr(binding, "guild_id", None) is not None
+            ):
+                fallback = getattr(binding, "profile", None)
+                if fallback and fallback not in namespaces:
+                    namespaces.append(fallback)
+        return namespaces
 
     @staticmethod
     def _session_activity_keys(

@@ -443,3 +443,55 @@ def test_profile_prefixed_activity_is_visible_to_the_probe():
         )
     )
     assert not is_session_idle(job, gateway)
+
+
+@pytest.mark.parametrize("condition", [
+    {"peer": "user-7"},
+    {"role": "admin"},
+    {"guild_id": "guild-9"},
+])
+def test_inbound_only_route_condition_keeps_profile_active(condition):
+    """A profile matched only by inbound facts must stay visible to the gate.
+
+    ``peer`` / ``role`` / ``guild_id`` binding conditions describe the sender
+    or the server, facts an outbound delivery cannot carry. The idle gate must
+    therefore fall back to the binding's profile namespace instead of resolving
+    nothing: the in-flight turn and its completion-time idle window both have
+    to suppress ``idle_only`` jobs.
+    """
+    import time as _time
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonaiagents.gateway import RouteBinding
+    from praisonaiagents.scheduler.due import is_session_idle
+
+    gateway = WebSocketGateway()
+    telegram = BotSessionManager(platform="telegram", session_scope="per_chat")
+    gateway._channel_bots["telegram"] = SimpleNamespace(_session=telegram)
+    gateway._routing_bindings["telegram"] = [
+        RouteBinding(agent="a", profile="tenant-inbound", **condition)
+    ]
+    base = telegram._storage_key(
+        "-100123", account="default", chat_id="-100123", thread_id=""
+    )
+    profiled_key = f"profile:tenant-inbound:{base}"
+    job = make_job(
+        delivery=DeliveryTarget(
+            channel="telegram", channel_id="-100123", session_id="-100123"
+        )
+    )
+
+    # In-flight turn under the inbound-matched profile: not idle.
+    telegram._active_runs[profiled_key] = object()
+    assert not is_session_idle(job, gateway)
+    telegram._active_runs.pop(profiled_key)
+
+    # Completion-time idle window: recent activity still suppresses the job.
+    telegram._last_active[profiled_key] = _time.monotonic()
+    assert not is_session_idle(job, gateway)
+
+    # Once the idle window has passed, the job may run.
+    telegram._last_active[profiled_key] = _time.monotonic() - 120
+    assert is_session_idle(job, gateway)
