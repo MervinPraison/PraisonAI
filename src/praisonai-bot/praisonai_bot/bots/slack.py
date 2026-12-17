@@ -249,6 +249,13 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """
         return bool(thread_id) or bool(getattr(self.config, "reply_in_thread", False))
 
+    def _response_thread(self, event: Dict[str, Any], response: str) -> Optional[str]:
+        """Preserve an existing thread before applying top-level reply policy."""
+        thread_ts = event.get("thread_ts")
+        if thread_ts or self.config.reply_in_thread or 0 < self.config.thread_threshold < len(response):
+            return thread_ts or event.get("ts")
+        return None
+
     async def _maybe_stream_reply(
         self,
         channel_id: str,
@@ -850,13 +857,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return
                     response = send_result["content"]
                     
-                    # Determine if we should reply in thread
-                    thread_ts = None
-                    if self.config.reply_in_thread:
-                        thread_ts = event.get("thread_ts") or event.get("ts")
-                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
-                        # Auto-thread long responses
-                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    thread_ts = self._response_thread(event, response)
                     
                     await self._send_response_with_media(
                         channel_id, say, response, thread_ts=thread_ts,
@@ -968,13 +969,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return
                     response = send_result.get("content", response)
                     
-                    # Determine if we should reply in thread
-                    thread_ts = None
-                    if self.config.reply_in_thread:
-                        thread_ts = event.get("thread_ts") or event.get("ts")
-                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
-                        # Auto-thread long responses
-                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    thread_ts = self._response_thread(event, response)
                     
                     await self._send_response_with_media(
                         event.get("channel"), say, response, thread_ts=thread_ts
