@@ -95,3 +95,47 @@ async def test_cdp_run_does_not_retry_invalid_type_on_another_selector(monkeypat
     assert browser._action_history[-1]["selector"] == "#name"
     assert browser._action_history[-1]["success"] is False
     assert browser._total_retries == 0
+
+
+@pytest.mark.asyncio
+async def test_playwright_run_reports_rejected_type_before_planning_submit(monkeypatch):
+    observations = []
+    submitted = []
+    form = {"value": "stale"}
+
+    def plan(_agent, observation):
+        observations.append(observation)
+        step = observation["step_number"]
+        if step == 0:
+            return {"action": "type", "selector": "#name", "value": ""}
+        if step == 1 and observation.get("last_action_error"):
+            return {"action": "clear_input", "selector": "#name"}
+        if step == 3:
+            return {"action": "done", "done": True}
+        return {"action": "submit"}
+
+    async def fill(selector, value):
+        assert selector == "#name"
+        form["value"] = value
+
+    async def press(key):
+        assert key == "Enter"
+        submitted.append(form["value"])
+
+    monkeypatch.setattr(BrowserAgent, "_process_observation_dict", plan)
+    browser = PlaywrightBrowserAgent(max_steps=4)
+    browser.page = SimpleNamespace(
+        goto=AsyncMock(), fill=AsyncMock(side_effect=fill),
+        keyboard=SimpleNamespace(press=AsyncMock(side_effect=press)),
+        wait_for_load_state=AsyncMock(), screenshot=AsyncMock(),
+    )
+    browser._launch = AsyncMock()
+    browser._get_page_state = AsyncMock(return_value=SimpleNamespace(url="about:blank", title="", elements=[]))
+
+    result = await browser.run("Clear the field and submit", start_url="about:blank")
+
+    assert result["success"] is True
+    assert "nonempty" in observations[1].get("last_action_error", "")
+    assert "last_action_error" not in observations[2]
+    browser.page.fill.assert_awaited_once_with("#name", "")
+    assert submitted == [""]

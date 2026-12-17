@@ -195,6 +195,7 @@ class PlaywrightBrowserAgent:
             # Create browser agent
             agent = BrowserAgent(model=self.model, max_steps=self.max_steps, verbose=self.verbose)
             
+            last_action_error = None
             # Main automation loop
             for step in range(self.max_steps):
                 # Get page state
@@ -213,6 +214,9 @@ class PlaywrightBrowserAgent:
                     "step_number": step,
                 }
                 
+                if last_action_error:
+                    observation["last_action_error"] = last_action_error
+
                 # Get action from agent
                 action = await agent.aprocess_observation(observation)
                 action = normalize_action(action)
@@ -237,8 +241,10 @@ class PlaywrightBrowserAgent:
                 # Execute action
                 result = await self._execute_action(action)
                 
+                last_action_error = None
                 if not result.get("success"):
-                    logger.warning(f"Action failed: {result.get('error')}")
+                    last_action_error = result.get("error") or "Previous action failed"
+                    logger.warning(f"Action failed: {last_action_error}")
                 
                 await asyncio.sleep(0.5)
             
