@@ -25,7 +25,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Audio | 2 | 12 | 1012 |
 | ✅ Auto Generation | 5 | 12 | 4208 |
 | ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 41 | 17704 |
+| ✅ Bots | 7 | 41 | 17787 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 125 | 40601 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -43,7 +43,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2718 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 109 | 43533 |
+| ✅ Gateway | 7 | 109 | 43620 |
 | ✅ Guardrails | 5 | 5 | 2967 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5409 |
@@ -51,7 +51,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Knowledge | 4 | 17 | 5494 |
 | ✅ LLM | 3 | 19 | 7407 |
 | ✅ Loops | 4 | 5 | 1604 |
-| ✅ MCP | 1 | 69 | 18003 |
+| ✅ MCP | 1 | 70 | 18147 |
 | ✅ Memory | 6 | 17 | 6813 |
 | ✅ OCR | 2 | 1 | 237 |
 | ✅ Observability | 2 | 24 | 2938 |
