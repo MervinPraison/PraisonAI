@@ -16,10 +16,12 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 import unittest
+from typing import Optional
 from unittest import mock
 
 # Mandatory isolation BEFORE importing server.
@@ -445,6 +447,20 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         self.assertEqual(rc_drv, desktop_client.EXIT_POLICY)
         self.assertIn("drive_confirmation_required", err_drv)
 
+        # Saved session mode 'drive' with --mode omitted MUST ALSO fail closed without --allow-drive
+        rc_set_drv, _, err_set_drv = self._run_cli(
+            ["--home", str(self.data_dir), "--json", "computer", "session", "start", "--mode", "drive"],
+            env_override={"PRAISONAI_ENGINE_TOKEN": None},
+        )
+        self.assertEqual(rc_set_drv, 0, err_set_drv)
+        rc_inh_drv, _out_inh, err_inh = self._run_cli(
+            ["--home", str(self.data_dir), "--json", "computer", "task", "click ok"],
+            stdin_text="",
+            env_override={"PRAISONAI_ENGINE_TOKEN": None},
+        )
+        self.assertEqual(rc_inh_drv, desktop_client.EXIT_POLICY)
+        self.assertIn("drive_confirmation_required", err_inh)
+
         # Clean up session
         rc_stop, _, _ = self._run_cli(
             ["--home", str(self.data_dir), "--json", "computer", "session", "stop", "--no-local-only"],
@@ -514,6 +530,7 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             )
         self.assertEqual(rc, desktop_client.EXIT_SIGINT)
         self.assertEqual(len(cancelled_calls), 1)
+        self.assertTrue(str(cancelled_calls[0] or "").startswith("task-"))
 
     def test_matching_start_time_handles_gui_c_locale_vs_shell_locale(self):
         # macOS GUI LaunchServices apps write C-locale lstart hash; interactive regional
@@ -524,7 +541,10 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         def _fake_process_start_time(pid: int, *, c_locale: bool = False) -> int:
             return c_locale_hash if c_locale else regional_hash
 
-        with mock.patch.object(desktop_client, "process_start_time", _fake_process_start_time):
+        with (
+            mock.patch.object(desktop_client.os, "name", "posix"),
+            mock.patch.object(desktop_client, "process_start_time", _fake_process_start_time),
+        ):
             # Matches when C-locale fallback matches recorded GUI start_time
             ok, obs = desktop_client._matching_start_time(
                 1234, c_locale_hash, desktop_client.process_start_time
@@ -783,11 +803,15 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             if case_name == "requires_confirmation_meta":
                 self.assertTrue(act_events[0]["requires_confirmation"])
 
-        # CLI returns EXIT_POLICY in BOTH --json and text modes on confirmation/policy block
+        # CLI returns semantic exit codes in BOTH --json and text modes on policy/timeout/tool failures
         for extra_flags in (["--json"], []):
-            for action_data in (
-                {"verb": "click", "status": "blocked", "blocked_reason": "review_mode_mutation", "requires_confirmation": True},
-                {"verb": "click", "status": "blocked", "blocked_reason": "local_only_blocked", "requires_confirmation": False},
+            for action_data, expected_rc in (
+                ({"verb": "click", "status": "blocked", "blocked_reason": "review_mode_mutation", "requires_confirmation": True}, desktop_client.EXIT_POLICY),
+                ({"verb": "click", "status": "blocked", "blocked_reason": "local_only_blocked", "requires_confirmation": False}, desktop_client.EXIT_POLICY),
+                ({"verb": "click", "status": "blocked", "blocked_reason": "timed_out", "requires_confirmation": False}, desktop_client.EXIT_TIMEOUT),
+                ({"verb": "click", "status": "blocked", "blocked_reason": "tools_unavailable", "requires_confirmation": False}, desktop_client.EXIT_ERROR),
+                ({"verb": "click", "status": "blocked", "blocked_reason": "execution_error", "requires_confirmation": False}, desktop_client.EXIT_ERROR),
+                ({"verb": "click", "status": "failed", "blocked_reason": "", "requires_confirmation": False}, desktop_client.EXIT_ERROR),
             ):
                 def _fake_stream(self_client, method, path, *, on_sse=None, _ad=action_data, **_kw):
                     if on_sse:
@@ -800,7 +824,7 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
                         ["--home", str(self.data_dir), *extra_flags, "computer", "task", "test", "--mode", "review"],
                         env_override={"PRAISONAI_ENGINE_TOKEN": None},
                     )
-                self.assertEqual(rc, desktop_client.EXIT_POLICY, f"flags={extra_flags} data={action_data}")
+                self.assertEqual(rc, expected_rc, f"flags={extra_flags} data={action_data}")
 
     def test_server_keepalive_drain_unquote_dict_validation_and_train_close(self):
         # Keep-alive connection survives DELETE /bots/channels/<id>, DELETE /chats/<cid>?q=1, and POST /studio/unknown
@@ -842,12 +866,16 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             self.assertEqual(r6.status, 400)
             self.assertEqual(d6.get("error"), "invalid chat id")
 
-            # Non-dict JSON body rejected with 400 on /settings, /reset, /chat
-            for route in ("/settings", "/reset", "/chat"):
+            # Non-dict JSON body rejected with 400 on /settings, /reset, /chat, /mcp (and /mcp?q=1)
+            for route in ("/settings", "/reset", "/chat", "/mcp", "/mcp?q=1"):
                 conn.request("POST", route, body=b'[1, 2, 3]', headers=hdrs)
                 rx = conn.getresponse()
-                rx.read()
+                raw_x = rx.read().decode("utf-8")
                 self.assertEqual(rx.status, 400, f"non-dict body on {route} must return 400")
+                if route.startswith("/mcp"):
+                    dx = json.loads(raw_x)
+                    self.assertFalse(dx.get("ok"))
+                    self.assertEqual(dx.get("error"), "expected JSON object")
 
             # save_settings RuntimeError returns 500 JSON
             with mock.patch.object(server, "save_settings", side_effect=RuntimeError("disk full")):
@@ -941,6 +969,7 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         def _approval_stream(self_client, method, path, *, on_sse=None, **_kw):
             if on_sse:
                 on_sse("approval_request", {"approval_id": "ap/1", "name": "bash", "args": {}})
+                on_sse("delta", {"text": "tool denied"})
                 on_sse("end", {})
             return desktop_client.EXIT_OK
 
@@ -981,6 +1010,21 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
                 )
             self.assertEqual(rc, expected_rc, f"kind={kind}")
 
+        # 5) Empty SSE reply (no delta, no error) returns EXIT_ERROR (1) with diagnostic
+        def _empty_reply_stream(self_client, method, path, *, on_sse=None, **_kw):
+            if on_sse:
+                on_sse("end", {})
+            return desktop_client.EXIT_OK
+
+        for extra_flags in (["--json"], []):
+            with mock.patch.object(desktop_client.DesktopEngineClient, "stream_interruptible", _empty_reply_stream):
+                rc_empty_rep, _out_er, err_er = self._run_cli(
+                    ["--home", str(self.data_dir), *extra_flags, "chat", "hi"],
+                    env_override={"PRAISONAI_ENGINE_TOKEN": None},
+                )
+            self.assertEqual(rc_empty_rep, desktop_client.EXIT_ERROR, f"flags={extra_flags}")
+            self.assertIn("no assistant reply received", err_er, f"flags={extra_flags}")
+
     def test_engine_start_detach_error_handling_and_clean_lifecycle(self):
         # Bad --python -> clean JSON error, no traceback
         with tempfile.TemporaryDirectory() as d:
@@ -1010,6 +1054,36 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
                 mode = (pathlib.Path(d) / "engine-start.log").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600)
 
+        # Foreground `engine start --json`: large stderr (>128 KiB) must drain without pipe deadlock,
+        # scrub secrets, and emit structured JSON error with bounded stderr_tail on non-zero exit.
+        engine_cli_mod = getattr(desktop_cli, "_engine_cli", desktop_cli)
+        with tempfile.TemporaryDirectory() as d:
+            fake_engine_dir = pathlib.Path(d) / "fake_engine"
+            fake_engine_dir.mkdir()
+            canary_secret = "sk-ant-FGSTDERRCANARY1234567890"
+            (fake_engine_dir / "server.py").write_text(
+                "import sys\n"
+                "for i in range(2000):\n"
+                f"    sys.stderr.write(f'noisy line {{i:04d}} {canary_secret} ' + 'x' * 80 + '\\n')\n"
+                "sys.stderr.write('final fatal marker\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(engine_cli_mod, "ENGINE_DIR", fake_engine_dir):
+                rc_fg, _out_fg, err_fg = self._run_cli(
+                    ["--home", d, "--json", "engine", "start", "--python", sys.executable],
+                    env_override={"PRAISONAI_ENGINE_TOKEN": None},
+                )
+            self.assertEqual(rc_fg, 2)
+            self.assertNotIn(canary_secret, err_fg)
+            fg_err = json.loads(err_fg)
+            self.assertFalse(fg_err["ok"])
+            self.assertEqual(fg_err["code"], "engine_start_failed")
+            self.assertEqual(fg_err["exit_code"], 2)
+            self.assertLessEqual(len(fg_err["stderr_tail"]), 40)
+            self.assertIn("final fatal marker", fg_err["stderr_tail"][-1])
+
     def test_health_doctor_logs_runs_voice_ndjson_api_output_and_version_stamping(self):
         # 1) engine health --port explicit: succeeds without unrelated lockfile PID; unused port -> EXIT_NOT_FOUND
         with tempfile.TemporaryDirectory() as empty_home:
@@ -1031,8 +1105,12 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
                 self.assertEqual(rc_miss, desktop_client.EXIT_NOT_FOUND, f"flags={flags}")
 
             # Explicit unreachable port returns EXIT_NOT_FOUND (4)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            dead_port = sock.getsockname()[1]
+            sock.close()
             rc_unreach, _, _ = self._run_cli(
-                ["--home", empty_home, "--port", "1", "--json", "engine", "health", "--no-auth-check"],
+                ["--home", empty_home, "--port", str(dead_port), "--json", "engine", "health", "--no-auth-check"],
                 env_override={"PRAISONAI_ENGINE_TOKEN": None},
             )
             self.assertEqual(rc_unreach, desktop_client.EXIT_NOT_FOUND)

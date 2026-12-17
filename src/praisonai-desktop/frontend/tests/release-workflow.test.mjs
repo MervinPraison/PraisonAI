@@ -11,7 +11,8 @@
  * one that fails, because nobody notices. Each check below locks in a real
  * regression guard for Stage 2D and earlier release incidents.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -662,6 +663,21 @@ test('tools/set-release-version.mjs stamps engine/desktop_version.txt', () => {
     assert.equal(version, '4.9.1');
     assert.equal(JSON.parse(readFileSync(cfgPath, 'utf8')).version, '4.9.1');
     assert.equal(readFileSync(verPath, 'utf8').trim(), '4.9.1');
+
+    // Also exercise the tag-only CLI invocation used by the release workflow
+    // inside a temporary copy of the real directory layout.
+    const layout = join(realpathSync(dir), 'layout');
+    mkdirSync(join(layout, 'tools'), { recursive: true });
+    mkdirSync(join(layout, 'src-tauri'), { recursive: true });
+    mkdirSync(join(layout, 'engine'), { recursive: true });
+    writeFileSync(join(layout, 'tools', 'set-release-version.mjs'), toolSrc);
+    writeFileSync(join(layout, 'src-tauri', 'tauri.conf.json'), JSON.stringify({ version: '0.1.0' }, null, 2));
+    const out = execFileSync(process.execPath, [join(layout, 'tools', 'set-release-version.mjs'), 'v4.9.9'], {
+      encoding: 'utf8',
+    });
+    assert.match(out, /4\.9\.9/);
+    assert.equal(JSON.parse(readFileSync(join(layout, 'src-tauri', 'tauri.conf.json'), 'utf8')).version, '4.9.9');
+    assert.equal(readFileSync(join(layout, 'engine', 'desktop_version.txt'), 'utf8').trim(), '4.9.9');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

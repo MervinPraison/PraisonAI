@@ -974,7 +974,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("PRAISONAI_PYTHON"), "{err}");
-        assert!(err.contains("/Users/me/does-not-exist/python3"), "{err}");
+        assert!(
+            err.replace('\\', "/")
+                .contains("/Users/me/does-not-exist/python3"),
+            "{err}"
+        );
     }
 
     #[test]

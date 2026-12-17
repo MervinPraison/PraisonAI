@@ -5226,10 +5226,15 @@ class ComputerManager:
         model: Optional[str] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a bounded observe -> plan -> execute loop for *goal*."""
         emit = emit_fn or (lambda _ev, _data: None)
-        task_id = f"task-{uuid.uuid4().hex[:10]}"
+        raw_tid = str(task_id or "").strip()
+        if raw_tid and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_tid):
+            task_id = raw_tid
+        else:
+            task_id = f"task-{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
         with self._task_lock:
             if self._active_task_cancel is not None:
@@ -6205,6 +6210,8 @@ class ComputerManager:
         max_steps = max(1, min(max_steps, MAX_TASK_STEPS))
 
         req_model = str(payload.get("model") or "").strip() or None
+        raw_req_tid = str(payload.get("task_id") or "").strip()
+        req_task_id = raw_req_tid if raw_req_tid and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_req_tid) else f"task-{uuid.uuid4().hex[:10]}"
 
         handler.send_response(200)
         handler._cors()
@@ -6229,9 +6236,10 @@ class ComputerManager:
                 max_steps=max_steps,
                 emit_fn=_emit_sse,
                 model=req_model,
+                task_id=req_task_id,
             )
         except (BrokenPipeError, ConnectionResetError, OSError):
-            self.cancel_task()
+            self.cancel_task(task_id=req_task_id)
         except Exception as exc:
             try:
                 _emit_sse("error", {"error": scrub_text(str(exc)), "message": scrub_text(str(exc))})

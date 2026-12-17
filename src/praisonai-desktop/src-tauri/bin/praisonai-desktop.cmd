@@ -105,7 +105,8 @@ echo Launch or focus the PraisonAI Desktop window.
 exit /b 0
 
 :inspect_args
-if "%~1"=="" goto :eof
+if "%~1"=="" goto :inspect_done
+if "%~1"=="--" goto :arg_stop
 if "%~1"=="--version" goto :arg_version
 if "%~1"=="-V" goto :arg_version
 if "%~1"=="--json" goto :arg_json
@@ -122,8 +123,7 @@ set "ARG=%~1"
 if /I "%ARG:~0,7%"=="--home=" goto :arg_home_eq
 if /I "%ARG:~0,7%"=="--port=" goto :arg_next
 if /I "%ARG:~0,10%"=="--timeout=" goto :arg_next
-set "ONLY_VERSION_FLAGS=0"
-goto :arg_next
+goto :arg_stop
 
 :arg_version
 set "WANTS_VERSION=1"
@@ -137,7 +137,7 @@ goto :arg_next
 if /I "%~2"=="json" set "WANTS_JSON=1"
 if /I "%~2"=="text" set "WANTS_JSON=0"
 if /I not "%~2"=="json" if /I not "%~2"=="text" set "ONLY_VERSION_FLAGS=0"
-shift
+if not "%~2"=="" shift
 goto :arg_next
 
 :arg_format_json
@@ -149,8 +149,10 @@ set "WANTS_JSON=0"
 goto :arg_next
 
 :arg_home
-if not "%~2"=="" set "CLI_HOME=%~2"
-shift
+if not "%~2"=="" (
+    set "CLI_HOME=%~2"
+    shift
+)
 goto :arg_next
 
 :arg_home_eq
@@ -158,7 +160,7 @@ set "CLI_HOME=%ARG:~7%"
 goto :arg_next
 
 :arg_skip_val
-shift
+if not "%~2"=="" shift
 goto :arg_next
 
 :arg_help
@@ -167,10 +169,20 @@ set "ONLY_VERSION_FLAGS=0"
 goto :arg_next
 
 :arg_open
-if "%WANTS_VERSION%"=="0" if "%WANTS_OPEN%"=="0" if "%ONLY_VERSION_FLAGS%"=="1" set "WANTS_OPEN=1"
+if "%WANTS_VERSION%"=="0" if "%WANTS_OPEN%"=="0" if "%ONLY_VERSION_FLAGS%"=="1" (
+    set "WANTS_OPEN=1"
+    set "ONLY_VERSION_FLAGS=0"
+    goto :arg_next
+)
+goto :arg_stop
+
+:arg_stop
 set "ONLY_VERSION_FLAGS=0"
-goto :arg_next
+goto :inspect_done
 
 :arg_next
 shift
 goto :inspect_args
+
+:inspect_done
+goto :eof

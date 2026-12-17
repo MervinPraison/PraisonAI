@@ -509,7 +509,7 @@ def _validate_desktop_candidate(path: str) -> Optional[List[str]]:
     """Validate a candidate ``praisonai-desktop`` CLI entrypoint across platforms."""
     if not path:
         return None
-    expanded = os.path.expanduser(path)
+    expanded = os.path.normpath(os.path.expanduser(path))
     if not os.path.isfile(expanded):
         return None
     lower = expanded.lower()
@@ -537,7 +537,7 @@ def _validate_desktop_candidate(path: str) -> Optional[List[str]]:
                 py_candidates: List[str] = []
                 env_py = (os.environ.get("PRAISONAI_PYTHON") or "").strip()
                 if env_py:
-                    py_candidates.append(os.path.expanduser(env_py))
+                    py_candidates.append(os.path.normpath(os.path.expanduser(env_py)))
                 appdata = (os.environ.get("APPDATA") or "").strip()
                 if appdata:
                     py_candidates.append(
@@ -840,11 +840,17 @@ def _build_typer_app() -> Any:
             goal_text = goal.strip()
             driver_key = str(driver or "auto").strip().lower()
             if driver_key not in ("auto", "host", "docker", "lume"):
-                typer.echo(
-                    f"warning: --driver {driver!r} is ignored for --target desktop "
-                    "(supported desktop targets: host, docker, lume).",
-                    err=True,
+                raise typer.BadParameter(
+                    f"Driver {driver!r} is not supported for --target desktop "
+                    "(use auto, host, docker, or lume, or omit --target to run locally).",
+                    param_hint="'--driver'",
                 )
+            for a in (app_names or []):
+                if not a or not a.strip():
+                    raise typer.BadParameter(
+                        "App scope names must not be blank.",
+                        param_hint="'--app'",
+                    )
             if ollama_base_url:
                 typer.echo(
                     "warning: --ollama-base-url is ignored for --target desktop "
@@ -1033,7 +1039,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI entrypoint supporting both Typer and stdlib fallback."""
     resolved = _build_typer_app()
     if resolved is not None:
-        import click  # type: ignore
+        import typer  # type: ignore
+
+        try:
+            import click  # type: ignore
+        except ImportError:
+            click = None  # type: ignore
+
+        _tclick = getattr(typer, "_click", None)
+        _tclick_excs = getattr(_tclick, "exceptions", None)
+        _click_mod_excs = getattr(click, "exceptions", None)
+
+        _exit_excs: tuple[Any, ...] = (typer.Exit,)
+        if _click_mod_excs is not None and hasattr(_click_mod_excs, "Exit"):
+            _exit_excs = (*_exit_excs, _click_mod_excs.Exit)
+        if _tclick_excs is not None and hasattr(_tclick_excs, "Exit"):
+            _exit_excs = (*_exit_excs, _tclick_excs.Exit)
+
+        _click_excs: tuple[Any, ...] = (typer.BadParameter,)
+        if _click_mod_excs is not None and hasattr(_click_mod_excs, "ClickException"):
+            _click_excs = (*_click_excs, _click_mod_excs.ClickException)
+        if _tclick_excs is not None and hasattr(_tclick_excs, "ClickException"):
+            _click_excs = (*_click_excs, _tclick_excs.ClickException)
 
         try:
             if argv is not None:
@@ -1042,11 +1069,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     return ret
                 return 0
             resolved()
-        except click.exceptions.Exit as exc:
-            return int(exc.exit_code)
-        except click.exceptions.ClickException as exc:
-            exc.show()
-            return int(exc.exit_code)
+        except _exit_excs as exc:
+            return int(getattr(exc, "exit_code", 0))
+        except _click_excs as exc:
+            if hasattr(exc, "show"):
+                exc.show()
+            return int(getattr(exc, "exit_code", 1))
         except SystemExit as exc:
             if exc.code is None:
                 return 0

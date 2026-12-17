@@ -215,26 +215,63 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
+_WIN_KERNEL32: Any = None
+
+
+def _win_kernel32() -> Any:
+    """Return a private kernel32 WinDLL with explicit 64-bit HANDLE/arg types.
+
+    Never mutates process-global ``ctypes.windll.kernel32``.
+    """
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _WIN_KERNEL32 = k32
+    return k32
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
             SYNCHRONIZE = 0x00100000
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            h = ctypes.windll.kernel32.OpenProcess(
+            k32 = _win_kernel32()
+            h = k32.OpenProcess(
                 SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
             )
             if not h:
                 return False
             try:
-                exit_code = ctypes.c_ulong()
-                ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(exit_code))
+                exit_code = wintypes.DWORD()
+                ok = k32.GetExitCodeProcess(h, ctypes.byref(exit_code))
                 return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
             finally:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k32.CloseHandle(h)
         except Exception:  # noqa: BLE001
             return False
     try:
@@ -255,28 +292,31 @@ def process_start_time(pid: int, *, c_locale: bool = False) -> int:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
 
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            k32 = _win_kernel32()
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not h:
                 return 0
             try:
-                creation = ctypes.c_uint64()
-                exit_t = ctypes.c_uint64()
-                kernel = ctypes.c_uint64()
-                user = ctypes.c_uint64()
-                ok = ctypes.windll.kernel32.GetProcessTimes(
+                creation = wintypes.FILETIME()
+                exit_t = wintypes.FILETIME()
+                kernel = wintypes.FILETIME()
+                user = wintypes.FILETIME()
+                ok = k32.GetProcessTimes(
                     h,
                     ctypes.byref(creation),
                     ctypes.byref(exit_t),
                     ctypes.byref(kernel),
                     ctypes.byref(user),
                 )
-                if not ok or creation.value == 0:
+                stamp = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                if not ok or stamp == 0:
                     return 0
-                return _fnv1a_64(f"{pid}:{creation.value}".encode("utf-8"))
+                return _fnv1a_64(f"{pid}:{stamp}".encode("utf-8"))
             finally:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k32.CloseHandle(h)
         except Exception:  # noqa: BLE001
             return 0
     env = None
@@ -286,7 +326,7 @@ def process_start_time(pid: int, *, c_locale: bool = False) -> int:
         env["LANG"] = "C"
     try:
         out = subprocess.check_output(
-            ["/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
+            ["ps", "-o", "lstart=", "-p", str(int(pid))],
             env=env,
             stderr=subprocess.DEVNULL,
             timeout=2.0,
@@ -327,16 +367,15 @@ def stop_pid(pid: int, *, timeout: float = 5.0) -> bool:
         return False
     if os.name == "nt":
         try:
-            import ctypes
-
             PROCESS_TERMINATE = 0x0001
-            h = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            k32 = _win_kernel32()
+            h = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
             if not h:
                 return not pid_alive(pid)
             try:
-                ctypes.windll.kernel32.TerminateProcess(h, 0)
+                k32.TerminateProcess(h, 0)
             finally:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k32.CloseHandle(h)
         except Exception:  # noqa: BLE001
             return False
     else:

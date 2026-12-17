@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import json
 import os
 import pathlib
@@ -22,6 +23,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -570,6 +572,27 @@ def cmd_engine_start(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) ->
         )
     port_found = None
     assert proc.stdout is not None
+    stderr_tail: collections.deque = collections.deque(maxlen=40)
+    stderr_thread: Optional[threading.Thread] = None
+    if as_json and proc.stderr is not None:
+        def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                for raw_err in proc.stderr:
+                    cleaned = _client.scrub_text(raw_err.rstrip("\r\n"), extra_secrets=(env_tok,))
+                    if cleaned:
+                        stderr_tail.append(cleaned[:512])
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
     try:
         for line in proc.stdout:
             if line.startswith("PRAISONAI_PORT="):
@@ -584,7 +607,24 @@ def cmd_engine_start(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) ->
                     print(line, end="", flush=True)
             elif not as_json:
                 print(_client.scrub_text(line, extra_secrets=(env_tok,)), end="", flush=True)
-        return proc.wait()
+        rc = proc.wait()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2.0)
+        if as_json and rc != 0:
+            tail_list = list(stderr_tail)
+            detail = f": {' | '.join(tail_list[-8:])}" if tail_list else ""
+            _emit_json(
+                {
+                    "ok": False,
+                    "code": "engine_start_failed",
+                    "error": f"Desktop engine exited with code {rc}{detail}",
+                    "exit_code": rc,
+                    "stderr_tail": tail_list,
+                },
+                stream=sys.stderr,
+                scrub_secrets=(env_tok,),
+            )
+        return rc
     except KeyboardInterrupt:
         try:
             proc.terminate()
@@ -594,6 +634,8 @@ def cmd_engine_start(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) ->
                 proc.kill()
             except Exception:  # noqa: BLE001
                 pass
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=0.5)
         return _client.EXIT_SIGINT
 
 
@@ -1098,6 +1140,8 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
         )
         compat_tok = _hook(hooks, "_load_engine_token", _load_engine_token)(home)
         text_parts: List[str] = []
+        got_delta = False
+        got_error = False
         error_msg: Optional[str] = None
         error_rc = _client.EXIT_ERROR
         try:
@@ -1105,6 +1149,8 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
                 for event, data in iter_sse_fn(resp):
                     if event == "delta":
                         chunk = str(data.get("text", ""))
+                        if chunk:
+                            got_delta = True
                         text_parts.append(chunk)
                         if not as_json:
                             print(_client.scrub_text(chunk, extra_secrets=(compat_tok,)), end="", flush=True)
@@ -1113,6 +1159,7 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
                         choice = "allow" if approve_flag else "deny"
                         answer_fn(port, data, choice, home=home)
                     elif event == "error":
+                        got_error = True
                         error_msg = _client.scrub_text(
                             str(data.get("message") or data.get("error") or "unknown error"),
                             extra_secrets=(compat_tok,),
@@ -1123,6 +1170,9 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
         except (OSError, urllib.error.URLError) as exc:
             print(f"engine request failed: {exc}", file=sys.stderr)
             return _client.EXIT_ERROR
+        if not got_delta and not got_error:
+            error_msg = "no assistant reply received"
+            error_rc = _client.EXIT_ERROR
         if as_json:
             _emit_json(
                 {"ok": error_msg is None, "chat_id": chat_id, "run_id": run_id, "text": "".join(text_parts), "error": error_msg},
@@ -1141,6 +1191,8 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
         return _emit_error(exc, as_json=as_json)
 
     text_parts = []
+    got_delta = False
+    got_error = False
     error_msg = None
     error_rc = _client.EXIT_ERROR
     pending_approval: List[Optional[str]] = [None]
@@ -1151,11 +1203,13 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
         is_tty = False
 
     def _on_sse(event: str, data: Dict[str, Any]) -> None:
-        nonlocal error_msg, error_rc
+        nonlocal got_delta, got_error, error_msg, error_rc
         if as_json:
             _emit_ndjson({"event": event, **data}, scrub_secrets=(c.token,))
         if event == "delta":
             chunk = str(data.get("text", ""))
+            if chunk:
+                got_delta = True
             text_parts.append(chunk)
             if not as_json:
                 print(_client.scrub_text(chunk, extra_secrets=(c.token,)), end="", flush=True)
@@ -1177,6 +1231,7 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
             answer_fn(str(c.port), data, choice, home=home)
             pending_approval[0] = None
         elif event == "error":
+            got_error = True
             error_msg = _client.scrub_text(
                 str(data.get("message") or data.get("error") or "unknown error"),
                 extra_secrets=(c.token,),
@@ -1220,7 +1275,17 @@ def cmd_chat(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
         return _client.EXIT_SIGINT
     if not as_json and text_parts and not "".join(text_parts).endswith("\n"):
         print()
-    return error_rc if error_msg else _client.EXIT_OK
+    if rc == _client.EXIT_OK and not got_delta and not got_error:
+        return _emit_error(
+            _client.EngineClientError(
+                "no assistant reply received",
+                exit_code=_client.EXIT_ERROR,
+                code="empty_reply",
+            ),
+            as_json=as_json,
+            extra_secrets=(c.token,),
+        )
+    return error_rc if error_msg else rc
 
 
 def cmd_chats(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int:
@@ -1461,21 +1526,34 @@ def _cmd_computer_task(args: Any, c: _client.DesktopEngineClient, as_json: bool)
         )
 
     mode = getattr(args, "mode", None)
-    if mode == "drive" and not getattr(args, "allow_drive", False):
+    effective_mode = mode
+    if effective_mode is None and not getattr(args, "allow_drive", False):
+        try:
+            _st, status_data = c.request_json("GET", "/computer/status")
+            if isinstance(status_data, Mapping):
+                sess_mode = str(status_data.get("mode") or "").strip().lower()
+                if sess_mode == "drive":
+                    effective_mode = "drive"
+        except _client.EngineClientError:
+            pass
+
+    if effective_mode == "drive" and not getattr(args, "allow_drive", False):
         is_tty = False
         try:
             is_tty = sys.stdin.isatty()
         except Exception:  # noqa: BLE001
             is_tty = False
         if not is_tty:
+            source = "--mode drive" if mode == "drive" else "saved session mode 'drive'"
             raise _client.EngineClientError(
-                "Refusing --mode drive in non-interactive mode without --allow-drive.",
+                f"Refusing {source} in non-interactive mode without --allow-drive.",
                 exit_code=_client.EXIT_POLICY,
                 code="drive_confirmation_required",
                 hint="Pass --allow-drive to confirm live OS input, or use --mode guide / --mode dry-run.",
             )
 
-    payload: Dict[str, Any] = {"goal": goal}
+    client_task_id = f"task-{uuid.uuid4().hex[:10]}"
+    payload: Dict[str, Any] = {"goal": goal, "task_id": client_task_id}
     if mode is not None:
         payload["mode"] = mode
     if getattr(args, "max_steps", None) is not None:
@@ -1492,13 +1570,13 @@ def _cmd_computer_task(args: Any, c: _client.DesktopEngineClient, as_json: bool)
         payload["local_only"] = bool(lo)
 
     timeout = float(getattr(args, "timeout", None) or 180.0)
-    active_task_id: List[Optional[str]] = [None]
+    active_task_id: List[Optional[str]] = [client_task_id]
     final_rc: List[int] = [_client.EXIT_OK]
     last_summary: List[str] = [""]
 
     def _on_sse(event: str, data: Dict[str, Any]) -> None:
         tid = data.get("task_id")
-        if tid and not active_task_id[0]:
+        if tid:
             active_task_id[0] = str(tid)
 
         blocked = str(data.get("blocked_reason") or "")
@@ -1515,8 +1593,20 @@ def _cmd_computer_task(args: Any, c: _client.DesktopEngineClient, as_json: bool)
             or low_blocked in _client._POLICY_ERROR_CODES
         )
 
-        if event == "action" and is_policy_block:
-            final_rc[0] = _client.EXIT_POLICY
+        if event == "action":
+            action_status = str(data.get("status") or "").lower()
+            if is_policy_block:
+                final_rc[0] = _client.EXIT_POLICY
+            elif "timeout" in low_blocked or "timed_out" in low_blocked:
+                final_rc[0] = _client.EXIT_TIMEOUT
+            elif (
+                "tools_unavailable" in low_blocked
+                or "execution_error" in low_blocked
+                or action_status in ("error", "unavailable", "failed")
+                or (not data.get("ok", True) and bool(blocked))
+            ):
+                if final_rc[0] == _client.EXIT_OK:
+                    final_rc[0] = _client.EXIT_ERROR
         elif event == "error":
             final_rc[0] = _client.exit_code_for_error(None, str(data.get("code") or ""))
 

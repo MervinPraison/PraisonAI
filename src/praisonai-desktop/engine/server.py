@@ -3418,11 +3418,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(redacted(saved))
             return
 
-        if self.path == "/mcp":
+        if route == "/mcp":
             try:
                 body = json.loads(self._drain() or b"{}")
             except (ValueError, TypeError):
-                self.send_error(400)
+                self._json({"ok": False, "error": "invalid JSON body"}, 400)
+                return
+            if not isinstance(body, dict):
+                self._json({"ok": False, "error": "expected JSON object"}, 400)
                 return
             try:
                 servers = update_mcp(body)

@@ -6,6 +6,7 @@ import ast
 import inspect
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -21,6 +22,19 @@ from praisonai.cli.commands.computer import (
     collect_permissions_report,
     run_start_session,
 )
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CLI_ENV = {"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "200"}
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _make_runner() -> Any:
+    from typer.testing import CliRunner
+
+    return CliRunner(env=_CLI_ENV)
 
 
 class TestComputerCLI:
@@ -86,7 +100,6 @@ class TestComputerCLI:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         typer = pytest.importorskip("typer")
-        from typer.testing import CliRunner
 
         def _forbid(*args, **kwargs):
             raise AssertionError("Network egress forbidden in computer doctor!")
@@ -95,7 +108,7 @@ class TestComputerCLI:
         monkeypatch.setattr(urllib.request, "urlopen", _forbid)
         monkeypatch.delenv("PRAISONAI_COMPUTER_TARGET", raising=False)
 
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
         assert isinstance(resolved_app, typer.Typer)
 
@@ -110,7 +123,7 @@ class TestComputerCLI:
             ["permissions", "--app-scope", "Safari", "--show"],
         )
         assert r_perm.exit_code == 0, r_perm.output
-        assert "SYSTEM_UI blocklist" in r_perm.output
+        assert "SYSTEM_UI blocklist" in _strip_ansi(r_perm.output)
 
         r_start = runner.invoke(
             resolved_app,
@@ -124,8 +137,6 @@ class TestComputerCLI:
     def test_opt_in_target_desktop_delegates_without_duplicating_client(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         captured: List[List[str]] = []
 
         def _fake_delegate(cli_args):
@@ -133,7 +144,7 @@ class TestComputerCLI:
             return 0
 
         monkeypatch.setattr(comp_cli, "delegate_to_desktop_cli", _fake_delegate)
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         r1 = runner.invoke(resolved_app, ["doctor", "--target", "desktop", "--json"])
@@ -179,10 +190,8 @@ class TestComputerCLI:
     def test_invalid_target_exits_cleanly_code_2_no_traceback(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         monkeypatch.delenv("PRAISONAI_COMPUTER_TARGET", raising=False)
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         for argv in (
@@ -193,29 +202,30 @@ class TestComputerCLI:
             ["bench", "--target", "bogus"],
         ):
             res = runner.invoke(resolved_app, argv)
-            assert res.exit_code == 2, f"{argv}: {res.output}"
-            assert "Traceback" not in res.output
-            assert "--target" in res.output
-            assert "bogus" in res.output
+            clean_out = _strip_ansi(res.output)
+            assert res.exit_code == 2, f"{argv}: {clean_out}"
+            assert "Traceback" not in clean_out
+            assert "--target" in clean_out
+            assert "bogus" in clean_out
 
     def test_missing_desktop_binary_exits_cleanly_code_4_text_and_json(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         monkeypatch.setattr(comp_cli, "resolve_desktop_cli_command", lambda: None)
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         res_text = runner.invoke(resolved_app, ["doctor", "--target", "desktop"])
-        assert res_text.exit_code == 4, res_text.output
-        assert "Traceback" not in res_text.output
-        assert "PraisonAI Desktop CLI was not found" in res_text.output
+        clean_text = _strip_ansi(res_text.output)
+        assert res_text.exit_code == 4, clean_text
+        assert "Traceback" not in clean_text
+        assert "PraisonAI Desktop CLI was not found" in clean_text
 
         res_json = runner.invoke(resolved_app, ["doctor", "--target", "desktop", "--json"])
-        assert res_json.exit_code == 4, res_json.output
-        assert "Traceback" not in res_json.output
-        payload = json.loads(res_json.output)
+        clean_json = _strip_ansi(res_json.output)
+        assert res_json.exit_code == 4, clean_json
+        assert "Traceback" not in clean_json
+        payload = json.loads(clean_json)
         assert payload["ok"] is False
         assert payload["code"] == "desktop_cli_not_found"
         assert "not found" in payload["error"]
@@ -223,8 +233,6 @@ class TestComputerCLI:
     def test_env_target_desktop_overridden_by_explicit_target_local(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         captured: List[List[str]] = []
 
         def _fake_delegate(cli_args):
@@ -234,7 +242,7 @@ class TestComputerCLI:
         monkeypatch.setenv("PRAISONAI_COMPUTER_TARGET", "desktop")
         monkeypatch.setattr(comp_cli, "delegate_to_desktop_cli", _fake_delegate)
 
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         # Without --target, inherits PRAISONAI_COMPUTER_TARGET=desktop
@@ -252,8 +260,6 @@ class TestComputerCLI:
     def test_start_target_desktop_flags_and_option_injection_defense(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         captured: List[List[str]] = []
 
         def _fake_delegate(cli_args):
@@ -261,7 +267,7 @@ class TestComputerCLI:
             return 0
 
         monkeypatch.setattr(comp_cli, "delegate_to_desktop_cli", _fake_delegate)
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         # 1. Leading-dash --goal placed strictly after "--", omitted --max-steps not clamped to 1,
@@ -378,23 +384,41 @@ class TestComputerCLI:
             resolved_app,
             ["start", "--target", "desktop", "--mode", "background"],
         )
-        assert r_bad.exit_code == 2, r_bad.output
-        assert "Traceback" not in r_bad.output
-        assert "background" in r_bad.output
+        bad_out = _strip_ansi(r_bad.output)
+        assert r_bad.exit_code == 2, bad_out
+        assert "Traceback" not in bad_out
+        assert "background" in bad_out
 
     def test_desktop_ignored_flags_emit_warnings_without_failing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         captured: List[List[str]] = []
         monkeypatch.setattr(
             comp_cli,
             "delegate_to_desktop_cli",
             lambda args: (captured.append(list(args)), 0)[1],
         )
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
+
+        # Unsupported desktop driver (--driver mock) is rejected cleanly (exit 2) instead of silently running on host
+        r_mock_drv = runner.invoke(
+            resolved_app,
+            ["start", "--target", "desktop", "--driver", "mock"],
+        )
+        mock_out = _strip_ansi(r_mock_drv.output)
+        assert r_mock_drv.exit_code == 2, mock_out
+        assert "--driver" in mock_out
+        assert "Traceback" not in mock_out
+
+        # Blank/whitespace --app / --app-scope is rejected cleanly (exit 2) so it never clears desktop scope
+        r_blank_app = runner.invoke(
+            resolved_app,
+            ["start", "--target", "desktop", "--app", "   "],
+        )
+        blank_out = _strip_ansi(r_blank_app.output)
+        assert r_blank_app.exit_code == 2, blank_out
+        assert "blank" in blank_out.lower()
 
         r_start = runner.invoke(
             resolved_app,
@@ -402,48 +426,46 @@ class TestComputerCLI:
                 "start",
                 "--target",
                 "desktop",
-                "--driver",
-                "mock",
                 "--ollama-base-url",
                 "http://127.0.0.1:11434",
                 "--model",
                 "qwen3-vl:8b",
             ],
         )
-        assert r_start.exit_code == 0, r_start.output
-        assert "--driver" in r_start.output
-        assert "--ollama-base-url" in r_start.output
-        assert "--model" in r_start.output
+        start_out = _strip_ansi(r_start.output)
+        assert r_start.exit_code == 0, start_out
+        assert "--ollama-base-url" in start_out
+        assert "--model" in start_out
         assert captured[-1] == ["computer", "session", "start", "--mode", "guide"]
 
         r_perm = runner.invoke(
             resolved_app,
             ["permissions", "--target", "desktop", "--app-scope", "Safari"],
         )
-        assert r_perm.exit_code == 0, r_perm.output
-        assert "--app-scope" in r_perm.output
+        perm_out = _strip_ansi(r_perm.output)
+        assert r_perm.exit_code == 0, perm_out
+        assert "--app-scope" in perm_out
         assert captured[-1] == ["computer", "permissions"]
 
         r_rep = runner.invoke(
             resolved_app,
             ["replay", "run-42", "--target", "desktop", "--root-dir", "/tmp/runs"],
         )
-        assert r_rep.exit_code == 0, r_rep.output
-        assert "--root-dir" in r_rep.output
+        rep_out = _strip_ansi(r_rep.output)
+        assert r_rep.exit_code == 0, rep_out
+        assert "--root-dir" in rep_out
         assert captured[-1] == ["computer", "runs", "replay", "--", "run-42"]
 
     def test_replay_target_desktop_puts_double_dash_before_run_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
         captured: List[List[str]] = []
         monkeypatch.setattr(
             comp_cli,
             "delegate_to_desktop_cli",
             lambda args: (captured.append(list(args)), 0)[1],
         )
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         res = runner.invoke(
@@ -456,16 +478,15 @@ class TestComputerCLI:
     def test_bench_target_desktop_cleanly_rejected(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typer.testing import CliRunner
-
-        runner = CliRunner()
+        runner = _make_runner()
         resolved_app = app._resolve()
 
         # Explicit --target desktop is rejected cleanly with exit 2
         res_bad = runner.invoke(resolved_app, ["bench", "--target", "desktop"])
-        assert res_bad.exit_code == 2, res_bad.output
-        assert "Traceback" not in res_bad.output
-        assert "locally only" in res_bad.output
+        bad_out = _strip_ansi(res_bad.output)
+        assert res_bad.exit_code == 2, bad_out
+        assert "Traceback" not in bad_out
+        assert "locally only" in bad_out
 
         # Even if env var is set to desktop, omitting --target still runs local bench
         monkeypatch.setenv("PRAISONAI_COMPUTER_TARGET", "desktop")
@@ -496,6 +517,46 @@ class TestComputerCLI:
         rc_bad = comp_cli.main(["doctor", "--target", "bogus"])
         assert rc_bad == 2
 
+    def test_main_handles_vendored_typer_click_exceptions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        typer = pytest.importorskip("typer")
+        from types import SimpleNamespace
+
+        shown: List[str] = []
+
+        class _VendoredExit(RuntimeError):
+            def __init__(self, code: int = 0) -> None:
+                super().__init__(str(code))
+                self.exit_code = code
+
+        class _VendoredClickException(Exception):
+            exit_code = 2
+
+            def show(self) -> None:
+                shown.append("shown")
+
+        fake_tclick = SimpleNamespace(
+            exceptions=SimpleNamespace(
+                Exit=_VendoredExit,
+                ClickException=_VendoredClickException,
+            )
+        )
+        monkeypatch.setattr(typer, "_click", fake_tclick, raising=False)
+
+        def _raise_exit(*args: Any, **kwargs: Any) -> Any:
+            raise _VendoredExit(code=5)
+
+        monkeypatch.setattr(comp_cli, "_build_typer_app", lambda: _raise_exit)
+        assert comp_cli.main(["doctor"]) == 5
+
+        def _raise_click_exc(*args: Any, **kwargs: Any) -> Any:
+            raise _VendoredClickException("bad param")
+
+        monkeypatch.setattr(comp_cli, "_build_typer_app", lambda: _raise_click_exc)
+        assert comp_cli.main(["doctor"]) == 2
+        assert shown == ["shown"]
+
 
 class TestDesktopCandidateValidation:
     def test_py_override_uses_sys_executable_and_expands_tilde(
@@ -518,13 +579,33 @@ class TestDesktopCandidateValidation:
     ) -> None:
         monkeypatch.setattr(sys, "platform", "darwin")
 
+        symlink_targets: dict[str, str] = {}
+        orig_realpath = os.path.realpath
+
+        def _make_link(target: Path, link: Path) -> None:
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError):
+                # Non-elevated Windows runners may disallow os.symlink; fall back to
+                # a regular file plus a monkeypatched os.path.realpath resolution.
+                link.write_text("#!/bin/sh\n", encoding="utf-8")
+                symlink_targets[os.path.normpath(str(link))] = os.path.normpath(str(target))
+
+        def _fake_realpath(p: Any) -> str:
+            norm = os.path.normpath(str(p))
+            if norm in symlink_targets:
+                return orig_realpath(symlink_targets[norm])
+            return orig_realpath(p)
+
+        monkeypatch.setattr(os.path, "realpath", _fake_realpath)
+
         # Pre-CLI-parity .app bundle (lacks Contents/Resources/engine/cli.py)
         old_app = tmp_path / "OldPraisonAI.app"
         old_bin = old_app / "Contents" / "MacOS" / "praisonai-desktop"
         old_bin.parent.mkdir(parents=True)
         old_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         old_link = tmp_path / "homebrew_old_link"
-        os.symlink(old_bin, old_link)
+        _make_link(old_bin, old_link)
 
         assert comp_cli._validate_desktop_candidate(str(old_bin)) is None
         assert comp_cli._validate_desktop_candidate(str(old_link)) is None
@@ -538,7 +619,7 @@ class TestDesktopCandidateValidation:
         new_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         new_cli.write_text("# cli\n", encoding="utf-8")
         new_link = tmp_path / "homebrew_new_link"
-        os.symlink(new_bin, new_link)
+        _make_link(new_bin, new_link)
 
         assert comp_cli._validate_desktop_candidate(str(new_bin)) == [str(new_bin)]
         assert comp_cli._validate_desktop_candidate(str(new_link)) == [str(new_link)]
@@ -624,7 +705,7 @@ class TestDesktopCandidateValidation:
         orig_isfile = os.path.isfile
 
         def _isfile_no_sys(p: Any) -> bool:
-            if str(p) == "/usr/lib/PraisonAI/engine/cli.py":
+            if str(p).replace("\\", "/") == "/usr/lib/PraisonAI/engine/cli.py":
                 return False
             return orig_isfile(p)
 
@@ -641,7 +722,7 @@ class TestDesktopCandidateValidation:
         has_usr_cli = {"val": False}
 
         def _fake_isfile(p: Any) -> bool:
-            s = str(p)
+            s = str(p).replace("\\", "/")
             if s == "/usr/bin/praisonai-desktop":
                 return True
             if s == "/usr/lib/PraisonAI/engine/cli.py":
@@ -654,7 +735,7 @@ class TestDesktopCandidateValidation:
 
         has_usr_cli["val"] = True
         assert comp_cli._validate_desktop_candidate("/usr/bin/praisonai-desktop") == [
-            "/usr/bin/praisonai-desktop"
+            os.path.normpath("/usr/bin/praisonai-desktop")
         ]
 
 
