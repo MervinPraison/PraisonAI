@@ -517,13 +517,21 @@ class IntelligentConversationCompactor:
         
         # Calculate tokens used by system messages and recent messages
         system_tokens = estimate_messages_tokens(system_msgs) if self.preserve_system_messages else 0
-        # Start the preserved tail after any tool results whose assistant
-        # ``tool_calls`` message falls in the compacted part; otherwise the
-        # tail begins on an orphaned tool message, which strict providers
-        # reject (same rule as the window optimizers, Issue #3089).
+        # Shift a split inside a tool exchange back to its assistant call.
+        # This keeps the result available even when the older context is
+        # summarized by an analyzer that doesn't read tool messages.
         split = max(0, len(other_msgs) - preserve_recent) if preserve_recent > 0 else 0
-        while split < len(other_msgs) and other_msgs[split].get("role") == "tool":
-            split += 1
+        if split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+            start = split
+            while start > 0 and other_msgs[start].get("role") == "tool":
+                start -= 1
+            call = other_msgs[start]
+            if call.get("role") == "assistant" and call.get("tool_calls"):
+                split = start
+            else:
+                # A result without an original call cannot go in the tail.
+                while split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+                    split += 1
         recent_msgs = other_msgs[split:]
         recent_tokens = estimate_messages_tokens(recent_msgs)
         

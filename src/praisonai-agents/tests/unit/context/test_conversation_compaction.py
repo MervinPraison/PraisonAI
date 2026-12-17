@@ -181,6 +181,19 @@ class TestConversationCompactor:
         assert len(result) < len(messages)
         self._assert_no_orphaned_tool_results(result)
 
+    def test_compaction_preserves_recent_tool_exchange_with_llm_analysis(self):
+        analyze = Mock(return_value='{"main_topic": "Record lookup"}')
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer(llm_analyze_fn=analyze))
+        messages = self._tool_heavy_conversation()
+
+        result, _ = compactor.compact_conversation(
+            messages=messages, target_tokens=300, preserve_recent=2
+        )
+
+        analyze.assert_called_once()
+        assert len(result) < len(messages)
+        assert result[-3:] == messages[-3:]
+
     def test_emergency_truncation_does_not_orphan_tool_results(self):
         """The emergency path must not keep a tool result without its call either."""
         compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
