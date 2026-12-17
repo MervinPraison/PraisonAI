@@ -170,6 +170,37 @@ class TestTokenEstimation:
             use_accurate=True, model="gpt-4o"
         )
 
+    def test_get_estimator_returns_checked_model_during_concurrent_lookup(self, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from praisonaiagents.context import tokens
+
+        checking = Event()
+        cache_replaced = Event()
+
+        class CachedEstimator:
+            use_accurate = False
+
+            @property
+            def model(self):
+                if not checking.is_set():
+                    checking.set()
+                    assert cache_replaced.wait(5)
+                return "gpt-4"
+
+        cached = CachedEstimator()
+        monkeypatch.setattr(tokens, "_default_estimator", cached)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(tokens.get_estimator, model="gpt-4")
+            try:
+                assert checking.wait(5)
+                assert tokens.get_estimator(model="gpt-4o").model == "gpt-4o"
+            finally:
+                cache_replaced.set()
+            assert first.result(timeout=5) is cached
+
+
 class TestTokenEstimationAccuracy:
     """Tests for estimation accuracy."""
     
