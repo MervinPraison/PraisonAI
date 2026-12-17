@@ -517,10 +517,11 @@ class IntelligentConversationCompactor:
         
         # Calculate tokens used by system messages and recent messages
         system_tokens = estimate_messages_tokens(system_msgs) if self.preserve_system_messages else 0
+        # Normalize the legacy ``other_msgs[-preserve_recent:]`` boundary.
+        split = slice(-preserve_recent, None).indices(len(other_msgs))[0]
         # Shift a split inside a tool exchange back to its assistant call.
         # This keeps the result available even when the older context is
         # summarized by an analyzer that doesn't read tool messages.
-        split = max(0, len(other_msgs) - preserve_recent) if preserve_recent > 0 else 0
         if split < len(other_msgs) and other_msgs[split].get("role") == "tool":
             start = split
             while start > 0 and other_msgs[start].get("role") == "tool":

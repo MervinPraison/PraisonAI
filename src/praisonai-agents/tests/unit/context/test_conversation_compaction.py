@@ -181,18 +181,54 @@ class TestConversationCompactor:
         assert len(result) < len(messages)
         self._assert_no_orphaned_tool_results(result)
 
-    def test_compaction_preserves_recent_tool_exchange_with_llm_analysis(self):
+    @pytest.mark.parametrize("slice_from_end", [True, False], ids=["positive", "negative"])
+    def test_compaction_preserves_recent_tool_exchange_with_llm_analysis(self, slice_from_end):
         analyze = Mock(return_value='{"main_topic": "Record lookup"}')
         compactor = IntelligentConversationCompactor(HybridConversationAnalyzer(llm_analyze_fn=analyze))
         messages = self._tool_heavy_conversation()
 
+        preserve_recent = 2 if slice_from_end else 2 - len(messages)
         result, _ = compactor.compact_conversation(
-            messages=messages, target_tokens=300, preserve_recent=2
+            messages=messages, target_tokens=300, preserve_recent=preserve_recent
         )
 
         analyze.assert_called_once()
         assert len(result) < len(messages)
         assert result[-3:] == messages[-3:]
+
+    @pytest.mark.parametrize(
+        ("preserve_recent", "expected_start"), [(4, 1), (-1, 1), (-2, 2), (-5, 5), (-6, 5)]
+    )
+    def test_compaction_preserve_recent_slice_boundaries(self, preserve_recent, expected_start):
+        analyze = Mock(return_value='{"main_topic": "Trip planning"}')
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer(llm_analyze_fn=analyze))
+        messages = [
+            {"role": "user", "content": "Trip details " * 800},
+            {"role": "assistant", "content": "For how long?"},
+            {"role": "user", "content": "Two weeks."},
+            {"role": "assistant", "content": "Where?"},
+            {"role": "user", "content": "Lisbon."},
+        ]
+
+        result, _ = compactor.compact_conversation(messages, target_tokens=300, preserve_recent=preserve_recent)
+
+        analyze.assert_called_once()
+        assert result[0]["role"] == "system"
+        assert result[1:] == messages[expected_start:]
+
+    def test_zero_preserve_recent_retains_legacy_emergency_tail(self):
+        analyze = Mock(return_value='{"main_topic": "Trip planning"}')
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer(llm_analyze_fn=analyze))
+        messages = [
+            {"role": "user", "content": "Trip details " * 800},
+            {"role": "assistant", "content": "Where?"},
+            {"role": "user", "content": "Lisbon."},
+        ]
+
+        result, _ = compactor.compact_conversation(messages, target_tokens=300, preserve_recent=0)
+
+        analyze.assert_not_called()
+        assert result == messages[-2:]
 
     def test_emergency_truncation_does_not_orphan_tool_results(self):
         """The emergency path must not keep a tool result without its call either."""
