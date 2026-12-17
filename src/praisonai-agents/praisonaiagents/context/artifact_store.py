@@ -16,14 +16,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from .artifacts import (
-    DEFAULT_SECRET_PATTERNS,
+    _CORE_ARTIFACT_PATTERNS,
+    _redact_artifact_text,
     ArtifactRef,
     ArtifactMetadata,
     ArtifactStoreProtocol,
     GrepMatch,
     compute_checksum,
     generate_summary,
-    redact_secret_patterns,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ class FileSystemArtifactStore:
         
         self.retention_days = retention_days
         self.redact_secrets = redact_secrets
-        self._secret_patterns = list(DEFAULT_SECRET_PATTERNS)
+        self._secret_patterns = list(_CORE_ARTIFACT_PATTERNS)
         
         # Ensure base directory exists
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -96,11 +96,8 @@ class FileSystemArtifactStore:
             content_bytes = content_str.encode("utf-8")
             mime_type = "application/json"
         
-        # Redact secrets if enabled (for text and JSON content)
         if self.redact_secrets and content_str:
-            content_str = redact_secret_patterns(
-                content_str, self._secret_patterns, json_content=(mime_type == "application/json"),
-            )
+            content_str = _redact_artifact_text(content_str, self._secret_patterns)
             content_bytes = content_str.encode("utf-8")
         
         # Compute checksum
@@ -127,9 +124,7 @@ class FileSystemArtifactStore:
         meta_path.write_text(json.dumps(meta_data, indent=2))
         
         # Generate summary (use redacted content if available)
-        summary_source = content_str if content_str is not None else str(content)
-        if isinstance(content, bytes) and self.redact_secrets:
-            summary_source = f"Binary artifact ({len(content_bytes)} bytes)"
+        summary_source = content_str if content_str else str(content)
         summary = generate_summary(summary_source, max_chars=200)
         
         # Create and return reference

@@ -29,27 +29,8 @@ from praisonaiagents.context.artifacts import (
 logger = logging.getLogger(__name__)
 
 
-def _legacy_redact_secret_patterns(
-    content: str, patterns: List[str], *, json_content: bool = False,
-) -> str:
-    """Keep the legacy regex behavior until the supported Core ships the helper."""
-    for pattern in patterns:
-        try:
-            content = re.sub(pattern, "[REDACTED]", content, flags=re.IGNORECASE)
-        except re.error:
-            logger.warning("Invalid secret regex pattern: %s", pattern)
-
-    if json_content:
-        try:
-            json.loads(content)
-        except json.JSONDecodeError:
-            raise ValueError("Artifact redaction patterns must produce valid JSON") from None
-    return content
-
-
-redact_secret_patterns = getattr(
-    _core_artifacts, "redact_secret_patterns", _legacy_redact_secret_patterns,
-)
+def _warn_invalid_artifact_pattern(pattern: str) -> None:
+    logger.warning("Invalid regex pattern: %s", pattern)
 
 
 class FileSystemArtifactStore:
@@ -157,13 +138,27 @@ class FileSystemArtifactStore:
         else:
             return data.decode("utf-8")
     
-    def _redact_secrets(self, content: str, *, json_content: bool = False) -> str:
+    def _redact_secrets(self, content: str) -> str:
         """Redact secrets from content."""
         if not self.config.redact_secrets:
             return content
-        return redact_secret_patterns(
-            content, self.config.secret_patterns, json_content=json_content,
-        )
+        
+        redact = getattr(_core_artifacts, "_redact_artifact_text", None)
+        if redact is not None:
+            return redact(
+                content, self.config.secret_patterns, flags=re.IGNORECASE,
+                on_invalid_pattern=_warn_invalid_artifact_pattern,
+            )
+
+        # Core 1.9.3 is still supported and does not provide the shared helper.
+        redacted = content
+        for pattern in self.config.secret_patterns:
+            try:
+                redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
+            except re.error:
+                _warn_invalid_artifact_pattern(pattern)
+
+        return redacted
     
     def store(
         self,
@@ -189,22 +184,17 @@ class FileSystemArtifactStore:
         # Serialize content
         data = self._serialize_content(content, mime_type)
         
-        # Derive the summary from the persisted content when redaction is enabled.
-        summary_source = content
-        if self.config.redact_secrets and mime_type != "application/octet-stream":
-            data_str = self._redact_secrets(
-                data.decode("utf-8"), json_content=(mime_type == "application/json"),
-            )
+        # Redact secrets if text-based
+        if mime_type != "application/octet-stream":
+            data_str = data.decode("utf-8")
+            data_str = self._redact_secrets(data_str)
             data = data_str.encode("utf-8")
-            summary_source = json.loads(data_str) if mime_type == "application/json" else data_str
-        elif self.config.redact_secrets:
-            summary_source = f"Binary artifact ({len(data)} bytes)"
         
         # Compute checksum
         checksum = compute_checksum(data, self.config.checksum_algorithm)
         
         # Generate summary
-        summary = generate_summary(summary_source, self.config.summary_max_chars)
+        summary = generate_summary(content, self.config.summary_max_chars)
         
         # Determine file path
         run_id = metadata.run_id or "default"

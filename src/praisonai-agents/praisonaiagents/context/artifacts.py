@@ -2,13 +2,10 @@
 Artifact Types and Protocols for Dynamic Context Discovery.
 
 This module provides lightweight types and protocols for artifact-based
-context management. The core filesystem store lives in
-``praisonaiagents.context.artifact_store``; the ``praisonai`` wrapper keeps
-its own run-scoped store for the CLI. Both share the default secret patterns
-and :func:`redact_secret_patterns` defined here.
+context management. Core and Wrapper filesystem stores share redaction primitives.
 
 Zero Performance Impact:
-- Pure dataclasses and protocols
+- Lightweight dataclasses, protocols, and shared helpers
 - No heavy imports
 - No I/O at import time
 
@@ -29,101 +26,47 @@ Usage:
         def load(self, ref): ...
 """
 
-import json
 import re
 import time
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Union, runtime_checkable
 
 
-# Default secret patterns (regex) redacted from stored artifacts. Single
-# source for every artifact store so a new pattern reaches all of them.
-DEFAULT_SECRET_PATTERNS = (
+_ARTIFACT_ASSIGNMENT_PATTERNS = (
     r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
     r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
     r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-    r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+',
+)
+_ARTIFACT_AUTH_PATTERN = r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+'
+_ARTIFACT_TOKEN_PATTERNS = (
     r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
     r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
+)
+_ADDITIONAL_ARTIFACT_TOKEN_PATTERNS = (
     r'gho_[a-zA-Z0-9]{36}',  # GitHub OAuth
     r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
 )
+_CORE_ARTIFACT_PATTERNS = (*_ARTIFACT_ASSIGNMENT_PATTERNS, *_ARTIFACT_TOKEN_PATTERNS)
 
 
-def redact_secret_patterns(
-    content: str, patterns: Iterable[str], *, json_content: bool = False,
+def _redact_artifact_text(
+    content: str,
+    patterns: Iterable[str],
+    *,
+    flags: int = 0,
+    on_invalid_pattern: Optional[Callable[[str], None]] = None,
 ) -> str:
-    """Mask matching secrets, preserving JSON when storing structured data.
-
-    Built-in rules redact each JSON field in place. Configurations containing
-    a custom regex run in their original order on the full serialized artifact
-    and raise ValueError if substitution would leave invalid JSON.
-
-    Matching is case-insensitive. An invalid pattern is skipped with a
-    warning so one bad user-supplied regex does not disable the others.
-    """
-    compiled = []
+    """Apply ordered substitutions using the caller's matching and error policy."""
     for pattern in patterns:
         try:
-            compiled.append(re.compile(pattern, re.IGNORECASE))
+            content = re.sub(pattern, "[REDACTED]", content, flags=flags)
         except re.error:
-            from praisonaiagents._logging import get_logger
+            if on_invalid_pattern is None:
+                raise
+            on_invalid_pattern(pattern)
+    return content
 
-            get_logger(__name__).warning("Invalid secret regex pattern: %s", pattern)
-
-    def redact_text(value: str) -> str:
-        for pattern in compiled:
-            value = pattern.sub("[REDACTED]", value)
-        return value
-
-    def redact_value(value: Any) -> Any:
-        if isinstance(value, dict):
-            result = {}
-            next_suffix = {}
-            for key, item in value.items():
-                name = json.dumps(key)
-                # Match a complete field name. Descend into containers so
-                # nested non-credential values retain their structure.
-                field_matches = not isinstance(item, (dict, list)) and any(
-                    (match := pattern.match(f'{name}: "value"', 1)) and match.end() > len(name)
-                    for pattern in compiled
-                )
-                redacted_key = redact_text(key)
-                if redacted_key != key:
-                    stem = redacted_key
-                    suffix = next_suffix.get(stem, 2)
-                    while redacted_key in result or redacted_key in value:
-                        redacted_key = f"{stem}_{suffix}"
-                        suffix += 1
-                    next_suffix[stem] = suffix
-                result[redacted_key] = "[REDACTED]" if field_matches else redact_value(item)
-            return result
-        if isinstance(value, list):
-            result = []
-            for item in value:
-                result.append(redact_value(item))
-            return result
-        if isinstance(value, str):
-            return redact_text(value)
-        scalar = json.dumps(value)
-        return "[REDACTED]" if redact_text(scalar) != scalar else value
-
-    if not json_content or not compiled:
-        return redact_text(content)
-
-    defaults = DEFAULT_SECRET_PATTERNS
-    if all(pattern.pattern in defaults for pattern in compiled):
-        return json.dumps(redact_value(json.loads(content)), indent=2)
-
-    # Keep custom regexes in their original order over the entire document.
-    # Structure-aware defaults are used only when all enabled rules are built in.
-    result = redact_text(content)
-    try:
-        json.loads(result)
-    except json.JSONDecodeError:
-        raise ValueError("Custom artifact redaction patterns must produce valid JSON") from None
-    return result
 
 @dataclass
 class ArtifactRef:
@@ -586,9 +529,12 @@ class QueueConfig:
     checksum_algorithm: str = "sha256"
     
     # Secret patterns to redact (regex)
-    secret_patterns: List[str] = field(
-        default_factory=lambda: list(DEFAULT_SECRET_PATTERNS)
-    )
+    secret_patterns: List[str] = field(default_factory=lambda: [
+        *_ARTIFACT_ASSIGNMENT_PATTERNS,
+        _ARTIFACT_AUTH_PATTERN,
+        *_ARTIFACT_TOKEN_PATTERNS,
+        *_ADDITIONAL_ARTIFACT_TOKEN_PATTERNS,
+    ])
     
     def to_dict(self) -> Dict[str, Any]:
         return {
