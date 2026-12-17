@@ -218,7 +218,7 @@ docker-compose up -d
 ### Version Pinning
 To use specific versions, update the Dockerfile:
 ```dockerfile
-RUN pip install "praisonai==4.9.3" "praisonaiagents==1.9.4"
+RUN pip install "praisonai==4.9.4" "praisonaiagents==1.9.5"
 ```
 
 ## 🌐 Production Deployment
