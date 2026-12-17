@@ -315,6 +315,7 @@ class GoalLoopMixin:
             return None
         from ..agent.autonomy import AutonomyResult
 
+        state.status = "paused"
         return AutonomyResult(
             success=False,
             output="Goal deadline expired",

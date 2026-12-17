@@ -119,6 +119,7 @@ def test_expired_deadline_dispatches_no_work():
     saved = _persisted(fresh)
     assert saved["turns_used"] == 2
     assert saved["deadline_utc"] == past
+    assert saved["status"] == "paused"
 
 
 def test_expired_deadline_async():
