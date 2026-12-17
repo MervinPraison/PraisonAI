@@ -703,24 +703,80 @@ class ComputerTools:
         }
         return summary, diff_res.fingerprint
 
+    @staticmethod
+    def _extract_rect_tuple(rect: Any) -> Optional[Tuple[float, float, float, float]]:
+        if isinstance(rect, Mapping):
+            try:
+                return (
+                    float(rect["x"]),
+                    float(rect["y"]),
+                    float(rect["width"]),
+                    float(rect["height"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+        if all(hasattr(rect, attr) for attr in ("x", "y", "width", "height")):
+            try:
+                return (
+                    float(rect.x),
+                    float(rect.y),
+                    float(rect.width),
+                    float(rect.height),
+                )
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    @classmethod
+    def _all_secure_rects_covered(
+        cls,
+        discovered: Sequence[Any],
+        masked: Sequence[Any],
+        *,
+        tol: float = 5.0,
+    ) -> bool:
+        masked_tuples = [
+            t for t in (cls._extract_rect_tuple(m) for m in masked) if t is not None
+        ]
+        if not masked_tuples:
+            return len(discovered) == 0
+        for d in discovered:
+            dt = cls._extract_rect_tuple(d)
+            if dt is None:
+                return False
+            dx0, dy0, dw, dh = dt
+            dx1, dy1 = dx0 + dw, dy0 + dh
+            if not any(
+                mx0 - tol <= dx0
+                and my0 - tol <= dy0
+                and mx0 + mw + tol >= dx1
+                and my0 + mh + tol >= dy1
+                for mx0, my0, mw, mh in masked_tuples
+            ):
+                return False
+        return True
+
     def _apply_secure_rect_masking(
         self,
         frame: FrameEnvelope,
         tree: Optional[A11yTree],
     ) -> Tuple[bool, int]:
-        """Mask secure rects on raw RGB/RGBA/BGRA frames; fail closed on unmaskable encoded frames.
+        """Mask secure rects on raw RGB/RGBA/BGRA frames; fail closed on unmaskable or partial scans.
 
         Returns ``(safe_to_emit, masked_count)``.
         """
-        if self.privacy is None or tree is None:
+        if self.privacy is None:
             return True, 0
-        from .privacy import collect_secure_rects
 
-        secure_rects = collect_secure_rects(tree)
         frame_meta = getattr(frame, "metadata", None)
+        meta_truncated = (
+            isinstance(frame_meta, Mapping)
+            and frame_meta.get("secure_rects_truncated") is True
+        )
         pre_masked = (
             isinstance(frame_meta, Mapping)
             and frame_meta.get("secure_rects_masked") is True
+            and not meta_truncated
         )
         pre_count = 0
         if pre_masked:
@@ -729,16 +785,46 @@ class ComputerTools:
             except (TypeError, ValueError):
                 pre_count = 0
 
-        if not secure_rects:
-            return True, pre_count
-
         channels, _ = _detect_raw_pixel_spec(frame)
-        if (
+        is_raw = (
             channels is not None
             and frame.width > 0
             and frame.height > 0
             and len(frame.image_bytes) >= frame.width * frame.height * channels
-        ):
+        )
+
+        if tree is None:
+            if meta_truncated and not is_raw:
+                logger.warning(
+                    "Holding frame (fail-closed): native secure-rect scan was truncated on %r",
+                    frame.mime_type,
+                )
+                return False, 0
+            return True, pre_count
+
+        from .privacy import collect_secure_rects
+
+        secure_rects = collect_secure_rects(tree)
+        tree_truncated = bool(getattr(tree, "truncated", False))
+
+        # Fail closed if a truncated scan cannot guarantee every secure field was discovered.
+        if meta_truncated and not is_raw:
+            logger.warning(
+                "Holding frame (fail-closed): native secure-rect scan was truncated on %r",
+                frame.mime_type,
+            )
+            return False, 0
+
+        if tree_truncated and not pre_masked:
+            logger.warning(
+                "Holding frame (fail-closed): accessibility snapshot was truncated without complete pre-masking"
+            )
+            return False, 0
+
+        if not secure_rects:
+            return True, pre_count
+
+        if is_raw:
             frame.image_bytes = self.privacy.mask_secure_rects(
                 frame.image_bytes,
                 frame.width,
@@ -750,7 +836,28 @@ class ComputerTools:
 
         # Native Rust bridge pixel-masks AXSecureTextField rects prior to JPEG
         # encoding and attests via frame.metadata["secure_rects_masked"] = True.
+        # Only trust pre-masking when it was complete (non-truncated) AND accounts
+        # for every secure rect discovered in Python's accessibility snapshot.
         if pre_masked:
+            if pre_count < len(secure_rects):
+                logger.warning(
+                    "Holding frame (fail-closed): tree found %d secure_rect(s) but native capture only masked %d",
+                    len(secure_rects),
+                    pre_count,
+                )
+                return False, 0
+            masked_rects_meta = (
+                frame_meta.get("masked_secure_rects")
+                if isinstance(frame_meta, Mapping)
+                else None
+            )
+            if isinstance(masked_rects_meta, (list, tuple)) and not self._all_secure_rects_covered(
+                secure_rects, masked_rects_meta
+            ):
+                logger.warning(
+                    "Holding frame (fail-closed): discovered secure_rect(s) not covered by native masked_secure_rects"
+                )
+                return False, 0
             return True, max(pre_count, len(secure_rects))
 
         # Fail closed: encoded or malformed frame with secure fields cannot be pixel-masked safely.

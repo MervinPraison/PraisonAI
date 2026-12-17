@@ -1726,6 +1726,7 @@ class _ComputerSessionManager:
         self.active_overlay: Optional[Any] = None
         self.active_tools: Optional[Any] = None
         self._is_bridge_driver: bool = False
+        self._tools_built_for_dry_run: bool = False
         self.bridge_notified: bool = False
         self.last_error: Optional[str] = None
         self._pre_stop_hooks: List[Callable[[str], None]] = []
@@ -2087,8 +2088,10 @@ class _ComputerSessionManager:
                 tools_driver = None
 
         if tools_driver is None:
+            self._tools_built_for_dry_run = False
             return None
 
+        self._tools_built_for_dry_run = mode == "dry-run"
         return _create_computer_tools(
             mode=mode,
             driver=tools_driver,
@@ -2245,6 +2248,113 @@ class _ComputerSessionManager:
                 "message": f"Session running ({mode}).",
                 **self.snapshot(),
             }
+
+    def needs_live_driver_rebuild(self) -> bool:
+        """True when active tools were constructed with the Dry Run mock driver."""
+        with self._lock:
+            return self.state in ("running", "paused") and bool(self._tools_built_for_dry_run)
+
+    def rebuild_for_live_mode(
+        self,
+        *,
+        mode: str,
+        app_scope: Sequence[str],
+        local_only: bool,
+        execution_target: str,
+        model_config: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Replace a Dry Run mock driver with the real target driver when leaving Dry Run."""
+        with self._lock:
+            if self.state not in ("running", "paused"):
+                return
+            if mode == "dry-run" or not self._tools_built_for_dry_run:
+                self.set_mode(mode)
+                return
+
+            if self.active_tools is not None:
+                stop_fn = getattr(self.active_tools, "stop_computer_session", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception:
+                        pass
+                self.active_tools = None
+
+            self.mode = mode
+            self.app_scope = list(app_scope or ())
+            self.local_only = bool(local_only)
+
+            socket_path, computer_token = _get_bridge_env_pair()
+            if socket_path and execution_target == "host":
+                if (
+                    self.active_driver is not None
+                    and self._is_bridge_driver
+                    and self._is_driver_usable_locked(self.active_driver)
+                ):
+                    drv = self.active_driver
+                    reused_drv = True
+                else:
+                    reused_drv = False
+                    if self.active_driver is not None:
+                        self._teardown_driver_locked(close_overlay=False)
+                    try:
+                        drv = _create_bridge_driver(
+                            endpoint=socket_path,
+                            token=computer_token,
+                            timeout_s=5.0,
+                            session_id=self.session_id or "",
+                        )
+                    except Exception as exc:
+                        drv = None
+                        self.last_error = scrub_text(str(exc))
+                if drv is not None:
+                    self.active_driver = drv
+                    self._is_bridge_driver = True
+                    if not reused_drv:
+                        self._attach_bridge_notifications_locked(drv)
+                    overlay = (
+                        self.active_overlay
+                        if (reused_drv and self.active_overlay is not None)
+                        else _create_bridge_overlay(drv)
+                    )
+                    self.active_overlay = overlay
+                    if overlay is not None:
+                        try:
+                            overlay.open()
+                        except Exception as exc:
+                            self.last_error = scrub_text(str(exc))
+                        try:
+                            trust = mode if self.state == "running" else "paused"
+                            overlay.set_trust_state(trust, f"Session {self.state} ({mode})")
+                        except Exception as exc:
+                            self.last_error = scrub_text(str(exc))
+                    self._notify_bridge_on_driver(
+                        drv,
+                        state=self.state,
+                        mode=mode,
+                        message=f"Session {self.state} ({mode})",
+                    )
+                else:
+                    self.bridge_notified = False
+            else:
+                self._notify_bridge(
+                    state=self.state,
+                    mode=mode,
+                    message=f"Session {self.state} ({mode})",
+                )
+
+            try:
+                self.active_tools = self._build_tools_locked(
+                    mode=mode,
+                    app_scope=self.app_scope,
+                    local_only=self.local_only,
+                    execution_target=execution_target,
+                    model_config=model_config,
+                )
+            except Exception as exc:
+                self.active_tools = None
+                self._tools_built_for_dry_run = False
+                self.last_error = scrub_text(str(exc))
 
     def set_mode(self, mode: str) -> None:
         """Propagate a live mode switch to active ``ComputerTools`` and the overlay HUD."""
@@ -2409,6 +2519,7 @@ class _ComputerSessionManager:
             prev_sid = self.session_id
             tools = self.active_tools
             self.active_tools = None
+            self._tools_built_for_dry_run = False
             if tools is not None:
                 stop_fn = getattr(tools, "stop_computer_session", None)
                 if callable(stop_fn):
@@ -4171,7 +4282,16 @@ class ComputerManager:
                         return 409, lifecycle_res
 
             if mode_changed and lifecycle_res is None:
-                self._session_mgr.set_mode(updated["mode"])
+                if updated["mode"] != "dry-run" and self._session_mgr.needs_live_driver_rebuild():
+                    self._session_mgr.rebuild_for_live_mode(
+                        mode=updated["mode"],
+                        app_scope=updated["app_scope"],
+                        local_only=updated["local_only"],
+                        execution_target=self._session_mgr.execution_target,
+                        model_config=model_cfg,
+                    )
+                else:
+                    self._session_mgr.set_mode(updated["mode"])
             with self._session_mgr._lock:
                 if not (mode_changed and lifecycle_res is None):
                     self._session_mgr.mode = updated["mode"]
@@ -4947,9 +5067,14 @@ class ComputerManager:
             return True, 0
 
         frame_meta = getattr(frame, "metadata", None)
+        meta_truncated = (
+            isinstance(frame_meta, Mapping)
+            and frame_meta.get("secure_rects_truncated") is True
+        )
         pre_masked = (
             isinstance(frame_meta, Mapping)
             and frame_meta.get("secure_rects_masked") is True
+            and not meta_truncated
         )
         pre_count = 0
         if pre_masked:
@@ -4978,6 +5103,8 @@ class ComputerManager:
                     return False, 0
                 if raw_secure_rects and count == 0 and not pre_masked:
                     return False, 0
+                if raw_secure_rects and pre_masked and pre_count < len(raw_secure_rects):
+                    return False, 0
                 return True, max(count, pre_count if pre_masked else 0)
             except Exception as exc:
                 self._log(f"_apply_secure_rect_masking failed: {scrub_text(str(exc))}")
@@ -4986,36 +5113,55 @@ class ComputerManager:
         # Fallback when tools is absent or does not implement _apply_secure_rect_masking.
         secure_rects: List[Any] = list(raw_secure_rects)
         has_secure_fields = bool(secure_rects)
+        tree_truncated = bool(getattr(tree, "truncated", False)) if tree is not None else False
 
         if tree is not None:
             try:
                 from praisonai.computer.privacy import PrivacyGuard, collect_secure_rects
-                from praisonai.computer.tools import _detect_raw_pixel_spec
+                from praisonai.computer.tools import ComputerTools, _detect_raw_pixel_spec
 
                 collected = collect_secure_rects(tree)
                 if collected:
                     secure_rects.extend(collected)
                     has_secure_fields = True
+                channels, _ = _detect_raw_pixel_spec(frame)
+                img_bytes = getattr(frame, "image_bytes", b"") or b""
+                w = int(getattr(frame, "width", 0) or 0)
+                h = int(getattr(frame, "height", 0) or 0)
+                is_raw = (
+                    channels is not None
+                    and w > 0
+                    and h > 0
+                    and len(img_bytes) >= w * h * channels
+                )
+                if meta_truncated and not is_raw:
+                    return False, 0
+                if tree_truncated and not pre_masked:
+                    return False, 0
                 if secure_rects:
-                    channels, _ = _detect_raw_pixel_spec(frame)
-                    img_bytes = getattr(frame, "image_bytes", b"") or b""
-                    w = int(getattr(frame, "width", 0) or 0)
-                    h = int(getattr(frame, "height", 0) or 0)
-                    if (
-                        channels is not None
-                        and w > 0
-                        and h > 0
-                        and len(img_bytes) >= w * h * channels
-                    ):
+                    if is_raw:
                         frame.image_bytes = PrivacyGuard().mask_secure_rects(
                             img_bytes, w, h, secure_rects, channels=channels
                         )
                         return True, len(secure_rects)
-                    if pre_masked:
+                    if pre_masked and pre_count >= len(secure_rects):
+                        masked_rects_meta = (
+                            frame_meta.get("masked_secure_rects")
+                            if isinstance(frame_meta, Mapping)
+                            else None
+                        )
+                        if isinstance(
+                            masked_rects_meta, (list, tuple)
+                        ) and not ComputerTools._all_secure_rects_covered(
+                            secure_rects, masked_rects_meta
+                        ):
+                            return False, 0
                         return True, max(pre_count, len(secure_rects))
                     return False, 0
                 return True, pre_count
             except Exception:
+                if meta_truncated or (tree_truncated and not pre_masked):
+                    return False, 0
                 sec_nodes = 0
 
                 def _walk_secure(nodes: Sequence[Any]) -> None:
@@ -5036,12 +5182,14 @@ class ComputerManager:
                 if sec_nodes > 0:
                     has_secure_fields = True
                     sec_total = max(sec_nodes, len(raw_secure_rects))
-                    if pre_masked:
+                    if pre_masked and pre_count >= sec_total:
                         return True, max(pre_count, sec_total)
                     return False, 0
 
+        if meta_truncated:
+            return False, 0
         if has_secure_fields:
-            if pre_masked:
+            if pre_masked and pre_count >= len(raw_secure_rects):
                 return True, max(pre_count, len(raw_secure_rects))
             return False, 0
         return True, pre_count
@@ -5166,9 +5314,22 @@ class ComputerManager:
                 return {"ok": False, "task_id": task_id, "error": msg}
 
             # Resume cleanly when paused, auto-start when idle/stopped, or align live mode.
+            task_model_cfg = {
+                "model": resolved_model,
+                "api_key": resolved_api_key,
+                "base_url": resolved_base_url,
+            }
             if self._session_mgr.state == "paused":
                 self._session_mgr.resume()
-                if self._session_mgr.mode != effective_mode:
+                if effective_mode != "dry-run" and self._session_mgr.needs_live_driver_rebuild():
+                    self._session_mgr.rebuild_for_live_mode(
+                        mode=effective_mode,
+                        app_scope=effective_scope,
+                        local_only=effective_local_only,
+                        execution_target=live_target,
+                        model_config=task_model_cfg,
+                    )
+                elif self._session_mgr.mode != effective_mode:
                     self._session_mgr.set_mode(effective_mode)
                 with self._lock:
                     self._session["mode"] = effective_mode
@@ -5182,11 +5343,7 @@ class ComputerManager:
                     execution_target=effective_target,
                     recording_retention=retention,
                     runs_dir=self.runs_root(),
-                    model_config={
-                        "model": resolved_model,
-                        "api_key": resolved_api_key,
-                        "base_url": resolved_base_url,
-                    },
+                    model_config=task_model_cfg,
                 )
                 with self._lock:
                     self._session["mode"] = effective_mode
@@ -5195,11 +5352,23 @@ class ComputerManager:
                     self._session["execution_target"] = effective_target
                     self._session["state"] = self._session_mgr.state
                     self._save_config()
-            elif self._session_mgr.mode != effective_mode:
-                self._session_mgr.set_mode(effective_mode)
-                with self._lock:
-                    self._session["mode"] = effective_mode
-                    self._save_config()
+            else:
+                if effective_mode != "dry-run" and self._session_mgr.needs_live_driver_rebuild():
+                    self._session_mgr.rebuild_for_live_mode(
+                        mode=effective_mode,
+                        app_scope=effective_scope,
+                        local_only=effective_local_only,
+                        execution_target=live_target,
+                        model_config=task_model_cfg,
+                    )
+                    with self._lock:
+                        self._session["mode"] = effective_mode
+                        self._save_config()
+                elif self._session_mgr.mode != effective_mode:
+                    self._session_mgr.set_mode(effective_mode)
+                    with self._lock:
+                        self._session["mode"] = effective_mode
+                        self._save_config()
 
             scrubbed_goal = scrub_text(str(goal or "").strip())
             if scrubbed_goal and self._session_mgr.active_journal is not None:

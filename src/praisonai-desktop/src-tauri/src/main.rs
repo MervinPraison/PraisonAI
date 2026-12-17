@@ -1454,6 +1454,15 @@ fn release_all_modifiers_native() -> Result<(), DriverError> {
     }
 }
 
+/// Result of pixel-masking secure accessibility rects on a captured frame before JPEG encoding.
+#[derive(Debug, Clone, Default)]
+struct SecureMaskResult {
+    masked: bool,
+    count: usize,
+    truncated: bool,
+    masked_rects: Vec<serde_json::Value>,
+}
+
 /// Abstract bridge backend used by [`dispatch_bridge_rpc`] so all RPC routing logic is
 /// directly unit-testable without requiring a live GUI session or real display server.
 trait BridgeRpcBackend {
@@ -1463,8 +1472,8 @@ trait BridgeRpcBackend {
         &self,
         _frame: &mut CapturedFrame,
         _displays: &[DisplayInfo],
-    ) -> (bool, usize) {
-        (false, 0)
+    ) -> SecureMaskResult {
+        SecureMaskResult::default()
     }
     fn dispatch_input(
         &self,
@@ -1688,8 +1697,7 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             };
             let displays = backend.list_displays().unwrap_or_default();
             // Redact password/secure fields in the raw RGBA/BGRA buffer BEFORE downscale/JPEG.
-            let (secure_rects_masked, secure_rects_count) =
-                backend.mask_capture_secure_rects(&mut frame, &displays);
+            let mask_res = backend.mask_capture_secure_rects(&mut frame, &displays);
             let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1739,8 +1747,10 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     "generation_id": generation_id,
                     "capture_ntp_ms": frame.timestamp_ms,
                     "display_id": frame.display_id,
-                    "secure_rects_masked": secure_rects_masked,
-                    "secure_rects_count": secure_rects_count,
+                    "secure_rects_masked": mask_res.masked,
+                    "secure_rects_count": mask_res.count,
+                    "secure_rects_truncated": mask_res.truncated,
+                    "masked_secure_rects": mask_res.masked_rects,
                 }),
             )
         }
@@ -2213,14 +2223,14 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         &self,
         frame: &mut CapturedFrame,
         displays: &[DisplayInfo],
-    ) -> (bool, usize) {
+    ) -> SecureMaskResult {
         #[cfg(target_os = "macos")]
         {
             use praisonai_computer_core::macos::permissions::check_accessibility_permission;
             use praisonai_computer_core::macos::security::{mask_frame_secure_rects, SecureRect};
 
             if check_accessibility_permission() != PermissionState::Granted {
-                return (false, 0);
+                return SecureMaskResult::default();
             }
             let (origin_x, origin_y, disp_w, disp_h) = displays
                 .iter()
@@ -2251,26 +2261,45 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
             );
             let truncated = snap.truncated;
             if snap.secure_rects.is_empty() {
-                return finalize_secure_rect_mask_status(truncated, 0);
+                let (masked, count) = finalize_secure_rect_mask_status(truncated, 0);
+                return SecureMaskResult {
+                    masked,
+                    count,
+                    truncated,
+                    masked_rects: Vec::new(),
+                };
             }
-            let pixel_rects: Vec<SecureRect> = snap
-                .secure_rects
-                .into_iter()
-                .filter_map(|nr| {
-                    let (px, py, pw, ph) = nr.to_pixel_bounds(frame.width, frame.height);
-                    (pw > 0 && ph > 0).then_some(SecureRect::new(px, py, pw, ph))
-                })
-                .collect();
+            let mut pixel_rects: Vec<SecureRect> = Vec::with_capacity(snap.secure_rects.len());
+            let mut masked_rects: Vec<serde_json::Value> =
+                Vec::with_capacity(snap.secure_rects.len());
+            for nr in snap.secure_rects {
+                let (px, py, pw, ph) = nr.to_pixel_bounds(frame.width, frame.height);
+                if pw > 0 && ph > 0 {
+                    pixel_rects.push(SecureRect::new(px, py, pw, ph));
+                    masked_rects.push(serde_json::json!({
+                        "x": nr.x,
+                        "y": nr.y,
+                        "width": nr.width,
+                        "height": nr.height,
+                    }));
+                }
+            }
             let masked_count = pixel_rects.len();
             if masked_count > 0 {
                 mask_frame_secure_rects(frame, &pixel_rects);
             }
-            finalize_secure_rect_mask_status(truncated, masked_count)
+            let (masked, count) = finalize_secure_rect_mask_status(truncated, masked_count);
+            SecureMaskResult {
+                masked,
+                count,
+                truncated,
+                masked_rects,
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (frame, displays);
-            (false, 0)
+            SecureMaskResult::default()
         }
     }
 
@@ -5130,7 +5159,7 @@ mod hotkey_tests {
         audio_start_aec: Mutex<Vec<Option<bool>>>,
         a11y_calls: Mutex<Vec<A11yCallRecord>>,
         a11y_snap: Mutex<Option<A11ySnapshot>>,
-        secure_mask_result: Mutex<(bool, usize)>,
+        secure_mask_result: Mutex<SecureMaskResult>,
     }
 
     impl MockBridgeBackend {
@@ -5170,7 +5199,12 @@ mod hotkey_tests {
                 audio_start_aec: Mutex::new(Vec::new()),
                 a11y_calls: Mutex::new(Vec::new()),
                 a11y_snap: Mutex::new(None),
-                secure_mask_result: Mutex::new((true, 0)),
+                secure_mask_result: Mutex::new(SecureMaskResult {
+                    masked: true,
+                    count: 0,
+                    truncated: false,
+                    masked_rects: Vec::new(),
+                }),
             }
         }
 
@@ -5204,8 +5238,8 @@ mod hotkey_tests {
             &self,
             _frame: &mut CapturedFrame,
             _displays: &[DisplayInfo],
-        ) -> (bool, usize) {
-            *self.secure_mask_result.lock().unwrap()
+        ) -> SecureMaskResult {
+            self.secure_mask_result.lock().unwrap().clone()
         }
 
         fn dispatch_input(
@@ -5323,7 +5357,15 @@ mod hotkey_tests {
 
         // 2. capture_frame encodes JPEG + base64, includes secure_rects_masked metadata,
         //    and fails cleanly on error.
-        *backend.secure_mask_result.lock().unwrap() = (true, 2);
+        *backend.secure_mask_result.lock().unwrap() = SecureMaskResult {
+            masked: true,
+            count: 2,
+            truncated: false,
+            masked_rects: vec![
+                serde_json::json!({"x": 100.0, "y": 200.0, "width": 300.0, "height": 40.0}),
+                serde_json::json!({"x": 100.0, "y": 300.0, "width": 300.0, "height": 40.0}),
+            ],
+        };
         let cap_resp = dispatch_bridge_rpc(
             &backend,
             JsonRpcRequest::new(
@@ -5341,12 +5383,19 @@ mod hotkey_tests {
         assert_eq!(cap_val["geometry"]["width_pt"], 1512.0);
         assert_eq!(cap_val["secure_rects_masked"], true);
         assert_eq!(cap_val["secure_rects_count"], 2);
+        assert_eq!(cap_val["secure_rects_truncated"], false);
+        assert_eq!(cap_val["masked_secure_rects"].as_array().unwrap().len(), 2);
         assert!(
             cap_val["image_b64"].as_str().unwrap().starts_with("/9j/"),
             "JPEG base64 should start with /9j/"
         );
 
-        *backend.secure_mask_result.lock().unwrap() = (false, 0);
+        *backend.secure_mask_result.lock().unwrap() = SecureMaskResult {
+            masked: false,
+            count: 0,
+            truncated: true,
+            masked_rects: Vec::new(),
+        };
         let unmasked_val = dispatch_bridge_rpc(
             &backend,
             JsonRpcRequest::new(
@@ -5359,6 +5408,7 @@ mod hotkey_tests {
         .unwrap();
         assert_eq!(unmasked_val["secure_rects_masked"], false);
         assert_eq!(unmasked_val["secure_rects_count"], 0);
+        assert_eq!(unmasked_val["secure_rects_truncated"], true);
 
         *backend.frame.lock().unwrap() = Some(Err(CaptureError::PermissionDenied));
         let cap_err = dispatch_bridge_rpc(

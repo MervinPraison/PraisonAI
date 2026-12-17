@@ -3868,6 +3868,164 @@ class ComputerRoutesTests(unittest.TestCase):
 
             self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 
+    def test_leaving_dry_run_rebuilds_live_host_driver(self):
+        """Starting in dry-run (mock driver) then switching to drive must rebuild real host driver."""
+        from praisonaiagents.computer.protocols import (
+            A11yTree,
+            ActionResult,
+            ComputerAction,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormPoint,
+        )
+
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "dry-to-live.sock")
+        geom = DisplayGeometry(
+            display_id="d0",
+            x=0.0,
+            y=0.0,
+            width_pt=1000.0,
+            height_pt=1000.0,
+            width_px=20,
+            height_px=20,
+            scale_factor=1.0,
+            is_primary=True,
+        )
+        raw_frame = FrameEnvelope(
+            image_bytes=bytes([90, 90, 90]) * (20 * 20),
+            mime_type="image/x-raw-rgb",
+            width=20,
+            height=20,
+            generation_id=1,
+            capture_ntp_ms=1000,
+            geometry=geom,
+            display_id="d0",
+        )
+
+        class _RealHostDriver:
+            def __init__(self):
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+                self.captures = 0
+                self.actions = []
+
+            def call_rpc(self, method, params=None):
+                return {"ok": True}
+
+            def register_notification_handler(self, method, fn):
+                pass
+
+            def list_displays(self):
+                return [geom]
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                self.captures += 1
+                return raw_frame
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return A11yTree(nodes=(), app_name="Notes", bundle_id="com.apple.Notes", pid=101)
+
+            def execute_action(self, action):
+                self.actions.append(action.verb)
+                return ActionResult(success=True, message="clicked")
+
+            def release_all_modifiers(self):
+                pass
+
+            def frontmost_app(self):
+                return (101, "Notes")
+
+            def window_at(self, point, display_id=None):
+                return (101, "Notes")
+
+            def is_secure_input_active(self):
+                return False
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        real_host = _RealHostDriver()
+        step_n = [0]
+
+        def _planner(goal, frame, a11y, **_kw):
+            step_n[0] += 1
+            if step_n[0] == 1:
+                return ComputerAction(
+                    verb="click",
+                    point=NormPoint(500.0, 500.0),
+                    generation_id=1,
+                    metadata={"label": "Click real host"},
+                )
+            return ComputerAction(verb="stop", metadata={"done": True, "final_answer": "Done."})
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=real_host),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            # 1) Start session in dry-run (constructs MockComputerDriver, NOT _RealHostDriver)
+            st_s, body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "dry-run", "execution_target": "host"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            self.assertEqual(body_s.get("mode"), "dry-run")
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            self.assertIsNot(mgr._session_mgr.active_tools.driver, real_host)
+            self.assertTrue(mgr._session_mgr.needs_live_driver_rebuild())
+
+            # 2) Run a task requesting mode="drive" -> must rebuild onto real_host, NOT stay on mock
+            st_t, raw_t, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "click center", "mode": "drive", "max_steps": 4},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_t, 200)
+            evts = self._parse_sse(raw_t)
+            act_evts = [p for k, p in evts if k == "action"]
+            self.assertEqual(len(act_evts), 1)
+            self.assertEqual(act_evts[0]["status"], "ok")
+            self.assertIs(mgr._session_mgr.active_tools.driver, real_host)
+            self.assertFalse(mgr._session_mgr.needs_live_driver_rebuild())
+            self.assertGreaterEqual(real_host.captures, 1)
+            self.assertIn("click", real_host.actions)
+
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+            # 3) Starting in dry-run then switching via POST /computer/session {"mode": "drive"} ALSO rebuilds!
+            st_s2, body_s2, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "dry-run", "execution_target": "host"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s2, 200)
+            self.assertEqual(body_s2.get("mode"), "dry-run")
+            self.assertIsNot(mgr._session_mgr.active_tools.driver, real_host)
+            self.assertTrue(mgr._session_mgr.needs_live_driver_rebuild())
+
+            st_u2, body_u2, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"mode": "drive"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_u2, 200)
+            self.assertEqual(body_u2.get("mode"), "drive")
+            self.assertIs(mgr._session_mgr.active_tools.driver, real_host)
+            self.assertFalse(mgr._session_mgr.needs_live_driver_rebuild())
+
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
 
 if __name__ == "__main__":
     unittest.main()

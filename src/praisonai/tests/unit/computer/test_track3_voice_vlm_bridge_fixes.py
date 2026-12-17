@@ -1619,3 +1619,140 @@ def test_recheck_confirmation_drift_fails_closed_without_pillow_for_same_size_jp
             png_before_bytes, png_after_same_size, "Safari", "Safari"
         ) == (False, "frame_content_changed")
 
+
+def test_partial_secure_scan_and_uncovered_rects_fail_closed() -> None:
+    """Partial/truncated native scans or discovered secure rects exceeding/outside masked set must fail closed."""
+    from praisonai.computer.drivers import MockComputerDriver
+    from praisonai.computer.tools import ComputerTools
+    from praisonaiagents.computer.protocols import (
+        A11yNode,
+        A11yTree,
+        DisplayGeometry,
+        FrameEnvelope,
+        NormRect,
+    )
+
+    geom = DisplayGeometry(
+        display_id="disp-0",
+        x=0.0,
+        y=0.0,
+        width_pt=100.0,
+        height_pt=100.0,
+        width_px=100,
+        height_px=100,
+        scale_factor=1.0,
+        is_primary=True,
+    )
+
+    def _jpeg(meta: Dict[str, Any]) -> FrameEnvelope:
+        env = FrameEnvelope(
+            image_bytes=b"\xff\xd8\xff\xe0jpeg-bytes",
+            mime_type="image/jpeg",
+            width=100,
+            height=100,
+            generation_id=1,
+            capture_ntp_ms=1000,
+            geometry=geom,
+            display_id="disp-0",
+        )
+        env.metadata = meta  # type: ignore[attr-defined]
+        return env
+
+    rect_a = NormRect(x=100.0, y=100.0, width=200.0, height=40.0)
+    rect_b = NormRect(x=100.0, y=500.0, width=200.0, height=40.0)
+
+    two_secure_tree = A11yTree(
+        nodes=(
+            A11yNode(ref_id="pw1", role="AXSecureTextField", name="Password", bounds=rect_a, secure=True),
+            A11yNode(ref_id="pw2", role="AXSecureTextField", name="PIN", bounds=rect_b, secure=True),
+        ),
+        app_name="Safari",
+        bundle_id="com.apple.Safari",
+        pid=1001,
+    )
+    one_secure_tree = A11yTree(
+        nodes=(
+            A11yNode(ref_id="pw1", role="AXSecureTextField", name="Password", bounds=rect_a, secure=True),
+        ),
+        app_name="Safari",
+        bundle_id="com.apple.Safari",
+        pid=1001,
+    )
+    empty_truncated_tree = A11yTree(
+        nodes=(),
+        app_name="Safari",
+        bundle_id="com.apple.Safari",
+        pid=1001,
+        truncated=True,
+    )
+
+    # 1. Native scan masked 1 secure field, but Python's tree discovered 2 -> MUST fail closed
+    drv1 = MockComputerDriver(frontmost=(1001, "Safari"))
+    drv1.set_a11y_tree(two_secure_tree)
+    drv1.capture_frame = lambda display_id=None, app_scope=None: _jpeg(  # type: ignore[method-assign]
+        {
+            "secure_rects_masked": True,
+            "secure_rects_count": 1,
+            "secure_rects_truncated": False,
+            "masked_secure_rects": [{"x": 100.0, "y": 100.0, "width": 200.0, "height": 40.0}],
+        }
+    )
+    res1 = ComputerTools(mode="guide", driver=drv1).observe_screen_visual(include_a11y=True)
+    assert res1.output["paused"] is True
+    assert res1.output["reason"] == "unmaskable_secure_frame"
+
+    # 2. Native scan masked 1 rect at rect_b, but Python discovered rect_a -> MUST fail closed
+    drv2 = MockComputerDriver(frontmost=(1001, "Safari"))
+    drv2.set_a11y_tree(one_secure_tree)
+    drv2.capture_frame = lambda display_id=None, app_scope=None: _jpeg(  # type: ignore[method-assign]
+        {
+            "secure_rects_masked": True,
+            "secure_rects_count": 1,
+            "secure_rects_truncated": False,
+            "masked_secure_rects": [{"x": 100.0, "y": 500.0, "width": 200.0, "height": 40.0}],
+        }
+    )
+    res2 = ComputerTools(mode="guide", driver=drv2).observe_screen_visual(include_a11y=True)
+    assert res2.output["paused"] is True
+    assert res2.output["reason"] == "unmaskable_secure_frame"
+
+    # 3. Native scan truncated=True even when tree has 0 secure rects -> MUST fail closed
+    drv3 = MockComputerDriver(frontmost=(1001, "Safari"))
+    drv3.set_a11y_tree(A11yTree(nodes=(), app_name="Safari", bundle_id="com.apple.Safari", pid=1001))
+    drv3.capture_frame = lambda display_id=None, app_scope=None: _jpeg(  # type: ignore[method-assign]
+        {
+            "secure_rects_masked": False,
+            "secure_rects_count": 0,
+            "secure_rects_truncated": True,
+        }
+    )
+    res3 = ComputerTools(mode="guide", driver=drv3).observe_screen_visual(include_a11y=True)
+    assert res3.output["paused"] is True
+    assert res3.output["reason"] == "unmaskable_secure_frame"
+
+    # 4. Python tree truncated=True without complete native pre-masking -> MUST fail closed
+    drv4 = MockComputerDriver(frontmost=(1001, "Safari"))
+    drv4.set_a11y_tree(empty_truncated_tree)
+    drv4.capture_frame = lambda display_id=None, app_scope=None: _jpeg(  # type: ignore[method-assign]
+        {"secure_rects_masked": False, "secure_rects_count": 0}
+    )
+    res4 = ComputerTools(mode="guide", driver=drv4).observe_screen_visual(include_a11y=True)
+    assert res4.output["paused"] is True
+    assert res4.output["reason"] == "unmaskable_secure_frame"
+
+    # 5. Native complete scan covering every discovered rect -> allowed
+    drv5 = MockComputerDriver(frontmost=(1001, "Safari"))
+    drv5.set_a11y_tree(one_secure_tree)
+    drv5.capture_frame = lambda display_id=None, app_scope=None: _jpeg(  # type: ignore[method-assign]
+        {
+            "secure_rects_masked": True,
+            "secure_rects_count": 1,
+            "secure_rects_truncated": False,
+            "masked_secure_rects": [{"x": 100.0, "y": 100.0, "width": 200.0, "height": 40.0}],
+        }
+    )
+    res5 = ComputerTools(mode="guide", driver=drv5).observe_screen_visual(include_a11y=True)
+    assert res5.output["paused"] is False
+    assert res5.output["secure_rects_masked"] == 1
+
+

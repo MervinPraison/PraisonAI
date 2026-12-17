@@ -1785,15 +1785,21 @@ class DesktopBridgeDriver(BaseComputerDriver):
             display_id=str(res.get("display_id", geom.display_id)),
         )
         secure_rects_masked = bool(res.get("secure_rects_masked", False))
+        secure_rects_truncated = bool(res.get("secure_rects_truncated", False))
         raw_secure_count = res.get("secure_rects_count", 0)
         try:
             secure_rects_count = max(0, int(raw_secure_count or 0))
         except (TypeError, ValueError):
             secure_rects_count = 0
-        frame.metadata = {  # type: ignore[attr-defined]
-            "secure_rects_masked": secure_rects_masked,
+        meta: Dict[str, Any] = {
+            "secure_rects_masked": secure_rects_masked and not secure_rects_truncated,
             "secure_rects_count": secure_rects_count,
+            "secure_rects_truncated": secure_rects_truncated,
         }
+        raw_masked_rects = res.get("masked_secure_rects")
+        if isinstance(raw_masked_rects, list):
+            meta["masked_secure_rects"] = list(raw_masked_rects)
+        frame.metadata = meta  # type: ignore[attr-defined]
         return frame
 
     def snapshot_a11y(
