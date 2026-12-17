@@ -548,7 +548,12 @@ class FileMemory:
             if len(self._short_term) > limit:
                 # Before removing, check if should promote to long-term
                 if self.config["auto_promote"]:
-                    self._auto_promote_to_long_term()
+                    try:
+                        self._auto_promote_to_long_term()
+                    except OSError:
+                        # Keep the source on disk so a later write can retry promotion.
+                        self._save_short_term()
+                        raise
                 
                 # Remove oldest items
                 self._short_term = self._short_term[-limit:] if limit else []
@@ -578,6 +583,7 @@ class FileMemory:
             MemoryItem.from_dict(i)
             for i in self._read_json(self.long_term_file, [])
         ]
+        previous_items = self._long_term[:]
         threshold = self.config["importance_threshold"]
         promoted = []
         
@@ -598,7 +604,14 @@ class FileMemory:
                     key=lambda item: (item.importance, item.created_at), reverse=True
                 )
                 self._long_term = self._long_term[:limit]
-            self._save_long_term()
+            try:
+                saved = self._save_long_term()
+            except OSError:
+                self._long_term = previous_items
+                raise
+            if saved is False:
+                self._long_term = previous_items
+                raise OSError("Failed to persist auto-promoted long-term memory")
             self._log(f"Auto-promoted {len(promoted)} items to long-term memory")
     
     # -------------------------------------------------------------------------

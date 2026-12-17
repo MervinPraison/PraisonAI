@@ -44,3 +44,35 @@ def test_zero_capacity_discards_atomic_batch(tmp_path):
     )
     assert memory.get_short_term() == []
     assert FileMemory(user_id="zero-batch", base_path=str(tmp_path)).get_short_term() == []
+
+
+
+def test_failed_promotion_preserves_source_for_retry(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    memory = FileMemory(
+        user_id="promotion-retry",
+        base_path=str(tmp_path),
+        config={"short_term_limit": 0, "auto_promote": True},
+    )
+    from praisonaiagents.memory import file_memory
+
+    replace = file_memory.os.replace
+
+    def fail_long_term_replace(source, destination):
+        if Path(destination) == memory.long_term_file:
+            raise OSError("injected long-term write failure")
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_memory.os, "replace", fail_long_term_replace)
+        with pytest.raises(OSError, match="auto-promoted long-term memory"):
+            memory.add_short_term("important", importance=1.0)
+        assert memory.get_long_term() == []
+
+    reopened = FileMemory(user_id="promotion-retry", base_path=str(tmp_path))
+    assert [item.content for item in reopened.get_short_term()] == ["important"]
+    assert reopened.get_long_term() == []
+    reopened.add_short_term("ordinary", importance=0.1)
+    assert reopened.get_short_term() == []
+    assert [item.content for item in reopened.get_long_term()] == ["important"]
