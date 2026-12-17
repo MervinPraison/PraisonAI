@@ -91,6 +91,29 @@ def test_compressor_tail_does_not_start_on_orphaned_tool_result():
     _assert_tool_results_follow_their_call(result.messages)
 
 
+def test_compressor_keeps_results_of_a_call_in_the_protected_head():
+    """Results of a call kept by the protected head must stay in the output."""
+    compressor = ContextCompressor(llm=None, enable_session_tracking=False)
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "Find the config file."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "search_files", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "config.yaml"},
+        {"role": "assistant", "content": "Found config.yaml."},
+    ]
+    result = asyncio.run(compressor.compress(messages, protect_last_n_tokens=20_000))
+    assert result.messages == messages
+    _assert_tool_results_follow_their_call(result.messages)
+
+
 def test_llm_context_compressor_optimizer():
     """Test the LLMContextCompressorOptimizer class."""
     

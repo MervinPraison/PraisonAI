@@ -276,8 +276,19 @@ class ContextCompressor:
         # Never start the preserved tail on a tool result whose assistant
         # ``tool_calls`` message fell outside the budget: strict providers
         # reject an orphaned tool message (Issue #3089). The dropped results
-        # are compressed with their call instead.
-        while tail and tail[0].get("role") == "tool":
+        # are compressed with their call instead. Results of a call that the
+        # protected head keeps stay with it.
+        head_call_ids = {
+            call.get("id")
+            for msg in self._protect_head(messages)
+            for call in (msg.get("tool_calls") or [])
+            if isinstance(call, dict) and call.get("id")
+        }
+        while (
+            tail
+            and tail[0].get("role") == "tool"
+            and tail[0].get("tool_call_id") not in head_call_ids
+        ):
             tail.pop(0)
 
         return tail
