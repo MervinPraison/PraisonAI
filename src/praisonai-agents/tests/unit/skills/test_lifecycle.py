@@ -3,6 +3,8 @@
 from pathlib import Path
 import tempfile
 
+import pytest
+
 
 def _make_manager(tmpdir, name="my-skill", body="Original body."):
     from praisonaiagents.skills.manager import SkillManager
@@ -251,10 +253,16 @@ class TestBomPrefixedSkill:
     """A SKILL.md saved as UTF-8 with a byte order mark keeps its frontmatter
     through the manager's write paths."""
 
-    def _make_bom_manager(self, tmpdir):
+    @pytest.fixture
+    def bom_skill(self, tmp_path, monkeypatch):
+        from praisonaiagents import paths
         from praisonaiagents.skills.manager import SkillManager
 
-        skill_dir = Path(tmpdir) / "bom-skill"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+        paths._clear_cache()
+
+        skill_dir = tmp_path / "bom-skill"
         skill_dir.mkdir()
         (skill_dir / "SKILL.md").write_text(
             "---\nname: bom-skill\ndescription: Saved with a BOM\n---\n\nOriginal body.\n",
@@ -262,24 +270,23 @@ class TestBomPrefixedSkill:
         )
         manager = SkillManager()
         manager.add_skill(str(skill_dir))
-        return manager, skill_dir / "SKILL.md"
+        yield manager, skill_dir / "SKILL.md"
+        paths._clear_cache()
 
-    def test_edit_keeps_frontmatter(self):
+    def test_edit_keeps_frontmatter(self, bom_skill):
         from praisonaiagents.skills.parser import read_properties
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            manager, skill_md = self._make_bom_manager(tmpdir)
-            res = manager.edit_skill("bom-skill", "Replacement body.", propose=False)
-            assert res["success"] is True
+        manager, skill_md = bom_skill
+        res = manager.edit_skill("bom-skill", "Replacement body.", propose=False)
+        assert res["success"] is True
 
-            props = read_properties(skill_md.parent)
-            assert props.name == "bom-skill"
-            assert props.description == "Saved with a BOM"
-            assert "Replacement body." in manager.get_instructions("bom-skill")
+        props = read_properties(skill_md.parent)
+        assert props.name == "bom-skill"
+        assert props.description == "Saved with a BOM"
+        assert "Replacement body." in manager.get_instructions("bom-skill")
 
-    def test_use_count_persists_to_frontmatter(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            manager, skill_md = self._make_bom_manager(tmpdir)
-            manager.get_instructions("bom-skill")
-            content = skill_md.read_text(encoding="utf-8-sig")
-            assert "use-count: 1" in content
+    def test_use_count_persists_to_frontmatter(self, bom_skill):
+        manager, skill_md = bom_skill
+        manager.get_instructions("bom-skill")
+        content = skill_md.read_text(encoding="utf-8-sig")
+        assert "use-count: 1" in content
