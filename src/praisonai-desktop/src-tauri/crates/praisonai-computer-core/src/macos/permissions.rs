@@ -7,7 +7,31 @@
 //! - Revoking or expiring Screen Recording while running leaves preflight `true`
 //!   until relaunch (`RevokedButCached`), while a cache-bypassing probe fails.
 
+use serde::{Deserialize, Serialize};
+
 use crate::driver::PermissionState;
+
+/// Cross-platform microphone TCC permission state (`AVCaptureDevice` on macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicrophonePermissionState {
+    Granted,
+    Denied,
+    NotDetermined,
+    Restricted,
+    Unavailable,
+}
+
+/// Map macOS `AVAuthorizationStatus` raw integer values (`0..=3`) into [`MicrophonePermissionState`].
+pub const fn classify_av_authorization_status(raw: isize) -> MicrophonePermissionState {
+    match raw {
+        0 => MicrophonePermissionState::NotDetermined,
+        1 => MicrophonePermissionState::Restricted,
+        2 => MicrophonePermissionState::Denied,
+        3 => MicrophonePermissionState::Granted,
+        _ => MicrophonePermissionState::Unavailable,
+    }
+}
 
 /// Minimum macOS major version supporting Core Audio Process Tap (`CATapDescription`).
 pub const PROCESS_TAP_MIN_MAJOR: u32 = 14;
@@ -88,6 +112,123 @@ pub fn check_accessibility_permission() -> PermissionState {
 #[cfg(not(target_os = "macos"))]
 pub fn check_accessibility_permission() -> PermissionState {
     PermissionState::Unknown
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_avfoundation_loaded() -> bool {
+    use std::sync::OnceLock;
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    *LOADED.get_or_init(|| {
+        let path = c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation";
+        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
+        !handle.is_null()
+    })
+}
+
+/// Inspect macOS Microphone TCC permission via `[AVCaptureDevice authorizationStatusForMediaType:@"soun"]`.
+#[cfg(target_os = "macos")]
+pub fn check_microphone_permission() -> MicrophonePermissionState {
+    if !ensure_avfoundation_loaded() {
+        return MicrophonePermissionState::Unavailable;
+    }
+    let Some(cls) = objc2::runtime::AnyClass::get(c"AVCaptureDevice") else {
+        return MicrophonePermissionState::Unavailable;
+    };
+    let media_type = objc2_foundation::NSString::from_str("soun");
+    let raw_status: isize =
+        unsafe { objc2::msg_send![cls, authorizationStatusForMediaType: &*media_type] };
+    classify_av_authorization_status(raw_status)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn check_microphone_permission() -> MicrophonePermissionState {
+    MicrophonePermissionState::Unavailable
+}
+
+/// Request macOS Microphone TCC permission via `[AVCaptureDevice requestAccessForMediaType:@"soun" completionHandler:]`.
+///
+/// If authorization is already determined (`Granted`, `Denied`, `Restricted`, or `Unavailable`),
+/// returns the current state immediately without prompting or blocking. If `NotDetermined`,
+/// triggers the asynchronous macOS permission prompt cleanly without blocking indefinitely.
+#[cfg(target_os = "macos")]
+pub fn request_microphone_permission() -> MicrophonePermissionState {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    let current = check_microphone_permission();
+    if current != MicrophonePermissionState::NotDetermined {
+        return current;
+    }
+
+    let Some(cls) = objc2::runtime::AnyClass::get(c"AVCaptureDevice") else {
+        return MicrophonePermissionState::Unavailable;
+    };
+
+    #[repr(C)]
+    struct BlockDescriptor {
+        reserved: libc::c_ulong,
+        size: libc::c_ulong,
+    }
+
+    #[repr(C)]
+    struct GlobalBlock {
+        isa: *const c_void,
+        flags: libc::c_int,
+        reserved: libc::c_int,
+        invoke: unsafe extern "C" fn(*mut GlobalBlock, objc2::runtime::Bool),
+        descriptor: *const BlockDescriptor,
+    }
+
+    // Safety: GlobalBlock is immutable once initialized and lives for `'static`.
+    struct SyncBlockPtr(*const GlobalBlock);
+    unsafe impl Send for SyncBlockPtr {}
+    unsafe impl Sync for SyncBlockPtr {}
+
+    unsafe extern "C" fn mic_request_noop_invoke(
+        _block: *mut GlobalBlock,
+        _granted: objc2::runtime::Bool,
+    ) {
+    }
+
+    static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<GlobalBlock>() as libc::c_ulong,
+    };
+
+    static COMPLETION_BLOCK: OnceLock<Option<SyncBlockPtr>> = OnceLock::new();
+    let block_ptr = COMPLETION_BLOCK.get_or_init(|| {
+        let isa = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_NSConcreteGlobalBlock".as_ptr()) };
+        if isa.is_null() {
+            return None;
+        }
+        // BLOCK_IS_GLOBAL = (1 << 28)
+        let block = Box::new(GlobalBlock {
+            isa,
+            flags: 1 << 28,
+            reserved: 0,
+            invoke: mic_request_noop_invoke,
+            descriptor: std::ptr::addr_of!(DESCRIPTOR),
+        });
+        Some(SyncBlockPtr(Box::into_raw(block) as *const GlobalBlock))
+    });
+
+    if let Some(SyncBlockPtr(ptr)) = block_ptr {
+        let media_type = objc2_foundation::NSString::from_str("soun");
+        unsafe {
+            let _: () = objc2::msg_send![
+                cls,
+                requestAccessForMediaType: &*media_type,
+                completionHandler: *ptr as *const c_void
+            ];
+        }
+    }
+
+    check_microphone_permission()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_microphone_permission() -> MicrophonePermissionState {
+    MicrophonePermissionState::Unavailable
 }
 
 /// Cache-bypassing live probe for macOS Screen Recording access.
@@ -204,5 +345,36 @@ mod tests {
         assert_eq!(parse_macos_product_version("15.0"), Some((15, 0)));
         assert_eq!(parse_macos_product_version("26"), Some((26, 0)));
         assert_eq!(parse_macos_product_version("invalid"), None);
+    }
+
+    #[test]
+    fn classifies_av_authorization_status_and_probes_mic_permission_safely() {
+        assert_eq!(
+            classify_av_authorization_status(0),
+            MicrophonePermissionState::NotDetermined
+        );
+        assert_eq!(
+            classify_av_authorization_status(1),
+            MicrophonePermissionState::Restricted
+        );
+        assert_eq!(
+            classify_av_authorization_status(2),
+            MicrophonePermissionState::Denied
+        );
+        assert_eq!(
+            classify_av_authorization_status(3),
+            MicrophonePermissionState::Granted
+        );
+        assert_eq!(
+            classify_av_authorization_status(99),
+            MicrophonePermissionState::Unavailable
+        );
+
+        let state = check_microphone_permission();
+        let serialized = serde_json::to_string(&state).expect("serialize MicrophonePermissionState");
+        assert!(matches!(
+            serialized.as_str(),
+            "\"granted\"" | "\"denied\"" | "\"not_determined\"" | "\"restricted\"" | "\"unavailable\""
+        ));
     }
 }

@@ -260,6 +260,8 @@ class DesktopBridgeOverlay:
         if not annotations:
             return
         target_display = display_id if display_id is not None else self.display_id
+        if not self._is_open:
+            self.open(display_id=target_display)
         serialized: List[Dict[str, Any]] = [
             serialize_annotation(ann) for ann in annotations
         ]
@@ -283,6 +285,8 @@ class DesktopBridgeOverlay:
         """Position and render the overlay cursor indicator via ``overlay_cursor`` RPC."""
         pt = point.clamped()
         target_display = display_id if display_id is not None else self.display_id
+        if not self._is_open and visible:
+            self.open(display_id=target_display)
         self.driver.call_rpc(
             "overlay_cursor",
             {
@@ -405,6 +409,18 @@ class DesktopBridgeOverlay:
             session_sigil=self.session_sigil,
             display_geometry=display_geometry,
         )
+        # Keyboard actions (type/press/hotkey) have no pointer anchor; center
+        # the ConfirmPill (NORM1000 500,500 == 0.5,0.5) instead of pinning to (12, 12).
+        if payload.get("anchor_norm") is None:
+            center_norm = NormPoint(500.0, 500.0)
+            payload["anchor_norm"] = {"x": center_norm.x, "y": center_norm.y}
+            if display_geometry is not None:
+                cx, cy = center_norm.to_display_points(display_geometry)
+                payload["x"] = cx
+                payload["y"] = cy
+            elif payload.get("x") == 0.0 and payload.get("y") == 0.0:
+                payload["x"] = 0.5
+                payload["y"] = 0.5
         confirm_timeout = float(payload["timeout_s"])
         rpc_timeout = _compute_confirm_rpc_timeout(confirm_timeout)
 

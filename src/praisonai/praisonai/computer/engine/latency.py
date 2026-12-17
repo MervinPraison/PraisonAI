@@ -836,11 +836,16 @@ class LatencyEngine:
 
             recheck_fn = getattr(safety_mod, "recheck_confirmation_drift", None)
             if callable(recheck_fn):
+                recheck_kwargs: Dict[str, Any] = {
+                    "before_app": pre_frontmost,
+                    "after_app": post_frontmost,
+                }
+                if action.point is not None:
+                    recheck_kwargs["anchor_norm"] = action.point
                 safe, reason = recheck_fn(
                     before_frame if post_frame is not None else None,
                     post_frame,
-                    before_app=pre_frontmost,
-                    after_app=post_frontmost,
+                    **recheck_kwargs,
                 )
                 if not safe:
                     return str(reason or "toctou_drift")
@@ -1055,6 +1060,10 @@ class LatencyEngine:
             risk_level = "medium"
 
         if decision in {"confirm", "require_confirmation"}:
+            # GUIDE and DRY_RUN never dispatch OS input; skip Stage-5 ConfirmPill
+            # prompts while keeping Stage-1/2 hard deny blocks above intact.
+            if self.mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
+                return None, frontmost_app, target_window_app
             pill_blocked = self._run_confirmation_pill(
                 action,
                 action_id=action_id,

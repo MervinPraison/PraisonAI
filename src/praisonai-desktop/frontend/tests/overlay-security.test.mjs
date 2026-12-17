@@ -976,6 +976,9 @@ test('HUD Pause/Resume awaits invoke, disables button while in flight, and keeps
     },
     core: {
       invoke: (cmd) => {
+        if (cmd === 'computer_hud_current_state') {
+          return Promise.resolve({});
+        }
         invokeCalls.push(cmd);
         return new Promise((res, rej) => {
           resolveInvoke = res;
@@ -1081,6 +1084,7 @@ test('HUD red Stop button invokes computer_emergency_stop first and only falls b
     },
     core: {
       invoke: async (cmd, args) => {
+        if (cmd === 'computer_hud_current_state') return {};
         invokedPrimary.push({ cmd, args });
         return { ok: true };
       },
@@ -1112,6 +1116,7 @@ test('HUD red Stop button invokes computer_emergency_stop first and only falls b
     },
     core: {
       invoke: async (cmd, args) => {
+        if (cmd === 'computer_hud_current_state') return {};
         invokedFallback.push({ cmd, args });
         if (cmd === 'computer_emergency_stop') {
           throw new Error('command unavailable');
@@ -1239,5 +1244,255 @@ test('overlay-canvas stale socket close does not reset newer socket auth and ove
   sock1.trigger('close');
   sock2.trigger('message', { data: JSON.stringify({ kind: 'point', x: 500, y: 500 }) });
   assert.equal(api.getAnnotations().length, 1, 'stale socket close must not de-authenticate active socket');
+  dom.window.close();
+});
+
+test('overlay-canvas renders labels on pulse/arrow, supports highlight alias, review/dry-run borders, and mount hydration', async () => {
+  const drawOps = [];
+  const borderStrokes = [];
+  const dom = new JSDOM(CANVAS_HTML, {
+    url: 'http://tauri.localhost/overlay-canvas.html?display_id=1&trust_state=review',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  Object.defineProperty(window, 'innerWidth', { value: 1200, configurable: true });
+  Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+  const mockCtx = {
+    strokeStyle: '',
+    fillStyle: '',
+    lineWidth: 0,
+    globalAlpha: 1,
+    setTransform() {},
+    clearRect() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    arcTo() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    strokeRect(x, y, w, h) {
+      borderStrokes.push({ strokeStyle: mockCtx.strokeStyle, lineWidth: mockCtx.lineWidth, x, y, w, h });
+    },
+    measureText(t) { return { width: String(t).length * 8 }; },
+    fillText(text, x, y) { drawOps.push({ op: 'fillText', text, x, y }); },
+  };
+  window.HTMLCanvasElement.prototype.getContext = () => mockCtx;
+  window.requestAnimationFrame = () => 1;
+  window.eval(CANVAS_JS);
+
+  const api = window.__PRAISONAI_OVERLAY_CANVAS__;
+  // Query param ?trust_state=review hydrates border immediately on mount
+  assert.equal(api.getTrustState(), 'review');
+  api.renderFrame(100);
+  assert.equal(borderStrokes.length, 1);
+  assert.equal(borderStrokes[0].strokeStyle, '#6366f1');
+
+  // dry-run border renders slate color
+  borderStrokes.length = 0;
+  api.setTrustState('dry-run');
+  api.renderFrame(120);
+  assert.equal(borderStrokes.length, 1);
+  assert.equal(borderStrokes[0].strokeStyle, '#64748b');
+
+  // pulse & arrow preserve label and draw via drawLabelPill -> fillText
+  api.applyAnnotation({ kind: 'pulse', point: { x: 400, y: 300 }, label: 'Click Submit here' });
+  api.applyAnnotation({ kind: 'arrow', point: { x: 100, y: 100 }, end_point: { x: 350, y: 250 }, label: 'Drag to folder' });
+  // highlight alias maps rect -> box and point -> pulse
+  api.applyAnnotation({ kind: 'highlight', rect: { x: 50, y: 50, width: 200, height: 100 }, label: 'Box Highlight' });
+  api.applyAnnotation({ kind: 'highlight', point: { x: 600, y: 400 }, label: 'Point Highlight' });
+
+  const anns = JSON.parse(JSON.stringify(api.getAnnotations()));
+  assert.deepEqual(anns.map((a) => a.type), ['pulse', 'arrow', 'box', 'pulse']);
+  assert.deepEqual(
+    anns.map((a) => a.label),
+    ['Click Submit here', 'Drag to folder', 'Box Highlight', 'Point Highlight'],
+  );
+
+  api.renderFrame(window.performance.now());
+  const renderedTexts = drawOps.filter((d) => d.op === 'fillText').map((d) => d.text);
+  for (const expectedLabel of ['Click Submit here', 'Drag to folder', 'Box Highlight', 'Point Highlight']) {
+    assert.ok(renderedTexts.includes(expectedLabel), `expected label "${expectedLabel}" to render via drawLabelPill`);
+  }
+  dom.window.close();
+
+  // Also test cold-mount hydration via invoke('computer_canvas_current_state')
+  const domInvoke = new JSDOM(CANVAS_HTML, {
+    url: 'http://tauri.localhost/overlay-canvas.html',
+    runScripts: 'outside-only',
+  });
+  const invoked = [];
+  domInvoke.window.HTMLCanvasElement.prototype.getContext = () => mockCtx;
+  domInvoke.window.requestAnimationFrame = () => 1;
+  domInvoke.window.__TAURI__ = {
+    event: { listen: async () => () => {} },
+    core: {
+      invoke: async (cmd) => {
+        invoked.push(cmd);
+        if (cmd === 'computer_canvas_current_state') {
+          return { display_id: '3', trust_state: 'guide' };
+        }
+        return {};
+      },
+    },
+  };
+  domInvoke.window.eval(CANVAS_JS);
+  const api2 = domInvoke.window.__PRAISONAI_OVERLAY_CANVAS__;
+  await api2.canvasStateReady;
+  assert.ok(invoked.includes('computer_canvas_current_state'));
+  assert.equal(api2.getDisplayId(), '3');
+  assert.equal(api2.getTrustState(), 'guide');
+  domInvoke.window.close();
+});
+
+test('HUD hydrates on mount via computer_hud_current_state, supports voice/caption & mic toggle, and deduplicates ConfirmPill reason', async () => {
+  const invoked = [];
+  const emitted = [];
+  const listeners = {};
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async (name, cb) => {
+        (listeners[name] ||= []).push(cb);
+        return () => {};
+      },
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: async (cmd, args) => {
+        invoked.push({ cmd, args });
+        if (cmd === 'computer_hud_current_state') {
+          return { trust_state: 'review', session_sigil: 'HYDR' };
+        }
+        if (cmd === 'computer_voice_toggle') {
+          return { active: true, voice_state: 'listening' };
+        }
+        return {};
+      },
+    },
+  };
+  window.eval(HUD_JS);
+
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  await hud.hudStateReady;
+
+  // Cold-mount hydration applied immediately
+  assert.ok(invoked.some((c) => c.cmd === 'computer_hud_current_state'));
+  assert.equal(hud.getTrustState(), 'review');
+  assert.equal(window.document.getElementById('hudSigil').textContent, 'HYDR');
+
+  // All 8 LOCALES include new trust/voice/mic keys
+  for (const code of ['en', 'ar', 'he', 'es', 'fr', 'de', 'ja', 'zh']) {
+    const dict = hud.LOCALES[code];
+    for (const key of ['stateReview', 'stateDryRun', 'stateListening', 'stateThinking', 'stateSpeaking', 'mic', 'micOn']) {
+      assert.ok(dict[key] && dict[key].trim().length > 0, `${code} missing ${key}`);
+    }
+  }
+
+  // #hud-caption starts hidden when empty
+  const captionEl = window.document.getElementById('hud-caption');
+  const micBtn = window.document.getElementById('hud-mic');
+  const capsule = window.document.getElementById('hudCapsule');
+  assert.ok(captionEl.classList.contains('is-hidden'), '#hud-caption must stay hidden when empty');
+
+  // Clicking #hud-mic invokes computer_voice_toggle WITHOUT double-emitting computer-voice-toggle
+  micBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(invoked.some((c) => c.cmd === 'computer_voice_toggle'));
+  assert.equal(
+    emitted.filter((e) => e.name === 'computer-voice-toggle').length,
+    0,
+    '#hud-mic must NOT double-fire computer-voice-toggle when invoke succeeded',
+  );
+  assert.equal(hud.isVoiceActive(), true);
+  assert.equal(hud.getTrustState(), 'listening');
+  assert.ok(capsule.classList.contains('state-listening'));
+  assert.equal(micBtn.getAttribute('aria-pressed'), 'true');
+
+  // computer-voice-transcript & computer-voice-state events update #hud-caption and voice dot safely
+  assert.ok(listeners['computer-voice-transcript']?.length >= 1);
+  assert.ok(listeners['computer-voice-state']?.length >= 1);
+  listeners['computer-voice-transcript'][0]({ payload: { text: '<b>Open Settings</b>' } });
+  assert.equal(captionEl.classList.contains('is-hidden'), false);
+  assert.equal(captionEl.textContent, '<b>Open Settings</b>');
+  assert.equal(captionEl.querySelectorAll('*').length, 0, '#hud-caption must use textContent only');
+
+  listeners['computer-voice-state'][0]({ payload: { state: 'thinking' } });
+  assert.equal(hud.getTrustState(), 'thinking');
+  assert.ok(capsule.classList.contains('state-thinking'));
+
+  listeners['computer-voice-state'][0]({ payload: { state: 'speaking' } });
+  assert.equal(hud.getTrustState(), 'speaking');
+  assert.ok(capsule.classList.contains('state-speaking'));
+
+  listeners['computer-voice-transcript'][0]({ payload: { text: '' } });
+  assert.equal(captionEl.classList.contains('is-hidden'), true);
+
+  // ConfirmPill deduplicates identical summary vs reason
+  const reasonEl = window.document.getElementById('confirm-reason');
+  hud.showConfirm({
+    action_id: 'act-dup-1',
+    summary: 'Click Save',
+    reason: 'Click Save',
+    target_app: 'Notes',
+    session_sigil: 'DUP1',
+    grace_ms: 300,
+  });
+  assert.equal(reasonEl.classList.contains('is-hidden'), true, 'identical reason must be suppressed');
+
+  hud.showConfirm({
+    action_id: 'act-diff-2',
+    summary: 'Click Save',
+    reason: 'Modifies file on disk',
+    target_app: 'Notes',
+    session_sigil: 'DIF2',
+    grace_ms: 300,
+  });
+  assert.equal(reasonEl.classList.contains('is-hidden'), false, 'distinct reason must remain visible');
+  assert.equal(reasonEl.textContent, 'Modifies file on disk');
+
+  dom.window.close();
+});
+
+test('HUD mic button emits fallback computer-voice-toggle ONLY when invoke is unavailable or fails', async () => {
+  const emitted = [];
+  const dom = new JSDOM(HUD_HTML, {
+    url: 'http://tauri.localhost/overlay-hud.html',
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__TAURI__ = {
+    event: {
+      listen: async () => () => {},
+      emit: async (name, payload) => { emitted.push({ name, payload }); },
+    },
+    core: {
+      invoke: async (cmd) => {
+        if (cmd === 'computer_voice_toggle') {
+          throw new Error('command unavailable');
+        }
+        return {};
+      },
+    },
+  };
+  window.eval(HUD_JS);
+  const hud = window.__PRAISONAI_OVERLAY_HUD__;
+  await hud.hudStateReady;
+
+  const micBtn = window.document.getElementById('hud-mic');
+  micBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const voiceEmits = emitted.filter((e) => e.name === 'computer-voice-toggle');
+  assert.equal(voiceEmits.length, 1, 'fallback emit must fire exactly once when invoke fails');
+  assert.equal(voiceEmits[0].payload.active, true);
+  assert.equal(hud.isVoiceActive(), true);
   dom.window.close();
 });

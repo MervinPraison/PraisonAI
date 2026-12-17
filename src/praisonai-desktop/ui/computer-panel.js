@@ -89,6 +89,24 @@
     drive: ['screen_recording', 'accessibility'],
   };
 
+  const MODE_HINTS = {
+    guide: 'Guide mode observes and draws highlights/arrows only — it never moves your mouse or clicks.',
+    review: 'Review mode asks for 1-click confirmation (ConfirmPill) before every click or keystroke.',
+    drive: 'Drive mode controls mouse & keyboard autonomously (ConfirmPill for high-risk actions; press Esc twice or move mouse to take over).',
+    'dry-run': 'Dry Run plans steps without moving your mouse or clicking.',
+  };
+
+  const VOICE_STATUS_LABELS = {
+    off: 'Voice Off',
+    ready: 'PTT Ready — Hold to Talk',
+    listening: 'Listening',
+    thinking: 'Thinking',
+    speaking: 'Speaking',
+    mic_denied: 'Mic Denied',
+    no_stt: 'No STT',
+    error: 'Voice Error',
+  };
+
   const PERM_META = {
     screen_recording: {
       title: 'Screen Recording',
@@ -103,6 +121,13 @@
       macLabel: 'Open Accessibility Settings',
       winLabel: 'Open Input & Accessibility Settings',
       linuxLabel: 'Open Remote Desktop Portal Settings',
+    },
+    microphone: {
+      title: 'Microphone',
+      desc: 'Allows hands-free and push-to-talk voice commands during Computer Use sessions.',
+      macLabel: 'Open Microphone Settings',
+      winLabel: 'Open Microphone Privacy Settings',
+      linuxLabel: 'Open Audio Input Permissions',
     },
   };
 
@@ -145,6 +170,25 @@
 
   function mapProviderError(providerKey, status, payload, err) {
     const name = PROVIDER_LABELS[providerKey] || providerKey || 'Provider';
+    const rawMsg = payload && (payload.hint || payload.error || payload.message || payload.detail);
+    const lowMsg = String(rawMsg || '').toLowerCase();
+    const isLocalOnlyBlocked = Boolean(
+      (payload && (
+        payload.local_only === true
+        || String(payload.code || '').toLowerCase() === 'local_only_blocked'
+        || String(payload.code || '').toLowerCase() === 'local_only_locked'
+        || String(payload.kind || '').toLowerCase() === 'local_only'
+      ))
+      || lowMsg.includes('local-only')
+      || lowMsg.includes('local_only')
+      || lowMsg.includes('privacy lock'),
+    );
+    if (isLocalOnlyBlocked) {
+      return sanitizePlainError(
+        rawMsg,
+        'Local-Only Privacy Lock is enabled. Disable Local-Only to test cloud providers.',
+      );
+    }
     if (status === 401) {
       return `Invalid API key for ${name}. Check your key and try again.`;
     }
@@ -160,8 +204,38 @@
     if (status === 0 || (err && err.name === 'TypeError')) {
       return `Cannot reach ${name}. Check your internet connection or local engine status.`;
     }
-    const rawMsg = payload && (payload.hint || payload.error || payload.message || payload.detail);
     return sanitizePlainError(rawMsg, `Connection test failed for ${name}. Verify your credentials and try again.`);
+  }
+
+  function normalizeSessionStatus(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'observing' || s === 'acting' || s === 'active' || s === 'running') {
+      return 'running';
+    }
+    if (s === 'paused') return 'paused';
+    if (s === 'starting') return 'starting';
+    if (s === 'stopped') return 'stopped';
+    if (s === 'error' || s === 'failed') return 'error';
+    return 'idle';
+  }
+
+  function normalizeVoiceState(raw) {
+    const s = String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (s === 'ready' || s === 'armed') return 'ready';
+    if (s === 'listening' || s === 'recording' || s === 'active') return 'listening';
+    if (s === 'thinking' || s === 'processing' || s === 'transcribing') return 'thinking';
+    if (s === 'speaking' || s === 'tts') return 'speaking';
+    if (s === 'mic_denied' || s === 'microphone_denied' || s === 'permission_denied' || s === 'denied') return 'mic_denied';
+    if (s === 'no_stt' || s === 'stt_unavailable' || s === 'no_provider') return 'no_stt';
+    if (s === 'error' || s === 'failed') return 'error';
+    return 'off';
+  }
+
+  function normalizeVoiceLevel(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    if (n <= 1) return Math.max(0, Math.min(8, Math.round(n * 8)));
+    return Math.max(0, Math.min(8, Math.round(n)));
   }
 
   function normalizePermState(raw) {
@@ -318,7 +392,23 @@
       permissions: {
         screen_recording: 'checking',
         accessibility: 'checking',
+        microphone: 'checking',
       },
+      taskRunning: false,
+      taskId: null,
+      taskController: null,
+      taskReader: null,
+      liveFeed: [],
+      voiceMode: 'off',
+      voiceActive: false,
+      voiceState: 'off',
+      voiceLevel: 0,
+      voiceTranscript: '',
+      voicePttPressed: false,
+      pttHeld: false,
+      pttSeq: 0,
+      voiceController: null,
+      voiceReader: null,
       needsRestart: false,
       waylandTier2: false,
       waylandDismissed: false,
@@ -460,13 +550,114 @@
     sessionBtns.append(startBtn, pauseBtn, stopBtn);
 
     controlsRow.append(modeField, scopeField, sessionBtns);
+
+    const modeHint = el('p', {
+      id: 'cp-mode-hint',
+      className: 'cp-mode-hint',
+      role: 'note',
+      'data-mode': state.mode,
+    }, MODE_HINTS[state.mode]);
+
+    // 2b. Live Task / Goal Runner Bar
+    const taskRow = el('div', { className: 'cp-task-row' });
+    const taskInput = el('input', {
+      id: 'cp-task-input',
+      className: 'cp-input cp-task-input',
+      type: 'text',
+      'aria-label': 'Task or question for Computer Use',
+      placeholder: 'Tell PraisonAI what to do or ask about your screen…',
+    });
+    const taskRunBtn = el('button', {
+      id: 'cp-task-run-btn',
+      className: 'cp-btn cp-btn-sm',
+      type: 'button',
+    }, 'Run');
+    const taskCancelBtn = el('button', {
+      id: 'cp-task-cancel-btn',
+      className: 'cp-btn cp-btn-secondary cp-btn-sm is-hidden',
+      type: 'button',
+    }, 'Cancel');
+    taskRow.append(taskInput, taskRunBtn, taskCancelBtn);
+
+    // 2c. Live Voice / Microphone Controls
+    const voiceBar = el('div', { className: 'cp-voice-bar', 'aria-label': 'Voice controls' });
+    const voiceControlsRow = el('div', { className: 'cp-voice-controls' });
+    const voiceModeSelect = el('select', {
+      id: 'cp-voice-mode',
+      className: 'cp-select cp-voice-select',
+      'aria-label': 'Voice mode',
+    });
+    for (const [val, label] of [
+      ['off', 'Voice: Off'],
+      ['hands-free', 'Voice: Hands-Free'],
+      ['ptt', 'Voice: Push-to-Talk'],
+    ]) {
+      voiceModeSelect.append(el('option', { value: val }, label));
+    }
+    voiceModeSelect.value = state.voiceMode;
+
+    const voiceToggleBtn = el('button', {
+      id: 'cp-voice-toggle-btn',
+      className: 'cp-btn cp-btn-secondary cp-btn-sm',
+      type: 'button',
+      disabled: true,
+    }, 'Start Listening');
+
+    const voiceStatusPill = el('span', {
+      id: 'cp-voice-status',
+      className: 'cp-pill',
+      role: 'status',
+      'aria-live': 'polite',
+    }, VOICE_STATUS_LABELS.off);
+
+    const voiceMeter = el('div', {
+      id: 'cp-voice-meter',
+      className: 'cp-voice-meter level-0',
+      role: 'meter',
+      'aria-label': 'Microphone input level',
+      'aria-valuemin': '0',
+      'aria-valuemax': '8',
+      'aria-valuenow': '0',
+    });
+    for (let i = 1; i <= 8; i += 1) {
+      voiceMeter.append(el('span', { className: `cp-meter-bar cp-meter-bar-${i}`, 'aria-hidden': 'true' }));
+    }
+    voiceControlsRow.append(voiceModeSelect, voiceToggleBtn, voiceStatusPill, voiceMeter);
+
+    const voiceTranscriptEl = el('div', {
+      id: 'cp-voice-transcript',
+      className: 'cp-voice-transcript is-hidden',
+      role: 'status',
+      'aria-live': 'polite',
+    }, '');
+    voiceBar.append(voiceControlsRow, voiceTranscriptEl);
+
+    // 2d. Compact Live Step / Transcript Feed
+    const liveFeedWrap = el('div', { id: 'cp-live-feed-wrap', className: 'cp-live-feed-wrap' });
+    const liveFeedHead = el('div', { className: 'cp-live-feed-head' });
+    liveFeedHead.append(el('span', { className: 'cp-label' }, 'Live Activity'));
+    const liveFeedClearBtn = el('button', {
+      id: 'cp-live-feed-clear',
+      className: 'cp-btn cp-btn-secondary cp-btn-sm',
+      type: 'button',
+    }, 'Clear');
+    liveFeedHead.append(liveFeedClearBtn);
+    const liveFeedList = el('ol', {
+      id: 'cp-live-feed',
+      className: 'cp-live-feed',
+      role: 'log',
+      'aria-live': 'polite',
+      'aria-label': 'Live task and voice feed',
+    });
+    liveFeedWrap.append(liveFeedHead, liveFeedList);
+
     const sessionFeedback = el('div', {
       id: 'cp-session-feedback',
       className: 'cp-feedback',
       role: 'status',
       'aria-live': 'polite',
     }, '');
-    controlCard.append(controlsRow, sessionFeedback);
+    controlCard.append(controlsRow, modeHint, taskRow, voiceBar, liveFeedWrap, sessionFeedback);
 
     // 3. Cross-OS "Work with Apps" Read-Only Context Strip (Quick Win #3)
     const workAppsCard = el('section', { className: 'cp-card', 'aria-label': 'Work with Apps read-only context' });
@@ -1088,6 +1279,127 @@
       }
     }
 
+    function renderModeHint() {
+      modeHint.textContent = MODE_HINTS[state.mode] || MODE_HINTS.guide;
+      modeHint.setAttribute('data-mode', state.mode);
+    }
+
+    function renderTaskControls() {
+      taskRunBtn.disabled = state.taskRunning;
+      taskCancelBtn.classList.toggle('is-hidden', !state.taskRunning);
+    }
+
+    function renderLiveFeed() {
+      clearChildren(liveFeedList);
+      if (state.liveFeed.length === 0) {
+        liveFeedList.append(
+          el('li', { className: 'cp-empty' }, 'No live steps yet. Enter a goal or enable voice to begin.'),
+        );
+        return;
+      }
+      for (const item of state.liveFeed) {
+        const li = el('li', {
+          className: 'cp-feed-item' + (item.kind ? ` is-${item.kind}` : ''),
+          'data-feed-kind': item.kind || 'step',
+        });
+        li.append(el('span', { className: 'cp-feed-icon', 'aria-hidden': 'true' }, item.icon || '▸'));
+        const body = el('div', { className: 'cp-feed-body' });
+        body.append(el('span', { className: 'cp-feed-label' }, item.label || 'Step'));
+        if (item.detail) {
+          body.append(el('span', { className: 'cp-feed-detail' }, item.detail));
+        }
+        li.append(body);
+        if (item.status) {
+          li.append(el('span', { className: 'cp-feed-status' }, item.status));
+        }
+        liveFeedList.append(li);
+      }
+      if (typeof liveFeedList.scrollTop === 'number' && typeof liveFeedList.scrollHeight === 'number') {
+        liveFeedList.scrollTop = liveFeedList.scrollHeight;
+      }
+    }
+
+    function appendFeedItem(entry) {
+      if (!entry || typeof entry !== 'object') return;
+      const icons = {
+        step: '▸',
+        annotation: '✦',
+        action: '⚡',
+        transcript: '🎙',
+        voice: '🎙',
+        done: '✓',
+        error: '!',
+      };
+      const kind = String(entry.kind || 'step').toLowerCase();
+      state.liveFeed.push({
+        kind,
+        icon: entry.icon || icons[kind] || '▸',
+        label: String(entry.label || kind).slice(0, 80),
+        detail: entry.detail ? String(entry.detail).slice(0, 240) : '',
+        status: entry.status ? String(entry.status).slice(0, 32) : '',
+      });
+      if (state.liveFeed.length > 100) {
+        state.liveFeed.splice(0, state.liveFeed.length - 100);
+      }
+      renderLiveFeed();
+    }
+
+    function clearLiveFeed() {
+      state.liveFeed = [];
+      renderLiveFeed();
+    }
+
+    function setVoiceLevel(rawLevel) {
+      const level = normalizeVoiceLevel(rawLevel);
+      state.voiceLevel = level;
+      for (let i = 0; i <= 8; i += 1) {
+        voiceMeter.classList.toggle(`level-${i}`, i === level);
+      }
+      voiceMeter.setAttribute('aria-valuenow', String(level));
+    }
+
+    function renderVoiceControls() {
+      voiceModeSelect.value = state.voiceMode;
+      const st = state.voiceState;
+      const isPttReady = st === 'ready' || (state.voiceMode === 'ptt' && state.voiceActive && st === 'off');
+      voiceStatusPill.textContent = isPttReady
+        ? VOICE_STATUS_LABELS.ready
+        : (VOICE_STATUS_LABELS[st] || VOICE_STATUS_LABELS.off);
+      voiceStatusPill.classList.remove('is-running', 'is-ok', 'is-paused', 'is-warn', 'is-error', 'is-listening', 'is-thinking', 'is-speaking', 'is-ready');
+      if (isPttReady) voiceStatusPill.classList.add('is-ok', 'is-ready');
+      else if (st === 'listening') voiceStatusPill.classList.add('is-running', 'is-listening');
+      else if (st === 'thinking') voiceStatusPill.classList.add('is-warn', 'is-thinking');
+      else if (st === 'speaking') voiceStatusPill.classList.add('is-ok', 'is-speaking');
+      else if (st === 'mic_denied' || st === 'error') voiceStatusPill.classList.add('is-error');
+      else if (st === 'no_stt') voiceStatusPill.classList.add('is-warn');
+
+      if (state.voiceMode === 'off') {
+        voiceToggleBtn.disabled = true;
+        voiceToggleBtn.textContent = 'Start Listening';
+        voiceToggleBtn.classList.remove('is-active');
+      } else if (state.voiceMode === 'ptt') {
+        voiceToggleBtn.disabled = false;
+        voiceToggleBtn.textContent = state.voicePttPressed ? 'Release to Send' : 'Hold to Talk';
+        voiceToggleBtn.classList.toggle('is-active', state.voicePttPressed);
+      } else {
+        voiceToggleBtn.disabled = false;
+        voiceToggleBtn.textContent = state.voiceActive ? 'Stop Listening' : 'Start Listening';
+        voiceToggleBtn.classList.toggle('is-active', state.voiceActive);
+      }
+
+      setVoiceLevel(state.voiceLevel);
+
+      if (state.voiceTranscript) {
+        voiceTranscriptEl.textContent = state.voiceTranscript;
+        voiceTranscriptEl.classList.remove('is-hidden');
+        voiceTranscriptEl.classList.toggle('is-error', st === 'mic_denied' || st === 'no_stt' || st === 'error');
+      } else {
+        voiceTranscriptEl.textContent = '';
+        voiceTranscriptEl.classList.add('is-hidden');
+        voiceTranscriptEl.classList.remove('is-error');
+      }
+    }
+
     function renderSessionState() {
       const st = state.sessionStatus;
       const labels = {
@@ -1159,14 +1471,21 @@
       }
     }
 
+    function getRequiredPermissions() {
+      const base = [...(MODE_PERMISSIONS[state.mode] || [])];
+      if (state.voiceMode !== 'off' || state.voiceState === 'mic_denied') {
+        base.push('microphone');
+      }
+      return base;
+    }
+
     function renderPermissions() {
-      const required = MODE_PERMISSIONS[state.mode] || [];
+      const required = getRequiredPermissions();
       if (required.length === 0) {
         permsReqPill.textContent = '0 OS permissions required';
-      } else if (required.length === 1) {
-        permsReqPill.textContent = '1 permission required: Screen Recording';
       } else {
-        permsReqPill.textContent = '2 permissions required: Screen Recording + Accessibility';
+        const names = required.map((p) => (PERM_META[p] ? PERM_META[p].title.split(' / ')[0] : p));
+        permsReqPill.textContent = `${required.length} ${required.length === 1 ? 'permission' : 'permissions'} required: ${names.join(' + ')}`;
       }
       const allRequiredGranted = required.every((p) => state.permissions[p] === 'granted');
       permsReqPill.classList.toggle('is-ok', allRequiredGranted);
@@ -1216,6 +1535,15 @@
         actions.append(el('span', { className: pillClass, 'data-perm-state': status }, statusLabel));
 
         if (status !== 'granted') {
+          if (permKey === 'microphone') {
+            const reqBtn = el('button', {
+              className: 'cp-btn cp-btn-sm',
+              type: 'button',
+              'data-request-perm': 'microphone',
+            }, 'Request Access');
+            reqBtn.addEventListener('click', () => { requestMicrophonePermission(); });
+            actions.append(reqBtn);
+          }
           const btnLabel = os === 'win'
             ? meta.winLabel
             : os === 'linux'
@@ -1461,6 +1789,9 @@
       if ('accessibility' in src) {
         state.permissions.accessibility = normalizePermState(src.accessibility);
       }
+      if ('microphone' in src) {
+        state.permissions.microphone = normalizePermState(src.microphone);
+      }
       if (typeof perms.needs_restart === 'boolean') {
         state.needsRestart = perms.needs_restart;
       } else if (typeof src.needs_restart === 'boolean') {
@@ -1496,7 +1827,22 @@
         }
       }
       if (data.status || data.state) {
-        state.sessionStatus = String(data.status || data.state).toLowerCase();
+        state.sessionStatus = normalizeSessionStatus(data.status || data.state);
+      }
+      if (data.voice_mode && ['off', 'hands-free', 'ptt'].includes(data.voice_mode)) {
+        state.voiceMode = data.voice_mode;
+      }
+      if (data.voice_state) {
+        const rawVs = String(data.voice_state).trim().toLowerCase().replace(/[\s-]+/g, '_');
+        state.voiceState = (rawVs === 'idle' && state.voiceMode === 'ptt' && data.voice_active === true)
+          ? 'ready'
+          : normalizeVoiceState(rawVs);
+        state.voiceActive = (
+          state.voiceState === 'listening'
+          || state.voiceState === 'thinking'
+          || state.voiceState === 'speaking'
+          || state.voiceState === 'ready'
+        );
       }
       if (data.route_tier || data.active_route_tier) {
         state.routeTier = data.route_tier || data.active_route_tier;
@@ -1519,7 +1865,9 @@
       ) {
         state.scrubbedSecrets = data.redaction_count;
       }
+      renderModeHint();
       renderSessionState();
+      renderVoiceControls();
       renderPrivacyState();
       renderRoutePill();
       renderExecutionTargets();
@@ -1573,12 +1921,50 @@
       }
       if (state.pollTimer === null) {
         state.pollTimer = setInterval(() => {
-          const required = MODE_PERMISSIONS[state.mode] || [];
+          const required = getRequiredPermissions();
           const allGranted = required.every((p) => state.permissions[p] === 'granted');
           if (!allGranted && state.active && state.focused && document.visibilityState !== 'hidden') {
             pollPermissionsNow().catch(() => {});
           }
         }, 1500);
+      }
+    }
+
+    async function requestMicrophonePermission() {
+      permFeedback.classList.remove('is-error', 'is-ok');
+      permFeedback.textContent = 'Requesting Microphone access…';
+      const res = await safeEngineJson('/computer/permissions/microphone/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ os: currentOs() }),
+      });
+      if (!res.ok || (res.data && res.data.ok === false)) {
+        const permState = res.data && (res.data.microphone || res.data.state || res.data.status);
+        if (permState) {
+          state.permissions.microphone = normalizePermState(permState);
+          renderPermissions();
+        }
+        permFeedback.classList.add('is-error');
+        permFeedback.textContent = sanitizePlainError(
+          res.data && (res.data.error || res.data.message),
+          'Could not request Microphone access. Use Open Microphone Settings instead.',
+        );
+        return;
+      }
+      const d = res.data || {};
+      const nextMic = d.microphone !== undefined ? d.microphone : (d.granted !== undefined ? d.granted : (d.state || d.status || 'granted'));
+      state.permissions.microphone = normalizePermState(nextMic);
+      if (state.permissions.microphone === 'granted' && state.voiceState === 'mic_denied') {
+        state.voiceState = 'off';
+        state.voiceTranscript = '';
+        renderVoiceControls();
+      }
+      renderPermissions();
+      if (state.permissions.microphone === 'granted') {
+        permFeedback.classList.add('is-ok');
+        permFeedback.textContent = 'Microphone access granted.';
+      } else {
+        permFeedback.textContent = d.message || 'Microphone access prompt shown. Check System Settings if denied.';
       }
     }
 
@@ -1633,6 +2019,20 @@
       relaunchBtn.disabled = false;
     }
 
+    async function invokeComputerResumeBestEffort() {
+      if (
+        window.__TAURI__
+        && window.__TAURI__.core
+        && typeof window.__TAURI__.core.invoke === 'function'
+      ) {
+        try {
+          await window.__TAURI__.core.invoke('computer_resume');
+        } catch (_) {
+          // Non-fatal in non-Tauri test environments; engine POST remains authoritative.
+        }
+      }
+    }
+
     async function sendSessionAction(action) {
       sessionFeedback.classList.remove('is-error', 'is-ok');
       if (action === 'start') {
@@ -1644,17 +2044,8 @@
         .map((s) => s.trim())
         .filter(Boolean);
       const nextState = action === 'stop' ? 'idle' : (action === 'pause' ? 'paused' : 'running');
-      if (
-        (action === 'start' || action === 'resume')
-        && window.__TAURI__
-        && window.__TAURI__.core
-        && typeof window.__TAURI__.core.invoke === 'function'
-      ) {
-        try {
-          await window.__TAURI__.core.invoke('computer_resume');
-        } catch (_) {
-          // Non-fatal in non-Tauri test environments; engine POST remains authoritative.
-        }
+      if (action === 'start' || action === 'resume') {
+        await invokeComputerResumeBestEffort();
       }
       const payload = {
         action,
@@ -1679,7 +2070,7 @@
         );
         sessionFeedback.textContent = errMsg;
         sessionFeedback.classList.add('is-error');
-        return;
+        return false;
       }
       const data = res.data || {};
       if (data.session_id) state.sessionId = data.session_id;
@@ -1691,6 +2082,579 @@
       }
       sessionFeedback.textContent = data.message || `Session ${state.sessionStatus}.`;
       sessionFeedback.classList.add('is-ok');
+      return true;
+    }
+
+    async function consumeEventStream(res, controller, onEvent, setReader) {
+      const reader = res.body.getReader();
+      if (typeof setReader === 'function') setReader(reader);
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEventType = '';
+
+      const dispatchPayload = (eventName, rawData) => {
+        const trimmed = String(rawData || '').trim();
+        if (!trimmed || trimmed === '[DONE]') return;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          parsed = { message: trimmed };
+        }
+        const evType = eventName || (parsed && (parsed.event || parsed.type || parsed.kind)) || 'step';
+        onEvent(String(evType).toLowerCase(), parsed && typeof parsed === 'object' ? parsed : { value: parsed });
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (controller && controller.signal && controller.signal.aborted) {
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        buffer += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) {
+            currentEventType = '';
+            continue;
+          }
+          if (trimmed.startsWith(':')) continue;
+          if (trimmed.startsWith('event:')) {
+            currentEventType = trimmed.slice(6).trim();
+            continue;
+          }
+          if (trimmed.startsWith('data:')) {
+            dispatchPayload(currentEventType, trimmed.slice(5));
+            continue;
+          }
+          dispatchPayload(currentEventType, trimmed);
+        }
+      }
+      if (buffer.trim()) {
+        const trimmed = buffer.trim();
+        if (trimmed.startsWith('data:')) {
+          dispatchPayload(currentEventType, trimmed.slice(5));
+        } else if (!trimmed.startsWith('event:') && !trimmed.startsWith(':')) {
+          dispatchPayload(currentEventType, trimmed);
+        }
+      }
+    }
+
+    async function handleModeChange() {
+      const nextMode = modeSelect.value;
+      state.mode = nextMode;
+      renderModeHint();
+      renderPermissions();
+      const activeSession = state.sessionStatus === 'running' || state.sessionStatus === 'paused';
+      if (activeSession && isEngineReady()) {
+        const res = await safeEngineJson('/computer/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: state.mode }),
+        });
+        if (res.ok && res.data) {
+          applySessionData(res.data);
+          sessionFeedback.classList.remove('is-error');
+          sessionFeedback.classList.add('is-ok');
+          sessionFeedback.textContent = `Switched live session to ${state.mode} mode.`;
+        } else if (!res.ok) {
+          sessionFeedback.classList.remove('is-ok');
+          sessionFeedback.classList.add('is-error');
+          sessionFeedback.textContent = sanitizePlainError(
+            res.data && (res.data.error || res.data.message),
+            `Could not switch session to ${state.mode} mode.`,
+          );
+        }
+      }
+    }
+
+    function handleTaskStreamEvent(eventType, ev) {
+      if (!ev || typeof ev !== 'object') return;
+      if (ev.task_id) state.taskId = String(ev.task_id);
+      if (ev.route_tier) {
+        state.routeTier = ev.route_tier;
+        renderRoutePill();
+      }
+      if (eventType === 'done') {
+        appendFeedItem({
+          kind: 'done',
+          label: 'Done',
+          detail: ev.summary || ev.result || ev.message || 'Task completed.',
+          status: 'done',
+        });
+        sessionFeedback.classList.remove('is-error');
+        sessionFeedback.classList.add('is-ok');
+        sessionFeedback.textContent = ev.summary || ev.message || 'Task completed.';
+        refreshRuns().catch(() => {});
+        return;
+      }
+      if (eventType === 'error') {
+        const msg = sanitizePlainError(ev.error || ev.message, 'Task encountered an error.');
+        appendFeedItem({
+          kind: 'error',
+          label: 'Error',
+          detail: msg,
+          status: 'error',
+        });
+        sessionFeedback.classList.remove('is-ok');
+        sessionFeedback.classList.add('is-error');
+        sessionFeedback.textContent = msg;
+        return;
+      }
+      if (eventType === 'transcript') {
+        const text = ev.text || ev.transcript || ev.message || '';
+        appendFeedItem({
+          kind: 'transcript',
+          label: ev.speaker || 'Transcript',
+          detail: text,
+          status: ev.final === false ? 'interim' : '',
+        });
+        return;
+      }
+      if (eventType === 'annotation') {
+        appendFeedItem({
+          kind: 'annotation',
+          label: ev.label || ev.kind || 'Highlight',
+          detail: ev.detail || ev.text || ev.thought || '',
+          status: ev.status || 'overlay',
+        });
+        return;
+      }
+      if (eventType === 'action') {
+        appendFeedItem({
+          kind: 'action',
+          label: ev.verb || ev.action || ev.label || 'Action',
+          detail: ev.summary || ev.thought || ev.target || ev.message || '',
+          status: ev.status || ev.route_tier || '',
+        });
+        return;
+      }
+      appendFeedItem({
+        kind: 'step',
+        label: ev.label || ev.verb || ev.action || ev.title || 'Step',
+        detail: ev.thought || ev.summary || ev.message || ev.detail || '',
+        status: ev.status || '',
+      });
+    }
+
+    async function handleRunTask() {
+      const goal = taskInput.value.trim();
+      if (!goal) {
+        sessionFeedback.classList.remove('is-ok');
+        sessionFeedback.classList.add('is-error');
+        sessionFeedback.textContent = 'Enter a task or question to run.';
+        if (typeof taskInput.focus === 'function') taskInput.focus();
+        return;
+      }
+      if (state.taskRunning) return;
+      const ef = getEngineFetch();
+      if (typeof ef !== 'function') return;
+
+      if (
+        (state.mode === 'drive' || state.mode === 'review')
+        && state.executionTarget === 'host'
+        && state.permissions.accessibility === 'denied'
+      ) {
+        const warnMsg = 'Accessibility permission is required for Drive/Review mode. Click "Open Accessibility Settings" below to grant access, then try again.';
+        permFeedback.classList.remove('is-ok');
+        permFeedback.classList.add('is-error');
+        permFeedback.textContent = warnMsg;
+        sessionFeedback.classList.remove('is-ok');
+        sessionFeedback.classList.add('is-error');
+        sessionFeedback.textContent = warnMsg;
+        appendFeedItem({
+          kind: 'error',
+          label: 'Accessibility Required',
+          detail: warnMsg,
+          status: 'denied',
+        });
+        return;
+      }
+
+      sessionFeedback.classList.remove('is-error', 'is-ok');
+      if (state.sessionStatus === 'paused') {
+        const resumed = await sendSessionAction('resume');
+        if (!resumed) return;
+      } else if (state.sessionStatus !== 'running') {
+        const started = await sendSessionAction('start');
+        if (!started) return;
+      }
+
+      state.taskRunning = true;
+      state.taskId = null;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      state.taskController = controller;
+      renderTaskControls();
+      appendFeedItem({ kind: 'step', label: 'Goal', detail: goal, status: state.mode });
+      sessionFeedback.textContent = 'Running task…';
+
+      const scopeList = appScopeInput.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      try {
+        const res = await ef('/computer/task', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+          body: JSON.stringify({
+            goal,
+            prompt: goal,
+            mode: state.mode,
+            app_scope: scopeList,
+            local_only: state.localOnly,
+            execution_target: state.executionTarget,
+            ...(state.sessionId ? { session_id: state.sessionId } : {}),
+          }),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!res || !res.ok) {
+          let errPayload = null;
+          try { errPayload = await res.json(); } catch {}
+          const errMsg = sanitizePlainError(
+            errPayload && (errPayload.error || errPayload.message),
+            'Could not run task.',
+          );
+          appendFeedItem({ kind: 'error', label: 'Error', detail: errMsg, status: 'error' });
+          sessionFeedback.classList.add('is-error');
+          sessionFeedback.textContent = errMsg;
+          return;
+        }
+        if (res.body && typeof res.body.getReader === 'function') {
+          await consumeEventStream(
+            res,
+            controller,
+            handleTaskStreamEvent,
+            (reader) => { state.taskReader = reader; },
+          );
+        } else {
+          const data = await res.json().catch(() => ({}));
+          if (data && data.ok === false) {
+            handleTaskStreamEvent('error', data);
+          } else {
+            handleTaskStreamEvent('done', data);
+          }
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          sessionFeedback.classList.remove('is-error');
+          sessionFeedback.textContent = 'Task cancelled.';
+        } else {
+          const errMsg = sanitizePlainError(err && err.message, 'Task stream interrupted.');
+          appendFeedItem({ kind: 'error', label: 'Error', detail: errMsg, status: 'error' });
+          sessionFeedback.classList.add('is-error');
+          sessionFeedback.textContent = errMsg;
+        }
+      } finally {
+        state.taskRunning = false;
+        state.taskController = null;
+        state.taskReader = null;
+        renderTaskControls();
+      }
+    }
+
+    async function handleCancelTask() {
+      const taskId = state.taskId;
+      if (state.taskController) {
+        try { state.taskController.abort(); } catch {}
+      }
+      if (state.taskReader && typeof state.taskReader.cancel === 'function') {
+        try { state.taskReader.cancel().catch(() => {}); } catch {}
+      }
+      state.taskRunning = false;
+      state.taskController = null;
+      state.taskReader = null;
+      renderTaskControls();
+      appendFeedItem({ kind: 'step', label: 'Cancelled', detail: 'Task cancelled by user.', status: 'cancelled' });
+      sessionFeedback.classList.remove('is-error', 'is-ok');
+      sessionFeedback.textContent = 'Task cancelled.';
+      await safeEngineJson('/computer/task/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(taskId ? { task_id: taskId } : {}),
+      });
+    }
+
+    function closeVoiceEventsStream() {
+      if (state.voiceController) {
+        try { state.voiceController.abort(); } catch {}
+        state.voiceController = null;
+      }
+      if (state.voiceReader && typeof state.voiceReader.cancel === 'function') {
+        try { state.voiceReader.cancel().catch(() => {}); } catch {}
+        state.voiceReader = null;
+      }
+    }
+
+    function handleVoiceStreamEvent(eventType, ev) {
+      if (!ev || typeof ev !== 'object') return;
+      if (eventType === 'level' || eventType === 'audio_level' || eventType === 'meter' || ev.level !== undefined || ev.rms !== undefined) {
+        const rawLv = ev.level !== undefined ? ev.level : (ev.rms !== undefined ? ev.rms : ev.audio_level);
+        if (rawLv !== undefined) {
+          setVoiceLevel(rawLv);
+        }
+        if (eventType === 'level' || eventType === 'audio_level' || eventType === 'meter') return;
+      }
+      if (eventType === 'state' || eventType === 'voice_state' || eventType === 'status') {
+        const rawState = String(ev.state || ev.voice_state || ev.status || 'off').trim().toLowerCase().replace(/[\s-]+/g, '_');
+        const effVoiceMode = (ev.voice_mode === 'ptt' || state.voiceMode === 'ptt') ? 'ptt' : state.voiceMode;
+        let nextSt = normalizeVoiceState(rawState);
+        if (rawState === 'idle' && effVoiceMode === 'ptt' && (state.voiceActive || ev.active === true)) {
+          nextSt = 'ready';
+        }
+        state.voiceState = nextSt;
+        if (nextSt === 'listening' || nextSt === 'thinking' || nextSt === 'speaking' || nextSt === 'ready') {
+          state.voiceActive = true;
+        } else if (nextSt === 'off' || nextSt === 'mic_denied' || nextSt === 'no_stt') {
+          state.voiceActive = false;
+          state.voiceLevel = 0;
+        }
+        if (nextSt === 'mic_denied') {
+          state.permissions.microphone = 'denied';
+          state.voiceTranscript = ev.message || 'Microphone permission denied. Grant Microphone access below.';
+          renderPermissions();
+        } else if (nextSt === 'no_stt') {
+          state.voiceTranscript = ev.message || 'No speech-to-text provider configured.';
+        } else if (ev.message && typeof ev.message === 'string') {
+          state.voiceTranscript = ev.message;
+        }
+        renderVoiceControls();
+        return;
+      }
+      if (eventType === 'transcript' || eventType === 'utterance') {
+        const text = String(ev.text || ev.transcript || ev.message || '').trim();
+        if (text) {
+          state.voiceTranscript = text;
+          renderVoiceControls();
+          if (ev.final !== false) {
+            appendFeedItem({
+              kind: 'transcript',
+              label: ev.speaker || 'Voice',
+              detail: text,
+              status: 'spoken',
+            });
+          }
+        }
+        return;
+      }
+      if (eventType === 'action' || eventType === 'step' || eventType === 'annotation') {
+        handleTaskStreamEvent(eventType, ev);
+        return;
+      }
+      if (eventType === 'error') {
+        const code = String(ev.code || ev.reason || '').toLowerCase();
+        const isFatal = (
+          code === 'mic_denied'
+          || code === 'microphone_denied'
+          || code === 'no_stt'
+          || code === 'stt_unavailable'
+          || code === 'audio_failed'
+          || code === 'audio_start_failed'
+          || code === 'voice_worker_failed'
+          || code === 'fatal'
+        );
+        if (code === 'mic_denied' || code === 'microphone_denied') {
+          state.voiceState = 'mic_denied';
+          state.permissions.microphone = 'denied';
+          renderPermissions();
+        } else if (code === 'no_stt' || code === 'stt_unavailable') {
+          state.voiceState = 'no_stt';
+        } else if (isFatal) {
+          state.voiceState = 'error';
+        }
+        if (isFatal) {
+          state.voiceActive = false;
+          state.voiceLevel = 0;
+        }
+        state.voiceTranscript = sanitizePlainError(ev.error || ev.message, 'Voice session error.');
+        renderVoiceControls();
+      }
+    }
+
+    async function openVoiceEventsStream() {
+      closeVoiceEventsStream();
+      const ef = getEngineFetch();
+      if (typeof ef !== 'function') return;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      state.voiceController = controller;
+      try {
+        const res = await ef('/computer/voice/events', {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!res || !res.ok || !res.body || typeof res.body.getReader !== 'function') return;
+        await consumeEventStream(
+          res,
+          controller,
+          handleVoiceStreamEvent,
+          (reader) => { state.voiceReader = reader; },
+        );
+      } catch (err) {
+        if (!err || err.name !== 'AbortError') {
+          if (state.voiceActive) {
+            state.voiceTranscript = sanitizePlainError(err && err.message, 'Voice stream disconnected.');
+            renderVoiceControls();
+          }
+        }
+      } finally {
+        if (state.voiceController === controller) {
+          state.voiceController = null;
+          state.voiceReader = null;
+        }
+      }
+    }
+
+    async function startVoiceSession(explicitMode) {
+      const targetMode = explicitMode || (state.voiceMode === 'off' ? 'hands-free' : state.voiceMode);
+      state.voiceMode = targetMode;
+      voiceModeSelect.value = targetMode;
+      renderPermissions();
+
+      if (
+        state.sessionStatus === 'idle'
+        || state.sessionStatus === 'stopped'
+        || state.sessionStatus === 'paused'
+      ) {
+        await invokeComputerResumeBestEffort();
+      }
+
+      const res = await safeEngineJson('/computer/voice/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ voice_mode: targetMode, mode: state.mode }),
+      });
+      if (!res.ok || (res.data && res.data.ok === false)) {
+        const rawCode = String(
+          (res.data && (res.data.code || res.data.state || res.data.voice_state || res.data.reason)) || '',
+        ).toLowerCase();
+        if (rawCode.includes('mic') || rawCode.includes('permission') || res.status === 403) {
+          state.voiceState = 'mic_denied';
+          state.permissions.microphone = 'denied';
+          renderPermissions();
+        } else if (rawCode.includes('stt') || rawCode.includes('provider')) {
+          state.voiceState = 'no_stt';
+        } else {
+          state.voiceState = 'error';
+        }
+        state.voiceActive = false;
+        state.voiceLevel = 0;
+        state.voiceTranscript = sanitizePlainError(
+          res.data && (res.data.error || res.data.message),
+          state.voiceState === 'mic_denied'
+            ? 'Microphone permission denied. Grant Microphone access below.'
+            : state.voiceState === 'no_stt'
+              ? 'Speech-to-text is unavailable. Configure a local or cloud STT model.'
+              : 'Could not start voice listening.',
+        );
+        renderVoiceControls();
+        return false;
+      }
+
+      const d = res.data || {};
+      state.voiceActive = true;
+      const rawStartState = String(
+        d.voice_state || d.state || d.status || (targetMode === 'ptt' ? 'ready' : 'listening'),
+      ).trim().toLowerCase().replace(/[\s-]+/g, '_');
+      state.voiceState = (rawStartState === 'idle' && targetMode === 'ptt')
+        ? 'ready'
+        : normalizeVoiceState(rawStartState);
+      if (state.voiceState === 'off') {
+        state.voiceState = targetMode === 'ptt' ? 'ready' : 'listening';
+      }
+      state.voiceTranscript = d.transcript ? String(d.transcript) : '';
+      renderVoiceControls();
+      openVoiceEventsStream().catch(() => {});
+      return true;
+    }
+
+    async function stopVoiceSession() {
+      closeVoiceEventsStream();
+      state.voiceActive = false;
+      state.voicePttPressed = false;
+      state.pttHeld = false;
+      state.pttSeq += 1;
+      state.voiceState = 'off';
+      state.voiceLevel = 0;
+      renderVoiceControls();
+      await safeEngineJson('/computer/voice/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+    }
+
+    async function sendVoicePtt(active) {
+      const nextActive = Boolean(active);
+      state.pttSeq += 1;
+      const seq = state.pttSeq;
+      state.pttHeld = nextActive;
+      state.voicePttPressed = nextActive;
+      renderVoiceControls();
+      if (nextActive && !state.voiceActive) {
+        const ok = await startVoiceSession('ptt');
+        if (!ok) {
+          if (seq === state.pttSeq) {
+            state.pttHeld = false;
+            state.voicePttPressed = false;
+            renderVoiceControls();
+          }
+          return;
+        }
+        if (!state.pttHeld || seq !== state.pttSeq) {
+          state.voicePttPressed = false;
+          state.voiceState = state.voiceActive ? 'ready' : 'off';
+          renderVoiceControls();
+          return;
+        }
+      }
+      if (!nextActive && !state.voiceActive) {
+        state.voicePttPressed = false;
+        state.voiceState = 'off';
+        renderVoiceControls();
+        return;
+      }
+      state.voiceState = nextActive ? 'listening' : 'thinking';
+      renderVoiceControls();
+      const res = await safeEngineJson('/computer/voice/ptt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: nextActive }),
+      });
+      if (seq !== state.pttSeq) return;
+      if (res.ok && res.data && (res.data.voice_state || res.data.state)) {
+        const rawPttState = String(res.data.voice_state || res.data.state).trim().toLowerCase().replace(/[\s-]+/g, '_');
+        state.voiceState = (rawPttState === 'idle' && state.voiceActive)
+          ? 'ready'
+          : normalizeVoiceState(rawPttState);
+        renderVoiceControls();
+      }
+    }
+
+    async function handleVoiceModeChange() {
+      const next = voiceModeSelect.value;
+      state.voiceMode = ['off', 'hands-free', 'ptt'].includes(next) ? next : 'off';
+      renderPermissions();
+      renderVoiceControls();
+      if (state.voiceMode === 'off') {
+        if (state.voiceActive) {
+          await stopVoiceSession();
+        }
+      } else if (state.voiceActive) {
+        await startVoiceSession(state.voiceMode);
+      }
+    }
+
+    async function handleVoiceToggleClick() {
+      if (state.voiceMode === 'off') return;
+      if (state.voiceMode === 'hands-free') {
+        if (state.voiceActive) await stopVoiceSession();
+        else await startVoiceSession('hands-free');
+      }
     }
 
     async function handleLocalOnlyToggle() {
@@ -1978,7 +2942,13 @@
         return;
       }
       const data = res.data;
-      replayTitle.textContent = data.title || data.goal || data.metadata?.title || `Run ${runId}`;
+      replayTitle.textContent = data.title
+        || data.goal
+        || data.metadata?.title
+        || data.metadata?.goal
+        || data.metadata?.metadata?.title
+        || data.metadata?.metadata?.goal
+        || `Run ${runId}`;
       state.selectedRunSteps = Array.isArray(data.steps)
         ? data.steps
         : (Array.isArray(data.timeline) ? data.timeline : []);
@@ -1996,7 +2966,8 @@
       renderRoutePill();
       renderReplaySteps();
       if (state.selectedRunSteps.length > 0) {
-        await selectReplayStep(0);
+        const firstFrameIdx = state.selectedRunSteps.findIndex((s) => Boolean(resolveFramePath(runId, s)));
+        await selectReplayStep(firstFrameIdx >= 0 ? firstFrameIdx : 0);
       }
     }
 
@@ -2161,15 +3132,54 @@
     }
 
     // ---- Event listeners ----
-    modeSelect.addEventListener('change', () => {
-      state.mode = modeSelect.value;
-      renderPermissions();
-    });
+    modeSelect.addEventListener('change', () => { handleModeChange(); });
     startBtn.addEventListener('click', () => { sendSessionAction('start'); });
     pauseBtn.addEventListener('click', () => {
       sendSessionAction(state.sessionStatus === 'paused' ? 'resume' : 'pause');
     });
-    stopBtn.addEventListener('click', () => { sendSessionAction('stop'); });
+    stopBtn.addEventListener('click', () => {
+      if (state.taskRunning) handleCancelTask().catch(() => {});
+      if (state.voiceActive) stopVoiceSession().catch(() => {});
+      sendSessionAction('stop');
+    });
+    taskRunBtn.addEventListener('click', () => { handleRunTask(); });
+    taskCancelBtn.addEventListener('click', () => { handleCancelTask(); });
+    taskInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        handleRunTask();
+      }
+    });
+    liveFeedClearBtn.addEventListener('click', () => { clearLiveFeed(); });
+    voiceModeSelect.addEventListener('change', () => { handleVoiceModeChange(); });
+    voiceToggleBtn.addEventListener('click', () => { handleVoiceToggleClick(); });
+    voiceToggleBtn.addEventListener('pointerdown', () => {
+      if (state.voiceMode === 'ptt' && !state.voicePttPressed) sendVoicePtt(true);
+    });
+    voiceToggleBtn.addEventListener('pointerup', () => {
+      if (state.voiceMode === 'ptt' && state.voicePttPressed) sendVoicePtt(false);
+    });
+    voiceToggleBtn.addEventListener('pointerleave', () => {
+      if (state.voiceMode === 'ptt' && state.voicePttPressed) sendVoicePtt(false);
+    });
+    voiceToggleBtn.addEventListener('mousedown', () => {
+      if (state.voiceMode === 'ptt' && !state.voicePttPressed) sendVoicePtt(true);
+    });
+    voiceToggleBtn.addEventListener('mouseup', () => {
+      if (state.voiceMode === 'ptt' && state.voicePttPressed) sendVoicePtt(false);
+    });
+    voiceToggleBtn.addEventListener('keydown', (event) => {
+      if (state.voiceMode === 'ptt' && (event.key === ' ' || event.key === 'Enter') && !state.voicePttPressed) {
+        event.preventDefault();
+        sendVoicePtt(true);
+      }
+    });
+    voiceToggleBtn.addEventListener('keyup', (event) => {
+      if (state.voiceMode === 'ptt' && (event.key === ' ' || event.key === 'Enter') && state.voicePttPressed) {
+        event.preventDefault();
+        sendVoicePtt(false);
+      }
+    });
     localToggle.addEventListener('click', () => { handleLocalOnlyToggle(); });
     pullBtn.addEventListener('click', () => { handleOllamaPull(); });
     pullCancelBtn.addEventListener('click', () => { handleOllamaCancel(); });
@@ -2221,6 +3231,11 @@
         clearInterval(state.pollTimer);
         state.pollTimer = null;
       }
+      if (state.taskController) {
+        try { state.taskController.abort(); } catch {}
+        state.taskController = null;
+      }
+      closeVoiceEventsStream();
       revokeCurrentFrameUrl();
     }
     window.addEventListener('focus', () => onFocusChange(true));
@@ -2237,6 +3252,8 @@
         } catch {}
       };
       safeListen('computer-emergency-stop', () => {
+        if (state.taskRunning) handleCancelTask().catch(() => {});
+        if (state.voiceActive) stopVoiceSession().catch(() => {});
         state.sessionStatus = 'stopped';
         state.sessionId = null;
         renderSessionState();
@@ -2245,6 +3262,8 @@
         refreshSession().catch(() => {});
       });
       safeListen('computer-stop', () => {
+        if (state.taskRunning) handleCancelTask().catch(() => {});
+        if (state.voiceActive) stopVoiceSession().catch(() => {});
         state.sessionStatus = 'stopped';
         state.sessionId = null;
         renderSessionState();
@@ -2252,18 +3271,29 @@
       });
       safeListen('computer-toggle-guide', (event) => {
         const payload = (event && event.payload && typeof event.payload === 'object') ? event.payload : {};
+        const prevStatus = state.sessionStatus;
         if (payload.mode && ['guide', 'review', 'drive', 'dry-run'].includes(payload.mode)) {
           state.mode = payload.mode;
           modeSelect.value = state.mode;
+          renderModeHint();
           renderPermissions();
         }
         if (payload.state || payload.status) {
           applySessionData(payload);
         }
-        refreshSession().catch(() => {});
+        const trayAction = payload.action === 'start' || payload.action === 'stop'
+          ? payload.action
+          : (payload.active === true ? 'start' : (payload.active === false ? 'stop' : null));
+        const targetStatus = trayAction === 'start' ? 'running' : (trayAction === 'stop' ? 'stopped' : state.sessionStatus);
+        if (trayAction && payload.synced !== true && prevStatus !== targetStatus && isEngineReady()) {
+          sendSessionAction(trayAction).catch(() => {});
+        } else {
+          refreshSession().catch(() => {});
+        }
       });
       safeListen('computer-toggle-pause', (event) => {
         const payload = (event && event.payload && typeof event.payload === 'object') ? event.payload : {};
+        const prevStatus = state.sessionStatus;
         if (payload.state || payload.status) {
           applySessionData(payload);
         } else if (state.sessionStatus === 'running') {
@@ -2273,6 +3303,53 @@
           state.sessionStatus = 'running';
           renderSessionState();
         }
+        const trayAction = payload.action === 'pause' || payload.action === 'resume'
+          ? payload.action
+          : (typeof payload.paused === 'boolean'
+            ? (payload.paused ? 'pause' : 'resume')
+            : (state.sessionStatus === 'paused' ? 'pause' : (state.sessionStatus === 'running' ? 'resume' : null)));
+        const targetStatus = trayAction === 'pause' ? 'paused' : (trayAction === 'resume' ? 'running' : state.sessionStatus);
+        if (trayAction && payload.synced !== true && prevStatus !== targetStatus && isEngineReady()) {
+          sendSessionAction(trayAction).catch(() => {});
+        } else {
+          refreshSession().catch(() => {});
+        }
+      });
+      safeListen('computer-voice-toggle', (event) => {
+        const payload = (event && event.payload && typeof event.payload === 'object') ? event.payload : {};
+        const desired = typeof payload.active === 'boolean' ? payload.active : !state.voiceActive;
+        if (desired) {
+          startVoiceSession(state.voiceMode === 'off' ? 'hands-free' : state.voiceMode).catch(() => {});
+        } else {
+          stopVoiceSession().catch(() => {});
+        }
+      });
+      safeListen('computer-preempt', (event) => {
+        const payload = (event && event.payload && typeof event.payload === 'object') ? event.payload : {};
+        if (state.taskController) {
+          try { state.taskController.abort(); } catch {}
+          state.taskController = null;
+        }
+        if (state.taskReader && typeof state.taskReader.cancel === 'function') {
+          try { state.taskReader.cancel().catch(() => {}); } catch {}
+          state.taskReader = null;
+        }
+        if (state.taskRunning) {
+          state.taskRunning = false;
+          renderTaskControls();
+        }
+        state.sessionStatus = 'paused';
+        renderSessionState();
+        const reasonText = payload.reason ? ` (${sanitizePlainError(payload.reason, '')})` : '';
+        const notice = `Preempted by user input — session paused${reasonText}`;
+        appendFeedItem({
+          kind: 'step',
+          label: 'Preempted',
+          detail: notice,
+          status: 'paused',
+        });
+        sessionFeedback.classList.remove('is-error', 'is-ok');
+        sessionFeedback.textContent = notice;
         refreshSession().catch(() => {});
       });
       safeListen('computer-confirm-decision', () => {
@@ -2281,7 +3358,11 @@
     }
 
     // Initial passive render (zero network calls until activated)
+    renderModeHint();
     renderSessionState();
+    renderTaskControls();
+    renderVoiceControls();
+    renderLiveFeed();
     renderPrivacyState();
     renderRoutePill();
     renderExecutionTargets();
@@ -2322,6 +3403,12 @@
       closeReplay,
       revokeCurrentFrameUrl,
       mapProviderError,
+      runTask: handleRunTask,
+      cancelTask: handleCancelTask,
+      clearLiveFeed,
+      startVoice: startVoiceSession,
+      stopVoice: stopVoiceSession,
+      sendVoicePtt,
       getState: () => ({ ...state }),
     };
   }

@@ -222,6 +222,9 @@ class ComputerTools:
         telemetry: Any = None,
         model: Optional[str] = None,
         ollama_base_url: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        local_only: bool = False,
         motor: Any = None,
         decider: Any = None,
         planner_fn: Optional[Callable[..., Any]] = None,
@@ -240,6 +243,9 @@ class ComputerTools:
         self.app_scope: TupleOrNone = tuple(app_scope) if app_scope else None
         self.model: Optional[str] = model
         self.ollama_base_url: Optional[str] = ollama_base_url
+        self.base_url: Optional[str] = base_url or ollama_base_url
+        self.api_key: Optional[str] = api_key
+        self.local_only: bool = bool(local_only)
         self.ollama_client: Any = None
         self.smart_screenshot: bool = bool(smart_screenshot)
 
@@ -312,6 +318,41 @@ class ComputerTools:
         self.preemption = preemption
         self.journal = journal
 
+        resolved_planner = planner_fn
+        is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)
+        if resolved_planner is None and is_ollama_target:
+            from .realtime.ollama_vision import (
+                OllamaVisionClient,
+                OllamaVisionConfig,
+                resolve_ollama_base_url,
+            )
+
+            resolved_url = resolve_ollama_base_url(self.base_url)
+            if self.local_only:
+                from .audio.providers import _is_loopback_url
+
+                if not _is_loopback_url(resolved_url):
+                    raise PermissionError(
+                        "local_only_blocked: remote OLLAMA_HOST is disallowed when local_only=True"
+                    )
+
+            self.ollama_client = OllamaVisionClient(
+                OllamaVisionConfig(
+                    model=model or "qwen3-vl:8b",
+                    base_url=resolved_url,
+                )
+            )
+            resolved_planner = self.ollama_client.plan_action
+        elif resolved_planner is None and model:
+            from .audio.providers import build_vlm_action_planner
+
+            resolved_planner = build_vlm_action_planner(
+                model=model,
+                api_key=self.api_key,
+                base_url=self.base_url,
+                local_only=self.local_only,
+            )
+
         register_notif = getattr(self.driver, "register_notification_handler", None)
         if callable(register_notif):
             def _on_bridge_stop(params: Dict[str, Any]) -> None:
@@ -320,24 +361,23 @@ class ComputerTools:
                 except Exception as exc:
                     logger.warning("bridge emergency stop handler failed: %s", exc)
 
+            def _on_bridge_preempt(params: Dict[str, Any]) -> None:
+                try:
+                    reason = str((params or {}).get("reason") or "bridge_preempt")
+                    preempt_fn = getattr(self.preemption, "preempt", None)
+                    if callable(preempt_fn):
+                        preempt_fn(reason)
+                    else:
+                        self.stop_computer_session()
+                except Exception as exc:
+                    logger.warning("bridge preempt handler failed: %s", exc)
+
             try:
                 register_notif("stop", _on_bridge_stop)
+                register_notif("preempt", _on_bridge_preempt)
                 register_notif("computer.emergency_stop", _on_bridge_stop)
-            except Exception:
-                pass
-
-        resolved_planner = planner_fn
-        is_ollama_target = _is_ollama_model_tag(model) or (ollama_base_url is not None)
-        if resolved_planner is None and is_ollama_target:
-            from .realtime.ollama_vision import OllamaVisionClient, OllamaVisionConfig
-
-            self.ollama_client = OllamaVisionClient(
-                OllamaVisionConfig(
-                    model=model or "qwen3-vl:8b",
-                    base_url=ollama_base_url,
-                )
-            )
-            resolved_planner = self.ollama_client.plan_action
+            except Exception as exc:
+                logger.debug("bridge notification registration skipped: %s", exc)
 
         self.engine = latency_engine or LatencyEngine(
             mode=self.mode,
@@ -588,10 +628,24 @@ class ComputerTools:
             self.stop_computer_session,
         ]
 
+    def get_tools(self, *, visual: bool = True) -> List[Callable[..., Any]]:
+        """Return agent-ready tools, including ``observe_screen_visual`` when ``visual=True``."""
+        if not visual:
+            return self.as_tools()
+        return [
+            self.observe_screen_visual,
+            self.observe_screen,
+            self.guide_highlight,
+            self.perform_action,
+            self.run_batched_plan,
+            self.stop_computer_session,
+        ]
+
     def as_all_tools(self) -> List[Callable[..., Any]]:
-        """Return the full list of callable tools including ``observe_region`` and ``wait_for_change``."""
+        """Return the full list of callable tools including visual observation, ROI crop, and change wait."""
         return [
             *self.as_tools(),
+            self.observe_screen_visual,
             self.observe_region,
             self.wait_for_change,
         ]
@@ -649,30 +703,147 @@ class ComputerTools:
         }
         return summary, diff_res.fingerprint
 
+    @staticmethod
+    def _extract_rect_tuple(rect: Any) -> Optional[Tuple[float, float, float, float]]:
+        if isinstance(rect, Mapping):
+            try:
+                return (
+                    float(rect["x"]),
+                    float(rect["y"]),
+                    float(rect["width"]),
+                    float(rect["height"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+        if all(hasattr(rect, attr) for attr in ("x", "y", "width", "height")):
+            try:
+                return (
+                    float(rect.x),
+                    float(rect.y),
+                    float(rect.width),
+                    float(rect.height),
+                )
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    @classmethod
+    def _all_secure_rects_covered(
+        cls,
+        discovered: Sequence[Any],
+        masked: Sequence[Any],
+        *,
+        tol: float = 5.0,
+    ) -> bool:
+        masked_tuples = [
+            t for t in (cls._extract_rect_tuple(m) for m in masked) if t is not None
+        ]
+        if not masked_tuples:
+            return len(discovered) == 0
+        for d in discovered:
+            dt = cls._extract_rect_tuple(d)
+            if dt is None:
+                return False
+            dx0, dy0, dw, dh = dt
+            dx1, dy1 = dx0 + dw, dy0 + dh
+            if not any(
+                mx0 - tol <= dx0
+                and my0 - tol <= dy0
+                and mx0 + mw + tol >= dx1
+                and my0 + mh + tol >= dy1
+                for mx0, my0, mw, mh in masked_tuples
+            ):
+                return False
+        return True
+
+    def _snapshot_a11y_for_display(
+        self,
+        *,
+        pid: Optional[int] = None,
+        redact_secrets: bool = True,
+        display_id: Optional[str] = None,
+    ) -> A11yTree:
+        """Call ``driver.snapshot_a11y`` forwarding ``display_id`` when supported."""
+        if display_id is not None and str(display_id).strip():
+            try:
+                return self.driver.snapshot_a11y(
+                    pid=pid,
+                    redact_secrets=redact_secrets,
+                    display_id=str(display_id).strip(),
+                )
+            except TypeError:
+                pass
+        return self.driver.snapshot_a11y(pid=pid, redact_secrets=redact_secrets)
+
     def _apply_secure_rect_masking(
         self,
         frame: FrameEnvelope,
         tree: Optional[A11yTree],
     ) -> Tuple[bool, int]:
-        """Mask secure rects on raw RGB/RGBA/BGRA frames; fail closed on unmaskable encoded frames.
+        """Mask secure rects on raw RGB/RGBA/BGRA frames; fail closed on unmaskable or partial scans.
 
         Returns ``(safe_to_emit, masked_count)``.
         """
-        if self.privacy is None or tree is None:
+        if self.privacy is None:
             return True, 0
-        from .privacy import collect_secure_rects
 
-        secure_rects = collect_secure_rects(tree)
-        if not secure_rects:
-            return True, 0
+        frame_meta = getattr(frame, "metadata", None)
+        meta_truncated = (
+            isinstance(frame_meta, Mapping)
+            and frame_meta.get("secure_rects_truncated") is True
+        )
+        pre_masked = (
+            isinstance(frame_meta, Mapping)
+            and frame_meta.get("secure_rects_masked") is True
+            and not meta_truncated
+        )
+        pre_count = 0
+        if pre_masked:
+            try:
+                pre_count = max(0, int(frame_meta.get("secure_rects_count", 0) or 0))
+            except (TypeError, ValueError):
+                pre_count = 0
 
         channels, _ = _detect_raw_pixel_spec(frame)
-        if (
+        is_raw = (
             channels is not None
             and frame.width > 0
             and frame.height > 0
             and len(frame.image_bytes) >= frame.width * frame.height * channels
-        ):
+        )
+
+        if tree is None:
+            if meta_truncated and not is_raw:
+                logger.warning(
+                    "Holding frame (fail-closed): native secure-rect scan was truncated on %r",
+                    frame.mime_type,
+                )
+                return False, 0
+            return True, pre_count
+
+        from .privacy import collect_secure_rects
+
+        secure_rects = collect_secure_rects(tree)
+        tree_truncated = bool(getattr(tree, "truncated", False))
+
+        # Fail closed if a truncated scan cannot guarantee every secure field was discovered.
+        if meta_truncated and not is_raw:
+            logger.warning(
+                "Holding frame (fail-closed): native secure-rect scan was truncated on %r",
+                frame.mime_type,
+            )
+            return False, 0
+
+        if tree_truncated and not pre_masked:
+            logger.warning(
+                "Holding frame (fail-closed): accessibility snapshot was truncated without complete pre-masking"
+            )
+            return False, 0
+
+        if not secure_rects:
+            return True, pre_count
+
+        if is_raw:
             frame.image_bytes = self.privacy.mask_secure_rects(
                 frame.image_bytes,
                 frame.width,
@@ -681,6 +852,32 @@ class ComputerTools:
                 channels=channels,
             )
             return True, len(secure_rects)
+
+        # Native Rust bridge pixel-masks AXSecureTextField rects prior to JPEG
+        # encoding and attests via frame.metadata["secure_rects_masked"] = True.
+        # Only trust pre-masking when it was complete (non-truncated) AND accounts
+        # for every secure rect discovered in Python's accessibility snapshot.
+        if pre_masked:
+            if pre_count < len(secure_rects):
+                logger.warning(
+                    "Holding frame (fail-closed): tree found %d secure_rect(s) but native capture only masked %d",
+                    len(secure_rects),
+                    pre_count,
+                )
+                return False, 0
+            masked_rects_meta = (
+                frame_meta.get("masked_secure_rects")
+                if isinstance(frame_meta, Mapping)
+                else None
+            )
+            if isinstance(masked_rects_meta, (list, tuple)) and not self._all_secure_rects_covered(
+                secure_rects, masked_rects_meta
+            ):
+                logger.warning(
+                    "Holding frame (fail-closed): discovered secure_rect(s) not covered by native masked_secure_rects"
+                )
+                return False, 0
+            return True, max(pre_count, len(secure_rects))
 
         # Fail closed: encoded or malformed frame with secure fields cannot be pixel-masked safely.
         logger.warning(
@@ -781,7 +978,11 @@ class ComputerTools:
         if need_a11y:
             t_a11y = time.perf_counter()
             try:
-                tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+                tree = self._snapshot_a11y_for_display(
+                    pid=pid,
+                    redact_secrets=True,
+                    display_id=display_id,
+                )
             except Exception as exc:
                 if include_a11y:
                     raise
@@ -857,6 +1058,21 @@ class ComputerTools:
 
         secure_rects_masked = 0
         if tree is not None:
+            # If capture resolved to a non-primary display while display_id was omitted,
+            # align the accessibility snapshot to that captured display before coverage checks.
+            if (
+                not display_id
+                and getattr(frame, "display_id", None)
+                and getattr(getattr(frame, "geometry", None), "is_primary", True) is False
+            ):
+                try:
+                    tree = self._snapshot_a11y_for_display(
+                        pid=pid,
+                        redact_secrets=True,
+                        display_id=frame.display_id,
+                    )
+                except Exception:
+                    pass
             safe_to_emit, secure_rects_masked = self._apply_secure_rect_masking(frame, tree)
             if not safe_to_emit:
                 return self._paused_response(
@@ -915,6 +1131,22 @@ class ComputerTools:
                 output=summary,
             )
         return summary
+
+    def observe_screen_visual(
+        self,
+        display_id: Optional[str] = None,
+        include_a11y: bool = True,
+    ) -> Any:
+        """Capture the current screen as a multimodal screenshot + redacted A11y summary.
+
+        Returns a ``ToolResult`` containing both structured metadata text and the
+        encoded screenshot ``image_part`` so vision-capable Chat agents can see the screen.
+        """
+        return self.observe_screen(
+            display_id=display_id,
+            include_a11y=include_a11y,
+            return_image=True,
+        )
 
     def observe(
         self,
@@ -1083,7 +1315,11 @@ class ComputerTools:
         tree: Optional[A11yTree] = None
         if self.privacy is not None:
             try:
-                tree = self.driver.snapshot_a11y(pid=pid, redact_secrets=True)
+                tree = self._snapshot_a11y_for_display(
+                    pid=pid,
+                    redact_secrets=True,
+                    display_id=display_id,
+                )
             except Exception as exc:
                 logger.warning(
                     "driver.snapshot_a11y() failed during privacy frame capture; failing closed: %s",
@@ -1679,7 +1915,10 @@ def computer_tools_from_config(config: Mapping[str, Any]) -> ComputerTools:
     driver = create_driver(driver_name)
 
     model = section.get("model")
-    ollama_base_url = section.get("ollama_base_url") or section.get("base_url")
+    ollama_base_url = section.get("ollama_base_url")
+    base_url = section.get("base_url")
+    api_key = section.get("api_key")
+    local_only = bool(section.get("local_only", False))
     smart_screenshot = bool(section.get("smart_screenshot", False))
     verify_post_action = bool(section.get("verify_post_action", False))
 
@@ -1690,6 +1929,9 @@ def computer_tools_from_config(config: Mapping[str, Any]) -> ComputerTools:
         safety=safety,
         model=str(model) if model else None,
         ollama_base_url=str(ollama_base_url) if ollama_base_url else None,
+        base_url=str(base_url) if base_url else None,
+        api_key=str(api_key) if api_key else None,
+        local_only=local_only,
         smart_screenshot=smart_screenshot,
         verify_post_action=verify_post_action,
     )

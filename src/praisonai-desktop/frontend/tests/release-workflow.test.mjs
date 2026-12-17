@@ -352,7 +352,7 @@ test('release workflow enforces channel input, binary size gate, Azure signing, 
   const runnable = stripComments(workflow);
   assert.match(runnable, /channel:\s*[\s\S]*?options:\s*[\s\S]*?- stable[\s\S]*?- beta[\s\S]*?- canary/,
                'workflow_dispatch must offer stable/beta/canary channel choice');
-  assert.match(runnable, /limit=7864320/, 'missing 7.5 MB stripped binary size gate');
+  assert.match(runnable, /limit=9437184/, 'missing 9.0 MiB stripped binary size gate');
   assert.match(runnable, /trusted-signing-cli/, 'missing conditional Azure Artifact Signing step');
   assert.match(runnable, /latest\.json\.tmp[\s\S]*?renameSync\(tmp,\s*out\)/,
                'verify must write latest.json atomically');

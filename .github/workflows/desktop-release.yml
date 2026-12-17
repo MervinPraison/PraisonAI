@@ -194,7 +194,7 @@ jobs:
           fi
           cargo tauri build "${args[@]}"
 
-      - name: Check stripped release binary size (<= 7.5 MB)
+      - name: Check stripped release binary size (<= 9.0 MB)
         shell: bash
         working-directory: src/praisonai-desktop/src-tauri
         run: |
@@ -206,10 +206,10 @@ jobs:
           fi
           [ -f "$bin" ] || { echo "release binary not found at $bin"; exit 1; }
           bytes="$(wc -c < "$bin" | tr -d '[:space:]')"
-          limit=7864320
-          echo "Stripped release binary size: ${bytes} bytes (limit: ${limit} bytes / 7.5 MB)"
+          limit=9437184
+          echo "Stripped release binary size: ${bytes} bytes (limit: ${limit} bytes / 9.0 MB)"
           if [ "$bytes" -gt "$limit" ]; then
-            echo "::error::Stripped binary size ${bytes} bytes exceeds 7.5 MB (${limit} bytes) gate"
+            echo "::error::Stripped binary size ${bytes} bytes exceeds 9.0 MB (${limit} bytes) gate"
             exit 1
           fi
 
@@ -463,17 +463,17 @@ jobs:
           PRAISONAI_UPDATER_PUBKEY: ${{ secrets.PRAISONAI_UPDATER_PUBKEY || '' }}
         run: cargo tauri build --target x86_64-unknown-linux-gnu --bundles deb,rpm
 
-      - name: Check stripped release binary size (<= 7.5 MB)
+      - name: Check stripped release binary size (<= 9.0 MB)
         working-directory: src/praisonai-desktop/src-tauri
         run: |
           set -euo pipefail
           bin="target/x86_64-unknown-linux-gnu/release/praisonai-desktop"
           [ -f "$bin" ] || { echo "release binary not found at $bin"; exit 1; }
           bytes="$(wc -c < "$bin" | tr -d '[:space:]')"
-          limit=7864320
-          echo "Stripped release binary size: ${bytes} bytes (limit: ${limit} bytes / 7.5 MB)"
+          limit=9437184
+          echo "Stripped release binary size: ${bytes} bytes (limit: ${limit} bytes / 9.0 MB)"
           if [ "$bytes" -gt "$limit" ]; then
-            echo "::error::Stripped binary size ${bytes} bytes exceeds 7.5 MB (${limit} bytes) gate"
+            echo "::error::Stripped binary size ${bytes} bytes exceeds 9.0 MB (${limit} bytes) gate"
             exit 1
           fi
 

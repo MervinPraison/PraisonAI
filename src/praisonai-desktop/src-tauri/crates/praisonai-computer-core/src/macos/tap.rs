@@ -12,8 +12,9 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+pub use crate::driver::PreemptionTrigger;
 use crate::driver::{DriverError, NativePreemptionMonitor, PreemptionEvent};
 use crate::schema::is_praisonai_event_tag;
 
@@ -34,6 +35,12 @@ pub const DEVICE_INDEPENDENT_MODIFIER_MASK: u64 = 0xFFFF_0000;
 
 /// CGEvent field `92` (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`).
 pub const CGEVENT_FIELD_HANDLING_WINDOW: i64 = 92;
+
+/// Maximum number of unread [`PreemptionEvent`] entries retained in the poll queue.
+///
+/// Oldest events are evicted via `pop_front()` once full so unread events never grow
+/// without bound.
+pub const MAX_QUEUED_PREEMPTION_EVENTS: usize = 256;
 
 /// Strip device-dependent bits from a raw `CGEventFlags` bitmask (Karabiner-safe).
 pub const fn normalize_modifier_flags(raw_flags: u64) -> u64 {
@@ -176,12 +183,58 @@ impl PreemptionStateMachine {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct TapThreadHandle {
+    run_loop_addr: usize,
+    stop_requested: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+fn stop_tap_handle(mut h: TapThreadHandle) {
+    h.stop_requested.store(true, Ordering::SeqCst);
+    let rl_ptr = h.run_loop_addr as *mut std::ffi::c_void;
+    if !rl_ptr.is_null() {
+        unsafe {
+            tap_ffi::CFRunLoopStop(rl_ptr);
+            tap_ffi::CFRunLoopWakeUp(rl_ptr);
+        }
+    }
+    if let Some(jh) = h.join_handle.take() {
+        if std::thread::current().id() != jh.thread().id() {
+            // Bounded retry loop closes any race where the initial CFRunLoopStop fires
+            // between `init_tx.send(...)` and `CFRunLoopRun()` entering its wait state.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !h.exited.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                if !rl_ptr.is_null() {
+                    unsafe {
+                        tap_ffi::CFRunLoopStop(rl_ptr);
+                        tap_ffi::CFRunLoopWakeUp(rl_ptr);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if h.exited.load(Ordering::Acquire) {
+                let _ = jh.join();
+            }
+        }
+    }
+    if !rl_ptr.is_null() {
+        unsafe {
+            tap_ffi::CFRelease(rl_ptr as *const std::ffi::c_void);
+        }
+    }
+}
+
 /// Passive macOS preemption monitor wrapping [`PreemptionStateMachine`] behind
-/// [`NativePreemptionMonitor`].
+/// [`NativePreemptionMonitor`], plus live `CGEventTapCreate` + `CFRunLoop` integration.
 pub struct MacPreemptionMonitor {
-    running: AtomicBool,
-    state: Mutex<PreemptionStateMachine>,
-    queue: Mutex<VecDeque<PreemptionEvent>>,
+    running: Arc<AtomicBool>,
+    state: Arc<Mutex<PreemptionStateMachine>>,
+    queue: Arc<Mutex<VecDeque<PreemptionEvent>>>,
+    #[cfg(target_os = "macos")]
+    tap_handle: Mutex<Option<TapThreadHandle>>,
 }
 
 impl Default for MacPreemptionMonitor {
@@ -193,9 +246,11 @@ impl Default for MacPreemptionMonitor {
 impl MacPreemptionMonitor {
     pub fn new() -> Self {
         Self {
-            running: AtomicBool::new(false),
-            state: Mutex::new(PreemptionStateMachine::new()),
-            queue: Mutex::new(VecDeque::new()),
+            running: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(PreemptionStateMachine::new())),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(target_os = "macos")]
+            tap_handle: Mutex::new(None),
         }
     }
 
@@ -216,19 +271,12 @@ impl MacPreemptionMonitor {
     /// Feed a passively observed raw event into the state machine and enqueue any resulting
     /// [`PreemptionEvent`].
     pub fn ingest_raw_event(&self, event: &TapRawEvent) -> Option<PreemptionEvent> {
-        if !self.is_running() {
-            return None;
-        }
-        let emitted = {
-            let mut guard = self.state.lock().ok()?;
-            guard.classify(event)
-        };
-        if let Some(ref ev) = emitted {
-            if let Ok(mut q) = self.queue.lock() {
-                q.push_back(ev.clone());
-            }
-        }
-        emitted
+        ingest_raw_event_shared(&self.running, &self.state, &self.queue, event)
+    }
+
+    /// Alias for [`Self::ingest_raw_event`] used by live tap callbacks.
+    pub fn process_raw_event(&self, event: &TapRawEvent) -> Option<PreemptionEvent> {
+        self.ingest_raw_event(event)
     }
 
     /// Returns `true` if a `TapDisabledByTimeout` event requested tap re-enablement.
@@ -245,6 +293,133 @@ impl MacPreemptionMonitor {
             s.clear_reenable_flag();
         }
     }
+
+    /// Start a real passive `kCGEventTapOptionListenOnly` session event tap on a dedicated
+    /// `CFRunLoop` background thread and invoke `on_preempt` whenever Double-Esc or
+    /// `>= 30 pt` physical pointer movement/drag occurs.
+    ///
+    /// Returns `Err("accessibility_required")` cleanly without panicking if `CGEventTapCreate`
+    /// returns `NULL` (e.g. Accessibility permission is not granted).
+    pub fn start_with_callback(
+        &self,
+        on_preempt: Arc<dyn Fn(PreemptionTrigger) + Send + Sync>,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            // Hold `tap_handle` across check-stop-spawn-store so concurrent starts can never
+            // leak a background thread or `CFRunLoop`.
+            let mut handle_guard = self
+                .tap_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = handle_guard.take() {
+                self.running.store(false, Ordering::SeqCst);
+                stop_tap_handle(prev);
+            }
+
+            if let Ok(mut state) = self.state.lock() {
+                state.reset_run_state();
+            }
+            if let Ok(mut q) = self.queue.lock() {
+                q.clear();
+            }
+
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<usize, String>>(1);
+            let running = Arc::clone(&self.running);
+            let state = Arc::clone(&self.state);
+            let stop_requested = Arc::new(AtomicBool::new(false));
+            let exited = Arc::new(AtomicBool::new(false));
+            let stop_req_thread = Arc::clone(&stop_requested);
+            let exited_thread = Arc::clone(&exited);
+
+            let join_handle = std::thread::Builder::new()
+                .name("praisonai-cg-event-tap".to_string())
+                .spawn(move || {
+                    run_macos_event_tap_loop(
+                        running,
+                        state,
+                        on_preempt,
+                        stop_req_thread,
+                        exited_thread,
+                        init_tx,
+                    );
+                })
+                .map_err(|err| format!("failed to spawn macOS event tap thread: {err}"))?;
+
+            match init_rx.recv() {
+                Ok(Ok(run_loop_addr)) => {
+                    *handle_guard = Some(TapThreadHandle {
+                        run_loop_addr,
+                        stop_requested,
+                        exited,
+                        join_handle: Some(join_handle),
+                    });
+                    Ok(())
+                }
+                Ok(Err(reason)) => {
+                    self.running.store(false, Ordering::SeqCst);
+                    let _ = join_handle.join();
+                    Err(reason)
+                }
+                Err(_) => {
+                    self.running.store(false, Ordering::SeqCst);
+                    let _ = join_handle.join();
+                    Err("event tap thread exited unexpectedly during startup".to_string())
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = on_preempt;
+            Err("macos_required".to_string())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stop_live_tap(&self) {
+        let handle = self
+            .tap_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            stop_tap_handle(h);
+        }
+    }
+}
+
+impl Drop for MacPreemptionMonitor {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn classify_raw_event_shared(
+    running: &AtomicBool,
+    state: &Mutex<PreemptionStateMachine>,
+    event: &TapRawEvent,
+) -> Option<PreemptionEvent> {
+    if !running.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut guard = state.lock().ok()?;
+    guard.classify(event)
+}
+
+fn ingest_raw_event_shared(
+    running: &AtomicBool,
+    state: &Mutex<PreemptionStateMachine>,
+    queue: &Mutex<VecDeque<PreemptionEvent>>,
+    event: &TapRawEvent,
+) -> Option<PreemptionEvent> {
+    let emitted = classify_raw_event_shared(running, state, event)?;
+    if let Ok(mut q) = queue.lock() {
+        while q.len() >= MAX_QUEUED_PREEMPTION_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(emitted.clone());
+    }
+    Some(emitted)
 }
 
 impl NativePreemptionMonitor for MacPreemptionMonitor {
@@ -258,6 +433,8 @@ impl NativePreemptionMonitor for MacPreemptionMonitor {
 
     fn stop(&self) -> Result<(), DriverError> {
         self.running.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        self.stop_live_tap();
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
         }
@@ -270,6 +447,239 @@ impl NativePreemptionMonitor for MacPreemptionMonitor {
 
     fn poll_event(&self) -> Option<PreemptionEvent> {
         self.queue.lock().ok()?.pop_front()
+    }
+}
+
+/// Returns `true` when `event` represents a physical user preemption trigger suitable for
+/// notifying live `start_with_callback` listeners.
+pub const fn is_user_preemption_trigger(event: &PreemptionEvent) -> bool {
+    matches!(
+        event,
+        PreemptionEvent::DoubleEscape { .. }
+            | PreemptionEvent::PhysicalMouseTakeover { .. }
+            | PreemptionEvent::PhysicalKeyInterrupt { .. }
+    )
+}
+
+#[cfg(target_os = "macos")]
+mod tap_ffi {
+    use std::ffi::c_void;
+
+    pub type CGEventTapCallBack = unsafe extern "C" fn(
+        proxy: *mut c_void,
+        event_type: u32,
+        event: *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+
+    pub const K_CG_SESSION_EVENT_TAP: u32 = 1;
+    pub const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    pub const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    pub const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        pub fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> *mut c_void;
+        pub fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        pub static kCFRunLoopCommonModes: *const c_void;
+        pub fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: *mut c_void,
+            order: isize,
+        ) -> *mut c_void;
+        pub fn CFMachPortInvalidate(port: *mut c_void);
+        pub fn CFRunLoopGetCurrent() -> *mut c_void;
+        pub fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        pub fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        pub fn CFRunLoopRun();
+        pub fn CFRunLoopStop(rl: *mut c_void);
+        pub fn CFRunLoopWakeUp(rl: *mut c_void);
+        pub fn CFRetain(cf: *const c_void) -> *const c_void;
+        pub fn CFRelease(cf: *const c_void);
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct TapCallbackContext {
+    running: Arc<AtomicBool>,
+    state: Arc<Mutex<PreemptionStateMachine>>,
+    on_preempt: Arc<dyn Fn(PreemptionTrigger) + Send + Sync>,
+    tap_port: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+}
+
+#[cfg(target_os = "macos")]
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn cg_event_tap_callback(
+    _proxy: *mut std::ffi::c_void,
+    event_type: u32,
+    event: *mut std::ffi::c_void,
+    user_info: *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if user_info.is_null() {
+            return event;
+        }
+        let ctx = unsafe { &*(user_info.cast::<TapCallbackContext>()) };
+
+        if event_type == tap_ffi::K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+            let port = ctx.tap_port.load(Ordering::Acquire);
+            if !port.is_null() {
+                unsafe {
+                    tap_ffi::CGEventTapEnable(port, true);
+                }
+            }
+            let raw = TapRawEvent {
+                kind: TapRawEventKind::TapDisabledByTimeout,
+                timestamp_ms: now_epoch_ms(),
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            };
+            let _ = classify_raw_event_shared(&ctx.running, &ctx.state, &raw);
+            if let Ok(mut s) = ctx.state.lock() {
+                s.clear_reenable_flag();
+            }
+            return event;
+        }
+
+        if event.is_null() || !ctx.running.load(Ordering::Acquire) {
+            return event;
+        }
+
+        let cg_event = unsafe { &*(event.cast::<objc2_core_graphics::CGEvent>()) };
+        let cg_type = objc2_core_graphics::CGEventType(event_type);
+        let raw = extract_raw_event_from_cg(cg_type, cg_event, now_epoch_ms());
+        // Live callback path delivers directly to `on_preempt` without accumulating unread
+        // events into `MacPreemptionMonitor::queue`.
+        if let Some(ev) = classify_raw_event_shared(&ctx.running, &ctx.state, &raw) {
+            if is_user_preemption_trigger(&ev) {
+                (ctx.on_preempt)(ev);
+            }
+        }
+
+        event
+    }))
+    .unwrap_or(event)
+}
+
+#[cfg(target_os = "macos")]
+struct TapExitGuard(Arc<AtomicBool>);
+
+#[cfg(target_os = "macos")]
+impl Drop for TapExitGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_event_tap_loop(
+    running: Arc<AtomicBool>,
+    state: Arc<Mutex<PreemptionStateMachine>>,
+    on_preempt: Arc<dyn Fn(PreemptionTrigger) + Send + Sync>,
+    stop_requested: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    init_tx: std::sync::mpsc::SyncSender<Result<usize, String>>,
+) {
+    use objc2_core_graphics::CGEventType;
+    use std::ffi::c_void;
+    use std::ptr::null;
+    use std::sync::atomic::AtomicPtr;
+
+    let _exit_guard = TapExitGuard(exited);
+
+    let mask: u64 = (1u64 << CGEventType::KeyDown.0)
+        | (1u64 << CGEventType::MouseMoved.0)
+        | (1u64 << CGEventType::LeftMouseDown.0)
+        | (1u64 << CGEventType::RightMouseDown.0)
+        | (1u64 << CGEventType::OtherMouseDown.0)
+        | (1u64 << CGEventType::LeftMouseDragged.0)
+        | (1u64 << CGEventType::RightMouseDragged.0)
+        | (1u64 << CGEventType::OtherMouseDragged.0);
+
+    let ctx = Box::new(TapCallbackContext {
+        running: Arc::clone(&running),
+        state,
+        on_preempt,
+        tap_port: AtomicPtr::new(std::ptr::null_mut()),
+    });
+    let ctx_ptr = Box::into_raw(ctx);
+
+    let tap_port = unsafe {
+        tap_ffi::CGEventTapCreate(
+            tap_ffi::K_CG_SESSION_EVENT_TAP,
+            tap_ffi::K_CG_HEAD_INSERT_EVENT_TAP,
+            tap_ffi::K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+            mask,
+            cg_event_tap_callback,
+            ctx_ptr.cast::<c_void>(),
+        )
+    };
+
+    if tap_port.is_null() {
+        unsafe {
+            drop(Box::from_raw(ctx_ptr));
+        }
+        let _ = init_tx.send(Err("accessibility_required".to_string()));
+        return;
+    }
+
+    unsafe {
+        (*ctx_ptr).tap_port.store(tap_port, Ordering::Release);
+    }
+
+    let run_loop_source = unsafe { tap_ffi::CFMachPortCreateRunLoopSource(null(), tap_port, 0) };
+    if run_loop_source.is_null() {
+        unsafe {
+            tap_ffi::CFMachPortInvalidate(tap_port);
+            tap_ffi::CFRelease(tap_port as *const c_void);
+            drop(Box::from_raw(ctx_ptr));
+        }
+        let _ = init_tx.send(Err("failed to create CFRunLoopSource for CGEventTap".to_string()));
+        return;
+    }
+
+    let run_loop = unsafe { tap_ffi::CFRunLoopGetCurrent() };
+    unsafe {
+        // Retain one reference owned by `TapThreadHandle` for thread-safe `CFRunLoopStop`.
+        tap_ffi::CFRetain(run_loop as *const c_void);
+        tap_ffi::CFRunLoopAddSource(run_loop, run_loop_source, tap_ffi::kCFRunLoopCommonModes);
+        tap_ffi::CGEventTapEnable(tap_port, true);
+    }
+
+    running.store(true, Ordering::SeqCst);
+    let _ = init_tx.send(Ok(run_loop as usize));
+
+    if !stop_requested.load(Ordering::SeqCst) {
+        unsafe {
+            tap_ffi::CFRunLoopRun();
+        }
+    }
+    unsafe {
+        tap_ffi::CGEventTapEnable(tap_port, false);
+        tap_ffi::CFRunLoopRemoveSource(run_loop, run_loop_source, tap_ffi::kCFRunLoopCommonModes);
+        tap_ffi::CFMachPortInvalidate(tap_port);
+        tap_ffi::CFRelease(run_loop_source as *const c_void);
+        tap_ffi::CFRelease(tap_port as *const c_void);
+        drop(Box::from_raw(ctx_ptr));
     }
 }
 
@@ -304,7 +714,10 @@ pub fn extract_raw_event_from_cg(
                 is_autorepeat,
             }
         }
-        CGEventType::MouseMoved => {
+        CGEventType::MouseMoved
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => {
             let loc = CGEvent::location(Some(event));
             TapRawEventKind::MouseMoved { x: loc.x, y: loc.y }
         }
@@ -497,5 +910,158 @@ mod tests {
 
         // Karabiner device-dependent lower 16 bits stripped cleanly.
         assert_eq!(normalize_modifier_flags(0x0012_0108), 0x0012_0000);
+    }
+
+    #[test]
+    fn start_with_callback_handles_accessibility_state_cleanly_and_classifies_triggers() {
+        assert!(is_user_preemption_trigger(&PreemptionTrigger::DoubleEscape {
+            elapsed_ms: 120
+        }));
+        assert!(is_user_preemption_trigger(
+            &PreemptionTrigger::PhysicalMouseTakeover { distance_pt: 45.0 }
+        ));
+        assert!(!is_user_preemption_trigger(
+            &PreemptionTrigger::TapReenabledAfterTimeout
+        ));
+
+        let monitor = MacPreemptionMonitor::new();
+        let res = monitor.start_with_callback(Arc::new(|_trigger| {}));
+        match res {
+            Ok(()) => {
+                assert!(monitor.is_running());
+                monitor.stop().expect("stop live tap cleanly");
+                assert!(!monitor.is_running());
+            }
+            Err(err) => {
+                // On headless / ungranted CI runners, returns structured error without panicking.
+                assert!(!err.is_empty());
+                assert!(!monitor.is_running());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cg_event_tap_callback_catches_panics_and_never_unwinds_across_ffi() {
+        use objc2_core_graphics::{CGEvent, CGEventType};
+        use std::sync::atomic::AtomicPtr;
+
+        let running = Arc::new(AtomicBool::new(true));
+        let state = Arc::new(Mutex::new(PreemptionStateMachine::new()));
+        // Prime first Escape press so the next Escape press immediately fires `on_preempt`.
+        let _ = classify_raw_event_shared(
+            &running,
+            &state,
+            &TapRawEvent {
+                kind: TapRawEventKind::KeyDown {
+                    keycode: MACOS_KEYCODE_ESCAPE,
+                    is_autorepeat: false,
+                },
+                timestamp_ms: now_epoch_ms(),
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            },
+        );
+        let ctx = TapCallbackContext {
+            running,
+            state,
+            on_preempt: Arc::new(|_| panic!("simulated panic inside preemption callback")),
+            tap_port: AtomicPtr::new(std::ptr::null_mut()),
+        };
+        let ev = CGEvent::new_keyboard_event(None, MACOS_KEYCODE_ESCAPE, true)
+            .expect("create synthetic Escape CGEvent");
+        let ev_ptr = std::ptr::from_ref(&*ev) as *mut std::ffi::c_void;
+        let ctx_ptr = std::ptr::from_ref(&ctx) as *mut std::ffi::c_void;
+        let ret = unsafe {
+            cg_event_tap_callback(
+                std::ptr::null_mut(),
+                CGEventType::KeyDown.0,
+                ev_ptr,
+                ctx_ptr,
+            )
+        };
+        assert_eq!(ret, ev_ptr, "callback must swallow panic and return event");
+    }
+
+    #[test]
+    fn concurrent_start_and_stop_do_not_deadlock() {
+        let monitor = Arc::new(MacPreemptionMonitor::new());
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let m = Arc::clone(&monitor);
+            threads.push(std::thread::spawn(move || {
+                let _ = m.start_with_callback(Arc::new(|_| {}));
+                let _ = m.stop();
+            }));
+        }
+        for t in threads {
+            t.join().expect("concurrent start/stop thread panicked");
+        }
+        assert!(!monitor.is_running());
+    }
+
+    #[test]
+    fn preemption_event_queue_stays_bounded_at_256_after_1000_events() {
+        let monitor = MacPreemptionMonitor::new();
+        monitor.start().expect("start monitor");
+
+        // Establish initial mouse anchor at x = 0.0.
+        assert_eq!(
+            monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 0.0, y: 0.0 },
+                timestamp_ms: 1,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            }),
+            None
+        );
+
+        // Emit 1,000 physical mouse takeover events with monotonically increasing step size
+        // so we can verify both the <= 256 cap and oldest-first eviction.
+        let mut x = 0.0;
+        for i in 1..=1_000usize {
+            let step = 30.0 + i as f64;
+            x += step;
+            let emitted = monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x, y: 0.0 },
+                timestamp_ms: 1 + i as u64,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            });
+            assert!(matches!(
+                emitted,
+                Some(PreemptionEvent::PhysicalMouseTakeover { .. })
+            ));
+        }
+
+        let queued_len = monitor.queue.lock().unwrap().len();
+        assert!(
+            queued_len <= MAX_QUEUED_PREEMPTION_EVENTS,
+            "queue length {queued_len} exceeded MAX_QUEUED_PREEMPTION_EVENTS ({MAX_QUEUED_PREEMPTION_EVENTS})"
+        );
+        assert_eq!(queued_len, MAX_QUEUED_PREEMPTION_EVENTS);
+
+        let mut drained = Vec::new();
+        while let Some(ev) = monitor.poll_event() {
+            drained.push(ev);
+        }
+        assert_eq!(drained.len(), MAX_QUEUED_PREEMPTION_EVENTS);
+        // Oldest surviving event should be iteration 1_000 - 256 + 1 = 745 (step = 775.0).
+        match drained.first() {
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) => {
+                assert!((distance_pt - 775.0).abs() < 1e-6, "got {distance_pt}");
+            }
+            other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
+        }
+        // Newest surviving event should be iteration 1_000 (step = 1030.0).
+        match drained.last() {
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) => {
+                assert!((distance_pt - 1030.0).abs() < 1e-6, "got {distance_pt}");
+            }
+            other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
+        }
     }
 }

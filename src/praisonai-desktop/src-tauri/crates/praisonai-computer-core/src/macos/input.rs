@@ -35,6 +35,69 @@ pub const CGEVENT_FIELD_WINDOW_HANDLE_EVENT: i64 = 92;
 /// Zero suppression interval so physical user HID input is never suppressed after synthetic posts.
 pub const LOCAL_EVENTS_SUPPRESSION_INTERVAL_SECS: f64 = 0.0;
 
+/// Dwell duration between synthetic mouse-down and mouse-up so Chromium/Electron/macOS buttons
+/// never drop zero-delay clicks.
+pub const CLICK_HOLD_DURATION_MS: u64 = 12;
+
+/// Delay between consecutive taps in a synthetic double/triple click.
+pub const MULTI_CLICK_GAP_MS: u64 = 25;
+
+/// macOS virtual keycode for Return (`kVK_Return = 0x24`).
+pub const MACOS_KEYCODE_RETURN: u16 = 0x24;
+
+/// macOS virtual keycode for Tab (`kVK_Tab = 0x30`).
+pub const MACOS_KEYCODE_TAB: u16 = 0x30;
+
+/// Segmented text dispatch step separating raw Unicode chunks from Return/Tab hardware keycodes.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypeTextSegment {
+    Unicode(String),
+    ReturnKey,
+    TabKey,
+}
+
+/// Split text for `TypeText` so `\n` (and `\r\n`) dispatch as Return (`0x24`) and `\t` dispatches
+/// as Tab (`0x30`) rather than `CGEventKeyboardSetUnicodeString` with keycode 0.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn split_type_text_segments(text: &str) -> Vec<TypeTextSegment> {
+    let mut segments = Vec::new();
+    let mut buf = String::new();
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !buf.is_empty() {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut buf)));
+                }
+                segments.push(TypeTextSegment::ReturnKey);
+            }
+            '\n' => {
+                if !buf.is_empty() {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut buf)));
+                }
+                segments.push(TypeTextSegment::ReturnKey);
+            }
+            '\t' => {
+                if !buf.is_empty() {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut buf)));
+                }
+                segments.push(TypeTextSegment::TabKey);
+            }
+            other => buf.push(other),
+        }
+    }
+
+    if !buf.is_empty() {
+        segments.push(TypeTextSegment::Unicode(buf));
+    }
+    segments
+}
+
 /// Pure metadata attached to every synthetic macOS `CGEvent` emitted by [`MacInputDriver`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SyntheticEventMeta {
@@ -156,6 +219,18 @@ impl MacInputDriver {
     }
 }
 
+/// Fail-closed Accessibility permission guard enforced before posting any synthetic `CGEvent`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn require_accessibility_permission(state: PermissionState) -> Result<(), DriverError> {
+    if state == PermissionState::Granted {
+        Ok(())
+    } else {
+        Err(DriverError::PermissionDenied(
+            "macOS Accessibility permission is required to move the mouse or type. Grant Accessibility to PraisonAI in System Settings → Privacy & Security → Accessibility.".to_string(),
+        ))
+    }
+}
+
 impl NativeInputDriver for MacInputDriver {
     fn dispatch(&self, action: &InputAction, displays: &[DisplayInfo]) -> Result<(), DriverError> {
         if !self.flags.native_driver {
@@ -167,6 +242,7 @@ impl NativeInputDriver for MacInputDriver {
 
         #[cfg(target_os = "macos")]
         {
+            require_accessibility_permission(self.accessibility_permission())?;
             dispatch_macos_action(self.synthetic_event_meta(), self.layout, action, displays)
         }
         #[cfg(not(target_os = "macos"))]
@@ -311,11 +387,24 @@ fn dispatch_macos_action(
             let point = CGPoint::new(px, py);
             let click_count = (*clicks).max(1);
 
-            // Pre-construct every (down, up) pair before posting any down event so a
-            // CGEvent constructor returning None can never leave a mouse button stuck down.
+            // Pre-construct initial MouseMoved plus every (down, up) pair before posting any
+            // down event so a CGEvent constructor returning None can never leave a button stuck.
+            let hold_sleep = std::time::Duration::from_millis(CLICK_HOLD_DURATION_MS);
+            let gap_sleep = std::time::Duration::from_millis(MULTI_CLICK_GAP_MS);
             dispatch_preconstructed_events(
                 || {
-                    let mut events = Vec::with_capacity(usize::from(click_count) * 2);
+                    let mut events = Vec::with_capacity(usize::from(click_count) * 2 + 1);
+                    let move_ev = CGEvent::new_mouse_event(
+                        Some(&source),
+                        CGEventType::MouseMoved,
+                        point,
+                        CGMouseButton::Left,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create click pre-move CGEvent".to_string())
+                    })?;
+                    events.push((move_ev, std::time::Duration::from_millis(4)));
+
                     for click_idx in 1..=click_count {
                         let down =
                             CGEvent::new_mouse_event(Some(&source), down_ty, point, cg_btn)
@@ -341,8 +430,13 @@ fn dispatch_macos_action(
                             CGEventField::MouseEventClickState,
                             i64::from(click_idx),
                         );
-                        events.push((down, std::time::Duration::ZERO));
-                        events.push((up, std::time::Duration::ZERO));
+                        events.push((down, hold_sleep));
+                        let after_up = if click_idx < click_count {
+                            gap_sleep
+                        } else {
+                            std::time::Duration::ZERO
+                        };
+                        events.push((up, after_up));
                     }
                     Ok(events)
                 },
@@ -377,11 +471,22 @@ fn dispatch_macos_action(
                 std::time::Duration::ZERO
             };
 
-            // Pre-construct down, all bounded intermediate drag events, and up BEFORE posting
-            // down so a constructor failure can never leave the mouse button stuck down.
+            // Pre-construct initial MouseMoved, down, all bounded intermediate drag events, and
+            // up BEFORE posting down so a constructor failure can never leave a button stuck down.
             dispatch_preconstructed_events(
                 || {
-                    let mut events = Vec::with_capacity(steps as usize + 2);
+                    let mut events = Vec::with_capacity(steps as usize + 3);
+                    let move_start = CGEvent::new_mouse_event(
+                        Some(&source),
+                        CGEventType::MouseMoved,
+                        CGPoint::new(sx, sy),
+                        CGMouseButton::Left,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create drag pre-move CGEvent".to_string())
+                    })?;
+                    events.push((move_start, std::time::Duration::from_millis(4)));
+
                     let down = CGEvent::new_mouse_event(
                         Some(&source),
                         down_ty,
@@ -455,50 +560,95 @@ fn dispatch_macos_action(
             Ok(())
         }
         InputAction::TypeText { text } => {
-            for chunk in chunk_utf16_for_cgevent(text, DEFAULT_CGEVENT_MAX_UTF16_UNITS) {
-                // Pre-construct both down and up events before posting down so keyup
-                // construction failure can never leave a key stuck down.
-                dispatch_preconstructed_events(
-                    || {
-                        let down =
-                            CGEvent::new_keyboard_event(Some(&source), 0, true).ok_or_else(
-                                || {
-                                    DriverError::Backend(
-                                        "failed to create unicode keydown CGEvent".to_string(),
-                                    )
-                                },
-                            )?;
-                        unsafe {
-                            CGEvent::keyboard_set_unicode_string(
-                                Some(&down),
-                                chunk.len() as _,
-                                chunk.as_ptr(),
-                            );
-                        }
+            for segment in split_type_text_segments(text) {
+                match segment {
+                    TypeTextSegment::ReturnKey | TypeTextSegment::TabKey => {
+                        let keycode = match segment {
+                            TypeTextSegment::ReturnKey => MACOS_KEYCODE_RETURN,
+                            TypeTextSegment::TabKey => MACOS_KEYCODE_TAB,
+                            TypeTextSegment::Unicode(_) => unreachable!(),
+                        };
+                        dispatch_preconstructed_events(
+                            || {
+                                let down =
+                                    CGEvent::new_keyboard_event(Some(&source), keycode, true)
+                                        .ok_or_else(|| {
+                                            DriverError::Backend(
+                                                "failed to create control keydown CGEvent"
+                                                    .to_string(),
+                                            )
+                                        })?;
+                                CGEvent::set_flags(Some(&down), CGEventFlags(0));
 
-                        let up =
-                            CGEvent::new_keyboard_event(Some(&source), 0, false).ok_or_else(
-                                || {
-                                    DriverError::Backend(
-                                        "failed to create unicode keyup CGEvent".to_string(),
-                                    )
-                                },
-                            )?;
-                        unsafe {
-                            CGEvent::keyboard_set_unicode_string(
-                                Some(&up),
-                                chunk.len() as _,
-                                chunk.as_ptr(),
-                            );
-                        }
+                                let up =
+                                    CGEvent::new_keyboard_event(Some(&source), keycode, false)
+                                        .ok_or_else(|| {
+                                            DriverError::Backend(
+                                                "failed to create control keyup CGEvent"
+                                                    .to_string(),
+                                            )
+                                        })?;
+                                CGEvent::set_flags(Some(&up), CGEventFlags(0));
 
-                        Ok(vec![
-                            (down, std::time::Duration::ZERO),
-                            (up, std::time::Duration::ZERO),
-                        ])
-                    },
-                    |ev| post_event(ev),
-                )?;
+                                Ok(vec![
+                                    (down, std::time::Duration::ZERO),
+                                    (up, std::time::Duration::ZERO),
+                                ])
+                            },
+                            |ev| post_event(ev),
+                        )?;
+                    }
+                    TypeTextSegment::Unicode(seg_text) => {
+                        for chunk in
+                            chunk_utf16_for_cgevent(&seg_text, DEFAULT_CGEVENT_MAX_UTF16_UNITS)
+                        {
+                            // Pre-construct both down and up events before posting down so keyup
+                            // construction failure can never leave a key stuck down. Explicitly
+                            // clear modifier flags so held modifiers cannot corrupt typed text.
+                            dispatch_preconstructed_events(
+                                || {
+                                    let down = CGEvent::new_keyboard_event(Some(&source), 0, true)
+                                        .ok_or_else(|| {
+                                            DriverError::Backend(
+                                                "failed to create unicode keydown CGEvent"
+                                                    .to_string(),
+                                            )
+                                        })?;
+                                    CGEvent::set_flags(Some(&down), CGEventFlags(0));
+                                    unsafe {
+                                        CGEvent::keyboard_set_unicode_string(
+                                            Some(&down),
+                                            chunk.len() as _,
+                                            chunk.as_ptr(),
+                                        );
+                                    }
+
+                                    let up = CGEvent::new_keyboard_event(Some(&source), 0, false)
+                                        .ok_or_else(|| {
+                                            DriverError::Backend(
+                                                "failed to create unicode keyup CGEvent"
+                                                    .to_string(),
+                                            )
+                                        })?;
+                                    CGEvent::set_flags(Some(&up), CGEventFlags(0));
+                                    unsafe {
+                                        CGEvent::keyboard_set_unicode_string(
+                                            Some(&up),
+                                            chunk.len() as _,
+                                            chunk.as_ptr(),
+                                        );
+                                    }
+
+                                    Ok(vec![
+                                        (down, std::time::Duration::ZERO),
+                                        (up, std::time::Duration::ZERO),
+                                    ])
+                                },
+                                |ev| post_event(ev),
+                            )?;
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -666,5 +816,68 @@ mod tests {
         )
         .expect("paired dispatch succeeds");
         assert_eq!(posted_ok, vec!["down", "drag", "up"]);
+    }
+
+    #[test]
+    fn type_text_segments_split_newlines_and_tabs_into_hardware_keycodes() {
+        let segs = split_type_text_segments("hello\tworld\nline2\r\nend");
+        assert_eq!(
+            segs,
+            vec![
+                TypeTextSegment::Unicode("hello".to_string()),
+                TypeTextSegment::TabKey,
+                TypeTextSegment::Unicode("world".to_string()),
+                TypeTextSegment::ReturnKey,
+                TypeTextSegment::Unicode("line2".to_string()),
+                TypeTextSegment::ReturnKey,
+                TypeTextSegment::Unicode("end".to_string()),
+            ]
+        );
+        assert_eq!(MACOS_KEYCODE_RETURN, 0x24);
+        assert_eq!(MACOS_KEYCODE_TAB, 0x30);
+        assert_eq!(CLICK_HOLD_DURATION_MS, 12);
+        assert_eq!(MULTI_CLICK_GAP_MS, 25);
+    }
+
+    #[test]
+    fn require_accessibility_permission_fails_closed_when_not_granted() {
+        assert_eq!(
+            require_accessibility_permission(PermissionState::Granted),
+            Ok(())
+        );
+        for state in [
+            PermissionState::Denied,
+            PermissionState::GrantedNeedsRestart,
+            PermissionState::RevokedButCached,
+            PermissionState::Unknown,
+        ] {
+            let err = require_accessibility_permission(state).unwrap_err();
+            assert!(
+                matches!(err, DriverError::PermissionDenied(ref msg) if msg.contains("Accessibility")),
+                "expected PermissionDenied for {state:?}, got {err:?}"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let driver = MacInputDriver::with_flags(RuntimeFeatureFlags {
+                native_overlay: true,
+                native_driver: true,
+                aec_enabled: true,
+            });
+            if driver.accessibility_permission() != PermissionState::Granted
+                && !driver.is_secure_input_active()
+            {
+                let err = driver
+                    .dispatch(
+                        &InputAction::TypeText {
+                            text: "test".to_string(),
+                        },
+                        &sample_displays(),
+                    )
+                    .unwrap_err();
+                assert!(matches!(err, DriverError::PermissionDenied(_)));
+            }
+        }
     }
 }

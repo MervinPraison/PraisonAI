@@ -267,6 +267,112 @@ impl DisplayInfo {
     }
 }
 
+/// Normalized bounding rectangle in `NORM1000` (`[0.0, 1000.0]`) display coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl NormalizedRect {
+    /// Convert a display-space logical rectangle into a clamped `NORM1000` rectangle.
+    ///
+    /// Returns `None` if dimensions are non-finite or non-positive.
+    pub fn from_logical_bounds(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        display_width: f64,
+        display_height: f64,
+    ) -> Option<Self> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || !display_width.is_finite()
+            || !display_height.is_finite()
+            || display_width <= 0.0
+            || display_height <= 0.0
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return None;
+        }
+        let x0 = ((x / display_width) * 1000.0).clamp(0.0, 1000.0);
+        let y0 = ((y / display_height) * 1000.0).clamp(0.0, 1000.0);
+        let x1 = (((x + width) / display_width) * 1000.0).clamp(0.0, 1000.0);
+        let y1 = (((y + height) / display_height) * 1000.0).clamp(0.0, 1000.0);
+        let nw = (x1 - x0).max(0.0);
+        let nh = (y1 - y0).max(0.0);
+        if nw <= 0.0 || nh <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            x: x0,
+            y: y0,
+            width: nw,
+            height: nh,
+        })
+    }
+
+    /// Project this `NORM1000` rectangle onto framebuffer pixel coordinates `(x, y, width, height)`.
+    pub fn to_pixel_bounds(self, pixel_width: u32, pixel_height: u32) -> (u32, u32, u32, u32) {
+        if pixel_width == 0 || pixel_height == 0 {
+            return (0, 0, 0, 0);
+        }
+        let pw = f64::from(pixel_width);
+        let ph = f64::from(pixel_height);
+        let x0 = ((self.x.clamp(0.0, 1000.0) / 1000.0) * pw).floor().max(0.0) as u32;
+        let y0 = ((self.y.clamp(0.0, 1000.0) / 1000.0) * ph).floor().max(0.0) as u32;
+        let x1 = (((self.x + self.width).clamp(0.0, 1000.0) / 1000.0) * pw)
+            .ceil()
+            .min(pw) as u32;
+        let y1 = (((self.y + self.height).clamp(0.0, 1000.0) / 1000.0) * ph)
+            .ceil()
+            .min(ph) as u32;
+        (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+}
+
+/// Cross-platform foreground application and window metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppWindowInfo {
+    pub pid: Option<u32>,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub window_title: String,
+}
+
+/// Single node captured from an OS accessibility tree snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct A11yNodeInfo {
+    pub node_id: String,
+    pub role: String,
+    pub title: String,
+    pub value: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub enabled: bool,
+    pub focused: bool,
+    pub secure: bool,
+}
+
+/// Bounded snapshot of the active application's accessibility tree plus redacted password bounds.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct A11ySnapshot {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub pid: Option<u32>,
+    pub nodes: Vec<A11yNodeInfo>,
+    pub truncated: bool,
+    pub secure_rects: Vec<NormalizedRect>,
+}
+
 /// Raw 32-bit pixel layout produced by native screen capture backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -572,6 +678,9 @@ pub enum PreemptionEvent {
     /// OS Secure Event Input (password field) became active.
     SecureInputActivated,
 }
+
+/// Alias for [`PreemptionEvent`] delivered to real-time preemption callbacks.
+pub type PreemptionTrigger = PreemptionEvent;
 
 /// Errors produced by native capture backends.
 #[derive(Debug, Clone, PartialEq, Eq)]

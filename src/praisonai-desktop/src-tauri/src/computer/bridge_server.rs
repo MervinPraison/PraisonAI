@@ -1120,4 +1120,107 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn confirm_request_does_not_head_of_line_block_dismiss_confirm_or_stop() {
+        struct ConfirmTestHandler {
+            pending: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+        }
+
+        impl BridgeHandler for ConfirmTestHandler {
+            fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+                match req.method.as_str() {
+                    "confirm_request" => {
+                        let (tx, rx) = std::sync::mpsc::channel::<String>();
+                        *self.pending.lock().unwrap() = Some(tx);
+                        let reason = rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap_or_else(|_| "timeout".to_string());
+                        JsonRpcResponse::ok(
+                            req.id,
+                            serde_json::json!({ "approved": false, "reason": reason }),
+                        )
+                    }
+                    "dismiss_confirm" => {
+                        if let Some(tx) = self.pending.lock().unwrap().take() {
+                            let _ = tx.send("dismissed".to_string());
+                        }
+                        JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true, "dismissed": true }))
+                    }
+                    _ => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                }
+            }
+
+            fn on_stop(&self, _session_id: &str, reason: &str) {
+                if let Some(tx) = self.pending.lock().unwrap().take() {
+                    let _ = tx.send(reason.to_string());
+                }
+            }
+
+            fn on_media(&self, _frame: MediaFrame) {}
+        }
+
+        let sock = temp_sock_path("confirm-hol");
+        let dir = sock.parent().unwrap().to_path_buf();
+        let token = generate_token();
+        let handler = Arc::new(ConfirmTestHandler {
+            pending: Mutex::new(None),
+        });
+        let handle = BridgeServer::start(
+            BridgeServerConfig::new(IpcEndpoint::UnixSocket(sock.clone()), token.clone()),
+            handler,
+        )
+        .expect("start bridge server");
+
+        let mut client = UnixStream::connect(&sock).await.expect("connect");
+        let auth = WireFrame::rpc_request(&JsonRpcRequest::auth(serde_json::json!(1), &token))
+            .unwrap();
+        write_wire_frame(&mut client, &auth).await.unwrap();
+        let _auth_resp = read_wire_frame(&mut client).await.unwrap();
+
+        // Send blocking confirm_request, then immediately send dismiss_confirm on the same socket.
+        let confirm_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(2)),
+            "confirm_request",
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &confirm_req).await.unwrap();
+
+        // Brief yield so confirm_request enters spawn_blocking, then send dismiss_confirm.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let dismiss_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(3)),
+            "dismiss_confirm",
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &dismiss_req).await.unwrap();
+
+        // Both responses must arrive promptly (< 1s, proving zero head-of-line blocking).
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let f = tokio::time::timeout(Duration::from_secs(1), read_wire_frame(&mut client))
+                .await
+                .expect("confirm_request must not block dismiss_confirm")
+                .unwrap();
+            let text = std::str::from_utf8(&f.body).unwrap();
+            responses.push(JsonRpcResponse::decode_ndjson(text).unwrap());
+        }
+
+        let confirm_resp = responses
+            .iter()
+            .find(|r| r.id == Some(serde_json::json!(2)))
+            .expect("confirm_request response");
+        assert_eq!(confirm_resp.result.as_ref().unwrap()["reason"], "dismissed");
+
+        let dismiss_resp = responses
+            .iter()
+            .find(|r| r.id == Some(serde_json::json!(3)))
+            .expect("dismiss_confirm response");
+        assert_eq!(dismiss_resp.result.as_ref().unwrap()["dismissed"], true);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
