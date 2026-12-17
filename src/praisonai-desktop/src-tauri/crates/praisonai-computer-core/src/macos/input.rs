@@ -11,12 +11,16 @@
 //! - Accurate `NORM1000` -> mixed-DPI display point conversion.
 //! - Fail-closed block when OS Secure Event Input (`IsSecureEventInputEnabled`) is active.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use crate::driver::{
     DisplayInfo, DriverError, InputAction, NativeInputDriver, PermissionState,
     RuntimeFeatureFlags, ENV_NATIVE_DRIVER,
 };
 #[cfg(target_os = "macos")]
 use crate::driver::{KeyModifier, MouseButton};
+use crate::macos::capture::find_display_by_id;
 use crate::macos::keyboard::KeyLayout;
 #[cfg(target_os = "macos")]
 use crate::macos::keyboard::{
@@ -41,6 +45,10 @@ pub const CLICK_HOLD_DURATION_MS: u64 = 12;
 
 /// Delay between consecutive taps in a synthetic double/triple click.
 pub const MULTI_CLICK_GAP_MS: u64 = 25;
+
+/// Settle dwell after synthetic `MouseMoved` before posting `MouseScroll` so WindowServer
+/// routes the wheel event to the newly targeted monitor/window.
+pub const SCROLL_MOVE_SETTLE_MS: u64 = 6;
 
 /// macOS virtual keycode for Return (`kVK_Return = 0x24`).
 pub const MACOS_KEYCODE_RETURN: u16 = 0x24;
@@ -143,23 +151,18 @@ pub fn resolve_target_point(
         return Ok((x, y));
     }
 
-    let display = if let Some(wanted) = display_id {
-        displays
-            .iter()
-            .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
-            .ok_or_else(|| DriverError::InvalidInput(format!("unknown display_id: {wanted}")))?
-    } else {
-        displays
-            .iter()
-            .find(|d| d.is_primary)
-            .or_else(|| displays.first())
-            .ok_or_else(|| {
-                DriverError::InvalidInput(
-                    "cannot convert NORM1000 coordinates without at least one DisplayInfo"
-                        .to_string(),
-                )
-            })?
-    };
+    if displays.is_empty() {
+        return Err(DriverError::InvalidInput(
+            "cannot convert NORM1000 coordinates without at least one DisplayInfo".to_string(),
+        ));
+    }
+
+    let display = find_display_by_id(displays, display_id).ok_or_else(|| {
+        DriverError::InvalidInput(format!(
+            "unknown display_id: {}",
+            display_id.unwrap_or("primary")
+        ))
+    })?;
 
     Ok(display.norm1000_to_point(x, y))
 }
@@ -172,6 +175,7 @@ pub struct MacInputDriver {
     target_pid: Option<u32>,
     target_window_number: Option<i64>,
     flags: RuntimeFeatureFlags,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for MacInputDriver {
@@ -192,6 +196,7 @@ impl MacInputDriver {
             target_pid: None,
             target_window_number: None,
             flags,
+            cancel_flag: None,
         }
     }
 
@@ -205,6 +210,13 @@ impl MacInputDriver {
     pub fn with_private_target(mut self, pid: u32, window_number: Option<i64>) -> Self {
         self.target_pid = Some(pid);
         self.target_window_number = window_number;
+        self
+    }
+
+    /// Attach a shared emergency-stop / cancellation flag checked before posting
+    /// synthetic events and after inter-event dwells (such as scroll move settle).
+    pub fn with_cancel_flag(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(cancel_flag);
         self
     }
 
@@ -236,6 +248,11 @@ impl NativeInputDriver for MacInputDriver {
         if !self.flags.native_driver {
             return Err(DriverError::DisabledByFlag(ENV_NATIVE_DRIVER));
         }
+        if is_cancelled(self.cancel_flag.as_deref()) {
+            return Err(DriverError::Backend(
+                "emergency stop active — input cancelled".to_string(),
+            ));
+        }
         if self.is_secure_input_active() {
             return Err(DriverError::SecureInputActive);
         }
@@ -243,7 +260,13 @@ impl NativeInputDriver for MacInputDriver {
         #[cfg(target_os = "macos")]
         {
             require_accessibility_permission(self.accessibility_permission())?;
-            dispatch_macos_action(self.synthetic_event_meta(), self.layout, action, displays)
+            dispatch_macos_action(
+                self.synthetic_event_meta(),
+                self.layout,
+                action,
+                displays,
+                self.cancel_flag.as_deref(),
+            )
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -263,20 +286,68 @@ impl NativeInputDriver for MacInputDriver {
     }
 }
 
+fn is_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
+    cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// Step role in a pre-constructed synthetic event sequence so mid-sequence cancellation
+/// never leaves a mouse button or key stuck down.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventStepKind {
+    /// Standalone or intermediate event (e.g. move, drag step, scroll). Safe to abort before posting.
+    Normal,
+    /// Press event (mouse down / key down). Once posted, its paired `Release` step must still post.
+    Press,
+    /// Release event (mouse up / key up). Always posted if a `Press` is currently active.
+    Release,
+}
+
 /// Pre-construct an entire press/intermediate/release event sequence BEFORE posting any event
 /// so a `CGEvent` constructor returning `None` can never leave a mouse button or key stuck down.
+///
+/// Re-checks `cancel_flag` before each step (including after dwells like `SCROLL_MOVE_SETTLE_MS`),
+/// aborting cleanly while ensuring any already-pressed button/key still posts its `Release` event.
 #[cfg(any(target_os = "macos", test))]
 fn dispatch_preconstructed_events<E, FBuild, FPost>(
+    cancel_flag: Option<&AtomicBool>,
     build_events: FBuild,
     mut post: FPost,
 ) -> Result<(), DriverError>
 where
-    FBuild: FnOnce() -> Result<Vec<(E, std::time::Duration)>, DriverError>,
+    FBuild: FnOnce() -> Result<Vec<(E, std::time::Duration, EventStepKind)>, DriverError>,
     FPost: FnMut(&E),
 {
+    if is_cancelled(cancel_flag) {
+        return Err(DriverError::Backend(
+            "emergency stop active — input cancelled".to_string(),
+        ));
+    }
     let events = build_events()?;
-    for (ev, sleep_after) in &events {
+    let mut pressed = false;
+    let mut cancelled = false;
+    for (ev, sleep_after, kind) in &events {
+        if !cancelled && is_cancelled(cancel_flag) {
+            cancelled = true;
+        }
+        if cancelled {
+            if pressed && *kind == EventStepKind::Release {
+                post(ev);
+                pressed = false;
+            }
+            if !pressed {
+                return Err(DriverError::Backend(
+                    "emergency stop active — input cancelled".to_string(),
+                ));
+            }
+            continue;
+        }
         post(ev);
+        match kind {
+            EventStepKind::Press => pressed = true,
+            EventStepKind::Release => pressed = false,
+            EventStepKind::Normal => {}
+        }
         if !sleep_after.is_zero() {
             std::thread::sleep(*sleep_after);
         }
@@ -290,6 +361,7 @@ fn dispatch_macos_action(
     layout: KeyLayout,
     action: &InputAction,
     displays: &[DisplayInfo],
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), DriverError> {
     use objc2_core_graphics::{
         CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
@@ -361,6 +433,11 @@ fn dispatch_macos_action(
             display_id,
             normalized,
         } => {
+            if is_cancelled(cancel_flag) {
+                return Err(DriverError::Backend(
+                    "emergency stop active — input cancelled".to_string(),
+                ));
+            }
             let (px, py) =
                 resolve_target_point(*x, *y, *normalized, display_id.as_deref(), displays)?;
             let ev = CGEvent::new_mouse_event(
@@ -392,6 +469,7 @@ fn dispatch_macos_action(
             let hold_sleep = std::time::Duration::from_millis(CLICK_HOLD_DURATION_MS);
             let gap_sleep = std::time::Duration::from_millis(MULTI_CLICK_GAP_MS);
             dispatch_preconstructed_events(
+                cancel_flag,
                 || {
                     let mut events = Vec::with_capacity(usize::from(click_count) * 2 + 1);
                     let move_ev = CGEvent::new_mouse_event(
@@ -403,7 +481,11 @@ fn dispatch_macos_action(
                     .ok_or_else(|| {
                         DriverError::Backend("failed to create click pre-move CGEvent".to_string())
                     })?;
-                    events.push((move_ev, std::time::Duration::from_millis(4)));
+                    events.push((
+                        move_ev,
+                        std::time::Duration::from_millis(4),
+                        EventStepKind::Normal,
+                    ));
 
                     for click_idx in 1..=click_count {
                         let down =
@@ -430,13 +512,13 @@ fn dispatch_macos_action(
                             CGEventField::MouseEventClickState,
                             i64::from(click_idx),
                         );
-                        events.push((down, hold_sleep));
+                        events.push((down, hold_sleep, EventStepKind::Press));
                         let after_up = if click_idx < click_count {
                             gap_sleep
                         } else {
                             std::time::Duration::ZERO
                         };
-                        events.push((up, after_up));
+                        events.push((up, after_up, EventStepKind::Release));
                     }
                     Ok(events)
                 },
@@ -474,6 +556,7 @@ fn dispatch_macos_action(
             // Pre-construct initial MouseMoved, down, all bounded intermediate drag events, and
             // up BEFORE posting down so a constructor failure can never leave a button stuck down.
             dispatch_preconstructed_events(
+                cancel_flag,
                 || {
                     let mut events = Vec::with_capacity(steps as usize + 3);
                     let move_start = CGEvent::new_mouse_event(
@@ -485,7 +568,11 @@ fn dispatch_macos_action(
                     .ok_or_else(|| {
                         DriverError::Backend("failed to create drag pre-move CGEvent".to_string())
                     })?;
-                    events.push((move_start, std::time::Duration::from_millis(4)));
+                    events.push((
+                        move_start,
+                        std::time::Duration::from_millis(4),
+                        EventStepKind::Normal,
+                    ));
 
                     let down = CGEvent::new_mouse_event(
                         Some(&source),
@@ -496,7 +583,7 @@ fn dispatch_macos_action(
                     .ok_or_else(|| {
                         DriverError::Backend("failed to create drag down CGEvent".to_string())
                     })?;
-                    events.push((down, std::time::Duration::ZERO));
+                    events.push((down, std::time::Duration::ZERO, EventStepKind::Press));
 
                     for step in 1..=steps {
                         let t = step as f64 / steps as f64;
@@ -511,7 +598,7 @@ fn dispatch_macos_action(
                         .ok_or_else(|| {
                             DriverError::Backend("failed to create mouse drag CGEvent".to_string())
                         })?;
-                        events.push((drag, step_sleep));
+                        events.push((drag, step_sleep, EventStepKind::Normal));
                     }
 
                     let up = CGEvent::new_mouse_event(
@@ -523,7 +610,7 @@ fn dispatch_macos_action(
                     .ok_or_else(|| {
                         DriverError::Backend("failed to create drag up CGEvent".to_string())
                     })?;
-                    events.push((up, std::time::Duration::ZERO));
+                    events.push((up, std::time::Duration::ZERO, EventStepKind::Release));
                     Ok(events)
                 },
                 |ev| post_event(ev),
@@ -539,25 +626,37 @@ fn dispatch_macos_action(
         } => {
             let (px, py) =
                 resolve_target_point(*x, *y, *normalized, display_id.as_deref(), displays)?;
-            let move_ev = CGEvent::new_mouse_event(
-                Some(&source),
-                CGEventType::MouseMoved,
-                CGPoint::new(px, py),
-                CGMouseButton::Left,
+            let settle_sleep = std::time::Duration::from_millis(SCROLL_MOVE_SETTLE_MS);
+            dispatch_preconstructed_events(
+                cancel_flag,
+                || {
+                    let move_ev = CGEvent::new_mouse_event(
+                        Some(&source),
+                        CGEventType::MouseMoved,
+                        CGPoint::new(px, py),
+                        CGMouseButton::Left,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create scroll move CGEvent".to_string())
+                    })?;
+                    let scroll = CGEvent::new_scroll_wheel_event2(
+                        Some(&source),
+                        CGScrollEventUnit::Pixel,
+                        2,
+                        *delta_y,
+                        *delta_x,
+                        0,
+                    )
+                    .ok_or_else(|| {
+                        DriverError::Backend("failed to create scroll CGEvent".to_string())
+                    })?;
+                    Ok(vec![
+                        (move_ev, settle_sleep, EventStepKind::Normal),
+                        (scroll, std::time::Duration::ZERO, EventStepKind::Normal),
+                    ])
+                },
+                |ev| post_event(ev),
             )
-            .ok_or_else(|| DriverError::Backend("failed to create scroll move CGEvent".to_string()))?;
-            let scroll = CGEvent::new_scroll_wheel_event2(
-                Some(&source),
-                CGScrollEventUnit::Pixel,
-                2,
-                *delta_y,
-                *delta_x,
-                0,
-            )
-            .ok_or_else(|| DriverError::Backend("failed to create scroll CGEvent".to_string()))?;
-            post_event(&move_ev);
-            post_event(&scroll);
-            Ok(())
         }
         InputAction::TypeText { text } => {
             for segment in split_type_text_segments(text) {
@@ -569,6 +668,7 @@ fn dispatch_macos_action(
                             TypeTextSegment::Unicode(_) => unreachable!(),
                         };
                         dispatch_preconstructed_events(
+                            cancel_flag,
                             || {
                                 let down =
                                     CGEvent::new_keyboard_event(Some(&source), keycode, true)
@@ -591,8 +691,8 @@ fn dispatch_macos_action(
                                 CGEvent::set_flags(Some(&up), CGEventFlags(0));
 
                                 Ok(vec![
-                                    (down, std::time::Duration::ZERO),
-                                    (up, std::time::Duration::ZERO),
+                                    (down, std::time::Duration::ZERO, EventStepKind::Press),
+                                    (up, std::time::Duration::ZERO, EventStepKind::Release),
                                 ])
                             },
                             |ev| post_event(ev),
@@ -606,6 +706,7 @@ fn dispatch_macos_action(
                             // construction failure can never leave a key stuck down. Explicitly
                             // clear modifier flags so held modifiers cannot corrupt typed text.
                             dispatch_preconstructed_events(
+                                cancel_flag,
                                 || {
                                     let down = CGEvent::new_keyboard_event(Some(&source), 0, true)
                                         .ok_or_else(|| {
@@ -640,8 +741,8 @@ fn dispatch_macos_action(
                                     }
 
                                     Ok(vec![
-                                        (down, std::time::Duration::ZERO),
-                                        (up, std::time::Duration::ZERO),
+                                        (down, std::time::Duration::ZERO, EventStepKind::Press),
+                                        (up, std::time::Duration::ZERO, EventStepKind::Release),
                                     ])
                                 },
                                 |ev| post_event(ev),
@@ -672,6 +773,7 @@ fn dispatch_macos_action(
             // Pre-construct both down and up before posting down so keyup failure cannot
             // leave the key stuck down.
             dispatch_preconstructed_events(
+                cancel_flag,
                 || {
                     let down = CGEvent::new_keyboard_event(Some(&source), lookup.keycode, true)
                         .ok_or_else(|| {
@@ -686,8 +788,8 @@ fn dispatch_macos_action(
                     CGEvent::set_flags(Some(&up), flags);
 
                     Ok(vec![
-                        (down, std::time::Duration::ZERO),
-                        (up, std::time::Duration::ZERO),
+                        (down, std::time::Duration::ZERO, EventStepKind::Press),
+                        (up, std::time::Duration::ZERO, EventStepKind::Release),
                     ])
                 },
                 |ev| post_event(ev),
@@ -759,6 +861,24 @@ mod tests {
         assert!((x2 - (1512.0 + 480.0)).abs() < 1e-6);
         assert!((y2 - (-98.0 + 540.0)).abs() < 1e-6);
 
+        // Unified aliases ("primary", "display-main", numeric CG ID, 0-based index).
+        let (xp, yp) =
+            resolve_target_point(500.0, 500.0, true, Some("primary"), &displays).unwrap();
+        assert!((xp - 756.0).abs() < 1e-6);
+        assert!((yp - 491.0).abs() < 1e-6);
+        let (xm, ym) =
+            resolve_target_point(500.0, 500.0, true, Some("display-main"), &displays).unwrap();
+        assert!((xm - 756.0).abs() < 1e-6);
+        assert!((ym - 491.0).abs() < 1e-6);
+        let (xn, yn) = resolve_target_point(250.0, 500.0, true, Some("2"), &displays).unwrap();
+        assert!((xn - (1512.0 + 480.0)).abs() < 1e-6);
+        assert!((yn - (-98.0 + 540.0)).abs() < 1e-6);
+        let (xi, yi) =
+            resolve_target_point(500.0, 500.0, true, Some("display-0"), &displays).unwrap();
+        assert!((xi - 756.0).abs() < 1e-6);
+        assert!((yi - 491.0).abs() < 1e-6);
+        assert_eq!(SCROLL_MOVE_SETTLE_MS, 6);
+
         // Raw point pass-through.
         let (rx, ry) = resolve_target_point(123.5, 456.5, false, None, &displays).unwrap();
         assert_eq!((rx, ry), (123.5, 456.5));
@@ -788,6 +908,7 @@ mod tests {
     fn preconstructed_dispatch_posts_nothing_when_up_event_construction_fails() {
         let mut posted: Vec<&'static str> = Vec::new();
         let err = dispatch_preconstructed_events::<&'static str, _, _>(
+            None,
             || {
                 let _down = "down";
                 Err(DriverError::Backend(
@@ -805,17 +926,92 @@ mod tests {
 
         let mut posted_ok: Vec<&'static str> = Vec::new();
         dispatch_preconstructed_events(
+            None,
             || {
                 Ok(vec![
-                    ("down", std::time::Duration::ZERO),
-                    ("drag", std::time::Duration::ZERO),
-                    ("up", std::time::Duration::ZERO),
+                    ("down", std::time::Duration::ZERO, EventStepKind::Press),
+                    ("drag", std::time::Duration::ZERO, EventStepKind::Normal),
+                    ("up", std::time::Duration::ZERO, EventStepKind::Release),
                 ])
             },
             |ev| posted_ok.push(*ev),
         )
         .expect("paired dispatch succeeds");
         assert_eq!(posted_ok, vec!["down", "drag", "up"]);
+    }
+
+    #[test]
+    fn preconstructed_dispatch_aborts_after_scroll_dwell_and_releases_active_drag_on_emergency_stop()
+    {
+        // 1. Scroll sequence: emergency stop fires after `move` dwell -> `scroll` is NEVER posted.
+        let stop_scroll = AtomicBool::new(false);
+        let mut scroll_posted = Vec::new();
+        let err = dispatch_preconstructed_events(
+            Some(&stop_scroll),
+            || {
+                Ok(vec![
+                    (
+                        "move",
+                        std::time::Duration::from_millis(1),
+                        EventStepKind::Normal,
+                    ),
+                    ("scroll", std::time::Duration::ZERO, EventStepKind::Normal),
+                ])
+            },
+            |ev| {
+                scroll_posted.push(*ev);
+                if *ev == "move" {
+                    stop_scroll.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DriverError::Backend(ref msg) if msg.contains("emergency stop")));
+        assert_eq!(scroll_posted, vec!["move"]);
+
+        // 2. Drag sequence: emergency stop fires after `drag1` -> skips `drag2` but STILL posts `up`.
+        let stop_drag = AtomicBool::new(false);
+        let mut drag_posted = Vec::new();
+        let err2 = dispatch_preconstructed_events(
+            Some(&stop_drag),
+            || {
+                Ok(vec![
+                    ("move", std::time::Duration::ZERO, EventStepKind::Normal),
+                    ("down", std::time::Duration::ZERO, EventStepKind::Press),
+                    ("drag1", std::time::Duration::ZERO, EventStepKind::Normal),
+                    ("drag2", std::time::Duration::ZERO, EventStepKind::Normal),
+                    ("up", std::time::Duration::ZERO, EventStepKind::Release),
+                ])
+            },
+            |ev| {
+                drag_posted.push(*ev);
+                if *ev == "drag1" {
+                    stop_drag.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, DriverError::Backend(ref msg) if msg.contains("emergency stop")));
+        assert_eq!(drag_posted, vec!["move", "down", "drag1", "up"]);
+
+        // 3. Driver-level dispatch fails closed immediately when cancel_flag is already true.
+        let already_stopped = Arc::new(AtomicBool::new(true));
+        let driver = MacInputDriver::with_flags(RuntimeFeatureFlags::default())
+            .with_cancel_flag(already_stopped);
+        let err3 = driver
+            .dispatch(
+                &InputAction::MouseScroll {
+                    x: 500.0,
+                    y: 500.0,
+                    delta_x: 0,
+                    delta_y: -120,
+                    display_id: None,
+                    normalized: true,
+                },
+                &sample_displays(),
+            )
+            .unwrap_err();
+        assert!(matches!(err3, DriverError::Backend(ref msg) if msg.contains("emergency stop")));
     }
 
     #[test]

@@ -1359,6 +1359,234 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
             self.assertIn("click a & b", argv_seen)
             self.assertIn(str(amp_home), argv_seen)
 
+    def test_computer_permissions_request_reset_and_signing_diagnostics(self):
+        import computer as computer_mod
+
+        mgr = computer_mod.get_manager(self.data_dir)
+        # 1) Human-readable signing diagnostics & revoked_but_cached hint (including 1-element duplicate_bundles)
+        fake_bridge_perms = {
+            "screen_recording": "revoked_but_cached",
+            "accessibility": "denied",
+            "microphone": "unknown",
+            "needs_restart": True,
+            "platform": "macos",
+            "signing": {
+                "is_adhoc": True,
+                "cdhash": "hash-abc",
+                "duplicate_bundles": [
+                    "/Users/tester/Downloads/PraisonAI.app",
+                ],
+            },
+        }
+        with mock.patch.object(mgr, "_query_bridge_permissions", return_value=fake_bridge_perms):
+            rc, out, err = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("revoked_but_cached", out)
+        self.assertIn("ad-hoc signed build", out)
+        self.assertIn("1 duplicate .app copy", out)
+        self.assertIn("duplicate_apps", out)
+        self.assertIn("/Users/tester/Downloads/PraisonAI.app", out)
+        self.assertIn("praisonai-desktop computer permissions --reset all", out)
+
+        # 2) --request accessibility and --reset all against live engine (both JSON and text output)
+        with (
+            mock.patch.object(
+                mgr,
+                "_call_bridge_permission_rpc",
+                side_effect=lambda method, kind, **kw: (
+                    {"ok": True, "kind": kind, "opened_settings": True, "permissions": {kind: "granted_needs_restart"}}
+                    if method == "request_permission"
+                    else {"ok": True, "kind": kind, "reset_service": "All"}
+                ),
+            ),
+        ):
+            rc_req, out_req, err_req = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--request", "accessibility"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_req, 0, err_req)
+            parsed_req = json.loads(out_req)
+            self.assertTrue(parsed_req["ok"])
+            self.assertEqual(parsed_req["kind"], "accessibility")
+            self.assertEqual(parsed_req["state"], "granted_needs_restart")
+            self.assertTrue(parsed_req["opened"])
+            self.assertTrue(parsed_req["opened_settings"])
+
+            rc_req_txt, out_req_txt, err_req_txt = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions", "--request", "accessibility"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_req_txt, 0, err_req_txt)
+            self.assertIn("opened_settings", out_req_txt)
+            self.assertIn("granted_needs_restart", out_req_txt)
+
+            rc_rst, out_rst, err_rst = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--reset", "all"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_rst, 0, err_rst)
+            parsed_rst = json.loads(out_rst)
+            self.assertTrue(parsed_rst["ok"])
+            self.assertEqual(parsed_rst["kind"], "all")
+            self.assertEqual(parsed_rst["reset_service"], "All")
+
+        # 3) --open-settings works cleanly
+        with mock.patch.object(
+            computer_mod, "_open_os_permission_pane", return_value=(True, None)
+        ) as open_pane_mock:
+            rc_open, out_open, err_open = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--open-settings", "screen_recording"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_open, 0, err_open)
+            self.assertTrue(json.loads(out_open)["opened"])
+            open_pane_mock.assert_called_once_with("screen_recording")
+
+        # 4) Offline macOS fallback for --reset all when no engine is running
+        import subprocess as _subprocess
+
+        offline_dir = pathlib.Path(tempfile.mkdtemp(prefix="praison-cli-offline-perm-"))
+        self.addCleanup(lambda: shutil.rmtree(offline_dir, ignore_errors=True))
+        engine_cli_mod = getattr(desktop_cli, "_engine_cli", desktop_cli)
+        fake_proc = mock.MagicMock(returncode=0, stdout="", stderr="")
+        with (
+            mock.patch.object(engine_cli_mod.sys, "platform", "darwin"),
+            mock.patch.object(_subprocess, "run", return_value=fake_proc) as run_mock,
+            mock.patch.object(
+                engine_cli_mod, "_local_macos_open_permission_pane", return_value=True
+            ) as open_fb,
+        ):
+            rc_off, out_off, err_off = self._run_cli(
+                ["--home", str(offline_dir), "--json", "computer", "permissions", "--reset", "all"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_off, 0, err_off)
+        parsed_off = json.loads(out_off)
+        self.assertTrue(parsed_off["ok"])
+        self.assertTrue(parsed_off["fallback"])
+        self.assertEqual(parsed_off["reset_service"], "All")
+        run_mock.assert_called_once()
+        self.assertEqual(
+            run_mock.call_args[0][0],
+            ["/usr/bin/tccutil", "reset", "All", "ai.praison.desktop"],
+        )
+        open_fb.assert_called_once_with("all")
+
+        # 5) Mid-flight EngineClientError (even EXIT_NOT_FOUND) AFTER discovering a live engine
+        #    MUST NOT run local tccutil reset fallback
+        orig_request_json = engine_cli_mod._client.DesktopEngineClient.request_json
+        orig_subproc_run = _subprocess.run
+        tccutil_calls = []
+
+        def _drop_midflight_reset(self_client, method, path, *a, **kw):
+            if path == "/computer/permissions/reset":
+                raise engine_cli_mod._client.EngineClientError(
+                    "connection dropped mid-reset",
+                    exit_code=engine_cli_mod._client.EXIT_NOT_FOUND,
+                    code="engine_unreachable",
+                )
+            return orig_request_json(self_client, method, path, *a, **kw)
+
+        def _spy_subproc_run(argv, *a, **kw):
+            if argv and str(argv[0]).endswith("tccutil"):
+                tccutil_calls.append(list(argv))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+            return orig_subproc_run(argv, *a, **kw)
+
+        with (
+            mock.patch.object(engine_cli_mod.sys, "platform", "darwin"),
+            mock.patch.object(
+                engine_cli_mod._client.DesktopEngineClient,
+                "request_json",
+                autospec=True,
+                side_effect=_drop_midflight_reset,
+            ),
+            mock.patch.object(_subprocess, "run", side_effect=_spy_subproc_run),
+            mock.patch.object(
+                engine_cli_mod,
+                "_local_macos_permissions_fallback",
+                wraps=engine_cli_mod._local_macos_permissions_fallback,
+            ) as fb_spy,
+        ):
+            rc_mid, out_mid, err_mid = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--reset", "all"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_mid, engine_cli_mod._client.EXIT_NOT_FOUND)
+        self.assertEqual(tccutil_calls, [])
+        fb_spy.assert_not_called()
+
+        # 6) _local_macos_open_permission_pane uses bounded subprocess.run(["/usr/bin/open", url], timeout=5)
+        with mock.patch.object(
+            _subprocess, "run", return_value=mock.MagicMock(returncode=0)
+        ) as open_ok_mock:
+            self.assertTrue(engine_cli_mod._local_macos_open_permission_pane("accessibility"))
+            open_ok_mock.assert_called_once()
+            self.assertEqual(open_ok_mock.call_args[0][0][0], "/usr/bin/open")
+            self.assertIn("Privacy_Accessibility", open_ok_mock.call_args[0][0][1])
+            self.assertEqual(open_ok_mock.call_args[1].get("timeout"), 5)
+            self.assertIs(open_ok_mock.call_args[1].get("check"), False)
+            self.assertIs(open_ok_mock.call_args[1].get("capture_output"), True)
+            self.assertIs(open_ok_mock.call_args[1].get("shell"), False)
+
+        with mock.patch.object(
+            _subprocess, "run", return_value=mock.MagicMock(returncode=1)
+        ):
+            self.assertFalse(engine_cli_mod._local_macos_open_permission_pane("screen_recording"))
+
+        with mock.patch.object(
+            _subprocess, "run", side_effect=_subprocess.TimeoutExpired(["/usr/bin/open"], 5)
+        ):
+            self.assertFalse(engine_cli_mod._local_macos_open_permission_pane("screen_recording"))
+
+        # 7) Developer ID ordinary denial recommends --request / --open-settings (NOT --reset all);
+        #    single-permission ad-hoc/stale issue recommends targeted --reset <kind>
+        devid_perms = {
+            "screen_recording": "granted",
+            "accessibility": "denied",
+            "microphone": "unknown",
+            "needs_restart": False,
+            "platform": "macos",
+            "signing": {
+                "is_adhoc": False,
+                "cdhash": "hash-devid",
+                "duplicate_bundles": [],
+            },
+        }
+        with mock.patch.object(mgr, "_query_bridge_permissions", return_value=devid_perms):
+            rc_dev, out_dev, err_dev = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_dev, 0, err_dev)
+        self.assertIn("--request accessibility", out_dev)
+        self.assertIn("--open-settings accessibility", out_dev)
+        self.assertNotIn("--reset all", out_dev)
+
+        adhoc_single_perms = {
+            "screen_recording": "granted",
+            "accessibility": "denied",
+            "microphone": "unknown",
+            "needs_restart": False,
+            "platform": "macos",
+            "signing": {
+                "is_adhoc": True,
+                "cdhash": "hash-adhoc-2",
+                "duplicate_bundles": [],
+            },
+        }
+        with mock.patch.object(mgr, "_query_bridge_permissions", return_value=adhoc_single_perms):
+            rc_single, out_single, err_single = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+        self.assertEqual(rc_single, 0, err_single)
+        self.assertIn("--reset accessibility", out_single)
+        self.assertNotIn("--reset all", out_single)
+
 
 if __name__ == "__main__":
     unittest.main()

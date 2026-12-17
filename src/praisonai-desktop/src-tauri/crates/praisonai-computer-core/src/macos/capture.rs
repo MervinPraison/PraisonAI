@@ -67,6 +67,54 @@ impl Default for MacCaptureConfig {
     }
 }
 
+/// Resolve a display identifier consistently across capture and input drivers.
+///
+/// Accepts `None` / empty / `"primary"` / `"display-main"` (resolving to the primary
+/// display), exact `"display-{cg_id}"` or `"{cg_id}"` matches, case-insensitive `id`
+/// matches, and 0-based `"display-{idx}"` / `"{idx}"` index fallbacks.
+pub fn find_display_by_id<'a>(
+    displays: &'a [DisplayInfo],
+    display_id: Option<&str>,
+) -> Option<&'a DisplayInfo> {
+    let wanted = display_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(wanted) = wanted else {
+        return displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first());
+    };
+
+    if wanted.eq_ignore_ascii_case("primary") || wanted.eq_ignore_ascii_case("display-main") {
+        return displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first());
+    }
+
+    if let Some(exact) = displays
+        .iter()
+        .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
+    {
+        return Some(exact);
+    }
+
+    if let Some(ci) = displays.iter().find(|d| d.id.eq_ignore_ascii_case(wanted)) {
+        return Some(ci);
+    }
+
+    let wanted_lower = wanted.to_ascii_lowercase();
+    let idx_str = wanted_lower
+        .strip_prefix("display-")
+        .unwrap_or(wanted_lower.as_str());
+    if let Ok(idx) = idx_str.parse::<usize>() {
+        if let Some(by_idx) = displays.get(idx) {
+            return Some(by_idx);
+        }
+    }
+
+    None
+}
+
 /// Classify a ScreenCaptureKit `SCStreamError` code into a structured [`CaptureError`].
 ///
 /// Crucially maps [`SC_STREAM_ERROR_USER_DECLINED`] (`-3801`) directly to
@@ -442,25 +490,14 @@ fn list_macos_displays_live() -> Result<Vec<DisplayInfo>, CaptureError> {
 fn capture_macos_display_live(display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
     use objc2_core_graphics::{
         CGDataProvider, CGDisplayBounds, CGDisplayCreateImage, CGImage, CGImageByteOrderInfo,
-        CGMainDisplayID,
     };
 
     let displays = list_macos_displays_live()?;
-    let target = if let Some(wanted) = display_id {
-        displays
-            .iter()
-            .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
-            .cloned()
-            .ok_or_else(|| CaptureError::DisplayNotFound(wanted.to_string()))?
-    } else {
-        let main_id = CGMainDisplayID();
-        displays
-            .iter()
-            .find(|d| d.numeric_id == main_id)
-            .or_else(|| displays.first())
-            .cloned()
-            .ok_or_else(|| CaptureError::DisplayNotFound("primary".to_string()))?
-    };
+    let target = find_display_by_id(&displays, display_id)
+        .cloned()
+        .ok_or_else(|| {
+            CaptureError::DisplayNotFound(display_id.unwrap_or("primary").to_string())
+        })?;
 
     let image = CGDisplayCreateImage(target.numeric_id).ok_or_else(|| {
         match check_screen_capture_permission() {
@@ -665,5 +702,99 @@ mod tests {
             .expect("permit acquired after release");
         drop(acquired);
         releaser.join().expect("join releaser");
+    }
+
+    #[test]
+    fn find_display_by_id_handles_primary_cg_id_and_index_aliases() {
+        let displays = vec![
+            DisplayInfo {
+                id: "display-69733248".to_string(),
+                numeric_id: 69_733_248,
+                name: "Primary 1080p".to_string(),
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: "display-459012".to_string(),
+                numeric_id: 459_012,
+                name: "Ultrawide".to_string(),
+                origin_x: 1920.0,
+                origin_y: 0.0,
+                width_pt: 3440.0,
+                height_pt: 1440.0,
+                pixel_width: 3440,
+                pixel_height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            DisplayInfo {
+                id: "display-2".to_string(),
+                numeric_id: 2,
+                name: "4K Retina".to_string(),
+                origin_x: 5360.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 3840,
+                pixel_height: 2160,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        assert_eq!(
+            find_display_by_id(&displays, None).map(|d| d.id.as_str()),
+            Some("display-69733248")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("primary")).map(|d| d.id.as_str()),
+            Some("display-69733248")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("display-main")).map(|d| d.id.as_str()),
+            Some("display-69733248")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("display-459012")).map(|d| d.id.as_str()),
+            Some("display-459012")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("459012")).map(|d| d.id.as_str()),
+            Some("display-459012")
+        );
+        // Exact CG ID "display-2" resolves to the 4K display (index 2).
+        assert_eq!(
+            find_display_by_id(&displays, Some("display-2")).map(|d| d.numeric_id),
+            Some(2)
+        );
+        // 0-based index fallback resolves display-0 and display-1 cleanly.
+        assert_eq!(
+            find_display_by_id(&displays, Some("display-0")).map(|d| d.id.as_str()),
+            Some("display-69733248")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("display-1")).map(|d| d.id.as_str()),
+            Some("display-459012")
+        );
+        // Mixed-case `"Display-*"` index aliases behave identically to lowercase.
+        assert_eq!(
+            find_display_by_id(&displays, Some("Display-1")).map(|d| d.id.as_str()),
+            Some("display-459012")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("DiSpLaY-0")).map(|d| d.id.as_str()),
+            Some("display-69733248")
+        );
+        assert_eq!(
+            find_display_by_id(&displays, Some("1")).map(|d| d.id.as_str()),
+            Some("display-459012")
+        );
+        assert!(find_display_by_id(&displays, Some("display-999")).is_none());
     }
 }
