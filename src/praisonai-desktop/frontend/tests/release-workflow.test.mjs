@@ -561,3 +561,36 @@ test('every gh release upload passes --repo "$GITHUB_REPOSITORY" for container b
                  `gh release upload must pass --repo "$GITHUB_REPOSITORY": ${line}`);
   }
 });
+
+test('homebrew-cask job updates Casks/praisonai.rb safely for stable releases only', () => {
+  const runnable = stripComments(workflow);
+  const start = runnable.indexOf('\n  homebrew-cask:');
+  const end = runnable.indexOf('\n  winget:', start);
+  assert.notEqual(start, -1, 'homebrew-cask job is missing');
+  assert.notEqual(end, -1, 'winget job delimiter is missing after homebrew-cask');
+  const caskJob = runnable.slice(start, end);
+  assert.match(caskJob, /!github\.event\.release\.prerelease/,
+               'homebrew-cask must skip GitHub prereleases');
+  assert.match(caskJob, /Skipping prerelease/,
+               'homebrew-cask must skip prerelease semver tags');
+  assert.match(caskJob, /Skipping older release/,
+               'homebrew-cask must refuse downgrading a newer tap version');
+  assert.match(caskJob, /echo "::add-mask::\$\{auth_b64\}"/,
+               'homebrew-cask must mask derived base64 auth header');
+  assert.match(caskJob, /HOMEBREW_TAP_REPO:.*MervinPraison\/homebrew-tap/,
+               'homebrew-cask must default HOMEBREW_TAP_REPO to MervinPraison/homebrew-tap');
+  assert.match(caskJob, /\$\{tag_prefix\}#\{version\}\/PraisonAI-\$\{tag_prefix\}#\{version\}-macos-#\{arch\}\.dmg/,
+               'homebrew-cask URL must preserve original tag prefix');
+  assert.match(caskJob, /~\/Library\/Application Support\/PraisonAI/,
+               'homebrew-cask zap must clean up ~/Library/Application Support/PraisonAI');
+  assert.match(caskJob, /Casks\/praisonai\.rb/,
+               'homebrew-cask must write Casks/praisonai.rb');
+  assert.match(caskJob, /git commit -m "chore\(cask\): bump praisonai to \$\{TAG\}"/,
+               'homebrew-cask must commit updated cask version');
+  assert.match(caskJob, /push origin HEAD:main/,
+               'homebrew-cask must push updated cask to main');
+  assert.doesNotMatch(caskJob, /https:\/\/[^"\s]*\$\{?HOMEBREW_TAP_TOKEN/,
+                      'homebrew-cask must not embed HOMEBREW_TAP_TOKEN directly in git remote URLs');
+  assert.ok(install.includes('brew install --cask mervinpraison/tap/praisonai'),
+            'INSTALL.md must document the Homebrew Cask install command');
+});

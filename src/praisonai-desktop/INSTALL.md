@@ -26,6 +26,20 @@ or ad-hoc builds; each platform's behavior is detailed below.
 Not sure which Mac you have:  → About This Mac. "Chip" means Apple silicon,
 "Processor" means Intel.
 
+### Install via Homebrew
+
+```sh
+brew install --cask mervinpraison/tap/praisonai
+```
+
+To upgrade later:
+
+```sh
+brew upgrade --cask praisonai
+```
+
+> **Note:** On ad-hoc signed releases (when Apple Developer ID notarization is not configured), see the quarantine note below if Gatekeeper blocks the first launch.
+
 ### Signed & notarized releases
 
 Official releases built with Apple Developer ID credentials are signed,
