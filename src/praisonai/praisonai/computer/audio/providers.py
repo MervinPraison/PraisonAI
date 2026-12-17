@@ -89,6 +89,10 @@ _REASONING_TOKEN_MODEL_RE = re.compile(
     r"^(?:gpt-[56](?:$|[^0-9])|o[134](?:$|[-:_.\s]|mini|pro|preview))"
 )
 
+_REASONING_NONE_EFFORT_MODEL_RE = re.compile(
+    r"^(?:gpt-6(?:$|[^0-9])|gpt-5\.[1-9][0-9]*(?:$|[^0-9]))"
+)
+
 _WINDOWS_SAPI_TTS_SCRIPT = (
     "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
     "Add-Type -AssemblyName System.Speech; "
@@ -199,14 +203,34 @@ def _is_ollama_or_local_model(model: str) -> bool:
     return False
 
 
-def _uses_max_completion_tokens(model_name: str) -> bool:
-    """Return True for OpenAI GPT-5/GPT-6 and o1/o3/o4 reasoning models."""
+def _normalize_openai_model_id(model_name: str) -> str:
+    """Strip optional ``openrouter/`` and ``openai/`` prefixes and lowercase."""
     raw = (model_name or "").strip().lower()
     if raw.startswith("openrouter/"):
         raw = raw[len("openrouter/") :]
     if raw.startswith("openai/"):
         raw = raw[len("openai/") :]
-    return bool(_REASONING_TOKEN_MODEL_RE.match(raw))
+    return raw
+
+
+def _uses_max_completion_tokens(model_name: str) -> bool:
+    """Return True for OpenAI GPT-5/GPT-6 and o1/o3/o4 reasoning models."""
+    return bool(_REASONING_TOKEN_MODEL_RE.match(_normalize_openai_model_id(model_name)))
+
+
+def _default_reasoning_effort(model_name: str) -> Optional[str]:
+    """Return the lowest-latency ``reasoning_effort`` for OpenAI reasoning models.
+
+    GPT-6 and GPT-5.1+/5.2+/5.4+ support ``"none"`` to avoid hidden reasoning tokens
+    exhausting ``max_completion_tokens`` or adding multi-second VLM latency; earlier
+    GPT-5 and o-series reasoning models use ``"low"``. Non-reasoning models return ``None``.
+    """
+    raw = _normalize_openai_model_id(model_name)
+    if not _REASONING_TOKEN_MODEL_RE.match(raw):
+        return None
+    if _REASONING_NONE_EFFORT_MODEL_RE.match(raw):
+        return "none"
+    return "low"
 
 
 def _is_bad_request_error(exc: BaseException) -> bool:
@@ -1022,6 +1046,7 @@ def build_vlm_action_planner(
         client: Any,
         req_model: str,
         messages: List[Dict[str, Any]],
+        **extra_kwargs: Any,
     ) -> Any:
         use_completion_tokens = _uses_max_completion_tokens(req_model)
         create_kwargs: Dict[str, Any] = {
@@ -1029,28 +1054,53 @@ def build_vlm_action_planner(
             "messages": messages,
             "response_format": {"type": "json_object"},
         }
+        create_kwargs.update(extra_kwargs)
         if use_completion_tokens:
-            create_kwargs["max_completion_tokens"] = 512
+            create_kwargs.setdefault("max_completion_tokens", 2048)
+            default_effort = _default_reasoning_effort(req_model)
+            if default_effort and "reasoning_effort" not in create_kwargs:
+                create_kwargs["reasoning_effort"] = default_effort
         else:
-            create_kwargs["temperature"] = 0.0
-            create_kwargs["max_tokens"] = 512
+            create_kwargs.setdefault("temperature", 0.0)
+            create_kwargs.setdefault("max_tokens", 512)
         try:
             return client.chat.completions.create(**create_kwargs)
         except Exception as exc:
             if not _is_bad_request_error(exc):
                 raise
+            err_lower = str(exc).lower()
+            reasoning_rejected = "reasoning_effort" in create_kwargs and (
+                "reasoning_effort" in err_lower or "reasoning" in err_lower
+            )
+            format_rejected = (
+                "response_format" in err_lower or "json_object" in err_lower
+            )
+            if reasoning_rejected:
+                logger.debug(
+                    "Retrying OpenAI VLM planner after HTTP 400 without reasoning_effort: %s",
+                    exc,
+                )
+                retry_kwargs = dict(create_kwargs)
+                retry_kwargs.pop("reasoning_effort", None)
+                if format_rejected:
+                    retry_kwargs.pop("response_format", None)
+                return client.chat.completions.create(**retry_kwargs)
             logger.debug(
                 "Retrying OpenAI VLM planner after HTTP 400 without response_format: %s",
                 exc,
             )
-            retry_kwargs: Dict[str, Any] = {
+            retry_kwargs = {
                 "model": req_model,
                 "messages": messages,
             }
             if use_completion_tokens:
-                retry_kwargs["max_completion_tokens"] = 512
+                retry_kwargs["max_completion_tokens"] = create_kwargs.get(
+                    "max_completion_tokens", 2048
+                )
+                if format_rejected and "reasoning_effort" in create_kwargs:
+                    retry_kwargs["reasoning_effort"] = create_kwargs["reasoning_effort"]
             else:
-                retry_kwargs["max_tokens"] = 512
+                retry_kwargs["max_tokens"] = create_kwargs.get("max_tokens", 512)
             return client.chat.completions.create(**retry_kwargs)
 
     def _openai_vlm_planner(

@@ -15,6 +15,56 @@ use crate::macos::security::should_redact_accessibility_role;
 /// Default maximum number of accessibility nodes returned when `max_nodes == 0`.
 pub const DEFAULT_A11Y_MAX_NODES: usize = 128;
 
+/// Maximum Accessibility elements visited by [`scan_secure_rects_macos_for_display`].
+pub const MAX_SECURE_RECT_SCAN_NODES: usize = 8192;
+
+/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`] so a hung
+/// remote Accessibility server can never stall screen capture.
+pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 150;
+
+/// Result of a fast leaf-pruned Accessibility scan for sensitive credential fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SecureRectScanResult {
+    pub secure_rects: Vec<NormalizedRect>,
+    pub truncated: bool,
+}
+
+/// Returns `true` when an Accessibility role is a leaf or menu container that can never
+/// enclose a password/credential input and therefore should not have its children queried
+/// during fast secure-rect scanning.
+pub fn should_prune_secure_scan_role(role: &str) -> bool {
+    matches!(
+        role.trim(),
+        "AXStaticText"
+            | "AXImage"
+            | "AXButton"
+            | "AXLink"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXSlider"
+            | "AXMenuBar"
+            | "AXMenu"
+            | "AXMenuItem"
+            | "AXMenuBarItem"
+            | "AXScrollBar"
+            | "AXSplitter"
+            | "AXHeading"
+            | "AXListMarker"
+            | "AXProgressIndicator"
+            | "AXValueIndicator"
+            | "AXIncrementor"
+            | "AXRuler"
+            | "AXRulerMarker"
+            | "AXColorWell"
+            | "AXBusyIndicator"
+            | "AXRelevanceIndicator"
+            | "AXLevelIndicator"
+            | "AXValueDescription"
+            | "AXColumn"
+            | "AXRowHeader"
+    )
+}
+
 /// Classify whether an accessibility node represents a sensitive password/credential input.
 pub fn is_secure_a11y_node(role: &str, subrole: Option<&str>) -> bool {
     let lower_role = role.trim().to_ascii_lowercase();
@@ -403,6 +453,134 @@ pub fn snapshot_a11y_macos_for_display(
     A11ySnapshot::default()
 }
 
+/// Fast, leaf-pruned Accessibility scan that locates sensitive credential/password field
+/// rectangles (`NORM1000`) for `display_bounds = (origin_x, origin_y, width, height)`.
+///
+/// Unlike [`snapshot_a11y_macos_for_display`], this scanner:
+/// 1. Checks `AXFocusedUIElement` first (1 IPC call) for instant coverage of the active field.
+/// 2. Scans `AXFocusedWindow`, else `AXMainWindow`, else `AXWindows` (never raw `app_elem`,
+///    avoiding `AXMenuBar` explosion).
+/// 3. Reads ONLY `AXRole` and `AXSubrole` per visited node (never `AXTitle`/`AXValue`/etc.),
+///    prunes leaf and menu roles via [`should_prune_secure_scan_role`], prefers
+///    `AXVisibleChildren` (falling back to `AXChildren` when absent/empty), and bounds
+///    traversal to `8192` visited nodes and a `150ms` safety deadline.
+#[cfg(target_os = "macos")]
+pub fn scan_secure_rects_macos_for_display(
+    pid: Option<i32>,
+    display_bounds: (f64, f64, f64, f64),
+) -> SecureRectScanResult {
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    use crate::driver::PermissionState;
+    use crate::macos::permissions::check_accessibility_permission;
+
+    if check_accessibility_permission() != PermissionState::Granted {
+        return SecureRectScanResult::default();
+    }
+
+    let resolved_pid = pid
+        .and_then(|p| (p > 0).then_some(p as u32))
+        .or_else(|| frontmost_app_macos().pid);
+    let Some(resolved_pid) = resolved_pid else {
+        return SecureRectScanResult::default();
+    };
+
+    let Some(app_elem) = ax_create_application(resolved_pid as libc::pid_t) else {
+        return SecureRectScanResult::default();
+    };
+
+    let (origin_x, origin_y, display_width, display_height) = display_bounds;
+    let mut secure_rects: Vec<NormalizedRect> = Vec::new();
+
+    // Step A: check AXFocusedUIElement first (1 IPC call).
+    if let Some(focused) = ax_copy_attribute(&app_elem, "AXFocusedUIElement") {
+        let role = ax_copy_string(&focused, "AXRole").unwrap_or_default();
+        let subrole = ax_copy_string(&focused, "AXSubrole");
+        if is_secure_a11y_node(&role, subrole.as_deref()) {
+            if let Some(rect) = extract_secure_rect_from_ax(
+                &focused,
+                origin_x,
+                origin_y,
+                display_width,
+                display_height,
+            ) {
+                secure_rects.push(rect);
+            }
+        }
+    }
+
+    // Step B: choose scan roots cleanly — NEVER fall back to raw `app_elem`.
+    let mut queue: VecDeque<OwnedCf> = VecDeque::new();
+    if let Some(win) = ax_copy_attribute(&app_elem, "AXFocusedWindow")
+        .or_else(|| ax_copy_attribute(&app_elem, "AXMainWindow"))
+    {
+        queue.push_back(win);
+    } else if let Some(windows) = ax_copy_element_array(&app_elem, "AXWindows") {
+        queue.extend(windows);
+    }
+
+    // Step C: bounded, leaf-pruned BFS over visible containers.
+    let deadline = Instant::now() + Duration::from_millis(SECURE_RECT_SCAN_DEADLINE_MS);
+    let mut visited: usize = 0;
+    let mut truncated = false;
+
+    while let Some(elem) = queue.pop_front() {
+        if visited >= MAX_SECURE_RECT_SCAN_NODES || Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        visited += 1;
+
+        let role = ax_copy_string(&elem, "AXRole").unwrap_or_default();
+        let subrole = ax_copy_string(&elem, "AXSubrole");
+        if is_secure_a11y_node(&role, subrole.as_deref()) {
+            if let Some(rect) = extract_secure_rect_from_ax(
+                &elem,
+                origin_x,
+                origin_y,
+                display_width,
+                display_height,
+            ) {
+                if !secure_rects.contains(&rect) {
+                    secure_rects.push(rect);
+                }
+            }
+            continue;
+        }
+
+        if should_prune_secure_scan_role(&role) {
+            continue;
+        }
+
+        let children = ax_copy_element_array(&elem, "AXVisibleChildren")
+            .or_else(|| ax_copy_element_array(&elem, "AXChildren"));
+        if let Some(children) = children {
+            let remaining_budget = MAX_SECURE_RECT_SCAN_NODES.saturating_sub(visited);
+            for child in children {
+                if queue.len() >= remaining_budget {
+                    truncated = true;
+                    break;
+                }
+                queue.push_back(child);
+            }
+        }
+    }
+
+    SecureRectScanResult {
+        secure_rects,
+        truncated,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn scan_secure_rects_macos_for_display(
+    _pid: Option<i32>,
+    _display_bounds: (f64, f64, f64, f64),
+) -> SecureRectScanResult {
+    SecureRectScanResult::default()
+}
+
 /// Capture a bounded BFS snapshot of the frontmost macOS application's Accessibility tree
 /// relative to primary display origin `(0, 0)`.
 pub fn snapshot_a11y_macos(
@@ -717,8 +895,30 @@ fn ax_copy_cgsize(element: &OwnedCf, attr_name: &str) -> Option<(f64, f64)> {
 }
 
 #[cfg(target_os = "macos")]
-fn ax_copy_children(element: &OwnedCf) -> Option<Vec<OwnedCf>> {
-    let val = ax_copy_attribute(element, "AXChildren")?;
+fn extract_secure_rect_from_ax(
+    elem: &OwnedCf,
+    origin_x: f64,
+    origin_y: f64,
+    display_width: f64,
+    display_height: f64,
+) -> Option<NormalizedRect> {
+    let (x, y) = ax_copy_cgpoint(elem, "AXPosition")?;
+    let (width, height) = ax_copy_cgsize(elem, "AXSize")?;
+    let ox = if origin_x.is_finite() { origin_x } else { 0.0 };
+    let oy = if origin_y.is_finite() { origin_y } else { 0.0 };
+    NormalizedRect::from_logical_bounds(
+        x - ox,
+        y - oy,
+        width,
+        height,
+        display_width,
+        display_height,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_element_array(element: &OwnedCf, attr_name: &str) -> Option<Vec<OwnedCf>> {
+    let val = ax_copy_attribute(element, attr_name)?;
     unsafe {
         if ax_ffi::CFGetTypeID(val.as_ptr()) != ax_ffi::CFArrayGetTypeID() {
             return None;
@@ -734,8 +934,17 @@ fn ax_copy_children(element: &OwnedCf) -> Option<Vec<OwnedCf>> {
                 out.push(child);
             }
         }
-        Some(out)
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_children(element: &OwnedCf) -> Option<Vec<OwnedCf>> {
+    ax_copy_element_array(element, "AXChildren")
 }
 
 #[cfg(test)]
@@ -827,6 +1036,71 @@ mod tests {
     }
 
     #[test]
+    fn should_prune_secure_scan_role_prunes_leaves_and_menus_never_containers_or_inputs() {
+        let pruned_roles = [
+            "AXStaticText",
+            "AXImage",
+            "AXButton",
+            "AXLink",
+            "AXCheckBox",
+            "AXRadioButton",
+            "AXSlider",
+            "AXMenuBar",
+            "AXMenu",
+            "AXMenuItem",
+            "AXMenuBarItem",
+            "AXScrollBar",
+            "AXSplitter",
+            "AXHeading",
+            "AXListMarker",
+            "AXProgressIndicator",
+            "AXValueIndicator",
+            "AXIncrementor",
+            "AXRuler",
+            "AXRulerMarker",
+            "AXColorWell",
+            "AXBusyIndicator",
+            "AXRelevanceIndicator",
+            "AXLevelIndicator",
+            "AXValueDescription",
+            "AXColumn",
+            "AXRowHeader",
+        ];
+        for role in pruned_roles {
+            assert!(
+                should_prune_secure_scan_role(role),
+                "expected leaf/menu role `{role}` to be pruned"
+            );
+        }
+
+        let never_pruned_roles = [
+            "AXSecureTextField",
+            "AXTextField",
+            "AXWebArea",
+            "AXGroup",
+            "AXScrollArea",
+            "AXWindow",
+            "AXSheet",
+            "AXPopover",
+            "AXDialog",
+            "AXSplitGroup",
+            "AXTabGroup",
+            "AXToolbar",
+            "AXOutline",
+            "AXTable",
+            "AXRow",
+            "AXCell",
+            "",
+        ];
+        for role in never_pruned_roles {
+            assert!(
+                !should_prune_secure_scan_role(role),
+                "expected container/input role `{role}` to NEVER be pruned"
+            );
+        }
+    }
+
+    #[test]
     fn macos_queries_never_panic_on_host_or_headless_ci() {
         let _front = frontmost_app_macos();
         let _win = window_at_macos(100.0, 100.0);
@@ -841,5 +1115,9 @@ mod tests {
             1080.0,
         );
         assert!(snap_pid.nodes.len() <= 8);
+        let _scan = scan_secure_rects_macos_for_display(
+            Some(std::process::id() as i32),
+            (0.0, 0.0, 1440.0, 900.0),
+        );
     }
 }

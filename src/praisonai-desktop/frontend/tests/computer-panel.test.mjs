@@ -2420,3 +2420,68 @@ test('Permissions hardening: 1-element duplicate_bundles, granted pill text, sin
     'Clicking relaunchResetBtn must invoke reset_permission with selective kind=screen_recording (not all)',
   );
 });
+
+test('Voice stream events surface done completions and errors in #cp-live-feed and #cp-session-feedback', async (t) => {
+  const b = await boot({
+    permissionsResponses: [
+      { permissions: { screen_recording: 'granted', accessibility: 'granted', microphone: 'granted' } },
+    ],
+    voiceEvents: [
+      { delayMs: 10, event: 'done', data: { summary: '   ' } },
+      { delayMs: 10, event: 'done', data: { summary: 'Opened System Settings via voice.' } },
+      { delayMs: 10, event: 'error', data: { error: 'Privacy pause: password field detected' } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const panel = b.window.__PRAISONAI_COMPUTER_PANEL__;
+  await panel.startVoice('hands-free');
+  await settle(120);
+
+  const feed = b.doc.getElementById('cp-live-feed');
+  const doneItems = feed.querySelectorAll('li[data-feed-kind="done"]');
+  assert.equal(doneItems.length, 1, 'non-empty voice done event must append exactly one done item (empty done ignored)');
+  assert.equal(doneItems[0].classList.contains('is-done'), true);
+  assert.match(doneItems[0].textContent, /Opened System Settings via voice\./);
+
+  const errorItems = feed.querySelectorAll('li[data-feed-kind="error"]');
+  assert.equal(errorItems.length, 1, 'voice error event must append an error item to #cp-live-feed');
+  assert.equal(errorItems[0].classList.contains('is-error'), true);
+  assert.match(errorItems[0].textContent, /Privacy pause: password field detected/);
+  assert.equal(errorItems[0].querySelector('.cp-feed-status')?.textContent, 'error');
+
+  assert.equal(
+    b.doc.getElementById('cp-voice-transcript').textContent,
+    'Privacy pause: password field detected',
+  );
+
+  const feedback = b.doc.getElementById('cp-session-feedback');
+  assert.equal(feedback.textContent, 'Privacy pause: password field detected');
+  assert.equal(feedback.classList.contains('is-error'), true);
+  assert.equal(feedback.classList.contains('is-ok'), false);
+
+  // Also verify traceback payloads are scrubbed to plain-English fallback in feed and session feedback
+  const bScrub = await boot({
+    permissionsResponses: [
+      { permissions: { screen_recording: 'granted', accessibility: 'granted', microphone: 'granted' } },
+    ],
+    voiceEvents: [
+      { delayMs: 10, event: 'error', data: { message: 'Traceback (most recent call last):\n  File "voice.py", line 9\nRuntimeError: boom' } },
+    ],
+  });
+  t.after(() => bScrub.close());
+  click(bScrub.doc.getElementById('tab-computer'));
+  await settle();
+
+  await bScrub.window.__PRAISONAI_COMPUTER_PANEL__.startVoice('hands-free');
+  await settle(100);
+
+  const scrubErr = bScrub.doc.querySelector('#cp-live-feed li[data-feed-kind="error"]');
+  assert.ok(scrubErr, 'scrubbed voice error must still append to #cp-live-feed');
+  assert.match(scrubErr.textContent, /Voice task error/);
+  assert.doesNotMatch(scrubErr.textContent, /Traceback/i);
+  assert.equal(bScrub.doc.getElementById('cp-session-feedback').textContent, 'Voice task error');
+  assert.equal(bScrub.doc.getElementById('cp-session-feedback').classList.contains('is-error'), true);
+});

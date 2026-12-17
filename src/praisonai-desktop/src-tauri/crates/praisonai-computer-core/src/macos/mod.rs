@@ -13,7 +13,8 @@ pub mod security;
 pub mod tap;
 
 pub use a11y::{
-    frontmost_app_macos, snapshot_a11y_macos, snapshot_a11y_macos_for_display, window_at_macos,
+    frontmost_app_macos, scan_secure_rects_macos_for_display, should_prune_secure_scan_role,
+    snapshot_a11y_macos, snapshot_a11y_macos_for_display, window_at_macos, SecureRectScanResult,
 };
 pub use capture::find_display_by_id;
 pub use permissions::{

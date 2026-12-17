@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -287,6 +287,10 @@ struct AppState {
     /// Passive macOS `CGEventTap` preemption monitor (started while overlay is active).
     #[cfg(target_os = "macos")]
     preemption_monitor: Arc<praisonai_computer_core::macos::tap::MacPreemptionMonitor>,
+    /// Epoch-ms deadline while native input actions are actively driving pointer/keyboard.
+    motor_active_until_ms: AtomicU64,
+    /// Epoch-ms grace deadline after session start/resume suppressing false mouse takeovers.
+    resume_grace_until_ms: AtomicU64,
     /// True when Startup Safe Mode was triggered by 2+ consecutive fast crashes.
     safe_mode: bool,
     /// Tracks dynamically spawned computer overlay windows and ConfirmPill state.
@@ -724,6 +728,79 @@ fn apply_voice_state_update(
     (snap, state_event, transcript_event)
 }
 
+/// Active motor window (ms) after dispatching a real native input action during which
+/// physical mouse takeover preemption is armed.
+const MOTOR_ACTIVE_WINDOW_MS: u64 = 3_000;
+
+/// Grace window (ms) after session start or resume during which physical mouse takeover
+/// preemption is suppressed while the user releases the mouse.
+const RESUME_GRACE_WINDOW_MS: u64 = 1_500;
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn mark_motor_active(state: &AppState) {
+    let deadline = now_unix_ms().saturating_add(MOTOR_ACTIVE_WINDOW_MS);
+    state
+        .motor_active_until_ms
+        .fetch_max(deadline, Ordering::SeqCst);
+}
+
+fn reset_preemption_for_session_resume(state: &AppState) {
+    #[cfg(target_os = "macos")]
+    state.preemption_monitor.reset_run_state();
+    let grace_deadline = now_unix_ms().saturating_add(RESUME_GRACE_WINDOW_MS);
+    state
+        .resume_grace_until_ms
+        .fetch_max(grace_deadline, Ordering::SeqCst);
+}
+
+/// Decide whether an observed native preemption trigger should pause the active session.
+///
+/// - `DoubleEscape` (and other explicit non-mouse triggers) stay ALWAYS armed whenever
+///   `overlay::should_preempt_for_state(trust_state, has_confirm)` is true.
+/// - `PhysicalMouseTakeover` ONLY fires when `should_preempt_for_state` is true AND
+///   `now_ms >= resume_grace_until_ms` AND `now_ms <= motor_active_until_ms` (with a
+///   non-zero motor window) AND voice is NOT actively `"listening"` or `"speaking"`.
+#[cfg(any(target_os = "macos", test))]
+fn should_dispatch_preemption_trigger(
+    trigger: &praisonai_computer_core::driver::PreemptionEvent,
+    trust_state: &str,
+    has_confirm: bool,
+    now_ms: u64,
+    resume_grace_until_ms: u64,
+    motor_active_until_ms: u64,
+    active_voice_state: Option<&str>,
+) -> bool {
+    use praisonai_computer_core::driver::PreemptionEvent;
+
+    if matches!(trigger, PreemptionEvent::TapReenabledAfterTimeout) {
+        return false;
+    }
+    if !overlay::should_preempt_for_state(trust_state, has_confirm) {
+        return false;
+    }
+    if matches!(trigger, PreemptionEvent::PhysicalMouseTakeover { .. }) {
+        if now_ms < resume_grace_until_ms {
+            return false;
+        }
+        if motor_active_until_ms == 0 || now_ms > motor_active_until_ms {
+            return false;
+        }
+        if let Some(vs) = active_voice_state {
+            let norm = vs.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "listening" | "speaking") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(target_os = "macos")]
 fn register_overlay_windows_for_preemption(
     app: &tauri::AppHandle,
@@ -731,7 +808,7 @@ fn register_overlay_windows_for_preemption(
 ) {
     use praisonai_desktop_core::computer::panel_macos::macos_window_number;
 
-    for label in [HUD_LABEL, CONFIRM_LABEL] {
+    for label in ["main", HUD_LABEL, CONFIRM_LABEL] {
         if let Some(win) = app.get_webview_window(label) {
             if let Some(win_num) = macos_window_number(&win) {
                 monitor.register_own_hud_window(win_num);
@@ -790,10 +867,26 @@ fn start_macos_preemption_monitor(
             };
 
             let hud_state = st.overlay.hud_state();
+            let voice_snap = st
+                .voice_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let now_ms = now_unix_ms();
+            let resume_grace_until_ms = st.resume_grace_until_ms.load(Ordering::SeqCst);
+            let motor_active_until_ms = st.motor_active_until_ms.load(Ordering::SeqCst);
+            let active_voice_state = voice_snap
+                .active
+                .then_some(voice_snap.voice_state.as_str());
             if !st.overlay.is_drive_mode_active()
-                || !overlay::should_preempt_for_state(
+                || !should_dispatch_preemption_trigger(
+                    &trigger,
                     &hud_state.state,
                     st.overlay.has_active_confirm(),
+                    now_ms,
+                    resume_grace_until_ms,
+                    motor_active_until_ms,
+                    active_voice_state,
                 )
             {
                 return;
@@ -1131,6 +1224,7 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                             let _ = overlay::close_overlay_stopped(&app_handle, &state.overlay);
                             return None;
                         } else {
+                            reset_preemption_for_session_resume(&state);
                             #[cfg(target_os = "macos")]
                             start_macos_preemption_monitor(&app_handle, &state.preemption_monitor);
                         }
@@ -2778,16 +2872,12 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                         f64::from(frame.height) / scale,
                     )
                 });
-            let snap = praisonai_computer_core::snapshot_a11y_macos_for_display(
+            let scan = praisonai_computer_core::macos::scan_secure_rects_macos_for_display(
                 None,
-                512,
-                origin_x,
-                origin_y,
-                disp_w,
-                disp_h,
+                (origin_x, origin_y, disp_w, disp_h),
             );
-            let truncated = snap.truncated;
-            if snap.secure_rects.is_empty() {
+            let truncated = scan.truncated;
+            if scan.secure_rects.is_empty() {
                 let (masked, count) = finalize_secure_rect_mask_status(truncated, 0);
                 return SecureMaskResult {
                     masked,
@@ -2796,10 +2886,10 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                     masked_rects: Vec::new(),
                 };
             }
-            let mut pixel_rects: Vec<SecureRect> = Vec::with_capacity(snap.secure_rects.len());
+            let mut pixel_rects: Vec<SecureRect> = Vec::with_capacity(scan.secure_rects.len());
             let mut masked_rects: Vec<serde_json::Value> =
-                Vec::with_capacity(snap.secure_rects.len());
-            for nr in snap.secure_rects {
+                Vec::with_capacity(scan.secure_rects.len());
+            for nr in scan.secure_rects {
                 let (px, py, pw, ph) = nr.to_pixel_bounds(frame.width, frame.height);
                 if pw > 0 && ph > 0 {
                     pixel_rects.push(SecureRect::new(px, py, pw, ph));
@@ -2945,13 +3035,10 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 let opened = overlay::open_overlay(&self.app, &state.overlay).is_ok();
                 if opened && !is_current_session_epoch(&state.session_gate, epoch) {
                     let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
-                } else {
+                } else if opened {
+                    reset_preemption_for_session_resume(&state);
                     #[cfg(target_os = "macos")]
-                    if opened {
-                        register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = opened;
+                    register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
                 }
             }
         }
@@ -3003,34 +3090,45 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         displays: &[DisplayInfo],
         target_pid: Option<u32>,
     ) -> Result<(), DriverError> {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(pid) = target_pid {
-                self.input
-                    .clone()
-                    .with_private_target(pid, None)
-                    .dispatch(action, displays)
-            } else {
+        if let Some(state) = self.app.try_state::<AppState>() {
+            mark_motor_active(&state);
+        }
+        let result = {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(pid) = target_pid {
+                    self.input
+                        .clone()
+                        .with_private_target(pid, None)
+                        .dispatch(action, displays)
+                } else {
+                    self.input.dispatch(action, displays)
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ = target_pid;
                 self.input.dispatch(action, displays)
             }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = target_pid;
+                self.driver.dispatch(action, displays)
+            }
+            #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+            {
+                let _ = (action, displays, target_pid);
+                Err(DriverError::Unsupported(
+                    "native input driver unavailable on this platform".into(),
+                ))
+            }
+        };
+        if result.is_ok() {
+            if let Some(state) = self.app.try_state::<AppState>() {
+                mark_motor_active(&state);
+            }
         }
-        #[cfg(windows)]
-        {
-            let _ = target_pid;
-            self.input.dispatch(action, displays)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = target_pid;
-            self.driver.dispatch(action, displays)
-        }
-        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-        {
-            let _ = (action, displays, target_pid);
-            Err(DriverError::Unsupported(
-                "native input driver unavailable on this platform".into(),
-            ))
-        }
+        result
     }
 
     fn release_all_modifiers(&self) -> Result<(), DriverError> {
@@ -3073,7 +3171,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         let Some(state) = self.app.try_state::<AppState>() else {
             return Err((-32000, "app state unavailable".into()));
         };
+        let prev_state = state.overlay.hud_state().state;
         let hud = overlay::emit_hud_state(&self.app, &state.overlay, params);
+        if hud.state == "drive" && prev_state != "drive" {
+            reset_preemption_for_session_resume(&state);
+        }
         // Never clear `emergency_stopped` from untrusted bridge RPCs; only latch it on stop.
         if hud.state == "stopped" {
             let _epoch = state
@@ -3146,6 +3248,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                         if tray::current_computer_status() == ComputerTrayStatus::Idle {
                             tray::set_computer_status(&self.app, ComputerTrayStatus::Observing);
                         }
+                        reset_preemption_for_session_resume(&state);
                         #[cfg(target_os = "macos")]
                         start_macos_preemption_monitor(&self.app, &self.preemption_monitor);
                         JsonRpcResponse::ok(
@@ -4218,6 +4321,7 @@ async fn computer_overlay_open(
                 if tray::current_computer_status() == ComputerTrayStatus::Idle {
                     tray::set_computer_status(&app_handle, ComputerTrayStatus::Observing);
                 }
+                reset_preemption_for_session_resume(&state);
                 #[cfg(target_os = "macos")]
                 {
                     start_macos_preemption_monitor(&app_handle, &state.preemption_monitor);
@@ -4339,6 +4443,9 @@ async fn computer_resume(
             },
         )
         .unwrap_or(false);
+        if cleared {
+            reset_preemption_for_session_resume(&state);
+        }
         Ok((cleared, state.emergency_stopped.load(Ordering::SeqCst)))
     })
     .await
@@ -4689,6 +4796,8 @@ async fn hud_set_session_paused(
     if let Some(state) = app.try_state::<AppState>() {
         if paused {
             overlay::cancel_pending_confirm(&app, &state.overlay, "paused");
+        } else {
+            reset_preemption_for_session_resume(&state);
         }
         let target_hud_state = if paused {
             "paused".to_string()
@@ -5897,6 +6006,8 @@ fn main() {
                 voice_state: Mutex::new(VoiceHudSnapshot::default()),
                 #[cfg(target_os = "macos")]
                 preemption_monitor,
+                motor_active_until_ms: AtomicU64::new(0),
+                resume_grace_until_ms: AtomicU64::new(0),
                 safe_mode,
                 overlay: OverlayState::default(),
                 provision_child_pid: Mutex::new(None),
@@ -8148,5 +8259,167 @@ mod hotkey_tests {
             resolve_input_action_logical_targets(&raw_click, &[]),
             (Some((120.0, 240.0)), None)
         );
+    }
+
+    #[test]
+    fn should_dispatch_preemption_trigger_gates_mouse_takeover_while_keeping_double_esc_armed() {
+        use praisonai_computer_core::driver::PreemptionEvent;
+
+        let double_esc = PreemptionEvent::DoubleEscape { elapsed_ms: 180 };
+        let mouse_takeover = PreemptionEvent::PhysicalMouseTakeover { distance_pt: 120.0 };
+        let tap_reenabled = PreemptionEvent::TapReenabledAfterTimeout;
+
+        // TapReenabledAfterTimeout never dispatches preemption.
+        assert!(!should_dispatch_preemption_trigger(
+            &tap_reenabled,
+            "drive",
+            false,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+
+        // DoubleEscape is ALWAYS armed in "drive" without confirm — even during resume grace,
+        // when no motor action has run, and while voice is listening/speaking.
+        assert!(should_dispatch_preemption_trigger(
+            &double_esc,
+            "drive",
+            false,
+            10_000,
+            11_500,
+            0,
+            Some("listening"),
+        ));
+        assert!(should_dispatch_preemption_trigger(
+            &double_esc,
+            "drive",
+            false,
+            10_000,
+            11_500,
+            5_000,
+            Some("speaking"),
+        ));
+
+        // DoubleEscape does NOT fire outside "drive" or while ConfirmPill is open.
+        assert!(!should_dispatch_preemption_trigger(
+            &double_esc,
+            "guide",
+            false,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &double_esc,
+            "paused",
+            false,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &double_esc,
+            "drive",
+            true,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+
+        // PhysicalMouseTakeover fires when actively driving, past grace, inside motor window,
+        // and not actively listening/speaking.
+        assert!(should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            9_500,
+            12_000,
+            None,
+        ));
+        assert!(should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            10_000, // exact grace boundary allowed
+            10_000, // exact motor boundary allowed
+            Some("thinking"),
+        ));
+
+        // PhysicalMouseTakeover suppressed during resume grace window.
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            10_001,
+            12_000,
+            None,
+        ));
+
+        // PhysicalMouseTakeover suppressed while idle / waiting for VLM (no active motor window).
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            0,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            9_999,
+            None,
+        ));
+
+        // PhysicalMouseTakeover suppressed while voice is actively "listening" or "speaking".
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            12_000,
+            Some("listening"),
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            12_000,
+            Some("SPEAKING"),
+        ));
+
+        // PhysicalMouseTakeover suppressed outside "drive" or with ConfirmPill open.
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "guide",
+            false,
+            10_000,
+            0,
+            12_000,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            true,
+            10_000,
+            0,
+            12_000,
+            None,
+        ));
     }
 }

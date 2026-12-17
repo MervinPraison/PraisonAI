@@ -2741,6 +2741,22 @@
         handleTaskStreamEvent(eventType, ev);
         return;
       }
+      if (eventType === 'done') {
+        const summary = String(ev.summary || ev.message || '').trim();
+        if (summary) {
+          appendFeedItem({
+            kind: 'done',
+            label: 'Done',
+            detail: summary,
+            status: 'done',
+          });
+          sessionFeedback.classList.remove('is-error');
+          sessionFeedback.classList.add('is-ok');
+          sessionFeedback.textContent = summary;
+          refreshRuns().catch(() => {});
+        }
+        return;
+      }
       if (eventType === 'error') {
         const code = String(ev.code || ev.reason || '').toLowerCase();
         const isFatal = (
@@ -2766,8 +2782,18 @@
           state.voiceActive = false;
           state.voiceLevel = 0;
         }
-        state.voiceTranscript = sanitizePlainError(ev.error || ev.message, 'Voice session error.');
+        const msg = sanitizePlainError(ev.error || ev.message, 'Voice task error');
+        state.voiceTranscript = msg;
         renderVoiceControls();
+        appendFeedItem({
+          kind: 'error',
+          label: 'Error',
+          detail: msg,
+          status: 'error',
+        });
+        sessionFeedback.classList.remove('is-ok');
+        sessionFeedback.classList.add('is-error');
+        sessionFeedback.textContent = msg;
       }
     }
 

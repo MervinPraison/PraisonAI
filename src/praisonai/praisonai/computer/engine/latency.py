@@ -95,10 +95,72 @@ _KEY_ALIASES: Dict[str, str] = {
 }
 
 _COMPOSITE_CONNECTOR_RE = re.compile(r"(?:;|\b(?:and|then)\b)", re.IGNORECASE)
+_LAUNCH_COMPOUND_RE = re.compile(r"\s+(?:and|then|to)\s+\S", re.IGNORECASE)
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|kindly)[,\s]+|(?:can|could|would|will)\s+you(?:\s+please)?[,\s]+)+",
+    re.IGNORECASE,
+)
+_POLITE_SUFFIX_RE = re.compile(r"(?:[,\s]+please)+$", re.IGNORECASE)
+_LAUNCH_TARGET_PREFIX_RE = re.compile(
+    r"^(?:the|my|a|an|this|our|up)\s+",
+    re.IGNORECASE,
+)
+_BARE_LAUNCH_DETERMINERS = frozenset({"the", "my", "a", "an", "this", "our", "up"})
+_APP_ALIASES: Dict[str, str] = {
+    "terminal": "Terminal",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "safari": "Safari",
+    "finder": "Finder",
+    "notes": "Notes",
+    "slack": "Slack",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    "settings": "System Settings",
+    "system settings": "System Settings",
+    "calculator": "Calculator",
+    "calendar": "Calendar",
+    "messages": "Messages",
+    "mail": "Mail",
+    "spotify": "Spotify",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
+}
 _URL_HINT_RE = re.compile(
     r"^(?:https?://\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$",
     re.IGNORECASE,
 )
+
+
+def _normalize_launch_target(raw_target: str) -> Optional[Tuple[str, bool]]:
+    """Normalize a single-intent Tier-0 launch target into ``(target, is_url)`` or ``None``."""
+    target = re.sub(r"[.!?]+$", "", (raw_target or "").strip()).strip()
+    target = _POLITE_SUFFIX_RE.sub("", target).strip()
+    if not target:
+        return None
+    if _COMPOSITE_CONNECTOR_RE.search(target) or _LAUNCH_COMPOUND_RE.search(target):
+        return None
+    while True:
+        updated = _LAUNCH_TARGET_PREFIX_RE.sub("", target).strip()
+        if updated == target:
+            break
+        target = updated
+    target = re.sub(r"[.!?]+$", "", target).strip()
+    if not target or target.lower() in _BARE_LAUNCH_DETERMINERS:
+        return None
+    is_url = bool(_URL_HINT_RE.match(target))
+    if is_url:
+        return target, True
+    lower_target = re.sub(r"\s+", " ", target).lower()
+    if lower_target in _APP_ALIASES:
+        return _APP_ALIASES[lower_target], False
+    for suffix in (" app", " application"):
+        if lower_target.endswith(suffix):
+            stem = lower_target[: -len(suffix)].strip()
+            if stem in _APP_ALIASES:
+                return _APP_ALIASES[stem], False
+    return target, False
 
 
 def _is_browser_app(app_name: str) -> bool:
@@ -165,7 +227,7 @@ class InstantCommandGrammar:
 
     _PRESS_RE = re.compile(r"^(?:press|hit|tap)\s+(?:the\s+)?([a-z0-9_-]+)(?:\s+key)?$")
     _SCROLL_RE = re.compile(r"^scroll\s+(up|down|left|right)(?:\s+(\d+))?$")
-    _OPEN_RE = re.compile(r"^open\s+(.+)$", re.IGNORECASE)
+    _OPEN_RE = re.compile(r"^(?:open|launch)\s+(.+)$", re.IGNORECASE)
 
     def __init__(
         self,
@@ -331,11 +393,14 @@ class InstantCommandGrammar:
                 ComputerAction(verb="press", key=mapped, metadata={"tier": "T0"})
             )
 
-        m_open = self._OPEN_RE.match(raw_trimmed.rstrip(".!?").strip())
+        open_candidate = re.sub(r"[.!?]+$", "", raw_trimmed).strip()
+        open_candidate = _POLITE_PREFIX_RE.sub("", open_candidate).strip()
+        open_candidate = _POLITE_SUFFIX_RE.sub("", open_candidate).strip()
+        m_open = self._OPEN_RE.match(open_candidate)
         if m_open:
-            target = m_open.group(1).strip()
-            if target and not _COMPOSITE_CONNECTOR_RE.search(target):
-                is_url = bool(_URL_HINT_RE.match(target))
+            normalized = _normalize_launch_target(m_open.group(1))
+            if normalized is not None:
+                target, is_url = normalized
                 return self._remember(
                     ComputerAction(
                         verb="launch",

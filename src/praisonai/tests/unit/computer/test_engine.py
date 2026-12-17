@@ -384,6 +384,66 @@ class TestLatencyEngineAndRouter:
         assert g.parse("pause").verb == "wait"
         assert g.parse("open quarterly report and summarize") is None
 
+    def test_instant_command_grammar_launch_normalization_and_compound_guard(self) -> None:
+        g = InstantCommandGrammar(platform_name="darwin")
+
+        expected_launches = [
+            ("Open my terminal.", "Terminal"),
+            ("please open the terminal", "Terminal"),
+            ("can you open my terminal?", "Terminal"),
+            ("could you open terminal", "Terminal"),
+            ("open up my terminal!", "Terminal"),
+            ("open safari", "Safari"),
+            ("open chrome", "Google Chrome"),
+            ("please open my google chrome.", "Google Chrome"),
+            ("open finder", "Finder"),
+            ("open notes", "Notes"),
+            ("open slack", "Slack"),
+            ("open vs code", "Visual Studio Code"),
+            ("open vscode", "Visual Studio Code"),
+            ("open visual studio code", "Visual Studio Code"),
+            ("open settings", "System Settings"),
+            ("open system settings", "System Settings"),
+            ("open calculator", "Calculator"),
+            ("open calendar", "Calendar"),
+            ("open messages", "Messages"),
+            ("open mail", "Mail"),
+            ("open spotify", "Spotify"),
+            ("open iterm", "iTerm"),
+            ("open iterm2", "iTerm"),
+            ("open my Figma.", "Figma"),
+        ]
+        for utterance, expected_app in expected_launches:
+            action = g.parse(utterance)
+            assert action is not None, f"expected T0 launch for {utterance!r}"
+            assert action.verb == "launch", utterance
+            assert action.app_name == expected_app, f"{utterance!r} -> {action.app_name!r}"
+            assert action.text == expected_app, f"{utterance!r} -> {action.text!r}"
+            assert action.metadata.get("tier") == "T0"
+            assert action.metadata.get("is_url") is False
+
+        # URLs still parse cleanly as URL launch targets (even with '-to-' in path)
+        url_action = g.parse("open https://example.com/how-to-start")
+        assert url_action is not None
+        assert url_action.verb == "launch"
+        assert url_action.app_name == ""
+        assert url_action.text == "https://example.com/how-to-start"
+        assert url_action.metadata.get("is_url") is True
+
+        # Compound instructions must NEVER be hijacked by T0 launch
+        for compound in (
+            "open chrome and search for cats",
+            "open terminal and run pytest",
+            "open chrome and go to github.com",
+            "please open safari and navigate to news",
+            "open terminal then run ls",
+            "open safari to github.com",
+            "open terminal to check logs",
+            "open the",
+            "open up",
+        ):
+            assert g.parse(compound) is None, f"must not hijack compound utterance: {compound!r}"
+
     def test_dry_run_and_guide_never_dispatch_os_input(self) -> None:
         driver = MockComputerDriver()
         overlay = _RecordingOverlay()
