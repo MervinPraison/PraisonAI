@@ -133,10 +133,9 @@ class PlaywrightBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
-                # Prefer the canonical value, including an explicit clear.
-                value = action.get("value")
-                if value is None:
-                    value = action.get("text")
+                from ._protocol_bridge import resolve_type_value
+
+                value = resolve_type_value(action)
                 if not isinstance(value, str):
                     return {
                         "success": False,

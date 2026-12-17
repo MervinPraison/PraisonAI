@@ -37,16 +37,24 @@ def _action_type_from_name(name: str) -> Union[BrowserActionType, str]:
         return BrowserActionType.WAIT
 
 
+def resolve_type_value(data: Dict[str, Any]) -> Any:
+    """Read a type action's value, preserving an unambiguous explicit clear."""
+    value = data.get("value")
+    text = data.get("text")
+    # A supplied text alias must not turn into a clear just because value is blank.
+    if value is None or (value == "" and text is not None):
+        return text
+    return value
+
+
 def action_from_agent_dict(data: Dict[str, Any]) -> BrowserAction:
     """Convert agent/runtime action dict to agents-tier ``BrowserAction``."""
     raw = data.get("action", "wait")
     action_type = _action_type_from_name(str(raw))
-    if action_type == BrowserActionType.TYPE:
-        text = data.get("value")
-        if text is None:
-            text = data.get("text")
-    else:
-        text = data.get("text") or data.get("value")
+    # Preserve BrowserAgent's existing preference for nonempty text over value.
+    text = data.get("text") or data.get("value")
+    if action_type == BrowserActionType.TYPE and text is None and data.get("text") == "":
+        text = ""
     return BrowserAction(
         action=action_type,
         selector=data.get("selector"),

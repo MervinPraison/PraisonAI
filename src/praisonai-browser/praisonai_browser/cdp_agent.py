@@ -720,10 +720,9 @@ class CDPBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
-                # Prefer the canonical value, including an explicit clear.
-                value = action.get("value")
-                if value is None:
-                    value = action.get("text")
+                from ._protocol_bridge import resolve_type_value
+
+                value = resolve_type_value(action)
                 if not isinstance(value, str):
                     return {
                         "success": False,
@@ -741,7 +740,7 @@ class CDPBrowserAgent:
                             "(proto===HTMLTextAreaElement.prototype||"
                             "['text','search','tel','url','email','password','number','date','month',"
                             "'week','time','datetime-local'].includes(el.type)):el.isContentEditable;"
-                            "const isEmpty=()=>proto?el.value==='':el.textContent==='';"
+                            "const isEmpty=()=>proto?el.value==='':!el.hasChildNodes();"
                             "if(!canClear())return false;"
                             "let focusTarget=el;"
                             "if(!proto)while(focusTarget.parentElement?.isContentEditable)"
@@ -761,7 +760,9 @@ class CDPBrowserAgent:
                             "if(proto)Object.getOwnPropertyDescriptor(proto,'value').set.call(el,'');"
                             "else {el.replaceChildren();selection?.collapse(el,0);}"
                             "el.dispatchEvent(new InputEvent('input',eventOptions));"
-                            "await Promise.resolve();return confirmed();})()"
+                            "await Promise.resolve();if(!confirmed())return false;"
+                            "if(proto){el.dispatchEvent(new Event('change',{bubbles:true}));"
+                            "await Promise.resolve();}return confirmed();})()"
                         ),
                         "returnByValue": True,
                         "awaitPromise": True,
@@ -1247,6 +1248,7 @@ Respond in this exact JSON format:
         Returns:
             Result dict with success status and summary
         """
+        from ._protocol_bridge import resolve_type_value
         from .agent import BrowserAgent, normalize_action
         import os
         
@@ -1443,10 +1445,7 @@ Respond in this exact JSON format:
                 retry_count = 0
                 action_success = False
                 original_action = action.copy()
-                value = action.get("value")
-                if value is None:
-                    value = action.get("text")
-                is_clear = action.get("action") == "type" and value == ""
+                is_clear = action.get("action") == "type" and resolve_type_value(action) == ""
                 
                 # Phase 1: Capture BEFORE screenshot for action verification (if enabled)
                 screenshot_before = None

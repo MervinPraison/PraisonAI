@@ -34,12 +34,13 @@ async def test_type_accepts_text_alias_and_rejects_empty():
 
 
 @pytest.mark.asyncio
-async def test_cdp_type_accepts_explicit_empty_value():
+@pytest.mark.parametrize("fields", [{"value": ""}, {"text": ""}, {"value": "", "text": ""}])
+async def test_cdp_type_accepts_explicit_empty_value(fields):
     browser = CDPBrowserAgent(port=0, record_session=False)
     browser._send = AsyncMock(return_value={"result": {"value": True}})
 
     result = await browser._execute_action(
-        {"action": "type", "selector": "#name", "value": "", "text": "ignored"}
+        {"action": "type", "selector": "#name", **fields}
     )
 
     assert result == {"success": True}
@@ -51,7 +52,21 @@ async def test_cdp_type_accepts_explicit_empty_value():
     assert "document.querySelector(selector)===el" in expression
     assert "document.activeElement===focusTarget" in expression
     assert expression.index("focusTarget.focus()") < expression.index("beforeinput")
+    assert "!el.hasChildNodes()" in expression
+    assert expression.index("new InputEvent('input'") < expression.index("new Event('change'")
     assert "return confirmed()" in expression
+
+
+@pytest.mark.asyncio
+async def test_cdp_type_does_not_clear_if_nonempty_text_is_supplied():
+    browser = CDPBrowserAgent(port=0, record_session=False)
+    browser._send = AsyncMock(return_value={"result": {"value": True}})
+
+    result = await browser._execute_action({"action": "type", "selector": "#name", "value": "", "text": "xy"})
+
+    assert result == {"success": True}
+    typed = [call.args[1]["text"] for call in browser._send.await_args_list if call.args[0] == "Input.dispatchKeyEvent"]
+    assert typed == ["x", "y"]
 
 
 @pytest.mark.asyncio
@@ -70,7 +85,9 @@ async def test_cdp_type_requires_confirmed_clear():
 @pytest.mark.parametrize("fields, expected", [
     ({"value": "first", "text": "ignored"}, "first"),
     ({"text": "alias"}, "alias"),
-    ({"value": "", "text": "ignored"}, ""),
+    ({"value": "", "text": "alias"}, "alias"),
+    ({"value": "", "text": ""}, ""),
+    ({"value": "", "text": 123}, None),
     ({"text": ""}, ""),
     ({}, None),
     ({"value": 123}, None),
@@ -94,8 +111,13 @@ def _mock_model_action(monkeypatch, payload):
 
 
 @pytest.mark.asyncio
-async def test_playwright_run_preserves_empty_text_alias(monkeypatch):
-    _mock_model_action(monkeypatch, {"action": "type", "selector": "#name", "text": ""})
+@pytest.mark.parametrize("fields, expected", [
+    ({"text": ""}, ""),
+    ({"value": "", "text": "alias"}, "alias"),
+    ({"value": "alternate", "text": "alias"}, "alias"),
+])
+async def test_playwright_run_preserves_text_alias_compatibility(monkeypatch, fields, expected):
+    _mock_model_action(monkeypatch, {"action": "type", "selector": "#name", **fields})
     browser = PlaywrightBrowserAgent(max_steps=1)
     browser.page = SimpleNamespace(goto=AsyncMock(), fill=AsyncMock())
     browser._launch = AsyncMock()
@@ -103,7 +125,7 @@ async def test_playwright_run_preserves_empty_text_alias(monkeypatch):
 
     await browser.run("Clear name", start_url="about:blank")
 
-    browser.page.fill.assert_awaited_once_with("#name", "")
+    browser.page.fill.assert_awaited_once_with("#name", expected)
 
 
 @pytest.mark.asyncio
