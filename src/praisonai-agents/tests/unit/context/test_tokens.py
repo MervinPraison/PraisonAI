@@ -199,6 +199,50 @@ class TestTokenEstimation:
         assert estimator.estimate("test") > 0
 
 
+    def test_get_estimator_respects_model(self, monkeypatch):
+        """A different model must not reuse the cached estimator of another model."""
+        from praisonaiagents.context import tokens
+        from praisonaiagents.context.tokens import get_estimator
+
+        # Restore the module-level cache on teardown.
+        monkeypatch.setattr(tokens, "_default_estimator", None)
+        assert get_estimator(use_accurate=True, model="gpt-4").model == "gpt-4"
+        assert get_estimator(use_accurate=True, model="gpt-4o").model == "gpt-4o"
+        assert get_estimator(use_accurate=True, model="gpt-4o") is get_estimator(
+            use_accurate=True, model="gpt-4o"
+        )
+
+    def test_get_estimator_returns_checked_model_during_concurrent_lookup(self, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from praisonaiagents.context import tokens
+
+        checking = Event()
+        cache_replaced = Event()
+
+        class CachedEstimator:
+            use_accurate = False
+
+            @property
+            def model(self):
+                if not checking.is_set():
+                    checking.set()
+                    assert cache_replaced.wait(5)
+                return "gpt-4"
+
+        cached = CachedEstimator()
+        monkeypatch.setattr(tokens, "_default_estimator", cached)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(tokens.get_estimator, model="gpt-4")
+            try:
+                assert checking.wait(5)
+                assert tokens.get_estimator(model="gpt-4o").model == "gpt-4o"
+            finally:
+                cache_replaced.set()
+            assert first.result(timeout=5) is cached
+
+
 class TestTokenEstimationAccuracy:
     """Tests for estimation accuracy."""
     
