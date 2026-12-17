@@ -28,6 +28,7 @@ _CREDENTIAL_VARS = (
     "COHERE_API_KEY",
     "OLLAMA_HOST",
     "OPENAI_MODEL_NAME",
+    "PRAISONAI_MODEL",
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
 )
@@ -113,6 +114,40 @@ def test_openai_model_name_with_prefix_routes_to_llm(clean_env, monkeypatch):
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("OPENAI_MODEL_NAME", "ollama/llama3.2")
+
+    agent = Agent(instructions="test")
+
+    assert agent.llm == "ollama/llama3.2"
+    assert agent._using_custom_llm is True
+    assert agent._llm_init_params["model"] == "ollama/llama3.2"
+
+
+def test_praisonai_model_overrides_openai_provider_default(clean_env, monkeypatch):
+    """PRAISONAI_MODEL is honored when OPENAI_MODEL_NAME is unset (TS parity)."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_MODEL", "gpt-4o-mini")
+
+    agent = Agent(instructions="test")
+
+    assert agent.llm == "gpt-4o-mini"
+    assert agent._using_custom_llm is False
+
+
+def test_openai_model_name_wins_over_praisonai_model(clean_env, monkeypatch):
+    """OPENAI_MODEL_NAME keeps precedence over PRAISONAI_MODEL."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_MODEL_NAME", "gpt-4o")
+    monkeypatch.setenv("PRAISONAI_MODEL", "gpt-4o-mini")
+
+    agent = Agent(instructions="test")
+
+    assert agent.llm == "gpt-4o"
+
+
+def test_praisonai_model_with_prefix_routes_to_llm(clean_env, monkeypatch):
+    """PRAISONAI_MODEL with a provider prefix routes like OPENAI_MODEL_NAME."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_MODEL", "ollama/llama3.2")
 
     agent = Agent(instructions="test")
 

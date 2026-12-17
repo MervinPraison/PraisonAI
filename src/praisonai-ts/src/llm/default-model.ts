@@ -38,7 +38,7 @@ export const FALLBACK_DEFAULT_MODEL = 'gpt-6-luna';
 /**
  * Resolve the default model for an agent that named none.
  *
- * Precedence (Python parity, plus the TypeScript-only `PRAISONAI_MODEL`):
+ * Precedence (parity with Python `Agent._resolve_default_model`):
  * `OPENAI_MODEL_NAME` > `PRAISONAI_MODEL` > first provider whose credential
  * env var is set > `gpt-6-luna`.
  *
