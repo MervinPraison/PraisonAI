@@ -2909,19 +2909,40 @@ class WebSocketGateway:
             ):
                 return JSONResponse({"ok": True, "skipped": "event"})
 
-            # Atomically reserve the idempotency key. ``_hook_reserve`` rejects
-            # keys already recorded *or* currently in flight, so concurrent
-            # identical deliveries are deduplicated even though recording is
-            # deferred until after a successful run (which lets webhook senders
-            # retry transient failures).
             idem = hook.resolve_idempotency_key(payload)
-            if not self._hook_reserve(idem):
-                return JSONResponse({"ok": True, "deduplicated": True})
-
-            # Burst coalescing (#5867): buffer the delivery under its group key
-            # and acknowledge it now; one run fires for the whole burst. The
-            # delivery is recorded as accepted so a sender retry stays deduped.
             group = hook.resolve_coalesce_key(payload)
+            receipt = None
+            if group is not None and self._sqlite_hooks():
+                # A separate reservation could outlive a crash before the
+                # pending group was committed. SQLite admits both or neither.
+                receipt = await self._get_hook_coalescer().submit_durable(
+                    self, idem, group, hook, payload,
+                )
+                if receipt is None:
+                    return JSONResponse(
+                        {"ok": False, "error": "coalesced hook storage unavailable or full"},
+                        status_code=503, headers={"Retry-After": "30"},
+                    )
+            elif not self._hook_reserve(idem):
+                # A retry with the same ID can omit a grouping field. Don't
+                # report terminal success while the original batch is pending.
+                lookup = getattr(self._hook_idem, "coalesced_receipt", None)
+                if lookup:
+                    receipt = await asyncio.to_thread(lookup, idem)
+                if receipt is None:
+                    return JSONResponse({"ok": True, "deduplicated": True})
+
+            if receipt is not None:
+                state, count, duplicate = receipt
+                status = {"accepted": 202, "executing": 202, "completed": 200}.get(state, 409)
+                body = {"ok": status < 400, "state": state, "coalesced": True}
+                if duplicate:
+                    body["deduplicated"] = True
+                if count is not None:
+                    body["pending"] = count
+                return JSONResponse(body, status_code=status)
+
+            # Memory and Redis retain the process-local burst buffer (#5867).
             if group is not None:
                 pending = self._get_hook_coalescer().submit(group, hook, payload)
                 if pending is None:
@@ -3184,9 +3205,13 @@ class WebSocketGateway:
             )
         try:
             # Lock cleanup on failure is handled by ``start()``.
+            if self._sqlite_hooks() and await asyncio.to_thread(self._hook_db_path().is_file):
+                self._get_hook_coalescer().start_recovery(self)
             await self._server.serve()
         finally:
             self._disarm_watchdog()
+            if self._hook_coalescer is not None:
+                await self._hook_coalescer.aclose()
             await self._cancel_liveness_task()
             await self._cancel_sd_notify_task()
             # #6140: SIGINT/SIGTERM unwinds here without ``stop()``; idempotent.
@@ -7103,11 +7128,20 @@ class WebSocketGateway:
                 registry.unregister(hook_id)
             self._outbound_hook_ids = []
 
+    def _sqlite_hooks(self) -> bool:
+        return (self._hook_idempotency_backend or "sqlite").lower() == "sqlite"
+
+    @staticmethod
+    def _hook_db_path():
+        from pathlib import Path
+
+        return Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite"
+
     def _get_hook_idem_store(self) -> Any:
         """Build (once) and return the inbound idempotency store (#4208).
 
         Backend is selected by ``hooks.idempotency.store_backend`` on the gateway
-        config (``"memory"`` default, ``"sqlite"`` for restart durability). The
+        config (``"sqlite"`` default, ``"memory"`` for ephemeral runs). The
         durable SQLite store reuses the gateway's state dir, exactly as the
         ingress journal and outbound queue do. Falls back to the in-memory
         default on any build failure so inbound delivery keeps working.
@@ -7123,7 +7157,6 @@ class WebSocketGateway:
         # explicit opt-in for ephemeral runs.
         backend = self._hook_idempotency_backend
         try:
-            from pathlib import Path
             from praisonai_bot.bots import build_idempotency_store
 
             # Reuse the gateway's push ``RedisConfig`` (as ``build_turn_lock``
@@ -7133,7 +7166,7 @@ class WebSocketGateway:
             redis_config = getattr(push, "redis", None)
             self._hook_idem = build_idempotency_store(
                 backend,
-                path=Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite",
+                path=self._hook_db_path(),
                 max_size=self._hook_idempotency_max,
                 ttl_seconds=self._hook_idempotency_ttl,
                 redis_config=redis_config,
@@ -7222,6 +7255,15 @@ class WebSocketGateway:
             self._hook_coalescer = HookCoalescer(_dispatch)
         return self._hook_coalescer
 
+    @staticmethod
+    def _prepare_hook(hook: Any, payload: dict) -> tuple[str, str]:
+        message = ""
+        if getattr(hook, "deliver_only", False):
+            message = hook.resolve_message(payload, fence=False)
+        elif hook.action != "wake":
+            message = hook.resolve_message(payload)
+        return hook.resolve_session_key(payload), message or ""
+
     async def _run_hook(
         self, hook: Any, payload: Dict[str, Any], *, coalesced: int = 1
     ) -> Dict[str, Any]:
@@ -7232,8 +7274,12 @@ class WebSocketGateway:
 
         Returns a JSON-serializable result dict describing what happened.
         """
-        session_key = hook.resolve_session_key(payload)
+        session, message = self._prepare_hook(hook, payload)
+        return await self._run_prepared_hook(hook, session, message, coalesced)
 
+    async def _run_prepared_hook(
+        self, hook: Any, session_key: str, message: str, coalesced: int, *, durable: bool = False,
+    ) -> dict[str, Any]:
         # deliver_only (#3165): the rendered message *is* the delivered content
         # — route it straight through ``deliver_to`` with no LLM turn, for
         # zero-cost, sub-second notification forwarding. Independent of
@@ -7242,7 +7288,6 @@ class WebSocketGateway:
             # No agent consumes this turn — the rendered message is delivered
             # verbatim to the channel. Skip the untrusted-request fence so the
             # recipient never sees literal ``<external_request_payload>`` markup.
-            message = hook.resolve_message(payload, fence=False) or ""
             if not hook.deliver_to:
                 return {
                     "ok": False,
@@ -7303,7 +7348,6 @@ class WebSocketGateway:
         if agent is None:
             return {"ok": False, "error": "no agent available", "session": session_key}
 
-        message = hook.resolve_message(payload) or ""
         if coalesced > 1:
             message = (
                 f"[{coalesced} events coalesced; only the latest is shown]\n\n"
@@ -7332,7 +7376,9 @@ class WebSocketGateway:
                     }
             else:
                 reply = await self._dispatch_agent_turn(agent, message)
-        except Exception as e:  # noqa: BLE001 - report run failure to caller
+        except Exception as e:
+            if durable:
+                raise  # Don't log a possible payload or infer that no effect occurred.
             logger.error("Hook '%s' agent run failed: %s", hook.path, e)
             return {"ok": False, "error": str(e), "session": session_key}
 

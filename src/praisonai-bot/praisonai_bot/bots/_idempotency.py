@@ -26,7 +26,8 @@ Storage schema::
     hook_idempotency(
         key TEXT PRIMARY KEY,
         ts REAL,          -- reservation/record time (seconds)
-        status TEXT       -- 'inflight' | 'recorded'
+        status TEXT,      -- 'inflight' | 'recorded' or a coalesced receipt
+        batch TEXT        -- unique burst id for coalesced events
     )
 
 Public API mirrors ``IdempotencyStoreProtocol``:
@@ -41,13 +42,15 @@ import logging
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Union
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_SIZE = 10_000
+_MAX_PENDING_BYTES = 64 * 1024 * 1024  # combined rendered messages and session keys
 _DEFAULT_TTL_SECONDS = 86_400.0  # 24h, matching the in-memory default
 # An ``inflight`` reservation whose run neither recorded nor released it — the
 # only durable cause is a process crash *during* the hook — is reclaimable after
@@ -119,6 +122,7 @@ class SqliteIdempotencyStore:
 
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS hook_idempotency(
@@ -132,12 +136,28 @@ class SqliteIdempotencyStore:
                 "CREATE INDEX IF NOT EXISTS idx_hook_idem_ts "
                 "ON hook_idempotency(ts)"
             )
+            if "batch" not in {r[1] for r in conn.execute("PRAGMA table_info(hook_idempotency)")}:
+                conn.execute("ALTER TABLE hook_idempotency ADD COLUMN batch TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_batch ON hook_idempotency(batch)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_state ON hook_idempotency(status,ts)")
+            # Only pending work holds rendered input. Claiming deletes it and
+            # moves every event in that burst to executing in one transaction.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS hook_pending(
+                    batch TEXT PRIMARY KEY, group_key TEXT NOT NULL, path TEXT NOT NULL,
+                    policy TEXT NOT NULL, session TEXT NOT NULL, message TEXT NOT NULL,
+                    input_bytes INTEGER NOT NULL, count INTEGER NOT NULL,
+                    first_at REAL NOT NULL, due REAL NOT NULL
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_group ON hook_pending(group_key)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_due ON hook_pending(due)")
             conn.commit()
 
     def _prune(self, conn: sqlite3.Connection, now: float) -> None:
         conn.execute(
-            "DELETE FROM hook_idempotency WHERE ? - ts > ?",
-            (now, self.ttl_seconds),
+            "DELETE FROM hook_idempotency WHERE ts < ? AND status NOT IN ('accepted', 'executing')",
+            (now - self.ttl_seconds,),
         )
         # Reclaim stale ``inflight`` reservations: a durable ``inflight`` row that
         # outlives the lease can only be a crash between reserve and
@@ -165,6 +185,121 @@ class SqliteIdempotencyStore:
                 )
                 """,
                 (excess,),
+            )
+
+    @contextmanager
+    def _batch_write(self):
+        with self._lock, closing(self._connect()) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            self._prune(db, now)
+            # A worker may have completed a remote effect before disappearing.
+            # Never turn an expired execution lease back into runnable work.
+            db.execute(
+                "UPDATE hook_idempotency SET status='uncertain', ts=? "
+                "WHERE status='executing' AND ts < ?",
+                (now, now - self.inflight_lease_seconds),
+            )
+            cutoff = now - self.ttl_seconds
+            db.execute(
+                "UPDATE hook_idempotency SET status='failed', ts=? WHERE batch IN "
+                "(SELECT batch FROM hook_pending WHERE due < ?)", (now, cutoff),
+            )
+            db.execute("DELETE FROM hook_pending WHERE due < ?", (cutoff,))
+            yield db, now
+
+    @staticmethod
+    def _receipt(db, key):
+        return db.execute(
+            "SELECT status, count, batch FROM hook_idempotency LEFT JOIN hook_pending USING(batch) "
+            "WHERE key=?", (key,),
+        ).fetchone()
+
+    def coalesced_receipt(self, key: str) -> tuple[str, int | None, bool] | None:
+        """A retry may retain the event ID but omit the original grouping field."""
+        with closing(self._connect()) as db:
+            row = self._receipt(db, key)
+            return (row[0], row[1], True) if row and row[2] else None
+
+    def accept_hook(
+        self, key: str, group: str, hook, policy: str, session: str, message: str,
+        max_groups: int = _DEFAULT_MAX_SIZE,
+    ) -> tuple[str, int | None, bool] | None:
+        """Atomically update a burst and its receipt, or refuse without reserving."""
+        with self._batch_write() as (db, now):
+            old = self._receipt(db, key)
+            if old:
+                # Pre-upgrade recorded keys alone cannot prove execution.
+                state = "uncertain" if old["status"] in ("recorded", "inflight") else old["status"]
+                return state, old["count"], True
+
+            row = db.execute(
+                "SELECT batch, first_at, count, input_bytes FROM hook_pending "
+                "WHERE group_key=? AND policy=? AND due > ?", (group, policy, now),
+            ).fetchone()
+            batch, first_at, count, prior = row or (uuid4().hex, now, 0, 0)
+            groups, used = db.execute(
+                "SELECT count(*), coalesce(sum(input_bytes), 0) FROM hook_pending"
+            ).fetchone()
+            size = len(session.encode()) + len(message.encode())
+            if (not row and groups >= max_groups) or used - prior + size > _MAX_PENDING_BYTES:
+                return None
+
+            # Bound event IDs as well as groups, including one very hot key.
+            # Don't evict unresolved work or uncertainty to make room.
+            receipts = db.execute(
+                "SELECT count(*) FROM hook_idempotency WHERE batch IS NOT NULL"
+            ).fetchone()[0]
+            if receipts >= self.max_size:
+                removed = db.execute(
+                    "DELETE FROM hook_idempotency WHERE key IN "
+                    "(SELECT key FROM hook_idempotency WHERE status IN ('completed', 'failed') "
+                    "ORDER BY ts LIMIT ?)", (receipts - self.max_size + 1,),
+                ).rowcount
+                if receipts - removed >= self.max_size:
+                    return None
+
+            due = hook.coalesce.deadline(first_at, now)
+            db.execute(
+                "INSERT INTO hook_pending(batch,group_key,path,policy,session,message,"
+                "input_bytes,count,first_at,due) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(batch) DO UPDATE SET session=excluded.session, "
+                "message=excluded.message, input_bytes=excluded.input_bytes, "
+                "count=excluded.count, due=excluded.due",
+                (batch, group, hook.path, policy, session, message, size, count + 1, first_at, due),
+            )
+            db.execute(
+                "INSERT INTO hook_idempotency(key,ts,status,batch) VALUES (?,?,'accepted',?)",
+                (key, now, batch),
+            )
+            return "accepted", count + 1, False
+
+    def claim_due_hook(self) -> sqlite3.Row | float | None:
+        """Claim one burst or return seconds until the next check (None when idle)."""
+        with self._batch_write() as (db, now):
+            row = db.execute("SELECT batch, due FROM hook_pending ORDER BY due LIMIT 1").fetchone()
+            if not row:
+                active = db.execute("SELECT 1 FROM hook_idempotency WHERE status='executing' LIMIT 1")
+                return 30.0 if active.fetchone() else None
+            batch, due = row
+            if due > now:
+                return min(due - now, 30.0)
+            work = db.execute("SELECT * FROM hook_pending WHERE batch=?", (batch,)).fetchone()
+            db.execute("DELETE FROM hook_pending WHERE batch=?", (batch,))
+            db.execute(
+                "UPDATE hook_idempotency SET status='executing', ts=? WHERE batch=?", (now, batch),
+            )
+            return work
+
+    def finish_hook(self, batch: str, state: str) -> None:
+        """Only the unique claimant of this burst can resolve its receipts."""
+        with self._lock, closing(self._connect()) as db, db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute(
+                "UPDATE hook_idempotency SET status=?, ts=? WHERE batch=? "
+                "AND status IN ('executing','uncertain')", (state, time.time(), batch),
             )
 
     def reserve(self, key: str) -> bool:

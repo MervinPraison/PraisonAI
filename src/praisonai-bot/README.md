@@ -16,6 +16,32 @@ the bot applies pair-based loop protection. A positive
 `bot_loop_protection.max_hops` also caps consecutive bot turns per conversation
 when the installed core supports that budget.
 
+### Recover a coalesced webhook after a restart
+
+With the default SQLite hook store, `POST /hooks/<path>` returns **202** for a
+coalesced event after saving its ID and updating its group in the same transaction.
+Keep `~/.praisonai/state/hook_idempotency.sqlite` across restarts. The gateway
+resumes pending groups without a sender retry, preserving the quiet window,
+original maximum deadline, event count and latest rendered message. It checks
+the route, credentials and target again before dispatch.
+
+Retrying the same event reports its `state`: **202** for `accepted` or
+`executing`, **200** for `completed`, **409** for `failed` or `uncertain`.
+If execution loses its response or the 15-minute execution lease expires,
+check the downstream result before resubmitting. The gateway does not replay
+an uncertain effect. A **503** means storage is unavailable or full; retry
+after the indicated delay.
+
+Only the latest rendered message and session key are kept as pending input.
+Include only needed fields in your templates. Claiming the group removes this
+input. Groups more than 24 hours overdue expire as failed. The default bounds
+are 64 MiB of pending input, 10,000 groups and 10,000 event receipts; terminal
+receipts expire after 24 hours and completed or failed receipts may be evicted
+earlier at capacity.
+
+With `hooks_idempotency: memory` the buffer and deduplication are process-local.
+With Redis, deduplication is shared but the burst buffer remains in memory.
+
 ### Give each room member its own bot
 
 By default a room answers with one combined `**speaker**: text` message. Map
