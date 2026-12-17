@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from tempfile import TemporaryDirectory
+from secrets import token_hex
 
 from .models import (
     ContextSnapshot, ContextLedger, BudgetAllocation, MonitorConfig, ContextSegment
@@ -616,13 +616,34 @@ class ContextMonitor:
         return warnings
     
     def _atomic_write(self, path: Path, content: str) -> None:
-        """Publish a complete snapshot from a private staging directory."""
+        """Publish a complete snapshot from an exclusively created sibling."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=path.parent, prefix=".ctx-") as staging:
-            temp_path = Path(staging) / "snapshot"
-            # Match the existing published file mode under the writer's umask.
-            temp_path.write_text(content, encoding="utf-8")
+        # Never need more path space than the previous basename plus ".tmp".
+        suffix_length = min(16, len(path.name) + 3)
+        for _ in range(10):
+            temp_path = path.with_name("." + token_hex(8)[:suffix_length])
+            if temp_path.name.casefold() == path.name.casefold():
+                continue
+            try:
+                # Exclusive creation leaves colliding files untouched and
+                # keeps the published mode derived from the writer's umask.
+                temp_file = temp_path.open("x", encoding="utf-8")
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise FileExistsError(f"Could not create a staging file for {path}")
+
+        try:
+            with temp_file:
+                temp_file.write(content)
             os.replace(temp_path, path)
+        except BaseException:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove incomplete snapshot %s", temp_path, exc_info=True)
+            raise
     
     def get_last_snapshot(self) -> Optional[ContextSnapshot]:
         """Get the last snapshot."""

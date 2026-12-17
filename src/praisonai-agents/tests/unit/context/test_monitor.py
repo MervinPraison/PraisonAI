@@ -197,6 +197,45 @@ class TestContextMonitor:
         assert stat.S_IMODE(path.stat().st_mode) == expected_mode
         assert list(tmp_path.iterdir()) == [path]
 
+    def test_snapshot_workers_can_write_under_a_directory_restrictive_umask(self, tmp_path):
+        import pytest
+
+        from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+        from praisonaiagents.context.monitor import ContextMonitor
+
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("POSIX directory search permissions require an unprivileged account")
+        path = tmp_path / "context.txt"
+        monitor = ContextMonitor(enabled=True, path=str(path))
+        previous_umask = os.umask(0o100)
+        try:
+            written = monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+        finally:
+            os.umask(previous_umask)
+
+        assert written == str(path)
+        assert "PRAISONAI CONTEXT SNAPSHOT" in path.read_text(encoding="utf-8")
+        assert list(tmp_path.iterdir()) == [path]
+
+    def test_snapshot_retries_staging_collision_without_touching_existing_file(self, tmp_path, monkeypatch):
+        from praisonaiagents.context import monitor as monitor_module
+        from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+
+        path = tmp_path / "context.txt"
+        length = min(16, len(path.name) + 3)
+        occupied = tmp_path / ("." + "a" * length)
+        occupied.write_text("another writer", encoding="utf-8")
+        staging_names = iter(("a" * 16, "b" * 16))
+        monkeypatch.setattr(monitor_module, "token_hex", lambda size: next(staging_names), raising=False)
+        monitor = monitor_module.ContextMonitor(enabled=True, path=str(path))
+
+        written = monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+
+        assert written == str(path)
+        assert list(staging_names) == []
+        assert occupied.read_text(encoding="utf-8") == "another writer"
+        assert set(tmp_path.iterdir()) == {path, occupied}
+
     def test_snapshot_json_format(self):
         """Test snapshot with JSON format."""
         from praisonaiagents.context.monitor import ContextMonitor
