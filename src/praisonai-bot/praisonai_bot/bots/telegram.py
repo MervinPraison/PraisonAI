@@ -835,6 +835,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         or getattr(update.message, "document", None)
                         or getattr(update.message, "voice", None)
                         or getattr(update.message, "audio", None)
+                        or getattr(update.message, "sticker", None)
                     )
                     chat_id = update.message.chat_id
                     if chat_id is not None and should_debounce_inbound(
@@ -1534,7 +1535,13 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # agent's vision capability via the same message pipeline.
         self._application.add_handler(
             MessageHandler(
-                (filters.PHOTO | filters.VIDEO | filters.Document.ALL) & ~filters.COMMAND,
+                (
+                    filters.PHOTO
+                    | filters.VIDEO
+                    | filters.Document.ALL
+                    | filters.Sticker.ALL
+                )
+                & ~filters.COMMAND,
                 handle_message,
             )
         )
@@ -1940,6 +1947,12 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             else:
                 kind = "document"
             await _fetch(doc, kind, filename=getattr(doc, "file_name", None))
+
+        # Static stickers are WEBP images the vision path can read (Issue
+        # #7786). Animated/video stickers keep only the text placeholder.
+        sticker = getattr(update.message, "sticker", None)
+        if _is_static_sticker(sticker):
+            await _fetch(sticker, "image", filename="sticker.webp")
 
         return paths
 
@@ -2698,6 +2711,39 @@ def _is_reply_to_bot(update, bot: "TelegramBot") -> bool:
         return False
 
 
+def _sticker_label_part(value, limit: int = 64) -> str:
+    """Return ``value`` as a short single-line label, or ``""`` if not text.
+
+    Sticker metadata is sender-controlled, so brackets and control characters
+    are dropped to keep it inside the ``[sticker: ...]`` frame.
+    """
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(
+        ch for ch in value if ch.isprintable() and ch not in "[]"
+    ).strip()
+    return cleaned[:limit]
+
+
+def _sticker_placeholder(sticker) -> str:
+    """Render a Telegram sticker as turn text, e.g. ``[sticker: 👍 (set: cats)]``."""
+    emoji = _sticker_label_part(getattr(sticker, "emoji", None), limit=16)
+    set_name = _sticker_label_part(getattr(sticker, "set_name", None))
+    label = emoji or "unknown"
+    if set_name:
+        label = f"{label} (set: {set_name})"
+    return f"[sticker: {label}]"
+
+
+def _is_static_sticker(sticker) -> bool:
+    """True for a static (WEBP) sticker; animated (TGS) and video (WEBM) are not."""
+    return (
+        sticker is not None
+        and getattr(sticker, "is_animated", False) is False
+        and getattr(sticker, "is_video", False) is False
+    )
+
+
 async def process_inbound_telegram_message(
     update,  # Telegram Update
     bot: TelegramBot,
@@ -2737,6 +2783,11 @@ async def process_inbound_telegram_message(
         # itself is downloaded and forwarded to the agent's vision capability
         # by the caller via TelegramBot._cache_inbound_telegram_media().
         message_text = update.message.caption or "[Media received]"
+    elif getattr(update.message, "sticker", None) is not None:
+        # Inbound sticker (Issue #7786): often the whole message. Describe it
+        # from Telegram's own metadata so the turn is not silently dropped;
+        # static stickers are also cached as an image for the vision path.
+        message_text = _sticker_placeholder(update.message.sticker)
 
     if not message_text:
         return None

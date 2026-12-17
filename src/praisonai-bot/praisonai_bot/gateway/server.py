@@ -12064,6 +12064,8 @@ class WebSocketGateway:
         app.add_handler(CommandHandler("new", handle_new, block=False))
         app.add_handler(CommandHandler("help", handle_help))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
+        # Stickers reach the agent as a ``[sticker: ...]`` text turn (#7786).
+        app.add_handler(MessageHandler(filters.Sticker.ALL, handle_message, block=False))
         app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice, block=False))
         # Inline buttons (pairing Approve/Deny, tool approvals) use the adapter's
         # own dispatcher, so no second getUpdates poller is needed (#6032).

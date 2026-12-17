@@ -87,7 +87,8 @@ def fake_ptb(monkeypatch):
     ext.MessageHandler = MessageHandler
     ext.CallbackQueryHandler = CallbackQueryHandler
     ext.filters = SimpleNamespace(
-        TEXT=_Filter(), COMMAND=_Filter(), VOICE=_Filter(), AUDIO=_Filter()
+        TEXT=_Filter(), COMMAND=_Filter(), VOICE=_Filter(), AUDIO=_Filter(),
+        Sticker=SimpleNamespace(ALL=_Filter()),
     )
     tg.ext = ext
     monkeypatch.setitem(sys.modules, "telegram", tg)
