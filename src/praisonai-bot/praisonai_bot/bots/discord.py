@@ -582,14 +582,14 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 # Over-cap answers are chunked by the shared
                                 # streamer (Issue #6078).
                                 await streamer.finalize(final_content)
-                                await self._maybe_send_voice_reply(
-                                    message.channel, final_content,
-                                    inbound_was_voice=inbound_was_voice,
-                                )
-                                self.fire_message_sent(channel_id, final_content)
                             except Exception:
                                 await streamer.abort()
                                 raise
+                            await self._maybe_send_voice_reply(
+                                message.channel, final_content,
+                                inbound_was_voice=inbound_was_voice,
+                            )
+                            self.fire_message_sent(channel_id, final_content)
                             if ack_ctx:
                                 await self._ack.done(
                                     ack_ctx, react_fn=_discord_react,

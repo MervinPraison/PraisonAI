@@ -250,10 +250,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         return bool(thread_id) or bool(getattr(self.config, "reply_in_thread", False))
 
     def _response_thread(self, event: Dict[str, Any], response: str) -> Optional[str]:
-        """Preserve an existing thread before applying top-level reply policy."""
-        thread_ts = event.get("thread_ts")
-        if thread_ts or self.config.reply_in_thread or 0 < self.config.thread_threshold < len(response):
-            return thread_ts or event.get("ts")
+        """Apply the existing reply policy to text, media and voice together."""
+        if self.config.reply_in_thread or 0 < self.config.thread_threshold < len(response):
+            return event.get("thread_ts") or event.get("ts")
         return None
 
     async def _maybe_stream_reply(

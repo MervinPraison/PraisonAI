@@ -173,8 +173,16 @@ def test_discord_audio_attachment_detection_is_independent_of_caption():
 
 
 
-@pytest.mark.asyncio
-async def test_captioned_slack_audio_stays_in_its_existing_thread(monkeypatch, fake_synth):
+@pytest.mark.parametrize("reply_in_thread,voice,narrates", [
+    (True, {"mode": "match_inbound"}, True),
+    (False, {"mode": "match_inbound"}, True),
+    (False, None, False),
+])
+def test_captioned_slack_audio_follows_text_reply_policy(
+    monkeypatch, fake_synth, reply_in_thread, voice, narrates,
+):
+    slack_app = pytest.importorskip("slack_bolt.async_app")
+    slack_client = pytest.importorskip("slack_sdk.web.async_client")
     from praisonaiagents.bots import BotConfig
     from praisonai_bot.bots.slack import SlackBot
 
@@ -191,25 +199,35 @@ async def test_captioned_slack_audio_stays_in_its_existing_thread(monkeypatch, f
         auth_test=AsyncMock(return_value={"user_id": "U1", "user": "bot", "bot_id": "B1"}),
         files_upload_v2=AsyncMock(),
     )
-    monkeypatch.setattr("slack_bolt.async_app.AsyncApp", lambda **_: app)
-    monkeypatch.setattr("slack_sdk.web.async_client.AsyncWebClient", lambda **_: client)
+    monkeypatch.setattr(slack_app, "AsyncApp", lambda **_: app)
+    monkeypatch.setattr(slack_client, "AsyncWebClient", lambda **_: client)
     config = BotConfig(
-        token="fixture", allowed_users=["U42"], reply_in_thread=False,
-        thread_threshold=0, metadata={"voice": {"mode": "match_inbound"}},
+        token="fixture", allowed_users=["U42"], reply_in_thread=reply_in_thread,
+        thread_threshold=0, metadata={"voice": voice} if voice else {},
     )
     bot = SlackBot(token="fixture", config=config, agent=object())
     bot._session = SimpleNamespace(chat=AsyncMock(return_value="Spoken reply."))
     bot._ack = SimpleNamespace(enabled=False)
     bot._streaming_config = SimpleNamespace(mode="draft")
     bot._transcribe_audio = AsyncMock()
-    await bot.start()
     say = AsyncMock()
-    await handlers["message"]({
-        "channel": "C1", "channel_type": "im", "user": "U42",
-        "text": "Audio caption", "files": [{"mimetype": "audio/ogg"}],
-        "ts": "123.5", "thread_ts": "123.4",
-    }, say)
+
+    async def run_message():
+        await bot.start()
+        await handlers["message"]({
+            "channel": "C1", "channel_type": "im", "user": "U42",
+            "text": "Audio caption", "files": [{"mimetype": "audio/ogg"}],
+            "ts": "123.5", "thread_ts": "123.4",
+        }, say)
+
+    _run(run_message())
     bot._transcribe_audio.assert_not_awaited()
-    assert fake_synth == ["Spoken reply."]
-    assert say.await_args.kwargs["thread_ts"] == "123.4"
-    assert client.files_upload_v2.await_args.kwargs["thread_ts"] == "123.4"
+    expected_thread = "123.4" if reply_in_thread else None
+    say.assert_awaited_once_with(text="Spoken reply.", thread_ts=expected_thread)
+    if narrates:
+        assert fake_synth == ["Spoken reply."]
+        client.files_upload_v2.assert_awaited_once()
+        assert client.files_upload_v2.await_args.kwargs.get("thread_ts") == expected_thread
+    else:
+        assert fake_synth == []
+        client.files_upload_v2.assert_not_awaited()
