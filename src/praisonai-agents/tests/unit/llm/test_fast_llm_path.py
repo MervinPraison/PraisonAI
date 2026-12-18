@@ -129,6 +129,22 @@ def test_plain_chat_matches_the_sdk(monkeypatch, transport):
         fast.choices[0].message.reasoning_content
 
 
+def test_local_runtime_base_url_matches_the_sdk(monkeypatch, transport):
+    """An Ollama/LM Studio-shaped setup: ``localhost`` host, dummy key, local model tag."""
+    monkeypatch.setenv("OPENAI_API_KEY", "ollama")
+
+    def run(url):
+        client = OpenAIClient(base_url=url.replace("127.0.0.1", "localhost"))
+        return client.sync_client.chat.completions.create(
+            model="llama3.2:3b", messages=[{"role": "user", "content": "hi"}])
+
+    (sdk, s1), (fast, s2) = _both(monkeypatch, transport, [(200, {}, completion())], run)
+    assert _bodies(s1) == _bodies(s2) and _bodies(s2)[0]["model"] == "llama3.2:3b"
+    assert s2.requests[0][1]["host"].startswith("localhost:")
+    assert s2.requests[0][1]["authorization"] == s1.requests[0][1]["authorization"] == "Bearer ollama"
+    assert fast.model_dump() == sdk.model_dump()
+
+
 def test_views_take_assignment_and_rebuild_the_sdk_object(monkeypatch, transport):
     (_, _), (fast, _) = _both(monkeypatch, transport, [(200, {}, completion())], _plain_create)
     message = fast.choices[0].message
