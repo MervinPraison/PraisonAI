@@ -277,6 +277,24 @@ class TestConversationCompactor:
         assert "redwood.yaml" in result[0]["content"]
         assert "granite.yaml" not in result[0]["content"]
 
+    @pytest.mark.parametrize("include_older_user", [True, False], ids=["legacy_prefix", "all_recent"])
+    def test_detached_recent_tool_result_is_not_summarized(self, include_older_user):
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
+        older = [{"role": "user", "content": "Review the project notes. " * 200}]
+        recent = [
+            {"role": "tool", "content": "Detached report identifier " + "data " * 500},
+            {"role": "user", "content": "What comes next?"},
+        ]
+        messages = (older if include_older_user else []) + recent
+
+        result, context = compactor.compact_conversation(messages, target_tokens=200, preserve_recent=2)
+
+        assert result[-1:] == recent[-1:]
+        assert not any(message["role"] == "tool" for message in result)
+        assert not context.tool_results_summary
+        if not include_older_user:
+            assert result == recent[-1:]
+
     def test_emergency_truncation_does_not_orphan_tool_results(self):
         """The emergency path must not keep a tool result without its call either."""
         compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())

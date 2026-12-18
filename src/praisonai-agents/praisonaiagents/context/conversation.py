@@ -560,13 +560,18 @@ class IntelligentConversationCompactor:
             )
             return result, context
         
-        # Rejoining an exchange should not remove facts already summarized
-        # from the old prefix. The analysis boundary never moves backward
-        # even if raw tool messages also stay together in the recent tail.
-        compact_msgs = other_msgs[:max(split, legacy_split)]
+        # Keep the established analysis boundary even when the retained tail
+        # expands to preserve a tool exchange or drops detached results.
+        compact_msgs = other_msgs[:legacy_split]
         
         if not compact_msgs:
-            # Nothing to compact
+            if split > legacy_split:
+                result = system_msgs + recent_msgs if self.preserve_system_messages else recent_msgs
+                context = ConversationContext(
+                    original_message_count=len(messages),
+                    compacted_message_count=len(result),
+                )
+                return result, context
             context = ConversationContext(original_message_count=len(messages))
             return messages, context
         
