@@ -379,6 +379,9 @@ def _resolve_coroutine_sync(coro):
     return run_coroutine_from_any_context(coro, timeout=None)
 
 
+_TERMINAL_ATTEMPT = object()
+
+
 class _TaskStopped(Exception):
     """Internal control-flow signal raised when a failed task stops the team."""
 
@@ -1975,6 +1978,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
                 task_output = await self._aattempt_execute_task(task_id, task)
+                if task_output is _TERMINAL_ATTEMPT:
+                    break
                 if task_output and self.completion_checker(task, task_output.raw):
                     try:
                         # Apply guardrail validation using shared helper (offloaded to
@@ -2189,49 +2194,48 @@ class AgentTeam(SpawnAnnounceProtocol):
         return bool(getattr(task, 'skip_on_failure', False)) or \
             getattr(task, 'on_error', 'stop') == 'continue'
 
-    def _should_propagate_task_error(self, task_id, task, exc: Exception) -> bool:
+    def _handle_task_attempt_error(self, task_id, task, exc: Exception):
         from ..errors import BudgetExceededError, LLMError, ToolExecutionError
         from ..llm import LLMResponseError
         from ..llm.error_classifier import is_replay_unsafe_chain
 
-        if (
-            isinstance(exc, (BudgetExceededError, InterruptedError))
+        if isinstance(exc, (BudgetExceededError, InterruptedError)):
+            raise exc
+
+        provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
+        terminal = (
+            provider_response
+            or isinstance(exc, (LLMError, LLMResponseError))
             or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
             or is_replay_unsafe_chain(exc)
-        ):
-            return True
-        provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
-        if provider_response or isinstance(exc, (LLMError, LLMResponseError)):
-            # Agent and Serve callers rely on the original provider error.
-            # The model runtime owns provider retries. Only a task which opts
-            # into graceful failure may let the team handle the error locally.
-            return not (
-                self._should_continue_on_dep_failure(task_id)
-                or self._graceful_dependents(task)
-            )
-        return False
+        )
+        if terminal:
+            # A task can permit the team to continue without replaying the
+            # failed turn. Provider retry policy still belongs to the model.
+            if not (self._should_continue_on_dep_failure(task_id) or self._graceful_dependents(task)):
+                raise exc
+            task._last_agent_error = exc
+            task._last_error = exc
+            task.status = "failed"
+            return _TERMINAL_ATTEMPT
+
+        task._last_error = exc
+        logger.warning(f"Task {task_id} attempt failed: {exc}")
+        return None
 
     def _attempt_execute_task(self, task_id, task):
         """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
         try:
             return self.execute_task(task_id)
         except Exception as exc:
-            if self._should_propagate_task_error(task_id, task, exc):
-                raise
-            task._last_error = exc
-            logger.warning(f"Task {task_id} attempt failed: {exc}")
-            return None
+            return self._handle_task_attempt_error(task_id, task, exc)
 
     async def _aattempt_execute_task(self, task_id, task):
         """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
         try:
             return await self.aexecute_task(task_id)
         except Exception as exc:
-            if self._should_propagate_task_error(task_id, task, exc):
-                raise
-            task._last_error = exc
-            logger.warning(f"Task {task_id} attempt failed: {exc}")
-            return None
+            return self._handle_task_attempt_error(task_id, task, exc)
 
     def _graceful_dependents(self, failed_task) -> set[int]:
         """Return the direct dependents that opted into continuing."""
@@ -2752,6 +2756,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
                 task_output = self._attempt_execute_task(task_id, task)
+                if task_output is _TERMINAL_ATTEMPT:
+                    break
                 if task_output and self.completion_checker(task, task_output.raw):
                     try:
                         # Apply guardrail validation using shared helper

@@ -313,3 +313,27 @@ def test_direct_task_call_keeps_graceful_dependency_state(monkeypatch, tmp_path,
         run(0)
     assert first.status == "failed"
     assert recovery.status == "not started"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_continue_allows_later_tasks_without_replaying_provider_error(monkeypatch, tmp_path, entry):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def fail(ctx):
+        calls.append(ctx)
+        raise LLMError("provider failure")
+
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    first = Task(
+        name="first", description="First", handler=fail,
+        max_retries=3, retry_delay=0, on_error="continue",
+        async_execution=(entry == "astart"),
+    )
+    second = Task(name="second", description="Next", handler=lambda ctx: "DONE")
+    team = AgentTeam(agents=[agent], tasks=[first, second], output="silent")
+    _run(team, entry)
+    assert len(calls) == 1
+    assert first.status == "failed"
+    assert second.status == "completed"
