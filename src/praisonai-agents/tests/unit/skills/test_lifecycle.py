@@ -360,3 +360,12 @@ Original body.
         added = manager.write_skill_file("bom-skill", "references/notes.txt", "new", propose=False)
         assert not added["success"]
         assert skill_md.read_bytes() == original
+
+
+def test_rollback_recovers_a_deleted_manifest(tmp_path):
+    manager = _make_manager(tmp_path)
+    skill_path = manager.get_skill("my-skill").properties.path
+    assert manager.edit_skill("my-skill", "New body.", propose=False)["success"]
+    (skill_path / "SKILL.md").unlink()
+    assert manager.rollback_skill("my-skill")["success"]
+    assert "Original body." in manager.get_instructions("my-skill")

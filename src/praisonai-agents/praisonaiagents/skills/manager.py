@@ -767,10 +767,13 @@ version: 1.0.0
             raise ValidationError("Save SKILL.md as UTF-8 without a BOM before editing it.")
 
     def _check_writable_skill(self, skill: LoadedSkill) -> None:
+        from codecs import BOM_UTF8
+
         manifest = find_skill_md(skill.properties.path)
         if manifest is not None:
-            with manifest.open(encoding="utf-8") as current:
-                self._check_editable_manifest(current.read(1))
+            with manifest.open("rb") as current:
+                if current.read(len(BOM_UTF8)) == BOM_UTF8:
+                    self._check_editable_manifest("\ufeff")
 
     def edit_skill(self, name: str, content: str,
                    propose: Optional[bool] = None) -> dict:
@@ -1083,9 +1086,7 @@ version: 1.0.0
             if not backup_file.exists():
                 return {"success": False, "error": f"No rollback snapshot for skill '{name}'"}
 
-            skill_file = find_skill_md(skill.properties.path)
-            if skill_file is None:
-                return {"success": False, "error": f"Skill manifest for '{name}' no longer exists"}
+            skill_file = find_skill_md(skill.properties.path) or skill.properties.path / "SKILL.md"
             self._check_writable_skill(skill)
             previous = backup_file.read_text(encoding="utf-8")
             self._write_skill_atomically(skill_file, previous)
