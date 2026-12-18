@@ -473,6 +473,16 @@ def test_plain_model_dump_of_parts_matches_the_sdk(monkeypatch, transport, extra
         assert f.model_dump() == s.model_dump()
         assert list(f.model_dump()) == list(s.model_dump())  # same key order
         assert f.model_dump(exclude_none=True) == s.model_dump(exclude_none=True)  # arguments: the SDK's own
+    from praisonaiagents.llm._fast_views import FastView
+
+    def no_sdk(self):
+        raise AssertionError("plain model_dump() fell back to the SDK")
+    expected = [s.model_dump() for _, s in pairs]
+    with monkeypatch.context() as m:
+        m.setattr(FastView, "_sdk_object", no_sdk)  # proves the native route ran
+        assert [f.model_dump() for f, _ in pairs] == expected
+        with pytest.raises(AssertionError, match="fell back"):
+            pairs[1][0].model_dump(exclude_none=True)  # arguments still go to the SDK
     dumped = fast.choices[0].message.model_dump()
     dumped["tool_calls"][0]["function"]["name"] = "edited"  # a copy, as from the SDK
     assert fast.choices[0].message.tool_calls[0].function.name == "get_weather"
