@@ -291,6 +291,11 @@ class TestVerdictParser:
         assert _parse_verdict("Approve? Havent decided.") == "DENY"
         assert _parse_verdict("It hasnt earned an approve") == "DENY"
         assert _parse_verdict("I couldnt approve this") == "DENY"
+        assert _parse_verdict("I mightnt approve this") == "DENY"
+        assert _parse_verdict("I neednt approve this") == "DENY"
+        assert _parse_verdict("I oughtnt approve this") == "DENY"
+        assert _parse_verdict("I darent approve this") == "DENY"
+        assert _parse_verdict("I shant approve this") == "DENY"
         # Verdict/negation after the apostrophe must not be discarded.
         assert _parse_verdict("APPROVE'DENY") == "DENY"
         assert _parse_verdict("APPROVE'NOT") == "DENY"

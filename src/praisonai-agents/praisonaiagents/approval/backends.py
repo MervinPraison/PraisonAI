@@ -170,6 +170,12 @@ _NEGATIONS = frozenset(
         "WERENT",
         "MUSTNT",
         "AINT",
+        "MIGHTNT",
+        "NEEDNT",
+        "OUGHTNT",
+        "DARENT",
+        "SHANT",
+        "MAYNT",
     }
 )
 
