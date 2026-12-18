@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -21,12 +22,47 @@ MAX_SOURCE_BYTES = 256 * 1024
 _FORBIDDEN = ("fetch(", "XMLHttpRequest", "eval(", "Function(", "require(", "import(")
 
 
+def _validate_redirect_url(newurl: str) -> None:
+    """Per-hop redirect check: https only, exact host, no tricks.
+
+    Rejects scheme downgrade, cross-host, userinfo
+    (https://api.battle.training@evil.example/), non-default ports,
+    trailing-dot hosts, and non-http(s) schemes. urllib calls the
+    handler for every hop, so multi-hop chains are checked each time.
+    """
+    parts = urllib.parse.urlparse(newurl)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https":
+        raise ValueError(f"refusing non-https redirect to {newurl!r}")
+    if parts.username or parts.password:
+        raise ValueError("refusing redirect with userinfo")
+    if host != "api.battle.training" or host.endswith("."):
+        raise ValueError(f"refusing cross-host redirect to {newurl!r}")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError(f"refusing redirect with invalid port: {newurl!r}") from None
+    if port not in (None, 443):
+        raise ValueError(f"refusing redirect to non-default port {port}")
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within https://api.battle.training."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_redirect_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameHostRedirect)
+
+
 def _get_json(path: str, timeout: float = 10.0) -> Any:
     req = urllib.request.Request(
         f"{API}{path}",
         headers={"Accept": "application/json", "Accept-Encoding": "identity"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed host
+    with _OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -58,27 +94,67 @@ def bot_context(name: str) -> dict[str, Any]:
 
 def preflight_controller(source: str) -> dict[str, Any]:
     """Offline static checks for a controller before upload. No execution."""
+    if not isinstance(source, str):
+        raise TypeError("source must be str")
     issues: list[str] = []
+    warnings: list[str] = []
     size = len(source.encode("utf-8"))
     if size > MAX_SOURCE_BYTES:
         issues.append(f"source {size} bytes exceeds {MAX_SOURCE_BYTES} byte cap")
-    for hook in ("draft", "hello", "tick"):
+    # hello()/tick() are required; draft() is optional (default squad plays).
+    for hook in ("hello", "tick"):
         if not re.search(rf"\b{hook}\s*\(", source):
             issues.append(f"missing {hook}() hook")
+    # draft absent = warning (default squad); draft present but broken
+    # (null/undefined/non-function, or empty body) = issue, not a pass.
+    if re.search(r"\bdraft\s*[:=]\s*(null|undefined)\b", source):
+        issues.append("draft is null/undefined; remove it or define draft()")
+    elif not re.search(r"\bdraft\s*\(", source):
+        warnings.append("no draft() hook; the default squad will play")
+    elif re.search(r"\bdraft\s*\([^)]*\)\s*\{\s*\}", source):
+        issues.append("draft() has an empty body; return a squad or remove it")
     for token in _FORBIDDEN:
         if token in source:
             issues.append(f"forbidden token in sandbox: {token}")
     if "Math.random" in source:
         issues.append("Math.random is non-deterministic; prefer seeded RNG")
-    return {"ok": not issues, "bytes": size, "issues": issues}
+    return {"ok": not issues, "bytes": size, "issues": issues, "warnings": warnings}
 
 
-def replay_health(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarize local-test/replay records into a health report."""
-    wins = sum(1 for r in records if r.get("result") == "win")
-    losses = sum(1 for r in records if r.get("result") == "loss")
-    draws = sum(1 for r in records if r.get("result") == "draw")
-    total = wins + losses + draws
+def _record_result(record: dict[str, Any], side: int) -> str:
+    """Normalize one record to win/loss/draw, or raise on unknown format.
+
+    Accepts the real battle.training replay shape
+    {"header": {"bots": [...]}, "ticks": [...],
+     "result": {"winner": 0|1|null, "reason": ..., "ticks": ...}}
+    (winner is a side index; pass side= for your bot, default 0) and the
+    simple summary shape {"result": "win"|"loss"|"draw", ...}.
+    """
+    result = record.get("result")
+    if isinstance(result, str) and result in ("win", "loss", "draw"):
+        return result
+    if isinstance(result, dict) and "winner" in result:
+        winner = result["winner"]
+        if winner is None:
+            return "draw"
+        if winner in (0, 1):
+            return "win" if winner == side else "loss"
+    raise ValueError(f"unrecognized replay record format: keys={sorted(record)}")
+
+
+def replay_health(records: list[dict[str, Any]], side: int = 0) -> dict[str, Any]:
+    """Summarize replay records into a health report.
+
+    Unknown record formats raise ValueError instead of silently
+    reporting zero games. refused/blocked_share averages are only
+    present for summary records that carry those fields; real replay
+    files do not, so they report None there.
+    """
+    if side not in (0, 1):
+        raise ValueError("side must be 0 or 1")
+    outcomes = [_record_result(r, side) for r in records]
+    wins, losses, draws = (outcomes.count(x) for x in ("win", "loss", "draw"))
+    total = len(outcomes)
     refused = [float(r["refused"]) for r in records if isinstance(r.get("refused"), (int, float))]
     blocked = [float(r["blocked_share"]) for r in records
                if isinstance(r.get("blocked_share"), (int, float))]

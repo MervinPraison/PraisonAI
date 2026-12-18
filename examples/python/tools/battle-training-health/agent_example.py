@@ -13,4 +13,6 @@ from battle_training_health import build_agent
 
 if __name__ == "__main__":
     bot = sys.argv[1] if len(sys.argv) > 1 else "house-starter"
-    build_agent().start(f"Report the current health of battle.training bot {bot}.")
+    result = build_agent().start(f"Report the current health of battle.training bot {bot}.")
+    if result:
+        print(result)

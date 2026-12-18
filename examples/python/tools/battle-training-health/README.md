@@ -10,10 +10,11 @@ controllers (JavaScript bots that fight ranked sets on a public ladder):
 - `bot_context(name)` — public bot rating/score, W-L-D and version
   health (timeouts/exceptions/idle ticks) from the public API. No key.
 - `preflight_controller(source)` — offline static checks before upload:
-  draft/hello/tick hooks, 256 KiB cap, sandbox-forbidden tokens,
+  hello/tick hooks (draft optional, warned),, 256 KiB cap, sandbox-forbidden tokens,
   non-deterministic `Math.random`. Never executes the source.
-- `replay_health(records)` — win rate, refused-order and blocked-share
-  summary from local-test/replay JSON records.
+- `replay_health(records)` — win rate from real replay records
+  (`result.winner` side index, `side=` selects your bot) or simple
+  `result: win/loss/draw` summaries; unknown formats raise.
 
 ```bash
 python3 battle_training_health.py house-starter
