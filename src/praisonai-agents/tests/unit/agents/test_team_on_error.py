@@ -282,9 +282,34 @@ def test_independent_failures_keep_each_graceful_dependent(monkeypatch, tmp_path
         name="recover_two", description="Recover second", context=[second], on_error="continue",
     )
     team = AgentTeam(agents=[agent], tasks=[first, second, recovery_one, recovery_two], output="silent")
-    team._graceful_after_stop = set()
     first.status = "failed"
     second.status = "failed"
     team._enforce_on_error(0, first)
     team._enforce_on_error(1, second)
     assert team._graceful_after_stop == {2, 3}
+
+
+@pytest.mark.parametrize("entry", ["run_task", "arun_task"])
+def test_direct_task_call_keeps_graceful_dependency_state(monkeypatch, tmp_path, entry):
+    import asyncio
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    def fail(ctx):
+        raise RuntimeError("direct task failed")
+
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    first = Task(name="first", description="First", handler=fail, retry_delay=0, max_retries=0)
+    recovery = Task(
+        name="recovery", description="Recover", context=[first], on_error="continue",
+        handler=lambda ctx: "done",
+    )
+    team = AgentTeam(agents=[agent], tasks=[first, recovery], output="silent")
+    run = getattr(team, entry)
+    if entry == "arun_task":
+        asyncio.run(run(0))
+    else:
+        run(0)
+    assert first.status == "failed"
+    assert recovery.status == "not started"
