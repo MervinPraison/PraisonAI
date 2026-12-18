@@ -107,7 +107,7 @@ def test_positive_capacity_still_commits_bounded_insert_after_failed_promotion(
     )
     long_id = memory.add_long_term("existing long-term item")
     old_long_bytes = memory.long_term_file.read_bytes()
-    memory.add_short_term("oldest item", importance=0.9 if eligible_is_oldest else 0.1)
+    oldest_id = memory.add_short_term("oldest item", importance=0.9 if eligible_is_oldest else 0.1)
     retained_id = memory.add_short_term(
         "newer item", importance=0.1 if eligible_is_oldest else 0.9
     )
@@ -116,15 +116,15 @@ def test_positive_capacity_still_commits_bounded_insert_after_failed_promotion(
         _fail_promotion(memory, patch)
         new_id = memory.add_short_term("new ordinary item", importance=0.1)
 
-    assert [item.id for item in memory.get_short_term()] == [new_id, retained_id]
+    expected_retained = oldest_id if eligible_is_oldest else retained_id
+    assert [item.id for item in memory.get_short_term()] == [new_id, expected_retained]
     assert [item.id for item in memory.get_long_term()] == [long_id]
     assert memory.long_term_file.read_bytes() == old_long_bytes
 
     reopened = FileMemory(user_id=memory.user_id, base_path=str(tmp_path))
-    assert [item.id for item in reopened.get_short_term()] == [new_id, retained_id]
+    assert [item.id for item in reopened.get_short_term()] == [new_id, expected_retained]
     reopened.add_short_term("ordinary write after recovery", importance=0.1)
-    expected_long = [long_id] if eligible_is_oldest else [retained_id, long_id]
-    assert [item.id for item in reopened.get_long_term()] == expected_long
+    assert [item.id for item in reopened.get_long_term()] == [expected_retained, long_id]
 
 
 def test_unexpected_promotion_error_does_not_commit_positive_capacity_insert(
@@ -155,9 +155,16 @@ def test_short_term_write_failure_never_reports_stored(tmp_path, monkeypatch):
 
     memory = FileMemory(user_id="short-save-failure", base_path=tmp_path)
     prior_id = memory.add_short_term("prior item")
-    monkeypatch.setattr(
-        memory, "_save_short_term", lambda: False,
-    )
+    from praisonaiagents.memory import file_memory
+
+    replace = file_memory.os.replace
+
+    def fail_short_term_replace(source, destination):
+        if Path(destination) == memory.short_term_file:
+            raise OSError("injected short-term write failure")
+        return replace(source, destination)
+
+    monkeypatch.setattr(file_memory.os, "replace", fail_short_term_replace)
 
     with pytest.raises(OSError, match="Failed to persist"):
         memory.store_short_term("next item")
@@ -178,3 +185,31 @@ def test_zero_capacity_long_term_rejection_does_not_claim_a_write(tmp_path):
         memory.store_short_term("important item", importance=1.0)
     assert memory.get_short_term() == []
     assert memory.get_long_term() == []
+
+
+def test_zero_capacity_promotes_and_clears_reopened_records(tmp_path):
+    memory = FileMemory(user_id="migration", base_path=tmp_path)
+    prior_id = memory.add_short_term("previous important item", importance=1.0)
+    zero = FileMemory(
+        user_id="migration", base_path=tmp_path,
+        config={"short_term_limit": 0, "auto_promote": True},
+    )
+    new_id = zero.add_short_term("new important item", importance=1.0)
+    reopened = FileMemory(user_id="migration", base_path=tmp_path)
+    assert reopened.get_short_term() == []
+    assert {item.id for item in reopened.get_long_term()} == {prior_id, new_id}
+
+
+def test_failed_promotion_preserves_eligible_records_in_a_full_buffer(tmp_path, monkeypatch):
+    memory = FileMemory(
+        user_id="no-safe-eviction",
+        base_path=tmp_path,
+        config={"short_term_limit": 1, "auto_promote": True},
+    )
+    prior_id = memory.add_short_term("prior important item", importance=1.0)
+    _fail_promotion(memory, monkeypatch)
+    with pytest.raises(OSError, match="auto-promoted long-term memory"):
+        memory.add_short_term("ordinary addition", importance=0.1)
+    reopened = FileMemory(user_id=memory.user_id, base_path=tmp_path)
+    assert [item.id for item in reopened.get_short_term()] == [prior_id]
+    assert reopened.get_long_term() == []

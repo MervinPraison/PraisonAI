@@ -491,7 +491,7 @@ class FileMemory:
     def _save_short_term(self):
         """Save short-term memory to file."""
         data = [item.to_dict() for item in self._short_term]
-        self._write_json(self.short_term_file, data)
+        return self._write_json(self.short_term_file, data)
     
     def _save_long_term(self):
         """Save long-term memory to file."""
@@ -548,15 +548,19 @@ class FileMemory:
             if limit <= 0:
                 if not self.config["auto_promote"] or importance < self.config["importance_threshold"]:
                     raise ValueError("Short-term memory has no capacity for this item")
-                # Zero capacity can only write to long-term. Leave previously
-                # saved short-term data alone when switching to this mode.
-                self._short_term = [item]
+                # Promote eligible retained records before clearing the old
+                # short-term file when switching to zero capacity.
+                self._short_term = previous_items + [item]
                 try:
                     retained_ids = self._auto_promote_to_long_term()
-                finally:
+                    if item.id not in retained_ids:
+                        raise ValueError("Long-term memory has no capacity for this item")
+                    self._short_term = []
+                    if previous_items and self._save_short_term() is False:
+                        raise OSError("Failed to clear the previous short-term memory")
+                except Exception:
                     self._short_term = previous_items
-                if item.id not in retained_ids:
-                    raise ValueError("Long-term memory has no capacity for this item")
+                    raise
                 stored_type = "long_term"
             else:
                 self._short_term = previous_items + [item]
@@ -567,6 +571,22 @@ class FileMemory:
                             try:
                                 promoted_ids = self._auto_promote_to_long_term()
                             except OSError as exc:
+                                # Make room only by discarding records that
+                                # could not have been promoted. Preserve the
+                                # new insert and eligible existing records.
+                                required = len(self._short_term) - limit
+                                threshold = self.config["importance_threshold"]
+                                candidates = [
+                                    i for i, existing in enumerate(previous_items)
+                                    if existing.importance < threshold
+                                ][:required]
+                                if len(candidates) != required:
+                                    raise
+                                excluded = set(candidates)
+                                self._short_term = [
+                                    existing for i, existing in enumerate(self._short_term)
+                                    if i not in excluded
+                                ]
                                 logger.warning("Could not auto-promote short-term memory: %s", exc)
                         self._short_term = self._short_term[-limit:]
                     if self._save_short_term() is False:
