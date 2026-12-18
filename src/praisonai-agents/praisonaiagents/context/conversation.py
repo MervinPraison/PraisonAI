@@ -543,30 +543,31 @@ class IntelligentConversationCompactor:
         # Available space for summary
         available_tokens = target_tokens - system_tokens - recent_tokens
         
+        analysis_end = legacy_split
         if available_tokens <= 0:
-            # Rejoining a complete exchange can exhaust a budget that would
-            # otherwise allow ordinary compaction. Keep that conversation
-            # intact instead of newly falling back to destructive truncation.
             if split < legacy_split and (
                 system_tokens + estimate_messages_tokens(other_msgs[legacy_split:]) < target_tokens
             ):
-                return messages, ConversationContext(original_message_count=len(messages))
-            # Emergency: truncate to fit
-            if self.preserve_system_messages:
-                result = system_msgs + _skip_leading_tool_messages(recent_msgs[-2:])  # Keep last 2
+                # The legacy request had room for a summary, but its recent
+                # slice cut a tool exchange in two. Summarize the complete
+                # exchange so the final request keeps its findings without
+                # sending detached results or dropping into emergency trim.
+                while analysis_end < len(other_msgs) and other_msgs[analysis_end].get("role") == "tool":
+                    analysis_end += 1
+                recent_msgs = other_msgs[analysis_end:]
             else:
-                result = _skip_leading_tool_messages(recent_msgs[-3:])  # Keep last 3
-            
-            context = ConversationContext(
-                original_message_count=len(messages),
-                compacted_message_count=len(result),
-            )
-            return result, context
-        
-        # Keep the established analysis boundary even when the retained tail
-        # expands to preserve a tool exchange or drops detached results.
-        compact_msgs = other_msgs[:legacy_split]
-        
+                if self.preserve_system_messages:
+                    result = system_msgs + _skip_leading_tool_messages(recent_msgs[-2:])
+                else:
+                    result = _skip_leading_tool_messages(recent_msgs[-3:])
+                context = ConversationContext(
+                    original_message_count=len(messages),
+                    compacted_message_count=len(result),
+                )
+                return result, context
+
+        compact_msgs = other_msgs[:analysis_end]
+
         if not compact_msgs:
             if split > legacy_split:
                 result = system_msgs + recent_msgs if self.preserve_system_messages else recent_msgs

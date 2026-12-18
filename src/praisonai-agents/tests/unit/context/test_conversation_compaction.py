@@ -466,3 +466,46 @@ class TestConversationContext:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+def test_whole_request_trimming_keeps_the_earlier_lookup_fact(monkeypatch):
+    from praisonaiagents.agent.chat_mixin import ChatMixin
+    from praisonaiagents.context import budgeter
+    from praisonaiagents.context.manager import ContextManager
+    from praisonaiagents.context.models import ContextConfig, OptimizerStrategy
+
+    fact = "FIRST_LOOKUP_RESULT: redwood.yaml"
+    latest = {"role": "user", "content": "Apply your plan to the files you just found."}
+    messages = []
+    for index in range(5):
+        messages.extend([
+            {"role": "user", "content": f"Old input {index} " + "older context details " * 95},
+            {"role": "assistant", "content": f"Old response {index} " + "historic explanation " * 95},
+        ])
+    messages.extend([
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "first", "type": "function", "function": {"name": "lookup", "arguments": "query " * 90}},
+            {"id": "second", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "first", "name": "lookup", "content": fact},
+        {"role": "tool", "tool_call_id": "second", "name": "lookup", "content": "later file details " * 57},
+        latest,
+    ])
+    manager = ContextManager(config=ContextConfig(
+        strategy=OptimizerStrategy.CONVERSATION, compact_threshold=0, keep_recent_turns=2,
+    ))
+    manager._budget.history = 340
+    monkeypatch.setattr(budgeter, "get_model_limit", lambda model: 500)
+
+    class AgentFixture:
+        name = "offline-fixture"
+        llm = "synthetic"
+        context_manager = manager
+        _memory_instance = None
+        _estimate_request_overhead_tokens = ChatMixin._estimate_request_overhead_tokens
+
+    result, _ = ChatMixin._apply_context_management(
+        AgentFixture(), messages, system_prompt="System rules " * 70,
+    )
+    assert result[-1] == latest
+    assert any(fact in (message.get("content") or "") for message in result)
+    assert all(message["role"] != "tool" for message in result)
