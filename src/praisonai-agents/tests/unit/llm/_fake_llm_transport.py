@@ -1,4 +1,4 @@
-"""A pure-Python LLMTransportProtocol (stdlib http.client) for fast-path tests."""
+"""A minimal LLMTransportProtocol (stdlib http.client) and a stub server for fast-path tests."""
 
 import asyncio
 import http.client
@@ -40,6 +40,23 @@ class FakeLLMTransport:
 
     async def asend(self, method, url, headers, json_body, timeout):
         return await asyncio.to_thread(self.send, method, url, headers, json_body, timeout)
+
+
+def recording(transport_cls):
+    """``transport_cls`` that also records each call in ``.calls`` (as FakeLLMTransport does)."""
+    class Recording(transport_cls):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def send(self, method, url, headers, json_body, timeout):
+            self.calls.append((method, url, dict(headers), json_body, timeout))
+            return super().send(method, url, headers, json_body, timeout)
+
+        async def asend(self, method, url, headers, json_body, timeout):
+            self.calls.append((method, url, dict(headers), json_body, timeout))
+            return await super().asend(method, url, headers, json_body, timeout)
+    return Recording
 
 
 class ScriptedServer:

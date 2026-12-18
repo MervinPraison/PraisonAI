@@ -1,7 +1,8 @@
 """Opt-in fast path for OpenAI chat completions (``PRAISONAI_NATIVE=1``).
 
-With the flag set and a transport registered (:class:`LLMTransportProtocol`),
-``OpenAIClient.sync_client``/``async_client`` return a :class:`FastOpenAIClient`.
+With the flag set, ``OpenAIClient.sync_client``/``async_client`` return a
+:class:`FastOpenAIClient` over the registered :class:`LLMTransportProtocol`
+(the built-in ``_fast_transport`` unless another one is registered).
 Eligible non-streaming ``chat.completions.create`` calls go through the
 transport; every other call goes to a real openai client built on first use.
 Eligibility is decided before any byte is sent, and a request the transport
@@ -23,7 +24,8 @@ from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
 
-_transport = None
+_DEFAULT = object()
+_transport = _DEFAULT  # the built-in transport, loaded the first time the flag is on
 
 # Body fields every supported openai SDK (1.68.2 .. 3.x) accepts for chat.completions.create.
 _CHAT_FIELDS = frozenset((
@@ -51,9 +53,26 @@ def register_llm_transport(transport):
 
 def get_llm_transport():
     """The registered transport when ``PRAISONAI_NATIVE`` is on, else ``None``."""
+    global _transport
     if os.environ.get("PRAISONAI_NATIVE", "").strip().lower() not in ("1", "true", "yes", "on"):
         return None
+    if _transport is _DEFAULT:
+        _transport = _load_default_transport()
     return _transport
+
+
+def _load_default_transport():
+    """The built-in transport, or ``None`` (one warning) when it cannot load."""
+    try:
+        import importlib.util
+        if importlib.util.find_spec("aiohttp") is None:
+            raise ImportError("aiohttp is not installed")
+        from ._fast_transport import FastTransport
+        return FastTransport()
+    except Exception as e:  # noqa: BLE001 - any failure means "use the SDK"
+        logger.warning("PRAISONAI_NATIVE is set but the fast LLM transport could not load (%s); "
+                       "using the openai SDK.", e)
+        return None
 
 
 class _Retry:

@@ -1,7 +1,8 @@
 """PRAISONAI_NATIVE=1 fast path: same requests, results, errors and retries as the openai SDK.
 
 Every scenario runs twice against a local stub server: once through the SDK
-(flag off) and once through FastOpenAIClient with a pure-Python transport.
+(flag off) and once through FastOpenAIClient, with both the minimal test
+transport and the built-in one.
 """
 
 import json
@@ -16,14 +17,16 @@ import pytest
 from praisonaiagents.llm import _fast_client, openai_client
 from praisonaiagents.llm.openai_client import OpenAIClient
 
-from ._fake_llm_transport import FakeLLMTransport, ScriptedServer, completion
+from praisonaiagents.llm._fast_transport import FastTransport
+
+from ._fake_llm_transport import FakeLLMTransport, ScriptedServer, completion, recording
 
 TOOL_CALL = {"id": "call_1", "type": "function",
              "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}
 
 
-@pytest.fixture
-def transport(monkeypatch, tmp_path):
+@pytest.fixture(params=["fake", "builtin"])
+def transport(request, monkeypatch, tmp_path):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     for name in list(os.environ):
@@ -32,9 +35,9 @@ def transport(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
     monkeypatch.setattr(openai_client, "_global_client", None)
     monkeypatch.setattr(openai_client, "_global_client_params", None)
-    fake = FakeLLMTransport()
-    monkeypatch.setattr(_fast_client, "_transport", fake)
-    return fake
+    chosen = FakeLLMTransport() if request.param == "fake" else recording(FastTransport)()
+    monkeypatch.setattr(_fast_client, "_transport", chosen)
+    return chosen
 
 
 def _set_mode(monkeypatch, fast):
@@ -356,15 +359,17 @@ def test_other_attributes_and_close_do_not_build_the_sdk_needlessly(monkeypatch,
 
 # -- the point of the fast path -----------------------------------------------
 
-def test_plain_chat_never_imports_openai(tmp_path):
+@pytest.mark.parametrize("register", ["_fast_client.register_llm_transport(FakeLLMTransport())",
+                                      "pass  # the built-in transport"])
+def test_plain_chat_never_imports_openai(tmp_path, register):
     here = os.path.dirname(__file__)
     script = textwrap.dedent(f"""
         import os, sys
-        sys.path.insert(0, {os.path.dirname(os.path.dirname(here))!r})
+        sys.path[:0] = [{os.path.dirname(os.path.dirname(here))!r}, {_fast_client.__file__.rsplit(os.sep, 3)[0]!r}]
         from unit.llm._fake_llm_transport import FakeLLMTransport, ScriptedServer, completion
         from praisonaiagents.llm import _fast_client
         from praisonaiagents import Agent
-        _fast_client.register_llm_transport(FakeLLMTransport())
+        {register}
         server = ScriptedServer([(200, {{}}, completion("pong"))])
         os.environ["OPENAI_BASE_URL"] = server.url
         agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
