@@ -559,10 +559,13 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
 // Computer-use live voice, multimodal tool results, VLM planner, and image
-// processing ship in praisonaiagents>=1.9.7, praisonai>=4.9.6, and pillow>=10.0.0.
+// processing ship in praisonaiagents>=1.9.8, praisonai>=4.9.7, and pillow>=10.0.0.
+// Floors must advance with the Desktop release line so upgrade installs rewrite
+// `.praisonai-packages` and pull matching wheels (a 4.9.7 shell must not keep a
+// venv frozen on praisonai 4.9.3 / agents 1.9.4 from an older stamp).
 pub const ENGINE_PACKAGES: &[&str] = &[
-    "praisonaiagents>=1.9.7",
-    "praisonai>=4.9.6",
+    "praisonaiagents>=1.9.8",
+    "praisonai>=4.9.7",
     "pillow>=10.0.0",
 ];
 
@@ -769,6 +772,23 @@ mod tests {
     fn a_matching_stamp_is_not_drift_so_startup_stays_fast() {
         let stamp = stamp_contents(ENGINE_PACKAGES);
         assert!(!needs_reprovision(Some(&stamp), ENGINE_PACKAGES));
+    }
+
+    #[test]
+    fn bumping_engine_package_floors_forces_reprovision_after_upgrade() {
+        // Reproduces Desktop 4.9.7 shell keeping a venv stamped for older floors.
+        let old = stamp_contents(&[
+            "praisonaiagents>=1.9.4",
+            "praisonai>=4.9.3",
+            "pillow>=10.0.0",
+        ]);
+        assert!(needs_reprovision(Some(&old), ENGINE_PACKAGES));
+        let prev_line = stamp_contents(&[
+            "praisonaiagents>=1.9.7",
+            "praisonai>=4.9.6",
+            "pillow>=10.0.0",
+        ]);
+        assert!(needs_reprovision(Some(&prev_line), ENGINE_PACKAGES));
     }
 
     #[test]

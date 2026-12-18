@@ -1826,6 +1826,31 @@ def _installed_version() -> str:
         return "unknown"
 
 
+
+def _installed_praisonai_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("praisonai")
+    except Exception:
+        return "unknown"
+
+
+def _venv_status(shell_version: str) -> str:
+    """Report whether engine packages look aligned with the Desktop shell tag."""
+    pai = _installed_praisonai_version()
+    if pai == "unknown" or not shell_version or shell_version == "unknown":
+        return "unknown"
+    # Shell tags are typically X.Y.Z; treat equal package version as aligned.
+    if pai == shell_version:
+        return "aligned"
+    try:
+        if _vtuple(pai) >= _vtuple(shell_version):
+            return "aligned"
+    except Exception:
+        pass
+    return "skew"
+
+
 def _vtuple(v: str):
     out = []
     for part in v.split(".")[:4]:
@@ -3022,10 +3047,12 @@ class Handler(BaseHTTPRequestHandler):
         # PRAISONAI_DESKTOP_HOME or XDG_DATA_HOME -- so the page must ask
         # rather than reproduce the default and hand the user a path the app
         # is not actually using.
+        shell_version = os.environ.get("PRAISONAI_DESKTOP_VERSION", "unknown")
         body = json.dumps({"ok": True, "version": PROTOCOL_VERSION,
-                           "shell_version": os.environ.get(
-                               "PRAISONAI_DESKTOP_VERSION", "unknown"),
+                           "shell_version": shell_version,
+                           "praisonai_version": _installed_praisonai_version(),
                            "agents_version": _installed_version(),
+                           "venv_status": _venv_status(shell_version),
                            # Whether the LiteLLM provider path is importable, so
                            # the picker can mark slashed provider ids this build
                            # cannot run rather than offering them silently.
