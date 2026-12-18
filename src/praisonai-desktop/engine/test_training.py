@@ -1223,7 +1223,8 @@ import os, sys, time
 args = sys.argv[1:]
 assert args[:2] == ["export", "gguf"], args
 model, quant = args[args.index("--model-dir") + 1], args[args.index("--quant") + 1]
-assert os.path.isfile(args[args.index("--config") + 1])
+assert "--config" not in args
+assert args[args.index("--base-model") + 1] == "unsloth/tiny"
 if quant == "q8_0":
     print("Not enough disk space for GGUF export: need 9.0 GiB, have 2.0 GiB")
     sys.exit(1)
@@ -1287,7 +1288,9 @@ class GgufExport(unittest.TestCase):
         self.assertEqual(export["artifacts"], [])
 
     def test_an_export_that_writes_no_gguf_is_not_reported_done(self):
-        export = self._export(self._finished_run(), "f16")
+        run = self._finished_run()
+        self.assertEqual(self._export(run, "q4_k_m")["state"], training.DONE)
+        export = self._export(run, "f16")
         self.assertEqual(export["state"], training.FAILED)
         self.assertIn("no .gguf", export["error"])
 
@@ -1296,6 +1299,8 @@ class GgufExport(unittest.TestCase):
         self.trainer.export_gguf(run.id, "q5_k_m")
         with self.assertRaises(RuntimeError):
             self.trainer.export_gguf(run.id, "q4_k_m")
+        with self.assertRaisesRegex(RuntimeError, "wait for the GGUF export"):
+            self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d.json"})
         self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING))
 
     def test_quitting_ends_a_live_export(self):

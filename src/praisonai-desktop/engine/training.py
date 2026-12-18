@@ -347,6 +347,8 @@ class Trainer:
         so the honest answer is no.
         """
         with self._lock:
+            if self._export_proc is not None:
+                raise RuntimeError("wait for the GGUF export to finish; one GPU runs one job")
             if self.current and self.current.state not in TERMINAL:
                 raise RuntimeError(
                     f"run {self.current.id} is {self.current.state}. "
@@ -613,7 +615,8 @@ class Trainer:
         """
         if quant not in EXPORT_QUANTS:
             raise ValueError(f"quant must be one of: {', '.join(EXPORT_QUANTS)}")
-        run = self.get(run_id)
+        with self._lock:
+            run = self.get(run_id)
         if run is None:
             raise LookupError(f"no such run: {run_id}")
         if run.state != DONE:
@@ -626,51 +629,64 @@ class Trainer:
         model_dir = os.path.realpath(
             os.path.join(run_dir, str(config.get("final_model_dir") or "lora_model")))
         if os.path.commonpath([run_dir, model_dir]) != run_dir or not os.path.isdir(model_dir):
-            raise ValueError(f"no trained model in this run's folder: {model_dir}")
+            raise ValueError("no trained model in this run's folder")
+        output_dir = os.path.join(model_dir, "gguf")
+        if os.path.islink(output_dir) or os.path.realpath(output_dir) != output_dir:
+            raise ValueError("the GGUF output directory must be inside the trained model folder")
         override = os.environ.get("PRAISONAI_TRAIN_CMD", "").strip()
         base = (split_command(override) if override
                 else [self.python, "-m", "praisonai_train", "llm"])
         if base[-1:] != ["llm"]:
             raise ValueError("PRAISONAI_TRAIN_CMD must end in `llm` for Desktop to export with it")
-        argv = base[:-1] + ["export", "gguf", "--model-dir", model_dir,
-                            "--config", run.config_path, "--quant", quant]
+        # Pass only the export arguments this button owns. The training YAML can
+        # include output or publishing settings that must not carry over.
+        argv = base[:-1] + ["export", "gguf", "--model-dir", model_dir, "--quant", quant]
+        model = config.get("model_name") or config.get("model")
+        if isinstance(model, str) and model.strip():
+            argv += ["--base-model", model]
+        log_path = os.path.join(run_dir, "export.log")
+        if os.path.islink(log_path):
+            raise ValueError("the export log must be inside this run's folder")
+        kwargs = _new_process_group()
+        if "creationflags" in kwargs:
+            kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
         with self._lock:
-            # One GPU runs one job: an export loads the model just as training does.
-            if (self.current and self.current.state not in TERMINAL) or any(
-                    (r.export or {}).get("state") == RUNNING for r in self.history):
+            if self._export_proc is not None or (self.current and self.current.state not in TERMINAL):
                 raise RuntimeError("another training or export job is using the GPU; "
                                    "wait for it to finish")
+            before = _export_artifacts(output_dir)
+            try:
+                with open(log_path, "w", encoding="utf-8") as log:
+                    proc = subprocess.Popen(argv, cwd=run_dir, stdout=log,
+                                            stderr=subprocess.STDOUT, **kwargs)
+            except OSError as exc:
+                raise RuntimeError(f"could not start the exporter: {exc}") from exc
+            self._export_proc = proc
             run.export = {"state": RUNNING, "quant": quant, "started": time.time(),
                           "ended": None, "error": None, "artifacts": []}
-        threading.Thread(target=self._run_export, args=(run, argv, run_dir),
-                         daemon=True).start()
-        return dict(run.export)
+            threading.Thread(target=self._wait_for_export,
+                             args=(run, proc, log_path, output_dir, before),
+                             daemon=True).start()
+            return dict(run.export)
 
-    def _run_export(self, run, argv, run_dir):
-        started, log_path = run.export["started"], os.path.join(run_dir, "export.log")
-        kwargs = _new_process_group()
-        if "creationflags" in kwargs:  # an export need not outlive the shell
-            kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+    def _wait_for_export(self, run, proc, log_path, output_dir, before):
+        code = proc.wait()
+        artifacts = sorted(path for path, stamp in _export_artifacts(output_dir).items()
+                           if before.get(path) != stamp)
         error = None
-        try:
-            with open(log_path, "w", encoding="utf-8") as log:
-                self._export_proc = subprocess.Popen(
-                    argv, cwd=run_dir, stdout=log, stderr=subprocess.STDOUT, **kwargs)
-                code = self._export_proc.wait()
-        except OSError as exc:
-            code, error = None, f"could not start the exporter: {exc}"
-        artifacts = _export_artifacts(run_dir, started)
-        if code == 0 and not artifacts:
-            error = "the exporter finished but wrote no .gguf file"
-        elif code not in (0, None):
+        if code != 0:
             error = _last_meaningful_line(log_path) or f"exit {code}"
-        # Replaced whole, so a status read never sees a half-updated record.
-        run.export = {**run.export, "state": FAILED if error else DONE, "error": error,
-                      "ended": time.time(), "artifacts": artifacts, "log": log_path}
+        elif not any(path.lower().endswith(".gguf") for path in artifacts):
+            error = "the exporter finished but wrote no .gguf file"
+        with self._lock:
+            run.export = {**run.export, "state": FAILED if error else DONE, "error": error,
+                          "ended": time.time(), "artifacts": artifacts, "log": log_path}
+            self._export_proc = None
 
     def stop_export(self):
         """End a live export with the engine, as stop() does for training."""
-        proc = self._export_proc
+        with self._lock:
+            proc = self._export_proc
         if proc is not None and proc.poll() is None:
             _terminate_group(proc)
 
@@ -679,38 +695,43 @@ EXPORT_QUANTS = ("q4_k_m", "q5_k_m", "q8_0", "f16")
 
 
 def _read_config(path):
-    """A run's config.yaml as a dict; {} when it cannot be read."""
+    """Read the saved run settings before starting an export."""
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
-    except OSError:
-        return {}
-    try:
-        import yaml
-        data = yaml.safe_load(text)
-    except ImportError:          # _write_config fell back to JSON
         try:
+            import yaml
+        except ImportError:  # _write_config fell back to JSON
             data = json.loads(text)
-        except ValueError:
-            data = None
-    except Exception:            # noqa: BLE001 -- yaml.YAMLError
-        data = None
-    return data if isinstance(data, dict) else {}
+        else:
+            try:
+                data = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise ValueError("the saved training configuration is invalid") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError("could not read the saved training configuration") from exc
+    if not isinstance(data, dict):
+        raise ValueError("the saved training configuration must be a mapping")
+    return data
 
 
-def _export_artifacts(run_dir, since):
-    """GGUF files and Modelfiles written inside the run folder by this export."""
-    found = []
-    for root, _dirs, files in os.walk(run_dir):   # does not follow symlinks
+def _export_artifacts(output_dir):
+    """Metadata for local artifacts so pre-existing files do not count as new output."""
+    found = {}
+    if os.path.realpath(output_dir) != output_dir:
+        return found
+    for root, _dirs, files in os.walk(output_dir):
         for name in files:
             if name.lower().endswith(".gguf") or name == "Modelfile":
                 path = os.path.join(root, name)
+                if os.path.islink(path):
+                    continue
                 try:
-                    if os.path.getmtime(path) >= since - 1:
-                        found.append(path)
+                    stat = os.stat(path)
                 except OSError:
-                    pass
-    return sorted(found)
+                    continue
+                found[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    return found
 
 
 # What each method needs beyond a model and a dataset.

@@ -3998,7 +3998,7 @@ async function loadHistory(){
 /* GGUF export of a finished run, via `praisonai-train export gguf` in the engine.
    Started only by this button; the engine refuses it while the GPU is busy. */
 const tExport=document.getElementById('tExport');
-let exportPoll=null;
+let exportPending=false;
 function showExport(runId,exp){
   tExport.classList.toggle('bad',exp.state==='failed');
   tExport.textContent=exp.state==='running'?`Exporting ${runId} to GGUF (${exp.quant})…`
@@ -4006,7 +4006,10 @@ function showExport(runId,exp){
     :`Export of ${runId} failed: ${exp.error}`;
 }
 async function exportRun(runId,btn){
+  if(exportPending) return;
+  exportPending=true;
   btn.disabled=true;
+  const finish=()=>{exportPending=false; btn.disabled=false;};
   const base=`http://127.0.0.1:${PORT}/train/export`;
   try{
     const res=await engineFetch(`${base}/${encodeURIComponent(runId)}`,{method:'POST',
@@ -4014,20 +4017,27 @@ async function exportRun(runId,btn){
     const body=await res.json();
     if(!res.ok) throw new Error(body.error||`the engine refused the export (${res.status})`);
     showExport(runId,body.export);
-    clearTimeout(exportPoll);
+    let retry=0;
     const poll=async()=>{
       try{
-        const exp=(await (await engineFetch(`${base}?run=${encodeURIComponent(runId)}`)).json()).export;
-        if(exp) showExport(runId,exp);
-        if(!exp||exp.state==='running'){ exportPoll=setTimeout(poll,1000); return; }
-      }catch(_){ exportPoll=setTimeout(poll,3000); return; }
-      btn.disabled=false;
+        const res=await engineFetch(`${base}?run=${encodeURIComponent(runId)}`);
+        const data=await res.json();
+        if(!res.ok||!data.export) throw new Error(data.error||'the export status is unavailable');
+        retry=0;
+        showExport(runId,data.export);
+        if(data.export.state==='running'){ setTimeout(poll,1000); return; }
+      }catch(err){
+        if(++retry<=3){ setTimeout(poll,3000); return; }
+        tExport.classList.add('bad');
+        tExport.textContent=`Could not check export ${runId}: ${err.message}`;
+      }
+      finish();
     };
-    exportPoll=setTimeout(poll,1000);
+    setTimeout(poll,1000);
   }catch(err){
     tExport.classList.add('bad');
     tExport.textContent=`Could not export ${runId}: ${err.message}`;
-    btn.disabled=false;
+    finish();
   }
 }
 
