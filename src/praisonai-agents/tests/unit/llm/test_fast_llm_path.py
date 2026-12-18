@@ -5,6 +5,7 @@ Every scenario runs twice against a local stub server: once through the SDK
 transport and the built-in one.
 """
 
+import asyncio
 import json
 import os
 import socket
@@ -620,15 +621,29 @@ def test_views_copy_deepcopy_pickle_and_compare_like_sdk_objects(monkeypatch, tr
     call.function.name = "renamed"
     assert message.tool_calls[0].function.name == "get_weather" and "renamed" in str(call)
     assert call != message.tool_calls[0]
-    shallow = copy.copy(message)
+    shallow, sdk_shallow = copy.copy(message), copy.copy(sdk.choices[0].message)
     shallow.content = "changed"
     assert message.content is None and shallow.content == "changed"
+    assert (shallow.tool_calls[0] is message.tool_calls[0]) \
+        == (sdk_shallow.tool_calls[0] is sdk.choices[0].message.tool_calls[0])  # nested objects shared
+    assert shallow.model_dump()["content"] == "changed" and message.model_dump()["content"] is None
     loaded = pickle.loads(pickle.dumps(fast))
     assert str(loaded) == str(fast) and loaded == fast == sdk
     with pytest.raises(TypeError):
         hash(fast)  # like the SDK's models
     with pytest.raises(TypeError):
         hash(sdk)
+
+
+def test_in_place_list_edits_reach_model_dump_like_the_sdk(monkeypatch, transport):
+    import copy
+    script = [(200, {}, completion(None, [TOOL_CALL]))]
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, script, _plain_create)
+    for response in (fast, sdk):
+        response.choices[0].message.tool_calls.clear()
+    assert fast.model_dump() == sdk.model_dump() and str(fast) == str(sdk)
+    assert fast.choices[0].message.model_dump()["tool_calls"] == []
+    assert copy.deepcopy(fast).model_dump() == sdk.model_dump()
 
 
 @pytest.mark.parametrize("option,value", [("timeout", "httpx-timeout"), ("max_retries", -1), ("max_retries", 1.5)])
@@ -771,3 +786,18 @@ def test_turning_the_flag_off_reroutes_existing_clients(monkeypatch, transport):
     finally:
         server.close()
     assert len(transport.calls) == 1 and len(replacement.calls) == 1 and len(server.requests) == 3
+
+
+def test_closed_async_client_does_not_open_a_new_sdk_client(monkeypatch, transport):
+    _set_mode(monkeypatch, True)
+    client = OpenAIClient(base_url="http://127.0.0.1:9/v1").async_client
+    asyncio.run(client.close())
+    assert client.is_closed()
+    with pytest.raises(RuntimeError, match="closed"):
+        client.embeddings
+    assert client._sdk_client is None
+
+
+def test_text_body_keeps_its_declared_charset():
+    assert _fast_client._parse({"content-type": "text/plain; charset=iso-8859-1"}, b"caf\xe9") == "café"
+    assert _fast_client._parse({"content-type": "text/plain; charset=nope"}, b"ok") == "ok"

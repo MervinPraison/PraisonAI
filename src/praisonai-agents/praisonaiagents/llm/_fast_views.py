@@ -70,12 +70,22 @@ def parse_completion(data):
 class _Tree:
     """The JSON root shared by a completion's views, and its SDK object once built."""
 
-    __slots__ = ("raw", "sdk")
+    __slots__ = ("raw", "sdk", "lists")
 
     def __init__(self, raw):
-        self.raw, self.sdk = raw, None
+        self.raw, self.sdk, self.lists = raw, None, []  # lists: (JSON parent, name, list handed out)
+
+    def flush(self):
+        """Write in-place edits of handed-out lists back to the JSON; drop a stale SDK object."""
+        for parent, name, items in self.lists:
+            old = parent.get(name)
+            if not isinstance(old, list) or len(old) != len(items) \
+                    or any(a is not (b._raw if isinstance(b, FastView) else b) for a, b in zip(old, items)):
+                parent[name] = [v._raw if isinstance(v, FastView) else v for v in items]
+                self.sdk = None
 
     def __reduce__(self):  # copies and pickles carry the JSON, not the cached SDK object
+        self.flush()
         return _Tree, (self.raw,)
 
 
@@ -109,8 +119,10 @@ class FastView:
         if isinstance(value, dict):
             return FastView(value, kind, self._tree, path)
         if isinstance(value, list):
-            return [FastView(v, kind, self._tree, path + (i,)) if isinstance(v, dict) else v
-                    for i, v in enumerate(value)]
+            items = [FastView(v, kind, self._tree, path + (i,)) if isinstance(v, dict) else v
+                     for i, v in enumerate(value)]
+            self._tree.lists.append((self._raw, name, items))  # in-place edits reach model_dump()
+            return items
         return value
 
     def __getattr__(self, name):
@@ -140,12 +152,24 @@ class FastView:
     def __reduce__(self):
         return FastView, (self._raw, self._kind, self._tree, self._path)
 
-    def __copy__(self):  # a copy never shares state with the original (pydantic's copy doesn't either)
-        import copy
-        return copy.deepcopy(self)
+    def __copy__(self):
+        """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
+        self._tree.flush()
+        root = _copy_path(self._tree.raw, self._path)  # only the dicts on the way down are new
+        node = root
+        for step in self._path:
+            node = node[step]
+        new = FastView(node, self._kind, _Tree(root), self._path)
+        object.__setattr__(new, "_kids", dict(self._kids))
+        for name, value in new._kids.items():
+            if isinstance(value, list) and _CHILD.get((self._kind, name)):
+                new._tree.lists.append((node, name, value))
+        return new
 
     def __eq__(self, other):
+        self._tree.flush()
         if isinstance(other, FastView):
+            other._tree.flush()
             return self._kind == other._kind and self._raw == other._raw
         if type(other).__module__.startswith("openai."):
             return self._sdk_object() == other
@@ -153,6 +177,7 @@ class FastView:
 
     def _sdk_object(self):
         tree = self._tree
+        tree.flush()
         if tree.sdk is None:
             tree.sdk = build_sdk_object(tree.raw)
         node = tree.sdk
@@ -165,6 +190,14 @@ class FastView:
 
     def __str__(self):
         return str(self._sdk_object())
+
+
+def _copy_path(node, path):
+    """``node`` copied one level, and each container along ``path`` below it."""
+    new = dict(node) if isinstance(node, dict) else list(node)
+    if path:
+        new[path[0]] = _copy_path(node[path[0]], path[1:])
+    return new
 
 
 def to_sdk(value):

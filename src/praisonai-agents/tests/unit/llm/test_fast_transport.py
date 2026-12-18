@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from praisonaiagents.llm import _fast_client
+from praisonaiagents.llm import _fast_client, _fast_transport
 from praisonaiagents.llm._fast_transport import FastTransport
 from praisonaiagents.llm.protocols import LLMTransportError
 
@@ -156,7 +156,7 @@ def test_idle_connection_closed_by_the_server_is_dropped(server):
     srv = server(lambda r: ok())
     t = FastTransport()
     t.send("POST", srv.url, H, b"{}", (5, 5))
-    (conn, _), = t._idle[("http", "127.0.0.1", srv.port, None)]
+    (conn, _), = t._idle[("http", "127.0.0.1", srv.port, None, None)]
     conn.sock.shutdown(socket.SHUT_RD)  # looks like a server FIN: readable at EOF
     assert t.send("POST", srv.url, H, b"{}", (5, 5))[0] == 200
 
@@ -298,11 +298,19 @@ def test_cancelling_asend_aborts_the_request(server):
 
     async def go():
         task = asyncio.ensure_future(t.asend("POST", srv.url, H, b"{}", (5, 60)))
-        while not srv.requests:
-            await asyncio.sleep(0.01)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            deadline = time.monotonic() + 5
+            while not srv.requests:
+                assert not task.done(), f"asend ended before the request arrived: {task.exception()!r}"
+                assert time.monotonic() < deadline, "the request never reached the server"
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
     started = time.monotonic()
     run(go())
     assert srv.closed.wait(5), "the connection was not closed"
@@ -421,3 +429,42 @@ def test_entries_httpx_versions_read_differently_send_the_call_to_the_sdk(monkey
     for proxy in ("socks5://p:1", "https://p:1", "http://us%3Aer:pw@p:1"):
         monkeypatch.setenv("ALL_PROXY", proxy)
         assert FastTransport().env_reason("http://a.b/v1"), proxy
+
+
+# -- review round 3 -----------------------------------------------------------------
+
+def test_redirect_to_an_undecidable_proxy_route_is_an_error_not_a_direct_send(server, monkeypatch):
+    target = server(lambda r: ok())
+    origin = server(lambda r: b"HTTP/1.1 307 Temporary Redirect\r\nlocation: " + target.url.encode()
+                    + b"/next\r\ncontent-length: 0\r\n\r\n")
+    t = FastTransport()
+    monkeypatch.setattr(t, "_route", lambda parts: None if parts.port == origin.port else "undecidable")
+    for call in (lambda: t.send("POST", origin.url, H, b"{}", (5, 5)),
+                 lambda: run(t.asend("POST", origin.url, H, b"{}", (5, 5)))):
+        with pytest.raises(LLMTransportError) as info:
+            call()
+        assert info.value.kind == "connect"
+    assert target.requests == []
+
+
+def test_async_session_keeps_no_cookies(server):
+    srv = server(lambda r: ok(extra=b"set-cookie: sid=abc; Path=/\r\n"))
+    t = FastTransport()
+
+    async def go():
+        await t.asend("POST", srv.url, H, b"{}", (5, 5))
+        await t.asend("POST", srv.url, H, b"{}", (5, 5))
+    run(go())
+    assert "cookie" not in srv.requests[1]["headers"]
+
+
+def test_idle_connections_expire_across_destinations_and_close(server, monkeypatch):
+    a, b = server(lambda r: ok()), server(lambda r: ok())
+    t = FastTransport()
+    t.send("POST", a.url, H, b"{}", (5, 5))
+    assert sum(map(len, t._idle.values())) == 1
+    monkeypatch.setattr(_fast_transport, "_KEEPALIVE_EXPIRY", 0)
+    t.send("POST", b.url, H, b"{}", (5, 5))  # checking out for b drops a's expired socket
+    assert [k[2] for k in t._idle] == [b.port]
+    t.close()
+    assert t._idle == {}

@@ -239,8 +239,15 @@ class FastTransport:
         return f"NO_PROXY entry {unsure!r} is read differently by httpx versions" if unsure else proxy
 
     def _proxy_for(self, parts):
+        """The proxy for this hop, ``None`` for direct; raise when the route can't be decided here.
+
+        The first hop's reason already sent the call to the SDK (``env_reason``), so this
+        only raises on a redirect hop, which is never re-sent through the SDK.
+        """
         route = self._route(parts)
-        return None if isinstance(route, str) else route
+        if isinstance(route, str):
+            raise LLMTransportError("connect", f"redirect target needs proxy routing this path can't decide ({route})")
+        return route
 
     # -- sync -----------------------------------------------------------------
 
@@ -259,10 +266,16 @@ class FastTransport:
         with self._lock:
             if self._pid != os.getpid():  # forked: the parent owns those sockets
                 self._idle, self._pid = {}, os.getpid()
+            for other in list(self._idle):  # expire idle sockets of every destination, not just this one
+                fresh = [(c, t) for c, t in self._idle[other] if now - t < _KEEPALIVE_EXPIRY or c.close()]
+                if fresh:
+                    self._idle[other] = fresh
+                else:
+                    del self._idle[other]
             idle = self._idle.get(key)
             while idle:
-                conn, since = idle.pop()
-                if now - since < _KEEPALIVE_EXPIRY and _reusable(conn):
+                conn, _ = idle.pop()
+                if _reusable(conn):
                     return conn
                 conn.close()
         return None
@@ -270,10 +283,18 @@ class FastTransport:
     def _checkin(self, key, conn):
         with self._lock:
             idle = self._idle.setdefault(key, [])
-            if len(idle) < _MAX_IDLE and self._pid == os.getpid():
+            if sum(map(len, self._idle.values())) < _MAX_IDLE and self._pid == os.getpid():
                 idle.append((conn, time.monotonic()))
                 return
         conn.close()
+
+    def close(self):
+        """Close every idle pooled connection (sync); async sessions close with their event loop."""
+        with self._lock:
+            idle, self._idle = self._idle, {}
+        for conns in idle.values():
+            for conn, _ in conns:
+                conn.close()
 
     def _send_once(self, method, url, headers, body, timeout):
         import http.client
@@ -281,18 +302,17 @@ class FastTransport:
         scheme, host, port = _origin(parts)
         connect_timeout, read_timeout = timeout
         proxy = self._proxy_for(parts)
-        key = (scheme, host, port, proxy)
+        ctx = self._ssl_context() if scheme == "https" else None
+        key = (scheme, host, port, proxy, ctx)  # a pooled TLS socket stays with the CA settings that verified it
         conn = self._checkout(key)
         if conn is None:
             if proxy is not None and scheme == "https":  # CONNECT tunnel, then TLS to the target
-                conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=connect_timeout,
-                                                   context=self._ssl_context())
+                conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=connect_timeout, context=ctx)
                 conn.set_tunnel(parts.hostname, port, headers={"Proxy-Authorization": proxy[2]} if proxy[2] else None)
             elif proxy is not None:
                 conn = http.client.HTTPConnection(proxy[0], proxy[1], timeout=connect_timeout)
             elif scheme == "https":
-                conn = http.client.HTTPSConnection(parts.hostname, port, timeout=connect_timeout,
-                                                   context=self._ssl_context())
+                conn = http.client.HTTPSConnection(parts.hostname, port, timeout=connect_timeout, context=ctx)
             else:
                 conn = http.client.HTTPConnection(parts.hostname, port, timeout=connect_timeout)
             try:
@@ -344,7 +364,7 @@ class FastTransport:
         import aiohttp
         session = await self._session(aiohttp)
         connect_timeout, read_timeout = timeout
-        client_timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=connect_timeout,
+        client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout,
                                                sock_read=read_timeout)
         body = json_body
         for _ in range(_MAX_REDIRECTS + 1):
@@ -379,7 +399,8 @@ class FastTransport:
                 _discard(self._sessions.pop(other)[0])
         connector = aiohttp.TCPConnector(limit=1000, limit_per_host=0, keepalive_timeout=_KEEPALIVE_EXPIRY)
         session = aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
-                                        headers=_BASE_HEADERS)
+                                        headers=_BASE_HEADERS,
+                                        cookie_jar=aiohttp.DummyCookieJar())  # shared by clients: keep no cookies
         closer = _close_on_shutdown(session)
         await closer.__anext__()  # registers with the loop's async-generator shutdown
         with self._lock:

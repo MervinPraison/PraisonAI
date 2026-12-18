@@ -53,10 +53,14 @@ _SDK_DEFAULT_MAX_RETRIES = 2
 _SDK_DEFAULT_TIMEOUT = (5.0, 600.0)  # openai's Timeout(600, connect=5), per phase
 
 
+_transport_lock = threading.Lock()
+
+
 def register_llm_transport(transport):
     """Install the transport used when ``PRAISONAI_NATIVE=1`` (``None`` removes it)."""
     global _transport
-    _transport = transport
+    with _transport_lock:
+        _transport = transport
 
 
 def native_flag_on(value=None):
@@ -70,9 +74,10 @@ def get_llm_transport():
     global _transport
     if not native_flag_on():
         return None
-    if _transport is _DEFAULT:
-        _transport = _load_default_transport()
-    return _transport
+    with _transport_lock:  # a registration made meanwhile is never overwritten by the default
+        if _transport is _DEFAULT:
+            _transport = _load_default_transport()
+        return _transport
 
 
 def _load_default_transport():
@@ -328,7 +333,14 @@ class _FastClientBase:
     def __getattr__(self, name):
         if name.startswith("_") or (name == "aclose" and self._sdk_client is None):
             raise AttributeError(name)  # AsyncOpenAI has no aclose; don't build one to find out
+        if self._closed and self._sdk_client is None and isinstance(self, AsyncFastOpenAIClient):
+            # closed before any SDK client existed: one built now would be open (close() is async)
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
         return getattr(self._sdk(), name)
+
+    def is_closed(self):
+        """True after :meth:`close`, as on the SDK client."""
+        return self._closed or (self._sdk_client is not None and self._sdk_client.is_closed())
 
     def _prepare(self, kwargs):
         """``(transport, request)`` to send, or raise ``_Ineligible`` (nothing sent yet)."""
@@ -465,10 +477,15 @@ class AsyncFastOpenAIClient(_FastClientBase):
 def _parse(headers, body):
     """What the SDK returns for a 2xx body: a ChatCompletion (a view when one fits), or the text."""
     items = headers.items() if isinstance(headers, dict) else headers
-    content_type = next((v for k, v in items if k.lower() == "content-type"), "*").split(";")[0]
-    if content_type.endswith("json"):
+    content_type, *params = next((v for k, v in items if k.lower() == "content-type"), "*").split(";")
+    if content_type.strip().endswith("json"):
         return parse_completion(json.loads(body))  # invalid JSON raises, as in the SDK
     try:
         return parse_completion(json.loads(body))
     except ValueError:
-        return body.decode("utf-8", "replace")
+        charset = next((p.split("=", 1)[1].strip().strip('"') for p in map(str.strip, params)
+                        if p.lower().startswith("charset=")), "utf-8")
+        try:
+            return body.decode(charset, "replace")  # the SDK returns response.text
+        except LookupError:
+            return body.decode("utf-8", "replace")
