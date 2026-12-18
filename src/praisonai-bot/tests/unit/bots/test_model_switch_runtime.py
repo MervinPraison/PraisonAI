@@ -92,6 +92,17 @@ async def test_switch_reaches_the_following_turn():
     assert agent.models_used == ["gpt-4o", "gpt-4o-mini"]
 
 
+def test_in_memory_override_reads_do_not_retain_misses():
+    manager = BotSessionManager(platform="telegram")
+    manager.set_model_override("returning-user", "gpt-4o-mini")
+    configured_keys = set(manager._model_override_locks)
+
+    assert manager.get_model_override("returning-user").model == "gpt-4o-mini"
+    assert manager.get_model_override("new-user") is None
+    assert set(manager._model_override_locks) == configured_keys
+    assert manager._model_override_loaded == configured_keys
+
+
 @pytest.mark.asyncio
 async def test_no_switch_keeps_configured_model():
     agent = CachingAgent("gpt-4o")

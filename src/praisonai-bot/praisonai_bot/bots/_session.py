@@ -903,10 +903,10 @@ class BotSessionManager:
         process, which is what makes a switch survive a gateway restart.
         """
         storage_key = self._storage_key(user_id)
-        # Lock-free fast path: a warm cached switch must be readable even while
-        # another thread is doing store I/O for a cold key.
+        # Read cached switches without waiting on another key's store I/O.
+        # An in-memory manager has no durable state to load on a miss.
         cached = self._model_overrides.get(storage_key)
-        if cached is not None:
+        if cached is not None or self._store is None:
             return cached
         if (
             storage_key not in self._model_override_pending_clear
