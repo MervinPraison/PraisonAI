@@ -3293,7 +3293,7 @@ class ComputerRoutesTests(unittest.TestCase):
         drv = _SecureMaskDriver()
 
         def _unmasked_jpeg():
-            return FrameEnvelope(
+            frame = FrameEnvelope(
                 image_bytes=b"\xff\xd8\xff\xe0UNMASKED_PASSWORD_PIXELS\xff\xd9",
                 mime_type="image/jpeg",
                 width=4,
@@ -3303,6 +3303,8 @@ class ComputerRoutesTests(unittest.TestCase):
                 geometry=geom,
                 display_id="main",
             )
+            frame.metadata = {"secure_rects_count": "unavailable"}
+            return frame
 
         def _raw_rgba_frame():
             # 4x4 RGBA solid white pixels (64 bytes)
@@ -3366,6 +3368,24 @@ class ComputerRoutesTests(unittest.TestCase):
             evts_fail = self._parse_sse(raw_fail)
             self.assertEqual(evts_fail[0][0], "error")
             self.assertEqual(evts_fail[0][1].get("code"), "unmaskable_secure_frame")
+            expected_diag = {
+                "app_name": "Browser",
+                "display_id": "main",
+                "secure_rects_truncated": False,
+                "secure_rects_masked": False,
+                "secure_rects_count": None,
+                "tree_truncated": False,
+            }
+            self.assertEqual(evts_fail[0][1].get("diagnostics"), expected_diag)
+            journal_events = computer_mod._read_journal_events(self.runs_dir / sid)
+            held_errors = [
+                e
+                for e in journal_events
+                if e.get("kind") == "task_error"
+                and (e.get("payload") or {}).get("code") == "unmaskable_secure_frame"
+            ]
+            self.assertEqual(len(held_errors), 1)
+            self.assertEqual(held_errors[0]["payload"].get("diagnostics"), expected_diag)
             self.assertEqual(len(vlm_frames), 0, "VLM must never receive an unmasked secure frame")
             frames_after = len(list((self.runs_dir / sid / "frames").glob("*")))
             self.assertEqual(
@@ -3414,6 +3434,258 @@ class ComputerRoutesTests(unittest.TestCase):
                 redactions_before,
                 "redaction_count must be incremented when secure rects are masked",
             )
+
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+    def test_unmaskable_secure_frame_diagnostics_scrubbing_and_redaction_summary(self):
+        from praisonaiagents.computer.protocols import (
+            A11yNode,
+            A11yTree,
+            ActionResult,
+            ComputerAction,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormRect,
+        )
+
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        if (monorepo_wrapper / "praisonai" / "computer").is_dir() and str(monorepo_wrapper) not in sys.path:
+            sys.path.insert(0, str(monorepo_wrapper))
+
+        expected_keys = {
+            "app_name",
+            "display_id",
+            "secure_rects_truncated",
+            "secure_rects_masked",
+            "secure_rects_count",
+            "tree_truncated",
+        }
+
+        # Unit coverage: _secure_frame_diagnostics schema, preference, scrubbing, and edge values
+        app_secret = "sk-appsecret1234567890"
+        disp_secret = "sk-dispsecret0987654321"
+        geom = DisplayGeometry("main", 0, 0, 4, 4, 4, 4, 1.0, True)
+        sample_frame = FrameEnvelope(
+            image_bytes=b"\xff\xd8\xff\xe0DATA\xff\xd9",
+            mime_type="image/jpeg",
+            width=4,
+            height=4,
+            generation_id=1,
+            capture_ntp_ms=int(time.time() * 1000),
+            geometry=geom,
+            display_id=f"display-{disp_secret}",
+        )
+        sample_frame.metadata = {
+            "secure_rects_truncated": True,
+            "secure_rects_masked": True,
+            "secure_rects_count": True,  # bool must NOT be accepted as int count
+        }
+        sample_tree = A11yTree(app_name=f"TreeApp {app_secret}", pid=404, truncated=True)
+        diag_unit = computer_mod._secure_frame_diagnostics(
+            sample_frame,
+            sample_tree,
+            app_name="FallbackApp",
+            display_id="fallback-display",
+        )
+        self.assertEqual(set(diag_unit.keys()), expected_keys)
+        self.assertIn("TreeApp", diag_unit["app_name"])
+        self.assertNotIn(app_secret, diag_unit["app_name"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_unit["app_name"])
+        self.assertNotIn(disp_secret, diag_unit["display_id"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_unit["display_id"])
+        self.assertTrue(diag_unit["secure_rects_truncated"])
+        self.assertTrue(diag_unit["secure_rects_masked"])
+        self.assertIsNone(diag_unit["secure_rects_count"])
+        self.assertTrue(diag_unit["tree_truncated"])
+
+        # Fallback to caller app_name / display_id when frame & tree are None
+        diag_none = computer_mod._secure_frame_diagnostics(
+            None,
+            None,
+            app_name=f"Fallback {app_secret}",
+            display_id=f"caller-{disp_secret}",
+        )
+        self.assertEqual(set(diag_none.keys()), expected_keys)
+        self.assertNotIn(app_secret, diag_none["app_name"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_none["app_name"])
+        self.assertNotIn(disp_secret, diag_none["display_id"])
+        self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag_none["display_id"])
+        self.assertFalse(diag_none["secure_rects_truncated"])
+        self.assertFalse(diag_none["secure_rects_masked"])
+        self.assertIsNone(diag_none["secure_rects_count"])
+        self.assertFalse(diag_none["tree_truncated"])
+
+        # Unit coverage: _count_redactions_in_obj ignores bool values but sums real ints
+        self.assertEqual(
+            computer_mod._count_redactions_in_obj(
+                {
+                    "password_fields_masked": True,
+                    "secure_rects_masked": True,
+                    "redacted_count": True,
+                }
+            ),
+            (0, 0),
+        )
+        self.assertEqual(
+            computer_mod._count_redactions_in_obj(
+                {
+                    "password_fields_masked": 2,
+                    "secure_rects_masked": 3,
+                    "redacted_count": 4,
+                }
+            ),
+            (5, 4),
+        )
+
+        # End-to-end run_task_loop: held frame persists diagnostics in journal.jsonl, returns them,
+        # scrubs app_name & display_id, and does NOT inflate password_fields_masked in run/replay summary.
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "diag-scrub.sock")
+
+        class _DiagDriver:
+            def __init__(self):
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                frame = FrameEnvelope(
+                    image_bytes=b"\xff\xd8\xff\xe0UNMASKED\xff\xd9",
+                    mime_type="image/jpeg",
+                    width=4,
+                    height=4,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    geometry=geom,
+                    display_id="",
+                )
+                frame.metadata = {
+                    "secure_rects_truncated": True,
+                    "secure_rects_masked": True,
+                    "secure_rects_count": 2,
+                }
+                return frame
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True):
+                return A11yTree(
+                    app_name=f"LoginApp {app_secret}",
+                    pid=404,
+                    truncated=True,
+                    nodes=(
+                        A11yNode(
+                            ref_id="@pw1",
+                            role="AXSecureTextField",
+                            name="Password",
+                            value="[REDACTED]",
+                            bounds=NormRect(0.0, 0.0, 500.0, 500.0),
+                            secure=True,
+                        ),
+                    ),
+                )
+
+            def execute_action(self, action):
+                return ActionResult(success=True, message="ok", delivered_via="desktop_gui")
+
+            def release_all_modifiers(self):
+                pass
+
+            def frontmost_app(self):
+                return (404, "FallbackFrontmost")
+
+            def window_at(self, point, display_id=None):
+                return (404, "FallbackFrontmost")
+
+            def is_secure_input_active(self):
+                return False
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        drv = _DiagDriver()
+
+        def _never_planner(goal, frame, a11y, **_kw):
+            raise AssertionError("VLM planner must never be invoked for a held secure frame")
+
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_never_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_s, body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            sid = body_s["session_id"]
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+
+            emitted = []
+            res = mgr.run_task_loop(
+                "inspect held frame diagnostics",
+                mode="guide",
+                display_id=f"caller-{disp_secret}",
+                emit_fn=lambda evt, data: emitted.append((evt, data)),
+            )
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "unmaskable_secure_frame")
+            diag = res.get("diagnostics")
+            self.assertIsInstance(diag, dict)
+            self.assertEqual(set(diag.keys()), expected_keys)
+            self.assertIn("LoginApp", diag["app_name"])
+            self.assertNotIn(app_secret, diag["app_name"])
+            self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag["app_name"])
+            self.assertNotIn(disp_secret, diag["display_id"])
+            self.assertIn(computer_mod.REDACTED_PLACEHOLDER, diag["display_id"])
+            self.assertTrue(diag["secure_rects_truncated"])
+            self.assertTrue(diag["secure_rects_masked"])
+            self.assertEqual(diag["secure_rects_count"], 2)
+            self.assertTrue(diag["tree_truncated"])
+
+            # Verify SSE emit carried identical diagnostics
+            err_evts = [d for name, d in emitted if name == "error"]
+            self.assertEqual(len(err_evts), 1)
+            self.assertEqual(err_evts[0].get("diagnostics"), diag)
+
+            # Verify journal.jsonl persisted the task_error with identical diagnostics
+            journal_events = computer_mod._read_journal_events(self.runs_dir / sid)
+            held_errors = [
+                e
+                for e in journal_events
+                if e.get("kind") == "task_error"
+                and (e.get("payload") or {}).get("code") == "unmaskable_secure_frame"
+            ]
+            self.assertEqual(len(held_errors), 1)
+            self.assertEqual(held_errors[0]["payload"].get("diagnostics"), diag)
+
+            # Verify boolean diagnostics.secure_rects_masked=True does NOT inflate password_fields_masked
+            pw_count, sec_count = computer_mod._count_redactions_in_obj(held_errors[0]["payload"])
+            self.assertEqual(pw_count, 0)
+            self.assertGreaterEqual(sec_count, 2)
+
+            run_redaction_summary, _ = computer_mod._summarize_events(journal_events)
+            self.assertEqual(run_redaction_summary["password_fields_masked"], 0)
+
+            st_rep, body_rep, _ = self._call_json(
+                "GET", f"/computer/runs/{sid}/replay", headers=self._auth_headers()
+            )
+            self.assertEqual(st_rep, 200)
+            self.assertEqual(body_rep["redaction_summary"]["password_fields_masked"], 0)
 
             self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 

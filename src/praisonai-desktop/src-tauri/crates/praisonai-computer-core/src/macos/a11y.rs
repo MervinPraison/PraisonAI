@@ -18,14 +18,17 @@ pub const DEFAULT_A11Y_MAX_NODES: usize = 128;
 /// Maximum Accessibility elements visited by [`scan_secure_rects_macos_for_display`].
 pub const MAX_SECURE_RECT_SCAN_NODES: usize = 16384;
 
-/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`] so a hung
-/// remote Accessibility server can never stall screen capture while real WebKit/Electron
-/// windows (e.g. 783+ nodes in PraisonAI Desktop, ~107 ms batched) finish scanning cleanly.
-pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 400;
+/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`]. Combined
+/// with [`SECURE_RECT_SCAN_AX_TIMEOUT_SECS`], this bounds the worst-case stall on a hung
+/// remote Accessibility server to ~1.0-1.25 s while letting real WebKit/Electron windows
+/// (e.g. PraisonAI Desktop at ~347 ms, Claude at ~270 ms, Terminal) finish cleanly.
+pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 1000;
 
 /// Per-call Mach IPC messaging timeout (seconds) applied to `AXUIElement`s during
-/// [`scan_secure_rects_macos_for_display`] so a hung remote app cannot stall past the budget.
-pub const SECURE_RECT_SCAN_AX_TIMEOUT_SECS: f32 = 0.05;
+/// [`scan_secure_rects_macos_for_display`]. Must be > 50 ms because healthy macOS apps
+/// (Terminal scrollback, WKWebView, activating Electron windows) routinely take 60-180 ms
+/// on an initial `AXWindows`/`AXChildren` IPC call; 50 ms triggered false `-25204` timeouts.
+pub const SECURE_RECT_SCAN_AX_TIMEOUT_SECS: f32 = 0.25;
 
 /// Result of a fast leaf-pruned Accessibility scan for sensitive credential fields.
 #[derive(Debug, Clone, Default, PartialEq)]
