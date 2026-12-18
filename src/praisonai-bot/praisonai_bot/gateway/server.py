@@ -1152,14 +1152,13 @@ class WebSocketGateway:
               max_connections: 1000
               heartbeat_interval: 30
         """
-        import yaml
-        
+        from praisonai_bot.bots._config_compose import load_composed_yaml
+
         if not os.path.exists(config_path):
             logger.warning(f"Config file not found: {config_path}, using defaults")
             return cls()
-        
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
+
+        raw = load_composed_yaml(config_path) or {}
         
         gateway_config = raw.get(section, {})
         if not gateway_config:
@@ -9681,13 +9680,12 @@ class WebSocketGateway:
             raw = copy.deepcopy(dict(config_path))
             config_path = "<in-memory config>"
         else:
-            import yaml
+            from praisonai_bot.bots._config_compose import load_composed_yaml
 
             if not os.path.exists(config_path):
                 raise FileNotFoundError(f"Gateway config not found: {config_path}")
 
-            with open(config_path, "r", encoding="utf-8") as f:
-                raw = yaml.safe_load(f)
+            raw = load_composed_yaml(config_path)
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid gateway config: {config_path}")
