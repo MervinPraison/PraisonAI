@@ -565,6 +565,117 @@ class TestCheckpointService:
             assert f.read() == "y" * 100
 
     @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="* is not a valid filename on Windows")
+    async def test_service_oversized_pattern_filename_keeps_siblings_staged(
+        self, temp_workspace, temp_storage
+    ):
+        """Oversized ``*.txt`` must not unstage small siblings via glob.
+
+        Regression: ``git reset HEAD -- *.txt`` treated the decoded
+        filename as a pathspec pattern and unstaged every match, so the
+        checkpoint lost the small sibling edits too.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "*.txt"), "w") as f:
+            f.write("x" * 100)
+        with open(os.path.join(temp_workspace, "small.txt"), "w") as f:
+            f.write("hi")
+
+        saved = await service.save("pattern name")
+        assert saved.success
+        tree = await service._run_git("ls-tree", "-r", "--name-only", "HEAD")
+        assert "small.txt" in tree.splitlines()
+        assert "*.txt" not in tree.splitlines()
+
+    @pytest.mark.asyncio
+    async def test_service_restore_fails_when_head_tree_unreadable(
+        self, temp_workspace, temp_storage
+    ):
+        """A failed HEAD listing must fail restore, not assume empty.
+
+        Regression: the guard caught RuntimeError from the HEAD
+        ``ls-tree`` and used ``{}``, omitting HEAD-only oversized files
+        from preflight; the reset then deleted their only copy.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base without data")
+        assert base.success
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        assert (await service.save("small data")).success
+        with open(data, "w") as f:
+            f.write("x" * 100)
+
+        original = service._run_git
+
+        async def flaky(*args):
+            if args[:3] == ("ls-tree", "-r", "-z") and args[3] == "HEAD":
+                raise RuntimeError("simulated HEAD ls-tree timeout")
+            return await original(*args)
+
+        service._run_git = flaky
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="symlink semantics differ on Windows")
+    async def test_service_restore_ignores_oversized_behind_symlinked_dir(
+        self, temp_workspace, temp_storage
+    ):
+        """External oversized file behind a symlinked dir must not block.
+
+        Regression: the guard followed a symlinked parent directory and
+        hashed the external child, refusing a restore that would only
+        remove the workspace link, not the external file.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        os.mkdir(os.path.join(temp_workspace, "dir"))
+        with open(os.path.join(temp_workspace, "dir", "file.txt"), "w") as f:
+            f.write("small")
+        base = await service.save("base")
+        assert base.success
+
+        os.remove(os.path.join(temp_workspace, "dir", "file.txt"))
+        os.rmdir(os.path.join(temp_workspace, "dir"))
+        external = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(external, "file.txt"), "w") as f:
+                f.write("x" * 100)
+            os.symlink(external, os.path.join(temp_workspace, "dir"))
+
+            assert (await service.restore(base.checkpoint.id)).success
+            with open(os.path.join(external, "file.txt")) as f:
+                assert f.read() == "x" * 100
+            with open(os.path.join(temp_workspace, "dir", "file.txt")) as f:
+                assert f.read() == "small"
+        finally:
+            shutil.rmtree(external, ignore_errors=True)
+
+    @pytest.mark.asyncio
     async def test_service_list_checkpoints(self, temp_workspace, temp_storage):
         """Test listing checkpoints."""
         service = CheckpointService(

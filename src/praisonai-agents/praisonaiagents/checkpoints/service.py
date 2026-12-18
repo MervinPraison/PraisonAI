@@ -419,7 +419,11 @@ class CheckpointService:
                         # file as deleted and restoring it would remove the
                         # file. Reset also unstages a brand-new oversized
                         # file, which has no HEAD entry to restore.
-                        await self._run_git("reset", "--quiet", "HEAD", "--", path)
+                        # Literal pathspec: a filename like ``*.txt`` must
+                        # not act as a glob and unstage sibling files.
+                        await self._run_git(
+                            "reset", "--quiet", "HEAD", "--", f":(literal){path}"
+                        )
                         logger.debug(f"Skipped oversized file from checkpoint: {path}")
                 except Exception as e:
                     logger.debug(f"Could not evaluate size of {path}: {e}")
@@ -641,10 +645,11 @@ class CheckpointService:
             return blobs
 
         target = await tree_blobs(checkpoint_id)
-        try:
-            head = await tree_blobs("HEAD")
-        except RuntimeError:
-            head = {}
+        # A failed HEAD read must fail the restore (caller turns
+        # RuntimeError into a failed result): treating it as an empty
+        # tree would omit HEAD-only oversized files from preflight and
+        # let the reset delete their only copy.
+        head = await tree_blobs("HEAD")
 
         # Candidates: tracked paths themselves, plus obstruction around
         # target paths only — a live file where the target needs a
@@ -669,6 +674,17 @@ class CheckpointService:
 
         conflicts = []
         for path in sorted(candidates):
+            # Never follow a symlinked ancestor out of the worktree: the
+            # reset only removes/replaces the link itself, so an external
+            # file behind it is not at risk and must not block restore.
+            parts = path.split("/")
+            if any(
+                os.path.islink(os.path.join(
+                    self.config.workspace_dir, "/".join(parts[:i])
+                ))
+                for i in range(1, len(parts))
+            ):
+                continue
             abs_path = os.path.join(self.config.workspace_dir, path)
             if os.path.islink(abs_path) or not os.path.isfile(abs_path):
                 continue
