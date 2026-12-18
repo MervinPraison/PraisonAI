@@ -761,6 +761,11 @@ version: 1.0.0
             self._revision += 1
             self.activate(skill)
 
+    @staticmethod
+    def _check_editable_manifest(content: str) -> None:
+        if content.startswith("\ufeff"):
+            raise ValidationError("Save SKILL.md as UTF-8 without a BOM before editing it.")
+
     def edit_skill(self, name: str, content: str,
                    propose: Optional[bool] = None) -> dict:
         """Edit an existing skill's content (full rewrite).
@@ -797,11 +802,11 @@ version: 1.0.0
             with open(skill_file, 'r', encoding='utf-8') as f:
                 existing_content = f.read()
             
+            self._check_editable_manifest(existing_content)
             # Snapshot prior content so a broken mutation can be rolled back.
             self._save_backup(skill.properties.path, existing_content)
             
             # Extract frontmatter (preserve verbatim, only strip leading fence)
-            existing_content = existing_content.removeprefix("\ufeff")
             frontmatter = ""
             if existing_content.startswith('---\n'):
                 parts = existing_content.split('\n---\n', 1)
@@ -873,6 +878,10 @@ version: 1.0.0
             with open(target_file, 'r', encoding='utf-8') as f:
                 content = f.read()
             
+            skill_md = find_skill_md(skill.properties.path)
+            if skill_md is not None and target_file.resolve() == skill_md.resolve():
+                self._check_editable_manifest(content)
+
             # Simple string replacement
             if old_string in content:
                 if replace_all:
@@ -1066,6 +1075,10 @@ version: 1.0.0
             if not backup_file.exists():
                 return {"success": False, "error": f"No rollback snapshot for skill '{name}'"}
 
+            skill_md = find_skill_md(skill.properties.path)
+            if skill_md is not None:
+                with skill_md.open(encoding="utf-8") as current:
+                    self._check_editable_manifest(current.read(1))
             previous = backup_file.read_text(encoding="utf-8")
             skill_file = skill.properties.path / "SKILL.md"
             self._write_skill_atomically(skill_file, previous)
@@ -1212,14 +1225,11 @@ version: 1.0.0
             # changed the manifest. Reload still needs to detect that change.
             if skill._source_mtime is not None and self._current_mtime(props) != skill._source_mtime:
                 return
-            self._update_frontmatter_fields(
+            if self._update_frontmatter_fields(
                 props.path,
                 {"use-count": props.use_count, "last-used": props.last_used},
-            )
-            # Telemetry writes rewrite SKILL.md and bump its mtime; refresh the
-            # change-detection baseline so the next reload() doesn't misread a
-            # telemetry-only update as a content change and drop activation.
-            self._refresh_mtime_baseline(skill)
+            ):
+                self._refresh_mtime_baseline(skill)
         except Exception:
             logger.debug("Failed to record skill use telemetry", exc_info=True)
 
@@ -1250,25 +1260,24 @@ version: 1.0.0
         except Exception:
             logger.debug("Failed to refresh skill mtime baseline", exc_info=True)
 
-    def _update_frontmatter_fields(self, skill_path, fields: dict) -> None:
-        """Update or insert simple scalar keys in a SKILL.md frontmatter block.
+    def _update_frontmatter_fields(self, skill_path, fields: dict) -> bool:
+        """Return whether the manifest was rewritten with the new telemetry.
 
-        Operates line-wise so existing (possibly hand-authored) frontmatter is
-        preserved verbatim. No-op if there is no path or no frontmatter.
+        BOM-prefixed manifests support reading only. Keep usage counters on the
+        loaded skill and leave the source bytes and reload baseline alone.
         """
         if skill_path is None or not fields:
-            return
+            return False
         from .parser import find_skill_md
         skill_md = find_skill_md(skill_path)
         if skill_md is None:
-            return
+            return False
         try:
             content = skill_md.read_text(encoding="utf-8")
         except OSError:
-            return
-        content = content.removeprefix("\ufeff")
+            return False
         if not content.startswith("---"):
-            return
+            return False
         # Split only on a fence that sits on its own line so embedded "---"
         # sequences inside frontmatter values (e.g. "foo---bar") cannot
         # fragment the block and corrupt the file. The opening fence is the
@@ -1276,7 +1285,7 @@ version: 1.0.0
         after_open = content[3:]
         fm_body, sep, body = after_open.partition("\n---\n")
         if not sep:
-            return
+            return False
 
         def _fmt(value):
             # Quote timestamp-like strings so YAML preserves them as strings
@@ -1312,6 +1321,8 @@ version: 1.0.0
             self._write_skill_atomically(skill_md, new_content)
         except Exception:
             logger.debug("Failed to persist frontmatter telemetry for %s", skill_path, exc_info=True)
+            return False
+        return True
 
     def _validate_skill_name(self, name: str) -> bool:
         """Validate skill name according to security constraints."""
