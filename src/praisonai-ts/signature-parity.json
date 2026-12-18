@@ -2754,7 +2754,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:903",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:921",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2892,7 +2892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2789",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2956",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
