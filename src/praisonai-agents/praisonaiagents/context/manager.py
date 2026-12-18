@@ -362,12 +362,11 @@ class ContextManager:
         utilization = self._ledger.get_utilization()
         needs_optimization = utilization >= self.config.compact_threshold
         
-        original_total_tokens = self._ledger.get_total()
         result = {
             "messages": messages,
             "optimized": False,
-            "tokens_before": original_total_tokens,
-            "tokens_after": original_total_tokens,
+            "tokens_before": self._ledger.get_total(),
+            "tokens_after": self._ledger.get_total(),
             "tokens_saved": 0,
             "utilization": utilization,
             "warnings": self._ledger.get_warnings(),
@@ -383,20 +382,18 @@ class ContextManager:
             )
         
         # Step 1: Deduplicate messages before optimization
-        original_history_tokens = estimate_messages_tokens(messages)
         deduped_messages = self._deduplicate_messages(messages)
-        deduped_history_tokens = estimate_messages_tokens(deduped_messages)
-        dedup_saved = original_history_tokens - deduped_history_tokens
+        dedup_saved = estimate_messages_tokens(messages) - estimate_messages_tokens(deduped_messages)
         if dedup_saved > 0:
             self._add_history_event(
                 OptimizationEventType.CAP_OUTPUTS,
-                tokens_before=original_history_tokens,
-                tokens_after=deduped_history_tokens,
+                tokens_before=estimate_messages_tokens(messages),
+                tokens_after=estimate_messages_tokens(deduped_messages),
                 tokens_saved=dedup_saved,
                 details={"reason": "deduplication", "messages_removed": len(messages) - len(deduped_messages)},
             )
             messages = deduped_messages
-            result["tokens_before"] = deduped_history_tokens
+            result["tokens_before"] = estimate_messages_tokens(messages)
         
         # Step 2: Auto-compact if needed
         if self.config.auto_compact and needs_optimization:
@@ -417,19 +414,6 @@ class ContextManager:
                 result["utilization"] = self._ledger.get_utilization()
                 result["warnings"] = self._ledger.get_warnings()
         
-            elif dedup_saved > 0 and self.config.strategy == OptimizerStrategy.NON_DESTRUCTIVE:
-                # Keep roles and distinct turns when compaction is declined.
-                original_messages = result["messages"]
-                fallback = self._remove_adjacent_plain_repeats(original_messages)
-                result["tokens_before"] = original_total_tokens
-                if len(fallback) < len(original_messages):
-                    self._ledger.track_history(fallback)
-                    result["messages"] = fallback
-                    result["tokens_after"] = self._ledger.get_total()
-                    result["tokens_saved"] = original_total_tokens - result["tokens_after"]
-                    result["utilization"] = self._ledger.get_utilization()
-                    result["warnings"] = self._ledger.get_warnings()
-
         # Pre-optimization snapshot
         if self.config.snapshot_timing in ("pre_optimization", "both"):
             self._take_snapshot(messages, tools, trigger, "pre_optimization")
@@ -615,25 +599,6 @@ class ContextManager:
         result.reverse()
         return result
     
-    @staticmethod
-    def _remove_adjacent_plain_repeats(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Keep the latest copy of consecutive identical plain dialogue messages."""
-        result: List[Dict[str, Any]] = []
-        for message in messages:
-            content = message.get("content")
-            if (
-                result
-                and message == result[-1]
-                and message.keys() == {"role", "content"}
-                and message.get("role") in ("user", "assistant")
-                and isinstance(content, str)
-                and len(content) > 100
-            ):
-                result[-1] = message
-            else:
-                result.append(message)
-        return result
-
     def _take_snapshot(
         self,
         messages: List[Dict[str, Any]],

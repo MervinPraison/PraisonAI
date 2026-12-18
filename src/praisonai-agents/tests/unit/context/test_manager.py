@@ -17,8 +17,6 @@ import json
 import hashlib
 from unittest.mock import patch
 
-import pytest
-
 from praisonaiagents.context.manager import (
     ContextManager,
     MultiAgentContextManager,
@@ -31,7 +29,6 @@ from praisonaiagents.context.manager import (
     OptimizationEventType,
     EstimationMetrics,
     PerToolBudget,
-    SessionDeduplicationCache,
     SnapshotHookData,
     create_context_manager,
 )
@@ -326,61 +323,6 @@ class TestCompressionBenefitCheck:
         # Should not have optimized due to benefit check
         # (small messages don't benefit from compression)
         assert result["messages"] is not None
-
-
-    @pytest.mark.parametrize("has_session_cache", [False, True], ids=["local", "shared"])
-    def test_rejected_non_destructive_compaction_only_removes_adjacent_plain_repeats(self, has_session_cache):
-        from praisonaiagents.context.tokens import estimate_messages_tokens, estimate_tokens_heuristic
-
-        cache = SessionDeduplicationCache() if has_session_cache else None
-        only_seen_elsewhere = {
-            "role": "assistant", "content": "Previous external status update. " * 6,
-        }
-        prefix = []
-        if cache is not None:
-            key = hashlib.sha256(only_seen_elsewhere["content"].encode()).hexdigest()[:16]
-            cache.check_and_add(key, "different-agent")
-            prefix.append(only_seen_elsewhere)
-        manager = ContextManager(
-            config=ManagerConfig(
-                strategy=OptimizerStrategy.NON_DESTRUCTIVE,
-                keep_recent_turns=2,
-                compact_threshold=0,
-                compression_min_gain_pct=50,
-            ),
-            session_cache=cache,
-        )
-        manager._budget.history = 1
-        duplicate = {"role": "assistant", "content": "Prior duplicate. " * 8}
-        call = {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{
-                "id": "lookup",
-                "type": "function",
-                "function": {"name": "lookup_file", "arguments": "query " * 270},
-            }],
-        }
-        reply = {"role": "tool", "tool_call_id": "lookup", "content": "found the file"}
-        latest = {"role": "user", "content": "Which file?"}
-        same_text_from_user = {"role": "user", "content": duplicate["content"]}
-        named = {"role": "assistant", "content": "Inventory checked. " * 8, "name": "reviewer"}
-        separated = {"role": "assistant", "content": "Checking the release note. " * 6}
-        follow_up = {"role": "user", "content": "Please check again."}
-        system_prompt = "Help with the project inventory."
-        prefix.extend([same_text_from_user, named, named.copy(), separated, follow_up, separated.copy()])
-        expected = [*prefix, duplicate, call, reply, latest]
-        messages = [*prefix, duplicate.copy(), duplicate, call, reply, latest]
-
-        result = manager.process(messages, system_prompt=system_prompt)
-
-        assert not result["optimized"]
-        assert result["optimization_result"] is None
-        assert result["messages"] == expected
-        overhead = estimate_tokens_heuristic(system_prompt)
-        assert result["tokens_before"] == estimate_messages_tokens(messages) + overhead
-        assert result["tokens_after"] == estimate_messages_tokens(expected) + overhead
-        assert result["tokens_saved"] == result["tokens_before"] - result["tokens_after"]
 
 
 class TestMultiAgentContextManager:
