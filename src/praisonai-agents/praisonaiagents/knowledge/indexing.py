@@ -295,6 +295,10 @@ class IgnoreMatcher:
                         inner = inner.replace("\\", r"\\").replace("]", r"\]")
                         if negated:
                             # A class matches within one component only.
+                            # Escape a leading - so it stays literal
+                            # instead of ranging from the separator.
+                            if inner.startswith("-"):
+                                inner = "\\" + inner
                             parts.append(f"[^/{inner}]")
                         else:
                             if inner.startswith("^"):

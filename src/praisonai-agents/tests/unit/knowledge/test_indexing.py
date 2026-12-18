@@ -213,6 +213,14 @@ class TestIgnoreMatcher:
         assert cls.should_ignore("a/b.txt") is False
         assert cls.should_ignore("aab.txt") is True
 
+        # A leading - in a negated class is literal, not a range
+        # from the injected separator.
+        dash = IgnoreMatcher(patterns=["**/[!-a].txt"])
+        assert dash.should_ignore("Z.txt") is True
+        assert dash.should_ignore("7.txt") is True
+        assert dash.should_ignore("-.txt") is False
+        assert dash.should_ignore("a.txt") is False
+
         # Directory-only patterns need a descendant: a regular file
         # named cache is not skipped.
         assert cache.should_ignore("cache") is False
