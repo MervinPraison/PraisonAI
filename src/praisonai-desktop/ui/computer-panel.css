@@ -1081,6 +1081,11 @@
   background: var(--cp-ok-bg);
 }
 
+.cp-feed-item.is-confirm {
+  border-color: var(--cp-warn);
+  background: var(--cp-warn-bg);
+}
+
 .cp-feed-icon {
   flex: 0 0 auto;
   color: var(--soft);

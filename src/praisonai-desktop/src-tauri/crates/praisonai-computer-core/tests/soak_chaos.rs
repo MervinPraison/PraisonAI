@@ -442,17 +442,29 @@ fn chaos_50x_display_hotplug_and_mixed_dpi_norm1000_churn() {
             for (nx, ny) in interior_probes {
                 let (px, py) = disp.norm1000_to_point(nx, ny);
                 assert!(px.is_finite() && py.is_finite());
+                let max_x = disp.origin_x + (disp.width_pt - 1.0 / disp.scale_factor.max(1.0)).max(0.0);
+                let max_y = disp.origin_y + (disp.height_pt - 1.0 / disp.scale_factor.max(1.0)).max(0.0);
                 assert!(
-                    px >= disp.origin_x - 1e-6 && px <= disp.origin_x + disp.width_pt + 1e-6,
+                    px >= disp.origin_x - 1e-6 && px <= max_x + 1e-6,
                     "point X {px} out of bounds for {disp:?}"
                 );
                 assert!(
-                    py >= disp.origin_y - 1e-6 && py <= disp.origin_y + disp.height_pt + 1e-6,
+                    py >= disp.origin_y - 1e-6 && py <= max_y + 1e-6,
                     "point Y {py} out of bounds for {disp:?}"
                 );
                 let (rx, ry) = disp.point_to_norm1000(px, py);
-                assert!((rx - nx).abs() < 1e-5, "round-trip X drift: {rx} vs {nx}");
-                assert!((ry - ny).abs() < 1e-5, "round-trip Y drift: {ry} vs {ny}");
+                let max_nx = ((max_x - disp.origin_x) / disp.width_pt) * 1000.0;
+                let max_ny = ((max_y - disp.origin_y) / disp.height_pt) * 1000.0;
+                let expected_rx = nx.min(max_nx);
+                let expected_ry = ny.min(max_ny);
+                assert!(
+                    (rx - expected_rx).abs() < 1e-5,
+                    "round-trip X drift: {rx} vs {expected_rx} (input {nx})"
+                );
+                assert!(
+                    (ry - expected_ry).abs() < 1e-5,
+                    "round-trip Y drift: {ry} vs {expected_ry} (input {ny})"
+                );
             }
 
             // Adversarial out-of-range & non-finite coordinates clamp safely with zero panics.

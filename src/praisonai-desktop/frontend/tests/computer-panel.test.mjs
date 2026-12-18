@@ -335,6 +335,13 @@ async function boot({
             }),
           };
         }
+        if (path === '/computer/mode' && method === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, mode: parsedBody.mode, state: 'idle' }),
+          };
+        }
         if (path === '/computer/privacy' && method === 'POST') {
           return { ok: true, status: 200, json: async () => ({ ok: true, local_only: parsedBody.local_only }) };
         }
@@ -2486,4 +2493,60 @@ test('Voice stream events surface done completions and errors in #cp-live-feed a
   assert.match(scrubErrs[1].textContent, /Voice session error\./);
   assert.equal(bScrub.doc.getElementById('cp-session-feedback').textContent, 'Voice session error.');
   assert.equal(bScrub.doc.getElementById('cp-session-feedback').classList.contains('is-error'), true);
+});
+
+test('Mode dropdown syncs to backend via POST /computer/mode when voice is active while idle, and voice stream renders confirm & syncs session', async (t) => {
+  const b = await boot({
+    permissionsResponses: [
+      { permissions: { screen_recording: 'granted', accessibility: 'granted', microphone: 'granted' } },
+    ],
+    voiceEvents: [
+      { delayMs: 15, event: 'task_start', data: { goal: 'Delete file', mode: 'drive' } },
+      { delayMs: 15, event: 'confirm', data: { summary: 'Delete <img src=x> report.pdf', app_name: 'Finder' } },
+      { delayMs: 15, event: 'done', data: { summary: 'Cancelled.' } },
+    ],
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const panel = b.window.__PRAISONAI_COMPUTER_PANEL__;
+  const modeSel = b.doc.getElementById('cp-mode');
+  const sessionStatus = b.doc.getElementById('cp-session-status');
+  assert.equal(sessionStatus.textContent, 'Idle');
+
+  // Start voice first while sessionStatus === 'idle' (exact desync repro!)
+  await panel.startVoice('hands-free');
+  assert.equal(panel.getState().voiceActive, true);
+
+  // Switch mode dropdown to 'drive' while sessionStatus is still 'idle'
+  modeSel.value = 'drive';
+  modeSel.dispatchEvent(new b.window.Event('change', { bubbles: true }));
+  await settle();
+
+  const modeSyncCall = b.calls.find(
+    (c) => c.path === '/computer/mode' && c.method === 'POST' && c.body?.mode === 'drive',
+  );
+  assert.ok(
+    modeSyncCall,
+    'Changing Mode dropdown while voice is active and sessionStatus is idle must sync mode via POST /computer/mode',
+  );
+  assert.equal(modeSyncCall.headers.Authorization, 'Bearer computer-secret-token-99');
+
+  // Wait for voice SSE events (task_start, confirm, done)
+  await settle(150);
+
+  const feed = b.doc.getElementById('cp-live-feed');
+  const confirmItems = feed.querySelectorAll('li[data-feed-kind="confirm"]');
+  assert.equal(confirmItems.length, 1, 'confirm voice event must render in #cp-live-feed');
+  assert.equal(confirmItems[0].classList.contains('is-confirm'), true);
+  assert.match(confirmItems[0].textContent, /Waiting for confirmation \(Finder\): Delete <img src=x> report\.pdf/);
+  assert.equal(confirmItems[0].querySelector('img'), null, 'confirm feed item must never parse HTML');
+
+  // Verify refreshSession() was called on voice task lifecycle events
+  const sessionGets = b.calls.filter((c) => c.path === '/computer/session' && c.method === 'GET');
+  assert.ok(
+    sessionGets.length >= 2,
+    `Expected refreshSession() GET /computer/session calls on voice lifecycle events, got ${sessionGets.length}`,
+  );
 });

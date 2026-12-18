@@ -115,6 +115,116 @@ _LOCAL_OLLAMA_MODEL_PREFIXES = (
     "bakllava",
 )
 
+_CONFIRM_DENY_PHRASES = frozenset(
+    {
+        "no",
+        "nope",
+        "cancel",
+        "deny",
+        "reject",
+        "stop",
+        "don't",
+        "dont",
+        "do not",
+        "abort",
+        "never mind",
+        "nevermind",
+        "no thanks",
+        "no thank you",
+        "cancel it",
+        "cancel that",
+        "stop it",
+        "stop that",
+    }
+)
+_CONFIRM_APPROVE_PHRASES = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "ok",
+        "okay",
+        "allow",
+        "approve",
+        "confirm",
+        "sure",
+        "go ahead",
+        "do it",
+        "proceed",
+        "yes please",
+        "yes allow",
+        "yes proceed",
+        "yes do it",
+        "ok go ahead",
+        "okay go ahead",
+    }
+)
+_CORRECTION_UTTERANCE_RE = re.compile(
+    r"^\s*Previous request:.*;\s*correction:\s*(.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CONFIRM_PUNCT_STRIP_RE = re.compile(r"^[\s.,!?;:'\"()\[\]]+|[\s.,!?;:'\"()\[\]]+$")
+
+_VERB_SETTLE_DELAYS: Dict[str, float] = {
+    "launch": 0.20,
+    "open_app": 0.20,
+    "click": 0.25,
+    "double_click": 0.25,
+    "triple_click": 0.25,
+    "right_click": 0.25,
+    "middle_click": 0.25,
+    "type": 0.25,
+    "press": 0.25,
+    "hotkey": 0.25,
+    "scroll": 0.25,
+    "drag": 0.25,
+}
+
+
+def _extract_confirm_utterance(text: str) -> str:
+    """Extract the user's raw utterance even if wrapped in a mid-flight correction string."""
+    raw = str(text or "").strip()
+    m = _CORRECTION_UTTERANCE_RE.match(raw)
+    if m:
+        return m.group(1).strip()
+    return raw
+
+
+def _classify_confirm_utterance(text: str) -> Optional[str]:
+    """Return ``'deny'``, ``'approve'``, or ``None`` for an utterance spoken during ConfirmPill."""
+    candidate = _extract_confirm_utterance(text)
+    norm = re.sub(r"\s+", " ", _CONFIRM_PUNCT_STRIP_RE.sub("", candidate.lower())).strip()
+    if not norm:
+        return None
+    if norm in _CONFIRM_DENY_PHRASES:
+        return "deny"
+    if norm in _CONFIRM_APPROVE_PHRASES:
+        return "approve"
+    return None
+
+
+def _settle_delay_for_verb(verb: str) -> float:
+    return float(_VERB_SETTLE_DELAYS.get(str(verb or "").strip().lower(), 0.0))
+
+
+def _should_apply_settle_delay(driver: Any) -> bool:
+    """Return True when post-action UI settle delay should run for *driver*."""
+    if os.environ.get("PRAISONAI_SKIP_SETTLE_DELAY") == "1":
+        return False
+    if driver is None:
+        return False
+    if getattr(driver, "is_mock", False) is True:
+        return False
+    cls = type(driver)
+    name_low = cls.__name__.lower()
+    if any(tok in name_low for tok in ("mock", "fake", "stub")):
+        return False
+    if os.environ.get("PRAISONAI_FORCE_SETTLE_DELAY") == "1":
+        return True
+    mod_name = getattr(cls, "__module__", "") or ""
+    return mod_name.startswith("praisonai.computer.drivers.")
+
+
 _RETENTION_SECONDS: Dict[str, int] = {
     "24h": 86400,
     "7d": 604800,
@@ -2007,6 +2117,7 @@ class _ComputerSessionManager:
         self._pre_stop_hooks: List[Callable[[str], None]] = []
         self._preempt_hooks: List[Callable[[str], None]] = []
         self._pause_hooks: List[Callable[[], None]] = []
+        self._voice_toggle_hooks: List[Callable[[Dict[str, Any]], None]] = []
 
     def add_pre_stop_hook(self, fn: Callable[[str], None]) -> None:
         with self._lock:
@@ -2022,6 +2133,11 @@ class _ComputerSessionManager:
         with self._lock:
             if fn not in self._pause_hooks:
                 self._pause_hooks.append(fn)
+
+    def add_voice_toggle_hook(self, fn: Callable[[Dict[str, Any]], None]) -> None:
+        with self._lock:
+            if fn not in self._voice_toggle_hooks:
+                self._voice_toggle_hooks.append(fn)
 
     def _is_driver_usable_locked(self, drv: Any) -> bool:
         if drv is None:
@@ -2041,10 +2157,28 @@ class _ComputerSessionManager:
             reason = scrub_text(str((params or {}).get("reason") or "user_input"))
             self.handle_preempt(reason=reason)
 
+        def _on_voice_toggle(params: Dict[str, Any]) -> None:
+            self.handle_voice_toggle(dict(params) if isinstance(params, Mapping) else {})
+
         try:
             reg_fn("preempt", _on_preempt)
         except Exception as exc:
             self.last_error = scrub_text(str(exc))
+        try:
+            reg_fn("computer.voice_toggle", _on_voice_toggle)
+        except Exception as exc:
+            self.last_error = scrub_text(str(exc))
+
+    def handle_voice_toggle(self, params: Mapping[str, Any]) -> None:
+        """Handle a bridge ``computer.voice_toggle`` notification cleanly."""
+        with self._lock:
+            hooks = list(self._voice_toggle_hooks)
+        payload = dict(params) if isinstance(params, Mapping) else {}
+        for hook in hooks:
+            try:
+                hook(payload)
+            except Exception as exc:
+                logger.debug("voice_toggle hook failed: %s", scrub_text(str(exc)))
 
     def handle_preempt(self, reason: str = "user_input") -> None:
         """Handle an unsolicited bridge ``preempt`` notification cleanly."""
@@ -2844,6 +2978,207 @@ class _ComputerSessionManager:
             }
 
 
+class _ConfirmTrackingOverlay:
+    """Lightweight delegating wrapper that tracks ConfirmPill state without mutating the shared overlay."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        mgr: "ComputerManager",
+        task_id: str,
+        step: int,
+        label: str,
+        verb: str,
+        cancel_ev: threading.Event,
+        journal: Any,
+        emit: Callable[[str, Dict[str, Any]], None],
+        mode_source: Any = None,
+    ) -> None:
+        self._inner = inner
+        self._mgr = mgr
+        self._task_id = task_id
+        self._step = step
+        self._label = label
+        self._verb = verb
+        self._cancel_ev = cancel_ev
+        self._journal = journal
+        self._emit = emit
+        self._mode_source = mode_source
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def request_confirmation(self, req: Any, *args: Any, **kwargs: Any) -> Any:
+        req_id = str(getattr(req, "request_id", "") or f"confirm-{self._task_id}-{self._step}")
+        req_app = scrub_text(str(getattr(req, "app_name", "") or ""))
+        req_reason = scrub_text(str(getattr(req, "reason", "") or ""))
+        req_summary = scrub_text(self._label or self._verb or req_reason or "Action")
+        initial_mode = getattr(self._mode_source, "mode", None)
+        pending_info: Dict[str, Any] = {
+            "request_id": req_id,
+            "action_id": req_id,
+            "task_id": self._task_id,
+            "summary": req_summary,
+            "app_name": req_app,
+            "reason": req_reason,
+            "cancel_event": self._cancel_ev,
+        }
+        with self._mgr._task_lock:
+            self._mgr._pending_confirm = pending_info
+        confirm_payload = {
+            "task_id": self._task_id,
+            "step": self._step,
+            "request_id": req_id,
+            "summary": req_summary,
+            "app_name": req_app,
+            "reason": req_reason,
+            "status": "pending",
+        }
+        _record_journal_event(self._journal, "confirm", confirm_payload)
+        self._emit("confirm", confirm_payload)
+        cue = (
+            f"Please confirm: {req_summary} in {req_app}"
+            if req_app and req_app.lower() not in req_summary.lower()
+            else f"Please confirm: {req_summary}"
+        )
+        self._mgr._voice.speak_cue(cue)
+        try:
+            resp = self._inner.request_confirmation(req, *args, **kwargs)
+            live_mode = getattr(self._mode_source, "mode", None)
+            mode_drifted = (
+                self._mode_source is not None
+                and initial_mode is not None
+                and live_mode != initial_mode
+            )
+            if mode_drifted or self._cancel_ev.is_set():
+                deny_reason = "mode_changed" if mode_drifted else "cancelled"
+                try:
+                    from praisonaiagents.computer.protocols import ConfirmPillResult
+
+                    return ConfirmPillResult(
+                        request_id=req_id,
+                        approved=False,
+                        reason=deny_reason,
+                    )
+                except Exception as exc:
+                    logger.debug("ConfirmPillResult fallback on %s: %s", deny_reason, exc)
+                    return type(resp)(
+                        request_id=getattr(resp, "request_id", req_id),
+                        approved=False,
+                        reason=deny_reason,
+                    )
+            return resp
+        finally:
+            with self._mgr._task_lock:
+                if self._mgr._pending_confirm is pending_info:
+                    self._mgr._pending_confirm = None
+
+
+_LIVE_MODE_STEP_ENGINE_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_live_mode_step_engine_cls(base_cls: type) -> type:
+    """Return a cached ``LatencyEngine`` subclass whose ``.mode`` delegates live to the shared engine."""
+    cached = _LIVE_MODE_STEP_ENGINE_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _LiveModeStepLatencyEngine(base_cls):  # type: ignore[valid-type, misc]
+        @property
+        def mode(self) -> Any:
+            src = self.__dict__.get("_live_mode_source")
+            if src is not None:
+                return src.mode
+            return self.__dict__.get("_fallback_mode")
+
+        @mode.setter
+        def mode(self, value: Any) -> None:
+            src = self.__dict__.get("_live_mode_source")
+            if src is not None:
+                src.mode = value
+            else:
+                self.__dict__["_fallback_mode"] = value
+
+    _LIVE_MODE_STEP_ENGINE_CLS_CACHE[base_cls] = _LiveModeStepLatencyEngine
+    return _LiveModeStepLatencyEngine
+
+
+def _build_step_engine_with_overlay(engine_obj: Any, overlay: Any) -> Any:
+    """Return a shallow ``LatencyEngine`` bound to *overlay* and live-connected to *engine_obj.mode*."""
+    try:
+        from praisonai.computer.engine.latency import LatencyEngine
+    except Exception as exc:
+        logger.debug("LatencyEngine import unavailable for overlay wrapper: %s", exc)
+        return engine_obj
+    if not isinstance(engine_obj, LatencyEngine):
+        return engine_obj
+    try:
+        step_cls = _get_live_mode_step_engine_cls(type(engine_obj))
+        step_engine = step_cls(
+            mode=engine_obj.mode,
+            driver=engine_obj.driver,
+            overlay=overlay,
+            grammar=engine_obj.grammar,
+            motor=engine_obj.motor,
+            decider=engine_obj.decider,
+            planner_fn=engine_obj.planner_fn,
+            safety=engine_obj.safety,
+            frame_fence=engine_obj.frame_fence,
+            idempotency_lock=engine_obj.idempotency_lock,
+            telemetry=engine_obj.telemetry,
+            app_scope=engine_obj.app_scope,
+            actionability_gate=engine_obj.actionability_gate,
+            preemption=engine_obj.preemption,
+            verifier=engine_obj.verifier,
+            verify_post_action=engine_obj.verify_post_action,
+            progress_tracker=engine_obj.progress_tracker,
+            journal=engine_obj.journal,
+            clock=getattr(engine_obj, "_clock", time.monotonic),
+        )
+        step_engine.__dict__["_live_mode_source"] = engine_obj
+        step_engine._last_resolved_node = getattr(engine_obj, "_last_resolved_node", None)
+        step_engine._last_screen_changed = getattr(engine_obj, "_last_screen_changed", False)
+        return step_engine
+    except Exception as exc:
+        logger.debug("Failed to construct per-step LatencyEngine with tracking overlay: %s", exc)
+        return engine_obj
+
+
+_CONFIRM_AWARE_DUPLEX_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_confirm_aware_duplex_cls(base_cls: type) -> type:
+    """Return a cached ``_ConfirmAwareDuplexSession`` subclass of *base_cls*."""
+    cached = _CONFIRM_AWARE_DUPLEX_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _ConfirmAwareDuplexSession(base_cls):  # type: ignore[valid-type, misc]
+        """``LocalDuplexSession`` subclass that intercepts ConfirmPill voice utterances cleanly."""
+
+        def __init__(
+            self,
+            *args: Any,
+            confirm_handler: Optional[Callable[[str, Any], Any]] = None,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self._confirm_handler = confirm_handler
+
+        async def process_transcript(self, raw_transcript: str) -> Any:
+            if self._confirm_handler is not None:
+                handled = self._confirm_handler(raw_transcript, self)
+                if asyncio.iscoroutine(handled):
+                    handled = await handled
+                if handled:
+                    return None
+            return await super().process_transcript(raw_transcript)
+
+    _CONFIRM_AWARE_DUPLEX_CLS_CACHE[base_cls] = _ConfirmAwareDuplexSession
+    return _ConfirmAwareDuplexSession
+
+
 class _ComputerVoiceController:
     """Full-duplex desktop voice controller wired to DesktopBridge audio + LocalDuplexSession."""
 
@@ -2932,6 +3267,42 @@ class _ComputerVoiceController:
             voice_state="off",
             caption="",
         )
+
+    def speak_cue(self, text: str) -> None:
+        """Best-effort non-blocking TTS cue when voice is active."""
+        cleaned = scrub_text(str(text or "").strip())
+        if not cleaned or self._stop_event.is_set():
+            return
+        with self._lock:
+            if not self.active:
+                return
+            loop = self._loop
+            duplex = self._duplex
+        if loop is None or duplex is None or loop.is_closed():
+            return
+        speak_fn = getattr(duplex, "speak", None)
+        if not callable(speak_fn):
+            return
+
+        async def _do_speak() -> None:
+            try:
+                self._set_state("speaking", caption=cleaned)
+                await speak_fn(cleaned)
+            except Exception as exc:
+                logger.debug("speak_cue TTS playback failed: %s", scrub_text(str(exc)))
+            finally:
+                if not self._stop_event.is_set():
+                    with self._lock:
+                        still_active = self.active
+                        cur_vm = self.voice_mode
+                    if still_active:
+                        next_st = "listening" if cur_vm == "hands-free" else "ready"
+                        self._set_state(next_st, caption="")
+
+        try:
+            asyncio.run_coroutine_threadsafe(_do_speak(), loop)
+        except Exception as exc:
+            logger.debug("speak_cue scheduling failed: %s", scrub_text(str(exc)))
 
     def start(
         self,
@@ -3055,14 +3426,31 @@ class _ComputerVoiceController:
 
         # 3. Acquire persistent bridge driver & start audio capture/playback pipeline.
         if norm_mode is not None:
-            with self._mgr._lock:
-                self._mgr._session["mode"] = norm_mode
-                self._mgr._save_config()
-            if self._mgr._session_mgr.state == "running":
-                self._mgr._session_mgr.set_mode(norm_mode)
-            else:
-                with self._mgr._session_mgr._lock:
-                    self._mgr._session_mgr.mode = norm_mode
+            mode_status, mode_body = self._mgr.set_mode({"mode": norm_mode})
+            if mode_status != 200:
+                err_msg = scrub_text(
+                    str(
+                        (mode_body.get("error") if isinstance(mode_body, Mapping) else "")
+                        or f"Failed to set computer mode '{norm_mode}'."
+                    )
+                )
+                logger.warning(
+                    "start_voice set_mode(%r) failed with status %s: %s",
+                    norm_mode,
+                    mode_status,
+                    err_msg,
+                )
+                with self._lock:
+                    self.active = False
+                    self.voice_state = "error"
+                    self.last_error = err_msg
+                self._revert_hud_voice_off()
+                return (
+                    mode_status,
+                    dict(mode_body)
+                    if isinstance(mode_body, Mapping)
+                    else {"ok": False, "error": err_msg},
+                )
         drv = self._mgr._session_mgr.ensure_bridge_driver(timeout_s=5.0)
         if drv is None:
             err_msg = "Desktop bridge is not connected for voice audio."
@@ -3179,7 +3567,12 @@ class _ComputerVoiceController:
 
         def _on_stop(reason: str) -> None:
             live_drv = self._mgr._session_mgr.active_driver or drv
-            self._mgr.cancel_task()
+            pending_confirm = self._mgr.get_pending_confirm()
+            # When a ConfirmPill is open and the user barges in over the confirmation TTS cue,
+            # halt playback without cancelling the ConfirmPill so the transcribed utterance
+            # ("Yes" vs "No" vs a new command) decides cleanly.
+            if not (reason == "barge_in" and pending_confirm is not None):
+                self._mgr.cancel_task()
             rust_gen = 0
             barge_fn = getattr(live_drv, "barge_in_audio", None)
             if callable(barge_fn):
@@ -3195,9 +3588,106 @@ class _ComputerVoiceController:
                 next_st = "listening" if self.voice_mode == "hands-free" else "ready"
                 self._set_state(next_st, caption=f"Stopped ({reason})")
 
+        async def _handle_pending_confirm_utterance(
+            raw_transcript: str,
+            duplex_obj: Optional[Any],
+        ) -> bool:
+            pending = self._mgr.get_pending_confirm()
+            if pending is None:
+                return False
+            candidate = scrub_text(_extract_confirm_utterance(raw_transcript))
+            intent = _classify_confirm_utterance(candidate)
+            if intent is None:
+                return False
+
+            if intent == "deny":
+                with self._lock:
+                    self._request_gen += 1
+                    my_gen = self._request_gen
+                    self.last_transcript = candidate
+                self._broadcast(
+                    "transcript",
+                    {"text": candidate, "speaker": "user", "final": True},
+                )
+                if duplex_obj is not None:
+                    try:
+                        duplex_obj.complete_request()
+                    except Exception as exc:
+                        logger.debug(
+                            "duplex.complete_request failed on voice deny: %s",
+                            scrub_text(str(exc)),
+                        )
+                self._mgr.cancel_pending_confirm(reason="voice_denied")
+                cancel_msg = "Cancelled."
+                self._broadcast(
+                    "done",
+                    {
+                        "task_id": pending.get("task_id"),
+                        "cancelled": True,
+                        "summary": cancel_msg,
+                    },
+                )
+                if duplex_obj is not None and not self._stop_event.is_set():
+                    self._set_state("speaking", caption=cancel_msg)
+                    try:
+                        await duplex_obj.speak(cancel_msg)
+                    except Exception as exc:
+                        logger.debug(
+                            "TTS speak failed for cancel confirmation: %s",
+                            scrub_text(str(exc)),
+                        )
+                    try:
+                        duplex_obj.complete_request()
+                    except Exception as exc:
+                        logger.debug(
+                            "duplex.complete_request failed after cancel TTS: %s",
+                            scrub_text(str(exc)),
+                        )
+                with self._lock:
+                    still_cur = self._request_gen == my_gen
+                if still_cur and not self._stop_event.is_set():
+                    next_st = "listening" if self.voice_mode == "hands-free" else "ready"
+                    self._set_state(next_st, caption="")
+                return True
+
+            # Affirmative ("yes", "allow", "ok", ...): keep ConfirmPill alive and instruct physical click.
+            with self._lock:
+                self.last_transcript = candidate
+            self._broadcast(
+                "transcript",
+                {"text": candidate, "speaker": "user", "final": True},
+            )
+            hint = "Please click Allow on the confirmation pill to proceed."
+            self._broadcast(
+                "confirm",
+                {
+                    "task_id": pending.get("task_id"),
+                    "request_id": pending.get("request_id"),
+                    "summary": hint,
+                    "app_name": pending.get("app_name") or "",
+                    "status": "pending",
+                    "voice_hint": True,
+                },
+            )
+            if duplex_obj is not None and not self._stop_event.is_set():
+                self._set_state("speaking", caption=hint)
+                try:
+                    await duplex_obj.speak(hint)
+                except Exception as exc:
+                    logger.debug(
+                        "TTS speak failed for confirm hint: %s",
+                        scrub_text(str(exc)),
+                    )
+            if not self._stop_event.is_set():
+                next_st = "listening" if self.voice_mode == "hands-free" else "ready"
+                self._set_state(next_st, caption="")
+            return True
+
         async def _on_request(transcript: str) -> None:
             cleaned = scrub_text(str(transcript or "").strip())
             if not cleaned:
+                return
+            if await _handle_pending_confirm_utterance(cleaned, self._duplex):
                 return
             with self._lock:
                 self._request_gen += 1
@@ -3217,7 +3707,17 @@ class _ComputerVoiceController:
             def _forward_event(ev_type: str, ev_data: Dict[str, Any]) -> None:
                 if not _is_current():
                     return
-                if ev_type in ("step", "annotation", "action", "error", "done"):
+                if ev_type in (
+                    "task_start",
+                    "task_done",
+                    "step",
+                    "annotation",
+                    "action",
+                    "confirm",
+                    "info",
+                    "error",
+                    "done",
+                ):
                     self._broadcast(ev_type, ev_data)
                 if ev_type == "step":
                     cap = str(ev_data.get("label") or ev_data.get("thought") or "")
@@ -3230,6 +3730,10 @@ class _ComputerVoiceController:
 
             with self._mgr._lock:
                 live_mode = self._mgr._session.get("mode") or self._mgr._session_mgr.mode
+            self._broadcast(
+                "task_start",
+                {"goal": cleaned, "mode": live_mode},
+            )
             try:
                 try:
                     task_res = await asyncio.to_thread(
@@ -3286,13 +3790,15 @@ class _ComputerVoiceController:
                     duplex_cfg = DuplexConfig(async_dispatch=True)
                 except TypeError:
                     duplex_cfg = DuplexConfig()
-                duplex = LocalDuplexSession(
+                duplex_cls = _get_confirm_aware_duplex_cls(LocalDuplexSession)
+                duplex = duplex_cls(
                     duplex_cfg,
                     stt_fn=stt_fn,
                     tts_fn=tts_fn,
                     play_fn=_play_fn,
                     on_request=_on_request,
                     on_stop=_on_stop,
+                    confirm_handler=_handle_pending_confirm_utterance,
                 )
                 with self._lock:
                     self._loop = loop
@@ -3581,8 +4087,10 @@ class ComputerManager:
         self._settings_fn = settings_fn
         self._lock = threading.RLock()
         self._task_lock = threading.RLock()
+        self._voice_toggle_lock = threading.Lock()
         self._active_task_id: Optional[str] = None
         self._active_task_cancel: Optional[threading.Event] = None
+        self._pending_confirm: Optional[Dict[str, Any]] = None
         self._config_path = self.data_dir / "computer_config.json"
         self._retention = "7d"
         self._session = _default_session_state()
@@ -3591,6 +4099,7 @@ class ComputerManager:
         self._session_mgr.add_pre_stop_hook(self._on_session_pre_stop)
         self._session_mgr.add_preempt_hook(self._on_session_preempt)
         self._session_mgr.add_pause_hook(self._on_session_pause)
+        self._session_mgr.add_voice_toggle_hook(self._on_bridge_voice_toggle)
         self._initial_macos_sr_granted: Optional[bool] = None
         self._last_granted_cdhash: Optional[str] = None
         self._last_granted_cdhashes: Dict[str, str] = {}
@@ -3620,6 +4129,63 @@ class ComputerManager:
         with self._lock:
             if self._session.get("state") == "running":
                 self._session["state"] = "paused"
+
+    def _on_bridge_voice_toggle(self, params: Mapping[str, Any]) -> None:
+        """Toggle voice capture in response to a ``computer.voice_toggle`` bridge notification."""
+        desired_raw = params.get("active") if isinstance(params, Mapping) else None
+        raw_vm = str(params.get("voice_mode") or "").strip() if isinstance(params, Mapping) else ""
+
+        def _apply() -> None:
+            with self._voice_toggle_lock:
+                currently_active = self._voice.active
+                desired = desired_raw if isinstance(desired_raw, bool) else (not currently_active)
+                if desired:
+                    if currently_active:
+                        return
+                    vm = (
+                        raw_vm
+                        if raw_vm in VALID_VOICE_MODES
+                        else (
+                            self._voice.voice_mode
+                            if self._voice.voice_mode in VALID_VOICE_MODES
+                            else "hands-free"
+                        )
+                    )
+                    with self._lock:
+                        live_mode = self._session.get("mode") or self._session_mgr.mode
+                    try:
+                        self._voice.start(voice_mode=vm, mode=live_mode)
+                    except Exception as exc:
+                        self._log(f"bridge voice_toggle start failed: {scrub_text(str(exc))}")
+                else:
+                    if not currently_active:
+                        return
+                    try:
+                        self._voice.stop()
+                    except Exception as exc:
+                        self._log(f"bridge voice_toggle stop failed: {scrub_text(str(exc))}")
+
+        t = threading.Thread(target=_apply, name="computer-voice-toggle", daemon=True)
+        t.start()
+
+    def get_pending_confirm(self) -> Optional[Dict[str, Any]]:
+        """Return a shallow copy of active ConfirmPill metadata if waiting on user confirmation."""
+        with self._task_lock:
+            return dict(self._pending_confirm) if self._pending_confirm is not None else None
+
+    def cancel_pending_confirm(self, reason: str = "cancelled") -> bool:
+        """Dismiss any pending ConfirmPill and cancel its waiting task cleanly."""
+        with self._task_lock:
+            pending = self._pending_confirm
+            self._pending_confirm = None
+        self._dismiss_confirm_best_effort(reason)
+        if pending is not None:
+            cancel_ev = pending.get("cancel_event")
+            if isinstance(cancel_ev, threading.Event):
+                cancel_ev.set()
+            self.cancel_task(task_id=pending.get("task_id"))
+            return True
+        return False
 
     def is_local_only(self) -> bool:
         with self._lock:
@@ -5042,6 +5608,13 @@ class ComputerManager:
             self._session = updated
             self._save_config()
 
+        # Cancel any open ConfirmPill and in-flight task when mode changes so an
+        # approved confirmation from a previous mode (e.g., review) can never execute
+        # after switching to guide or dry-run.
+        if mode_changed and self.get_pending_confirm() is not None:
+            self.cancel_pending_confirm(reason="mode_changed")
+            self.cancel_task()
+
         # Immediately terminate cloud-bound tasks and cloud voice sessions when
         # Local-Only Privacy Lock transitions from False -> True.
         if local_only_enabled:
@@ -5087,6 +5660,12 @@ class ComputerManager:
                 if extra_key in lifecycle_res:
                     resp[extra_key] = lifecycle_res[extra_key]
         return 200, resp
+
+    def set_mode(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Lightweight mode update (syncs idle preferred mode or active live session without starting one)."""
+        if not isinstance(payload, Mapping) or "mode" not in payload:
+            return 400, {"ok": False, "error": "mode is required."}
+        return self.update_session({"mode": payload.get("mode")})
 
     def test_provider(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         """Test connectivity for Ollama (loopback) or cloud BYOK providers."""
@@ -5947,6 +6526,7 @@ class ComputerManager:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         task_id: Optional[str] = None,
+        display_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a bounded observe -> plan -> execute loop for *goal*."""
         emit = emit_fn or (lambda _ev, _data: None)
@@ -6411,10 +6991,25 @@ class ComputerManager:
                         cap_fn = getattr(driver, "capture_frame", None)
                         if callable(cap_fn):
                             try:
-                                try:
-                                    frame = cap_fn(app_scope=effective_scope or None)
-                                except TypeError:
-                                    frame = cap_fn()
+                                if display_id:
+                                    try:
+                                        frame = cap_fn(
+                                            app_scope=effective_scope or None,
+                                            display_id=display_id,
+                                        )
+                                    except TypeError:
+                                        try:
+                                            frame = cap_fn(display_id=display_id)
+                                        except TypeError:
+                                            try:
+                                                frame = cap_fn(app_scope=effective_scope or None)
+                                            except TypeError:
+                                                frame = cap_fn()
+                                else:
+                                    try:
+                                        frame = cap_fn(app_scope=effective_scope or None)
+                                    except TypeError:
+                                        frame = cap_fn()
                             except Exception as exc:
                                 scrubbed_err = scrub_text(str(exc))
                                 self._log(f"capture_frame failed: {scrubbed_err}")
@@ -6450,7 +7045,9 @@ class ComputerManager:
                                 }
                         a11y_fn = getattr(driver, "snapshot_a11y", None)
                         if callable(a11y_fn):
-                            cap_display_id = getattr(frame, "display_id", None) if frame is not None else None
+                            cap_display_id = (
+                                getattr(frame, "display_id", None) if frame is not None else None
+                            ) or display_id
                             try:
                                 if cap_display_id:
                                     try:
@@ -6894,6 +7491,9 @@ class ComputerManager:
                 if effective_mode == "guide":
                     pt = getattr(action, "point", None)
                     end_pt = getattr(action, "end_point", None)
+                    ann_display_id = (
+                        getattr(frame, "display_id", None) if frame is not None else None
+                    ) or display_id
                     rendered = False
                     if overlay is not None:
                         try:
@@ -6909,10 +7509,22 @@ class ComputerManager:
                             )
                             show_anns = getattr(overlay, "show_annotations", None)
                             if callable(show_anns):
-                                show_anns([ann])
+                                if ann_display_id:
+                                    try:
+                                        show_anns([ann], display_id=ann_display_id)
+                                    except TypeError:
+                                        show_anns([ann])
+                                else:
+                                    show_anns([ann])
                                 rendered = True
                             elif callable(getattr(overlay, "show_annotation", None)):
-                                overlay.show_annotation(ann)
+                                if ann_display_id:
+                                    try:
+                                        overlay.show_annotation(ann, display_id=ann_display_id)
+                                    except TypeError:
+                                        overlay.show_annotation(ann)
+                                else:
+                                    overlay.show_annotation(ann)
                                 rendered = True
                         except Exception as exc:
                             self._log(f"guide overlay failed: {scrub_text(str(exc))}")
@@ -6920,10 +7532,22 @@ class ComputerManager:
                         hl_fn = getattr(tools, "guide_highlight", None)
                         if callable(hl_fn):
                             try:
-                                hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
+                                if ann_display_id:
+                                    try:
+                                        hl_fn(
+                                            x=pt.x,
+                                            y=pt.y,
+                                            label=label,
+                                            kind="pulse",
+                                            display_id=ann_display_id,
+                                        )
+                                    except TypeError:
+                                        hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
+                                else:
+                                    hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
                                 rendered = True
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.debug("guide_highlight failed: %s", scrub_text(str(exc)))
                     point_dict = (
                         {"x": float(pt.x), "y": float(pt.y)} if pt is not None else None
                     )
@@ -6937,6 +7561,7 @@ class ComputerManager:
                                     "label": label,
                                     "thought": thought,
                                     "point": point_dict,
+                                    "display_id": ann_display_id,
                                     "rendered": rendered,
                                 },
                             )
@@ -6951,12 +7576,18 @@ class ComputerManager:
                             "detail": thought or label,
                             "thought": thought,
                             "point": point_dict,
+                            "display_id": ann_display_id,
                             "rendered": rendered,
                             "status": "ok",
                         },
                     )
                     history.append(f"Step {step}: highlighted {label}")
-                    final_summary = label or thought or "Guidance displayed on screen."
+                    raw_guide_summary = (label or thought or "Guidance displayed on screen.").strip()
+                    clean_guide_summary = raw_guide_summary.rstrip(".")
+                    final_summary = (
+                        f"Guide mode (highlight only): {clean_guide_summary}. "
+                        "Switch to Drive mode for hands-free control."
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,
@@ -7023,14 +7654,34 @@ class ComputerManager:
                     engine_obj = tools.engine
                     engine_journal = getattr(engine_obj, "journal", None)
                     seq_before = getattr(journal, "_seq", None) if journal is not None else None
+                    engine_overlay = getattr(engine_obj, "overlay", None)
+                    step_engine = engine_obj
+                    if engine_overlay is not None and callable(
+                        getattr(engine_overlay, "request_confirmation", None)
+                    ):
+                        tracking_overlay = _ConfirmTrackingOverlay(
+                            engine_overlay,
+                            mgr=self,
+                            task_id=task_id,
+                            step=step,
+                            label=label,
+                            verb=verb,
+                            cancel_ev=cancel_ev,
+                            journal=journal,
+                            emit=emit,
+                            mode_source=engine_obj,
+                        )
+                        step_engine = _build_step_engine_with_overlay(engine_obj, tracking_overlay)
                     try:
-                        res = engine_obj.execute_action(
+                        res = step_engine.execute_action(
                             action,
                             frame=frame,
                             a11y_tree=a11y_tree,
                             tier="T0" if used_tier0 else "T3",
                             label=label,
                         )
+                        if step_engine is not engine_obj:
+                            engine_obj._last_screen_changed = step_engine._last_screen_changed
                         exec_success = bool(getattr(res, "success", False))
                         exec_summary = scrub_text(str(getattr(res, "message", "") or label))
                         blocked_reason = str(getattr(res, "blocked_reason", "") or "")
@@ -7096,7 +7747,17 @@ class ComputerManager:
                         "route_tier": route_tier,
                     },
                 )
-                history.append(f"Step {step}: {verb} -> {exec_status} ({exec_summary})")
+                act_pt = getattr(action, "point", None)
+                coord_part = (
+                    f" @({int(round(float(act_pt.x)))},{int(round(float(act_pt.y)))})"
+                    if (
+                        act_pt is not None
+                        and getattr(act_pt, "x", None) is not None
+                        and getattr(act_pt, "y", None) is not None
+                    )
+                    else ""
+                )
+                history.append(f"Step {step}: {verb}{coord_part} -> {exec_status} ({exec_summary})")
                 low_blocked = blocked_reason.lower()
                 no_overlay = getattr(tools, "overlay", None) is None and self._session_mgr.active_overlay is None
                 if any(
@@ -7142,6 +7803,13 @@ class ComputerManager:
                 # If used_tier0 ran on step 1 and failed (e.g. app not installed or OS
                 # launch failed), do NOT exit done — fall through cleanly to the VLM
                 # planner on step 2 with the failed launch recorded in history.
+
+                # Interruptible post-action settle delay so OS UI/app transitions finish
+                # before the next step captures a fresh screenshot.
+                if step < steps_cap and exec_success and _should_apply_settle_delay(driver):
+                    settle_s = _settle_delay_for_verb(verb)
+                    if settle_s > 0.0:
+                        cancel_ev.wait(timeout=settle_s)
 
             final_summary = f"Completed {steps_cap} step(s)."
             _record_journal_event(
@@ -7232,6 +7900,8 @@ class ComputerManager:
         max_steps = max(1, min(max_steps, MAX_TASK_STEPS))
 
         req_model = str(payload.get("model") or "").strip() or None
+        raw_did = payload.get("display_id")
+        req_display_id = str(raw_did).strip() if isinstance(raw_did, str) and raw_did.strip() else None
         raw_req_tid = str(payload.get("task_id") or "").strip()
         req_task_id = raw_req_tid if raw_req_tid and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_req_tid) else f"task-{uuid.uuid4().hex[:10]}"
 
@@ -7259,6 +7929,7 @@ class ComputerManager:
                 emit_fn=_emit_sse,
                 model=req_model,
                 task_id=req_task_id,
+                display_id=req_display_id,
             )
         except (BrokenPipeError, ConnectionResetError, OSError):
             self.cancel_task(task_id=req_task_id)
@@ -7463,6 +8134,10 @@ def dispatch(
             return True
         if clean_route == "/computer/session":
             status, body = mgr.update_session(payload)
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/mode":
+            status, body = mgr.set_mode(payload)
             handler._json(body, status)
             return True
         if clean_route == "/computer/provider/test":

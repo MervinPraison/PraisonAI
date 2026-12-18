@@ -82,7 +82,10 @@ pub struct TapRawEvent {
 pub struct PreemptionStateMachine {
     own_hud_window_numbers: HashSet<i64>,
     last_escape_ms: Option<u64>,
-    mouse_anchor: Option<(f64, f64, u64)>,
+    last_cursor_pos: Option<(f64, f64, u64)>,
+    physical_window_start_ms: Option<u64>,
+    physical_net_dx: f64,
+    physical_net_dy: f64,
     needs_reenable: bool,
 }
 
@@ -114,10 +117,19 @@ impl PreemptionStateMachine {
         self.needs_reenable = false;
     }
 
-    /// Reset transient Double-Esc and mouse anchor state (e.g., when a new drive run starts).
+    /// Reset transient Double-Esc and mouse tracking state (e.g., when a new drive run starts).
     pub fn reset_run_state(&mut self) {
         self.last_escape_ms = None;
-        self.mouse_anchor = None;
+        self.last_cursor_pos = None;
+        self.physical_window_start_ms = None;
+        self.physical_net_dx = 0.0;
+        self.physical_net_dy = 0.0;
+    }
+
+    fn reset_physical_mouse_window(&mut self, start_ms: Option<u64>) {
+        self.physical_window_start_ms = start_ms;
+        self.physical_net_dx = 0.0;
+        self.physical_net_dy = 0.0;
     }
 
     /// Classify one passive tap event into an optional [`PreemptionEvent`].
@@ -127,8 +139,18 @@ impl PreemptionStateMachine {
             return Some(PreemptionEvent::TapReenabledAfterTimeout);
         }
 
-        // Ignore our own tagged synthetic HID events (`PRAISONAI_EVENT_TAG_PREFIX | pid`).
+        // Ignore our own tagged synthetic HID events (`PRAISONAI_EVENT_TAG_PREFIX | pid`),
+        // updating `last_cursor_pos` ONLY (never resetting the physical drag accumulator)
+        // so small physical jitter after a synthetic jump never triggers false takeover
+        // while genuine physical motion interleaved with an 8ms synthetic glide still fires.
         if is_praisonai_event_tag(event.user_data) {
+            if let TapRawEventKind::MouseMoved { x, y } | TapRawEventKind::MouseDown { x, y } =
+                event.kind
+            {
+                if x.is_finite() && y.is_finite() {
+                    self.last_cursor_pos = Some((x, y, event.timestamp_ms));
+                }
+            }
             return None;
         }
 
@@ -163,54 +185,67 @@ impl PreemptionStateMachine {
                 if !x.is_finite() || !y.is_finite() {
                     return None;
                 }
-                // Field-92 own-window exemption (main, HUD, ConfirmPill): refresh anchor
-                // before returning so exiting our own window never computes snap-distance
-                // against a stale pre-HUD anchor.
+                // Field-92 own-window exemption (main, HUD, ConfirmPill): refresh cursor
+                // position and clear physical drag accumulation before returning so exiting
+                // our own window never computes snap-distance against a stale pre-HUD anchor.
                 if event.handling_window_number > 0
                     && self
                         .own_hud_window_numbers
                         .contains(&event.handling_window_number)
                 {
-                    self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                    self.last_cursor_pos = Some((x, y, event.timestamp_ms));
+                    self.reset_physical_mouse_window(None);
                     return None;
                 }
 
                 // Non-exempt physical mouse click triggers takeover immediately.
                 let dist = self
-                    .mouse_anchor
-                    .map(|(ax, ay, _)| ((x - ax).powi(2) + (y - ay).powi(2)).sqrt())
+                    .last_cursor_pos
+                    .map(|(lx, ly, _)| (x - lx).hypot(y - ly))
                     .unwrap_or(0.0);
-                self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                self.last_cursor_pos = Some((x, y, event.timestamp_ms));
+                self.reset_physical_mouse_window(Some(event.timestamp_ms));
                 Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt: dist })
             }
             TapRawEventKind::MouseMoved { x, y } => {
                 if !x.is_finite() || !y.is_finite() {
                     return None;
                 }
-                // Field-92 own-window exemption (main, HUD, ConfirmPill): refresh anchor
-                // before returning so exiting our own window never computes snap-distance
-                // against a stale pre-HUD anchor.
+                // Field-92 own-window exemption (main, HUD, ConfirmPill): refresh cursor
+                // position and clear physical drag accumulation before returning so exiting
+                // our own window never computes snap-distance against a stale pre-HUD anchor.
                 if event.handling_window_number > 0
                     && self
                         .own_hud_window_numbers
                         .contains(&event.handling_window_number)
                 {
-                    self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                    self.last_cursor_pos = Some((x, y, event.timestamp_ms));
+                    self.reset_physical_mouse_window(None);
                     return None;
                 }
 
-                if let Some((ax, ay, anchor_ms)) = self.mouse_anchor {
-                    if event.timestamp_ms.saturating_sub(anchor_ms) > PHYSICAL_MOUSE_WINDOW_MS {
-                        self.mouse_anchor = Some((x, y, event.timestamp_ms));
-                        return None;
+                let window_expired = match self.physical_window_start_ms {
+                    Some(start_ms) => {
+                        event.timestamp_ms.saturating_sub(start_ms) > PHYSICAL_MOUSE_WINDOW_MS
                     }
-                    let dist = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
-                    if dist >= PHYSICAL_MOUSE_TAKEOVER_DISTANCE_PT {
-                        self.mouse_anchor = Some((x, y, event.timestamp_ms));
-                        return Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt: dist });
+                    None => true,
+                };
+                if window_expired {
+                    self.reset_physical_mouse_window(Some(event.timestamp_ms));
+                }
+
+                if let Some((lx, ly, last_ms)) = self.last_cursor_pos {
+                    if event.timestamp_ms.saturating_sub(last_ms) <= PHYSICAL_MOUSE_WINDOW_MS {
+                        self.physical_net_dx += x - lx;
+                        self.physical_net_dy += y - ly;
                     }
-                } else {
-                    self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                }
+                self.last_cursor_pos = Some((x, y, event.timestamp_ms));
+
+                let dist = self.physical_net_dx.hypot(self.physical_net_dy);
+                if dist >= PHYSICAL_MOUSE_TAKEOVER_DISTANCE_PT {
+                    self.reset_physical_mouse_window(Some(event.timestamp_ms));
+                    return Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt: dist });
                 }
                 None
             }
@@ -881,7 +916,8 @@ mod tests {
             None
         );
 
-        // Synthetic AI mouse move 500pt away is ignored because of PRAI tag.
+        // Synthetic AI mouse move 500pt away is ignored because of PRAI tag,
+        // and refreshes mouse_anchor to (600, 100) so nearby physical jitter does not snap-trigger.
         assert_eq!(
             sm.classify(&TapRawEvent {
                 kind: TapRawEventKind::MouseMoved { x: 600.0, y: 100.0 },
@@ -893,10 +929,10 @@ mod tests {
             None
         );
 
-        // Small jitter (89.9 pt within 600ms) does not trigger takeover.
+        // Small jitter (89.9 pt from the synthetic cursor landing within 600ms) does not trigger takeover.
         assert_eq!(
             sm.classify(&TapRawEvent {
-                kind: TapRawEventKind::MouseMoved { x: 189.9, y: 100.0 },
+                kind: TapRawEventKind::MouseMoved { x: 689.9, y: 100.0 },
                 timestamp_ms: 40,
                 user_data: 0,
                 modifier_flags: 0,
@@ -905,9 +941,9 @@ mod tests {
             None
         );
 
-        // Fast physical drag >= 90 pt within 600ms triggers takeover.
+        // Fast physical drag >= 90 pt from (600, 100) within 600ms triggers takeover.
         let ev = sm.classify(&TapRawEvent {
-            kind: TapRawEventKind::MouseMoved { x: 190.0, y: 100.0 },
+            kind: TapRawEventKind::MouseMoved { x: 690.0, y: 100.0 },
             timestamp_ms: 50,
             user_data: 0,
             modifier_flags: 0,
@@ -1227,6 +1263,150 @@ mod tests {
                 assert!((distance_pt - 1090.0).abs() < 1e-6, "got {distance_pt}");
             }
             other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn synthetic_cursor_move_refreshes_mouse_anchor_preventing_false_takeover() {
+        let mut sm = PreemptionStateMachine::new();
+
+        // 1. Physical mouse starts at (100, 100).
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 100.0, y: 100.0 },
+                timestamp_ms: 100,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
+
+        // 2. PraisonAI synthetically moves cursor 1500+ pt away to (1600, 500).
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 1600.0, y: 500.0 },
+                timestamp_ms: 200,
+                user_data: event_tag_for_pid(9001),
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
+
+        // 3. 3px physical jitter near the new synthetic cursor position within 200ms
+        // MUST return None (no false PhysicalMouseTakeover).
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 1603.0, y: 500.0 },
+                timestamp_ms: 300,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
+
+        // 4. Genuine physical user drag >= 90pt from (1600, 500)/(1603, 500) to (1750, 500)
+        // MUST still trigger PhysicalMouseTakeover.
+        let takeover = sm.classify(&TapRawEvent {
+            kind: TapRawEventKind::MouseMoved { x: 1750.0, y: 500.0 },
+            timestamp_ms: 350,
+            user_data: 0,
+            modifier_flags: 0,
+            handling_window_number: 12,
+        });
+        assert!(matches!(
+            takeover,
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) if distance_pt >= 90.0
+        ));
+
+        // 5. Synthetic tagged MouseDown also refreshes anchor cleanly.
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseDown { x: 200.0, y: 200.0 },
+                timestamp_ms: 400,
+                user_data: event_tag_for_pid(9001),
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 202.0, y: 201.0 },
+                timestamp_ms: 450,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn physical_mouse_drag_interleaved_with_synthetic_glide_triggers_takeover() {
+        let mut sm = PreemptionStateMachine::new();
+        let tag = event_tag_for_pid(9001);
+
+        // Interleave 8ms synthetic glide ticks moving right with physical user pulls moving left.
+        // Synthetic ticks must NOT reset the physical displacement accumulator.
+        let mut fired: Option<PreemptionEvent> = None;
+        let mut synth_x = 200.0;
+        let mut ts = 1000_u64;
+        for _ in 0..4 {
+            assert_eq!(
+                sm.classify(&TapRawEvent {
+                    kind: TapRawEventKind::MouseMoved { x: synth_x, y: 200.0 },
+                    timestamp_ms: ts,
+                    user_data: tag,
+                    modifier_flags: 0,
+                    handling_window_number: 12,
+                }),
+                None
+            );
+            ts += 4;
+            // User yanks physical mouse 32pt left from wherever the synthetic tick just placed it.
+            let res = sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved {
+                    x: synth_x - 32.0,
+                    y: 200.0,
+                },
+                timestamp_ms: ts,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            });
+            if res.is_some() {
+                fired = res;
+                break;
+            }
+            ts += 4;
+            synth_x += 40.0;
+        }
+
+        assert!(
+            matches!(
+                fired,
+                Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) if distance_pt >= 90.0
+            ),
+            "expected PhysicalMouseTakeover during interleaved synthetic glide, got {fired:?}"
+        );
+
+        // Back-and-forth 2px sensor jitter must not accumulate to takeover.
+        sm.reset_run_state();
+        for i in 0..40_u64 {
+            let x = if i % 2 == 0 { 500.0 } else { 502.0 };
+            assert_eq!(
+                sm.classify(&TapRawEvent {
+                    kind: TapRawEventKind::MouseMoved { x, y: 300.0 },
+                    timestamp_ms: 2000 + i * 10,
+                    user_data: 0,
+                    modifier_flags: 0,
+                    handling_window_number: 12,
+                }),
+                None
+            );
         }
     }
 }
