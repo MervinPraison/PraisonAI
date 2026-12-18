@@ -2222,6 +2222,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         """Halt the team when a failed task has ``on_error='stop'`` (the default)."""
         if getattr(task, "status", None) != "failed":
             return
+        # In hierarchical mode, the Manager agent owns flow control and may
+        # re-delegate after a worker task exhausts its retry budget.
+        if self.process == "hierarchical":
+            return
         if (
             getattr(task, "on_error", "stop") == "stop"
             and not getattr(task, "skip_on_failure", False)
