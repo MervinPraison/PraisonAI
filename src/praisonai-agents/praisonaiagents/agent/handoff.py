@@ -203,8 +203,8 @@ _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.
 )
 
 # Targets (by id) already running a sync handoff in this context.
-_handoff_targets_var: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
-    "handoff_targets", default=frozenset()
+_handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = contextvars.ContextVar(
+    "handoff_targets", default={}
 )
 
 def _get_handoff_chain() -> List[str]:
@@ -479,6 +479,21 @@ class Handoff:
             if self.config.max_concurrent > 0 else None
         )
 
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        for name in ("_sync_semaphore", "_semaphore", "_semaphore_loop"):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._semaphore = None
+        self._semaphore_loop = None
+        self._sync_semaphore = (
+            threading.Semaphore(self.config.max_concurrent)
+            if self.config.max_concurrent > 0 else None
+        )
+
     def _get_semaphore(self) -> Optional[asyncio.Semaphore]:
         """Return this handoff's async semaphore, bound to the current loop.
 
@@ -701,16 +716,6 @@ class Handoff:
         """Apply a shared deadline to admission, history locking and execution."""
         from .async_safety import _LockAcquireTimeout
 
-        # A copied handoff context can name a target locked by another worker.
-        # Only the sync caller already holding the history lock may reenter.
-        targets = _handoff_targets_var.get()
-        if (
-            id(self.agent) in targets
-            and _get_handoff_seed_lock(self.agent)._is_owned_by_current_thread()
-        ):
-            with self._seed_target_history(prior_messages):
-                return call()
-
         timeout = self.config.timeout_seconds
         if timeout != timeout:  # NaN must not silently disable the deadline.
             raise PraisonAIConfigError("Handoff timeout_seconds cannot be NaN")
@@ -733,13 +738,28 @@ class Handoff:
                 agent_id=source_name,
             )
 
+        # A copied context can name a target locked by another worker.
+        # Reentry is only safe on the thread that owns the target history.
+        targets = _handoff_targets_var.get()
+        target = id(self.agent)
+        if target in targets and _get_handoff_seed_lock(self.agent)._is_owned_by_current_thread():
+            outer_deadline = targets[target]
+            if deadline is not None and (outer_deadline is None or deadline < outer_deadline):
+                raise PraisonAIConfigError(
+                    "A reentrant sync handoff cannot set an earlier deadline than its outer handoff"
+                )
+            if outer_deadline is not None and time.monotonic() >= outer_deadline:
+                raise timeout_error()
+            with self._seed_target_history(prior_messages):
+                return call()
+
         semaphore = self._sync_semaphore
         # Reject expired waits before allocating a worker thread.
         if semaphore is not None and not semaphore.acquire(timeout=remaining()):
             raise timeout_error()
 
         def _limited():
-            token = _handoff_targets_var.set(targets | {id(self.agent)})
+            token = _handoff_targets_var.set({**targets, target: deadline})
             try:
                 lock_timeout = remaining()
                 if lock_timeout == 0.0:

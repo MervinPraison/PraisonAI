@@ -1,5 +1,6 @@
 """Sync handoffs honour HandoffConfig.timeout_seconds / max_concurrent (#6713)."""
 
+from copy import deepcopy
 import threading
 import time
 
@@ -221,3 +222,36 @@ def test_worker_on_another_thread_does_not_enter_target_after_nested_timeout():
     assert inner_returned.wait(1)
     assert not nested_ran.is_set()
     assert result.response == "middle finished"
+
+
+def test_clone_has_independent_handoff_admission():
+    source, target = _agents()
+    source.handoffs = [Handoff(target, config=HandoffConfig(max_concurrent=1))]
+    handoff = source.handoffs[0]
+    clone = deepcopy(source).handoffs[0]
+    assert clone.agent is not target
+    assert handoff._sync_semaphore.acquire(blocking=False)
+    try:
+        clone.agent.chat = lambda prompt, **kwargs: "cloned reply"
+        assert clone.execute_programmatic(source, "hello").response == "cloned reply"
+    finally:
+        handoff._sync_semaphore.release()
+
+
+def test_reentrant_sync_handoff_rejects_an_unenforceable_shorter_deadline():
+    source, target = _agents()
+    outer = Handoff(target, config=HandoffConfig(timeout_seconds=1))
+    inner = Handoff(target, config=HandoffConfig(timeout_seconds=0.05))
+    nested = []
+
+    def chat(prompt, **kwargs):
+        if prompt == "nested":
+            pytest.fail("the nested call must fail before dispatch")
+        nested.append(inner.execute_programmatic(source, "nested"))
+        return "outer finished"
+
+    target.chat = chat
+    assert outer.execute_programmatic(source, "start").response == "outer finished"
+    assert len(nested) == 1
+    assert not nested[0].success
+    assert "cannot set an earlier deadline" in nested[0].error
