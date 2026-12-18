@@ -102,10 +102,24 @@ def save(
 def list_checkpoints(
     limit: int = typer.Option(20, "--limit", "-n", help="Maximum checkpoints to show"),
     workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
+    json_output: bool = typer.Option(False, "--json", help="Print checkpoint metadata as JSON"),
 ):
     """List checkpoints for the workspace (newest first)."""
     handler = _handler(workspace)
-    asyncio.run(handler.list_checkpoints(limit=limit))
+    if not json_output:
+        asyncio.run(handler.list_checkpoints(limit=limit))
+        return
+
+    import json
+
+    if limit < 0:
+        raise typer.BadParameter("Limit must be non-negative.", param_hint="--limit")
+    try:
+        checkpoints = asyncio.run(handler.list_checkpoints(limit=limit, display=False))
+    except (RuntimeError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(checkpoints))
 
 
 @app.command("restore")

@@ -476,6 +476,34 @@ class OllamaAdapter(DefaultAdapter):
     
     
     def format_tool_result_message(self, function_name: str, tool_result: Any, tool_call_id: Optional[str] = None) -> Dict[str, Any]:
+        # Preserve multimodal image/file content parts so Ollama VLMs receive
+        # tool-returned screenshots even if this adapter is invoked directly.
+        try:
+            from ...agent.tool_execution import build_tool_result_message_pair
+            pair = build_tool_result_message_pair(
+                tool_result, tool_call_id or "", function_name=function_name
+            )
+            if pair is not None:
+                _tool_msg, followup_msg = pair
+                mm_parts = followup_msg.get("content")
+                if isinstance(mm_parts, list) and mm_parts:
+                    return {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    f"Tool execution complete.\n"
+                                    f"Function: {function_name}\n"
+                                    f"Use the attached visual result to answer the user."
+                                ),
+                            },
+                            *mm_parts,
+                        ],
+                    }
+        except Exception as exc:
+            _logger.debug("Ollama multimodal tool result formatting skipped: %s", exc)
+
         # Ollama uses natural language format for tool results.
         # Error results get a distinct, apology-oriented instruction so the model
         # explains the failure rather than echoing the raw error.

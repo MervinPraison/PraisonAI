@@ -18,7 +18,7 @@ import logging
 import threading
 import weakref
 import concurrent.futures
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -141,9 +141,10 @@ class PraisonAIDB:
         # permanent: after a short cool-down a later callback re-attempts
         # construction, so persistence transparently recovers once a transient
         # DB/network outage clears, while a down backend is not hammered on
-        # every call in between.
-        self._init_failed: Optional[Exception] = None
-        self._init_failed_at: float = 0.0
+        # every call in between. Failures are tracked PER STORE (kind ->
+        # (exception, monotonic time)) so an outage of one backend (e.g. the
+        # knowledge store) does not block hooks that only use a healthy one.
+        self._store_init_failures: Dict[str, Tuple[Exception, float]] = {}
         # Seconds to suppress retries after an init failure before re-attempting.
         self._init_retry_cooldown: float = float(init_retry_cooldown)
         # Per-instance fire-and-forget write tracking so a tenant's close()
@@ -184,59 +185,69 @@ class PraisonAIDB:
         self._initialized = True
         self._init_lock = threading.Lock()
         self._ainit_lock = None
-        self._init_failed = None
-        self._init_failed_at = 0.0
+        self._store_init_failures = {}
         self._init_retry_cooldown = 30.0
         self._bg_writes = weakref.WeakSet()
         self._bg_writes_lock = threading.Lock()
         return self
 
-    def _build_stores(self):
-        """Construct the backing stores (blocking I/O). Caller handles locking."""
-        # Import persistence layer
-        from ..persistence.factory import (
-            create_conversation_store,
-            create_state_store,
-            create_knowledge_store,
+    # kind -> (url attr, backend-override attr, options attr, store attr, factory)
+    _STORE_SPECS = {
+        "conversation": (
+            "_database_url", "_database_backend", "_conversation_options",
+            "_conversation_store", "create_conversation_store",
+        ),
+        "state": (
+            "_state_url", "_state_backend", "_state_options",
+            "_state_store", "create_state_store",
+        ),
+        "knowledge": (
+            "_knowledge_url", "_knowledge_backend", "_knowledge_options",
+            "_knowledge_store", "create_knowledge_store",
+        ),
+    }
+    _STORE_KINDS = ("conversation", "state", "knowledge")
+
+    def _store_configured(self, kind: str) -> bool:
+        url_attr, backend_attr, _, _, _ = self._STORE_SPECS[kind]
+        return bool(getattr(self, url_attr, None) or getattr(self, backend_attr, None))
+
+    def _store_ready(self, kind: str) -> bool:
+        """True when ``kind`` is either not configured or already built."""
+        store_attr = self._STORE_SPECS[kind][3]
+        return getattr(self, store_attr, None) is not None or not self._store_configured(kind)
+
+    def _build_store(self, kind: str) -> None:
+        """Construct ONE backing store if configured and not yet built.
+
+        An explicit *_backend override always wins over URL-scheme detection so
+        callers can reach a registered backend whose scheme isn't
+        auto-inferable. A backend is also built when only the override is given
+        (no URL): URL-less stores (e.g. ``memory``, ``dynamodb``, ``firestore``)
+        read their config from ``**options``, so gating solely on the URL would
+        make the override unreachable. Caller handles locking.
+        """
+        if self._store_ready(kind):
+            return
+        from ..persistence import factory
+
+        url_attr, backend_attr, options_attr, store_attr, factory_name = self._STORE_SPECS[kind]
+        url = getattr(self, url_attr, None)
+        backend = getattr(self, backend_attr, None) or self._detect_backend(url, kind=kind)
+        setattr(
+            self,
+            store_attr,
+            getattr(factory, factory_name)(
+                backend,
+                url=self._normalize_store_url(url, backend),
+                **getattr(self, options_attr),
+            ),
         )
 
-        # Initialize conversation store. An explicit *_backend override always
-        # wins over URL-scheme detection so callers can reach a registered
-        # backend whose scheme isn't auto-inferable. A backend is also built when
-        # only the override is given (no URL): URL-less stores (e.g. ``memory``,
-        # ``dynamodb``, ``firestore``) read their config from ``**options``, so
-        # gating solely on the URL would make the override unreachable.
-        if self._database_url or self._database_backend:
-            backend = self._database_backend or self._detect_backend(
-                self._database_url, kind="conversation"
-            )
-            self._conversation_store = create_conversation_store(
-                backend,
-                url=self._normalize_store_url(self._database_url, backend),
-                **self._conversation_options,
-            )
-
-        # Initialize state store
-        if self._state_url or self._state_backend:
-            backend = self._state_backend or self._detect_backend(
-                self._state_url, kind="state"
-            )
-            self._state_store = create_state_store(
-                backend,
-                url=self._normalize_store_url(self._state_url, backend),
-                **self._state_options,
-            )
-
-        # Initialize knowledge store
-        if self._knowledge_url or self._knowledge_backend:
-            backend = self._knowledge_backend or self._detect_backend(
-                self._knowledge_url, kind="knowledge"
-            )
-            self._knowledge_store = create_knowledge_store(
-                backend,
-                url=self._normalize_store_url(self._knowledge_url, backend),
-                **self._knowledge_options,
-            )
+    def _build_stores(self):
+        """Construct all configured backing stores (blocking I/O). Caller handles locking."""
+        for kind in self._STORE_KINDS:
+            self._build_store(kind)
 
     # DBAPI/driver exception class names that indicate a *transient* connection
     # or availability failure (network down, backend unreachable, pool
@@ -277,63 +288,75 @@ class PraisonAIDB:
                 return True
         return False
 
-    def _init_failure_active(self) -> Optional[Exception]:
-        """Return the cached init failure if still within the cool-down window.
+    def _init_failure_active(self, kinds: Optional[Tuple[str, ...]] = None) -> Optional[Exception]:
+        """Return a cached init failure for ``kinds`` still within the cool-down.
 
-        A failure older than ``_init_retry_cooldown`` seconds is cleared so the
-        next caller re-attempts construction — this lets persistence recover
-        automatically after a transient DB/network outage instead of staying
-        permanently disabled for the adapter's lifetime.
+        An expired failure allows another construction attempt. The caller
+        updates the cache under the initialization lock. ``kinds=None`` checks
+        every store.
         """
-        if self._init_failed is None:
-            return None
-        if (time.monotonic() - self._init_failed_at) >= self._init_retry_cooldown:
-            self._init_failed = None
-            self._init_failed_at = 0.0
-            return None
-        return self._init_failed
+        failures = self._store_init_failures
+        for kind in kinds or self._STORE_KINDS:
+            entry = failures.get(kind)
+            if entry is None:
+                continue
+            exc, failed_at = entry
+            if time.monotonic() - failed_at < self._init_retry_cooldown:
+                return exc
+        return None
 
-    def _init_stores(self):
-        """Lazily initialize stores on first use (sync path)."""
+    def _init_stores(self, *kinds: str):
+        """Lazily initialize stores on first use (sync path).
+
+        ``kinds`` names the stores the caller needs (``"conversation"``,
+        ``"state"``, ``"knowledge"``); with no arguments every configured store
+        is required. Stores are built and their failures cooled down
+        independently, so an outage of one backend only fails callers that
+        need that backend.
+        """
         if self._initialized:
             return
-        cached = self._init_failure_active()
+        wanted = kinds or self._STORE_KINDS
+        cached = self._init_failure_active(wanted)
         if cached is not None:
             raise cached
+        if all(self._store_ready(kind) for kind in wanted):
+            return
 
         with self._init_lock:
             if self._initialized:  # Double-check inside lock
                 return
-            cached = self._init_failure_active()
+            cached = self._init_failure_active(wanted)
             if cached is not None:
                 raise cached
-            try:
-                self._build_stores()
+            first_error: Optional[Exception] = None
+            for kind in wanted:
+                try:
+                    self._build_store(kind)
+                    self._store_init_failures.pop(kind, None)
+                except Exception as e:
+                    # Only *transient* backend/network errors are memoized
+                    # (per store) for a bounded cool-down window so a down
+                    # backend is not hammered on every callback, while
+                    # recovery is still possible (see _init_failure_active).
+                    # This includes driver-specific DBAPI errors such as
+                    # psycopg2.OperationalError (see _is_transient_init_error).
+                    #
+                    # Fatal misconfiguration (permission/typo/programming
+                    # errors) is NOT memoized so it surfaces immediately on the
+                    # next call. KeyboardInterrupt/SystemExit and other
+                    # BaseExceptions (e.g. CancelledError surfacing through
+                    # to_thread) bypass this handler and never poison the cache.
+                    if self._is_transient_init_error(e):
+                        self._store_init_failures[kind] = (e, time.monotonic())
+                    if first_error is None:
+                        first_error = e
+            if all(self._store_ready(kind) for kind in self._STORE_KINDS):
                 self._initialized = True
-                self._init_failed = None
-                self._init_failed_at = 0.0
-            except Exception as e:
-                # Only *transient* backend/network errors are memoized for a
-                # bounded cool-down window so a down backend is not hammered on
-                # every callback, while recovery is still possible (see
-                # _init_failure_active). This includes driver-specific DBAPI
-                # errors such as psycopg2.OperationalError, which are NOT
-                # subclasses of ConnectionError/OSError and would otherwise
-                # escape the cooldown (see _is_transient_init_error).
-                #
-                # Fatal misconfiguration (permission/typo/programming errors)
-                # is re-raised WITHOUT being memoized so it surfaces immediately
-                # on the next call rather than being suppressed for the whole
-                # cooldown window. KeyboardInterrupt/SystemExit and other
-                # BaseExceptions (e.g. CancelledError surfacing through
-                # to_thread) already bypass this handler and must NOT poison
-                # _init_failed.
-                if self._is_transient_init_error(e):
-                    self._init_failed = e
-                    self._init_failed_at = time.monotonic()
-                raise
+            if first_error is not None:
+                raise first_error
 
-    async def _ainit_stores(self):
+    async def _ainit_stores(self, *kinds: str):
         """Lazily initialize stores on first use (async path).
 
         Never holds a threading.Lock on the event-loop thread. The blocking
@@ -344,9 +367,12 @@ class PraisonAIDB:
         """
         if self._initialized:
             return
-        cached = self._init_failure_active()
+        wanted = kinds or self._STORE_KINDS
+        cached = self._init_failure_active(wanted)
         if cached is not None:
             raise cached
+        if all(self._store_ready(kind) for kind in wanted):
+            return
 
         # Do not cache an asyncio.Lock on the instance: a lock created on one
         # loop raises RuntimeError when awaited from another (e.g. per-session
@@ -354,14 +380,14 @@ class PraisonAIDB:
         # construction is already serialised on the sync _init_lock inside
         # _init_stores, which runs off the loop via asyncio.to_thread, so async
         # callers on any loop can never construct stores concurrently.
-        await asyncio.to_thread(self._init_stores)
-    
+        await asyncio.to_thread(self._init_stores, *kinds)
+
     # Per-kind URL scheme -> registered backend name. These map the schemes a
     # user naturally writes for a state/knowledge URL onto the names the
     # persistence registry actually registers, so PraisonAIDB(state_url=...) /
     # PraisonAIDB(knowledge_url=...) can reach backends beyond the handful the
     # generic http(s) sniffing covered. An explicit *_backend override still
-    # wins over this table (see _build_stores).
+    # wins over this table (see _build_store).
     #
     # Only schemes whose backend factory can actually construct a working store
     # from the URL alone are listed. Backends that need out-of-band config the
@@ -500,8 +526,8 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> List:
         """Called when agent starts - returns previous messages for resume."""
-        self._init_stores()
-        
+        self._init_stores("conversation")
+
         if not self._conversation_store:
             return []
         
@@ -558,7 +584,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when user sends a message."""
-        self._init_stores()
+        self._init_stores("conversation")
         if not self._conversation_store:
             return
         
@@ -588,7 +614,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when agent produces a response."""
-        self._init_stores()
+        self._init_stores("conversation")
         if not self._conversation_store:
             return
         
@@ -624,7 +650,7 @@ class PraisonAIDB:
         Credential values are redacted in the stored arguments. Falls back to a plain assistant
         message when no tool calls are present.
         """
-        self._init_stores()
+        self._init_stores("conversation")
         if not self._conversation_store:
             return
 
@@ -661,7 +687,7 @@ class PraisonAIDB:
         resumed message list interleaves results in order, matching the JSON
         store behaviour from #3089.
         """
-        self._init_stores()
+        self._init_stores("conversation")
         if not self._conversation_store:
             return
 
@@ -755,7 +781,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a tool is executed."""
-        self._init_stores()
+        self._init_stores("conversation")
         if not self._conversation_store:
             return
         
@@ -786,7 +812,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when agent session ends."""
-        self._init_stores()
+        self._init_stores("conversation")
         if not self._conversation_store:
             return
 
@@ -826,7 +852,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a new run (turn) starts."""
-        self._init_stores()
+        self._init_stores("state")
         # Store run start in state if available (even without conversation store)
         if self._state_store:
             run_key = f"run:{session_id}:{run_id}"
@@ -849,7 +875,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a run (turn) ends."""
-        self._init_stores()
+        self._init_stores("state")
         if self._state_store:
             run_key = f"run:{session_id}:{run_id}"
             self._merge_and_set(self._state_store, run_key, {
@@ -866,7 +892,7 @@ class PraisonAIDB:
         limit: Optional[int] = None,
     ) -> List:
         """Return persisted runs for a session, newest first."""
-        self._init_stores()
+        self._init_stores("state")
         if not self._state_store:
             logger.warning("get_runs() called but no state_url configured; returning []")
             return []
@@ -951,7 +977,7 @@ class PraisonAIDB:
         stores (``mode="async"``) from a sync caller instead of leaking
         un-awaited coroutines.
         """
-        self._init_stores()
+        self._init_stores("conversation")
         store = self._conversation_store
         if not store:
             return {}
@@ -968,7 +994,7 @@ class PraisonAIDB:
         session_id: str,
     ) -> Dict[str, Any]:
         """Async: export a session as a dictionary."""
-        await self._ainit_stores()
+        await self._ainit_stores("conversation")
         store = self._conversation_store
         if not store:
             return {}
@@ -989,7 +1015,7 @@ class PraisonAIDB:
         data: Dict[str, Any],
     ) -> str:
         """Import a session from a dictionary."""
-        self._init_stores()
+        self._init_stores("conversation")
         store = self._conversation_store
         if not store:
             raise ValueError("No conversation store configured")
@@ -1005,7 +1031,7 @@ class PraisonAIDB:
         data: Dict[str, Any],
     ) -> str:
         """Async: import a session from a dictionary."""
-        await self._ainit_stores()
+        await self._ainit_stores("conversation")
         store = self._conversation_store
         if not store:
             raise ValueError("No conversation store configured")
@@ -1028,7 +1054,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a new trace starts."""
-        self._init_stores()
+        self._init_stores("state")
         if self._state_store:
             trace_key = f"trace:{trace_id}"
             self._call_store(self._state_store, "set", "async_set", trace_key, {
@@ -1050,7 +1076,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a trace ends."""
-        self._init_stores()
+        self._init_stores("state")
         if self._state_store:
             trace_key = f"trace:{trace_id}"
             self._merge_and_set(self._state_store, trace_key, {
@@ -1068,7 +1094,7 @@ class PraisonAIDB:
         attributes: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a new span starts."""
-        self._init_stores()
+        self._init_stores("state")
         if self._state_store:
             span_key = f"span:{span_id}"
             self._call_store(self._state_store, "set", "async_set", span_key, {
@@ -1089,7 +1115,7 @@ class PraisonAIDB:
         attributes: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Called when a span ends."""
-        self._init_stores()
+        self._init_stores("state")
         if self._state_store:
             span_key = f"span:{span_id}"
             self._merge_and_set(self._state_store, span_key, {
@@ -1105,7 +1131,7 @@ class PraisonAIDB:
         limit: Optional[int] = None,
     ) -> List:
         """Return persisted traces, optionally filtered by session/user."""
-        self._init_stores()
+        self._init_stores("state")
         if not self._state_store:
             logger.warning("get_traces() called but no state_url configured; returning []")
             return []
@@ -1285,6 +1311,16 @@ class PraisonAIDB:
             return await fn(*args, **kwargs)
         return await asyncio.to_thread(fn, *args, **kwargs)
 
+    async def _ainit_agent_lifecycle_stores(self) -> None:
+        """Keep conversation hooks usable during transient state startup failures."""
+        await self._ainit_stores("conversation")
+        try:
+            await self._ainit_stores("state")
+        except Exception as exc:
+            if self._conversation_store is None or not self._is_transient_init_error(exc):
+                raise
+            logger.warning("State store temporarily unavailable during agent lifecycle (%s)", type(exc).__name__)
+
     async def aon_agent_start(
         self,
         agent_name: str,
@@ -1297,7 +1333,7 @@ class PraisonAIDB:
         Signature matches ``AsyncDbAdapter.on_agent_start`` so the async surface
         stays protocol-aligned and ``user_id`` is persisted rather than dropped.
         """
-        await self._ainit_stores()
+        await self._ainit_agent_lifecycle_stores()
 
         messages: List = []
 
@@ -1370,8 +1406,8 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None
     ) -> None:
         """Async version of on_user_message."""
-        await self._ainit_stores()
-        
+        await self._ainit_stores("conversation")
+
         if self._conversation_store:
             from ..persistence.conversation.base import ConversationMessage
             import uuid
@@ -1399,8 +1435,8 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None
     ) -> None:
         """Async version of on_agent_message."""
-        await self._ainit_stores()
-        
+        await self._ainit_stores("conversation")
+
         if self._conversation_store:
             from ..persistence.conversation.base import ConversationMessage
             import uuid
@@ -1430,8 +1466,8 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None
     ) -> None:
         """Async version of on_tool_call."""
-        await self._ainit_stores()
-        
+        await self._ainit_stores("conversation")
+
         if self._conversation_store:
             if hasattr(self._conversation_store, "async_add_tool_call") or hasattr(
                 self._conversation_store, "add_tool_call"
@@ -1478,7 +1514,7 @@ class PraisonAIDB:
 
         Signature matches ``AsyncDbAdapter.on_agent_end``.
         """
-        await self._ainit_stores()
+        await self._ainit_agent_lifecycle_stores()
 
         if self._conversation_store:
             session = await self._dispatch_async(
@@ -1521,7 +1557,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Async version of on_run_start - persists run/turn tracking."""
-        await self._ainit_stores()
+        await self._ainit_stores("state")
 
         if self._state_store:
             run_key = f"run:{session_id}:{run_id}"
@@ -1550,7 +1586,7 @@ class PraisonAIDB:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Async version of on_run_end - persists run/turn tracking."""
-        await self._ainit_stores()
+        await self._ainit_stores("state")
 
         if self._state_store:
             run_key = f"run:{session_id}:{run_id}"
@@ -1593,8 +1629,7 @@ class PraisonAIDB:
                 self._state_store = None
                 self._knowledge_store = None
                 self._initialized = False
-                self._init_failed = None
-                self._init_failed_at = 0.0
+                self._store_init_failures = {}
                 return snapshot
 
         stores = await asyncio.to_thread(_snapshot_and_reset)
@@ -1651,8 +1686,7 @@ class PraisonAIDB:
             self._state_store = None
             self._knowledge_store = None
             self._initialized = False
-            self._init_failed = None
-            self._init_failed_at = 0.0
+            self._store_init_failures = {}
         for store in stores:
             if store is None:
                 continue

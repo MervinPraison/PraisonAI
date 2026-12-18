@@ -107,6 +107,47 @@ TERMINAL_AND_DEVTOOLS_APPS: frozenset[str] = frozenset(
 
 ESCALATION_VERBS: frozenset[str] = frozenset({"launch", "spotlight"})
 
+# High-risk credential, admin, and system-configuration apps that STILL require
+# explicit ConfirmPill approval even for a benign ``launch`` in ``drive`` mode
+# (password vaults & auth prompts in SYSTEM_UI_BLOCKLIST are hard-denied in Stage 2).
+SENSITIVE_LAUNCH_APPS: frozenset[str] = frozenset(
+    {
+        "system settings",
+        "system preferences",
+        "com.apple.systempreferences",
+        "com.apple.systemsettings",
+        "disk utility",
+        "com.apple.diskutility",
+        "directory utility",
+        "activity monitor",
+        "com.apple.activitymonitor",
+        "migration assistant",
+        "script editor",
+        "com.apple.scripteditor2",
+        "automator",
+        "com.apple.automator",
+        "shortcuts",
+        "com.apple.shortcuts",
+        "installer",
+        "com.apple.installer",
+        "control panel",
+        "registry editor",
+        "regedit",
+        "regedit.exe",
+        "task manager",
+        "taskmgr",
+        "taskmgr.exe",
+        "lastpass",
+        "dashlane",
+        "nordpass",
+        "proton pass",
+        "enpass",
+        "roboform",
+        "keeper",
+        "wallet",
+    }
+)
+
 # Hard-denied lock, logout, and force-quit hotkeys (canonicalized modifier order).
 HARD_DENY_HOTKEYS: frozenset[str] = frozenset(
     {
@@ -695,6 +736,60 @@ def _tab_then_press(text: str) -> bool:
     return bool(_TAB_THEN_PRESS_RE.search(text))
 
 
+_LAUNCH_TARGET_SUFFIXES: tuple[str, ...] = (".app", ".exe", ".lnk", ".desktop")
+
+_LAUNCH_URL_SCHEMES: tuple[str, ...] = (
+    "mailto:",
+    "javascript:",
+    "file:",
+    "ssh:",
+    "tel:",
+    "data:",
+    "http:",
+    "https:",
+)
+
+
+def _normalize_launch_target(target: str) -> str:
+    """Normalize a launch target to its lowercased bare app name (basename without app/exec suffix)."""
+    if not target:
+        return ""
+    cleaned = normalize_anti_homoglyph(target).strip().rstrip("/\\").strip()
+    if not cleaned:
+        return ""
+    base = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    while True:
+        stripped = False
+        for suffix in _LAUNCH_TARGET_SUFFIXES:
+            if base.endswith(suffix):
+                base = base[: -len(suffix)].strip()
+                stripped = True
+                break
+        if not stripped:
+            break
+    return base
+
+
+def is_path_or_url_launch_target(target: str) -> bool:
+    """Return True if a launch target looks like a filesystem path or URL/URI."""
+    if not target:
+        return False
+    for variant in (target.strip(), normalize_anti_homoglyph(target).strip()):
+        low = variant.lower()
+        if (
+            "/" in variant
+            or "\\" in variant
+            or ".." in variant
+            or "://" in variant
+            or low.startswith(_LAUNCH_URL_SCHEMES)
+        ):
+            return True
+    return False
+
+
+_is_path_or_url_launch_target = is_path_or_url_launch_target
+
+
 def _normalize_app_token(name: str) -> str:
     low = normalize_anti_homoglyph(name).strip().lower()
     if low.endswith(".app"):
@@ -1104,18 +1199,57 @@ def _is_encoded_image(data: bytes) -> bool:
     )
 
 
+def _parse_anchor_norm(anchor: Any) -> Optional[Tuple[float, float]]:
+    if anchor is None:
+        return None
+    if hasattr(anchor, "x") and hasattr(anchor, "y"):
+        return (float(anchor.x), float(anchor.y))
+    if isinstance(anchor, (tuple, list)) and len(anchor) >= 2:
+        return (float(anchor[0]), float(anchor[1]))
+    return None
+
+
+def _anchor_crop_box(
+    width: int,
+    height: int,
+    anchor_xy: Tuple[float, float],
+    radius_norm: float,
+) -> Tuple[int, int, int, int]:
+    ax = max(0.0, min(1000.0, anchor_xy[0])) / 1000.0
+    ay = max(0.0, min(1000.0, anchor_xy[1])) / 1000.0
+    cx = int(round(ax * width))
+    cy = int(round(ay * height))
+    rx = max(16, int(round((radius_norm / 1000.0) * width)))
+    ry = max(16, int(round((radius_norm / 1000.0) * height)))
+    x0 = max(0, cx - rx)
+    y0 = max(0, cy - ry)
+    x1 = min(width, cx + rx)
+    y1 = min(height, cy + ry)
+    if x1 <= x0:
+        x0, x1 = 0, width
+    if y1 <= y0:
+        y0, y1 = 0, height
+    return (x0, y0, x1, y1)
+
+
 def recheck_confirmation_drift(
     before_frame: Any,
     after_frame: Any,
     before_app: str = "",
     after_app: str = "",
     max_channel_drift: int = 8,
+    *,
+    anchor_norm: Optional[Any] = None,
+    max_drifted_ratio: float = 0.15,
+    patch_radius_norm: float = 50.0,
 ) -> Tuple[bool, str]:
     """Post-confirmation TOCTOU guard verifying active app and screen pixels did not drift.
 
     Returns ``(True, "")`` if safe to execute the approved action, or
-    ``(False, reason)`` if the active app changed or pixel channels drifted by
-    more than ``max_channel_drift`` while the user was reading the ConfirmPill.
+    ``(False, reason)`` if the active app changed or more than ``max_drifted_ratio``
+    of sampled channels drifted by more than ``max_channel_drift`` (around
+    ``anchor_norm`` when provided, or across the frame otherwise) while the user
+    was reading the ConfirmPill.
     """
     if before_app and after_app and not matches_app_name(after_app, before_app):
         return False, f"app_drifted:{before_app}->{after_app}"
@@ -1134,6 +1268,9 @@ def recheck_confirmation_drift(
     if b_bytes == a_bytes:
         return True, ""
 
+    anchor_xy = _parse_anchor_norm(anchor_norm)
+    decoded_encoded = False
+
     if _is_encoded_image(b_bytes) or _is_encoded_image(a_bytes):
         # Attempt optional Pillow decode to compare pixel channels cleanly.
         try:
@@ -1144,25 +1281,68 @@ def recheck_confirmation_drift(
             im_a = Image.open(io.BytesIO(a_bytes)).convert("RGB")
             if im_b.size != im_a.size:
                 return False, f"frame_dimensions_changed:{im_b.size}->{im_a.size}"
+            if anchor_xy is not None:
+                box = _anchor_crop_box(
+                    im_b.size[0], im_b.size[1], anchor_xy, patch_radius_norm
+                )
+                im_b = im_b.crop(box)
+                im_a = im_a.crop(box)
             b_bytes = im_b.tobytes()
             a_bytes = im_a.tobytes()
+            decoded_encoded = True
         except Exception as exc:
             logger.debug("Encoded frame decode unavailable for drift check: %s", exc)
+            # Without Pillow we cannot inspect decoded pixels on JPEG/PNG frames.
+            # Fail closed when encoded bytes differ so changed targets cannot
+            # silently bypass the post-confirmation TOCTOU check.
             return False, "frame_content_changed"
 
     if len(b_bytes) != len(a_bytes):
         return False, "frame_size_changed"
+    if not b_bytes:
+        return True, ""
+
+    if anchor_xy is not None and not decoded_encoded and b_dims is not None:
+        w, h = b_dims
+        if w > 0 and h > 0 and len(b_bytes) % (w * h) == 0:
+            ch = len(b_bytes) // (w * h)
+            if ch in (1, 3, 4):
+                x0, y0, x1, y1 = _anchor_crop_box(w, h, anchor_xy, patch_radius_norm)
+                row_stride = w * ch
+                col_start = x0 * ch
+                col_end = x1 * ch
+                mv_b_full = memoryview(b_bytes)
+                mv_a_full = memoryview(a_bytes)
+                b_bytes = b"".join(
+                    mv_b_full[row * row_stride + col_start : row * row_stride + col_end]
+                    for row in range(y0, y1)
+                )
+                a_bytes = b"".join(
+                    mv_a_full[row * row_stride + col_start : row * row_stride + col_end]
+                    for row in range(y0, y1)
+                )
 
     max_diff = 0
+    drifted_samples = 0
+    total_samples = 0
     step = max(1, len(b_bytes) // 65536)
     mv_b = memoryview(b_bytes)
     mv_a = memoryview(a_bytes)
     for idx in range(0, len(mv_b), step):
+        total_samples += 1
         diff = abs(mv_b[idx] - mv_a[idx])
         if diff > max_diff:
             max_diff = diff
-            if max_diff > max_channel_drift:
-                return False, f"pixel_drift:{max_diff}>{max_channel_drift}"
+        if diff > max_channel_drift:
+            drifted_samples += 1
+
+    drifted_ratio = drifted_samples / float(max(total_samples, 1))
+    if drifted_ratio > max_drifted_ratio:
+        return (
+            False,
+            f"pixel_drift:{max_diff}>{max_channel_drift} "
+            f"(ratio={drifted_ratio:.2f}>{max_drifted_ratio:.2f})",
+        )
     return True, ""
 
 
@@ -1426,7 +1606,15 @@ class SafetyFirewall:
                 self._action_count += 1
 
         # Stage 2: Unbypassable SYSTEM_UI/vault blocklist, hard-deny hotkeys & shell deny
-        for candidate in (frontmost_app, target_window_app, action.app_name):
+        launch_target = (action.app_name or action.text or "").strip() if verb == "launch" else ""
+        launch_target_norm = _normalize_launch_target(launch_target) if launch_target else ""
+        for candidate in (
+            frontmost_app,
+            target_window_app,
+            action.app_name,
+            launch_target,
+            launch_target_norm,
+        ):
             matched = _match_app_set(candidate, SYSTEM_UI_BLOCKLIST)
             if matched is not None:
                 return SafetyVerdict(
@@ -1516,7 +1704,39 @@ class SafetyFirewall:
                 )
 
         # Stage 5: Mandatory confirmation escalations
-        if verb in ESCALATION_VERBS:
+        # ``launch`` stays in exported ``ESCALATION_VERBS`` for backwards compatibility,
+        # while benign bare app names in ``drive`` mode are handled explicitly below.
+        if verb == "launch":
+            if not launch_target:
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason="escalation_verb:launch",
+                    risk_level="high",
+                )
+            for launch_candidate in (launch_target, launch_target_norm):
+                sens_launch_hit = _match_app_set(launch_candidate, SENSITIVE_LAUNCH_APPS)
+                if sens_launch_hit is not None:
+                    return SafetyVerdict(
+                        decision="confirm",
+                        reason=f"sensitive_launch_app:{sens_launch_hit}",
+                        risk_level="high",
+                    )
+            if is_path_or_url_launch_target(launch_target):
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason=f"launch_path_or_url:{launch_target}",
+                    risk_level="high",
+                )
+            # Only ExecutionMode.DRIVE may auto-allow benign bare app names;
+            # review mode falls through to the unified review-mode mutation check below,
+            # while background/assist/other modes fail closed to confirm here.
+            if mode_norm not in ("drive", "review"):
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason="escalation_verb:launch",
+                    risk_level="high",
+                )
+        elif verb in ESCALATION_VERBS:
             return SafetyVerdict(
                 decision="confirm",
                 reason=f"escalation_verb:{verb}",
@@ -1530,14 +1750,18 @@ class SafetyFirewall:
                 risk_level="high",
             )
 
-        for candidate in (frontmost_app, target_window_app, action.app_name):
-            term_hit = _match_app_set(candidate, TERMINAL_AND_DEVTOOLS_APPS)
-            if term_hit is not None:
-                return SafetyVerdict(
-                    decision="confirm",
-                    reason=f"terminal_or_devtools:{term_hit}",
-                    risk_level="high",
-                )
+        # Benign app opening (verb == "launch") may open Terminal hands-free in
+        # drive mode, but ALL input/interaction verbs targeting a terminal or
+        # DevTools window MUST still require explicit confirmation.
+        if verb != "launch":
+            for candidate in (frontmost_app, target_window_app, action.app_name):
+                term_hit = _match_app_set(candidate, TERMINAL_AND_DEVTOOLS_APPS)
+                if term_hit is not None:
+                    return SafetyVerdict(
+                        decision="confirm",
+                        reason=f"terminal_or_devtools:{term_hit}",
+                        risk_level="high",
+                    )
 
         if verb in ("type", "paste") and len(action.text) > MAX_TYPE_CHARS:
             return SafetyVerdict(
@@ -1609,6 +1833,13 @@ class SafetyFirewall:
                         risk_level="high",
                     )
 
+        if mode_norm == "review" and verb not in _READ_ONLY_VERBS:
+            return SafetyVerdict(
+                decision="confirm",
+                reason=f"review_mode_mutation:{verb}",
+                risk_level="medium",
+            )
+
         return SafetyVerdict(decision="allow", reason="", risk_level="low")
 
 
@@ -1618,6 +1849,7 @@ __all__ = [
     "SYSTEM_UI_BLOCKLIST",
     "TERMINAL_AND_DEVTOOLS_APPS",
     "ESCALATION_VERBS",
+    "SENSITIVE_LAUNCH_APPS",
     "HARD_DENY_HOTKEYS",
     "OS_SWITCHER_HOTKEYS",
     "SENSITIVE_ACTION_WORDS",
@@ -1627,6 +1859,7 @@ __all__ = [
     "normalize_shell_command",
     "_tab_then_press",
     "matches_app_name",
+    "is_path_or_url_launch_target",
     "TypedLine",
     "NoChangeGuard",
     "RepeatGuard",

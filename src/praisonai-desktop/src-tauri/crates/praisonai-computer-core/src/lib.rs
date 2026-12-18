@@ -13,6 +13,17 @@ pub mod macos;
 pub mod schema;
 pub mod windows;
 
+pub use audio::{compute_rms_i16, resample_mono_i16, AudioDuplexEngine, AudioEngineStatus};
+pub use driver::{
+    A11yNodeInfo, A11ySnapshot, AppWindowInfo, NormalizedRect, PreemptionTrigger,
+};
+pub use macos::a11y::{
+    frontmost_app_macos, snapshot_a11y_macos, snapshot_a11y_macos_for_display, window_at_macos,
+};
+pub use macos::permissions::{
+    check_microphone_permission, request_microphone_permission, MicrophonePermissionState,
+};
+
 #[cfg(test)]
 mod tests {
     #[test]

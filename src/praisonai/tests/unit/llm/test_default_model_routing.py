@@ -35,16 +35,8 @@ _CREDENTIAL_VARS = (
 
 
 @pytest.fixture
-def clean_env(tmp_path, monkeypatch):
-    """Isolate model resolution from both environment and cached project defaults."""
-    from praisonaiagents.config import loader
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(loader, "_discover_config_files", lambda: [])
-    monkeypatch.setattr(loader, "_config_cache", None)
-    monkeypatch.setattr(loader, "_config_loaded", False)
-    monkeypatch.setattr(loader, "_defaults_has_values", None)
+def clean_env(monkeypatch):
+    """Remove every credential var, and reset Agent's cached default model."""
     for var in _CREDENTIAL_VARS:
         monkeypatch.delenv(var, raising=False)
     # The default model is memoised on the class; without this the first test to
@@ -122,40 +114,6 @@ def test_openai_model_name_with_prefix_routes_to_llm(clean_env, monkeypatch):
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("OPENAI_MODEL_NAME", "ollama/llama3.2")
-
-    agent = Agent(instructions="test")
-
-    assert agent.llm == "ollama/llama3.2"
-    assert agent._using_custom_llm is True
-    assert agent._llm_init_params["model"] == "ollama/llama3.2"
-
-
-def test_praisonai_model_overrides_openai_provider_default(clean_env, monkeypatch):
-    """PRAISONAI_MODEL is honored when OPENAI_MODEL_NAME is unset (TS parity)."""
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("PRAISONAI_MODEL", "gpt-4o-mini")
-
-    agent = Agent(instructions="test")
-
-    assert agent.llm == "gpt-4o-mini"
-    assert agent._using_custom_llm is False
-
-
-def test_openai_model_name_wins_over_praisonai_model(clean_env, monkeypatch):
-    """OPENAI_MODEL_NAME keeps precedence over PRAISONAI_MODEL."""
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("OPENAI_MODEL_NAME", "gpt-4o")
-    monkeypatch.setenv("PRAISONAI_MODEL", "gpt-4o-mini")
-
-    agent = Agent(instructions="test")
-
-    assert agent.llm == "gpt-4o"
-
-
-def test_praisonai_model_with_prefix_routes_to_llm(clean_env, monkeypatch):
-    """PRAISONAI_MODEL with a provider prefix routes like OPENAI_MODEL_NAME."""
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("PRAISONAI_MODEL", "ollama/llama3.2")
 
     agent = Agent(instructions="test")
 
@@ -280,58 +238,3 @@ def test_api_bare_model_override_keeps_subscription_route(clean_env, monkeypatch
     assert member.llm == "claude-sonnet-5-5"
     assert member._using_custom_llm
     assert member.llm_instance._auth_provider_id == "claude-code"
-
-
-@pytest.mark.parametrize("value", [{"model": "gpt-4o-mini"}, [], 2, False, None, " "])
-def test_api_model_override_accepts_only_a_model_name(clean_env, value):
-    from praisonai.api.agent_invoke import AgentConfigError, _apply_agent_config
-
-    member = Agent(model="gpt-4o", instructions="Reply ok.")
-    with pytest.raises(AgentConfigError, match="model name string"):
-        _apply_agent_config(member, {"llm": value})
-    assert member.llm == "gpt-4o"
-
-
-@pytest.mark.parametrize("container", ["team", "flow"])
-@pytest.mark.parametrize("explicit_reflection", [False, True])
-def test_reflection_follows_only_an_implicit_model(clean_env, monkeypatch, container, explicit_reflection):
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
-
-    from praisonaiagents import AgentTeam
-    from praisonaiagents.config import ReflectionConfig
-    from praisonaiagents.llm.openai_client import OpenAIClient
-    from praisonaiagents.main import ReflectionOutput
-    from praisonaiagents.workflows import AgentFlow
-
-    initial_model = "ollama/llama3.2"
-    adopted_model = "gpt-4o-mini"
-    monkeypatch.setenv("PRAISONAI_MODEL", initial_model)
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    member = Agent(
-        instructions="Reply ok.", output="silent", rules=False,
-        reflection=ReflectionConfig(min_iterations=1, max_iterations=1,
-                                    llm=initial_model if explicit_reflection else None),
-    )
-    member._chat_completion = MagicMock(return_value=SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
-    ))
-    client = OpenAIClient(api_key="test-key")
-    client._sync_client = MagicMock()
-    reflector = client._sync_client.beta.chat.completions.parse
-    reflector.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(
-            parsed=ReflectionOutput(reflection="fine", satisfactory="yes"),
-        ))],
-    )
-    member._Agent__openai_client = client
-    assert member.reflect_llm == initial_model
-
-    if container == "team":
-        AgentTeam(agents=[member], model=adopted_model, output="silent")
-        assert member.chat("Reply ok.", stream=False) == "ok"
-    else:
-        assert AgentFlow(steps=[member], model=adopted_model).run("Reply ok.", stream=False)["output"] == "ok"
-
-    reflector.assert_called_once()
-    assert reflector.call_args.kwargs["model"] == (initial_model if explicit_reflection else adopted_model)

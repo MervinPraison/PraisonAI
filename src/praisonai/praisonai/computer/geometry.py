@@ -393,6 +393,12 @@ class DisplayFrameFence:
             self._generation += 1
             return self._generation
 
+    def reset(self, generation: int = 0) -> int:
+        """Reset the generation counter (e.g. after a bridge server reconnect)."""
+        with self._lock:
+            self._generation = max(0, int(generation))
+            return self._generation
+
     def validate(
         self,
         generation_id: Optional[int],

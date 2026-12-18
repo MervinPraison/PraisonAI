@@ -30,10 +30,19 @@
 
   const TRUST_STATES = {
     guide: { color: '#38bdf8', labelKey: 'stateGuide' },
+    review: { color: '#6366f1', labelKey: 'stateReview' },
+    'dry-run': { color: '#64748b', labelKey: 'stateDryRun' },
     confirm: { color: '#6366f1', labelKey: 'stateConfirm' },
     drive: { color: '#22c55e', labelKey: 'stateDrive' },
     paused: { color: '#f59e0b', labelKey: 'statePaused' },
+    stopped: { color: '#ef4444', labelKey: 'stateStopped' },
+    listening: { color: '#06b6d4', labelKey: 'stateListening' },
+    thinking: { color: '#8b5cf6', labelKey: 'stateThinking' },
+    speaking: { color: '#10b981', labelKey: 'stateSpeaking' },
   };
+
+  const TRUST_STATE_CLASSES = Object.keys(TRUST_STATES).map((k) => `state-${k}`);
+  const VOICE_TRUST_STATES = new Set(['listening', 'thinking', 'speaking']);
 
   const LOCALES = {
     en: {
@@ -41,6 +50,8 @@
       stop: 'Stop',
       pause: 'Pause',
       resume: 'Resume',
+      mic: 'Mic',
+      micOn: 'Mic On',
       confirmTitle: 'Confirm Action',
       deny: 'Deny (Esc)',
       allow: 'Allow',
@@ -48,9 +59,15 @@
       confirmDefault: 'Confirm requested action',
       paused: 'Paused',
       stateGuide: "Observing · won't click",
+      stateReview: 'Review · confirm each click',
+      stateDryRun: 'Dry Run · planning only',
       stateConfirm: 'Waiting for approval',
       stateDrive: 'Acting',
       statePaused: 'Paused — you have control',
+      stateStopped: 'Stopped',
+      stateListening: 'Listening',
+      stateThinking: 'Thinking',
+      stateSpeaking: 'Speaking',
       privacyMasked: 'Privacy Shield',
       confirmElsewhere: 'Approval on Display {n}',
       reasonDefault: 'Sensitive action',
@@ -60,6 +77,8 @@
       stop: 'إيقاف',
       pause: 'إيقاف مؤقت',
       resume: 'استئناف',
+      mic: 'ميكروفون',
+      micOn: 'الميكروفون نشط',
       confirmTitle: 'تأكيد الإجراء',
       deny: 'رفض (Esc)',
       allow: 'سماح',
@@ -67,9 +86,15 @@
       confirmDefault: 'تأكيد الإجراء المطلوب',
       paused: 'متوقف مؤقتًا',
       stateGuide: 'مراقبة · لن ينقر',
+      stateReview: 'مراجعة · تأكيد كل نقرة',
+      stateDryRun: 'تجربة · تخطيط فقط',
       stateConfirm: 'في انتظار الموافقة',
       stateDrive: 'قيد التنفيذ',
       statePaused: 'متوقف مؤقتًا — لديك التحكم',
+      stateStopped: 'متوقف',
+      stateListening: 'يستمع',
+      stateThinking: 'يفكر',
+      stateSpeaking: 'يتحدث',
       privacyMasked: 'درع الخصوصية',
       confirmElsewhere: 'الموافقة على الشاشة {n}',
       reasonDefault: 'إجراء حساس',
@@ -79,6 +104,8 @@
       stop: 'עצור',
       pause: 'השהה',
       resume: 'המשך',
+      mic: 'מיקרופון',
+      micOn: 'מיקרופון פעיל',
       confirmTitle: 'אשר פעולה',
       deny: 'דחה (Esc)',
       allow: 'אשר',
@@ -86,9 +113,15 @@
       confirmDefault: 'אשר את הפעולה המבוקשת',
       paused: 'מושהה',
       stateGuide: 'צופה · לא ילחץ',
+      stateReview: 'בדיקה · אישור לכל לחיצה',
+      stateDryRun: 'הרצה יבשה · תכנון בלבד',
       stateConfirm: 'ממתין לאישור',
       stateDrive: 'פועל',
       statePaused: 'מושהה — השליטה אצלך',
+      stateStopped: 'נעצר',
+      stateListening: 'מקשיב',
+      stateThinking: 'חושב',
+      stateSpeaking: 'מדבר',
       privacyMasked: 'מגן פרטיות',
       confirmElsewhere: 'אישור במסך {n}',
       reasonDefault: 'פעולה רגישה',
@@ -98,6 +131,8 @@
       stop: 'Detener',
       pause: 'Pausar',
       resume: 'Reanudar',
+      mic: 'Mic',
+      micOn: 'Mic activo',
       confirmTitle: 'Confirmar acción',
       deny: 'Denegar (Esc)',
       allow: 'Permitir',
@@ -105,9 +140,15 @@
       confirmDefault: 'Confirmar acción solicitada',
       paused: 'En pausa',
       stateGuide: 'Observando · no hará clic',
+      stateReview: 'Revisión · confirmar clics',
+      stateDryRun: 'Simulación · solo plan',
       stateConfirm: 'Esperando aprobación',
       stateDrive: 'Actuando',
       statePaused: 'En pausa — tienes el control',
+      stateStopped: 'Detenido',
+      stateListening: 'Escuchando',
+      stateThinking: 'Pensando',
+      stateSpeaking: 'Hablando',
       privacyMasked: 'Escudo de privacidad',
       confirmElsewhere: 'Aprobación en pantalla {n}',
       reasonDefault: 'Acción sensible',
@@ -117,6 +158,8 @@
       stop: 'Arrêter',
       pause: 'Pause',
       resume: 'Reprendre',
+      mic: 'Micro',
+      micOn: 'Micro actif',
       confirmTitle: 'Confirmer l’action',
       deny: 'Refuser (Esc)',
       allow: 'Autoriser',
@@ -124,9 +167,15 @@
       confirmDefault: 'Confirmer l’action demandée',
       paused: 'En pause',
       stateGuide: 'Observation · ne clique pas',
+      stateReview: 'Révision · confirmation requise',
+      stateDryRun: 'Simulation · plan uniquement',
       stateConfirm: 'En attente d’approbation',
       stateDrive: 'Action en cours',
       statePaused: 'En pause — vous avez le contrôle',
+      stateStopped: 'Arrêté',
+      stateListening: 'À l’écoute',
+      stateThinking: 'Réflexion',
+      stateSpeaking: 'Parle',
       privacyMasked: 'Bouclier de confidentialité',
       confirmElsewhere: 'Approbation sur l’écran {n}',
       reasonDefault: 'Action sensible',
@@ -136,6 +185,8 @@
       stop: 'Stopp',
       pause: 'Pause',
       resume: 'Fortsetzen',
+      mic: 'Mikro',
+      micOn: 'Mikro an',
       confirmTitle: 'Aktion bestätigen',
       deny: 'Ablehnen (Esc)',
       allow: 'Erlauben',
@@ -143,9 +194,15 @@
       confirmDefault: 'Angeforderte Aktion bestätigen',
       paused: 'Pausiert',
       stateGuide: 'Beobachtet · klickt nicht',
+      stateReview: 'Prüfung · jeden Klick bestätigen',
+      stateDryRun: 'Testlauf · nur Planung',
       stateConfirm: 'Wartet auf Freigabe',
       stateDrive: 'Handelt',
       statePaused: 'Pausiert — Sie haben die Kontrolle',
+      stateStopped: 'Gestoppt',
+      stateListening: 'Hört zu',
+      stateThinking: 'Denkt nach',
+      stateSpeaking: 'Spricht',
       privacyMasked: 'Datenschutzschild',
       confirmElsewhere: 'Freigabe auf Bildschirm {n}',
       reasonDefault: 'Sensible Aktion',
@@ -155,6 +212,8 @@
       stop: '停止',
       pause: '一時停止',
       resume: '再開',
+      mic: 'マイク',
+      micOn: 'マイクON',
       confirmTitle: '操作を確認',
       deny: '拒否 (Esc)',
       allow: '許可',
@@ -162,9 +221,15 @@
       confirmDefault: '要求された操作を確認',
       paused: '一時停止',
       stateGuide: '観察中 · クリックしません',
+      stateReview: '確認モード · 操作ごとに承認',
+      stateDryRun: 'ドライラン · 計画のみ',
       stateConfirm: '承認待ち',
       stateDrive: '操作中',
       statePaused: '一時停止 — 操作権はあなたにあります',
+      stateStopped: '停止済み',
+      stateListening: '聞き取り中',
+      stateThinking: '思考中',
+      stateSpeaking: '発話中',
       privacyMasked: 'プライバシー保護',
       confirmElsewhere: 'ディスプレイ {n} で承認待ち',
       reasonDefault: '重要な操作',
@@ -174,6 +239,8 @@
       stop: '停止',
       pause: '暂停',
       resume: '继续',
+      mic: '麦克风',
+      micOn: '麦克风开',
       confirmTitle: '确认操作',
       deny: '拒绝 (Esc)',
       allow: '允许',
@@ -181,9 +248,15 @@
       confirmDefault: '确认请求的操作',
       paused: '已暂停',
       stateGuide: '观察中 · 不会点击',
+      stateReview: '审核 · 每次点击需确认',
+      stateDryRun: '预演 · 仅规划',
       stateConfirm: '等待批准',
       stateDrive: '正在执行',
       statePaused: '已暂停 — 控制权在你手中',
+      stateStopped: '已停止',
+      stateListening: '聆听中',
+      stateThinking: '思考中',
+      stateSpeaking: '播报中',
       privacyMasked: '隐私保护',
       confirmElsewhere: '请在显示器 {n} 上批准',
       reasonDefault: '敏感操作',
@@ -193,9 +266,11 @@
   const hudCapsule = document.getElementById('hudCapsule');
   const hudDot = document.getElementById('hudDot');
   const hudStatus = document.getElementById('hudStatus');
+  const hudCaption = document.getElementById('hud-caption');
   const hudPrivacy = document.getElementById('hud-privacy');
   const hudConfirmElsewhere = document.getElementById('hud-confirm-elsewhere');
   const hudSigil = document.getElementById('hudSigil');
+  const hudMic = document.getElementById('hud-mic');
   const hudPause = document.getElementById('hud-pause');
   const hudStop = document.getElementById('hudStop');
 
@@ -232,6 +307,10 @@
   let privacyCustomLabel = null;
   let confirmElsewhereDisplay = null;
   let activeConfirmReason = null;
+  let voiceActive = false;
+  let voiceCaption = '';
+  let captionClearTimer = null;
+  let hudEventReceived = false;
 
   const params = new URLSearchParams(window.location.search || '');
   const isConfirmWindow = params.get('mode') === 'confirm' || window.name === 'computer-confirm';
@@ -264,10 +343,15 @@
   function normalizeTrustState(rawState) {
     const s = String(rawState || '').trim().toLowerCase();
     if (s === 'guide' || s === 'observing') return 'guide';
+    if (s === 'review') return 'review';
+    if (s === 'dry-run' || s === 'dry_run' || s === 'dryrun') return 'dry-run';
     if (s === 'confirm' || s === 'waiting') return 'confirm';
     if (s === 'drive' || s === 'acting' || s === 'active' || s === 'running') return 'drive';
     if (s === 'paused') return 'paused';
     if (s === 'stopped') return 'stopped';
+    if (s === 'listening') return 'listening';
+    if (s === 'thinking') return 'thinking';
+    if (s === 'speaking') return 'speaking';
     return 'guide';
   }
 
@@ -278,32 +362,32 @@
 
   function renderHudControls() {
     if (hudCapsule) {
-      hudCapsule.classList.remove(
-        'state-guide',
-        'state-confirm',
-        'state-drive',
-        'state-paused',
-        'state-stopped',
-      );
+      hudCapsule.classList.remove(...TRUST_STATE_CLASSES);
       hudCapsule.classList.add(`state-${currentTrustState}`);
       hudCapsule.dataset.trustState = currentTrustState;
     }
     if (hudDot) {
-      hudDot.classList.remove(
-        'state-guide',
-        'state-confirm',
-        'state-drive',
-        'state-paused',
-        'state-stopped',
-        'mode-paused',
-        'mode-stopped',
-      );
+      hudDot.classList.remove(...TRUST_STATE_CLASSES, 'mode-paused', 'mode-stopped');
       hudDot.classList.add(`state-${currentTrustState}`);
       if (currentTrustState === 'paused') hudDot.classList.add('mode-paused');
       else if (currentTrustState === 'stopped') hudDot.classList.add('mode-stopped');
     }
     if (hudStatus) {
       hudStatus.textContent = customHudStatus || trustStateLabel(currentTrustState);
+    }
+    if (hudCaption) {
+      if (voiceCaption) {
+        hudCaption.textContent = voiceCaption;
+        hudCaption.classList.remove('is-hidden');
+      } else {
+        hudCaption.textContent = '';
+        hudCaption.classList.add('is-hidden');
+      }
+    }
+    if (hudMic) {
+      hudMic.textContent = voiceActive ? t('micOn') : t('mic');
+      hudMic.setAttribute('aria-pressed', voiceActive ? 'true' : 'false');
+      hudMic.classList.toggle('is-active', voiceActive);
     }
     if (hudPause) {
       hudPause.textContent = hudPaused ? t('resume') : t('pause');
@@ -390,7 +474,7 @@
       ? data.trust_state
       : (data.state !== undefined ? data.state : (data.mode !== undefined ? data.mode : 'drive'));
     currentTrustState = normalizeTrustState(rawState);
-    if (currentTrustState !== 'paused' && currentTrustState !== 'stopped') {
+    if (currentTrustState !== 'paused' && currentTrustState !== 'stopped' && !VOICE_TRUST_STATES.has(currentTrustState)) {
       lastActiveTrustState = currentTrustState;
     }
     hudPaused = typeof data.paused === 'boolean' ? data.paused : currentTrustState === 'paused';
@@ -420,6 +504,68 @@
 
     if (data.session_sigil) {
       hudSigil.textContent = String(data.session_sigil).slice(0, 12);
+    }
+    if (typeof data.voice_active === 'boolean') {
+      voiceActive = data.voice_active;
+    } else if (VOICE_TRUST_STATES.has(currentTrustState)) {
+      voiceActive = true;
+    }
+    if (typeof data.caption === 'string') {
+      voiceCaption = data.caption.trim().slice(0, 80);
+    } else if (typeof data.transcript === 'string') {
+      voiceCaption = data.transcript.trim().slice(0, 80);
+    }
+    renderHudControls();
+  }
+
+  function updateVoiceCaption(payload) {
+    if (captionClearTimer !== null) {
+      window.clearTimeout(captionClearTimer);
+      captionClearTimer = null;
+    }
+    const text = typeof payload === 'string'
+      ? payload
+      : (payload && typeof payload === 'object'
+        ? String(payload.text || payload.transcript || payload.caption || payload.label || '')
+        : '');
+    voiceCaption = text.trim().slice(0, 80);
+    renderHudControls();
+    if (payload && typeof payload === 'object' && payload.ttl_ms !== undefined) {
+      const ttl = Number(payload.ttl_ms);
+      if (Number.isFinite(ttl) && ttl > 0 && voiceCaption) {
+        captionClearTimer = window.setTimeout(() => {
+          captionClearTimer = null;
+          voiceCaption = '';
+          renderHudControls();
+        }, Math.min(30000, Math.max(300, ttl)));
+      }
+    }
+  }
+
+  function updateVoiceState(payload) {
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const rawVoice = String(data.voice_state || data.state || data.status || '').trim().toLowerCase();
+    if (typeof data.active === 'boolean') {
+      voiceActive = data.active;
+    } else if (rawVoice === 'listening' || rawVoice === 'thinking' || rawVoice === 'speaking' || rawVoice === 'active' || rawVoice === 'ready') {
+      voiceActive = true;
+    } else if (rawVoice === 'off' || rawVoice === 'idle' || rawVoice === 'stopped' || rawVoice === 'mic_denied' || rawVoice === 'no_stt') {
+      voiceActive = false;
+    }
+
+    if (!hudPaused) {
+      if (rawVoice === 'listening' || rawVoice === 'thinking' || rawVoice === 'speaking') {
+        currentTrustState = rawVoice;
+        customHudStatus = null;
+      } else if ((rawVoice === 'off' || rawVoice === 'idle') && VOICE_TRUST_STATES.has(currentTrustState)) {
+        currentTrustState = lastActiveTrustState;
+        customHudStatus = null;
+      }
+    }
+
+    if (data.caption !== undefined || data.transcript !== undefined || data.text !== undefined) {
+      updateVoiceCaption(data.caption !== undefined ? data.caption : (data.transcript !== undefined ? data.transcript : data.text));
+      return;
     }
     renderHudControls();
   }
@@ -520,7 +666,8 @@
     }
     confirmApp.textContent = String(data.target_app || t('unknownApp')).slice(0, 48);
     confirmSigil.textContent = String(data.session_sigil || '----').slice(0, 12);
-    confirmSummary.textContent = String(data.summary || t('confirmDefault')).slice(0, 200);
+    const summaryText = String(data.summary || t('confirmDefault')).slice(0, 200);
+    confirmSummary.textContent = summaryText;
 
     if (confirmReason) {
       if (data.reason === false) {
@@ -530,9 +677,16 @@
         const rawReason = typeof data.reason === 'string' && data.reason.trim()
           ? data.reason.trim()
           : (typeof data.why === 'string' && data.why.trim() ? data.why.trim() : '');
-        activeConfirmReason = rawReason ? rawReason.slice(0, 96) : null;
-        confirmReason.textContent = activeConfirmReason || t('reasonDefault');
-        confirmReason.classList.remove('is-hidden');
+        const normalizedSummary = summaryText.trim().toLowerCase();
+        if (rawReason && rawReason.toLowerCase() === normalizedSummary) {
+          activeConfirmReason = null;
+          confirmReason.textContent = '';
+          confirmReason.classList.add('is-hidden');
+        } else {
+          activeConfirmReason = rawReason ? rawReason.slice(0, 96) : null;
+          confirmReason.textContent = activeConfirmReason || t('reasonDefault');
+          confirmReason.classList.remove('is-hidden');
+        }
       }
     }
 
@@ -601,6 +755,39 @@
     }
   }
 
+  async function pullCurrentHudState() {
+    if (isConfirmWindow) return null;
+    if (
+      !window.__TAURI__ ||
+      !window.__TAURI__.core ||
+      typeof window.__TAURI__.core.invoke !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      const current = await window.__TAURI__.core.invoke('computer_hud_current_state');
+      if (
+        !hudEventReceived &&
+        current &&
+        typeof current === 'object' &&
+        (current.trust_state !== undefined ||
+          current.state !== undefined ||
+          current.mode !== undefined ||
+          current.status !== undefined ||
+          current.session_sigil !== undefined ||
+          current.voice_state !== undefined ||
+          current.caption !== undefined)
+      ) {
+        updateHud(current);
+        if (current.voice_state !== undefined) {
+          updateVoiceState(current);
+        }
+        return current;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   async function pullPendingConfirm() {
     if (!isConfirmWindow) return null;
     if (
@@ -658,6 +845,35 @@
     }
     emitDecision('allow', 'user_allow');
   });
+
+  if (hudMic) {
+    hudMic.addEventListener('click', async () => {
+      const nextActive = !voiceActive;
+      let handledByInvoke = false;
+      if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+        try {
+          const res = await window.__TAURI__.core.invoke('computer_voice_toggle', { active: nextActive });
+          handledByInvoke = true;
+          if (res && typeof res === 'object') {
+            updateVoiceState(res);
+          } else {
+            updateVoiceState({ active: nextActive, voice_state: nextActive ? 'listening' : 'off' });
+          }
+        } catch (_) {}
+      }
+      if (!handledByInvoke) {
+        updateVoiceState({ active: nextActive, voice_state: nextActive ? 'listening' : 'off' });
+        if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.emit === 'function') {
+          try {
+            await window.__TAURI__.event.emit('computer-voice-toggle', {
+              source: 'hud',
+              active: voiceActive,
+            });
+          } catch (_) {}
+        }
+      }
+    });
+  }
 
   if (hudPause) {
     hudPause.addEventListener('click', async () => {
@@ -772,13 +988,22 @@
       } catch (_) {}
     };
     safeListen('computer-hud-status', (event) => {
+      hudEventReceived = true;
       updateHud(event.payload);
     });
     safeListen('computer-hud-state', (event) => {
+      hudEventReceived = true;
       updateHud(event.payload);
     });
     safeListen('computer-overlay-state', (event) => {
+      hudEventReceived = true;
       updateHud(event.payload);
+    });
+    safeListen('computer-voice-state', (event) => {
+      updateVoiceState(event.payload);
+    });
+    safeListen('computer-voice-transcript', (event) => {
+      updateVoiceCaption(event.payload);
     });
     safeListen('computer-confirm-show', (event) => {
       showConfirm(event.payload);
@@ -788,7 +1013,8 @@
     });
   }
 
-  // Pull-on-mount for ConfirmPill to eliminate cold-mount emit_to race.
+  // Pull-on-mount to eliminate cold-mount emit_to races for HUD & ConfirmPill.
+  const hudStateReady = pullCurrentHudState();
   const pendingReady = pullPendingConfirm();
 
   window.__PRAISONAI_OVERLAY_HUD__ = {
@@ -798,12 +1024,18 @@
     LOCALES,
     clampGraceMs,
     updateHud,
+    updateVoiceState,
+    updateVoiceCaption,
     showConfirm,
     clearConfirm,
+    pullCurrentHudState,
     pullPendingConfirm,
+    hudStateReady,
     pendingReady,
     isArmed: () => armed,
     isPaused: () => hudPaused,
+    isVoiceActive: () => voiceActive,
+    getCaption: () => voiceCaption,
     getTrustState: () => currentTrustState,
     isCountdownPaused: () => countdownPaused,
     isCountdownRunning: () => countdownInterval !== null,

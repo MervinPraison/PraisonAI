@@ -355,13 +355,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     def _resolve_default_model(cls):
         """Resolve a provider-aware default model from present credentials.
 
-        Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) >
-        ``PRAISONAI_MODEL`` (parity with praisonai-ts ``resolveDefaultModel``) >
-        first provider whose credential env var is set > ``DEFAULT_MODEL``.
+        Precedence (matches TypeScript ``resolveDefaultModel``):
+        ``OPENAI_MODEL_NAME`` > ``PRAISONAI_MODEL`` > first provider whose
+        credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
-        explicit = os.getenv('OPENAI_MODEL_NAME') or os.getenv('PRAISONAI_MODEL')
+        explicit = os.getenv('OPENAI_MODEL_NAME', '').strip() or os.getenv('PRAISONAI_MODEL', '').strip()
         if explicit:
             return explicit
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
@@ -405,10 +405,6 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         model, params = resolved or (model, None)
         if params is None and (self.auth or has_failover):
             params = provider_llm_params(model, self._openai_api_key, self.auth, options)
-        # Only reflection that tracked the previous model adopts the default.
-        if (isinstance(model, str) and self.reflect_llm == self.llm
-                and not getattr(self._reflection_config, "llm", None)):
-            self.reflect_llm = model
         self.llm = model
         self._llm_init_params = params
         self._using_custom_llm = params is not None
@@ -712,8 +708,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
             llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
                 Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
-                Defaults to OPENAI_MODEL_NAME or PRAISONAI_MODEL, else a provider-aware
-                default from present credentials, else DEFAULT_MODEL (gpt-6-luna).
+                Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
+                provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
             model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
@@ -1759,7 +1755,6 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                 llm is None
                 and model_name == DEFAULT_MODEL
                 and not os.getenv('OPENAI_MODEL_NAME')
-                and not os.getenv('PRAISONAI_MODEL')
                 # Guard keeps the default Agent() from eagerly importing openai_client.
                 and (os.getenv('OPENAI_BASE_URL') or os.getenv('OPENAI_API_BASE'))
             ):
@@ -1774,8 +1769,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
                                 logger.warning(
                                     "No model specified, so the OpenAI default %r will be sent to %s. "
                                     "That endpoint probably does not serve it. Set OPENAI_MODEL_NAME "
-                                    "or PRAISONAI_MODEL to a model it does serve "
-                                    "(e.g. OPENAI_MODEL_NAME=ollama/llama3.2), "
+                                    "to a model it does serve (e.g. OPENAI_MODEL_NAME=ollama/llama3.2), "
                                     "or pass llm= explicitly.",
                                     model_name, _endpoint,
                                 )
@@ -1783,11 +1777,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             # owns provider routing and the per-provider adapters. The
             # `"/" in llm` branch above only inspects the explicit `llm=`
             # argument, so a prefixed model that arrived from a credential env
-            # var (_PROVIDER_DEFAULT_MODELS) or from OPENAI_MODEL_NAME /
-            # PRAISONAI_MODEL lands here instead and would otherwise fall through
-            # to the plain OpenAI client holding a model name OpenAI has never
-            # heard of. Re-check the *resolved* name so `llm="ollama/x"` and
-            # OLLAMA_HOST agree.
+            # var (_PROVIDER_DEFAULT_MODELS) or from OPENAI_MODEL_NAME lands
+            # here instead and would otherwise fall through to the plain OpenAI
+            # client holding a model name OpenAI has never heard of. Re-check
+            # the *resolved* name so `llm="ollama/x"` and OLLAMA_HOST agree.
             _has_provider_prefix = isinstance(model_name, str) and "/" in model_name
             # Auth profiles rotate inside LLM, so they force the custom-LLM path.
             if auth or _has_provider_prefix or getattr(self, "_failover_manager", None) is not None:

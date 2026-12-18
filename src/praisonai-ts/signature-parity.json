@@ -1205,7 +1205,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:638",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:629",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1817,7 +1817,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4422",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4425",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -7511,7 +7511,7 @@
       "issue": null,
       "key": "Agent.__init__.model",
       "owner": "praisonai-ts",
-      "reason": "Same resolution with distinct constructor shapes. TS calls `resolveDefaultModel()` (src/llm/default-model.ts), and Python calls `Agent._resolve_default_model` when the model is omitted. Both honor `OPENAI_MODEL_NAME` before `PRAISONAI_MODEL`, followed by the same credential scan and fallback."
+      "reason": "Both SDKs resolve the same default model when the caller omits it. OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback."
     },
     {
       "expires": null,

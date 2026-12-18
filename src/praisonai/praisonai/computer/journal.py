@@ -197,7 +197,8 @@ class ComputerRunJournal:
         except OSError as exc:
             logger.debug("Could not chmod runs root %s: %s", self.root_dir, exc)
 
-        self.run_id = run_id or f"run-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+        # A dot keeps adjacent numeric parts from matching the card scrubber.
+        self.run_id = run_id or f"run-{int(time.time())}.{uuid.uuid4().hex[:8]}"
         self.run_dir = _resolve_inside_root(self.root_dir, self.run_id)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         try:

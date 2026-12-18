@@ -38,6 +38,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install the engine packages from this checkout
+        working-directory: .
+        run: python -m pip install -e ./src/praisonai-agents -e ./src/praisonai pillow
       - name: Run the engine tests
         shell: bash
         env:

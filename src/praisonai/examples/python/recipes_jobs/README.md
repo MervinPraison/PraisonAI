@@ -1,18 +1,18 @@
 # Recipe Async Jobs Example
 
-This example demonstrates how to submit recipes as async jobs to a jobs server.
+This example demonstrates how to submit and poll a job on the Jobs server.
 
 ## Prerequisites
 
 ```bash
-pip install praisonai praisonaiagents httpx uvicorn
+pip install "praisonai[api]" httpx
 export OPENAI_API_KEY="your-api-key"
 ```
 
 ## Start the Jobs Server
 
 ```bash
-python -m uvicorn praisonai.jobs.server:create_app --port 8005 --factory
+praisonai serve jobs --port 8005
 ```
 
 ## Python Example
@@ -43,9 +43,6 @@ praisonai run submit "Task" --webhook-url https://example.com/callback
 
 # With idempotency
 praisonai run submit "Task" --idempotency-key order-123
-
-# With metadata
-praisonai run submit "Task" --metadata user=john --metadata priority=high
 ```
 
 ### Check status
@@ -83,11 +80,10 @@ praisonai run cancel <job_id>
 
 ## Key Features
 
-- **Server-based**: Jobs persist across restarts
+- **Server-based**: Use `praisonai serve jobs --db jobs.db` to persist jobs across server restarts.
 - **Webhooks**: Get notified when jobs complete
 - **Idempotency**: Prevent duplicate submissions
 - **Streaming**: Real-time progress updates
-- **Metadata**: Attach custom data to jobs
 
 ## Safe Defaults
 

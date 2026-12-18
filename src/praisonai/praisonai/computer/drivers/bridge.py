@@ -32,7 +32,7 @@ import threading
 import time
 from dataclasses import dataclass
 from enum import IntEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from praisonaiagents.computer.protocols import (
@@ -112,6 +112,15 @@ class MediaFrameKind(IntEnum):
 
 class MediaFrameError(ValueError):
     """Raised when encoding or decoding an invalid binary ``MediaFrame``."""
+
+
+class DesktopBridgeRPCError(RuntimeError):
+    """Raised when the desktop bridge returns a JSON-RPC 2.0 error object."""
+
+    def __init__(self, code: Optional[int], message: str) -> None:
+        self.code: Optional[int] = code
+        self.rpc_message: str = str(message or "")
+        super().__init__(f"DesktopBridge RPC error ({code}): {self.rpc_message}")
 
 
 @dataclass(frozen=True)
@@ -420,8 +429,11 @@ def resolve_ipc_endpoint(
     user_str = user if user is not None else (os.environ.get("USER") or os.environ.get("USERNAME"))
 
     if plat in ("darwin", "mac", "macos"):
+        # Always emit POSIX separators: callers may resolve a darwin endpoint while
+        # running the SDK/tests on Windows (Path would otherwise inject '\\').
+        home_posix = PurePosixPath(str(home_path).replace("\\", "/"))
         candidate = str(
-            home_path / "Library" / "Application Support" / "PraisonAI" / "computer.sock"
+            home_posix / "Library" / "Application Support" / "PraisonAI" / "computer.sock"
         )
         if len(candidate.encode("utf-8")) >= MAX_UNIX_SOCKET_PATH_BYTES:
             uid = os.getuid() if hasattr(os, "getuid") else _sanitize_user(user_str)
@@ -431,7 +443,8 @@ def resolve_ipc_endpoint(
         return ("named_pipe", rf"\\.\pipe\praisonai-computer-{_sanitize_user(user_str)}")
     xdg = str(xdg_runtime_dir) if xdg_runtime_dir is not None else os.environ.get("XDG_RUNTIME_DIR", "")
     if xdg.strip():
-        return ("unix", str(Path(xdg) / "praisonai-computer.sock"))
+        xdg_posix = PurePosixPath(str(xdg).replace("\\", "/"))
+        return ("unix", str(xdg_posix / "praisonai-computer.sock"))
     uid = os.getuid() if hasattr(os, "getuid") else _sanitize_user(user_str)
     return ("unix", f"/tmp/praisonai-{uid}/praisonai-computer.sock")
 
@@ -965,13 +978,18 @@ class DesktopBridgeDriver(BaseComputerDriver):
         timeout_s: float = 10.0,
         framed: bool = True,
         media_queue_size: int = 4,
+        audio_queue_size: int = 256,
         on_notification: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+        on_audio_frame: Optional[Callable[[MediaFrame], Any]] = None,
         _kernel32: Any = None,
         _transport_factory: Optional[Callable[[], Any]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         env_endpoint, env_token = get_bridge_env_pair()
+        self._explicit_endpoint: bool = endpoint is not None
+        self._explicit_token: bool = token is not None
+        self._env_snapshot: Tuple[str, str] = (env_endpoint, env_token)
         if endpoint is not None:
             self.transport = "named_pipe" if endpoint.startswith(_NAMED_PIPE_PREFIX) else "unix"
             self.endpoint = endpoint
@@ -988,12 +1006,15 @@ class DesktopBridgeDriver(BaseComputerDriver):
         self.timeout_s = float(timeout_s)
         self.framed = bool(framed)
         self._media_queue_size = max(1, int(media_queue_size))
+        self._audio_queue_size = max(1, int(audio_queue_size))
         self._on_notification = on_notification
+        self._on_audio_frame = on_audio_frame
         self._kernel32 = _kernel32
         self._transport_factory = _transport_factory
 
         self._sock: Any = None
         self._connected = False
+        self._ever_connected = False
         self._closing = False
         self._read_buf = bytearray()
         self._conn_lock = threading.RLock()
@@ -1019,6 +1040,12 @@ class DesktopBridgeDriver(BaseComputerDriver):
         self.dropped_media_frames: int = 0
         self.oversized_media_dropped: int = 0
 
+        self._audio_cond = threading.Condition()
+        self._audio_queue: Deque[MediaFrame] = deque(maxlen=self._audio_queue_size)
+        self.dropped_audio_frames: int = 0
+        self._audio_cb_lock = threading.Lock()
+        self._audio_callbacks: List[Callable[[MediaFrame], Any]] = []
+
     def register_notification_handler(
         self, method: str, callback: Callable[[Dict[str, Any]], Any]
     ) -> None:
@@ -1035,6 +1062,22 @@ class DesktopBridgeDriver(BaseComputerDriver):
             if handlers and callback in handlers:
                 handlers.remove(callback)
 
+    def register_audio_callback(
+        self, cb: Callable[[MediaFrame], Any]
+    ) -> None:
+        """Register a callback invoked on each incoming ``PCM16K_IN`` audio frame."""
+        with self._audio_cb_lock:
+            if cb not in self._audio_callbacks:
+                self._audio_callbacks.append(cb)
+
+    def unregister_audio_callback(
+        self, cb: Callable[[MediaFrame], Any]
+    ) -> None:
+        """Remove a previously registered audio frame callback."""
+        with self._audio_cb_lock:
+            if cb in self._audio_callbacks:
+                self._audio_callbacks.remove(cb)
+
     def connect(self) -> None:
         """Open connection to the local desktop IPC endpoint."""
         with self._conn_lock:
@@ -1042,9 +1085,27 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 return
             self._connect_locked()
 
+    def _refresh_endpoint_from_env(self) -> None:
+        """Re-read ``get_bridge_env_pair()`` when the bridge environment was rebound."""
+        env_endpoint, env_token = get_bridge_env_pair()
+        env_rebound = (env_endpoint, env_token) != self._env_snapshot
+        if env_endpoint and (not self._explicit_endpoint or env_rebound):
+            self.transport = (
+                "named_pipe" if env_endpoint.startswith(_NAMED_PIPE_PREFIX) else "unix"
+            )
+            self.endpoint = env_endpoint
+        if env_rebound or not self._explicit_token:
+            if env_token or not self._explicit_token:
+                self.token = env_token
+        self._env_snapshot = (env_endpoint, env_token)
+
     def _connect_locked(self) -> Any:
         if self._connected and self._sock is not None:
             return self._sock
+        if self._ever_connected:
+            self._refresh_endpoint_from_env()
+            if hasattr(self.fence, "reset"):
+                self.fence.reset(0)
         if self._transport_factory is not None:
             sock = self._transport_factory()
         elif self.transport == "named_pipe":
@@ -1071,11 +1132,14 @@ class DesktopBridgeDriver(BaseComputerDriver):
             self._pending_rpcs.clear()
         with self._media_cond:
             self._media_queue.clear()
+        with self._audio_cond:
+            self._audio_queue.clear()
         self._notif_queue = queue.Queue()
         self._sock = sock
 
         if not self.framed:
             self._connected = True
+            self._ever_connected = True
             return sock
 
         if isinstance(sock, socket.socket):
@@ -1141,6 +1205,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 )
 
         self._connected = True
+        self._ever_connected = True
         return sock
 
     def _ensure_connected(self) -> Any:
@@ -1275,23 +1340,40 @@ class DesktopBridgeDriver(BaseComputerDriver):
                     except MediaFrameError as exc:
                         logger.warning("Dropping invalid MediaFrame: %s", exc)
                         continue
-                    with self._media_cond:
-                        if len(self._media_queue) >= self._media_queue_size:
-                            if frame.kind == MediaFrameKind.JPEG:
-                                # Latest-wins: drop oldest JPEG frame first, else oldest entry
-                                dropped = False
-                                for idx, existing in enumerate(self._media_queue):
-                                    if existing.kind == MediaFrameKind.JPEG:
-                                        del self._media_queue[idx]
-                                        dropped = True
-                                        break
-                                if not dropped:
+                    if frame.kind == MediaFrameKind.PCM16K_IN:
+                        with self._audio_cond:
+                            if len(self._audio_queue) >= self._audio_queue_size:
+                                self._audio_queue.popleft()
+                                self.dropped_audio_frames += 1
+                            self._audio_queue.append(frame)
+                            self._audio_cond.notify_all()
+                        with self._audio_cb_lock:
+                            audio_cbs = list(self._audio_callbacks)
+                        if self._on_audio_frame is not None:
+                            audio_cbs.insert(0, self._on_audio_frame)
+                        for cb in audio_cbs:
+                            try:
+                                cb(frame)
+                            except Exception:
+                                logger.exception("Error in DesktopBridge audio frame callback")
+                    else:
+                        with self._media_cond:
+                            if len(self._media_queue) >= self._media_queue_size:
+                                if frame.kind == MediaFrameKind.JPEG:
+                                    # Latest-wins: drop oldest JPEG frame first, else oldest entry
+                                    dropped = False
+                                    for idx, existing in enumerate(self._media_queue):
+                                        if existing.kind == MediaFrameKind.JPEG:
+                                            del self._media_queue[idx]
+                                            dropped = True
+                                            break
+                                    if not dropped:
+                                        self._media_queue.popleft()
+                                else:
                                     self._media_queue.popleft()
-                            else:
-                                self._media_queue.popleft()
-                            self.dropped_media_frames += 1
-                        self._media_queue.append(frame)
-                        self._media_cond.notify_all()
+                                self.dropped_media_frames += 1
+                            self._media_queue.append(frame)
+                            self._media_cond.notify_all()
         except BaseException as exc:
             if not self._closing:
                 demux_exc = exc
@@ -1301,6 +1383,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 if demux_exc is not None
                 else ConnectionError("Desktop bridge closed connection")
             )
+            self._invalidate_connection(expected_sock=sock)
             with self._pending_lock:
                 self._demux_error = final_err
                 pending = list(self._pending_rpcs.values())
@@ -1310,6 +1393,8 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 ev.set()
             with self._media_cond:
                 self._media_cond.notify_all()
+            with self._audio_cond:
+                self._audio_cond.notify_all()
             self._notif_queue.put(None)
 
     def _readline(self, sock: Any) -> bytes:
@@ -1388,9 +1473,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
             resp = box["response"]
             if resp.get("error"):
                 err = resp["error"]
-                raise RuntimeError(
-                    f"DesktopBridge RPC error ({err.get('code')}): {err.get('message')}"
-                )
+                raise DesktopBridgeRPCError(err.get("code"), str(err.get("message", "")))
             return resp.get("result")
 
         # Legacy NDJSON (framed=False)
@@ -1430,9 +1513,7 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 )
             if resp.get("error"):
                 err = resp["error"]
-                raise RuntimeError(
-                    f"DesktopBridge RPC error ({err.get('code')}): {err.get('message')}"
-                )
+                raise DesktopBridgeRPCError(err.get("code"), str(err.get("message", "")))
             return resp.get("result")
 
     def send_stop(self, reason: str = "user") -> None:
@@ -1492,6 +1573,141 @@ class DesktopBridgeDriver(BaseComputerDriver):
             except Exception:
                 self._invalidate_connection(expected_sock=sock)
                 raise
+
+    def recv_audio_frame(self, timeout_s: float = 0.1) -> Optional[MediaFrame]:
+        """Receive the next queued ``PCM16K_IN`` audio frame, or ``None`` on timeout."""
+        if not self.framed:
+            return None
+        if not self._connected and not self._closing:
+            try:
+                self._ensure_connected()
+            except Exception as exc:
+                logger.debug("recv_audio_frame reconnect skipped: %s", exc)
+                return None
+        wait_s = max(0.0, float(timeout_s))
+        deadline = time.monotonic() + wait_s
+        with self._audio_cond:
+            while not self._audio_queue:
+                if self._closing or self._demux_error is not None:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._audio_cond.wait(timeout=remaining)
+            return self._audio_queue.popleft()
+
+    def start_audio(self, aec_enabled: bool = True) -> Dict[str, Any]:
+        """Start desktop microphone capture & TTS playback audio pipeline."""
+        res = self.call_rpc("start_audio", {"aec_enabled": bool(aec_enabled)})
+        if isinstance(res, dict):
+            return dict(res)
+        return {"ok": True if res is None else bool(res)}
+
+    def stop_audio(self) -> Dict[str, Any]:
+        """Stop desktop microphone capture & TTS playback audio pipeline."""
+        res = self.call_rpc("stop_audio", {})
+        if isinstance(res, dict):
+            return dict(res)
+        return {"ok": True if res is None else bool(res)}
+
+    def barge_in_audio(self) -> Dict[str, Any]:
+        """Immediately flush queued TTS playback audio on user barge-in."""
+        res = self.call_rpc("barge_in_audio", {})
+        if isinstance(res, dict):
+            return dict(res)
+        return {"ok": True if res is None else bool(res)}
+
+    def audio_devices(self) -> List[Dict[str, Any]]:
+        """List available desktop audio input/output devices."""
+        res = self.call_rpc("audio_devices", {})
+        if isinstance(res, list):
+            return [dict(item) for item in res if isinstance(item, dict)]
+        return []
+
+    def audio_status(self) -> Dict[str, Any]:
+        """Query current desktop audio capture/playback engine status."""
+        res = self.call_rpc("audio_status", {})
+        return dict(res) if isinstance(res, dict) else {}
+
+    def voice_status(
+        self,
+        active: Optional[bool] = None,
+        voice_state: Optional[str] = None,
+        caption: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update desktop HUD voice status indicator and optional caption."""
+        params: Dict[str, Any] = {}
+        if active is not None:
+            params["active"] = bool(active)
+        if voice_state is not None:
+            params["voice_state"] = str(voice_state)
+        if caption is not None:
+            params["caption"] = str(caption)
+        res = self.call_rpc("voice_status", params)
+        if isinstance(res, dict):
+            return dict(res)
+        return {"ok": True if res is None else bool(res)}
+
+    def send_tts_pcm24k(
+        self,
+        pcm_bytes: bytes,
+        generation: int = 0,
+        *,
+        pace: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> int:
+        """Stream 24 kHz 16-bit LE mono PCM audio as 20 ms (960-byte) ``PCM24K_OUT`` frames.
+
+        When ``pace=True`` and the payload exceeds the initial 1.5 s pre-buffer
+        (75 chunks), frames after the pre-buffer are paced at 18 ms intervals so
+        long spoken replies do not overflow the native playback queue. Passing
+        ``cancel_event`` allows barge-in to interrupt streaming immediately.
+
+        Returns the number of frames transmitted.
+        """
+        data = bytes(pcm_bytes or b"")
+        if not data:
+            return 0
+        chunk_bytes = 960  # 20 ms @ 24 kHz, 16-bit mono (480 samples * 2 bytes)
+        prebuffer_chunks = 75  # 1.5 s initial pre-buffer sent immediately
+        pace_interval_s = 0.018
+        seq_tag = int(generation) & 0xFFFFFFFF
+        chunks = [
+            data[offset : offset + chunk_bytes]
+            for offset in range(0, len(data), chunk_bytes)
+        ]
+        should_pace = bool(pace) and len(chunks) > prebuffer_chunks
+        sent = 0
+        for idx, chunk in enumerate(chunks):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if should_pace and idx >= prebuffer_chunks:
+                if cancel_event is not None:
+                    if cancel_event.wait(pace_interval_s):
+                        break
+                else:
+                    time.sleep(pace_interval_s)
+            frame = MediaFrame(
+                kind=MediaFrameKind.PCM24K_OUT,
+                timestamp=time.time(),
+                seq=seq_tag,
+                payload=chunk,
+            )
+            self.send_media_frame(frame)
+            sent += 1
+        return sent
+
+    def get_permissions(self) -> Dict[str, Any]:
+        """Query desktop OS permission status (screen, accessibility, microphone)."""
+        res = self.call_rpc("get_permissions", {})
+        return dict(res) if isinstance(res, dict) else {}
+
+    def request_microphone_permission(self) -> Dict[str, Any]:
+        """Prompt the user / OS to grant microphone permission via the desktop bridge."""
+        res = self.call_rpc("request_microphone_permission", {})
+        if isinstance(res, dict):
+            return dict(res)
+        return {"granted": bool(res)}
 
     def _recv_exact(self, sock: Any, n: int) -> bytes:
         buf = bytearray()
@@ -1554,12 +1770,15 @@ class DesktopBridgeDriver(BaseComputerDriver):
         img_bytes = base64.b64decode(res["image_b64"])
         raw_gen = res.get("generation_id")
         if isinstance(raw_gen, int) and raw_gen >= 1:
-            while self.fence.current_generation < raw_gen:
-                self.fence.advance()
+            if raw_gen < self.fence.current_generation and hasattr(self.fence, "reset"):
+                self.fence.reset(raw_gen)
+            else:
+                while self.fence.current_generation < raw_gen:
+                    self.fence.advance()
             gen_id = raw_gen
         else:
             gen_id = self.fence.current_generation
-        return FrameEnvelope(
+        frame = FrameEnvelope(
             image_bytes=img_bytes,
             mime_type=str(res.get("mime_type", "image/jpeg")),
             width=int(res["width"]),
@@ -1569,15 +1788,34 @@ class DesktopBridgeDriver(BaseComputerDriver):
             geometry=geom,
             display_id=str(res.get("display_id", geom.display_id)),
         )
+        secure_rects_masked = bool(res.get("secure_rects_masked", False))
+        secure_rects_truncated = bool(res.get("secure_rects_truncated", False))
+        raw_secure_count = res.get("secure_rects_count", 0)
+        try:
+            secure_rects_count = max(0, int(raw_secure_count or 0))
+        except (TypeError, ValueError):
+            secure_rects_count = 0
+        meta: Dict[str, Any] = {
+            "secure_rects_masked": secure_rects_masked and not secure_rects_truncated,
+            "secure_rects_count": secure_rects_count,
+            "secure_rects_truncated": secure_rects_truncated,
+        }
+        raw_masked_rects = res.get("masked_secure_rects")
+        if isinstance(raw_masked_rects, list):
+            meta["masked_secure_rects"] = list(raw_masked_rects)
+        frame.metadata = meta  # type: ignore[attr-defined]
+        return frame
 
     def snapshot_a11y(
         self,
         pid: Optional[int] = None,
         redact_secrets: bool = True,
+        display_id: Optional[str] = None,
     ) -> A11yTree:
-        res = self.call_rpc(
-            "snapshot_a11y", {"pid": pid, "redact_secrets": redact_secrets}
-        ) or {}
+        params: Dict[str, Any] = {"pid": pid, "redact_secrets": redact_secrets}
+        if display_id is not None and str(display_id).strip():
+            params["display_id"] = str(display_id).strip()
+        res = self.call_rpc("snapshot_a11y", params) or {}
 
         def _parse_node(raw: Dict[str, Any]) -> A11yNode:
             b = raw.get("bounds")
@@ -1621,6 +1859,9 @@ class DesktopBridgeDriver(BaseComputerDriver):
                 blocked_reason="stale_fence",
                 message="stale_generation_id",
             )
+        resolved_app_name = (action.app_name or "").strip()
+        if not resolved_app_name and (action.verb or "").strip().lower() == "launch":
+            resolved_app_name = (action.text or "").strip()
         params: Dict[str, Any] = {
             "verb": action.verb,
             "point": {"x": action.point.x, "y": action.point.y}
@@ -1636,13 +1877,26 @@ class DesktopBridgeDriver(BaseComputerDriver):
             "delta_y": action.delta_y,
             "target_ref": action.target_ref,
             "target_pid": action.target_pid,
-            "app_name": action.app_name,
             "display_id": action.display_id,
             "generation_id": action.generation_id,
             "duration_ms": action.duration_ms,
             "metadata": action.metadata,
         }
-        res = self.call_rpc("execute_action", params) or {}
+        if resolved_app_name:
+            params["app_name"] = resolved_app_name
+        try:
+            res = self.call_rpc("execute_action", params) or {}
+        except DesktopBridgeRPCError as exc:
+            if exc.code in (-32602, -32004):
+                reason_tag = "invalid_params" if exc.code == -32602 else "action_blocked"
+                return ActionResult(
+                    success=False,
+                    delivered_via="desktop_bridge",
+                    blocked_reason=f"rpc_{exc.code}:{reason_tag}",
+                    message=exc.rpc_message or str(exc),
+                    metadata={"rpc_error_code": exc.code},
+                )
+            raise
         return ActionResult(
             success=bool(res.get("success", False)),
             action_id=str(res.get("action_id", "")),
@@ -1706,6 +1960,8 @@ class DesktopBridgeDriver(BaseComputerDriver):
 
         with self._media_cond:
             self._media_cond.notify_all()
+        with self._audio_cond:
+            self._audio_cond.notify_all()
 
         demux_t = self._demux_thread
         self._demux_thread = None
@@ -1720,6 +1976,8 @@ class DesktopBridgeDriver(BaseComputerDriver):
 
         with self._media_cond:
             self._media_queue.clear()
+        with self._audio_cond:
+            self._audio_queue.clear()
 
         super().close()
 
@@ -1736,6 +1994,7 @@ __all__ = [
     "WireChannel",
     "MediaFrameKind",
     "MediaFrameError",
+    "DesktopBridgeRPCError",
     "MediaFrame",
     "encode_wire_frame",
     "decode_wire_frame",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
+import os
 import re
 import sys
 import time
@@ -95,10 +96,180 @@ _KEY_ALIASES: Dict[str, str] = {
 }
 
 _COMPOSITE_CONNECTOR_RE = re.compile(r"(?:;|\b(?:and|then)\b)", re.IGNORECASE)
+_LAUNCH_COMPOUND_RE = re.compile(
+    r"(?:\s+(?:and|then|to)\s+\S|\b(?:click|type)\s+)",
+    re.IGNORECASE,
+)
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|kindly)[,\s]+|(?:can|could|would|will)\s+you(?:\s+please)?[,\s]+)+",
+    re.IGNORECASE,
+)
+_POLITE_SUFFIX_RE = re.compile(r"(?:[,\s]+please)+$", re.IGNORECASE)
+_LAUNCH_TARGET_PREFIX_RE = re.compile(
+    r"^(?:the|my|a|an|this|our|up)\s+",
+    re.IGNORECASE,
+)
+_APP_SUFFIX_RE = re.compile(r"\s+(?:app|application)$", re.IGNORECASE)
+_BARE_LAUNCH_DETERMINERS = frozenset({"the", "my", "a", "an", "this", "our", "up"})
+_NON_APP_TARGETS = frozenset(
+    {
+        "downloads",
+        "desktop",
+        "documents",
+        "pictures",
+        "movies",
+        "home",
+        "trash",
+        "email",
+        "inbox",
+        "folder",
+        "file",
+        "window",
+        "tab",
+        "new tab",
+        "new window",
+        "link",
+        "page",
+        "menu",
+        "document",
+        "it",
+        "this",
+        "that",
+        "up",
+    }
+)
+_APP_ALIASES: Dict[str, str] = {
+    "terminal": "Terminal",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "safari": "Safari",
+    "finder": "Finder",
+    "notes": "Notes",
+    "slack": "Slack",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    "code": "Visual Studio Code",
+    "calculator": "Calculator",
+    "calendar": "Calendar",
+    "messages": "Messages",
+    "mail": "Mail",
+    "spotify": "Spotify",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
+    "firefox": "Firefox",
+    "brave": "Brave Browser",
+    "brave browser": "Brave Browser",
+    "arc": "Arc",
+    "xcode": "Xcode",
+    "notion": "Notion",
+    "figma": "Figma",
+    "discord": "Discord",
+    "music": "Music",
+    "photos": "Photos",
+    "preview": "Preview",
+    "textedit": "TextEdit",
+    "text edit": "TextEdit",
+    "activity monitor": "Activity Monitor",
+}
+_SAFE_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+&-]{0,59}$")
 _URL_HINT_RE = re.compile(
     r"^(?:https?://\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$",
     re.IGNORECASE,
 )
+
+
+def _is_known_or_installed_app(
+    target: str,
+    platform_name: Optional[str] = None,
+) -> Optional[str]:
+    """Return canonical app name iff *target* is a known alias or verified installed app.
+
+    Never returns a value for generic nouns, folders, or unverified targets
+    (e.g. ``"Downloads"``, ``"Downloads Folder"``, ``"email"``, ``"my budget spreadsheet"``)
+    so those route cleanly to the VLM planner instead of hijacking Tier-0 launch.
+    """
+    cleaned = str(target or "").strip().strip("\"'")
+    if not cleaned:
+        return None
+    cleaned = _APP_SUFFIX_RE.sub("", cleaned).strip()
+    if cleaned.lower().endswith(".app"):
+        cleaned = cleaned[:-4].strip()
+    if not cleaned or len(cleaned) > 60 or len(cleaned.split()) > 4:
+        return None
+    if any(ch in cleaned for ch in ("/", "\\", "~")):
+        return None
+
+    low = re.sub(r"\s+", " ", cleaned).lower()
+    if low in _NON_APP_TARGETS:
+        return None
+
+    plat = str(platform_name or sys.platform).strip().lower()
+    is_darwin = plat.startswith("darwin") or plat == "macos"
+
+    if low in ("settings", "system settings", "system preferences"):
+        return "System Settings" if is_darwin else "Settings"
+    if low == "zoom":
+        return "zoom.us" if is_darwin else "Zoom"
+    if low in _APP_ALIASES:
+        return _APP_ALIASES[low]
+
+    if is_darwin and _SAFE_APP_NAME_RE.match(cleaned):
+        app_dirs = (
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            os.path.expanduser("~/Applications"),
+        )
+        for app_dir in app_dirs:
+            direct = os.path.join(app_dir, f"{cleaned}.app")
+            if os.path.isdir(direct):
+                return cleaned
+            try:
+                with os.scandir(app_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.lower().endswith(".app") and name[:-4].lower() == low:
+                            if entry.is_dir():
+                                return name[:-4]
+            except OSError:
+                continue
+
+    return None
+
+
+def _normalize_launch_target(
+    raw_target: str,
+    platform_name: Optional[str] = None,
+) -> Optional[Tuple[str, bool]]:
+    """Normalize a single-intent Tier-0 launch target into ``(target, is_url)`` or ``None``."""
+    target = re.sub(r"[.!?]+$", "", (raw_target or "").strip()).strip()
+    target = _POLITE_SUFFIX_RE.sub("", target).strip()
+    if not target:
+        return None
+    if _COMPOSITE_CONNECTOR_RE.search(target) or _LAUNCH_COMPOUND_RE.search(target):
+        return None
+    while True:
+        updated = _LAUNCH_TARGET_PREFIX_RE.sub("", target).strip()
+        if updated == target:
+            break
+        target = updated
+    target = re.sub(r"[.!?]+$", "", target).strip().strip("\"'")
+    if not target or target.lower() in _BARE_LAUNCH_DETERMINERS:
+        return None
+    is_url = bool(_URL_HINT_RE.match(target))
+    if is_url:
+        return target, True
+    canonical = _is_known_or_installed_app(target, platform_name=platform_name)
+    if canonical is None:
+        stripped = re.sub(
+            r"\s+(?:app|application|window)$", "", target, flags=re.IGNORECASE
+        ).strip()
+        if stripped and stripped != target and stripped.lower() not in _BARE_LAUNCH_DETERMINERS:
+            canonical = _is_known_or_installed_app(stripped, platform_name=platform_name)
+    if canonical is None:
+        return None
+    return canonical, False
 
 
 def _is_browser_app(app_name: str) -> bool:
@@ -165,7 +336,7 @@ class InstantCommandGrammar:
 
     _PRESS_RE = re.compile(r"^(?:press|hit|tap)\s+(?:the\s+)?([a-z0-9_-]+)(?:\s+key)?$")
     _SCROLL_RE = re.compile(r"^scroll\s+(up|down|left|right)(?:\s+(\d+))?$")
-    _OPEN_RE = re.compile(r"^open\s+(.+)$", re.IGNORECASE)
+    _OPEN_RE = re.compile(r"^(?:open|launch)\s+(.+)$", re.IGNORECASE)
 
     def __init__(
         self,
@@ -174,7 +345,8 @@ class InstantCommandGrammar:
         clock: Callable[[], float] = time.monotonic,
         repeat_window_s: float = 15.0,
     ) -> None:
-        self.platform_name = str(platform_name or sys.platform).strip().lower()
+        self._platform = str(platform_name or sys.platform).strip().lower()
+        self.platform_name = self._platform
         self._clock = clock
         self.repeat_window_s = max(0.0, float(repeat_window_s))
         self._last_action: Optional[ComputerAction] = None
@@ -201,6 +373,18 @@ class InstantCommandGrammar:
         raw_trimmed = (utterance or "").strip()
         if not raw_trimmed:
             return None
+        # Unwrap LocalDuplexSession mid-flight correction framing
+        # ("Previous request: ...; correction: Open terminal window.") so direct
+        # Tier-0 voice commands still execute instantaneously.
+        m_corr = re.match(
+            r"^previous\s+request:.*?;\s*correction:\s*(.+)$",
+            raw_trimmed,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_corr:
+            raw_trimmed = m_corr.group(1).strip()
+            if not raw_trimmed:
+                return None
         if ";" in raw_trimmed:
             return None
 
@@ -331,17 +515,28 @@ class InstantCommandGrammar:
                 ComputerAction(verb="press", key=mapped, metadata={"tier": "T0"})
             )
 
-        m_open = self._OPEN_RE.match(raw_trimmed.rstrip(".!?").strip())
+        open_candidate = re.sub(r"[.!?]+$", "", raw_trimmed).strip()
+        open_candidate = _POLITE_PREFIX_RE.sub("", open_candidate).strip()
+        open_candidate = _POLITE_SUFFIX_RE.sub("", open_candidate).strip()
+        m_open = self._OPEN_RE.match(open_candidate)
         if m_open:
-            target = m_open.group(1).strip()
-            if target and not _COMPOSITE_CONNECTOR_RE.search(target):
-                is_url = bool(_URL_HINT_RE.match(target))
+            normalized = _normalize_launch_target(
+                m_open.group(1), platform_name=self._platform
+            )
+            if normalized is not None:
+                target, is_url = normalized
                 return self._remember(
                     ComputerAction(
                         verb="launch",
                         text=target,
                         app_name="" if is_url else target,
-                        metadata={"tier": "T0", "target": target, "is_url": is_url},
+                        metadata={
+                            "tier": "T0",
+                            "target": target,
+                            "is_url": is_url,
+                            "label": f"Open {target}",
+                            "thought": f"Opening {target} directly via Tier-0 instant command.",
+                        },
                     )
                 )
 
@@ -748,6 +943,27 @@ class LatencyEngine:
             )
         return str(did) if did is not None and str(did).strip() else None
 
+    @staticmethod
+    def _call_with_optional_display_id(
+        fn: Callable[..., Any],
+        *args: Any,
+        display_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Any:
+        if display_id is None:
+            return fn(*args, **kwargs)
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_kw = "display_id" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return fn(*args, display_id=display_id, **kwargs)
+        return fn(*args, **kwargs)
+
     def _query_window_at(
         self,
         point: Any,
@@ -836,11 +1052,16 @@ class LatencyEngine:
 
             recheck_fn = getattr(safety_mod, "recheck_confirmation_drift", None)
             if callable(recheck_fn):
+                recheck_kwargs: Dict[str, Any] = {
+                    "before_app": pre_frontmost,
+                    "after_app": post_frontmost,
+                }
+                if action.point is not None:
+                    recheck_kwargs["anchor_norm"] = action.point
                 safe, reason = recheck_fn(
                     before_frame if post_frame is not None else None,
                     post_frame,
-                    before_app=pre_frontmost,
-                    after_app=post_frontmost,
+                    **recheck_kwargs,
                 )
                 if not safe:
                     return str(reason or "toctou_drift")
@@ -878,13 +1099,20 @@ class LatencyEngine:
             if (self.frame_fence is not None and hasattr(self.frame_fence, "current_generation"))
             else (frame.generation_id if frame is not None else action.generation_id)
         )
+        resolved_app = (
+            action.app_name
+            if (action.verb == "launch" and action.app_name)
+            else (frontmost_app or action.app_name or "")
+        )
+        resolved_display_id = self._resolve_action_display_id(action, frame)
         req = ConfirmPillRequest(
             request_id=f"confirm-{action_id}",
             action=action,
             reason=reason or "confirmation_required",
             risk_level=risk_level or "high",
             anchor=action.point,
-            app_name=frontmost_app or action.app_name,
+            app_name=resolved_app,
+            display_id=resolved_display_id,
         )
 
         freeze_cm = getattr(self.safety, "confirm_pill_freeze", None)
@@ -1055,6 +1283,10 @@ class LatencyEngine:
             risk_level = "medium"
 
         if decision in {"confirm", "require_confirmation"}:
+            # GUIDE and DRY_RUN never dispatch OS input; skip Stage-5 ConfirmPill
+            # prompts while keeping Stage-1/2 hard deny blocks above intact.
+            if self.mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
+                return None, frontmost_app, target_window_app
             pill_blocked = self._run_confirmation_pill(
                 action,
                 action_id=action_id,
@@ -1178,16 +1410,24 @@ class LatencyEngine:
         after_frame: Optional[FrameEnvelope] = None
         after_a11y: Optional[A11yTree] = None
         after_app = before_app
+        verify_display_id = self._resolve_action_display_id(action, before_frame)
         try:
             _, after_app = self.driver.frontmost_app()
         except Exception as exc:
             logger.debug("Post-action frontmost_app failed: %s", exc)
         try:
-            after_frame = self.driver.capture_frame()
+            after_frame = self._call_with_optional_display_id(
+                self.driver.capture_frame,
+                display_id=verify_display_id,
+            )
         except Exception as exc:
             logger.debug("Post-action capture_frame failed: %s", exc)
         try:
-            after_a11y = self.driver.snapshot_a11y(redact_secrets=True)
+            after_a11y = self._call_with_optional_display_id(
+                self.driver.snapshot_a11y,
+                display_id=verify_display_id,
+                redact_secrets=True,
+            )
         except Exception as exc:
             logger.debug("Post-action snapshot_a11y failed: %s", exc)
 
@@ -1382,8 +1622,13 @@ class LatencyEngine:
                 label=label
                 or f"{action.verb} {action.text or action.key or action.target_ref or ''}".strip(),
             )
+            guide_display_id = self._resolve_action_display_id(action, frame)
             if self.overlay is not None:
-                self.overlay.show_annotation(annotation)
+                self._call_with_optional_display_id(
+                    self.overlay.show_annotation,
+                    annotation,
+                    display_id=guide_display_id,
+                )
             res = ActionResult(
                 success=True,
                 action_id=action_id,
