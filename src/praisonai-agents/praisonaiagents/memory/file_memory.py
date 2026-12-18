@@ -366,6 +366,8 @@ class FileMemory:
             raise TimeoutError("Memory batch deadline expired before preparation")
 
         memory_type = normalized[0][0]
+        if memory_type == "short_term" and self.config["short_term_limit"] <= 0:
+            raise ValueError("Short-term memory has no capacity for this atomic batch")
         filepath = (
             self.short_term_file
             if memory_type == "short_term"
@@ -398,7 +400,7 @@ class FileMemory:
                                 "Atomic short-term batch would require "
                                 "cross-file auto-promotion"
                             )
-                        items = items[-limit:] if limit else []
+                        items = items[-limit:]
                     else:
                         items.sort(key=lambda item: item.importance, reverse=True)
                         items = items[:limit]
@@ -541,37 +543,48 @@ class FileMemory:
                 importance=importance
             )
             
-            self._short_term.append(item)
-            
-            # Enforce limit (rolling buffer)
+            previous_items = self._short_term
             limit = self.config["short_term_limit"]
-            if len(self._short_term) > limit:
-                # Before removing, check if should promote to long-term
-                if self.config["auto_promote"]:
-                    try:
-                        self._auto_promote_to_long_term()
-                    except OSError as exc:
-                        if limit <= 0:
-                            # A zero-sized buffer cannot retain an insert for retry.
-                            self._short_term.pop()
-                            raise
-                        # A healthy short-term store can still accept the insert.
-                        logger.warning("Could not auto-promote short-term memory: %s", exc)
-                    except Exception:
-                        self._short_term.pop()
+            if limit <= 0:
+                if not self.config["auto_promote"] or importance < self.config["importance_threshold"]:
+                    raise ValueError("Short-term memory has no capacity for this item")
+                # Zero capacity can only write to long-term. Leave previously
+                # saved short-term data alone when switching to this mode.
+                self._short_term = [item]
+                try:
+                    retained_ids = self._auto_promote_to_long_term()
+                finally:
+                    self._short_term = previous_items
+                if item.id not in retained_ids:
+                    raise ValueError("Long-term memory has no capacity for this item")
+                stored_type = "long_term"
+            else:
+                self._short_term = previous_items + [item]
+                promoted_ids = set()
+                try:
+                    if len(self._short_term) > limit:
+                        if self.config["auto_promote"]:
+                            try:
+                                promoted_ids = self._auto_promote_to_long_term()
+                            except OSError as exc:
+                                logger.warning("Could not auto-promote short-term memory: %s", exc)
+                        self._short_term = self._short_term[-limit:]
+                    if self._save_short_term() is False:
+                        raise OSError("Failed to persist short-term memory")
+                    stored_type = "short_term"
+                except OSError:
+                    self._short_term = previous_items
+                    if item.id not in promoted_ids:
                         raise
-                
-                # Remove oldest items
-                self._short_term = self._short_term[-limit:] if limit else []
-            
-            self._save_short_term()
-            self._log(f"Added short-term memory: {content[:50]}...")
-            
-            # Emit trace event
-            self._emit_memory_event("store", "short_term", len(content), metadata=metadata)
-            
+                    stored_type = "long_term"
+                except Exception:
+                    self._short_term = previous_items
+                    raise
+
+            self._log(f"Added {stored_type} memory: {content[:50]}...")
+            self._emit_memory_event("store", stored_type, len(content), metadata=metadata)
             return item.id
-    
+
     def get_short_term(self, limit: Optional[int] = None) -> List[MemoryItem]:
         """Get short-term memories, most recent first."""
         with self._lock:
@@ -612,7 +625,11 @@ class FileMemory:
             except Exception:
                 self._long_term = previous_items
                 raise
-            self._log(f"Auto-promoted {len(promoted)} items to long-term memory")
+            retained = {item.id for item in items}
+            promoted_ids = {item.id for item in promoted if item.id in retained}
+            self._log(f"Auto-promoted {len(promoted_ids)} items to long-term memory")
+            return promoted_ids
+        return set()
     
     # -------------------------------------------------------------------------
     #                          Long-Term Memory

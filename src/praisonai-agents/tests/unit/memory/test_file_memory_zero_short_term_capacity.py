@@ -15,14 +15,21 @@ def test_zero_capacity_discards_short_term_but_still_promotes(tmp_path, auto_pro
         base_path=str(tmp_path),
         config={"short_term_limit": 0, "auto_promote": auto_promote},
     )
-    memory.add_short_term("important", importance=1.0)
-    memory.add_short_term("ordinary", importance=0.1)
+    if auto_promote:
+        promoted_id = memory.add_short_term("important", importance=1.0)
+    else:
+        with pytest.raises(ValueError, match="no capacity"):
+            memory.add_short_term("important", importance=1.0)
+    with pytest.raises(ValueError, match="no capacity"):
+        memory.add_short_term("ordinary", importance=0.1)
 
     assert memory.get_short_term() == []
     reopened = FileMemory(user_id="zero-capacity", base_path=str(tmp_path))
     assert reopened.get_short_term() == []
     expected = ["important"] if auto_promote else []
     assert [item.content for item in reopened.get_long_term()] == expected
+    if auto_promote:
+        assert reopened.get_long_term()[0].id == promoted_id
 
 
 def test_zero_capacity_discards_atomic_batch(tmp_path):
@@ -38,11 +45,12 @@ def test_zero_capacity_discards_atomic_batch(tmp_path):
         base_path=str(tmp_path),
         config={"short_term_limit": 0, "auto_promote": False},
     )
-    memory.commit_memory_batch(
-        [("add_short_term", ("first",), {}), ("add_short_term", ("second",), {})],
-        deadline=time.monotonic() + 30,
-        commit_guard=CommitGuard(),
-    )
+    with pytest.raises(ValueError, match="no capacity"):
+        memory.commit_memory_batch(
+            [("add_short_term", ("first",), {}), ("add_short_term", ("second",), {})],
+            deadline=time.monotonic() + 30,
+            commit_guard=CommitGuard(),
+        )
     assert memory.get_short_term() == []
     assert FileMemory(user_id="zero-batch", base_path=str(tmp_path)).get_short_term() == []
 
@@ -138,4 +146,35 @@ def test_unexpected_promotion_error_does_not_commit_positive_capacity_insert(
         memory.add_short_term("new ordinary item", importance=0.1)
     assert [item.id for item in memory.get_short_term()] == [prior_id]
     assert memory.short_term_file.read_bytes() == previous_bytes
+    assert memory.get_long_term() == []
+
+
+def test_short_term_write_failure_never_reports_stored(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from praisonaiagents.tools.memory import store_memory
+
+    memory = FileMemory(user_id="short-save-failure", base_path=tmp_path)
+    prior_id = memory.add_short_term("prior item")
+    monkeypatch.setattr(
+        memory, "_save_short_term", lambda: False,
+    )
+
+    with pytest.raises(OSError, match="Failed to persist"):
+        memory.store_short_term("next item")
+    result = store_memory("new tool item", "short_term", state=SimpleNamespace(memory=memory))
+    assert result.startswith("Error storing memory:")
+    assert [item.id for item in memory.get_short_term()] == [prior_id]
+    saved = FileMemory(user_id=memory.user_id, base_path=tmp_path)
+    assert [item.id for item in saved.get_short_term()] == [prior_id]
+
+
+def test_zero_capacity_long_term_rejection_does_not_claim_a_write(tmp_path):
+    memory = FileMemory(
+        user_id="no-capacity",
+        base_path=tmp_path,
+        config={"short_term_limit": 0, "auto_promote": True, "long_term_limit": 0},
+    )
+    with pytest.raises(ValueError, match="Long-term memory has no capacity"):
+        memory.store_short_term("important item", importance=1.0)
+    assert memory.get_short_term() == []
     assert memory.get_long_term() == []
