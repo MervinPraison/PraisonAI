@@ -984,12 +984,15 @@ def _count_redactions_in_obj(obj: Any) -> Tuple[int, int]:
     elif isinstance(obj, Mapping):
         if obj.get("secure") is True or obj.get("password_masked") is True:
             pw_count += 1
-        if isinstance(obj.get("password_fields_masked"), int):
-            pw_count += max(0, obj["password_fields_masked"])
-        if isinstance(obj.get("secure_rects_masked"), int):
-            pw_count += max(0, obj["secure_rects_masked"])
-        if isinstance(obj.get("redacted_count"), int):
-            secret_count += max(0, obj["redacted_count"])
+        pw_masked = obj.get("password_fields_masked")
+        if isinstance(pw_masked, int) and not isinstance(pw_masked, bool):
+            pw_count += max(0, pw_masked)
+        rects_masked = obj.get("secure_rects_masked")
+        if isinstance(rects_masked, int) and not isinstance(rects_masked, bool):
+            pw_count += max(0, rects_masked)
+        redacted = obj.get("redacted_count")
+        if isinstance(redacted, int) and not isinstance(redacted, bool):
+            secret_count += max(0, redacted)
         for k, v in obj.items():
             if k in ("password_fields_masked", "secure_rects_masked", "redacted_count"):
                 continue
@@ -1629,6 +1632,32 @@ def _node_field(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _secure_frame_diagnostics(
+    frame: Any,
+    a11y_tree: Any,
+    *,
+    app_name: str = "",
+    display_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build scrubbed diagnostics for a held ``unmaskable_secure_frame``."""
+    fmeta = getattr(frame, "metadata", None)
+    if not isinstance(fmeta, Mapping):
+        fmeta = {}
+    reported_count = fmeta.get("secure_rects_count")
+    resolved_app = str(_node_field(a11y_tree, "app_name", "") or "") or str(app_name or "")
+    resolved_display = str(getattr(frame, "display_id", None) or display_id or "")
+    return {
+        "app_name": scrub_text(resolved_app),
+        "display_id": scrub_text(resolved_display),
+        "secure_rects_truncated": fmeta.get("secure_rects_truncated") is True,
+        "secure_rects_masked": fmeta.get("secure_rects_masked") is True,
+        "secure_rects_count": reported_count
+        if type(reported_count) is int and reported_count >= 0
+        else None,
+        "tree_truncated": bool(_node_field(a11y_tree, "truncated", False)),
+    }
 
 
 def _capture_a11y_context(max_nodes: int = 50, pid: Optional[int] = None) -> Dict[str, Any]:
@@ -7169,26 +7198,12 @@ class ComputerManager:
                     # Mask secure/password field pixels before recording or sending to model.
                     safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
                     if not safe_to_emit:
-                        fmeta_diag = getattr(frame, "metadata", None)
-                        if not isinstance(fmeta_diag, Mapping):
-                            fmeta_diag = {}
-                        reported_count = fmeta_diag.get("secure_rects_count")
-                        diag = {
-                            "app_name": scrub_text(app_name),
-                            "display_id": str(
-                                (getattr(frame, "display_id", None) if frame is not None else None)
-                                or display_id
-                                or ""
-                            ),
-                            "secure_rects_truncated": fmeta_diag.get("secure_rects_truncated") is True,
-                            "secure_rects_masked": fmeta_diag.get("secure_rects_masked") is True,
-                            "secure_rects_count": reported_count
-                            if type(reported_count) is int and reported_count >= 0
-                            else None,
-                            "tree_truncated": bool(getattr(a11y_tree, "truncated", False))
-                            if a11y_tree is not None
-                            else False,
-                        }
+                        diag = _secure_frame_diagnostics(
+                            frame,
+                            a11y_tree,
+                            app_name=app_name,
+                            display_id=display_id,
+                        )
                         self._log(
                             "unmaskable_secure_frame held: "
                             f"app={diag['app_name']!r} display={diag['display_id']!r} "

@@ -18,9 +18,10 @@ pub const DEFAULT_A11Y_MAX_NODES: usize = 128;
 /// Maximum Accessibility elements visited by [`scan_secure_rects_macos_for_display`].
 pub const MAX_SECURE_RECT_SCAN_NODES: usize = 16384;
 
-/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`] so a hung
-/// remote Accessibility server can never stall screen capture while real WebKit/Electron
-/// windows (e.g. PraisonAI Desktop at ~347 ms, Claude at ~270 ms, Terminal) finish cleanly.
+/// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`]. Combined
+/// with [`SECURE_RECT_SCAN_AX_TIMEOUT_SECS`], this bounds the worst-case stall on a hung
+/// remote Accessibility server to ~1.0-1.25 s while letting real WebKit/Electron windows
+/// (e.g. PraisonAI Desktop at ~347 ms, Claude at ~270 ms, Terminal) finish cleanly.
 pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 1000;
 
 /// Per-call Mach IPC messaging timeout (seconds) applied to `AXUIElement`s during
