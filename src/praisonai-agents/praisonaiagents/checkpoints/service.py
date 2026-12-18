@@ -373,7 +373,11 @@ class CheckpointService:
             error_msg = stderr.decode("utf-8", "surrogateescape").strip()
             raise RuntimeError(f"Git command failed: {' '.join(args)}\n{error_msg}")
 
-        return stdout.decode("utf-8", "surrogateescape").strip()
+        # Only the trailing newline git appends is stripped: NUL-delimited
+        # name lists (``-z``) must keep leading/trailing whitespace that is
+        # part of a filename, or unstaging/guard checks miss the real path
+        # (an oversized `` lead.txt`` was committed past the size cap).
+        return stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
     
     def _get_sanitized_env(self) -> Dict[str, str]:
         """Get environment with git variables sanitized."""
@@ -591,16 +595,22 @@ class CheckpointService:
             # `reset --hard` would overwrite or delete any whose path is in
             # HEAD or the target. Reject before touching the worktree rather
             # than silently discarding content no checkpoint holds.
-            try:
-                conflicts = await self._oversized_restore_conflicts(checkpoint_id)
-            except RuntimeError as e:
-                return CheckpointResult.fail(str(e))
-            if conflicts:
-                return CheckpointResult.fail(
-                    "Restore would discard oversized file(s) that no "
-                    f"checkpoint captured: {', '.join(conflicts)}. "
-                    "Move, shrink, or delete them first."
-                )
+            async def oversized_conflict() -> Optional[CheckpointResult]:
+                try:
+                    conflicts = await self._oversized_restore_conflicts(checkpoint_id)
+                except RuntimeError as e:
+                    return CheckpointResult.fail(str(e))
+                if conflicts:
+                    return CheckpointResult.fail(
+                        "Restore would discard oversized file(s) that no "
+                        f"checkpoint captured: {', '.join(conflicts)}. "
+                        "Move, shrink, or delete them first."
+                    )
+                return None
+
+            rejected = await oversized_conflict()
+            if rejected is not None:
+                return rejected
             # Snapshot uncommitted work first so the restore itself can be
             # undone via restore(<pre-restore id>). Abort rather than destroy
             # work if the snapshot fails for any reason other than "no changes".
@@ -617,6 +627,12 @@ class CheckpointService:
                 except Exception as e:
                     logger.debug(f"Could not pin pre-restore checkpoint: {e}")
                 logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
+            # Re-check after the snapshot: it moves HEAD (and time passes),
+            # so skipped oversized content that appeared or became tracked
+            # since the first check must still stop the reset.
+            rejected = await oversized_conflict()
+            if rejected is not None:
+                return rejected
             return await self._restore_unlocked(checkpoint_id)
 
     async def _oversized_restore_conflicts(self, checkpoint_id: str) -> List[str]:
