@@ -2451,12 +2451,13 @@ class ComputerRoutesTests(unittest.TestCase):
             server._agents.clear()
             server._get_agent("chat-no-session", tools=True)
         self.assertEqual(len(captured_guide), 1)
-        self.assertIn(observe_screen_visual, captured_guide[0])
-        self.assertIn(observe_screen, captured_guide[0])
-        self.assertIn(guide_highlight, captured_guide[0])
-        self.assertNotIn(stop_computer_session, captured_guide[0])
-        self.assertNotIn(perform_action, captured_guide[0])
-        self.assertNotIn(run_batched_plan, captured_guide[0])
+        wrapped_targets = {getattr(t, "__wrapped__", t) for t in captured_guide[0]}
+        self.assertIn(observe_screen_visual, wrapped_targets)
+        self.assertIn(observe_screen, wrapped_targets)
+        self.assertIn(guide_highlight, wrapped_targets)
+        self.assertNotIn(stop_computer_session, wrapped_targets)
+        self.assertNotIn(perform_action, wrapped_targets)
+        self.assertNotIn(run_batched_plan, wrapped_targets)
         self.assertIn("observe_screen_visual", captured_instructions[0])
         self.assertIn("observe_screen", captured_instructions[0])
         self.assertIn("guide_highlight", captured_instructions[0])
@@ -2578,8 +2579,9 @@ class ComputerRoutesTests(unittest.TestCase):
             captured_tools.clear()
             a_unscoped = server._get_agent("chat-scoped", tools=True)
         self.assertIsNot(a_scoped, a_unscoped)
-        self.assertIn(observe_screen_visual, captured_tools[0])
-        self.assertNotIn(stop_computer_session, captured_tools[0])
+        unscoped_targets = {getattr(t, "__wrapped__", t) for t in captured_tools[0]}
+        self.assertIn(observe_screen_visual, unscoped_targets)
+        self.assertNotIn(stop_computer_session, unscoped_targets)
 
         # 3) Transient creation error is NOT permanently cached, local_only is forwarded
         #    and flipping local_only invalidates/rebuilds the cached instance, and
@@ -2901,6 +2903,253 @@ class ComputerRoutesTests(unittest.TestCase):
         )
         self.assertIn("s-reset-other", server._agents)
         self.assertIn("s-reset-other\x00nocomp", server._agents)
+
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_execution_target_and_mid_turn_policy_guard(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+        # 1) Non-host execution_target ("docker", "lume", "", non-string) denies fallback
+        #    both on the live manager and in persisted computer_config.json.
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False, "execution_target": "host"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        self.assertTrue(server._chat_guide_fallback_allowed())
+
+        for target in ("docker", "lume"):
+            st_t, _, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"execution_target": target},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_t, 200)
+            self.assertFalse(
+                server._chat_guide_fallback_allowed(),
+                f"Live execution_target={target!r} must deny host Chat fallback",
+            )
+            with mock.patch.object(server, "_chat_guide_computer_tools") as no_fb:
+                captured_tools: list = []
+
+                class _TargetAgent:
+                    def __init__(self, **kwargs):
+                        captured_tools.append(list(kwargs.get("tools") or []))
+
+                fake_pkg = type("_FakePkg", (), {"Agent": _TargetAgent})()
+                with (
+                    mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+                    mock.patch.object(
+                        server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)
+                    ),
+                ):
+                    server._get_agent(f"chat-target-{target}", tools=True)
+                no_fb.assert_not_called()
+                self.assertEqual(len(captured_tools), 1)
+                self.assertFalse(
+                    any(
+                        server._tool_callable_name(t) in server._CHAT_GUIDE_SAFE_TOOL_NAMES
+                        for t in captured_tools[0]
+                    ),
+                    f"Host computer tools must not attach when execution_target={target!r}",
+                )
+
+        # Persisted computer_config.json check without live manager
+        mgr_key = str(pathlib.Path(server.DATA_DIR).resolve())
+        cfg_path = server.DATA_DIR / "computer_config.json"
+        saved_mgr = computer_mod._MANAGERS.pop(mgr_key, None)
+        try:
+            for allowed_target_cfg in (
+                {"session": {"state": "idle", "app_scope": [], "execution_target": "host"}},
+                {"session": {"state": "stopped", "app_scope": [], "execution_target": "HOST"}},
+                {"session": {"state": "idle", "app_scope": []}},
+            ):
+                cfg_path.write_text(json.dumps(allowed_target_cfg), encoding="utf-8")
+                self.assertTrue(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config {allowed_target_cfg!r} should allow host fallback",
+                )
+            for denied_target_cfg in (
+                {"session": {"state": "idle", "app_scope": [], "execution_target": "docker"}},
+                {"session": {"state": "idle", "app_scope": [], "execution_target": "lume"}},
+                {"session": {"state": "idle", "app_scope": [], "execution_target": ""}},
+                {"session": {"state": "idle", "app_scope": [], "execution_target": 123}},
+            ):
+                cfg_path.write_text(json.dumps(denied_target_cfg), encoding="utf-8")
+                self.assertFalse(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config {denied_target_cfg!r} must deny host fallback",
+                )
+        finally:
+            if saved_mgr is not None:
+                computer_mod._MANAGERS[mgr_key] = saved_mgr
+
+        # Restore host idle unscoped state
+        st_host, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False, "execution_target": "host"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_host, 200)
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.active_tools = None
+
+        # 2) Per-call live policy guard on already-selected fallback tools:
+        #    verify signature preservation, pass-through when allowed, and immediate
+        #    refusal WITHOUT invoking the underlying capture/annotation call when
+        #    App Scope, execution_target, pause, local_only, or live session changes mid-turn.
+        call_log: list[tuple[str, tuple, dict]] = []
+
+        def observe_screen_visual(display_id=None, include_a11y: bool = True):
+            """Capture screen visually."""
+            call_log.append(("observe_screen_visual", (display_id, include_a11y), {}))
+            return {"ok": True, "captured": "visual"}
+
+        def observe_screen(display_id=None, include_a11y: bool = True):
+            """Capture screen."""
+            call_log.append(("observe_screen", (display_id, include_a11y), {}))
+            return {"ok": True, "captured": "text"}
+
+        def guide_highlight(x: float, y: float, label: str = ""):
+            """Highlight point."""
+            call_log.append(("guide_highlight", (x, y, label), {}))
+            return {"ok": True, "highlighted": True}
+
+        def stop_computer_session():
+            call_log.append(("stop_computer_session", (), {}))
+            return {"stopped": True}
+
+        spy_ct = type(
+            "_SpyCT",
+            (),
+            {
+                "local_only": False,
+                "get_tools": lambda _s, visual=True: [
+                    observe_screen_visual,
+                    observe_screen,
+                    guide_highlight,
+                    stop_computer_session,
+                ],
+            },
+        )()
+
+        selected_tools: list = []
+
+        class _MidTurnAgent:
+            def __init__(self, **kwargs):
+                self.tools = list(kwargs.get("tools") or [])
+                selected_tools.extend(self.tools)
+
+        fake_pkg = type("_FakePkg", (), {"Agent": _MidTurnAgent})()
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(computer_mod, "_create_computer_tools", return_value=spy_ct),
+        ):
+            agent = server._get_agent("chat-mid-turn", tools=True)
+
+        wrapped_by_name = {
+            server._tool_callable_name(t): t
+            for t in agent.tools
+            if server._tool_callable_name(t) in server._CHAT_GUIDE_SAFE_TOOL_NAMES
+        }
+        self.assertEqual(set(wrapped_by_name), set(server._CHAT_GUIDE_SAFE_TOOL_NAMES))
+        self.assertEqual(
+            inspect.signature(wrapped_by_name["observe_screen_visual"]),
+            inspect.signature(observe_screen_visual),
+        )
+        self.assertEqual(
+            inspect.signature(wrapped_by_name["guide_highlight"]),
+            inspect.signature(guide_highlight),
+        )
+
+        # Allowed while idle + unscoped + host + local_only=False
+        ok_res = wrapped_by_name["observe_screen_visual"](include_a11y=False)
+        self.assertEqual(ok_res, {"ok": True, "captured": "visual"})
+        self.assertEqual(len(call_log), 1)
+
+        # Mid-turn App Scope set via POST /computer/session -> blocks already-held tool
+        # AND evicts cached \x00chat_guide agents
+        self.assertTrue(any("\x00chat_guide" in k for k in server._agents))
+        st_scope, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": ["Safari"]},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_scope, 200)
+        self.assertFalse(
+            any("\x00chat_guide" in k for k in server._agents),
+            "POST /computer/session must evict cached \\x00chat_guide agents",
+        )
+        res_scope = wrapped_by_name["observe_screen_visual"]()
+        self.assertFalse(res_scope.get("ok"))
+        self.assertTrue(res_scope.get("paused"))
+        self.assertEqual(res_scope.get("reason"), "computer_policy_changed")
+        self.assertEqual(len(call_log), 1, "Scoped mid-turn update must block capture before call")
+
+        # Clear scope, then switch execution_target to docker mid-turn -> blocked
+        self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "execution_target": "docker"},
+            headers=self._auth_headers(),
+        )
+        res_docker = wrapped_by_name["observe_screen"]()
+        self.assertFalse(res_docker.get("ok"))
+        self.assertEqual(res_docker.get("reason"), "computer_policy_changed")
+        self.assertEqual(len(call_log), 1)
+
+        # Restore host, then flip local_only=True mid-turn -> blocked
+        self._call_json(
+            "POST",
+            "/computer/session",
+            {"execution_target": "host", "local_only": True},
+            headers=self._auth_headers(),
+        )
+        res_lo = wrapped_by_name["guide_highlight"](100.0, 200.0, "Click")
+        self.assertFalse(res_lo.get("ok"))
+        self.assertEqual(res_lo.get("reason"), "local_only_policy_changed")
+        self.assertEqual(len(call_log), 1)
+
+        # Restore local_only=False, then pause session mid-turn -> blocked
+        self._call_json(
+            "POST",
+            "/computer/session",
+            {"local_only": False},
+            headers=self._auth_headers(),
+        )
+        mgr._session_mgr.state = "paused"
+        res_paused = wrapped_by_name["observe_screen_visual"]()
+        self.assertFalse(res_paused.get("ok"))
+        self.assertEqual(res_paused.get("reason"), "computer_policy_changed")
+        self.assertEqual(len(call_log), 1)
+
+        # Active Computer session started mid-turn -> blocked
+        mgr._session_mgr.state = "running"
+        mgr._session_mgr.session_id = "sess-live-mid"
+        mgr._session_mgr.active_tools = object()
+        res_active = wrapped_by_name["observe_screen_visual"]()
+        self.assertFalse(res_active.get("ok"))
+        self.assertEqual(res_active.get("reason"), "computer_session_active")
+        self.assertEqual(len(call_log), 1)
+
+        # Reset to idle -> wrapped tool works again
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+        ok_after = wrapped_by_name["guide_highlight"](50.0, 60.0, "Done")
+        self.assertEqual(ok_after, {"ok": True, "highlighted": True})
+        self.assertEqual(len(call_log), 2)
 
         server._agents.clear()
         server._reset_chat_guide_computer_tools()

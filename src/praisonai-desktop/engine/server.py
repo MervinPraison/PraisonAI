@@ -10,6 +10,7 @@ reference apps converge on.
 import atexit
 import collections
 import contextvars
+import functools
 import hashlib
 import hmac
 import json
@@ -2314,6 +2315,7 @@ _CHAT_GUIDE_COMPUTER_TOOLS_REV = 0
 _CHAT_GUIDE_GEN = 0
 
 _CHAT_GUIDE_ALLOWED_STATES = frozenset({"idle", "stopped"})
+_CHAT_GUIDE_ALLOWED_TARGETS = frozenset({"host"})
 _CHAT_GUIDE_SAFE_TOOL_NAMES = frozenset(
     {"observe_screen_visual", "observe_screen", "guide_highlight"}
 )
@@ -2349,18 +2351,28 @@ def _has_non_empty_app_scope(raw_scope) -> bool:
     return True
 
 
+def _is_allowed_chat_guide_target(raw_target) -> bool:
+    """Return True only when execution_target is host (or unset in legacy configs)."""
+    if raw_target is None:
+        return True
+    if not isinstance(raw_target, str):
+        return False
+    return raw_target.strip().lower() in _CHAT_GUIDE_ALLOWED_TARGETS
+
+
 def _chat_guide_fallback_allowed() -> bool:
-    """Return True only when Computer session policy allows idle Guide fallback.
+    """Return True only when Computer session policy allows idle host Guide fallback.
 
     Allowlist-only, fail-closed policy:
     - Live Computer manager (if present) or persisted ``computer_config.json``
-      must explicitly report state in ``("idle", "stopped")`` AND an empty
-      ``app_scope``.
+      must explicitly report state in ``("idle", "stopped")``, an empty
+      ``app_scope``, and a ``"host"`` ``execution_target`` (never ``"docker"``
+      or ``"lume"`` isolated targets).
     - All other states (``"paused"``, ``"starting"``, ``"stopping"``, ``"error"``,
       ``"running"`` with ``active_tools is None``, or unknown/unreadable state)
       are denied.
     - When no live manager exists and ``computer_config.json`` does not exist
-      yet (fresh install), idle unscoped fallback is allowed.
+      yet (fresh install), idle unscoped host fallback is allowed.
     """
     comp_mod = sys.modules.get("computer")
     if comp_mod is not None:
@@ -2382,6 +2394,8 @@ def _chat_guide_fallback_allowed() -> bool:
                     return False
                 if _has_non_empty_app_scope(info.get("app_scope")):
                     return False
+                if not _is_allowed_chat_guide_target(info.get("execution_target")):
+                    return False
                 return True
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).debug(
@@ -2402,6 +2416,8 @@ def _chat_guide_fallback_allowed() -> bool:
         if state not in _CHAT_GUIDE_ALLOWED_STATES:
             return False
         if _has_non_empty_app_scope(sess.get("app_scope")):
+            return False
+        if not _is_allowed_chat_guide_target(sess.get("execution_target")):
             return False
         return True
     except (OSError, ValueError) as exc:
@@ -2499,8 +2515,72 @@ def _tool_callable_name(tool) -> str:
     return str(getattr(tool, "__name__", None) or getattr(tool, "name", None) or "")
 
 
+def _chat_guide_fallback_block_reason(*, expected_local_only: bool):
+    """Re-verify live Computer policy before executing an idle Chat-Guide fallback tool.
+
+    Guards against mid-turn policy changes (App Scope added, execution_target
+    switched to Docker/Lume, session paused or started, or Local-Only Privacy
+    Lock toggled while Chat is waiting for the model).
+    """
+    _sid, _mode, active_tools = _active_computer_session_tools()
+    if active_tools is not None:
+        return {
+            "ok": False,
+            "paused": True,
+            "reason": "computer_session_active",
+            "error": (
+                "A Computer session is now active; idle Chat screen fallback is "
+                "disabled for this turn. Retry on the next message to use the live session."
+            ),
+        }
+    if not _chat_guide_fallback_allowed():
+        return {
+            "ok": False,
+            "paused": True,
+            "reason": "computer_policy_changed",
+            "error": (
+                "Idle Chat screen fallback is blocked by current Computer policy "
+                "(App Scope, non-host execution target, or non-idle session state). "
+                "Start or configure the Computer session in the Computer tab."
+            ),
+        }
+    if bool(_computer_local_only_active()) != bool(expected_local_only):
+        return {
+            "ok": False,
+            "paused": True,
+            "reason": "local_only_policy_changed",
+            "error": (
+                "Computer Local-Only Privacy Lock changed during this turn; "
+                "refusing stale screen fallback call. Retry on the next message."
+            ),
+        }
+    return None
+
+
+def _wrap_chat_guide_fallback_tool(tool, *, expected_local_only: bool):
+    """Wrap an idle Chat-Guide fallback callable to re-check policy on every call."""
+    assigned = tuple(a for a in functools.WRAPPER_ASSIGNMENTS if hasattr(tool, a))
+
+    @functools.wraps(tool, assigned=assigned)
+    def _guarded_chat_guide_tool(*args, **kwargs):
+        blocked = _chat_guide_fallback_block_reason(
+            expected_local_only=expected_local_only
+        )
+        if blocked is not None:
+            return blocked
+        return tool(*args, **kwargs)
+
+    if hasattr(tool, "name") and not hasattr(_guarded_chat_guide_tool, "name"):
+        _guarded_chat_guide_tool.name = tool.name
+    return _guarded_chat_guide_tool
+
+
 def _extend_agent_tools_with_computer(
-    agent_tools: list, comp_tools, *, guide_fallback_only: bool = False
+    agent_tools: list,
+    comp_tools,
+    *,
+    guide_fallback_only: bool = False,
+    fallback_local_only=None,
 ) -> int:
     if comp_tools is None:
         return 0
@@ -2518,8 +2598,18 @@ def _extend_agent_tools_with_computer(
         # Expose only read-only/Guide-safe observation & annotation tools on the
         # idle Chat fallback — never stop_computer_session (which fires OS
         # release_all_modifiers and poisons the shared singleton) or Drive tools.
+        # Wrap every fallback callable so mid-turn policy changes (App Scope,
+        # Docker/Lume target, pause, start, or local_only flip) take effect
+        # before any screen capture or annotation runs.
+        expected_lo = (
+            bool(getattr(comp_tools, "local_only", False))
+            if fallback_local_only is None
+            else bool(fallback_local_only)
+        )
         raw_tools = [
-            t for t in raw_tools if _tool_callable_name(t) in _CHAT_GUIDE_SAFE_TOOL_NAMES
+            _wrap_chat_guide_fallback_tool(t, expected_local_only=expected_lo)
+            for t in raw_tools
+            if _tool_callable_name(t) in _CHAT_GUIDE_SAFE_TOOL_NAMES
         ]
 
     agent_tools.extend(raw_tools)
@@ -2600,6 +2690,7 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                         agent_tools,
                         comp_tools,
                         guide_fallback_only=chat_guide_fallback,
+                        fallback_local_only=local_only,
                     )
                     if added:
                         if instructions:
@@ -3151,14 +3242,18 @@ class Handler(BaseHTTPRequestHandler):
     def _computer_dispatch(self, method: str, route: str) -> None:
         """Lazily dispatch /computer/* routes to engine/computer.py."""
         _computer = _import_computer_module()
-        _computer.dispatch(
-            self,
-            method,
-            route,
-            data_dir=DATA_DIR,
-            log_fn=log,
-            settings_fn=resolve_desktop_model_config,
-        )
+        try:
+            _computer.dispatch(
+                self,
+                method,
+                route,
+                data_dir=DATA_DIR,
+                log_fn=log,
+                settings_fn=resolve_desktop_model_config,
+            )
+        finally:
+            if route == "/computer/session" and method in ("POST", "PUT", "PATCH", "DELETE"):
+                _evict_chat_guide_agents()
 
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
