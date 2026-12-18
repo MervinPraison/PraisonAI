@@ -314,7 +314,7 @@ class PythonTarget:
         self.venv = self.dir / "venv"
         self.install = [s.replace("{repo}", str(REPO)) for s in spec["install"]]
         self.adapter = HERE / "adapters" / spec["adapter"]
-        self.env = dict(spec.get("env") or {})  # per-target settings, e.g. PRAISONAI_NATIVE=1 for C
+        self.target_env = dict(spec.get("env") or {})  # per-target settings, e.g. PRAISONAI_NATIVE=1 for C
         self.result: dict = {"id": self.id, "label": spec["label"], "group": spec.get("group"),
                              "install_spec": spec["install"], "metrics": {}, "workloads": {},
                              "notes": [], "errors": []}
@@ -527,7 +527,7 @@ class PythonTarget:
                "--base-url", self.mock.base_url, "--out", out, "--log", self.dir / f"log-{workload}.txt"]
         for k, v in params.items():
             cmd += ["--param", f"{k}={v}"]
-        extra = {**self.env, **({"BENCH_LIVE": "1"} if self.live else {})}
+        extra = {**self.target_env, **({"BENCH_LIVE": "1"} if self.live else {})}
         return run_worker(cmd, env=env_with(extra, proxy_port=self.mock.port),
                           timeout=timeout, cwd=cwd or self.cwd, out=out)
 
@@ -540,7 +540,7 @@ class PythonTarget:
         cmd = [tools_py, "-m", "pyperf", "command", *self.cfg["pyperf"].split(), "--copy-env", "-q",
                "--name", name, "-o", out, *argv]
         try:
-            run(cmd, env=env_with(self.env, proxy_port=self.mock.port if self.mock else None), timeout=3600,
+            run(cmd, env=env_with(self.target_env, proxy_port=self.mock.port if self.mock else None), timeout=3600,
                 cwd=self.cwd)
             data = json.loads(out.read_text())
             vals = [v * 1e3 for r in data["benchmarks"][0]["runs"] for v in r.get("values", [])]
@@ -572,6 +572,7 @@ class NodeTarget(PythonTarget):
         self.dir = work / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.node_modules = node_modules
+        self.target_env: dict = {}  # env() below is the Node worker's environment, not this
         self.adapter = HERE / "node" / "adapters" / spec["adapter"]
         self.result = result or {"id": self.id, "label": spec["label"], "group": spec.get("group"),
                                  "metrics": {}, "workloads": {}, "notes": [], "errors": []}
@@ -765,7 +766,7 @@ def startup_metrics(t: PythonTarget, tools_py: Path, first_round: bool) -> None:
         return
     # import-time attribution (one run of -X importtime)
     with contextlib.suppress(Exception):
-        r = run([t.py, "-X", "importtime", "-c", t.spec["import_agent"]], env=env_with(getattr(t, "env", None)),
+        r = run([t.py, "-X", "importtime", "-c", t.spec["import_agent"]], env=env_with(getattr(t, "target_env", None)),
                 check=False, cwd=t.cwd)
         rows = []
         for line in r.stderr.splitlines():

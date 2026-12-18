@@ -430,9 +430,11 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
             # Failed rounds are left out of the derived metrics, so flag a higher failure share here.
             out.append(("", f"Workload `{name}` has more failed rounds", f"{okn(wb, name)} ok, {badn(wb, name)} failed",
                         f"{okn(wc, name)} ok, {badn(wc, name)} failed"))
-    off = sum(1 for runs in wc.values() for r in runs if r.get("native_active") is False)
-    if off:  # the candidate asked for the native fast path but some runs took the SDK route
-        out.append(("", "Native fast path not used (openai SDK was imported)", "n/a", f"{off} run(s)"))
+    def off(w):  # runs that asked for the native fast path but imported the openai SDK
+        return sum(1 for runs in w.values() for r in runs if r.get("native_active") is False)
+    if off(wb) or off(wc):
+        out.append(("", "Native fast path not used (openai SDK was imported)",
+                     f"{off(wb)} run(s)" if off(wb) else "n/a", f"{off(wc)} run(s)" if off(wc) else "n/a"))
     sb = ((b.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
     sc = ((c.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
     for name, x in sb.items():
