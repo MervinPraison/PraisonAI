@@ -900,3 +900,18 @@ def test_view_list_edits_after_copy_or_assignment_reach_model_dump(monkeypatch, 
         assert message.model_dump()["tool_calls"] == []
     finally:
         server.close()
+
+
+def test_replayed_view_sends_its_in_place_list_edits(monkeypatch, transport):
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion(tool_calls=[call])), (200, {}, completion())])
+    try:
+        client = OpenAIClient(base_url=server.url).sync_client
+        msg = client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}]).choices[0].message
+        msg.tool_calls.clear()  # no model_dump() before the replay
+        client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}, msg])
+        assert _bodies(server)[1]["messages"][1]["tool_calls"] == []
+    finally:
+        server.close()

@@ -164,6 +164,7 @@ def _wire(value):
     elif isinstance(value, (list, tuple)):
         return [_wire(v) for v in value]
     elif isinstance(value, FastView):
+        value._tree.flush()  # in-place list edits (e.g. tool_calls.clear()) must be sent
         return _wire(value._raw)
     raise _Ineligible(type(value).__name__)
 
