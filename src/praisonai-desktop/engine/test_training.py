@@ -1219,12 +1219,17 @@ class Preflight(unittest.TestCase):
 # Stands in for `praisonai-train export gguf`: the real argv reaches it, only
 # the interpreter and module are substituted through PRAISONAI_TRAIN_CMD.
 FIXTURE_EXPORTER = """\
-import os, sys, time
+import json, os, sys, time
 args = sys.argv[1:]
 assert args[:2] == ["export", "gguf"], args
 model, quant = args[args.index("--model-dir") + 1], args[args.index("--quant") + 1]
-assert "--config" not in args
-assert args[args.index("--base-model") + 1] == "unsloth/tiny"
+with open(args[args.index("--config") + 1]) as config_file:
+    config = json.load(config_file)
+assert config["model_name"] == "unsloth/tiny"
+assert "hf_model_name" not in config, config
+if "load_in_4bit" in config:
+    assert config["load_in_4bit"] is False, config
+    assert config["model_kwargs"] == {"load_in_16bit": True}, config
 if quant == "q8_0":
     print("Not enough disk space for GGUF export: need 9.0 GiB, have 2.0 GiB")
     sys.exit(1)
@@ -1271,8 +1276,9 @@ class GgufExport(unittest.TestCase):
         self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING), run.export)
         return run.export
 
-    def test_a_successful_export_reports_its_artifacts_inside_the_run(self):
-        run = self._finished_run()
+    def test_a_successful_export_preserves_precision_and_reports_local_artifacts(self):
+        run = self._finished_run(load_in_4bit=False, hf_model_name="ignored-destination",
+                                 model_kwargs={"load_in_16bit": True, "device_map": "auto"})
         export = self._export(run, "q4_k_m")
         self.assertEqual(export["state"], training.DONE, export)
         names = sorted(os.path.basename(p) for p in export["artifacts"])

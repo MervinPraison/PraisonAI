@@ -32,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -638,12 +639,10 @@ class Trainer:
                 else [self.python, "-m", "praisonai_train", "llm"])
         if base[-1:] != ["llm"]:
             raise ValueError("PRAISONAI_TRAIN_CMD must end in `llm` for Desktop to export with it")
-        # Pass only the export arguments this button owns. The training YAML can
-        # include output or publishing settings that must not carry over.
+        # Pass model-loading settings only. The Train CLI supplies its local
+        # output path when destination and publishing settings are omitted.
         argv = base[:-1] + ["export", "gguf", "--model-dir", model_dir, "--quant", quant]
-        model = config.get("model_name") or config.get("model")
-        if isinstance(model, str) and model.strip():
-            argv += ["--base-model", model]
+        export_config = _export_load_settings(config)
         log_path = os.path.join(run_dir, "export.log")
         if os.path.islink(log_path):
             raise ValueError("the export log must be inside this run's folder")
@@ -655,22 +654,32 @@ class Trainer:
                 raise RuntimeError("another training or export job is using the GPU; "
                                    "wait for it to finish")
             before = _export_artifacts(output_dir)
+            # Same lock as shutdown, so stop_export waits for Popen to publish
+            # the process handle before deciding whether it must stop a child.
+            scratch = None
             try:
+                scratch = tempfile.TemporaryDirectory(prefix="gguf-export-", dir=run_dir, ignore_cleanup_errors=True)
+                config_path = os.path.join(scratch.name, "load.json")
+                with open(config_path, "w", encoding="utf-8") as config_file:
+                    json.dump(export_config, config_file)
                 with open(log_path, "w", encoding="utf-8") as log:
-                    proc = subprocess.Popen(argv, cwd=run_dir, stdout=log,
-                                            stderr=subprocess.STDOUT, **kwargs)
+                    proc = subprocess.Popen([*argv, "--config", config_path], cwd=run_dir,
+                                            stdout=log, stderr=subprocess.STDOUT, **kwargs)
             except OSError as exc:
+                if scratch is not None:
+                    scratch.cleanup()
                 raise RuntimeError(f"could not start the exporter: {exc}") from exc
             self._export_proc = proc
             run.export = {"state": RUNNING, "quant": quant, "started": time.time(),
                           "ended": None, "error": None, "artifacts": []}
             threading.Thread(target=self._wait_for_export,
-                             args=(run, proc, log_path, output_dir, before),
+                             args=(run, proc, log_path, output_dir, before, scratch),
                              daemon=True).start()
             return dict(run.export)
 
-    def _wait_for_export(self, run, proc, log_path, output_dir, before):
+    def _wait_for_export(self, run, proc, log_path, output_dir, before, scratch):
         code = proc.wait()
+        scratch.cleanup()
         artifacts = sorted(path for path, stamp in _export_artifacts(output_dir).items()
                            if before.get(path) != stamp)
         error = None
@@ -713,6 +722,22 @@ def _read_config(path):
     if not isinstance(data, dict):
         raise ValueError("the saved training configuration must be a mapping")
     return data
+
+
+def _export_load_settings(config):
+    """Only copy settings that affect loading the trained model."""
+    precision = ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
+    fields = ("model_name", "model", "dtype", "max_seq_length", "qat_scheme",
+              "task", "chat_template", *precision)
+    result = {key: config[key] for key in fields
+              if isinstance(config.get(key), (str, int, bool, float))}
+    model_kwargs = config.get("model_kwargs")
+    if isinstance(model_kwargs, dict):
+        overrides = {key: model_kwargs[key] for key in precision
+                     if isinstance(model_kwargs.get(key), (str, int, bool, float))}
+        if overrides:
+            result["model_kwargs"] = overrides
+    return result
 
 
 def _export_artifacts(output_dir):

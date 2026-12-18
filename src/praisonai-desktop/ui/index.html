@@ -3986,7 +3986,8 @@ async function loadHistory(){
       if(run.state==='done'){
         const exp=document.createElement('button');
         exp.type='button'; exp.className='tbtn ghost'; exp.textContent='Export GGUF';
-        exp.addEventListener('click',()=>exportRun(run.id,exp));
+        exp.disabled=exportPending;
+        exp.addEventListener('click',()=>exportRun(run.id));
         row.append(exp);
       }
       if(run.error){ row.title=run.error; }
@@ -4005,11 +4006,14 @@ function showExport(runId,exp){
     :exp.state==='done'?`Exported ${runId}:\n${exp.artifacts.join('\n')}`
     :`Export of ${runId} failed: ${exp.error}`;
 }
-async function exportRun(runId,btn){
+function setExportPending(pending){
+  exportPending=pending;
+  for(const button of tHistory.querySelectorAll('button')) button.disabled=pending;
+}
+async function exportRun(runId){
   if(exportPending) return;
-  exportPending=true;
-  btn.disabled=true;
-  const finish=()=>{exportPending=false; btn.disabled=false;};
+  setExportPending(true);
+  const finish=()=>setExportPending(false);
   const base=`http://127.0.0.1:${PORT}/train/export`;
   try{
     const res=await engineFetch(`${base}/${encodeURIComponent(runId)}`,{method:'POST',
