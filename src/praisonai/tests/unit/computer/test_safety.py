@@ -362,7 +362,28 @@ def test_launch_path_normalization_url_gating_and_background_mode_fail_closed():
     assert v_bg.decision == "confirm"
     assert v_bg.reason == "escalation_verb:launch"
 
-    # 5. Drive mode still allows benign bare app names
+    # 5. Drive mode still allows benign bare app names, while keeping "launch" in ESCALATION_VERBS
+    # and gating automation/installer apps in SENSITIVE_LAUNCH_APPS.
+    from praisonai.computer.safety import ESCALATION_VERBS
+
+    assert "launch" in ESCALATION_VERBS
+    for auto_app in ("Script Editor", "Automator", "Shortcuts"):
+        fw.repeat_guard.reset()
+        v_auto = fw.evaluate(
+            ComputerAction(verb="launch", app_name=auto_app),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v_auto.decision == "confirm", f"{auto_app} must require confirm in drive mode"
+        assert v_auto.reason.startswith("sensitive_launch_app:")
+    fw.repeat_guard.reset()
+    v_installer = fw.evaluate(
+        ComputerAction(verb="launch", app_name="Installer"),
+        frontmost_app="Finder",
+        mode="drive",
+    )
+    assert v_installer.decision == "deny"
+
     fw.repeat_guard.reset()
     v_drive = fw.evaluate(
         ComputerAction(verb="launch", app_name="Terminal"),

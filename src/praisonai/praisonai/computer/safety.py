@@ -105,7 +105,7 @@ TERMINAL_AND_DEVTOOLS_APPS: frozenset[str] = frozenset(
     }
 )
 
-ESCALATION_VERBS: frozenset[str] = frozenset({"spotlight"})
+ESCALATION_VERBS: frozenset[str] = frozenset({"launch", "spotlight"})
 
 # High-risk credential, admin, and system-configuration apps that STILL require
 # explicit ConfirmPill approval even for a benign ``launch`` in ``drive`` mode
@@ -122,6 +122,14 @@ SENSITIVE_LAUNCH_APPS: frozenset[str] = frozenset(
         "activity monitor",
         "com.apple.activitymonitor",
         "migration assistant",
+        "script editor",
+        "com.apple.scripteditor2",
+        "automator",
+        "com.apple.automator",
+        "shortcuts",
+        "com.apple.shortcuts",
+        "installer",
+        "com.apple.installer",
         "control panel",
         "registry editor",
         "regedit",
@@ -762,7 +770,7 @@ def _normalize_launch_target(target: str) -> str:
     return base
 
 
-def _is_path_or_url_launch_target(target: str) -> bool:
+def is_path_or_url_launch_target(target: str) -> bool:
     """Return True if a launch target looks like a filesystem path or URL/URI."""
     if not target:
         return False
@@ -777,6 +785,9 @@ def _is_path_or_url_launch_target(target: str) -> bool:
         ):
             return True
     return False
+
+
+_is_path_or_url_launch_target = is_path_or_url_launch_target
 
 
 def _normalize_app_token(name: str) -> str:
@@ -1693,13 +1704,8 @@ class SafetyFirewall:
                 )
 
         # Stage 5: Mandatory confirmation escalations
-        if verb in ESCALATION_VERBS:
-            return SafetyVerdict(
-                decision="confirm",
-                reason=f"escalation_verb:{verb}",
-                risk_level="high",
-            )
-
+        # ``launch`` stays in exported ``ESCALATION_VERBS`` for backwards compatibility,
+        # while benign bare app names in ``drive`` mode are handled explicitly below.
         if verb == "launch":
             if not launch_target:
                 return SafetyVerdict(
@@ -1715,7 +1721,7 @@ class SafetyFirewall:
                         reason=f"sensitive_launch_app:{sens_launch_hit}",
                         risk_level="high",
                     )
-            if _is_path_or_url_launch_target(launch_target):
+            if is_path_or_url_launch_target(launch_target):
                 return SafetyVerdict(
                     decision="confirm",
                     reason=f"launch_path_or_url:{launch_target}",
@@ -1730,6 +1736,12 @@ class SafetyFirewall:
                     reason="escalation_verb:launch",
                     risk_level="high",
                 )
+        elif verb in ESCALATION_VERBS:
+            return SafetyVerdict(
+                decision="confirm",
+                reason=f"escalation_verb:{verb}",
+                risk_level="high",
+            )
 
         if hotkey in OS_SWITCHER_HOTKEYS:
             return SafetyVerdict(
@@ -1847,6 +1859,7 @@ __all__ = [
     "normalize_shell_command",
     "_tab_then_press",
     "matches_app_name",
+    "is_path_or_url_launch_target",
     "TypedLine",
     "NoChangeGuard",
     "RepeatGuard",

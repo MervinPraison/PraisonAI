@@ -5740,6 +5740,85 @@ class ComputerRoutesTests(unittest.TestCase):
         )
         self.assertEqual(spoken_cues, ["Please confirm: Click Send in Mail"])
 
+    def test_step_engine_reflects_live_mode_changes_and_denies_open_confirm_on_mode_switch(self):
+        """Switching mode while ConfirmPill is open must cancel/deny it and propagate live mode."""
+        from praisonai.computer.engine.latency import ExecutionMode, LatencyEngine
+        from praisonaiagents.computer.protocols import ConfirmPillResult
+
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        st_start, _ = mgr.update_session({"action": "start", "mode": "review"})
+        self.assertEqual(st_start, 200)
+
+        # 1) _build_step_engine_with_overlay reflects live mode changes on the shared engine.
+        shared_engine = LatencyEngine(mode=ExecutionMode.REVIEW)
+        dummy_overlay = type("_Ov", (), {"request_confirmation": lambda self, req: None})()
+        step_engine = computer_mod._build_step_engine_with_overlay(shared_engine, dummy_overlay)
+        self.assertEqual(step_engine.mode, ExecutionMode.REVIEW)
+
+        shared_engine.mode = ExecutionMode.GUIDE
+        self.assertEqual(
+            step_engine.mode,
+            ExecutionMode.GUIDE,
+            "Per-step LatencyEngine must read live mode from the shared engine",
+        )
+        shared_engine.mode = ExecutionMode.DRY_RUN
+        self.assertEqual(step_engine.mode, ExecutionMode.DRY_RUN)
+
+        # 2) If mode switches while _ConfirmTrackingOverlay.request_confirmation is open,
+        # update_session cancels pending confirm AND wrapper denies even if inner approved.
+        shared_engine.mode = ExecutionMode.REVIEW
+        entered_ev = threading.Event()
+        release_ev = threading.Event()
+        cancel_ev = threading.Event()
+
+        class _SlowApprovingOverlay:
+            def request_confirmation(self, req):
+                entered_ev.set()
+                release_ev.wait(timeout=3.0)
+                return ConfirmPillResult(
+                    request_id=getattr(req, "request_id", "req-live-mode"),
+                    approved=True,
+                    reason="approved",
+                )
+
+        wrapper = computer_mod._ConfirmTrackingOverlay(
+            _SlowApprovingOverlay(),
+            mgr=mgr,
+            task_id="task-mode-switch",
+            step=1,
+            label="Click Submit",
+            verb="click",
+            cancel_ev=cancel_ev,
+            journal=None,
+            emit=lambda _t, _d: None,
+            mode_source=shared_engine,
+        )
+        req_obj = type("_Req", (), {"request_id": "req-live-mode", "app_name": "Safari", "reason": "review"})()
+        result_box: list[Any] = []
+
+        def _run_confirm():
+            with mock.patch.object(mgr._voice, "speak_cue", lambda _c: None):
+                result_box.append(wrapper.request_confirmation(req_obj))
+
+        th = threading.Thread(target=_run_confirm, daemon=True)
+        th.start()
+        self.assertTrue(entered_ev.wait(timeout=2.0), "Overlay did not enter request_confirmation")
+
+        # Switch session mode from review -> guide while ConfirmPill is open.
+        shared_engine.mode = ExecutionMode.GUIDE
+        st_mode, _ = mgr.set_mode({"mode": "guide"})
+        self.assertEqual(st_mode, 200)
+        self.assertTrue(cancel_ev.is_set(), "Mode change must signal pending confirm cancel_event")
+
+        release_ev.set()
+        th.join(timeout=2.0)
+        self.assertEqual(len(result_box), 1)
+        self.assertFalse(
+            result_box[0].approved,
+            "Approved confirmation from stale mode must be denied after mode switch",
+        )
+        self.assertEqual(result_box[0].reason, "mode_changed")
+
 
 if __name__ == "__main__":
     unittest.main()

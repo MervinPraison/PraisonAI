@@ -1144,13 +1144,11 @@ class MacOSComputerDriver(BaseComputerDriver):
             target_app = (action.app_name or action.text or "").strip()
             if not target_app:
                 return ActionResult(success=False, message="missing_app_name")
-            low_target = target_app.lower()
-            if (
-                bool(action.metadata.get("is_url"))
-                or "://" in target_app
-                or low_target.startswith(
-                    ("mailto:", "javascript:", "file:", "ssh:", "tel:", "data:", "http:", "https:")
-                )
+            from ..safety import is_path_or_url_launch_target
+
+            if bool(action.metadata.get("is_url")) or (
+                is_path_or_url_launch_target(target_app)
+                and (":" in target_app and not target_app.startswith("/"))
             ):
                 return ActionResult(
                     success=False,

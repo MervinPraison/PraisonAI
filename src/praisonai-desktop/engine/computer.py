@@ -2993,6 +2993,7 @@ class _ConfirmTrackingOverlay:
         cancel_ev: threading.Event,
         journal: Any,
         emit: Callable[[str, Dict[str, Any]], None],
+        mode_source: Any = None,
     ) -> None:
         self._inner = inner
         self._mgr = mgr
@@ -3003,6 +3004,7 @@ class _ConfirmTrackingOverlay:
         self._cancel_ev = cancel_ev
         self._journal = journal
         self._emit = emit
+        self._mode_source = mode_source
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -3012,6 +3014,7 @@ class _ConfirmTrackingOverlay:
         req_app = scrub_text(str(getattr(req, "app_name", "") or ""))
         req_reason = scrub_text(str(getattr(req, "reason", "") or ""))
         req_summary = scrub_text(self._label or self._verb or req_reason or "Action")
+        initial_mode = getattr(self._mode_source, "mode", None)
         pending_info: Dict[str, Any] = {
             "request_id": req_id,
             "action_id": req_id,
@@ -3041,15 +3044,68 @@ class _ConfirmTrackingOverlay:
         )
         self._mgr._voice.speak_cue(cue)
         try:
-            return self._inner.request_confirmation(req, *args, **kwargs)
+            resp = self._inner.request_confirmation(req, *args, **kwargs)
+            live_mode = getattr(self._mode_source, "mode", None)
+            mode_drifted = (
+                self._mode_source is not None
+                and initial_mode is not None
+                and live_mode != initial_mode
+            )
+            if mode_drifted or self._cancel_ev.is_set():
+                deny_reason = "mode_changed" if mode_drifted else "cancelled"
+                try:
+                    from praisonaiagents.computer.protocols import ConfirmPillResult
+
+                    return ConfirmPillResult(
+                        request_id=req_id,
+                        approved=False,
+                        reason=deny_reason,
+                    )
+                except Exception as exc:
+                    logger.debug("ConfirmPillResult fallback on %s: %s", deny_reason, exc)
+                    return type(resp)(
+                        request_id=getattr(resp, "request_id", req_id),
+                        approved=False,
+                        reason=deny_reason,
+                    )
+            return resp
         finally:
             with self._mgr._task_lock:
                 if self._mgr._pending_confirm is pending_info:
                     self._mgr._pending_confirm = None
 
 
+_LIVE_MODE_STEP_ENGINE_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_live_mode_step_engine_cls(base_cls: type) -> type:
+    """Return a cached ``LatencyEngine`` subclass whose ``.mode`` delegates live to the shared engine."""
+    cached = _LIVE_MODE_STEP_ENGINE_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _LiveModeStepLatencyEngine(base_cls):  # type: ignore[valid-type, misc]
+        @property
+        def mode(self) -> Any:
+            src = self.__dict__.get("_live_mode_source")
+            if src is not None:
+                return src.mode
+            return self.__dict__.get("_fallback_mode")
+
+        @mode.setter
+        def mode(self, value: Any) -> None:
+            src = self.__dict__.get("_live_mode_source")
+            if src is not None:
+                src.mode = value
+            else:
+                self.__dict__["_fallback_mode"] = value
+
+    _LIVE_MODE_STEP_ENGINE_CLS_CACHE[base_cls] = _LiveModeStepLatencyEngine
+    return _LiveModeStepLatencyEngine
+
+
 def _build_step_engine_with_overlay(engine_obj: Any, overlay: Any) -> Any:
-    """Return a shallow ``LatencyEngine`` bound to *overlay* without mutating *engine_obj* or its overlay."""
+    """Return a shallow ``LatencyEngine`` bound to *overlay* and live-connected to *engine_obj.mode*."""
     try:
         from praisonai.computer.engine.latency import LatencyEngine
     except Exception as exc:
@@ -3058,7 +3114,8 @@ def _build_step_engine_with_overlay(engine_obj: Any, overlay: Any) -> Any:
     if not isinstance(engine_obj, LatencyEngine):
         return engine_obj
     try:
-        step_engine = type(engine_obj)(
+        step_cls = _get_live_mode_step_engine_cls(type(engine_obj))
+        step_engine = step_cls(
             mode=engine_obj.mode,
             driver=engine_obj.driver,
             overlay=overlay,
@@ -3079,6 +3136,7 @@ def _build_step_engine_with_overlay(engine_obj: Any, overlay: Any) -> Any:
             journal=engine_obj.journal,
             clock=getattr(engine_obj, "_clock", time.monotonic),
         )
+        step_engine.__dict__["_live_mode_source"] = engine_obj
         step_engine._last_resolved_node = getattr(engine_obj, "_last_resolved_node", None)
         step_engine._last_screen_changed = getattr(engine_obj, "_last_screen_changed", False)
         return step_engine
@@ -5550,6 +5608,13 @@ class ComputerManager:
             self._session = updated
             self._save_config()
 
+        # Cancel any open ConfirmPill and in-flight task when mode changes so an
+        # approved confirmation from a previous mode (e.g., review) can never execute
+        # after switching to guide or dry-run.
+        if mode_changed and self.get_pending_confirm() is not None:
+            self.cancel_pending_confirm(reason="mode_changed")
+            self.cancel_task()
+
         # Immediately terminate cloud-bound tasks and cloud voice sessions when
         # Local-Only Privacy Lock transitions from False -> True.
         if local_only_enabled:
@@ -7604,6 +7669,7 @@ class ComputerManager:
                             cancel_ev=cancel_ev,
                             journal=journal,
                             emit=emit,
+                            mode_source=engine_obj,
                         )
                         step_engine = _build_step_engine_with_overlay(engine_obj, tracking_overlay)
                     try:
