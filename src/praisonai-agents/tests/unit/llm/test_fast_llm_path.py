@@ -499,6 +499,9 @@ def test_plain_model_dump_follows_edits_like_the_sdk(monkeypatch, transport):
         message.reasoning_content = "added"  # an extra the reply didn't carry
     assert fast.choices[0].message.model_dump() == sdk.choices[0].message.model_dump()
     assert fast.choices[0].message.model_dump()["reasoning_content"] == "added"
+    for response in (fast, sdk):  # model-typed fields the views leave to the SDK, set after parsing
+        response.choices[0].logprobs = {"content": []}
+    assert fast.choices[0].model_dump() == sdk.choices[0].model_dump()
     sdk_call = sdk.choices[0].message.tool_calls[0]
     fast.choices[0].message.tool_calls[1] = sdk_call  # an SDK object put into a view: the SDK dumps it
     sdk.choices[0].message.tool_calls[1] = sdk_call
