@@ -560,8 +560,10 @@ class IntelligentConversationCompactor:
             )
             return result, context
         
-        # Find messages to compact (exclude recent ones)
-        compact_msgs = other_msgs[:split]
+        # Rejoining an exchange should not remove facts already summarized
+        # from the old prefix. The analysis boundary never moves backward
+        # even if raw tool messages also stay together in the recent tail.
+        compact_msgs = other_msgs[:max(split, legacy_split)]
         
         if not compact_msgs:
             # Nothing to compact

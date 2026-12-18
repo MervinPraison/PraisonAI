@@ -260,6 +260,23 @@ class TestConversationCompactor:
         else:
             assert result == [messages[0], messages[-1]]
 
+    def test_joining_tool_exchange_preserves_legacy_summary_facts(self):
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
+        messages = self._tool_heavy_conversation()
+        first_result = messages[-2]
+        first_result["content"] = "The first lookup found redwood.yaml."
+        second_call = {"id": "last_secondary", "type": "function",
+                       "function": {"name": "lookup", "arguments": "{}"}}
+        messages[-3]["tool_calls"].append(second_call)
+        messages.insert(-1, {"role": "tool", "tool_call_id": "last_secondary",
+                             "content": "The second lookup found granite.yaml."})
+
+        result, _ = compactor.compact_conversation(messages, target_tokens=500, preserve_recent=2)
+
+        assert result[-4:] == messages[-4:]
+        assert "redwood.yaml" in result[0]["content"]
+        assert "granite.yaml" not in result[0]["content"]
+
     def test_emergency_truncation_does_not_orphan_tool_results(self):
         """The emergency path must not keep a tool result without its call either."""
         compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
