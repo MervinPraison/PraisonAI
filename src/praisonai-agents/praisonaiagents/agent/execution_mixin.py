@@ -1915,8 +1915,8 @@ Write the complete compiled report:"""
         The middleware manager and its ``wrap_tool_call`` chain are synchronous
         by contract, so they run in a thread-pool worker; the innermost handler
         schedules the actual async execution back on the current running loop
-        and blocks the worker on the result. Async hooks run on that same
-        loop and await their continuation. This preserves short-circuit,
+        and blocks the worker on the result. Async before/after hooks run on
+        that same loop. This preserves short-circuit,
         audit, and argument-mutation semantics for async tools.
         """
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
@@ -1949,12 +1949,16 @@ Write the complete compiled report:"""
 
         def _final_handler(req):
             import concurrent.futures
-            future = asyncio.run_coroutine_threadsafe(
-                self._execute_tool_async_with_retry(
-                    req.tool_name, req.arguments, tool_call_id, tools_override
-                ),
-                loop,
-            )
+            token = _hook_awaitable_resolver.set(None)
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    self._execute_tool_async_with_retry(
+                        req.tool_name, req.arguments, tool_call_id, tools_override
+                    ),
+                    loop,
+                )
+            finally:
+                _hook_awaitable_resolver.reset(token)
             try:
                 result = future.result(timeout=worker_timeout)
             except concurrent.futures.TimeoutError:
@@ -1982,7 +1986,11 @@ Write the complete compiled report:"""
 
         def _resolve_hook(value):
             async def await_value():
-                return await value
+                token = _hook_awaitable_resolver.set(None)
+                try:
+                    return await value
+                finally:
+                    _hook_awaitable_resolver.reset(token)
 
             future = asyncio.run_coroutine_threadsafe(await_value(), loop)
             try:

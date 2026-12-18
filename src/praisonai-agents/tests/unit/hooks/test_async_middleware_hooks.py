@@ -26,13 +26,6 @@ def _run_tool(manager, calls):
     return manager.execute_tool_call(_tool_request(), tool_fn)
 
 
-@wrap_tool_call
-async def async_wrap(req, call_next):
-    resp = await call_next(req)
-    resp.result = resp.result.upper()
-    return resp
-
-
 @after_tool
 async def async_after(resp):
     resp.result = resp.result.upper()
@@ -48,7 +41,6 @@ async def async_before(req):
 @pytest.mark.parametrize(
     ("hook", "amount", "result"),
     [
-        (async_wrap, 5, "CHARGED 5"),
         (async_after, 5, "CHARGED 5"),
         (async_before, 7, "charged 7"),
     ],
@@ -64,7 +56,7 @@ def test_async_tool_hooks_run(hook, amount, result):
 def test_async_tool_hooks_run_inside_a_running_event_loop():
     async def main():
         calls = []
-        response = _run_tool(MiddlewareManager([async_before, async_wrap, async_after]), calls)
+        response = _run_tool(MiddlewareManager([async_before, async_after]), calls)
         return calls, response
 
     calls, response = asyncio.run(main())
@@ -98,19 +90,18 @@ def test_async_model_hooks_run():
     assert response.content == "THE REAL ANSWER"
 
 
-def test_agent_execute_tool_runs_async_wrap_middleware(monkeypatch):
+def test_agent_execute_tool_runs_async_after_middleware(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    from praisonaiagents import Agent, tool
+    from praisonaiagents import Agent
 
     calls = []
 
-    @tool
     def charge_card(amount: int) -> str:
         """Charge the card."""
         calls.append(amount)
         return f"charged {amount}"
 
-    agent = Agent(name="a", instructions="x", tools=[charge_card], hooks=[async_wrap], output="silent")
+    agent = Agent(name="a", instructions="x", tools=[charge_card], hooks=[async_after], output="silent")
     assert agent.execute_tool("charge_card", {"amount": 5}) == "CHARGED 5"
     assert calls == [5]
     assert asyncio.run(agent.execute_tool_async("charge_card", {"amount": 5})) == "CHARGED 5"
@@ -119,7 +110,7 @@ def test_agent_execute_tool_runs_async_wrap_middleware(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_async_tool_hooks_keep_the_callers_loop(monkeypatch):
-    from praisonaiagents import Agent, tool
+    from praisonaiagents import Agent
 
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
     loop = asyncio.get_running_loop()
@@ -140,21 +131,12 @@ async def test_async_tool_hooks_keep_the_callers_loop(monkeypatch):
         events.append("sync end")
         return response
 
-    @wrap_tool_call
-    async def async_inner(request, call_next):
-        assert asyncio.get_running_loop() is loop
-        events.append("async start")
-        response = await call_next(request)
-        events.append("async end")
-        return response
-
     @after_tool
     async def finish(response):
         assert asyncio.get_running_loop() is loop
         events.append("after")
         return response
 
-    @tool
     async def double(amount: int) -> int:
         """Double an amount."""
         assert asyncio.get_running_loop() is loop
@@ -163,9 +145,9 @@ async def test_async_tool_hooks_keep_the_callers_loop(monkeypatch):
 
     agent = Agent(
         name="a", instructions="x", tools=[double],
-        hooks=[wait_for_arguments, sync_outer, async_inner, finish], output="silent",
+        hooks=[wait_for_arguments, sync_outer, finish], output="silent",
     )
     loop.call_soon(fixture.set_result, 4)
     result = await asyncio.wait_for(agent.execute_tool_async("double", {"amount": 5}), 3)
     assert result == 8
-    assert events == ["before", "sync start", "async start", "tool", "after", "async end", "sync end"]
+    assert events == ["before", "sync start", "tool", "after", "sync end"]

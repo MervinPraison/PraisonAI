@@ -115,8 +115,8 @@ _hook_awaitable_resolver: ContextVar[Optional[Callable]] = ContextVar(
 def _resolve(value: Any) -> Any:
     """Return ``value``, or its result when it is awaitable.
 
-    The sync chain and the before/after hooks call each hook as a plain
-    function, so an ``async def`` hook hands back a coroutine. Run it to
+    The before/after hooks call each hook as a plain function, so an
+    ``async def`` hook hands back a coroutine. Run it to
     completion so the hook takes effect instead of the coroutine object
     replacing the request, the response or the tool result.
     """
@@ -163,16 +163,9 @@ class MiddlewareChain:
             middleware = self._middlewares[index]
             next_handler = build_chain(index + 1)
             
-            async def await_next(req: Any) -> Any:
-                import asyncio
-
-                return await asyncio.to_thread(next_handler, req)
-
             def handler(req: Any) -> Any:
-                if inspect.iscoroutinefunction(middleware):
-                    return _resolve(middleware(req, await_next))
-                return _resolve(middleware(req, next_handler))
-            
+                return middleware(req, next_handler)
+
             return handler
         
         chain = build_chain(0)
@@ -260,8 +253,7 @@ def wrap_model_call(func: WrapModelCallFn) -> WrapModelCallFn:
     """Decorator to mark a function as a wrap_model_call middleware.
     
     The function receives (request, call_next) and should call call_next(request)
-    to continue the chain, or return early to short-circuit. An async
-    middleware awaits call_next(request).
+    to continue the chain, or return early to short-circuit.
     
     Example:
         @wrap_model_call
@@ -312,8 +304,7 @@ def wrap_tool_call(func: WrapToolCallFn) -> WrapToolCallFn:
     """Decorator to mark a function as a wrap_tool_call middleware.
     
     The function receives (request, call_next) and should call call_next(request)
-    to continue the chain, or return early to short-circuit. An async
-    middleware awaits call_next(request).
+    to continue the chain, or return early to short-circuit.
     
     Example:
         @wrap_tool_call
