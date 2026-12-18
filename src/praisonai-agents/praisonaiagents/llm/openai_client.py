@@ -2500,6 +2500,10 @@ class OpenAIClient:
         # Opt-in concurrent execution of a batch of tool calls
         # (ExecutionConfig.parallel_tool_calls); a loop setting, not an API param.
         parallel_tool_calls = bool(kwargs.pop("parallel_tool_calls", False))
+        # Per-turn tool-call budget (ExecutionConfig.max_tool_calls_per_turn);
+        # None keeps the previous unbounded behaviour for direct callers.
+        max_tool_calls_per_turn = kwargs.pop("max_tool_calls_per_turn", None)
+        tool_call_count = 0
         # Agent hook: report each billed call except the final one (F-07).
         usage_callback = kwargs.pop("usage_callback", None)
         rate_limiter = kwargs.pop("rate_limiter", None)
@@ -2797,6 +2801,19 @@ class OpenAIClient:
                 # JSON is reported back to the model instead of aborting
                 # the whole run (matches chat_completion_with_tools_stream).
                 _parsed = [(tc, *_extract_tool_call_name_and_args(tc)) for tc in tool_calls]
+                # Same per-turn cap as the LiteLLM loop. Calls over the budget are
+                # not run but still get a tool reply, so no tool_call_id is orphaned.
+                _over_budget = []
+                if max_tool_calls_per_turn is not None:
+                    _room = max(int(max_tool_calls_per_turn) - tool_call_count, 0)
+                    _parsed, _over_budget = _parsed[:_room], _parsed[_room:]
+                    if _over_budget:
+                        self._last_stop_reason = "max_steps"
+                        logger.warning(
+                            f"Tool call limit reached ({max_tool_calls_per_turn}); "
+                            f"skipping {len(_over_budget)} tool call(s)."
+                        )
+                tool_call_count += len(_parsed)
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
                 async def _arun_tool(name, args, tcid, _iteration=iteration_count):
@@ -2905,11 +2922,21 @@ class OpenAIClient:
                             "content": results_str
                         })
 
+                for _, _skipped_name, _, _skipped_id, _ in _over_budget:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": _skipped_id,
+                        "content": json.dumps({
+                            "error": f"Tool call limit reached ({max_tool_calls_per_turn} calls); "
+                                     f"'{_skipped_name}' was not run."
+                        }),
+                    })
+
                 if _batch_error is not None:
                     raise _batch_error
                 if _deferred_media_followups:
                     messages.extend(_deferred_media_followups)
-                
+
                 # Continue the loop to allow more tool calls
                 # The model will see tool results and can make additional tool calls
                 # A forcing tool_choice ("required" or a named function) applies to
@@ -2917,6 +2944,9 @@ class OpenAIClient:
                 # round until max_iterations and never produce an answer.
                 if kwargs.get("tool_choice") not in (None, "auto", "none"):
                     kwargs["tool_choice"] = "auto"
+                if max_tool_calls_per_turn is not None and tool_call_count >= int(max_tool_calls_per_turn):
+                    # Budget spent: ask the model to answer from the results so far.
+                    kwargs["tool_choice"] = "none"
 
                 if followup_backoff:
                     kwargs["_wrap_create"] = _wrap_followup
