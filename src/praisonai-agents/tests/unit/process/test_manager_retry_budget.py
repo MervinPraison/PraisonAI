@@ -1,5 +1,8 @@
 """Task budget isolation from the existing hierarchical manager policy."""
 import asyncio
+import time
+from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,8 +68,11 @@ def test_task_budget_keeps_real_manager_fallback_policy(
         waits.append(delay)
 
     monkeypatch.setattr(team, "run_task", complete_manager)
-    monkeypatch.setattr("praisonaiagents.process.process.time.sleep", waits.append)
-    monkeypatch.setattr("praisonaiagents.process.process.asyncio.sleep", async_sleep)
+    # Record only manager backoffs. The rest of the test process may still
+    # have background model tasks using the real asyncio or time module.
+    manager_process = import_module("praisonaiagents.process.process")
+    monkeypatch.setattr(manager_process, "time", SimpleNamespace(**(vars(time) | {"sleep": waits.append})))
+    monkeypatch.setattr(manager_process, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": async_sleep})))
 
     def run():
         return team.start() if mode == "sync" else asyncio.run(team.astart())

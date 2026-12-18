@@ -1099,10 +1099,14 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             task = self.tasks[task_id]
             if task.status == "failed":
                 continue  # Skip failed tasks
-            # Check if any context dependency failed
+            # Check if any context dependency failed without opting into continue
             if hasattr(task, 'context') and task.context:
                 deps_failed = any(
                     self.tasks[dep.id].status == "failed"
+                    and not (
+                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
+                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
+                    )
                     for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
                 )
                 # Honor per-task graceful-degradation flags: a task that opted
@@ -1784,10 +1788,14 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             task = self.tasks[task_id]
             if task.status == "failed":
                 continue  # Skip failed tasks
-            # Check if any context dependency failed
+            # Check if any context dependency failed without opting into continue
             if hasattr(task, 'context') and task.context:
                 deps_failed = any(
                     self.tasks[dep.id].status == "failed"
+                    and not (
+                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
+                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
+                    )
                     for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
                 )
                 # Honor per-task graceful-degradation flags: a task that opted
