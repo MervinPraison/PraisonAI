@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -731,6 +732,134 @@ class ShutdownStopsExport(unittest.TestCase):
 
         self.assertEqual(caught.exception.code, 0)
         self.assertEqual(calls, ["stop", "stop_export"])
+
+    def test_parent_watchdog_exit_stops_trainer_and_export_before_os_exit(self):
+        if str(ENGINE_DIR) not in sys.path:
+            sys.path.insert(0, str(ENGINE_DIR))
+        import server
+
+        events = []
+
+        class FlakyTrainer:
+            def stop(self):
+                events.append("stop")
+                raise RuntimeError("stop failed")
+
+            def stop_export(self):
+                events.append("stop_export")
+
+        previous = server._TRAINER
+        server._TRAINER = FlakyTrainer()
+        try:
+            with mock.patch.object(server, "_stop_everything", wraps=server._stop_everything) as stop_all, \
+                    mock.patch.object(server, "clear_lock", side_effect=lambda: events.append("clear_lock")), \
+                    mock.patch.object(server, "clear_engine_token", side_effect=lambda: events.append("clear_token")), \
+                    mock.patch.object(server.os, "_exit", side_effect=lambda code: events.append(("os._exit", code))):
+                server._parent_watchdog_exit()
+        finally:
+            server._TRAINER = previous
+
+        stop_all.assert_called_once_with()
+        self.assertEqual(
+            events,
+            ["stop", "stop_export", "clear_lock", "clear_token", ("os._exit", 0)],
+        )
+
+    @unittest.skipIf(os.name == "nt", "POSIX stdin pipe EOF watchdog; Windows uses Job Objects")
+    def test_parent_stdin_eof_stops_live_export_subprocess(self):
+        pid_dir = tempfile.mkdtemp(prefix="praison-export-wd-pid-")
+        self.addCleanup(shutil.rmtree, pid_dir, True)
+        pidfile = os.path.join(pid_dir, "export.pid")
+        home = tempfile.mkdtemp(prefix="praison-export-wd-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+
+        fixture = (
+            "import os, sys, time\n"
+            "if sys.argv[1] == 'llm':\n"
+            "    os.makedirs('lora_model', exist_ok=True)\n"
+            "    sys.exit(0)\n"
+            f"open({pidfile!r}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(300)\n"
+        )
+        train_cmd = _python(fixture) + " llm"
+        env = dict(
+            os.environ,
+            PRAISONAI_DESKTOP_HOME=home,
+            PRAISONAI_TRAIN_CMD=train_cmd,
+            EXIT_WITH_PARENT="1",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", ENGINE_START, str(ENGINE_DIR)],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        export_pid = None
+        try:
+            port = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("engine exited before announcing a port")
+                if PORT_MARKER in line:
+                    port = int(line.split(PORT_MARKER, 1)[1].strip())
+                    break
+            self.assertIsNotNone(port)
+
+            def req(path, payload=None):
+                data = json.dumps(payload).encode() if payload is not None else None
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=data,
+                    method="POST" if data is not None else "GET",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(request, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+
+            status, body = req("/train/start", {"config": CONFIG})
+            self.assertEqual(status, 200, body)
+            run_id = body["run"]["id"]
+            self.assertTrue(_wait(lambda: (req("/train/status")[1].get("run") or {}).get("state") == "done"))
+
+            status, body = req(f"/train/export/{run_id}", {"quant": "q4_k_m"})
+            self.assertEqual(status, 200, body)
+            self.assertTrue(_wait(lambda: os.path.exists(pidfile) and bool(pathlib.Path(pidfile).read_text().strip())))
+            export_pid = int(pathlib.Path(pidfile).read_text().strip())
+
+            # Closing stdin simulates parent shell death / crash (EXIT_WITH_PARENT=1).
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=15), 0)
+
+            def _alive(pid):
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+
+            self.assertTrue(
+                _wait(lambda: not _alive(export_pid), 10),
+                f"the GGUF exporter (pid {export_pid}) outlived parent stdin EOF",
+            )
+        finally:
+            if export_pid is not None:
+                try:
+                    os.kill(export_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
 
 
 if __name__ == "__main__":

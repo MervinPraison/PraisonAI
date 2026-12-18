@@ -3915,29 +3915,43 @@ class Handler(BaseHTTPRequestHandler):
                 _forget(run_id)
 
 
+def _parent_watchdog_exit() -> None:
+    """Stop active trainer/export subprocesses and clean up before hard exit."""
+    try:
+        _stop_everything()
+    except (SystemExit, Exception):  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    try:
+        clear_lock()
+    except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    try:
+        clear_engine_token()
+    except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    os._exit(0)
+
+
 def _start_parent_watchdog() -> None:
     """Exit cleanly when the supervising parent shell dies (EXIT_WITH_PARENT=1).
 
     Watches both piped stdin EOF (immediate notification when the OS closes the
     parent's pipe handle on crash/SIGKILL) and parent-PID reparenting as a
-    cross-platform fallback. Calls ``os._exit(0)`` after best-effort lock
-    cleanup so detached training workers survive a shell crash/restart.
+    cross-platform fallback. Stops active training and GGUF export subprocesses
+    via ``_stop_everything()`` and performs best-effort lock cleanup before
+    calling ``os._exit(0)`` so child jobs in their own process sessions never
+    outlive the app on the GPU.
     """
     if os.environ.get("EXIT_WITH_PARENT") != "1":
         return
 
     initial_ppid = os.getppid()
+    exiting = threading.Lock()
 
     def _exit_now() -> None:
-        try:
-            clear_lock()
-        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
-            pass
-        try:
-            clear_engine_token()
-        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
-            pass
-        os._exit(0)
+        if not exiting.acquire(blocking=False):
+            return
+        _parent_watchdog_exit()
 
     stdin_is_pipe = False
     try:

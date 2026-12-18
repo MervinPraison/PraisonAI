@@ -1436,6 +1436,90 @@ class GgufExport(unittest.TestCase):
         second_export = self._export(next_run, "q4_k_m")
         self.assertEqual(second_export["state"], training.DONE, second_export)
 
+    def test_export_load_settings_keeps_model_access_and_strips_publishing_keys(self):
+        settings = training._export_load_settings({
+            "model_name": "org/gated-custom-model",
+            "dtype": "bfloat16",
+            "load_in_4bit": False,
+            "trust_remote_code": True,
+            "hf_token": "hf_secret_token_value",
+            "hf_model_name": "me/should-not-publish",
+            "ollama_model": "my-local-ollama",
+            "push_to_hub": True,
+            "hub_model_id": "me/should-not-push",
+            "hf_private": True,
+            "huggingface_save": True,
+            "model_kwargs": {
+                "load_in_16bit": True,
+                "trust_remote_code": True,
+                "device_map": "auto",
+            },
+        })
+        self.assertEqual(settings["model_name"], "org/gated-custom-model")
+        self.assertIs(settings["trust_remote_code"], True)
+        self.assertEqual(settings["hf_token"], "hf_secret_token_value")
+        self.assertEqual(
+            settings["model_kwargs"],
+            {"load_in_16bit": True, "trust_remote_code": True},
+        )
+        for forbidden in (
+            "hf_model_name",
+            "ollama_model",
+            "push_to_hub",
+            "hub_model_id",
+            "hf_private",
+            "huggingface_save",
+        ):
+            self.assertNotIn(forbidden, settings)
+
+    def test_export_load_json_is_private_0600_and_contains_model_access_settings(self):
+        import json
+
+        report_path = os.path.join(self.scripts, "load_report.json")
+        inspect_script = os.path.join(self.scripts, "inspect_exporter.py")
+        with open(inspect_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model-dir') + 1]\n"
+                "cfg_path = args[args.index('--config') + 1]\n"
+                "mode = os.stat(cfg_path).st_mode & 0o777\n"
+                "with open(cfg_path, encoding='utf-8') as f:\n"
+                "    cfg = json.load(f)\n"
+                f"with open({report_path!r}, 'w', encoding='utf-8') as out:\n"
+                "    json.dump({'mode': mode, 'config': cfg}, out)\n"
+                "os.makedirs(os.path.join(model, 'gguf'), exist_ok=True)\n"
+                "open(os.path.join(model, 'gguf', 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n"
+            )
+
+        run = self._finished_run(
+            trust_remote_code=True,
+            hf_token="hf_gated_token_123",
+            hf_model_name="me/ignored-dest",
+            ollama_model="ignored-ollama",
+            push_to_hub=True,
+            hub_model_id="me/ignored-hub",
+        )
+        with mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{inspect_script}" llm'
+        }):
+            export = self._export(run, "q4_k_m")
+        self.assertEqual(export["state"], training.DONE, export)
+
+        with open(report_path, encoding="utf-8") as fh:
+            report = json.load(fh)
+        if os.name != "nt":
+            self.assertEqual(
+                report["mode"],
+                0o600,
+                f"load.json must be 0600 on POSIX, got {oct(report['mode'])}",
+            )
+        cfg = report["config"]
+        self.assertIs(cfg.get("trust_remote_code"), True)
+        self.assertEqual(cfg.get("hf_token"), "hf_gated_token_123")
+        for forbidden in ("hf_model_name", "ollama_model", "push_to_hub", "hub_model_id"):
+            self.assertNotIn(forbidden, cfg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

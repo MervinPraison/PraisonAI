@@ -661,8 +661,7 @@ class Trainer:
             try:
                 scratch = tempfile.TemporaryDirectory(prefix="gguf-export-", dir=run_dir, ignore_cleanup_errors=True)
                 config_path = os.path.join(scratch.name, "load.json")
-                with open(config_path, "w", encoding="utf-8") as config_file:
-                    json.dump(export_config, config_file)
+                _write_export_config(config_path, export_config)
                 with open(log_path, "w", encoding="utf-8") as log:
                     proc = subprocess.Popen([*argv, "--config", config_path], cwd=run_dir,
                                             stdout=log, stderr=subprocess.STDOUT, **kwargs)
@@ -750,16 +749,33 @@ def _read_config(path):
     return data
 
 
+def _write_export_config(path, data):
+    """Write the temporary export load config with owner-only permissions (0600)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        config_file = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with config_file:
+        json.dump(data, config_file)
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+
+
 def _export_load_settings(config):
     """Only copy settings that affect loading the trained model."""
     precision = ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
     fields = ("model_name", "model", "dtype", "max_seq_length", "qat_scheme",
-              "task", "chat_template", *precision)
+              "task", "chat_template", "trust_remote_code", "hf_token", *precision)
     result = {key: config[key] for key in fields
               if isinstance(config.get(key), (str, int, bool, float))}
     model_kwargs = config.get("model_kwargs")
     if isinstance(model_kwargs, dict):
-        overrides = {key: model_kwargs[key] for key in precision
+        overrides = {key: model_kwargs[key] for key in (*precision, "trust_remote_code")
                      if isinstance(model_kwargs.get(key), (str, int, bool, float))}
         if overrides:
             result["model_kwargs"] = overrides
