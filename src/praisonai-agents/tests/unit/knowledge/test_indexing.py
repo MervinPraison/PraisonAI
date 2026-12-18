@@ -184,6 +184,23 @@ class TestIgnoreMatcher:
         assert modules.should_ignore("a/node_modules/pkg/index.js") is True
         assert modules.should_ignore("a/node_modules2/pkg/index.js") is False
 
+        # Trailing slash = directory: everything under it is ignored.
+        cache = IgnoreMatcher(patterns=["**/cache/"])
+        assert cache.should_ignore("cache/data.json") is True
+        assert cache.should_ignore("a/cache/data.json") is True
+        assert cache.should_ignore("a/cache2/data.json") is False
+
+        # In a glob class ^ is literal and only ! negates; a ] right
+        # after [ or [! is a literal member, not the closing bracket.
+        caret = IgnoreMatcher(patterns=["**/[^a].txt"])
+        assert caret.should_ignore("a.txt") is True
+        assert caret.should_ignore("^.txt") is True
+        assert caret.should_ignore("b.txt") is False
+
+        bracket = IgnoreMatcher(patterns=["**/[!]].txt"])
+        assert bracket.should_ignore("a.txt") is True
+        assert bracket.should_ignore("].txt") is False
+
     def test_from_file(self):
         """IgnoreMatcher should load patterns from .praisonignore file."""
         from praisonaiagents.knowledge.indexing import IgnoreMatcher

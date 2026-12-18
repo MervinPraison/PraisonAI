@@ -241,7 +241,10 @@ class IgnoreMatcher:
             # ".bak" does not slip through an unanchored search.
             if pattern.startswith("/"):
                 pattern = pattern[1:]
-            if len(pattern) > 1 and pattern.endswith("/"):
+            # A trailing slash means directory-only: everything under
+            # the matched directory is ignored too.
+            directory_only = len(pattern) > 1 and pattern.endswith("/")
+            if directory_only:
                 pattern = pattern[:-1]
             parts = []
             i = 0
@@ -265,19 +268,32 @@ class IgnoreMatcher:
                     parts.append(r"[^/]")
                     i += 1
                 elif pattern[i] == "[":
-                    end = pattern.find("]", i + 1)
+                    # Glob class: only ! negates (^ is literal) and a ]
+                    # right after [ or [! is a literal member.
+                    j = i + 1
+                    if j < len(pattern) and pattern[j] == "!":
+                        j += 1
+                    if j < len(pattern) and pattern[j] == "]":
+                        j += 1
+                    end = pattern.find("]", j)
                     if end == -1:
                         parts.append(re.escape(pattern[i]))
                         i += 1
                     else:
-                        inner = pattern[i + 1:end].replace("\\", r"\\")
-                        if inner.startswith("!"):
-                            inner = "^" + inner[1:]
-                        parts.append(f"[{inner}]")
+                        inner = pattern[i + 1:end]
+                        negated = inner.startswith("!")
+                        if negated:
+                            inner = inner[1:]
+                        inner = inner.replace("\\", r"\\").replace("]", r"\]")
+                        if inner.startswith("^"):
+                            inner = "\\" + inner
+                        parts.append(f"[{'^' if negated else ''}{inner}]")
                         i = end + 1
                 else:
                     parts.append(re.escape(pattern[i]))
                     i += 1
+            if directory_only:
+                parts.append(r"(?:/.*)?")
             try:
                 return bool(re.fullmatch("".join(parts), path))
             except re.error:
