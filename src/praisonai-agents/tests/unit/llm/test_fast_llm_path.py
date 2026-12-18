@@ -454,12 +454,52 @@ def test_other_attributes_and_close_do_not_build_the_sdk_needlessly(monkeypatch,
     assert fast_sync.embeddings is fast_sync._sdk_client.embeddings  # delegated, built on first use
 
 
+def _tool_reply(**message_extra):
+    tool_call = dict(TOOL_CALL, function=dict(TOOL_CALL["function"]))
+    body = completion(None, [tool_call])
+    body["choices"][0]["message"].update(message_extra)
+    return body
+
+
+@pytest.mark.parametrize("extra", [{}, {"reasoning_content": "think", "provider": {"n": [1, {"a": None}]}}])
+def test_plain_model_dump_of_parts_matches_the_sdk(monkeypatch, transport, extra):
+    """The tool loop dumps messages and tool calls; the fast path builds those dumps itself."""
+    script = [(200, {}, _tool_reply(**extra))]
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, script, _plain_create)
+    pairs = [(fast.choices[0], sdk.choices[0]), (fast.choices[0].message, sdk.choices[0].message),
+             (fast.choices[0].message.tool_calls[0], sdk.choices[0].message.tool_calls[0]),
+             (fast.choices[0].message.tool_calls[0].function, sdk.choices[0].message.tool_calls[0].function)]
+    for f, s in pairs:
+        assert f.model_dump() == s.model_dump()
+        assert list(f.model_dump()) == list(s.model_dump())  # same key order
+        assert f.model_dump(exclude_none=True) == s.model_dump(exclude_none=True)  # arguments: the SDK's own
+    dumped = fast.choices[0].message.model_dump()
+    dumped["tool_calls"][0]["function"]["name"] = "edited"  # a copy, as from the SDK
+    assert fast.choices[0].message.tool_calls[0].function.name == "get_weather"
+
+
+def test_plain_model_dump_follows_edits_like_the_sdk(monkeypatch, transport):
+    script = [(200, {}, _tool_reply())]
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, script, _plain_create)
+    for response in (fast, sdk):
+        message = response.choices[0].message
+        message.content = "now"
+        message.tool_calls[0].function.arguments = "{}"
+        message.tool_calls.append(message.tool_calls[0])
+    assert fast.choices[0].message.model_dump() == sdk.choices[0].message.model_dump()
+    sdk_call = sdk.choices[0].message.tool_calls[0]
+    fast.choices[0].message.tool_calls[1] = sdk_call  # an SDK object put into a view: the SDK dumps it
+    sdk.choices[0].message.tool_calls[1] = sdk_call
+    assert fast.choices[0].message.model_dump() == sdk.choices[0].message.model_dump()
+
+
 # -- the point of the fast path -----------------------------------------------
 
+@pytest.mark.parametrize("tools", [False, True])
 @pytest.mark.parametrize("run", ["agent.start('ping')", "asyncio.run(agent.astart('ping'))"])
 @pytest.mark.parametrize("register", ["_fast_client.register_llm_transport(FakeLLMTransport())",
                                       "pass  # the built-in transport"])
-def test_plain_chat_never_imports_openai(tmp_path, register, run):
+def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
     here = os.path.dirname(__file__)
     script = textwrap.dedent(f"""
         import asyncio, os, sys
@@ -468,9 +508,16 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run):
         from praisonaiagents.llm import _fast_client
         from praisonaiagents import Agent
         {register}
-        server = ScriptedServer([(200, {{}}, completion("pong"))])
+        def get_weather(city: str) -> str:
+            '''Get the weather for a city.'''
+            return "sunny"
+        replies = [(200, {{}}, completion("pong"))]
+        if {tools!r}:
+            replies.insert(0, (200, {{}}, completion(None, [{TOOL_CALL!r}])))
+        server = ScriptedServer(replies)
         os.environ["OPENAI_BASE_URL"] = server.url
-        agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
+        agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent",
+                      tools=[get_weather] if {tools!r} else None)
         print({run}, "openai" in sys.modules)
     """)
     env = {k: v for k, v in os.environ.items()
@@ -517,6 +564,9 @@ def test_tables_match_the_installed_sdk():
 
     walk("ChatCompletion", ChatCompletion)
     assert checked == set(_FIELDS)
+    from praisonaiagents.llm._fast_views import _NATIVE_DUMP
+    for kind in _NATIVE_DUMP:  # dumps built without the SDK need every version's fields, in its order
+        assert kind not in _LATER and all(_CHILD[k] in _NATIVE_DUMP for k in _CHILD if k[0] == kind), kind
     from openai._constants import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT
     assert DEFAULT_MAX_RETRIES == _fast_client._SDK_DEFAULT_MAX_RETRIES
     assert (DEFAULT_TIMEOUT.connect, DEFAULT_TIMEOUT.read) == _fast_client._SDK_DEFAULT_TIMEOUT
