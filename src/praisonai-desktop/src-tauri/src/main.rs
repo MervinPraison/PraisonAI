@@ -801,6 +801,12 @@ fn should_dispatch_preemption_trigger(
     true
 }
 
+/// Register PraisonAI Desktop's own windows with the passive macOS preemption monitor so
+/// pointer events over them are ignored for mouse-takeover detection.
+///
+/// The `"main"` window is explicitly exempted alongside the HUD and ConfirmPill overlays so
+/// interacting with PraisonAI Desktop's own UI (Start/Mic/Resume controls) never falsely
+/// triggers `physical_mouse_takeover`, while `DoubleEscape` remains armed globally in Drive mode.
 #[cfg(target_os = "macos")]
 fn register_overlay_windows_for_preemption(
     app: &tauri::AppHandle,

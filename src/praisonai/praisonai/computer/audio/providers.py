@@ -1046,7 +1046,6 @@ def build_vlm_action_planner(
         client: Any,
         req_model: str,
         messages: List[Dict[str, Any]],
-        **extra_kwargs: Any,
     ) -> Any:
         use_completion_tokens = _uses_max_completion_tokens(req_model)
         create_kwargs: Dict[str, Any] = {
@@ -1054,54 +1053,56 @@ def build_vlm_action_planner(
             "messages": messages,
             "response_format": {"type": "json_object"},
         }
-        create_kwargs.update(extra_kwargs)
         if use_completion_tokens:
-            create_kwargs.setdefault("max_completion_tokens", 2048)
+            create_kwargs["max_completion_tokens"] = 2048
             default_effort = _default_reasoning_effort(req_model)
-            if default_effort and "reasoning_effort" not in create_kwargs:
+            if default_effort:
                 create_kwargs["reasoning_effort"] = default_effort
         else:
-            create_kwargs.setdefault("temperature", 0.0)
-            create_kwargs.setdefault("max_tokens", 512)
-        try:
-            return client.chat.completions.create(**create_kwargs)
-        except Exception as exc:
-            if not _is_bad_request_error(exc):
-                raise
-            err_lower = str(exc).lower()
-            reasoning_rejected = "reasoning_effort" in create_kwargs and (
-                "reasoning_effort" in err_lower or "reasoning" in err_lower
-            )
-            format_rejected = (
-                "response_format" in err_lower or "json_object" in err_lower
-            )
-            if reasoning_rejected:
+            create_kwargs["temperature"] = 0.0
+            create_kwargs["max_tokens"] = 512
+
+        for attempt in range(3):
+            try:
+                return client.chat.completions.create(**create_kwargs)
+            except Exception as exc:
+                if not _is_bad_request_error(exc) or attempt >= 2:
+                    raise
+                err_lower = str(exc).lower()
+                reasoning_rejected = "reasoning_effort" in create_kwargs and (
+                    "reasoning_effort" in err_lower or "reasoning effort" in err_lower
+                )
+                format_rejected = "response_format" in create_kwargs and (
+                    "response_format" in err_lower or "json_object" in err_lower
+                )
+                dropped: List[str] = []
+                if reasoning_rejected:
+                    create_kwargs.pop("reasoning_effort", None)
+                    dropped.append("reasoning_effort")
+                if format_rejected:
+                    create_kwargs.pop("response_format", None)
+                    dropped.append("response_format")
+                if not dropped:
+                    if "response_format" in create_kwargs:
+                        create_kwargs.pop("response_format", None)
+                        dropped.append("response_format")
+                        if "temperature" in create_kwargs:
+                            create_kwargs.pop("temperature", None)
+                            dropped.append("temperature")
+                    elif "reasoning_effort" in create_kwargs:
+                        create_kwargs.pop("reasoning_effort", None)
+                        dropped.append("reasoning_effort")
+                    elif "temperature" in create_kwargs:
+                        create_kwargs.pop("temperature", None)
+                        dropped.append("temperature")
+                    else:
+                        raise
                 logger.debug(
-                    "Retrying OpenAI VLM planner after HTTP 400 without reasoning_effort: %s",
+                    "Retrying OpenAI VLM planner after HTTP 400 without %s: %s",
+                    ", ".join(dropped),
                     exc,
                 )
-                retry_kwargs = dict(create_kwargs)
-                retry_kwargs.pop("reasoning_effort", None)
-                if format_rejected:
-                    retry_kwargs.pop("response_format", None)
-                return client.chat.completions.create(**retry_kwargs)
-            logger.debug(
-                "Retrying OpenAI VLM planner after HTTP 400 without response_format: %s",
-                exc,
-            )
-            retry_kwargs = {
-                "model": req_model,
-                "messages": messages,
-            }
-            if use_completion_tokens:
-                retry_kwargs["max_completion_tokens"] = create_kwargs.get(
-                    "max_completion_tokens", 2048
-                )
-                if format_rejected and "reasoning_effort" in create_kwargs:
-                    retry_kwargs["reasoning_effort"] = create_kwargs["reasoning_effort"]
-            else:
-                retry_kwargs["max_tokens"] = create_kwargs.get("max_tokens", 512)
-            return client.chat.completions.create(**retry_kwargs)
+        raise RuntimeError("OpenAI VLM planner retry loop exhausted unexpectedly")
 
     def _openai_vlm_planner(
         instruction: str,

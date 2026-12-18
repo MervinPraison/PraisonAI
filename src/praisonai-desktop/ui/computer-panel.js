@@ -2782,7 +2782,7 @@
           state.voiceActive = false;
           state.voiceLevel = 0;
         }
-        const msg = sanitizePlainError(ev.error || ev.message, 'Voice task error');
+        const msg = sanitizePlainError(ev.error || ev.message, 'Voice session error.');
         state.voiceTranscript = msg;
         renderVoiceControls();
         appendFeedItem({

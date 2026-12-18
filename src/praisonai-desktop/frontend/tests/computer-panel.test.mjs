@@ -2469,6 +2469,7 @@ test('Voice stream events surface done completions and errors in #cp-live-feed a
     ],
     voiceEvents: [
       { delayMs: 10, event: 'error', data: { message: 'Traceback (most recent call last):\n  File "voice.py", line 9\nRuntimeError: boom' } },
+      { delayMs: 10, event: 'error', data: {} },
     ],
   });
   t.after(() => bScrub.close());
@@ -2476,12 +2477,13 @@ test('Voice stream events surface done completions and errors in #cp-live-feed a
   await settle();
 
   await bScrub.window.__PRAISONAI_COMPUTER_PANEL__.startVoice('hands-free');
-  await settle(100);
+  await settle(120);
 
-  const scrubErr = bScrub.doc.querySelector('#cp-live-feed li[data-feed-kind="error"]');
-  assert.ok(scrubErr, 'scrubbed voice error must still append to #cp-live-feed');
-  assert.match(scrubErr.textContent, /Voice task error/);
-  assert.doesNotMatch(scrubErr.textContent, /Traceback/i);
-  assert.equal(bScrub.doc.getElementById('cp-session-feedback').textContent, 'Voice task error');
+  const scrubErrs = bScrub.doc.querySelectorAll('#cp-live-feed li[data-feed-kind="error"]');
+  assert.equal(scrubErrs.length, 2, 'scrubbed and empty voice errors must both append to #cp-live-feed');
+  assert.match(scrubErrs[0].textContent, /Voice session error\./);
+  assert.doesNotMatch(scrubErrs[0].textContent, /Traceback/i);
+  assert.match(scrubErrs[1].textContent, /Voice session error\./);
+  assert.equal(bScrub.doc.getElementById('cp-session-feedback').textContent, 'Voice session error.');
   assert.equal(bScrub.doc.getElementById('cp-session-feedback').classList.contains('is-error'), true);
 });

@@ -14,6 +14,7 @@ import ctypes
 import datetime
 import ipaddress
 import json
+import logging
 import math
 import os
 import pathlib
@@ -28,7 +29,6 @@ import subprocess
 import sys
 import threading
 import time
-import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -381,6 +381,7 @@ _SECRET_ENV_TOKENS = (
 _STATE_LOCK = threading.RLock()
 _BRIDGE_ENV_LOCK = threading.RLock()
 _MANAGERS: Dict[str, "ComputerManager"] = {}
+logger = logging.getLogger(__name__)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1296,25 +1297,38 @@ def _record_journal_event(journal: Any, kind: str, payload: Mapping[str, Any]) -
         return
     try:
         rec_fn(str(kind), scrub_recursive(dict(payload)))
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed to record journal event %s: %s", kind, scrub_text(str(exc)))
 
 
-_TIER0_COMPOUND_RE = re.compile(
+# Compatibility fallback for older praisonai venvs that predate the unified
+# InstantCommandGrammar._is_known_or_installed_app table in latency.py.
+_TIER0_COMPAT_COMPOUND_RE = re.compile(
     r"(?:;|\b(?:and|then|to)\b|\b(?:click|type)\s+)",
     re.IGNORECASE,
 )
-_TIER0_OPEN_RE = re.compile(r"^open\s+(.+)$", re.IGNORECASE)
-_TIER0_URL_RE = re.compile(
-    r"^(?:https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$",
+_TIER0_COMPAT_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|kindly)[,\s]+|(?:can|could|would|will)\s+you(?:\s+please)?[,\s]+)+",
     re.IGNORECASE,
 )
-_TIER0_DETERMINER_RE = re.compile(r"^(?:my|the|a|an)\s+", re.IGNORECASE)
-_TIER0_APP_SUFFIX_RE = re.compile(r"\s+(?:app|application)$", re.IGNORECASE)
-_TIER0_NON_APP_TARGETS = frozenset(
+_TIER0_COMPAT_POLITE_SUFFIX_RE = re.compile(r"(?:[,\s]+please)+$", re.IGNORECASE)
+_TIER0_COMPAT_OPEN_RE = re.compile(r"^(?:open|launch)\s+(.+)$", re.IGNORECASE)
+_TIER0_COMPAT_DETERMINER_RE = re.compile(r"^(?:the|my|a|an|this|our|up)\s+", re.IGNORECASE)
+_TIER0_COMPAT_APP_SUFFIX_RE = re.compile(r"\s+(?:app|application)$", re.IGNORECASE)
+_TIER0_COMPAT_SAFE_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+&-]{0,59}$")
+_TIER0_COMPAT_NON_APP_TARGETS = frozenset(
     {
-        "file",
+        "downloads",
+        "desktop",
+        "documents",
+        "pictures",
+        "movies",
+        "home",
+        "trash",
+        "email",
+        "inbox",
         "folder",
+        "file",
         "window",
         "tab",
         "new tab",
@@ -1329,118 +1343,157 @@ _TIER0_NON_APP_TARGETS = frozenset(
         "up",
     }
 )
-_TIER0_APP_ALIASES: Dict[str, str] = {
+_TIER0_COMPAT_APP_ALIASES: Dict[str, str] = {
     "terminal": "Terminal",
-    "iterm": "iTerm",
-    "iterm2": "iTerm",
-    "safari": "Safari",
     "chrome": "Google Chrome",
     "google chrome": "Google Chrome",
-    "firefox": "Firefox",
-    "brave": "Brave Browser",
-    "arc": "Arc",
+    "safari": "Safari",
     "finder": "Finder",
     "notes": "Notes",
+    "slack": "Slack",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    "code": "Visual Studio Code",
     "calculator": "Calculator",
     "calendar": "Calendar",
-    "mail": "Mail",
     "messages": "Messages",
+    "mail": "Mail",
+    "spotify": "Spotify",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
+    "firefox": "Firefox",
+    "brave": "Brave Browser",
+    "brave browser": "Brave Browser",
+    "arc": "Arc",
+    "xcode": "Xcode",
+    "notion": "Notion",
+    "figma": "Figma",
+    "discord": "Discord",
     "music": "Music",
     "photos": "Photos",
     "preview": "Preview",
     "textedit": "TextEdit",
     "text edit": "TextEdit",
     "activity monitor": "Activity Monitor",
-    "slack": "Slack",
-    "discord": "Discord",
-    "spotify": "Spotify",
-    "vscode": "Visual Studio Code",
-    "vs code": "Visual Studio Code",
-    "visual studio code": "Visual Studio Code",
-    "code": "Visual Studio Code",
-    "xcode": "Xcode",
-    "zoom": "zoom.us",
-    "notion": "Notion",
-    "figma": "Figma",
 }
 
 
-def _normalize_tier0_app_name(raw_target: str) -> str:
-    """Normalize a simple app launch target, returning '' when unsuitable for Tier-0."""
-    target = str(raw_target or "").strip().strip("\"'")
-    if not target:
-        return ""
-    target = _TIER0_DETERMINER_RE.sub("", target).strip()
-    target = _TIER0_APP_SUFFIX_RE.sub("", target).strip()
-    if target.lower().endswith(".app"):
-        target = target[:-4].strip()
-    if not target or len(target) > 60 or len(target.split()) > 4:
-        return ""
-    if any(ch in target for ch in ("/", "\\", "~")):
-        return ""
-    low = re.sub(r"\s+", " ", target.lower())
-    if low in _TIER0_NON_APP_TARGETS:
-        return ""
+def _is_known_or_installed_app(
+    target: str,
+    platform_name: Optional[str] = None,
+) -> Optional[str]:
+    """Compat mirror of ``latency._is_known_or_installed_app`` for older venvs."""
+    cleaned = str(target or "").strip().strip("\"'")
+    if not cleaned:
+        return None
+    cleaned = _TIER0_COMPAT_APP_SUFFIX_RE.sub("", cleaned).strip()
+    if cleaned.lower().endswith(".app"):
+        cleaned = cleaned[:-4].strip()
+    if not cleaned or len(cleaned) > 60 or len(cleaned.split()) > 4:
+        return None
+    if any(ch in cleaned for ch in ("/", "\\", "~")):
+        return None
+    low = re.sub(r"\s+", " ", cleaned).lower()
+    if low in _TIER0_COMPAT_NON_APP_TARGETS:
+        return None
+
+    plat = str(platform_name or platform.system()).strip().lower()
+    is_darwin = plat.startswith("darwin") or plat == "macos"
     if low in ("settings", "system settings", "system preferences"):
-        return "System Settings" if platform.system() == "Darwin" else "Settings"
-    if low in _TIER0_APP_ALIASES:
-        return _TIER0_APP_ALIASES[low]
-    if _TIER0_URL_RE.match(target):
-        return ""
-    return target.title() if target == target.lower() else target
+        return "System Settings" if is_darwin else "Settings"
+    if low == "zoom":
+        return "zoom.us" if is_darwin else "Zoom"
+    if low in _TIER0_COMPAT_APP_ALIASES:
+        return _TIER0_COMPAT_APP_ALIASES[low]
+
+    if is_darwin and _TIER0_COMPAT_SAFE_APP_RE.match(cleaned):
+        for app_dir in (
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            os.path.expanduser("~/Applications"),
+        ):
+            if os.path.isdir(os.path.join(app_dir, f"{cleaned}.app")):
+                return cleaned
+            try:
+                with os.scandir(app_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.lower().endswith(".app") and name[:-4].lower() == low:
+                            if entry.is_dir():
+                                return name[:-4]
+            except OSError:
+                continue
+    return None
 
 
 def _try_instant_tier0_action(goal: str) -> Optional[Any]:
     """Resolve simple screen-independent ``open <app>`` goals in ~1 ms without VLM/screenshot.
 
-    Uses ``InstantCommandGrammar().parse(goal)`` when available and falls back to a
-    strict stdlib parser for ``open [my|the|a|an] <app>``. Never hijacks compound
-    multi-step goals (``and``, ``then``, ``to``, ``;``, ``click ``, ``type ``).
+    Delegates to ``InstantCommandGrammar(platform_name=platform.system()).parse(goal)``
+    as the single source of truth, with a strict compatibility fallback restricted to
+    canonical aliases and verified local ``.app`` bundles when running against an older
+    ``praisonai`` venv that predates ``_is_known_or_installed_app``.
     """
     raw = str(goal or "").strip()
     if not raw or ";" in raw:
         return None
-    trimmed = re.sub(r"[.!?]+$", "", raw).strip()
-    if not trimmed:
-        return None
-    if _TIER0_COMPOUND_RE.search(trimmed):
-        return None
 
-    parsed_action: Optional[Any] = None
-    raw_target = ""
+    plat_name = platform.system()
     try:
-        from praisonai.computer.engine.latency import InstantCommandGrammar
+        import praisonai.computer.engine.latency as _latency_mod
 
-        parsed_action = InstantCommandGrammar().parse(trimmed)
-    except Exception:
-        parsed_action = None
+        grammar_cls = getattr(_latency_mod, "InstantCommandGrammar", None)
+        has_verified_filter = callable(
+            getattr(_latency_mod, "_is_known_or_installed_app", None)
+        )
+    except Exception as exc:
+        logger.debug("Tier-0 grammar import unavailable; using compat fallback: %s", exc)
+        grammar_cls = None
+        has_verified_filter = False
 
-    if parsed_action is not None:
-        verb = str(getattr(parsed_action, "verb", "") or "").strip().lower()
-        pmeta = getattr(parsed_action, "metadata", None)
+    if callable(grammar_cls) and has_verified_filter:
+        try:
+            parsed = grammar_cls(platform_name=plat_name).parse(raw)
+        except Exception as exc:
+            logger.debug("InstantCommandGrammar.parse failed: %s", exc)
+            return None
+        if parsed is None:
+            return None
+        verb = str(getattr(parsed, "verb", "") or "").strip().lower()
+        pmeta = getattr(parsed, "metadata", None)
         is_url = bool(isinstance(pmeta, Mapping) and pmeta.get("is_url"))
-        if verb != "launch" or is_url:
+        app_name = str(getattr(parsed, "app_name", "") or "").strip()
+        if verb != "launch" or is_url or not app_name:
             return None
-        raw_target = str(getattr(parsed_action, "app_name", "") or "").strip()
-        if not raw_target:
-            return None
-    else:
-        m_open = _TIER0_OPEN_RE.match(trimmed)
-        if not m_open:
-            return None
-        raw_target = m_open.group(1).strip()
+        if isinstance(parsed.metadata, dict):
+            parsed.metadata.setdefault("label", f"Open {app_name}")
+            parsed.metadata.setdefault(
+                "thought",
+                f"Opening {app_name} directly via Tier-0 instant command.",
+            )
+        return parsed
 
-    norm_app = _normalize_tier0_app_name(raw_target)
+    # Compatibility fallback for older praisonai installations without the unified grammar.
+    trimmed = re.sub(r"[.!?]+$", "", raw).strip()
+    trimmed = _TIER0_COMPAT_POLITE_PREFIX_RE.sub("", trimmed).strip()
+    trimmed = _TIER0_COMPAT_POLITE_SUFFIX_RE.sub("", trimmed).strip()
+    if not trimmed or _TIER0_COMPAT_COMPOUND_RE.search(trimmed):
+        return None
+    m_open = _TIER0_COMPAT_OPEN_RE.match(trimmed)
+    if not m_open:
+        return None
+    raw_target = m_open.group(1).strip()
+    while True:
+        updated = _TIER0_COMPAT_DETERMINER_RE.sub("", raw_target).strip()
+        if updated == raw_target:
+            break
+        raw_target = updated
+    norm_app = _is_known_or_installed_app(raw_target, platform_name=plat_name)
     if not norm_app:
         return None
 
-    meta = {
-        "tier": "T0",
-        "target": norm_app,
-        "is_url": False,
-        "label": f"Open {norm_app}",
-        "thought": f"Opening {norm_app} directly via Tier-0 instant command.",
-    }
     try:
         from praisonaiagents.computer.protocols import ComputerAction
 
@@ -1448,26 +1501,17 @@ def _try_instant_tier0_action(goal: str) -> Optional[Any]:
             verb="launch",
             app_name=norm_app,
             text=norm_app,
-            metadata=meta,
+            metadata={
+                "tier": "T0",
+                "target": norm_app,
+                "is_url": False,
+                "label": f"Open {norm_app}",
+                "thought": f"Opening {norm_app} directly via Tier-0 instant command.",
+            },
         )
-    except Exception:
-        return types.SimpleNamespace(
-            verb="launch",
-            app_name=norm_app,
-            text=norm_app,
-            key="",
-            keys=(),
-            point=None,
-            end_point=None,
-            delta_x=0,
-            delta_y=0,
-            target_ref=None,
-            target_pid=None,
-            display_id=None,
-            generation_id=None,
-            duration_ms=0,
-            metadata=meta,
-        )
+    except Exception as exc:
+        logger.debug("ComputerAction unavailable for Tier-0 compat fallback: %s", exc)
+        return None
 
 
 def _node_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -3147,8 +3191,6 @@ class _ComputerVoiceController:
                     pass
             with self._lock:
                 self._tts_gen = max(self._tts_gen + 1, rust_gen)
-                if reason != "barge_in":
-                    self._request_gen += 1
             if not self._stop_event.is_set():
                 next_st = "listening" if self.voice_mode == "hands-free" else "ready"
                 self._set_state(next_st, caption=f"Stopped ({reason})")
@@ -3214,7 +3256,7 @@ class _ComputerVoiceController:
                     and duplex is not None
                     and not self._stop_event.is_set()
                     and _is_current()
-                    and not (is_cancelled and self._stop_event.is_set())
+                    and not is_cancelled
                 ):
                     self._set_state("speaking", caption=summary)
                     try:
@@ -6096,6 +6138,7 @@ class ComputerManager:
                 )
 
             # Pre-flight OS permission checks on real non-mock host before calling VLM.
+            deferred_sr_denied_state: Optional[str] = None
             if effective_target == "host" and effective_mode != "dry-run":
                 pf_tools = self._session_mgr.active_tools
                 pf_driver = (
@@ -6133,40 +6176,60 @@ class ComputerManager:
                             "error": msg,
                         }
                     sr_state = perms.get("screen_recording")
-                    if tier0_launch_action is None and sr_state in ("denied", "revoked_but_cached"):
-                        if sr_state == "revoked_but_cached":
-                            msg = (
-                                "Screen Recording permission was revoked in System Settings. "
-                                "Re-grant Screen Recording in System Settings and relaunch PraisonAI."
+                    # Screen Recording is only needed before capturing a screenshot for the VLM
+                    # planner. Skip this denial upfront when a screen-independent Tier-0 app
+                    # launch executes on step 1 without capturing a frame; if that launch fails
+                    # and falls through to the VLM planner on step 2, deferred_sr_denied_state
+                    # triggers the exact same denial before capture_frame() is called.
+                    if sr_state in ("denied", "revoked_but_cached"):
+                        if tier0_launch_action is None:
+                            if sr_state == "revoked_but_cached":
+                                msg = (
+                                    "Screen Recording permission was revoked in System Settings. "
+                                    "Re-grant Screen Recording in System Settings and relaunch PraisonAI."
+                                )
+                            else:
+                                msg = (
+                                    "Screen Recording permission is required. "
+                                    "Grant Screen Recording in System Settings and relaunch PraisonAI."
+                                )
+                            _record_journal_event(
+                                self._session_mgr.active_journal,
+                                "task_error",
+                                {"task_id": task_id, "step": 0, "code": "screen_recording_denied", "error": msg},
                             )
-                        else:
-                            msg = (
-                                "Screen Recording permission is required. "
-                                "Grant Screen Recording in System Settings and relaunch PraisonAI."
+                            emit(
+                                "error",
+                                {
+                                    "task_id": task_id,
+                                    "code": "screen_recording_denied",
+                                    "error": msg,
+                                    "message": msg,
+                                },
                             )
-                        _record_journal_event(
-                            self._session_mgr.active_journal,
-                            "task_error",
-                            {"task_id": task_id, "step": 0, "code": "screen_recording_denied", "error": msg},
-                        )
-                        emit(
-                            "error",
-                            {
+                            return {
+                                "ok": False,
                                 "task_id": task_id,
                                 "code": "screen_recording_denied",
                                 "error": msg,
-                                "message": msg,
-                            },
-                        )
-                        return {
-                            "ok": False,
-                            "task_id": task_id,
-                            "code": "screen_recording_denied",
-                            "error": msg,
-                        }
+                            }
+                        deferred_sr_denied_state = sr_state
 
             planner_fn: Optional[Callable[..., Any]] = None
-            if tier0_launch_action is None:
+
+            def _init_planner_or_error(step_num: int) -> Optional[Dict[str, Any]]:
+                nonlocal planner_fn
+                if planner_fn is not None:
+                    return None
+                if not resolved_model:
+                    msg = "No vision model is configured. Select a model in Settings."
+                    _record_journal_event(
+                        self._session_mgr.active_journal,
+                        "task_error",
+                        {"task_id": task_id, "step": step_num, "code": "no_vision_model", "error": msg},
+                    )
+                    emit("error", {"task_id": task_id, "error": msg, "message": msg})
+                    return {"ok": False, "task_id": task_id, "error": msg}
                 try:
                     planner_fn = _build_vlm_planner(
                         model=resolved_model,
@@ -6174,6 +6237,7 @@ class ComputerManager:
                         base_url=resolved_base_url or None,
                         local_only=effective_local_only,
                     )
+                    return None
                 except PermissionError:
                     msg = (
                         "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
@@ -6182,7 +6246,7 @@ class ComputerManager:
                     _record_journal_event(
                         self._session_mgr.active_journal,
                         "task_error",
-                        {"task_id": task_id, "step": 0, "code": "local_only_blocked", "error": msg},
+                        {"task_id": task_id, "step": step_num, "code": "local_only_blocked", "error": msg},
                     )
                     emit(
                         "error",
@@ -6202,7 +6266,7 @@ class ComputerManager:
                     _record_journal_event(
                         self._session_mgr.active_journal,
                         "task_error",
-                        {"task_id": task_id, "step": 0, "code": "planner_upgrade_required", "error": msg},
+                        {"task_id": task_id, "step": step_num, "code": "planner_upgrade_required", "error": msg},
                     )
                     emit(
                         "error",
@@ -6219,10 +6283,15 @@ class ComputerManager:
                     _record_journal_event(
                         self._session_mgr.active_journal,
                         "task_error",
-                        {"task_id": task_id, "step": 0, "code": "planner_init_failed", "error": msg},
+                        {"task_id": task_id, "step": step_num, "code": "planner_init_failed", "error": msg},
                     )
                     emit("error", {"task_id": task_id, "error": msg, "message": msg})
                     return {"ok": False, "task_id": task_id, "error": msg}
+
+            if tier0_launch_action is None:
+                init_err = _init_planner_or_error(0)
+                if init_err is not None:
+                    return init_err
 
             steps_cap = max(1, min(int(max_steps or DEFAULT_TASK_MAX_STEPS), MAX_TASK_STEPS))
             history: List[str] = []
@@ -6301,6 +6370,42 @@ class ComputerManager:
                 if used_tier0:
                     action = tier0_launch_action
                 else:
+                    if deferred_sr_denied_state in ("denied", "revoked_but_cached"):
+                        if deferred_sr_denied_state == "revoked_but_cached":
+                            msg = (
+                                "Screen Recording permission was revoked in System Settings. "
+                                "Re-grant Screen Recording in System Settings and relaunch PraisonAI."
+                            )
+                        else:
+                            msg = (
+                                "Screen Recording permission is required. "
+                                "Grant Screen Recording in System Settings and relaunch PraisonAI."
+                            )
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {"task_id": task_id, "step": step, "code": "screen_recording_denied", "error": msg},
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "screen_recording_denied",
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {
+                            "ok": False,
+                            "task_id": task_id,
+                            "code": "screen_recording_denied",
+                            "error": msg,
+                        }
+                    if planner_fn is None:
+                        init_err = _init_planner_or_error(step)
+                        if init_err is not None:
+                            return init_err
                     # 1. Observe screen + A11y tree.
                     if driver is not None:
                         cap_fn = getattr(driver, "capture_frame", None)
@@ -6573,8 +6678,35 @@ class ComputerManager:
                             "code": "local_only_blocked",
                             "error": msg,
                         }
+                    if planner_fn is None:
+                        msg = "Vision planner is unavailable."
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "planner_unavailable",
+                                "error": msg,
+                            },
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "planner_unavailable",
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {
+                            "ok": False,
+                            "task_id": task_id,
+                            "code": "planner_unavailable",
+                            "error": msg,
+                        }
                     try:
-                        assert planner_fn is not None
                         try:
                             action = planner_fn(
                                 goal,
@@ -6880,6 +7012,7 @@ class ComputerManager:
                     continue
 
                 # review / drive: execute through active_tools LatencyEngine.
+                exec_success = False
                 exec_status = "ok"
                 exec_summary = label
                 route_tier = "desktop_gui"
@@ -6898,6 +7031,7 @@ class ComputerManager:
                             tier="T0" if used_tier0 else "T3",
                             label=label,
                         )
+                        exec_success = bool(getattr(res, "success", False))
                         exec_summary = scrub_text(str(getattr(res, "message", "") or label))
                         blocked_reason = str(getattr(res, "blocked_reason", "") or "")
                         requires_confirmation = bool(
@@ -6911,7 +7045,7 @@ class ComputerManager:
                         )
                         exec_status = (
                             "ok"
-                            if getattr(res, "success", False)
+                            if exec_success
                             else (blocked_reason or "blocked")
                         )
                         if journal is not None and engine_journal is journal:
@@ -6991,7 +7125,7 @@ class ComputerManager:
                         "steps": step,
                     }
 
-                if used_tier0:
+                if used_tier0 and exec_success:
                     final_summary = exec_summary or label or "Task completed."
                     _record_journal_event(
                         journal,
@@ -7005,6 +7139,9 @@ class ComputerManager:
                         "summary": final_summary,
                         "steps": step,
                     }
+                # If used_tier0 ran on step 1 and failed (e.g. app not installed or OS
+                # launch failed), do NOT exit done — fall through cleanly to the VLM
+                # planner on step 2 with the failed launch recorded in history.
 
             final_summary = f"Completed {steps_cap} step(s)."
             _record_journal_event(

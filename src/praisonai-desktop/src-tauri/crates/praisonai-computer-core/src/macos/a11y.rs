@@ -22,6 +22,10 @@ pub const MAX_SECURE_RECT_SCAN_NODES: usize = 8192;
 /// remote Accessibility server can never stall screen capture.
 pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 150;
 
+/// Per-call Mach IPC messaging timeout (seconds) applied to `AXUIElement`s during
+/// [`scan_secure_rects_macos_for_display`] so a hung remote app cannot stall past the budget.
+pub const SECURE_RECT_SCAN_AX_TIMEOUT_SECS: f32 = 0.05;
+
 /// Result of a fast leaf-pruned Accessibility scan for sensitive credential fields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SecureRectScanResult {
@@ -29,26 +33,22 @@ pub struct SecureRectScanResult {
     pub truncated: bool,
 }
 
-/// Returns `true` when an Accessibility role is a leaf or menu container that can never
-/// enclose a password/credential input and therefore should not have its children queried
-/// during fast secure-rect scanning.
+/// Returns `true` when an Accessibility role is a true non-container leaf, menu, or chrome
+/// element that can never enclose a password/credential input and therefore should not have
+/// its children queried during fast secure-rect scanning.
+///
+/// Container-capable web/UI roles (`AXLink`, `AXButton`, `AXHeading`, `AXImage`, etc.) are
+/// intentionally NOT pruned because web/Electron/ARIA trees can nest inputs inside them.
 pub fn should_prune_secure_scan_role(role: &str) -> bool {
     matches!(
         role.trim(),
         "AXStaticText"
-            | "AXImage"
-            | "AXButton"
-            | "AXLink"
-            | "AXCheckBox"
-            | "AXRadioButton"
-            | "AXSlider"
             | "AXMenuBar"
             | "AXMenu"
             | "AXMenuItem"
             | "AXMenuBarItem"
             | "AXScrollBar"
             | "AXSplitter"
-            | "AXHeading"
             | "AXListMarker"
             | "AXProgressIndicator"
             | "AXValueIndicator"
@@ -453,23 +453,294 @@ pub fn snapshot_a11y_macos_for_display(
     A11ySnapshot::default()
 }
 
+/// Abstract Accessibility tree interface used by [`scan_secure_rects_bfs`] so the core
+/// secure-rect traversal can be unit-tested deterministically against fake trees.
+#[cfg(any(target_os = "macos", test))]
+trait SecureScanSource {
+    type Node;
+
+    fn nodes_equal(&self, a: &Self::Node, b: &Self::Node) -> bool;
+    fn focused_element(&self) -> Option<Self::Node>;
+    fn focused_window(&self) -> Option<Self::Node>;
+    fn main_window(&self) -> Option<Self::Node>;
+    fn all_windows(&self) -> Option<Vec<Self::Node>>;
+    fn role(&self, node: &Self::Node) -> String;
+    fn subrole(&self, node: &Self::Node) -> Option<String>;
+    fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)>;
+    fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
+    fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_secure_bounds(
+    bounds: (f64, f64, f64, f64),
+    display_bounds: (f64, f64, f64, f64),
+) -> Option<NormalizedRect> {
+    let (x, y, width, height) = bounds;
+    let (origin_x, origin_y, display_width, display_height) = display_bounds;
+    let ox = if origin_x.is_finite() { origin_x } else { 0.0 };
+    let oy = if origin_y.is_finite() { origin_y } else { 0.0 };
+    NormalizedRect::from_logical_bounds(
+        x - ox,
+        y - oy,
+        width,
+        height,
+        display_width,
+        display_height,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn push_unique_node<S: SecureScanSource>(
+    source: &S,
+    roots: &mut Vec<S::Node>,
+    candidate: S::Node,
+) {
+    if !roots
+        .iter()
+        .any(|existing| source.nodes_equal(existing, &candidate))
+    {
+        roots.push(candidate);
+    }
+}
+
+/// Pure, bounded, leaf-pruned BFS secure-rect scanner backed by [`SecureScanSource`].
+///
+/// Guarantees:
+/// - Checks `deadline_expired()` BEFORE the very first AX read (`AXFocusedUIElement`),
+///   before each window-root read (`AXFocusedWindow`, `AXMainWindow`, `AXWindows`), after
+///   root collection, and on every BFS step, returning `truncated = true` (fail-closed).
+/// - Scans ALL windows of the frontmost app (`AXFocusedWindow`, `AXMainWindow`, and every
+///   entry of `AXWindows`, deduplicated via `nodes_equal`) so floating login panels or
+///   secondary credential sheets are never missed when another window has focus.
+/// - Prefers non-empty `AXVisibleChildren` and falls back to `AXChildren`.
+#[cfg(any(target_os = "macos", test))]
+fn scan_secure_rects_bfs<S, F>(
+    source: &S,
+    display_bounds: (f64, f64, f64, f64),
+    max_nodes: usize,
+    mut deadline_expired: F,
+) -> SecureRectScanResult
+where
+    S: SecureScanSource,
+    F: FnMut() -> bool,
+{
+    use std::collections::VecDeque;
+
+    let mut secure_rects: Vec<NormalizedRect> = Vec::new();
+
+    // Check deadline BEFORE the very first AX call (`AXFocusedUIElement`).
+    if deadline_expired() {
+        return SecureRectScanResult {
+            secure_rects,
+            truncated: true,
+        };
+    }
+
+    // Step A: check AXFocusedUIElement first (1 IPC call).
+    if let Some(focused) = source.focused_element() {
+        let role = source.role(&focused);
+        let subrole = source.subrole(&focused);
+        if is_secure_a11y_node(&role, subrole.as_deref()) {
+            if let Some(bounds) = source.logical_bounds(&focused) {
+                if let Some(rect) = normalize_secure_bounds(bounds, display_bounds) {
+                    if !secure_rects.contains(&rect) {
+                        secure_rects.push(rect);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step B: collect ALL windows of the frontmost app (focused, main, and full AXWindows list),
+    // deduplicating so no window is walked twice — NEVER fall back to raw `app_elem`.
+    let mut roots: Vec<S::Node> = Vec::new();
+
+    if deadline_expired() {
+        return SecureRectScanResult {
+            secure_rects,
+            truncated: true,
+        };
+    }
+    if let Some(win) = source.focused_window() {
+        push_unique_node(source, &mut roots, win);
+    }
+
+    if deadline_expired() {
+        return SecureRectScanResult {
+            secure_rects,
+            truncated: true,
+        };
+    }
+    if let Some(win) = source.main_window() {
+        push_unique_node(source, &mut roots, win);
+    }
+
+    if deadline_expired() {
+        return SecureRectScanResult {
+            secure_rects,
+            truncated: true,
+        };
+    }
+    if let Some(windows) = source.all_windows() {
+        for win in windows {
+            push_unique_node(source, &mut roots, win);
+        }
+    }
+
+    // Fail-closed if `all_windows` stalled past the deadline (even when it returned None/empty).
+    if deadline_expired() {
+        return SecureRectScanResult {
+            secure_rects,
+            truncated: true,
+        };
+    }
+
+    // Step C: bounded, leaf-pruned BFS over all collected windows.
+    let mut queue: VecDeque<S::Node> = VecDeque::from(roots);
+    let mut visited: usize = 0;
+    let mut truncated = false;
+
+    while let Some(elem) = queue.pop_front() {
+        if visited >= max_nodes || deadline_expired() {
+            truncated = true;
+            break;
+        }
+        visited += 1;
+
+        let role = source.role(&elem);
+        let subrole = source.subrole(&elem);
+        if is_secure_a11y_node(&role, subrole.as_deref()) {
+            if let Some(bounds) = source.logical_bounds(&elem) {
+                if let Some(rect) = normalize_secure_bounds(bounds, display_bounds) {
+                    if !secure_rects.contains(&rect) {
+                        secure_rects.push(rect);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if should_prune_secure_scan_role(&role) {
+            continue;
+        }
+
+        let children = source
+            .visible_children(&elem)
+            .filter(|v| !v.is_empty())
+            .or_else(|| source.children(&elem).filter(|v| !v.is_empty()));
+        if deadline_expired() {
+            truncated = true;
+            break;
+        }
+        if let Some(children) = children {
+            let remaining_budget = max_nodes.saturating_sub(visited);
+            for child in children {
+                if queue.len() >= remaining_budget {
+                    truncated = true;
+                    break;
+                }
+                queue.push_back(child);
+            }
+        }
+    }
+
+    SecureRectScanResult {
+        secure_rects,
+        truncated,
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacAxSecureScanSource {
+    app_elem: OwnedCf,
+}
+
+#[cfg(target_os = "macos")]
+impl SecureScanSource for MacAxSecureScanSource {
+    type Node = OwnedCf;
+
+    fn nodes_equal(&self, a: &Self::Node, b: &Self::Node) -> bool {
+        cf_equal(a, b)
+    }
+
+    fn focused_element(&self) -> Option<Self::Node> {
+        let elem = ax_copy_attribute(&self.app_elem, "AXFocusedUIElement")?;
+        ax_set_messaging_timeout(&elem, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+        Some(elem)
+    }
+
+    fn focused_window(&self) -> Option<Self::Node> {
+        let win = ax_copy_attribute(&self.app_elem, "AXFocusedWindow")?;
+        ax_set_messaging_timeout(&win, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+        Some(win)
+    }
+
+    fn main_window(&self) -> Option<Self::Node> {
+        let win = ax_copy_attribute(&self.app_elem, "AXMainWindow")?;
+        ax_set_messaging_timeout(&win, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+        Some(win)
+    }
+
+    fn all_windows(&self) -> Option<Vec<Self::Node>> {
+        let windows = ax_copy_element_array(&self.app_elem, "AXWindows")?;
+        for win in &windows {
+            ax_set_messaging_timeout(win, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+        }
+        Some(windows)
+    }
+
+    fn role(&self, node: &Self::Node) -> String {
+        ax_copy_string(node, "AXRole").unwrap_or_default()
+    }
+
+    fn subrole(&self, node: &Self::Node) -> Option<String> {
+        ax_copy_string(node, "AXSubrole")
+    }
+
+    fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)> {
+        let (x, y) = ax_copy_cgpoint(node, "AXPosition")?;
+        let (width, height) = ax_copy_cgsize(node, "AXSize")?;
+        Some((x, y, width, height))
+    }
+
+    fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
+        let children = ax_copy_element_array(node, "AXVisibleChildren")?;
+        for child in &children {
+            ax_set_messaging_timeout(child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+        }
+        Some(children)
+    }
+
+    fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
+        let children = ax_copy_element_array(node, "AXChildren")?;
+        for child in &children {
+            ax_set_messaging_timeout(child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+        }
+        Some(children)
+    }
+}
+
 /// Fast, leaf-pruned Accessibility scan that locates sensitive credential/password field
 /// rectangles (`NORM1000`) for `display_bounds = (origin_x, origin_y, width, height)`.
 ///
 /// Unlike [`snapshot_a11y_macos_for_display`], this scanner:
-/// 1. Checks `AXFocusedUIElement` first (1 IPC call) for instant coverage of the active field.
-/// 2. Scans `AXFocusedWindow`, else `AXMainWindow`, else `AXWindows` (never raw `app_elem`,
-///    avoiding `AXMenuBar` explosion).
-/// 3. Reads ONLY `AXRole` and `AXSubrole` per visited node (never `AXTitle`/`AXValue`/etc.),
-///    prunes leaf and menu roles via [`should_prune_secure_scan_role`], prefers
-///    `AXVisibleChildren` (falling back to `AXChildren` when absent/empty), and bounds
-///    traversal to `8192` visited nodes and a `150ms` safety deadline.
+/// 1. Starts the `150ms` wall-clock deadline and applies a `50ms` per-call AX Mach IPC timeout
+///    via `AXUIElementSetMessagingTimeout` BEFORE the very first AX read.
+/// 2. Checks `AXFocusedUIElement` first (1 IPC call) for instant coverage of the active field.
+/// 3. Collects ALL windows of the frontmost app (`AXFocusedWindow`, `AXMainWindow`, and every
+///    entry of `AXWindows`, deduplicated via pointer / `CFEqual`) so floating login panels or
+///    separate credential sheets are never missed, while never falling back to raw `app_elem`
+///    (avoiding `AXMenuBar` explosion).
+/// 4. Reads ONLY `AXRole` and `AXSubrole` per visited node (never `AXTitle`/`AXValue`/etc.),
+///    prunes non-container leaf/menu/chrome roles via [`should_prune_secure_scan_role`],
+///    prefers non-empty `AXVisibleChildren` (falling back to `AXChildren`), and bounds
+///    traversal to `8192` visited nodes and the `150ms` safety deadline.
 #[cfg(target_os = "macos")]
 pub fn scan_secure_rects_macos_for_display(
     pid: Option<i32>,
     display_bounds: (f64, f64, f64, f64),
 ) -> SecureRectScanResult {
-    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
     use crate::driver::PermissionState;
@@ -489,88 +760,16 @@ pub fn scan_secure_rects_macos_for_display(
     let Some(app_elem) = ax_create_application(resolved_pid as libc::pid_t) else {
         return SecureRectScanResult::default();
     };
+    ax_set_messaging_timeout(&app_elem, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
 
-    let (origin_x, origin_y, display_width, display_height) = display_bounds;
-    let mut secure_rects: Vec<NormalizedRect> = Vec::new();
-
-    // Step A: check AXFocusedUIElement first (1 IPC call).
-    if let Some(focused) = ax_copy_attribute(&app_elem, "AXFocusedUIElement") {
-        let role = ax_copy_string(&focused, "AXRole").unwrap_or_default();
-        let subrole = ax_copy_string(&focused, "AXSubrole");
-        if is_secure_a11y_node(&role, subrole.as_deref()) {
-            if let Some(rect) = extract_secure_rect_from_ax(
-                &focused,
-                origin_x,
-                origin_y,
-                display_width,
-                display_height,
-            ) {
-                secure_rects.push(rect);
-            }
-        }
-    }
-
-    // Step B: choose scan roots cleanly — NEVER fall back to raw `app_elem`.
-    let mut queue: VecDeque<OwnedCf> = VecDeque::new();
-    if let Some(win) = ax_copy_attribute(&app_elem, "AXFocusedWindow")
-        .or_else(|| ax_copy_attribute(&app_elem, "AXMainWindow"))
-    {
-        queue.push_back(win);
-    } else if let Some(windows) = ax_copy_element_array(&app_elem, "AXWindows") {
-        queue.extend(windows);
-    }
-
-    // Step C: bounded, leaf-pruned BFS over visible containers.
     let deadline = Instant::now() + Duration::from_millis(SECURE_RECT_SCAN_DEADLINE_MS);
-    let mut visited: usize = 0;
-    let mut truncated = false;
-
-    while let Some(elem) = queue.pop_front() {
-        if visited >= MAX_SECURE_RECT_SCAN_NODES || Instant::now() >= deadline {
-            truncated = true;
-            break;
-        }
-        visited += 1;
-
-        let role = ax_copy_string(&elem, "AXRole").unwrap_or_default();
-        let subrole = ax_copy_string(&elem, "AXSubrole");
-        if is_secure_a11y_node(&role, subrole.as_deref()) {
-            if let Some(rect) = extract_secure_rect_from_ax(
-                &elem,
-                origin_x,
-                origin_y,
-                display_width,
-                display_height,
-            ) {
-                if !secure_rects.contains(&rect) {
-                    secure_rects.push(rect);
-                }
-            }
-            continue;
-        }
-
-        if should_prune_secure_scan_role(&role) {
-            continue;
-        }
-
-        let children = ax_copy_element_array(&elem, "AXVisibleChildren")
-            .or_else(|| ax_copy_element_array(&elem, "AXChildren"));
-        if let Some(children) = children {
-            let remaining_budget = MAX_SECURE_RECT_SCAN_NODES.saturating_sub(visited);
-            for child in children {
-                if queue.len() >= remaining_budget {
-                    truncated = true;
-                    break;
-                }
-                queue.push_back(child);
-            }
-        }
-    }
-
-    SecureRectScanResult {
-        secure_rects,
-        truncated,
-    }
+    let source = MacAxSecureScanSource { app_elem };
+    scan_secure_rects_bfs(
+        &source,
+        display_bounds,
+        MAX_SECURE_RECT_SCAN_NODES,
+        || Instant::now() >= deadline,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -702,6 +901,11 @@ mod ax_ffi {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn AXUIElementCreateApplication(pid: libc::pid_t) -> *mut c_void;
+        pub fn AXUIElementGetTypeID() -> usize;
+        pub fn AXUIElementSetMessagingTimeout(
+            element: *const c_void,
+            timeout_in_seconds: f32,
+        ) -> i32;
         pub fn AXUIElementCopyAttributeValue(
             element: *const c_void,
             attribute: *const c_void,
@@ -719,6 +923,7 @@ mod ax_ffi {
     extern "C" {
         pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
+        pub fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
         pub fn CFGetTypeID(cf: *const c_void) -> usize;
         pub fn CFStringGetTypeID() -> usize;
         pub fn CFArrayGetTypeID() -> usize;
@@ -774,6 +979,20 @@ impl Drop for OwnedCf {
 #[cfg(target_os = "macos")]
 fn ax_create_application(pid: libc::pid_t) -> Option<OwnedCf> {
     unsafe { OwnedCf::from_owned(ax_ffi::AXUIElementCreateApplication(pid)) }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_set_messaging_timeout(element: &OwnedCf, timeout_secs: f32) {
+    unsafe {
+        if ax_ffi::CFGetTypeID(element.as_ptr()) == ax_ffi::AXUIElementGetTypeID() {
+            let _ = ax_ffi::AXUIElementSetMessagingTimeout(element.as_ptr(), timeout_secs);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cf_equal(a: &OwnedCf, b: &OwnedCf) -> bool {
+    a.as_ptr() == b.as_ptr() || unsafe { ax_ffi::CFEqual(a.as_ptr(), b.as_ptr()) != 0 }
 }
 
 #[cfg(target_os = "macos")]
@@ -895,28 +1114,6 @@ fn ax_copy_cgsize(element: &OwnedCf, attr_name: &str) -> Option<(f64, f64)> {
 }
 
 #[cfg(target_os = "macos")]
-fn extract_secure_rect_from_ax(
-    elem: &OwnedCf,
-    origin_x: f64,
-    origin_y: f64,
-    display_width: f64,
-    display_height: f64,
-) -> Option<NormalizedRect> {
-    let (x, y) = ax_copy_cgpoint(elem, "AXPosition")?;
-    let (width, height) = ax_copy_cgsize(elem, "AXSize")?;
-    let ox = if origin_x.is_finite() { origin_x } else { 0.0 };
-    let oy = if origin_y.is_finite() { origin_y } else { 0.0 };
-    NormalizedRect::from_logical_bounds(
-        x - ox,
-        y - oy,
-        width,
-        height,
-        display_width,
-        display_height,
-    )
-}
-
-#[cfg(target_os = "macos")]
 fn ax_copy_element_array(element: &OwnedCf, attr_name: &str) -> Option<Vec<OwnedCf>> {
     let val = ax_copy_attribute(element, attr_name)?;
     unsafe {
@@ -925,7 +1122,7 @@ fn ax_copy_element_array(element: &OwnedCf, attr_name: &str) -> Option<Vec<Owned
         }
         let count = ax_ffi::CFArrayGetCount(val.as_ptr());
         if count <= 0 {
-            return None;
+            return Some(Vec::new());
         }
         let mut out = Vec::with_capacity(count as usize);
         for idx in 0..count {
@@ -934,11 +1131,7 @@ fn ax_copy_element_array(element: &OwnedCf, attr_name: &str) -> Option<Vec<Owned
                 out.push(child);
             }
         }
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        Some(out)
     }
 }
 
@@ -1039,19 +1232,12 @@ mod tests {
     fn should_prune_secure_scan_role_prunes_leaves_and_menus_never_containers_or_inputs() {
         let pruned_roles = [
             "AXStaticText",
-            "AXImage",
-            "AXButton",
-            "AXLink",
-            "AXCheckBox",
-            "AXRadioButton",
-            "AXSlider",
             "AXMenuBar",
             "AXMenu",
             "AXMenuItem",
             "AXMenuBarItem",
             "AXScrollBar",
             "AXSplitter",
-            "AXHeading",
             "AXListMarker",
             "AXProgressIndicator",
             "AXValueIndicator",
@@ -1078,6 +1264,13 @@ mod tests {
             "AXTextField",
             "AXWebArea",
             "AXGroup",
+            "AXLink",
+            "AXButton",
+            "AXHeading",
+            "AXImage",
+            "AXCheckBox",
+            "AXRadioButton",
+            "AXSlider",
             "AXScrollArea",
             "AXWindow",
             "AXSheet",
@@ -1098,6 +1291,252 @@ mod tests {
                 "expected container/input role `{role}` to NEVER be pruned"
             );
         }
+    }
+
+    #[derive(Clone)]
+    struct FakeAxNode {
+        role: &'static str,
+        subrole: Option<&'static str>,
+        bounds: Option<(f64, f64, f64, f64)>,
+        visible_children: Option<Vec<usize>>,
+        children: Option<Vec<usize>>,
+    }
+
+    impl FakeAxNode {
+        fn container(role: &'static str, children: Vec<usize>) -> Self {
+            Self {
+                role,
+                subrole: None,
+                bounds: None,
+                visible_children: None,
+                children: Some(children),
+            }
+        }
+
+        fn secure(bounds: (f64, f64, f64, f64)) -> Self {
+            Self {
+                role: "AXSecureTextField",
+                subrole: None,
+                bounds: Some(bounds),
+                visible_children: None,
+                children: None,
+            }
+        }
+    }
+
+    struct FakeAxTree {
+        nodes: Vec<FakeAxNode>,
+        focused_element: Option<usize>,
+        focused_window: Option<usize>,
+        main_window: Option<usize>,
+        all_windows: Option<Vec<usize>>,
+        role_reads: std::cell::RefCell<Vec<usize>>,
+        ax_calls: std::cell::Cell<usize>,
+    }
+
+    impl FakeAxTree {
+        fn new(nodes: Vec<FakeAxNode>) -> Self {
+            Self {
+                nodes,
+                focused_element: None,
+                focused_window: None,
+                main_window: None,
+                all_windows: None,
+                role_reads: std::cell::RefCell::new(Vec::new()),
+                ax_calls: std::cell::Cell::new(0),
+            }
+        }
+
+        fn bump_call(&self) {
+            self.ax_calls.set(self.ax_calls.get() + 1);
+        }
+    }
+
+    impl SecureScanSource for FakeAxTree {
+        type Node = usize;
+
+        fn nodes_equal(&self, a: &Self::Node, b: &Self::Node) -> bool {
+            a == b
+        }
+
+        fn focused_element(&self) -> Option<Self::Node> {
+            self.bump_call();
+            self.focused_element
+        }
+
+        fn focused_window(&self) -> Option<Self::Node> {
+            self.bump_call();
+            self.focused_window
+        }
+
+        fn main_window(&self) -> Option<Self::Node> {
+            self.bump_call();
+            self.main_window
+        }
+
+        fn all_windows(&self) -> Option<Vec<Self::Node>> {
+            self.bump_call();
+            self.all_windows.clone()
+        }
+
+        fn role(&self, node: &Self::Node) -> String {
+            self.bump_call();
+            self.role_reads.borrow_mut().push(*node);
+            self.nodes[*node].role.to_string()
+        }
+
+        fn subrole(&self, node: &Self::Node) -> Option<String> {
+            self.bump_call();
+            self.nodes[*node].subrole.map(str::to_string)
+        }
+
+        fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)> {
+            self.bump_call();
+            self.nodes[*node].bounds
+        }
+
+        fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
+            self.bump_call();
+            self.nodes[*node].visible_children.clone()
+        }
+
+        fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
+            self.bump_call();
+            self.nodes[*node].children.clone()
+        }
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_detects_nested_fields_inside_web_and_container_roles() {
+        // 0: AXWindow -> [1: AXWebArea]
+        // 1: AXWebArea (empty AXVisibleChildren -> must fall back to AXChildren!) -> [2: AXGroup, 6: AXHeading]
+        // 2: AXGroup -> [3: AXLink]
+        // 3: AXLink -> [4: AXButton]
+        // 4: AXButton -> [5: AXSecureTextField]
+        // 6: AXHeading -> [7: AXImage]
+        // 7: AXImage -> [8: AXTextField(subrole=AXSecureTextField)]
+        let mut web_area = FakeAxNode::container("AXWebArea", vec![2, 6]);
+        web_area.visible_children = Some(Vec::new());
+
+        let mut subrole_secure = FakeAxNode::secure((600.0, 200.0, 200.0, 50.0));
+        subrole_secure.role = "AXTextField";
+        subrole_secure.subrole = Some("AXSecureTextField");
+
+        let mut tree = FakeAxTree::new(vec![
+            FakeAxNode::container("AXWindow", vec![1]),
+            web_area,
+            FakeAxNode::container("AXGroup", vec![3]),
+            FakeAxNode::container("AXLink", vec![4]),
+            FakeAxNode::container("AXButton", vec![5]),
+            FakeAxNode::secure((200.0, 150.0, 400.0, 50.0)),
+            FakeAxNode::container("AXHeading", vec![7]),
+            FakeAxNode::container("AXImage", vec![8]),
+            subrole_secure,
+        ]);
+        tree.focused_window = Some(0);
+        tree.all_windows = Some(vec![0]);
+
+        // Display origin (100, 50), size (1000, 500).
+        let res = scan_secure_rects_bfs(&tree, (100.0, 50.0, 1000.0, 500.0), 64, || false);
+        assert!(!res.truncated);
+        assert_eq!(res.secure_rects.len(), 2);
+
+        // BFS visits depth-4 Node 8 (AXHeading -> AXImage -> AXTextField/AXSecureTextField) first:
+        // local (500, 150, 200, 50) on (1000, 500) -> NORM1000 (500, 300, 200, 100).
+        assert!((res.secure_rects[0].x - 500.0).abs() < 1e-6);
+        assert!((res.secure_rects[0].y - 300.0).abs() < 1e-6);
+        assert!((res.secure_rects[0].width - 200.0).abs() < 1e-6);
+        assert!((res.secure_rects[0].height - 100.0).abs() < 1e-6);
+
+        // Then depth-5 Node 5 (AXGroup -> AXLink -> AXButton -> AXSecureTextField):
+        // local (100, 100, 400, 50) on (1000, 500) -> NORM1000 (100, 200, 400, 100).
+        assert!((res.secure_rects[1].x - 100.0).abs() < 1e-6);
+        assert!((res.secure_rects[1].y - 200.0).abs() < 1e-6);
+        assert!((res.secure_rects[1].width - 400.0).abs() < 1e-6);
+        assert!((res.secure_rects[1].height - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_detects_secure_field_in_non_focused_second_window() {
+        // Window 0 is focused + main + also in AXWindows (must be deduplicated and walked once).
+        // Window 2 is a separate floating login panel / sheet only present in AXWindows.
+        let mut tree = FakeAxTree::new(vec![
+            FakeAxNode::container("AXWindow", vec![1]),
+            FakeAxNode::container("AXStaticText", vec![]),
+            FakeAxNode::container("AXWindow", vec![3]),
+            FakeAxNode::container("AXGroup", vec![4]),
+            FakeAxNode::secure((150.0, 200.0, 300.0, 40.0)),
+        ]);
+        tree.focused_window = Some(0);
+        tree.main_window = Some(0);
+        tree.all_windows = Some(vec![0, 2]);
+
+        let res = scan_secure_rects_bfs(&tree, (0.0, 0.0, 1500.0, 1000.0), 64, || false);
+        assert!(!res.truncated);
+        assert_eq!(res.secure_rects.len(), 1);
+        assert!((res.secure_rects[0].x - 100.0).abs() < 1e-6);
+        assert!((res.secure_rects[0].y - 200.0).abs() < 1e-6);
+        assert!((res.secure_rects[0].width - 200.0).abs() < 1e-6);
+        assert!((res.secure_rects[0].height - 40.0).abs() < 1e-6);
+
+        // Verify Window 0 was only visited once despite appearing in focused, main, and AXWindows.
+        let win0_visits = tree.role_reads.borrow().iter().filter(|&&id| id == 0).count();
+        assert_eq!(win0_visits, 1, "focused/main window must be deduplicated");
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_returns_truncated_when_node_cap_exceeded() {
+        // Chain of 8 containers: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 (secure at the end).
+        let mut nodes = Vec::new();
+        for i in 0..7 {
+            nodes.push(FakeAxNode::container("AXGroup", vec![i + 1]));
+        }
+        nodes.push(FakeAxNode::secure((10.0, 10.0, 100.0, 20.0)));
+
+        let mut tree = FakeAxTree::new(nodes);
+        tree.focused_window = Some(0);
+
+        let res = scan_secure_rects_bfs(&tree, (0.0, 0.0, 1000.0, 1000.0), 4, || false);
+        assert!(
+            res.truncated,
+            "exceeding max_nodes must fail closed with truncated = true"
+        );
+        assert!(res.secure_rects.is_empty());
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_returns_truncated_when_deadline_exceeded() {
+        let mut tree = FakeAxTree::new(vec![
+            FakeAxNode::container("AXWindow", vec![1]),
+            FakeAxNode::container("AXGroup", vec![2]),
+            FakeAxNode::container("AXGroup", vec![3]),
+            FakeAxNode::secure((10.0, 10.0, 100.0, 20.0)),
+        ]);
+        tree.focused_window = Some(0);
+        tree.all_windows = Some(vec![0]);
+
+        // Case 1: deadline already expired BEFORE the very first AX read -> 0 AX calls, fail-closed.
+        let res_pre = scan_secure_rects_bfs(&tree, (0.0, 0.0, 1000.0, 1000.0), 64, || true);
+        assert!(res_pre.truncated);
+        assert_eq!(
+            tree.ax_calls.get(),
+            0,
+            "deadline check must run before the very first AX IPC call"
+        );
+
+        // Case 2: deadline expires mid-BFS after root collection and first node.
+        let mut checks = 0usize;
+        let res_mid = scan_secure_rects_bfs(&tree, (0.0, 0.0, 1000.0, 1000.0), 64, || {
+            checks += 1;
+            // 5 pre-BFS checks (before focused_elem, focused_win, main_win, all_wins, after all_wins)
+            // + 2 checks during first node -> expire on next BFS iteration.
+            checks >= 8
+        });
+        assert!(
+            res_mid.truncated,
+            "expiring deadline mid-BFS must fail closed with truncated = true"
+        );
+        assert!(res_mid.secure_rects.is_empty());
     }
 
     #[test]

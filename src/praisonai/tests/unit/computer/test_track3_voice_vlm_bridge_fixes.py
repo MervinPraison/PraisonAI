@@ -1023,6 +1023,93 @@ def test_openai_compat_reasoning_models_max_completion_tokens_and_400_only_retry
     assert "reasoning_effort" not in effort_retry_calls[1]
     assert effort_retry_calls[1]["response_format"] == {"type": "json_object"}
 
+    # 3c. Sequential 400 rejections: reasoning_effort first, then response_format -> 3rd call succeeds
+    seq_order_a_calls: List[Dict[str, Any]] = []
+
+    class _RejectEffortThenFormatCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            seq_order_a_calls.append(dict(kwargs))
+            if "reasoning_effort" in kwargs:
+                raise BadRequestError("Unknown parameter: 'reasoning_effort'")
+            if "response_format" in kwargs:
+                raise BadRequestError("Unsupported parameter: 'response_format'")
+            return _make_ok_resp()
+
+    class _FakeOpenAIOrderA:
+        def __init__(self, **kw: Any) -> None:
+            self.chat = SimpleNamespace(completions=_RejectEffortThenFormatCompletions())
+
+    with patch.dict(
+        sys.modules,
+        {"openai": SimpleNamespace(OpenAI=_FakeOpenAIOrderA, BadRequestError=BadRequestError)},
+    ):
+        planner = build_vlm_action_planner("gpt-6-luna", api_key="sk-test", local_only=False)
+        action = planner("Finish task")
+        assert action is not None and action.verb == "stop"
+
+    assert len(seq_order_a_calls) == 3
+    assert "reasoning_effort" in seq_order_a_calls[0] and "response_format" in seq_order_a_calls[0]
+    assert "reasoning_effort" not in seq_order_a_calls[1] and "response_format" in seq_order_a_calls[1]
+    assert "reasoning_effort" not in seq_order_a_calls[2] and "response_format" not in seq_order_a_calls[2]
+    assert seq_order_a_calls[2]["max_completion_tokens"] == 2048
+
+    # 3d. Sequential 400 rejections: response_format first, then "reasoning effort" -> 3rd call succeeds
+    seq_order_b_calls: List[Dict[str, Any]] = []
+
+    class _RejectFormatThenEffortCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            seq_order_b_calls.append(dict(kwargs))
+            if "response_format" in kwargs:
+                raise BadRequestError("json_object unsupported")
+            if "reasoning_effort" in kwargs:
+                raise BadRequestError("Unsupported option: reasoning effort")
+            return _make_ok_resp()
+
+    class _FakeOpenAIOrderB:
+        def __init__(self, **kw: Any) -> None:
+            self.chat = SimpleNamespace(completions=_RejectFormatThenEffortCompletions())
+
+    with patch.dict(
+        sys.modules,
+        {"openai": SimpleNamespace(OpenAI=_FakeOpenAIOrderB, BadRequestError=BadRequestError)},
+    ):
+        planner = build_vlm_action_planner("gpt-6-luna", api_key="sk-test", local_only=False)
+        action = planner("Finish task")
+        assert action is not None and action.verb == "stop"
+
+    assert len(seq_order_b_calls) == 3
+    assert "response_format" in seq_order_b_calls[0] and "reasoning_effort" in seq_order_b_calls[0]
+    assert "response_format" not in seq_order_b_calls[1] and "reasoning_effort" in seq_order_b_calls[1]
+    assert "response_format" not in seq_order_b_calls[2] and "reasoning_effort" not in seq_order_b_calls[2]
+    assert seq_order_b_calls[2]["max_completion_tokens"] == 2048
+
+    # 3e. Tightened matcher: generic "reasoning" word without "reasoning_effort"/"reasoning effort"
+    #     must NOT prematurely drop reasoning_effort before response_format
+    broad_word_calls: List[Dict[str, Any]] = []
+
+    class _BroadReasoningWordCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            broad_word_calls.append(dict(kwargs))
+            if "response_format" in kwargs:
+                raise BadRequestError("Invalid reasoning schema for response_format")
+            return _make_ok_resp()
+
+    class _FakeOpenAIBroadWord:
+        def __init__(self, **kw: Any) -> None:
+            self.chat = SimpleNamespace(completions=_BroadReasoningWordCompletions())
+
+    with patch.dict(
+        sys.modules,
+        {"openai": SimpleNamespace(OpenAI=_FakeOpenAIBroadWord, BadRequestError=BadRequestError)},
+    ):
+        planner = build_vlm_action_planner("gpt-6-luna", api_key="sk-test", local_only=False)
+        action = planner("Finish task")
+        assert action is not None and action.verb == "stop"
+
+    assert len(broad_word_calls) == 2
+    assert "response_format" not in broad_word_calls[1]
+    assert broad_word_calls[1]["reasoning_effort"] == "none"
+
     # 4. Non-400 errors (401, 403, 429, TimeoutError) must NEVER trigger a retry!
     for err_status, err_cls in (
         (401, RuntimeError),

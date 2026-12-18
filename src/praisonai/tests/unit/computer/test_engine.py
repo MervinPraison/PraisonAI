@@ -402,6 +402,7 @@ class TestLatencyEngineAndRouter:
             ("open vs code", "Visual Studio Code"),
             ("open vscode", "Visual Studio Code"),
             ("open visual studio code", "Visual Studio Code"),
+            ("open code", "Visual Studio Code"),
             ("open settings", "System Settings"),
             ("open system settings", "System Settings"),
             ("open calculator", "Calculator"),
@@ -411,6 +412,13 @@ class TestLatencyEngineAndRouter:
             ("open spotify", "Spotify"),
             ("open iterm", "iTerm"),
             ("open iterm2", "iTerm"),
+            ("open firefox", "Firefox"),
+            ("open brave", "Brave Browser"),
+            ("open arc", "Arc"),
+            ("open xcode", "Xcode"),
+            ("open zoom", "zoom.us"),
+            ("open notion", "Notion"),
+            ("open discord", "Discord"),
             ("open my Figma.", "Figma"),
         ]
         for utterance, expected_app in expected_launches:
@@ -422,6 +430,14 @@ class TestLatencyEngineAndRouter:
             assert action.metadata.get("tier") == "T0"
             assert action.metadata.get("is_url") is False
 
+        # Platform-aware aliases: "settings" -> "Settings" on Windows/Linux (not "System Settings")
+        for non_mac_plat in ("linux", "win32", "Windows"):
+            g_other = InstantCommandGrammar(platform_name=non_mac_plat)
+            act_set = g_other.parse("open settings")
+            assert act_set is not None and act_set.app_name == "Settings"
+            act_zoom = g_other.parse("open zoom")
+            assert act_zoom is not None and act_zoom.app_name == "Zoom"
+
         # URLs still parse cleanly as URL launch targets (even with '-to-' in path)
         url_action = g.parse("open https://example.com/how-to-start")
         assert url_action is not None
@@ -429,6 +445,56 @@ class TestLatencyEngineAndRouter:
         assert url_action.app_name == ""
         assert url_action.text == "https://example.com/how-to-start"
         assert url_action.metadata.get("is_url") is True
+
+        # Non-app / folder / unknown nouns must NEVER hijack Tier-0 launch
+        for non_app in (
+            "open Downloads",
+            "open Downloads Folder",
+            "open my email",
+            "open inbox",
+            "open desktop",
+            "open documents",
+            "open folder",
+            "open file",
+            "open my budget spreadsheet",
+            "open UnknownAppThatIsNotInstalledXYZ",
+        ):
+            assert g.parse(non_app) is None, f"must not hijack non-app utterance: {non_app!r}"
+
+        # Verified locally installed macOS .app bundle resolves on Darwin (including case-insensitive stem)
+        class _FakeEntry:
+            def __init__(self, name: str, is_dir_val: bool = True) -> None:
+                self.name = name
+                self._is_dir = is_dir_val
+
+            def is_dir(self) -> bool:
+                return self._is_dir
+
+        class _FakeScandir:
+            def __init__(self, entries) -> None:
+                self._entries = entries
+
+            def __enter__(self):
+                return iter(self._entries)
+
+            def __exit__(self, *args) -> None:
+                return None
+
+        with (
+            patch("os.path.isdir", side_effect=lambda p: p == "/Applications/Warp.app"),
+            patch(
+                "os.scandir",
+                side_effect=lambda d: _FakeScandir([_FakeEntry("Obsidian.app")])
+                if d == "/Applications"
+                else _FakeScandir([]),
+            ),
+        ):
+            act_direct = g.parse("open Warp")
+            assert act_direct is not None and act_direct.app_name == "Warp"
+            act_ci = g.parse("open obsidian")
+            assert act_ci is not None and act_ci.app_name == "Obsidian"
+            # Non-mac platforms do not probe macOS /Applications
+            assert InstantCommandGrammar(platform_name="linux").parse("open Warp") is None
 
         # Compound instructions must NEVER be hijacked by T0 launch
         for compound in (
@@ -439,6 +505,8 @@ class TestLatencyEngineAndRouter:
             "open terminal then run ls",
             "open safari to github.com",
             "open terminal to check logs",
+            "open settings click privacy",
+            "open notes type hello",
             "open the",
             "open up",
         ):
