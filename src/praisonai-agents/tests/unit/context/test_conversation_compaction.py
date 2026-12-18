@@ -509,3 +509,26 @@ def test_whole_request_trimming_keeps_the_earlier_lookup_fact(monkeypatch):
     assert result[-1] == latest
     assert any(fact in (message.get("content") or "") for message in result)
     assert all(message["role"] != "tool" for message in result)
+
+
+def test_tight_tool_boundary_retains_results_with_successful_llm_analysis():
+    analyze = Mock(return_value='{"main_topic": "File lookup"}')
+    compactor = IntelligentConversationCompactor(HybridConversationAnalyzer(llm_analyze_fn=analyze))
+    latest = {"role": "user", "content": "Use the file the lookup found."}
+    fact = "The latest lookup found redwood.yaml."
+    messages = [
+        {"role": "user", "content": "Find the configuration used by this project."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "config", "type": "function", "function": {
+                "name": "lookup", "arguments": '{"query": "' + "x" * 1000 + '"}',
+            }},
+        ]},
+        {"role": "tool", "tool_call_id": "config", "name": "lookup", "content": fact},
+        latest,
+    ]
+    result, context = compactor.compact_conversation(messages, target_tokens=180, preserve_recent=2)
+    analyze.assert_called_once()
+    assert fact in result[0]["content"]
+    assert context.tool_results_summary == [f"lookup: {fact}"]
+    assert result[-1] == latest
+    assert all(message["role"] != "tool" for message in result)

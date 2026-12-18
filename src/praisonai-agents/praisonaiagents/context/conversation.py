@@ -30,6 +30,27 @@ def _skip_leading_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str
     return messages[start:]
 
 
+def _extract_tool_summaries(messages: List[Dict[str, Any]]) -> List[str]:
+    """Extract summaries of tool results."""
+    summaries = []
+
+    for msg in messages:
+        if msg.get("role") == "tool":
+            tool_name = msg.get("name", "Unknown tool")
+            content = str(msg.get("content", ""))
+
+            if content:
+                # Create brief summary
+                summary = f"{tool_name}: "
+                if len(content) > 200:
+                    summary += content[:150] + "..."
+                else:
+                    summary += content
+                summaries.append(summary)
+
+    return summaries[-5:]  # Last 5 tool results
+
+
 class HybridConversationAnalyzer:
     """
     Hybrid conversation analyzer using both LLM and rule-based analysis.
@@ -299,7 +320,7 @@ class HybridConversationAnalyzer:
         preferences = self._extract_preferences(messages)
         
         # Extract tool results summary
-        tool_summaries = self._extract_tool_summaries(messages)
+        tool_summaries = _extract_tool_summaries(messages)
         
         # Extract important facts (statements from assistant)
         facts = self._extract_facts(messages)
@@ -358,26 +379,6 @@ class HybridConversationAnalyzer:
                             preferences.append(pref)
         
         return list(dict.fromkeys(preferences))[-5:]  # Last 5 unique preferences
-    
-    def _extract_tool_summaries(self, messages: List[Dict[str, Any]]) -> List[str]:
-        """Extract summaries of tool results."""
-        summaries = []
-        
-        for msg in messages:
-            if msg.get("role") == "tool":
-                tool_name = msg.get("name", "Unknown tool")
-                content = str(msg.get("content", ""))
-                
-                if content:
-                    # Create brief summary
-                    summary = f"{tool_name}: "
-                    if len(content) > 200:
-                        summary += content[:150] + "..."
-                    else:
-                        summary += content
-                    summaries.append(summary)
-        
-        return summaries[-5:]  # Last 5 tool results
     
     def _extract_facts(self, messages: List[Dict[str, Any]]) -> List[str]:
         """Extract important factual statements."""
@@ -544,6 +545,7 @@ class IntelligentConversationCompactor:
         available_tokens = target_tokens - system_tokens - recent_tokens
         
         analysis_end = legacy_split
+        summarize_recent_exchange = False
         if available_tokens <= 0:
             if split < legacy_split and (
                 system_tokens + estimate_messages_tokens(other_msgs[legacy_split:]) < target_tokens
@@ -555,6 +557,7 @@ class IntelligentConversationCompactor:
                 while analysis_end < len(other_msgs) and other_msgs[analysis_end].get("role") == "tool":
                     analysis_end += 1
                 recent_msgs = other_msgs[analysis_end:]
+                summarize_recent_exchange = True
             else:
                 if self.preserve_system_messages:
                     result = system_msgs + _skip_leading_tool_messages(recent_msgs[-2:])
@@ -581,6 +584,10 @@ class IntelligentConversationCompactor:
         
         # Analyze conversation to extract context
         context = self.analyzer.analyze_conversation(compact_msgs)
+        if summarize_recent_exchange and not context.tool_results_summary:
+            # The LLM analyzer excludes tool messages from its analysis
+            # prompt. Retain the same bounded tool facts as rule-based analysis.
+            context.tool_results_summary = _extract_tool_summaries(compact_msgs)
         context.original_message_count = len(messages)
         context.compacted_message_count = len(system_msgs) + 1 + len(recent_msgs)  # +1 for summary
         
