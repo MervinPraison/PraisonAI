@@ -130,10 +130,18 @@ def _sanitise_arguments(arguments: dict) -> dict:
 
 _VERDICT_TOKEN_RE = re.compile(r"[A-Z]+(?:'[A-Z]+)?")
 # Apostrophe variants an LLM may emit (left/right single quote, modifier
-# letter apostrophe, backtick) normalised to ASCII so contractions such as
-# "won‘t" still tokenise as WON'T instead of slipping past as WON + T.
+# letter apostrophe, backtick, acute accent, prime) normalised to ASCII so
+# contractions such as "won‘t" still tokenise as WON'T instead of slipping
+# past as WON + T.
 _APOSTROPHE_TRANSLATION = str.maketrans(
-    {"\u2018": "'", "\u2019": "'", "\u02bc": "'", "`": "'"}
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u02bc": "'",
+        "`": "'",
+        "\u00b4": "'",
+        "\u2032": "'",
+    }
 )
 _NEGATIONS = frozenset(
     {
@@ -143,10 +151,10 @@ _NEGATIONS = frozenset(
         "CANNOT",
         # Apostrophe-free contractions ("wont", "havent", …). WANT is
         # deliberately absent: "I want to approve" is not a negation.
+        # Bare stems CAN/DON are absent too ("I can approve" approves);
+        # CAN'T/DON'T still deny via the N'T suffix check.
         "DONT",
-        "DON",
         "CANT",
-        "CAN",
         "WONT",
         "HAVENT",
         "HASNT",

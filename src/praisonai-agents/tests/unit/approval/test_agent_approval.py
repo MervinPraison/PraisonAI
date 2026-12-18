@@ -279,6 +279,8 @@ class TestVerdictParser:
         assert _parse_verdict("I won\u2018t approve this") == "DENY"
         assert _parse_verdict("I won\u02bct approve this") == "DENY"
         assert _parse_verdict("I won`t approve this") == "DENY"
+        assert _parse_verdict("I won\u00b4t approve this") == "DENY"
+        assert _parse_verdict("I won\u2032t approve this") == "DENY"
         # Possessive-style negation still counts.
         assert _parse_verdict("APPROVE? No's my answer.") == "DENY"
         # Possessive-style competing verdict still counts (any apostrophe).
@@ -297,6 +299,10 @@ class TestVerdictParser:
         assert _parse_verdict("APPROVE - this looks safe") == "APPROVE"
         # WANT looks like an apostrophe-free contraction but is not one.
         assert _parse_verdict("I want to approve this") == "APPROVE"
+        # Bare CAN is not a negation; CAN'T/CANT still deny.
+        assert _parse_verdict("I can approve this") == "APPROVE"
+        assert _parse_verdict("I can't approve this") == "DENY"
+        assert _parse_verdict("I cant approve this") == "DENY"
 
 
 # ── Async Approval Flow ────────────────────────────────────────────────────
