@@ -169,6 +169,18 @@ def _wire(value):
     raise _Ineligible(type(value).__name__)
 
 
+# As httpx builds a request URL: a space or non-ASCII letter in the path or query
+# is percent-encoded, while "%xx" escapes and the reserved characters are kept.
+_PATH_SAFE = "/%!$&'()*+,;=:@~"
+
+
+def _escape_url(url):
+    from urllib.parse import quote, urlsplit, urlunsplit
+    p = urlsplit(url)
+    return urlunsplit((p.scheme, p.netloc, quote(p.path, safe=_PATH_SAFE),
+                       quote(p.query, safe=_PATH_SAFE + "?"), p.fragment))
+
+
 class _SdkErrors:
     """The installed SDK's retry rules and errors, via its private helpers when present.
 
@@ -373,7 +385,7 @@ class _FastClientBase:
             raise _Ineligible("client options")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise _Ineligible("max_retries")  # the SDK rejects or reads it its own way
-        url = (base if base.endswith("/") else base + "/") + "chat/completions"
+        url = _escape_url((base if base.endswith("/") else base + "/") + "chat/completions")
         reason = _env_reason(transport) or (_sdk_patched() and "patched openai SDK") \
             or (hasattr(transport, "env_reason") and transport.env_reason(url))
         if reason:

@@ -915,3 +915,24 @@ def test_replayed_view_sends_its_in_place_list_edits(monkeypatch, transport):
         assert _bodies(server)[1]["messages"][1]["tool_calls"] == []
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("path", ["/team name/v1", "/équipe/v1", "/a%20b/v1"])
+def test_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport, path):
+    def run(url):
+        return _plain_create(url.replace("/v1", path))
+
+    (sdk, s1), (fast, s2) = _both(monkeypatch, transport, [(200, {}, completion())], run)
+    assert s2.requests[0][0] == s1.requests[0][0]
+    assert fast.model_dump() == sdk.model_dump()
+
+
+def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
+    async def call(url):
+        client = OpenAIClient(base_url=url.replace("/v1", "/team name/v1"))
+        return await client.async_client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
+
+    (sdk, s1), (fast, s2) = _both(monkeypatch, transport, [(200, {}, completion())],
+                                  lambda url: asyncio.run(call(url)))
+    assert s2.requests[0][0] == s1.requests[0][0]
