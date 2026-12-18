@@ -433,16 +433,92 @@ export class IgnoreMatcher {
 
   /** Check if path matches pattern. Port of `_matches` (indexing.py:239-269). */
   private matches(filePath: string, pattern: string): boolean {
-    // Handle ** for recursive matching
+    // Handle ** for recursive matching. Anchored translator mirroring
+    // Python `_matches`: ** spans zero or more directories as a
+    // standalone component, so "**/*.log" matches a root "a.log"
+    // while "docs/**" does not match "mydocs/a.txt".
     if (pattern.includes('**')) {
-      // Convert gitignore pattern to regex: escape everything, then restore
-      // `**` as "anything" and `*` as "anything but a path separator".
-      let regexPattern = escapeRegExp(pattern);
-      regexPattern = regexPattern.split('\\*\\*').join('.*');
-      regexPattern = regexPattern.split('\\*').join('[^/]*');
-      // Match anywhere in path
+      let pat = pattern.startsWith('/') ? pattern.slice(1) : pattern;
+      let path = filePath;
+      while (path.startsWith('./')) path = path.slice(2);
+      // Collapse adjacent recursive components (backtracking guard).
+      pat = pat.replace(/(?:\*\*\/)+(?=\*\*\/|\*\*$|[^*])/g, '**/');
+      pat = pat.replace(/\/\*\*(?:\/\*\*)+$/, '/**');
+      const directoryOnly = pat.length > 1 && pat.endsWith('/');
+      if (directoryOnly) pat = pat.slice(0, -1);
+      const parts: string[] = [];
+      let i = 0;
+      while (i < pat.length) {
+        if (pat.startsWith('/**/', i)) {
+          parts.push('/(?:.*/)?');
+          i += 4;
+        } else if (pat.startsWith('**/', i)) {
+          // Zero directories only standalone; after literal text
+          // ("public**/") the separator is required.
+          parts.push(i === 0 ? '(?:.*/)?' : '.*/');
+          i += 3;
+        } else if (pat.startsWith('/**', i) && i + 3 === pat.length) {
+          parts.push('/.*');
+          i += 3;
+        } else if (pat.startsWith('**', i)) {
+          parts.push('.*');
+          i += 2;
+        } else if (pat[i] === '*') {
+          parts.push('[^/]*');
+          i += 1;
+        } else if (pat[i] === '?') {
+          parts.push('[^/]');
+          i += 1;
+        } else if (pat[i] === '[') {
+          // Glob class: only ! negates (^ literal), ] right after
+          // [ or [! is a literal member.
+          let j = i + 1;
+          if (pat[j] === '!') j += 1;
+          if (pat[j] === ']') j += 1;
+          const end = pat.indexOf(']', j);
+          if (end === -1) {
+            parts.push(escapeRegExp(pat[i]));
+            i += 1;
+          } else {
+            let inner = pat.slice(i + 1, end);
+            const negated = inner.startsWith('!');
+            if (negated) inner = inner.slice(1);
+            inner = inner.replace(/\\/g, '\\\\').replace(/\]/g, '\\]');
+            if (negated) {
+              if (inner.startsWith('-')) inner = '\\' + inner;
+              parts.push(`[^/${inner}]`);
+            } else {
+              if (inner.startsWith('^')) inner = '\\' + inner;
+              parts.push(`[${inner}]`);
+            }
+            i = end + 1;
+          }
+        } else {
+          parts.push(escapeRegExp(pat[i]));
+          i += 1;
+        }
+      }
+      if (directoryOnly) parts.push('/.*');
       try {
-        return new RegExp(regexPattern).test(filePath);
+        const regex = new RegExp(`^(?:${parts.join('')})$`, 's');
+        // Absolute paths match at any component boundary; relative
+        // paths stay anchored. A matched directory also excludes
+        // everything under it (ancestor-prefix test).
+        const candidates = [path];
+        if (path.startsWith('/') || /^[A-Za-z]:\//.test(path)) {
+          const segments = path.split('/');
+          for (let k = 1; k < segments.length; k++) {
+            candidates.push(segments.slice(k).join('/'));
+          }
+        }
+        for (const candidate of candidates) {
+          if (regex.test(candidate)) return true;
+          const segments = candidate.split('/');
+          for (let k = 1; k < segments.length; k++) {
+            if (regex.test(segments.slice(0, k).join('/'))) return true;
+          }
+        }
+        return false;
       } catch {
         return false;
       }

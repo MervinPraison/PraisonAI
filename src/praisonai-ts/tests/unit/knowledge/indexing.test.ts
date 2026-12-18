@@ -233,6 +233,32 @@ describe('IgnoreMatcher', () => {
     expect(m.shouldIgnore('logs/notes.txt')).toBe(false);
   });
 
+  it('** matches zero or more directories, anchored (Python parity)', () => {
+    const logs = new IgnoreMatcher(['**/*.log']);
+    expect(logs.shouldIgnore('audit.log')).toBe(true);
+    expect(logs.shouldIgnore('x/audit.log')).toBe(true);
+    expect(logs.shouldIgnore('x/audit.log.bak')).toBe(false);
+    const docs = new IgnoreMatcher(['docs/**']);
+    expect(docs.shouldIgnore('docs/a.txt')).toBe(true);
+    expect(docs.shouldIgnore('mydocs/a.txt')).toBe(false);
+    expect(docs.shouldIgnore('./docs/a.txt')).toBe(true);
+    // **/ after literal text keeps its separator
+    const exc = new IgnoreMatcher(['*.txt', '!public**/report.txt']);
+    expect(exc.shouldIgnore('publicreport.txt')).toBe(true);
+    expect(exc.shouldIgnore('public/report.txt')).toBe(false);
+    // absolute paths match at component boundaries
+    const priv = new IgnoreMatcher(['private/**']);
+    expect(priv.shouldIgnore('/workspace/private/report.txt')).toBe(true);
+    expect(priv.shouldIgnore('/workspace/privatex/report.txt')).toBe(false);
+    // directory-only + matched-directory exclusion
+    const cache = new IgnoreMatcher(['**/cache/']);
+    expect(cache.shouldIgnore('a/cache/data.json')).toBe(true);
+    expect(cache.shouldIgnore('a/cache')).toBe(false);
+    const nm = new IgnoreMatcher(['**/node_modules']);
+    expect(nm.shouldIgnore('a/node_modules/pkg/index.js')).toBe(true);
+    expect(nm.shouldIgnore('a/node_modules2/pkg/index.js')).toBe(false);
+  });
+
   it('normalises Windows separators and matches path segments', () => {
     const m = new IgnoreMatcher(['tmp']);
     expect(m.shouldIgnore('a\\tmp\\file.txt')).toBe(true);

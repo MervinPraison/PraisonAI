@@ -237,6 +237,20 @@ class TestIgnoreMatcher:
         assert docs.should_ignore("docs/a\nb.txt") is True
         assert docs.should_ignore("./docs/a.txt") is True
 
+        # **/ is zero-directory only as a standalone component; after
+        # literal text the separator is required, so an exception
+        # cannot waive a root-level file outside its path.
+        exc = IgnoreMatcher(patterns=["*.txt", "!public**/report.txt"])
+        assert exc.should_ignore("publicreport.txt") is True
+        assert exc.should_ignore("public/report.txt") is False
+        assert exc.should_ignore("public/x/report.txt") is False
+
+        # Documented absolute paths: anchored rules match at a
+        # component boundary inside the absolute path.
+        priv = IgnoreMatcher(patterns=["private/**"])
+        assert priv.should_ignore("/workspace/private/report.txt") is True
+        assert priv.should_ignore("/workspace/privatex/report.txt") is False
+
     def test_from_file(self):
         """IgnoreMatcher should load patterns from .praisonignore file."""
         from praisonaiagents.knowledge.indexing import IgnoreMatcher

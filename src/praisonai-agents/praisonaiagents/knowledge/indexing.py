@@ -241,8 +241,10 @@ class IgnoreMatcher:
             # ".bak" does not slip through an unanchored search.
             if pattern.startswith("/"):
                 pattern = pattern[1:]
-            # Leading ./ is the same relative path; ** patterns are
-            # anchored, so absolute paths need a **/ prefix to match.
+            # Leading ./ is the same relative path. Absolute paths
+            # (documented as accepted) are matched at component
+            # boundaries below, so "private/**" still excludes
+            # "/workspace/private/report.txt".
             while path.startswith("./"):
                 path = path[2:]
             # Collapse adjacent recursive components: each **/ would
@@ -261,7 +263,10 @@ class IgnoreMatcher:
                     parts.append(r"/(?:.*/)?")
                     i += 4
                 elif pattern.startswith("**/", i):
-                    parts.append(r"(?:.*/)?")
+                    # Zero directories only when ** is a standalone
+                    # component; after literal text ("public**/") the
+                    # separator is required.
+                    parts.append(r"(?:.*/)?" if i == 0 else r".*/")
                     i += 3
                 elif pattern.startswith("/**", i) and i + 3 == len(pattern):
                     parts.append(r"/.*")
@@ -314,16 +319,28 @@ class IgnoreMatcher:
                 parts.append(r"/.*")
             regex = "".join(parts)
             try:
-                if re.fullmatch(regex, path, re.DOTALL):
-                    return True
-                # A matched directory excludes everything under it,
-                # so also test ancestor prefixes at component
-                # boundaries (callers check file paths only).
-                segments = path.split("/")
-                return any(
-                    re.fullmatch(regex, "/".join(segments[:i]), re.DOTALL)
-                    for i in range(1, len(segments))
-                )
+                # Absolute paths match at any component boundary;
+                # relative paths stay anchored at the corpus root.
+                candidates = [path]
+                if path.startswith("/") or re.match(r"[A-Za-z]:/", path):
+                    segments = path.split("/")
+                    candidates += [
+                        "/".join(segments[i:])
+                        for i in range(1, len(segments))
+                    ]
+                for candidate in candidates:
+                    if re.fullmatch(regex, candidate, re.DOTALL):
+                        return True
+                    # A matched directory excludes everything under it,
+                    # so also test ancestor prefixes at component
+                    # boundaries (callers check file paths only).
+                    segments = candidate.split("/")
+                    if any(
+                        re.fullmatch(regex, "/".join(segments[:i]), re.DOTALL)
+                        for i in range(1, len(segments))
+                    ):
+                        return True
+                return False
             except re.error:
                 return False
         
