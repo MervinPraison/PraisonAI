@@ -346,6 +346,12 @@ _context_bridge: Optional[Any] = None
 _active_run_key_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "praisonai_langfuse_run_key", default=None
 )
+_run_key_stack_var: contextvars.ContextVar[tuple["_RunKeyInstall", ...]] = contextvars.ContextVar(
+    "praisonai_langfuse_run_keys", default=()
+)
+_run_key_base_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "praisonai_langfuse_run_key_base", default=None
+)
 _permanent_install_var: contextvars.ContextVar[tuple["_PermanentInstall", ...]] = contextvars.ContextVar(
     "praisonai_langfuse_permanent", default=()
 )
@@ -468,6 +474,57 @@ class _SharedLangfuseInstall:
         self.token = token
         self.reset_emitter = reset_emitter
         self.active_ids = active_ids
+
+
+class _RunKeyInstall:
+    """Context-local active run-key record.
+
+    Tokens from ``ContextVar.set`` can only undo the latest set in LIFO order;
+    an older activation finalized first would overwrite a newer run's key.
+    Keeping a stack lets restore drop the finished record without touching the
+    key while a newer activation is still active.
+    """
+
+    __slots__ = ("install_id", "key")
+
+    def __init__(self, install_id: str, key: str) -> None:
+        self.install_id = install_id
+        self.key = key
+
+
+def _install_run_key() -> str:
+    """Push a fresh run key and return its activation id."""
+    install_id = uuid.uuid4().hex
+    records = _run_key_stack_var.get()
+    if not records:
+        _run_key_base_var.set(_active_run_key_var.get())
+    key = uuid.uuid4().hex
+    _run_key_stack_var.set((*records, _RunKeyInstall(install_id, key)))
+    _active_run_key_var.set(key)
+    return install_id
+
+
+def _release_run_key(install_id: str) -> None:
+    """Drop one run-key activation, preserving any newer active key."""
+    records = list(_run_key_stack_var.get())
+    found_index = None
+    for index in range(len(records) - 1, -1, -1):
+        if records[index].install_id == install_id:
+            found_index = index
+            break
+    if found_index is None:
+        logger.debug("Langfuse run-key activation belongs to another context")
+        return
+    was_top = found_index == len(records) - 1
+    remaining = tuple(records[:found_index] + records[found_index + 1 :])
+    _run_key_stack_var.set(remaining)
+    if not was_top:
+        return
+    if remaining:
+        _active_run_key_var.set(remaining[-1].key)
+    else:
+        _active_run_key_var.set(_run_key_base_var.get())
+        _run_key_base_var.set(None)
 
 
 def _find_permanent_install(emitter: Any) -> Optional["_PermanentInstall"]:
@@ -608,8 +665,7 @@ class ContextEmitterActivation:
         "_attachment",
         "_reset_emitter",
         "_shared_install_id",
-        "_run_key_token",
-        "_reset_run_key",
+        "_run_key_id",
     )
 
     def __init__(
@@ -620,16 +676,14 @@ class ContextEmitterActivation:
         attachment: Any = None,
         reset_emitter: Any = None,
         shared_install_id: Any = None,
-        run_key_token: Any = None,
-        reset_run_key: Any = None,
+        run_key_id: Any = None,
     ) -> None:
         self.emitter = emitter
         self._token = token
         self._attachment = attachment
         self._reset_emitter = reset_emitter
         self._shared_install_id = shared_install_id
-        self._run_key_token = run_key_token
-        self._reset_run_key = reset_run_key
+        self._run_key_id = run_key_id
 
     def restore(self) -> None:
         if self._attachment is not None:
@@ -648,12 +702,9 @@ class ContextEmitterActivation:
         if self._shared_install_id is not None:
             _release_shared_install(self._shared_install_id, self.emitter, self._reset_emitter)
             self._shared_install_id = None
-        if self._run_key_token is not None:
-            try:
-                self._reset_run_key(self._run_key_token)
-            except (LookupError, ValueError):
-                logger.debug("Langfuse run-key token belongs to another context", exc_info=True)
-            self._run_key_token = None
+        if self._run_key_id is not None:
+            _release_run_key(self._run_key_id)
+            self._run_key_id = None
 
 
 def _get_context_bridge(sink: Any) -> Any:
@@ -665,13 +716,15 @@ def _get_context_bridge(sink: Any) -> Any:
         return _context_bridge
 
 
-def get_sink() -> Optional[LangfuseSink]:
+def get_sink(*, force: bool = False) -> Optional[LangfuseSink]:
     """Return the cached Langfuse sink when ``PRAISONAI_OBSERVE=langfuse``.
 
     Returns ``None`` when observability is disabled or the optional ``langfuse``
-    package is not installed. The sink is created once per process under a lock.
+    package is not installed. ``force=True`` lets an explicit CLI ``--observe
+    langfuse`` flag opt in without requiring the env var. The sink is created
+    once per process under a lock.
     """
-    if os.getenv("PRAISONAI_OBSERVE", "") != "langfuse":
+    if not force and os.getenv("PRAISONAI_OBSERVE", "") != "langfuse":
         return None
 
     global _sink
@@ -726,8 +779,8 @@ def _release_fanout_attachment(attachment: _FanoutAttachment) -> None:
             _restore_sink()
 
 
-def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterActivation]:
-    sink = get_sink()
+def _activate_context_emitter(*, run_scoped: bool, force: bool = False) -> Optional[ContextEmitterActivation]:
+    sink = get_sink(force=force)
     if sink is None:
         return None
 
@@ -764,20 +817,18 @@ def _activate_context_emitter(*, run_scoped: bool) -> Optional[ContextEmitterAct
     with _observability_lock:
         _purge_dead_fanout_attachments_locked()
 
-    run_key_token = None
-    reset_run_key = None
+    run_key_id = None
     if run_scoped:
         # Every activation gets its own identity so overlapping runs sharing an
         # emitter (or the process-wide Langfuse sink) cannot overwrite each
-        # other's agent spans.
-        run_key_token = _active_run_key_var.set(uuid.uuid4().hex)
-        reset_run_key = _active_run_key_var.reset
+        # other's agent spans. _install_run_key keeps restore order-safe: an
+        # older run finalizing first must not reset a newer run's active key.
+        run_key_id = _install_run_key()
 
     def _make_activation(emitter: Any, **kwargs: Any) -> ContextEmitterActivation:
         return ContextEmitterActivation(
             emitter,
-            run_key_token=run_key_token,
-            reset_run_key=reset_run_key,
+            run_key_id=run_key_id,
             **kwargs,
         )
 
@@ -901,15 +952,16 @@ def activate_context_emitter() -> Optional[ContextEmitterActivation]:
     return _activate_context_emitter(run_scoped=True)
 
 
-def install_context_emitter() -> Optional[Any]:
+def install_context_emitter(*, force: bool = False) -> Optional[Any]:
     """Install the process-wide Langfuse context emitter once.
 
-    No-op unless ``PRAISONAI_OBSERVE=langfuse`` and the optional dependencies are
-    available. Repeated calls reuse the same sink and emitter and never replace
-    an already-active context emitter; see :func:`activate_context_emitter` for
-    the run-scoped handle used by observability teardown.
+    No-op unless ``PRAISONAI_OBSERVE=langfuse`` (or ``force=True``) and the
+    optional dependencies are available. Repeated calls reuse the same sink and
+    emitter and never replace an already-active context emitter; see
+    :func:`activate_context_emitter` for the run-scoped handle used by
+    observability teardown.
     """
-    activation = _activate_context_emitter(run_scoped=False)
+    activation = _activate_context_emitter(run_scoped=False, force=force)
     return activation.emitter if activation is not None else None
 
 
@@ -928,6 +980,8 @@ def reset_langfuse_observability_for_tests() -> None:
         _context_bridge = None
         _fanout_attachments.clear()
     _active_run_key_var.set(None)
+    _run_key_stack_var.set(())
+    _run_key_base_var.set(None)
     _permanent_install_var.set(())
     _shared_install_var.set(())
     _pending_shared_resets_var.set(())

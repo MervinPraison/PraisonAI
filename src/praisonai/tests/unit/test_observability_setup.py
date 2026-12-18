@@ -56,6 +56,12 @@ def _install_fake_langfuse_sink(monkeypatch):
         def context_sink(self):
             return self.bridge
 
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
     monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
     return sink_instances
 
@@ -94,6 +100,54 @@ def test_install_context_emitter_uses_context_sink_bridge(monkeypatch):
     assert emitter is langfuse_obs.get_context_emitter()
     assert emitter._sink is sink_instances[0].bridge
     assert emitter._sink is not sink_instances[0]
+
+
+def test_cli_langfuse_setup_reuses_owner_sink_and_emitter(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import get_context_emitter
+    from praisonaiagents.trace.protocol import get_default_emitter, set_default_emitter
+
+    previous_action_emitter = get_default_emitter()
+    try:
+        _setup_langfuse_observability()
+
+        assert len(sink_instances) == 1
+        sink = sink_instances[0]
+        assert langfuse_obs.get_sink() is sink
+        assert get_default_emitter()._sink is sink
+        assert get_context_emitter() is langfuse_obs.get_context_emitter()
+        assert get_context_emitter()._sink is sink.bridge
+
+        # A later observability session must reuse the owner's emitter instead
+        # of installing a second Langfuse sink/bridge beside the CLI's one.
+        with hooks.observability_session("test"):
+            assert get_context_emitter() is langfuse_obs.get_context_emitter()
+            get_context_emitter().agent_start("Researcher")
+
+        assert len(sink_instances) == 1
+        assert get_context_emitter() is langfuse_obs.get_context_emitter()
+        assert get_context_emitter()._sink is sink.bridge
+        assert len(sink.bridge.events) == 1
+    finally:
+        set_default_emitter(previous_action_emitter)
+
+
+def test_cli_langfuse_setup_enables_owner_without_env(monkeypatch):
+    monkeypatch.delenv("PRAISONAI_OBSERVE", raising=False)
+    sink_instances = _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import get_context_emitter
+    from praisonaiagents.trace.protocol import get_default_emitter, set_default_emitter
+
+    previous_action_emitter = get_default_emitter()
+    try:
+        _setup_langfuse_observability()
+
+        assert len(sink_instances) == 1
+        assert get_context_emitter() is langfuse_obs.get_context_emitter()
+        assert get_default_emitter()._sink is sink_instances[0]
+    finally:
+        set_default_emitter(previous_action_emitter)
 
 
 def test_activate_context_emitter_preserves_active_emitter_and_restores(monkeypatch):
@@ -288,6 +342,32 @@ def test_out_of_order_finalize_keeps_langfuse_emitter_for_other_run(monkeypatch)
         assert get_context_emitter().enabled
 
         hooks.finalize_observability("b", run=run_b)
+        assert not get_context_emitter().enabled
+    finally:
+        hooks._run_stack.reset(token)
+
+
+def test_out_of_order_finalize_keeps_newer_run_key(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+    _install_fake_langfuse_sink(monkeypatch)
+    from praisonaiagents.trace.context_events import get_context_emitter
+
+    token = hooks._run_stack.set(None)
+    try:
+        run_a = hooks.init_observability("a")
+        key_a = langfuse_obs._active_run_key_var.get()
+        run_b = hooks.init_observability("b")
+        key_b = langfuse_obs._active_run_key_var.get()
+        assert key_a and key_b and key_a != key_b
+
+        # Explicit finalize supports out-of-order teardown: A finishing first
+        # must not overwrite the run key B is still using for its spans.
+        hooks.finalize_observability("a", run=run_a)
+        assert langfuse_obs._active_run_key_var.get() == key_b
+        assert get_context_emitter().enabled
+
+        hooks.finalize_observability("b", run=run_b)
+        assert langfuse_obs._active_run_key_var.get() is None
         assert not get_context_emitter().enabled
     finally:
         hooks._run_stack.reset(token)
@@ -567,6 +647,11 @@ def test_setup_langfuse_observability_verbose_logs_warning(monkeypatch, capsys):
 
     fake_langfuse_module = types.ModuleType("praisonai.observability.langfuse")
     fake_langfuse_module.LangfuseSink = FakeSink
+
+    def _fake_get_sink(*, force=False):
+        raise RuntimeError("boom")
+
+    fake_langfuse_module.get_sink = _fake_get_sink
 
     fake_protocol_module = types.ModuleType("praisonaiagents.trace.protocol")
     fake_protocol_module.TraceEmitter = object
