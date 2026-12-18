@@ -7,7 +7,6 @@ Implements shadow git repository for file-level checkpointing.
 import os
 import re
 import asyncio
-from contextlib import asynccontextmanager
 from praisonaiagents._logging import get_logger
 import shutil
 from typing import Optional, List, Dict, Any, Callable
@@ -20,90 +19,6 @@ from .types import (
 )
 
 logger = get_logger(__name__)
-
-
-def _git_executable() -> str:
-    # Git for Windows' cmd/git.exe is a launcher. Killing it leaves the
-    # actual writer running with its index lock held.
-    if os.name == "nt":
-        git = shutil.which("git")
-        if git and Path(git).parent.name.lower() in {"cmd", "bin"}:
-            for arch in ("mingw64", "mingw32", "clangarm64"):
-                binary = Path(git).parents[1] / arch / "bin" / "git.exe"
-                if binary.is_file():
-                    return str(binary)
-    return "git"
-
-
-def _new_lock_candidates(directory: Path, args: tuple) -> list[Path]:
-    """Only shadow paths this command may lock while we hold the writer."""
-    if args[0] not in {"add", "rm", "commit", "reset", "update-ref"}:
-        return []
-    names = []
-    if args[0] != "update-ref":
-        names.append("index")
-    if args[0] in {"reset", "commit"}:
-        names.extend(["HEAD", "ORIG_HEAD"])
-        head = directory / "HEAD"
-        if head.is_file():
-            ref = head.read_text(encoding="utf-8", errors="surrogateescape").strip()
-            if ref.startswith("ref: refs/heads/"):
-                names.append(ref[5:])
-    if args[0] == "update-ref":
-        names.append(args[2] if args[1] == "-d" else args[1])
-        if args[1] == "-d":
-            names.append("packed-refs")
-    candidates = []
-    for name in names:
-        path = directory / (name + ".lock")
-        if path.resolve().is_relative_to(directory.resolve()) and not os.path.lexists(path):
-            candidates.append(path)
-    return candidates
-
-
-async def _wait_for_git_exit(process, timeout: float) -> bool:
-    try:
-        await asyncio.wait_for(process.wait(), timeout=timeout)
-    except asyncio.TimeoutError:
-        # A descendant may still hold the pipes after Git itself exited.
-        pass
-    return process.returncode is not None
-
-
-async def _communicate_git(process, candidates=()):
-    """Bound both the command and cleanup if descendants keep pipes open."""
-    try:
-        return await asyncio.wait_for(process.communicate(), timeout=30)
-    except (asyncio.CancelledError, asyncio.TimeoutError):
-        # Allow a short operation to finish and remove its own locks.
-        if process.returncode is None and not await _wait_for_git_exit(process, 0.25):
-            owned = {}
-            for path in candidates:
-                try:
-                    owned[path] = path.lstat()
-                except OSError:
-                    continue  # Never unlink a lock we could not identify.
-            try:
-                if os.name != "nt":
-                    process.terminate()
-                    await _wait_for_git_exit(process, 0.25)
-                if process.returncode is None:
-                    process.kill()
-                    if not await _wait_for_git_exit(process, 1):
-                        logger.warning("Git cleanup timed out after termination")
-            except ProcessLookupError:
-                pass
-            if process.returncode is not None:
-                for path, before in owned.items():
-                    try:
-                        if os.path.samestat(before, path.lstat()):
-                            path.unlink()
-                    except FileNotFoundError:
-                        pass  # Git cleaned up during shutdown.
-                    except OSError as exc:
-                        logger.warning("Could not remove interrupted Git lock %s: %s", path, exc)
-        raise
-
 
 def _parse_iso_timestamp(timestamp: str) -> datetime:
     """Parse ISO format timestamp, handling 'Z' suffix for Python 3.9 compatibility."""
@@ -255,28 +170,7 @@ class CheckpointService:
             self._op_lock_loop = loop
         return self._op_lock
 
-    @asynccontextmanager
-    async def _writer(self):
-        """Serialize local operations and reject competing shadow Git writers."""
-        from ..session.store import FileLock
-
-        async with self._get_op_lock():
-            lock = FileLock(os.path.join(self.git_dir, "checkpoint-writer"), timeout=0)
-            if not lock.acquire():
-                yield False
-                return
-            try:
-                yield True
-            finally:
-                lock.release()
-
-    async def initialize(self) -> bool:
-        """
-        Initialize the shadow git repository.
-        
-        Returns:
-            True if initialization succeeded
-        """
+    def _validate_workspace(self) -> bool:
         if not self.config.enabled:
             return False
         
@@ -291,7 +185,18 @@ class CheckpointService:
         if not os.path.isdir(self.config.workspace_dir):
             logger.error(f"Workspace does not exist: {self.config.workspace_dir}")
             return False
+        return True
+
+    async def initialize(self) -> bool:
+        """
+        Initialize the shadow git repository.
         
+        Returns:
+            True if initialization succeeded
+        """
+        if not self._validate_workspace():
+            return False
+
         # Create checkpoint directory
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         
@@ -328,7 +233,7 @@ class CheckpointService:
                     env=env,
                     cwd=self.config.workspace_dir,
                 )
-                stdout, _ = await _communicate_git(process)
+                stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
                 if process.returncode != 0:
                     continue
                 git_dir = stdout.decode().strip()
@@ -439,13 +344,12 @@ class CheckpointService:
         # makes commits try to sign, and a global core.hooksPath runs the
         # user's hooks. The hooks path points at a directory that never exists.
         cmd = [
-            _git_executable(), "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
+            "git", "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
             "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
             "-c", f"core.hooksPath={os.path.join(self.git_dir, 'no-hooks')}",
             f"--git-dir={self.git_dir}", f"--work-tree={self.config.workspace_dir}",
         ]
         cmd.extend(args)
-        candidates = _new_lock_candidates(Path(self.git_dir), args)
         
         process = await asyncio.create_subprocess_exec(
             *cmd,
@@ -456,18 +360,15 @@ class CheckpointService:
         )
         
         try:
-            stdout, stderr = await _communicate_git(process, candidates)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
         except asyncio.TimeoutError:
+            process.kill()
             raise RuntimeError(f"Git command timed out after 30 seconds: {' '.join(args)}")
         
         if process.returncode != 0:
-            # Git diagnostics can contain raw POSIX path bytes.
-            error_msg = stderr.decode(errors="backslashreplace").strip()
+            error_msg = stderr.decode().strip()
             raise RuntimeError(f"Git command failed: {' '.join(args)}\n{error_msg}")
         
-        if "-z" in args:
-            # Git writes unquoted path bytes. Preserve POSIX names losslessly.
-            return stdout.decode("utf-8", errors="surrogateescape")
         return stdout.decode().strip()
     
     def _get_sanitized_env(self) -> Dict[str, str]:
@@ -574,9 +475,7 @@ class CheckpointService:
         if step is not None:
             message = f"[step-{step}] {_STEP_TAG_RE.sub('', message)}"
         
-        async with self._writer() as acquired:
-            if not acquired:
-                return CheckpointResult.fail("Checkpoint store is busy")
+        async with self._get_op_lock():
             return await self._save_unlocked(message, allow_empty)
 
     async def _save_unlocked(self, message: str, allow_empty: bool) -> CheckpointResult:
@@ -644,8 +543,6 @@ class CheckpointService:
         self,
         checkpoint_id: Optional[str] = None,
         step: Optional[int] = None,
-        *,
-        preview: Optional[Callable[[CheckpointDiff], None]] = None,
     ) -> CheckpointResult:
         """
         Restore workspace to a checkpoint.
@@ -654,7 +551,6 @@ class CheckpointService:
             checkpoint_id: Checkpoint ID (commit hash) to restore
             step: Restore the per-step checkpoint tagged with this step index.
                 Mutually exclusive with ``checkpoint_id``.
-            preview: Display the comparison under the same writer lock as restore.
             
         Returns:
             CheckpointResult indicating success/failure
@@ -676,95 +572,35 @@ class CheckpointService:
         if checkpoint_id is None:
             return CheckpointResult.fail("No checkpoint id or step provided")
         
-        async with self._writer() as acquired:
-            if not acquired:
-                return CheckpointResult.fail("Checkpoint store is busy")
-            if preview is not None:
-                try:
-                    output = await self._workspace_diff_unlocked(checkpoint_id)
-                    preview(CheckpointDiff(from_checkpoint=checkpoint_id[:8], to_checkpoint=None,
-                                           files=self._parse_diff_output(output)))
-                except Exception as exc:
-                    return CheckpointResult.fail(f"Cannot preview restore: {exc}")
+        async with self._get_op_lock():
             # Snapshot uncommitted work first so the restore itself can be
             # undone via restore(<pre-restore id>). Abort rather than destroy
             # work if the snapshot fails for any reason other than "no changes".
             pre = await self._save_unlocked("[pre-restore] auto-save", allow_empty=False)
             if not pre.success and pre.error != "No changes to checkpoint":
                 return CheckpointResult.fail(f"Pre-restore snapshot failed: {pre.error}")
-            # Even reset --keep may overwrite ignored paths. Check files
-            # absent from the snapshot, including file/directory conflicts.
-            try:
-                await self._check_restore_paths(checkpoint_id)
-            except RuntimeError as e:
-                detail = f"Cannot safely restore checkpoint {checkpoint_id}: {e}"
-                if pre.success:
-                    detail += (f". Saved workspace as {pre.checkpoint.id}. "
-                               f"Retry with checkpoint restore {checkpoint_id} instead of last.")
-                return CheckpointResult.fail(detail)
-            # Keep each auto-save, but only one undo slot for clean restores.
-            # Do not move HEAD if the recovery point could not be retained.
-            try:
-                if pre.success:
-                    recovery_id = pre.checkpoint.id
-                    await self._run_git("update-ref", f"refs/pre-restore/{recovery_id}", recovery_id)
-                else:
-                    recovery_id = await self._run_git("rev-parse", "HEAD")
-                    slot = "refs/pre-restore/previous"
-                    previous = await self._run_git("for-each-ref", "--format=%(objectname)", slot)
-                    if previous:
-                        # Keep the old ID reachable even if the process stops
-                        # between rotating the slot and completing the reset.
-                        backup = f"refs/pre-restore/interrupted-{previous}"
-                        await self._run_git("update-ref", backup, previous)
-                    await self._run_git("update-ref", slot, recovery_id, previous)
-            except RuntimeError as e:
-                return CheckpointResult.fail(f"Could not pin pre-restore checkpoint: {e}")
-            result = await self._restore_unlocked(checkpoint_id)
-            if not result.success and not pre.success:
-                # A failed clean restore must not consume the last successful
-                # undo. Compare the ref so we never roll back a newer writer.
+            if pre.success:
+                # The reset below moves HEAD off the snapshot; pin it with a ref
+                # so gc never prunes it while it is off the HEAD timeline.
                 try:
-                    if previous:
-                        await self._run_git("update-ref", slot, previous, recovery_id)
-                    else:
-                        await self._run_git("update-ref", "-d", slot, recovery_id)
-                except RuntimeError as e:
-                    return CheckpointResult.fail(f"{result.error}. Could not restore undo ref: {e}")
-            if not pre.success and previous:
-                try:
-                    await self._run_git("update-ref", "-d", backup, previous)
-                except RuntimeError as e:
-                    logger.warning("Could not release prior undo pin: %s", e)
-            if result.success:
-                result.recovery_id = recovery_id
-            return result
-
-    async def _check_restore_paths(self, checkpoint_id: str) -> None:
-        added = await self._run_git(
-            "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", "HEAD", checkpoint_id, "--"
-        )
-        for name in added.split("\0"):
-            if not name:
-                continue
-            candidate = Path(name)
-            for parent in reversed(candidate.parents[:-1]):
-                path = Path(self.workspace_dir) / parent
-                if path.is_symlink() or path.is_file():
-                    candidate = parent
-                    break
-            if os.path.lexists(Path(self.workspace_dir) / candidate):
-                # No --exclude-standard: ignored files need protection too.
-                others = await self._run_git(
-                    "--literal-pathspecs", "ls-files", "--others", "-z", "--", candidate.as_posix()
-                )
-                if others:
-                    raise RuntimeError(f"Would overwrite excluded file {candidate.as_posix()!r}")
+                    await self._run_git(
+                        "update-ref", f"refs/pre-restore/{pre.checkpoint.id}", pre.checkpoint.id
+                    )
+                except Exception as e:
+                    logger.debug(f"Could not pin pre-restore checkpoint: {e}")
+                logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
+            return await self._restore_unlocked(checkpoint_id)
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""
         try:
-            # Read and parse metadata before changing the workspace.
+            # No ``git clean``: the pre-restore snapshot already committed every
+            # untracked file, so the only ones left are those it could not
+            # capture (e.g. over ``max_file_size``). Deleting them would lose
+            # work with no recoverable copy; ``reset --hard`` removes the rest.
+            await self._run_git("reset", "--hard", checkpoint_id)
+
+            # Get checkpoint info
             message = await self._run_git("log", "-1", "--format=%s", checkpoint_id)
             timestamp = await self._run_git("log", "-1", "--format=%aI", checkpoint_id)
             
@@ -776,8 +612,6 @@ class CheckpointService:
                 step=_extract_step(message)
             )
             
-            # No git clean: files too large for the snapshot must survive.
-            await self._run_git("reset", "--keep", checkpoint_id)
             self._emit(CheckpointEvent.CHECKPOINT_RESTORED, checkpoint)
             logger.info(f"Restored to checkpoint: {checkpoint.short_id}")
             
@@ -829,19 +663,10 @@ class CheckpointService:
         target = checkpoints[steps]
         return await self.restore(target.id)
 
-    _DIFF_OPTIONS = ("diff", "--raw", "--numstat", "-z", "--no-renames")
-
-    async def _workspace_diff_unlocked(self, from_id: str) -> str:
-        """Include untracked files in the comparison while holding the writer lock."""
-        await self._run_git("add", "-A")
-        return await self._run_git(*self._DIFF_OPTIONS, "--cached", from_id)
-
     async def diff(
         self,
         from_id: Optional[str] = None,
-        to_id: Optional[str] = None,
-        *,
-        strict: bool = False,
+        to_id: Optional[str] = None
     ) -> CheckpointDiff:
         """
         Get diff between checkpoints.
@@ -849,14 +674,11 @@ class CheckpointService:
         Args:
             from_id: Starting checkpoint (default: previous checkpoint)
             to_id: Ending checkpoint (default: current working directory)
-            strict: Raise on failure instead of returning an empty comparison.
             
         Returns:
             CheckpointDiff with file changes
         """
         if not self._initialized:
-            if strict:
-                raise RuntimeError("Checkpoint service not initialized")
             return CheckpointDiff(from_checkpoint="", to_checkpoint="", files=[])
         
         try:
@@ -867,17 +689,19 @@ class CheckpointService:
                 except RuntimeError:
                     from_id = await self._run_git("rev-parse", "HEAD")
             
-            # One snapshot supplies both status and counts. Report moves as a
-            # deletion and an addition so each entry has one real path.
+            # Build diff command
             if to_id:
-                diff_output = await self._run_git(*self._DIFF_OPTIONS, from_id, to_id)
+                diff_output = await self._run_git(
+                    "diff", "--stat", "--numstat", from_id, to_id
+                )
             else:
                 # Diff against working directory; staging mutates the index so
                 # it must not interleave with save()/restore().
-                async with self._writer() as acquired:
-                    if not acquired:
-                        raise RuntimeError("Checkpoint store is busy")
-                    diff_output = await self._workspace_diff_unlocked(from_id)
+                async with self._get_op_lock():
+                    await self._run_git("add", "-A")  # Stage to include untracked
+                    diff_output = await self._run_git(
+                        "diff", "--stat", "--numstat", "--cached", from_id
+                    )
             
             # Parse diff output
             files = self._parse_diff_output(diff_output)
@@ -889,66 +713,88 @@ class CheckpointService:
             )
             
         except Exception as e:
-            if strict:
-                raise RuntimeError(f"Failed to get diff: {e}") from e
             logger.error(f"Failed to get diff: {e}")
             return CheckpointDiff(from_checkpoint="", to_checkpoint="", files=[])
     
     def _parse_diff_output(self, output: str) -> List[FileDiff]:
-        """Read NUL-delimited raw records followed by numstat records."""
-        if not output:
-            return []
-        fields = iter(output.rstrip("\0").split("\0"))
-        statuses = {}
+        """Parse git diff --numstat output."""
         files = []
-        for field in fields:
-            if field.startswith(":"):
-                code = field.split()[-1]
-                path = next(fields)
-                statuses[path] = {"A": "added", "D": "deleted"}.get(code, "modified")
+
+        for line in output.strip().split("\n"):
+            if not line or "\t" not in line:
                 continue
-            added, deleted, path = field.split("\t", 2)
-            files.append(FileDiff(
-                path=path,
-                absolute_path=os.path.join(self.config.workspace_dir, path),
-                status=statuses[path],
-                additions=int(added) if added != "-" else 0,
-                deletions=int(deleted) if deleted != "-" else 0,
-            ))
+
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                try:
+                    additions = int(parts[0]) if parts[0] != "-" else 0
+                    deletions = int(parts[1]) if parts[1] != "-" else 0
+                    path = parts[2]
+
+                    # Determine status
+                    if additions > 0 and deletions == 0:
+                        status = "added"
+                    elif additions == 0 and deletions > 0:
+                        status = "deleted"
+                    else:
+                        status = "modified"
+
+                    files.append(FileDiff(
+                        path=path,
+                        absolute_path=os.path.join(self.config.workspace_dir, path),
+                        status=status,
+                        additions=additions,
+                        deletions=deletions
+                    ))
+                except ValueError:
+                    continue
+
         return files
     
-    async def list_checkpoints(
-        self, limit: Optional[int] = 50, *, strict: bool = False, include_recovery: bool = False
-    ) -> List[Checkpoint]:
+    async def list_checkpoints(self, limit: int = 50, *, strict: bool = False) -> List[Checkpoint]:
         """
         List all checkpoints.
         
         Args:
-            limit: Maximum number of checkpoints to return, or None for all.
-            strict: Raise on failure instead of returning an empty history.
-            include_recovery: Also search history pinned before a restore.
+            limit: Maximum number of checkpoints to return
+            strict: Inspect existing history without initialization and raise on failure
             
         Returns:
             List of checkpoints, newest first
         """
         if not self._initialized:
-            if strict:
-                raise RuntimeError("Checkpoint service not initialized")
-            return []
-        
+            if not strict:
+                return []
+            if not self._validate_workspace():
+                raise RuntimeError("Checkpoint history is unavailable for this workspace")
+            try:
+                os.stat(self.checkpoint_dir)
+            except FileNotFoundError:
+                return []
+
         try:
             # Get commit log
-            count = [] if limit is None else [f"-{limit}"]
-            refs = ["HEAD", "--glob=refs/pre-restore/*"] if include_recovery else []
-            log_output = await self._run_git("log", *count, "--format=%H|%aI|%s", *refs)
+            log_output = await self._run_git(
+                "log", f"-{limit}", "--format=%H|%aI|%s"
+            )
             
             checkpoints = []
-            # Only Git's LF separates records. Unicode line separators are subject text.
-            for line in log_output.split("\n") if log_output else ():
-                commit, timestamp, message = line.split("|", 2)
+            for line in log_output.strip().split("\n"):
+                if not line:
+                    continue
+
+                parts = line.split("|", 2)
+                if len(parts) < 3:
+                    if strict:
+                        raise ValueError("Invalid checkpoint history record")
+                    continue
+                commit_id, timestamp, message = parts
                 checkpoints.append(Checkpoint(
-                    id=commit, short_id=commit[:8], message=message,
-                    timestamp=_parse_iso_timestamp(timestamp), step=_extract_step(message)
+                    id=commit_id,
+                    short_id=commit_id[:8],
+                    message=message,
+                    timestamp=_parse_iso_timestamp(timestamp),
+                    step=_extract_step(message),
                 ))
             
             return checkpoints

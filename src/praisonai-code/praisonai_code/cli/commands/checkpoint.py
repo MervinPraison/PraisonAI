@@ -15,7 +15,6 @@ Examples:
 """
 
 import asyncio
-import json
 import os
 from typing import Optional
 
@@ -54,7 +53,7 @@ def _handler(workspace: Optional[str] = None, verbose: bool = False):
     )
 
 
-async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False) -> Optional[str]:
+async def _resolve_checkpoint_id(handler, ref: str) -> Optional[str]:
     """Resolve a checkpoint reference (an id/short_id or the literal 'last').
 
     Resolution order: literal ``last``/``latest`` -> exact id/short_id ->
@@ -63,23 +62,10 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
     checkpoint.
 
     Returns the resolved checkpoint id, or ``None`` when no matching (or an
-    ambiguous) checkpoint reference is given. In JSON mode an ambiguous
-    reference exits immediately with a single diagnostic on stderr.
+    ambiguous) checkpoint reference is given.
     """
-    from inspect import signature
-
-    # Older SDKs accept only numeric limits. Newer SDKs support unbounded
-    # history, so diff and both restore commands resolve the same prefixes.
-    limit = 1 if ref in ("last", "latest") else None
-    service = await handler._get_strict_service() if json_output else await handler._get_service()
-    parameters = signature(service.list_checkpoints).parameters
-    options = {"strict": True} if json_output else {}
-    if limit is None:
-        if "include_recovery" in parameters:
-            options["include_recovery"] = True
-        elif "strict" not in parameters:
-            limit = 100
-    checkpoints = await service.list_checkpoints(limit=limit, **options)
+    service = await handler._get_service()
+    checkpoints = await service.list_checkpoints(limit=100)
     if not checkpoints:
         return None
 
@@ -87,7 +73,7 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
         # list_checkpoints returns newest-first.
         return checkpoints[0].id
 
-    exact = [cp.id for cp in checkpoints if cp.id == ref]
+    exact = [cp.id for cp in checkpoints if cp.id == ref or cp.short_id == ref]
     if exact:
         return exact[0]
 
@@ -95,11 +81,7 @@ async def _resolve_checkpoint_id(handler, ref: str, *, json_output: bool = False
     if len(prefix_matches) == 1:
         return prefix_matches[0]
     if len(prefix_matches) > 1:
-        message = f"Ambiguous checkpoint reference: {ref}"
-        if json_output:
-            typer.echo(message, err=True)
-            raise typer.Exit(1)
-        handler._print_error(message)
+        handler._print_error(f"Ambiguous checkpoint reference: {ref}")
     return None
 
 
@@ -124,13 +106,20 @@ def list_checkpoints(
 ):
     """List checkpoints for the workspace (newest first)."""
     handler = _handler(workspace)
+    if not json_output:
+        asyncio.run(handler.list_checkpoints(limit=limit))
+        return
+
+    import json
+
+    if limit < 0:
+        raise typer.BadParameter("Limit must be non-negative.", param_hint="--limit")
     try:
-        checkpoints = asyncio.run(handler.list_checkpoints(limit=limit, display=not json_output))
+        checkpoints = asyncio.run(handler.list_checkpoints(limit=limit, display=False))
     except (RuntimeError, OSError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
-    if json_output:
-        typer.echo(json.dumps(checkpoints))
+    typer.echo(json.dumps(checkpoints))
 
 
 @app.command("restore")
@@ -180,7 +169,6 @@ def diff(
     from_id: Optional[str] = typer.Argument(None, help="Starting checkpoint (default: previous)"),
     to_id: Optional[str] = typer.Argument(None, help="Ending checkpoint (default: working directory)"),
     workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
-    json_output: bool = typer.Option(False, "--json", help="Print the file change summary as JSON"),
 ):
     """Show the diff between checkpoints (or against the working directory)."""
     handler = _handler(workspace)
@@ -189,38 +177,20 @@ def diff(
         # Resolve the same references restore accepts ('last'/short id/prefix)
         # so `diff last` or `diff <short_id>` don't reach git as literal refs.
         resolved_from = (
-            await _resolve_checkpoint_id(handler, from_id, json_output=json_output)
-            if from_id else None
+            await _resolve_checkpoint_id(handler, from_id) if from_id else None
         )
         resolved_to = (
-            await _resolve_checkpoint_id(handler, to_id, json_output=json_output)
-            if to_id else None
+            await _resolve_checkpoint_id(handler, to_id) if to_id else None
         )
         if from_id and resolved_from is None:
-            if json_output:
-                typer.echo(f"No checkpoint found for: {from_id}", err=True)
-                raise typer.Exit(1)
             handler._print_error(f"No checkpoint found for: {from_id}")
             return
         if to_id and resolved_to is None:
-            if json_output:
-                typer.echo(f"No checkpoint found for: {to_id}", err=True)
-                raise typer.Exit(1)
             handler._print_error(f"No checkpoint found for: {to_id}")
             return
-        summary = await handler.diff(resolved_from, resolved_to, display=not json_output)
-        if json_output:
-            for file in summary["files"]:
-                del file["absolute_path"]
-            typer.echo(json.dumps(summary))
+        await handler.diff(resolved_from, resolved_to)
 
-    try:
-        asyncio.run(_run())
-    except typer.Exit:
-        raise
-    except (RuntimeError, OSError) as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1) from exc
+    asyncio.run(_run())
 
 
 @app.command("delete")
