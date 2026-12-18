@@ -469,6 +469,11 @@ trait SecureScanSource {
     fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)>;
     fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
     fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
+    /// Returns `true` if any AX IPC call timed out or failed (`kAXErrorCannotComplete` /
+    /// `kAXErrorFailure`) during the scan, requiring fail-closed `truncated = true`.
+    fn had_read_failure(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -548,8 +553,19 @@ where
                         secure_rects.push(rect);
                     }
                 }
+            } else {
+                return SecureRectScanResult {
+                    secure_rects,
+                    truncated: true,
+                };
             }
         }
+    }
+    if source.had_read_failure() {
+        return SecureRectScanResult {
+            secure_rects,
+            truncated: true,
+        };
     }
 
     // Step B: collect ALL windows of the frontmost app (focused, main, and full AXWindows list),
@@ -588,8 +604,8 @@ where
         }
     }
 
-    // Fail-closed if `all_windows` stalled past the deadline (even when it returned None/empty).
-    if deadline_expired() {
+    // Fail-closed if `all_windows` stalled past the deadline or any AX read timed out/failed.
+    if deadline_expired() || source.had_read_failure() {
         return SecureRectScanResult {
             secure_rects,
             truncated: true,
@@ -602,7 +618,7 @@ where
     let mut truncated = false;
 
     while let Some(elem) = queue.pop_front() {
-        if visited >= max_nodes || deadline_expired() {
+        if visited >= max_nodes || deadline_expired() || source.had_read_failure() {
             truncated = true;
             break;
         }
@@ -610,6 +626,10 @@ where
 
         let role = source.role(&elem);
         let subrole = source.subrole(&elem);
+        if source.had_read_failure() {
+            truncated = true;
+            break;
+        }
         if is_secure_a11y_node(&role, subrole.as_deref()) {
             if let Some(bounds) = source.logical_bounds(&elem) {
                 if let Some(rect) = normalize_secure_bounds(bounds, display_bounds) {
@@ -617,6 +637,14 @@ where
                         secure_rects.push(rect);
                     }
                 }
+            } else {
+                // Detected a secure field whose bounds could not be read: fail closed.
+                truncated = true;
+                break;
+            }
+            if source.had_read_failure() {
+                truncated = true;
+                break;
             }
             continue;
         }
@@ -629,7 +657,7 @@ where
             .visible_children(&elem)
             .filter(|v| !v.is_empty())
             .or_else(|| source.children(&elem).filter(|v| !v.is_empty()));
-        if deadline_expired() {
+        if deadline_expired() || source.had_read_failure() {
             truncated = true;
             break;
         }
@@ -647,13 +675,60 @@ where
 
     SecureRectScanResult {
         secure_rects,
-        truncated,
+        truncated: truncated || source.had_read_failure(),
     }
 }
 
 #[cfg(target_os = "macos")]
 struct MacAxSecureScanSource {
     app_elem: OwnedCf,
+    read_failed: std::cell::Cell<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacAxSecureScanSource {
+    fn copy_attr(&self, elem: &OwnedCf, attr_name: &str) -> Option<OwnedCf> {
+        match ax_copy_attribute_checked(elem, attr_name) {
+            Ok(v) => v,
+            Err(_) => {
+                self.read_failed.set(true);
+                None
+            }
+        }
+    }
+
+    fn copy_string(&self, elem: &OwnedCf, attr_name: &str) -> Option<String> {
+        let val = self.copy_attr(elem, attr_name)?;
+        unsafe {
+            if ax_ffi::CFGetTypeID(val.as_ptr()) != ax_ffi::CFStringGetTypeID() {
+                return None;
+            }
+            let ns_str: &objc2_foundation::NSString =
+                &*(val.as_ptr().cast::<objc2_foundation::NSString>());
+            Some(ns_str.to_string())
+        }
+    }
+
+    fn copy_element_array(&self, elem: &OwnedCf, attr_name: &str) -> Option<Vec<OwnedCf>> {
+        let val = self.copy_attr(elem, attr_name)?;
+        unsafe {
+            if ax_ffi::CFGetTypeID(val.as_ptr()) != ax_ffi::CFArrayGetTypeID() {
+                return None;
+            }
+            let count = ax_ffi::CFArrayGetCount(val.as_ptr());
+            if count <= 0 {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let child_ptr = ax_ffi::CFArrayGetValueAtIndex(val.as_ptr(), idx);
+                if let Some(child) = OwnedCf::from_borrowed(child_ptr) {
+                    out.push(child);
+                }
+            }
+            Some(out)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -664,26 +739,30 @@ impl SecureScanSource for MacAxSecureScanSource {
         cf_equal(a, b)
     }
 
+    fn had_read_failure(&self) -> bool {
+        self.read_failed.get()
+    }
+
     fn focused_element(&self) -> Option<Self::Node> {
-        let elem = ax_copy_attribute(&self.app_elem, "AXFocusedUIElement")?;
+        let elem = self.copy_attr(&self.app_elem, "AXFocusedUIElement")?;
         ax_set_messaging_timeout(&elem, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
         Some(elem)
     }
 
     fn focused_window(&self) -> Option<Self::Node> {
-        let win = ax_copy_attribute(&self.app_elem, "AXFocusedWindow")?;
+        let win = self.copy_attr(&self.app_elem, "AXFocusedWindow")?;
         ax_set_messaging_timeout(&win, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
         Some(win)
     }
 
     fn main_window(&self) -> Option<Self::Node> {
-        let win = ax_copy_attribute(&self.app_elem, "AXMainWindow")?;
+        let win = self.copy_attr(&self.app_elem, "AXMainWindow")?;
         ax_set_messaging_timeout(&win, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
         Some(win)
     }
 
     fn all_windows(&self) -> Option<Vec<Self::Node>> {
-        let windows = ax_copy_element_array(&self.app_elem, "AXWindows")?;
+        let windows = self.copy_element_array(&self.app_elem, "AXWindows")?;
         for win in &windows {
             ax_set_messaging_timeout(win, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
         }
@@ -691,21 +770,55 @@ impl SecureScanSource for MacAxSecureScanSource {
     }
 
     fn role(&self, node: &Self::Node) -> String {
-        ax_copy_string(node, "AXRole").unwrap_or_default()
+        self.copy_string(node, "AXRole").unwrap_or_default()
     }
 
     fn subrole(&self, node: &Self::Node) -> Option<String> {
-        ax_copy_string(node, "AXSubrole")
+        self.copy_string(node, "AXSubrole")
     }
 
     fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)> {
-        let (x, y) = ax_copy_cgpoint(node, "AXPosition")?;
-        let (width, height) = ax_copy_cgsize(node, "AXSize")?;
-        Some((x, y, width, height))
+        #[repr(C)]
+        struct RawPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        struct RawSize {
+            width: f64,
+            height: f64,
+        }
+        let pos_val = self.copy_attr(node, "AXPosition")?;
+        let size_val = self.copy_attr(node, "AXSize")?;
+        unsafe {
+            if ax_ffi::CFGetTypeID(pos_val.as_ptr()) != ax_ffi::AXValueGetTypeID()
+                || ax_ffi::CFGetTypeID(size_val.as_ptr()) != ax_ffi::AXValueGetTypeID()
+            {
+                return None;
+            }
+            let mut pt = RawPoint { x: 0.0, y: 0.0 };
+            let mut sz = RawSize {
+                width: 0.0,
+                height: 0.0,
+            };
+            if ax_ffi::AXValueGetValue(
+                pos_val.as_ptr(),
+                ax_ffi::AX_VALUE_TYPE_CGPOINT,
+                (&mut pt as *mut RawPoint).cast::<std::ffi::c_void>(),
+            ) && ax_ffi::AXValueGetValue(
+                size_val.as_ptr(),
+                ax_ffi::AX_VALUE_TYPE_CGSIZE,
+                (&mut sz as *mut RawSize).cast::<std::ffi::c_void>(),
+            ) {
+                Some((pt.x, pt.y, sz.width, sz.height))
+            } else {
+                None
+            }
+        }
     }
 
     fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
-        let children = ax_copy_element_array(node, "AXVisibleChildren")?;
+        let children = self.copy_element_array(node, "AXVisibleChildren")?;
         for child in &children {
             ax_set_messaging_timeout(child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
         }
@@ -713,7 +826,7 @@ impl SecureScanSource for MacAxSecureScanSource {
     }
 
     fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
-        let children = ax_copy_element_array(node, "AXChildren")?;
+        let children = self.copy_element_array(node, "AXChildren")?;
         for child in &children {
             ax_set_messaging_timeout(child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
         }
@@ -763,7 +876,10 @@ pub fn scan_secure_rects_macos_for_display(
     ax_set_messaging_timeout(&app_elem, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
 
     let deadline = Instant::now() + Duration::from_millis(SECURE_RECT_SCAN_DEADLINE_MS);
-    let source = MacAxSecureScanSource { app_elem };
+    let source = MacAxSecureScanSource {
+        app_elem,
+        read_failed: std::cell::Cell::new(false),
+    };
     scan_secure_rects_bfs(
         &source,
         display_bounds,
@@ -940,6 +1056,8 @@ mod ax_ffi {
     }
 
     pub const AX_ERROR_SUCCESS: i32 = 0;
+    pub const AX_ERROR_FAILURE: i32 = -25200;
+    pub const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
     pub const AX_VALUE_TYPE_CGPOINT: u32 = 1;
     pub const AX_VALUE_TYPE_CGSIZE: u32 = 2;
     pub const CF_NUMBER_FLOAT64_TYPE: isize = 6;
@@ -996,15 +1114,32 @@ fn cf_equal(a: &OwnedCf, b: &OwnedCf) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn ax_copy_attribute(element: &OwnedCf, attr_name: &str) -> Option<OwnedCf> {
+fn is_incomplete_ax_error(err: i32) -> bool {
+    // kAXErrorCannotComplete (-25204, returned on AXUIElementSetMessagingTimeout expiry
+    // or IPC disconnect) and kAXErrorFailure (-25200) indicate an incomplete read,
+    // unlike normal absent-attribute errors (kAXErrorAttributeUnsupported -25205,
+    // kAXErrorNoValue -25212, kAXErrorInvalidUIElement -25202).
+    err == ax_ffi::AX_ERROR_CANNOT_COMPLETE || err == ax_ffi::AX_ERROR_FAILURE
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_attribute_checked(element: &OwnedCf, attr_name: &str) -> Result<Option<OwnedCf>, i32> {
     let attr = objc2_foundation::NSString::from_str(attr_name);
     let attr_ptr = std::ptr::from_ref(&*attr).cast::<std::ffi::c_void>();
     let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
     let err = unsafe { ax_ffi::AXUIElementCopyAttributeValue(element.as_ptr(), attr_ptr, &mut out) };
-    if err != ax_ffi::AX_ERROR_SUCCESS {
-        return None;
+    if err == ax_ffi::AX_ERROR_SUCCESS {
+        return Ok(unsafe { OwnedCf::from_owned(out) });
     }
-    unsafe { OwnedCf::from_owned(out) }
+    if is_incomplete_ax_error(err) {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn ax_copy_attribute(element: &OwnedCf, attr_name: &str) -> Option<OwnedCf> {
+    ax_copy_attribute_checked(element, attr_name).ok().flatten()
 }
 
 #[cfg(target_os = "macos")]
@@ -1332,6 +1467,7 @@ mod tests {
         all_windows: Option<Vec<usize>>,
         role_reads: std::cell::RefCell<Vec<usize>>,
         ax_calls: std::cell::Cell<usize>,
+        read_failed: std::cell::Cell<bool>,
     }
 
     impl FakeAxTree {
@@ -1344,6 +1480,7 @@ mod tests {
                 all_windows: None,
                 role_reads: std::cell::RefCell::new(Vec::new()),
                 ax_calls: std::cell::Cell::new(0),
+                read_failed: std::cell::Cell::new(false),
             }
         }
 
@@ -1403,6 +1540,10 @@ mod tests {
         fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>> {
             self.bump_call();
             self.nodes[*node].children.clone()
+        }
+
+        fn had_read_failure(&self) -> bool {
+            self.read_failed.get()
         }
     }
 
@@ -1537,6 +1678,42 @@ mod tests {
             "expiring deadline mid-BFS must fail closed with truncated = true"
         );
         assert!(res_mid.secure_rects.is_empty());
+    }
+
+    #[test]
+    fn scan_secure_rects_bfs_fails_closed_on_ax_timeout_or_missing_secure_bounds() {
+        // Case 1: an AX IPC timeout (kAXErrorCannotComplete) occurred before the 150ms deadline.
+        let mut timeout_tree = FakeAxTree::new(vec![
+            FakeAxNode::container("AXWindow", vec![1]),
+            FakeAxNode::container("AXGroup", vec![]),
+        ]);
+        timeout_tree.focused_window = Some(0);
+        timeout_tree.all_windows = Some(vec![0]);
+        timeout_tree.read_failed.set(true);
+
+        let res_timeout =
+            scan_secure_rects_bfs(&timeout_tree, (0.0, 0.0, 1000.0, 1000.0), 64, || false);
+        assert!(
+            res_timeout.truncated,
+            "an AX timeout/failure must fail closed with truncated = true even before deadline"
+        );
+
+        // Case 2: a detected secure field whose logical bounds could not be read must fail closed.
+        let mut missing_bounds = FakeAxNode::secure((0.0, 0.0, 0.0, 0.0));
+        missing_bounds.bounds = None;
+        let mut bounds_tree = FakeAxTree::new(vec![
+            FakeAxNode::container("AXWindow", vec![1]),
+            missing_bounds,
+        ]);
+        bounds_tree.focused_window = Some(0);
+        bounds_tree.all_windows = Some(vec![0]);
+
+        let res_bounds =
+            scan_secure_rects_bfs(&bounds_tree, (0.0, 0.0, 1000.0, 1000.0), 64, || false);
+        assert!(
+            res_bounds.truncated,
+            "a detected secure field with missing bounds must fail closed with truncated = true"
+        );
     }
 
     #[test]
