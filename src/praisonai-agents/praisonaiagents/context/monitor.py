@@ -12,12 +12,14 @@ import logging
 import os
 import re
 import tempfile
+import threading
 
 from .models import (
     ContextSnapshot, ContextLedger, BudgetAllocation, MonitorConfig, ContextSegment
 )
 
 logger = logging.getLogger(__name__)
+_SNAPSHOT_PUBLISH_LOCK = threading.Lock()
 
 
 def _format_pct(value: float) -> str:
@@ -624,23 +626,24 @@ class ContextMonitor:
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=path.parent,
-                prefix=f".{path.name}.", suffix=".tmp", delete=False,
+                prefix=".ctx-", suffix=".tmp", delete=False,
             ) as staged:
                 temp_path = Path(staged.name)
                 staged.write(content)
             stat = temp_path.stat()
-            try:
-                current = path.lstat()
-            except FileNotFoundError:
-                current = None
+            with _SNAPSHOT_PUBLISH_LOCK:
+                try:
+                    current = path.lstat()
+                except FileNotFoundError:
+                    current = None
 
-            if current is not None and self._snapshot_files.get(path) == (current.st_dev, current.st_ino):
-                os.replace(temp_path, path)
-            else:
-                # Windows rejects a first write over a file this monitor did
-                # not publish. POSIX retains its existing rename behavior.
-                temp_path.rename(path)
-            self._snapshot_files[path] = (stat.st_dev, stat.st_ino)
+                if current is not None and self._snapshot_files.get(path) == (current.st_dev, current.st_ino):
+                    os.replace(temp_path, path)
+                else:
+                    # Windows rejects a first write over a file this monitor did
+                    # not publish. POSIX retains its existing rename behavior.
+                    temp_path.rename(path)
+                self._snapshot_files[path] = (stat.st_dev, stat.st_ino)
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)

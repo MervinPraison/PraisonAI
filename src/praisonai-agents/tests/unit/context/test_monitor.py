@@ -335,3 +335,53 @@ class TestMultiAgentMonitor:
         
         assert "agent1" in ids
         assert "agent2" in ids
+
+
+def test_snapshot_with_max_length_basename(tmp_path):
+    from praisonaiagents.context.monitor import ContextMonitor
+    from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+
+    destination = tmp_path / ("m" * 251 + ".txt")
+    monitor = ContextMonitor(enabled=True, path=destination)
+    monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+    assert destination.exists()
+
+
+def test_snapshot_serializes_ownership_update_with_publication(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from praisonaiagents.context.monitor import ContextMonitor
+    from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+
+    destination = tmp_path / "context.txt"
+    monitor = ContextMonitor(enabled=True, path=destination)
+    monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+    replaced = Event()
+    release = Event()
+    second_replaced = Event()
+    replace = os.replace
+
+    def observe_replace(source, target):
+        replace(source, target)
+        if not replaced.is_set():
+            replaced.set()
+            assert release.wait(3)
+        else:
+            second_replaced.set()
+
+    monkeypatch.setattr(os, "replace", observe_replace)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(monitor.snapshot, ContextLedger(), BudgetAllocation(), [], trigger="manual")
+        assert replaced.wait(3)
+        second = workers.submit(monitor.snapshot, ContextLedger(), BudgetAllocation(), [], trigger="manual")
+        try:
+            assert not second_replaced.wait(0.15)
+        finally:
+            release.set()
+        assert first.result(timeout=3) is not None
+        assert second.result(timeout=3) is not None
+    assert second_replaced.is_set()
+    published = destination.stat()
+    assert monitor._snapshot_files[destination] == (published.st_dev, published.st_ino)
