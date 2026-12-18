@@ -328,3 +328,35 @@ Original body.
         assert "UTF-8 without a BOM" in rollback_result["error"]
         assert skill_md.read_bytes() == original
         assert backup.read_text(encoding="utf-8") == snapshot
+
+
+    def test_pending_edit_rejects_a_different_discovered_copy(self, bom_skill):
+        from praisonaiagents.skills.manager import SkillManager
+
+        manager, skill_md = bom_skill
+        original = skill_md.read_bytes()
+        edit = manager.edit_skill("bom-skill", "Replacement body.", propose=True)
+
+        replacement = skill_md.parent.parent / "other" / "bom-skill"
+        replacement.mkdir(parents=True)
+        other_manifest = replacement / "SKILL.md"
+        other_manifest.write_bytes(original.decode("utf-8-sig").encode())
+        reloaded = SkillManager()
+        reloaded.add_skill(str(replacement))
+
+        result = reloaded.approve(edit["id"])
+        assert result["success"] is False
+        assert "changed location" in result["error"]
+        assert {pending["id"] for pending in reloaded.list_pending()} == {edit["id"]}
+        assert other_manifest.read_bytes() == original.decode("utf-8-sig").encode()
+        assert skill_md.read_bytes() == original
+
+    def test_bom_discovery_keeps_the_skill_directory_read_only(self, bom_skill):
+        manager, skill_md = bom_skill
+        original = skill_md.read_bytes()
+        assert not manager.delete_skill("bom-skill", propose=False, hard=True)["success"]
+        assert not manager.archive_skill("bom-skill")["success"]
+        assert not manager.remove_skill_file("bom-skill", "SKILL.md", propose=False)["success"]
+        added = manager.write_skill_file("bom-skill", "references/notes.txt", "new", propose=False)
+        assert not added["success"]
+        assert skill_md.read_bytes() == original

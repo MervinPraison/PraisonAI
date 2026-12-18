@@ -766,6 +766,12 @@ version: 1.0.0
         if content.startswith("\ufeff"):
             raise ValidationError("Save SKILL.md as UTF-8 without a BOM before editing it.")
 
+    def _check_writable_skill(self, skill: LoadedSkill) -> None:
+        manifest = find_skill_md(skill.properties.path)
+        if manifest is not None:
+            with manifest.open(encoding="utf-8") as current:
+                self._check_editable_manifest(current.read(1))
+
     def edit_skill(self, name: str, content: str,
                    propose: Optional[bool] = None) -> dict:
         """Edit an existing skill's content (full rewrite).
@@ -857,6 +863,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot patch skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             # Determine target file
             if file_path:
                 from pathlib import Path
@@ -878,10 +886,6 @@ version: 1.0.0
             with open(target_file, 'r', encoding='utf-8') as f:
                 content = f.read()
             
-            skill_md = find_skill_md(skill.properties.path)
-            if skill_md is not None and target_file.resolve() == skill_md.resolve():
-                self._check_editable_manifest(content)
-
             # Simple string replacement
             if old_string in content:
                 if replace_all:
@@ -939,6 +943,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot delete skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             # Remove directory first, then update in-memory index.
             import shutil
             shutil.rmtree(skill.properties.path)
@@ -971,6 +977,8 @@ version: 1.0.0
 
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot archive skill '{name}' - no path available"}
+
+            self._check_writable_skill(skill)
 
             import shutil
             from pathlib import Path
@@ -1075,12 +1083,11 @@ version: 1.0.0
             if not backup_file.exists():
                 return {"success": False, "error": f"No rollback snapshot for skill '{name}'"}
 
-            skill_md = find_skill_md(skill.properties.path)
-            if skill_md is not None:
-                with skill_md.open(encoding="utf-8") as current:
-                    self._check_editable_manifest(current.read(1))
+            skill_file = find_skill_md(skill.properties.path)
+            if skill_file is None:
+                return {"success": False, "error": f"Skill manifest for '{name}' no longer exists"}
+            self._check_writable_skill(skill)
             previous = backup_file.read_text(encoding="utf-8")
-            skill_file = skill.properties.path / "SKILL.md"
             self._write_skill_atomically(skill_file, previous)
 
             self._refresh_written_manifest(skill, previous)
@@ -1120,6 +1127,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot write to skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             # Validate file path is in allowed subdirectories
             from pathlib import Path
             allowed_subdirs = ['references', 'templates', 'scripts', 'assets']
@@ -1173,6 +1182,8 @@ version: 1.0.0
             if not skill.properties.path:
                 return {"success": False, "error": f"Cannot remove from skill '{name}' - no path available"}
             
+            self._check_writable_skill(skill)
+
             target_file = skill.properties.path / file_path
             if not target_file.exists():
                 return {"success": False, "error": f"File not found: {file_path}"}
@@ -1551,6 +1562,14 @@ version: 1.0.0
         if action == "write_file" and len(payload.get("file_content") or "") > 100_000:
             return {"success": False, "error": "File content exceeds maximum size (100KB)"}
 
+        manifest_path = None
+        if action != "create":
+            skill = self.get_skill(name)
+            if skill is not None and skill.properties.path is not None:
+                manifest = find_skill_md(skill.properties.path)
+                if manifest is not None:
+                    manifest_path = str(manifest.resolve())
+
         request_id = f"skl-{secrets.token_hex(4)}"
         record = {
             "id": request_id,
@@ -1560,6 +1579,8 @@ version: 1.0.0
             "created_at": time.time(),
             "payload": {k: v for k, v in payload.items() if v is not None},
         }
+        if manifest_path is not None:
+            record["manifest_path"] = manifest_path
         with self._pending_lock:
             pending = self._load_pending()
             if len(pending) >= self._max_pending:
@@ -1677,6 +1698,16 @@ version: 1.0.0
         action = record.get("action")
         name = record.get("name")
         payload = record.get("payload", {})
+        expected = record.get("manifest_path")
+        if expected is not None:
+            skill = self.get_skill(name)
+            path = skill.properties.path if skill is not None else None
+            manifest = find_skill_md(path) if path is not None else None
+            if manifest is None or str(manifest.resolve()) != expected:
+                return {
+                    "success": False,
+                    "error": f"The skill manifest for '{name}' changed location. Stage a new proposal.",
+                }
 
         if action == "create":
             return self.create_skill(
