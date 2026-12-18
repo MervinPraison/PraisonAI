@@ -213,3 +213,31 @@ def test_failed_promotion_preserves_eligible_records_in_a_full_buffer(tmp_path, 
     reopened = FileMemory(user_id=memory.user_id, base_path=tmp_path)
     assert [item.id for item in reopened.get_short_term()] == [prior_id]
     assert reopened.get_long_term() == []
+
+
+def test_zero_capacity_cleanup_failure_returns_the_durable_id(tmp_path, monkeypatch):
+    from praisonaiagents.memory import file_memory
+
+    memory = FileMemory(user_id="cleanup", base_path=tmp_path)
+    prior_id = memory.add_short_term("previous item", importance=1.0)
+    zero = FileMemory(
+        user_id="cleanup", base_path=tmp_path,
+        config={"short_term_limit": 0, "auto_promote": True},
+    )
+    replace = file_memory.os.replace
+
+    def fail_short_term_replace(source, destination):
+        if Path(destination) == zero.short_term_file:
+            raise OSError("injected short-term cleanup failure")
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_memory.os, "replace", fail_short_term_replace)
+        durable_id = zero.add_short_term("durable addition", importance=1.0)
+
+    reopened = FileMemory(user_id="cleanup", base_path=tmp_path)
+    assert [item.id for item in reopened.get_short_term()] == [prior_id]
+    assert sum(item.id == durable_id for item in reopened.get_long_term()) == 1
+    reopened.add_short_term("next addition", importance=1.0)
+    assert reopened.get_short_term() == []
+    assert sum(item.id == durable_id for item in reopened.get_long_term()) == 1

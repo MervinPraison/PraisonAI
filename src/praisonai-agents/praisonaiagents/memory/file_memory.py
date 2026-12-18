@@ -555,12 +555,19 @@ class FileMemory:
                     retained_ids = self._auto_promote_to_long_term()
                     if item.id not in retained_ids:
                         raise ValueError("Long-term memory has no capacity for this item")
-                    self._short_term = []
-                    if previous_items and self._save_short_term() is False:
-                        raise OSError("Failed to clear the previous short-term memory")
                 except Exception:
                     self._short_term = previous_items
                     raise
+
+                self._short_term = []
+                try:
+                    if previous_items and self._save_short_term() is False:
+                        raise OSError("Could not clear the previous short-term memory")
+                except OSError as exc:
+                    # The new item is already durable in long-term. Do not
+                    # report a failed insert and cause it to be written twice.
+                    self._short_term = previous_items
+                    logger.warning("Stored memory in long-term, but short-term cleanup is pending: %s", exc)
                 stored_type = "long_term"
             else:
                 self._short_term = previous_items + [item]
