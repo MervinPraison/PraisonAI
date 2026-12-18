@@ -4769,8 +4769,27 @@ class ComputerRoutesTests(unittest.TestCase):
                 self.assertEqual(ev_names[-1], "done")
                 self.assertEqual(capture_calls[0], 0, "Tier-0 launch must skip screenshot capture")
                 vlm_mock.assert_not_called()
-                self.assertGreaterEqual(len(confirm_calls), 1, "Tier-0 launch must flow through ConfirmPill policy")
                 self.assertEqual(launched_apps, ["launch:Terminal"])
+
+                # Review-mode Tier-0 launch must still flow through ConfirmPill policy and emit confirm SSE
+                confirm_calls.clear()
+                st_r, raw_r, _ = self._call_raw(
+                    "POST",
+                    "/computer/task",
+                    {"goal": "Open my terminal.", "mode": "review", "max_steps": 4},
+                    headers=self._auth_headers(),
+                )
+                self.assertEqual(st_r, 200)
+                evts_r = self._parse_sse(raw_r)
+                self.assertTrue(
+                    any(k == "confirm" for k, _ in evts_r),
+                    "Review-mode ConfirmPill must emit a confirm SSE event",
+                )
+                self.assertGreaterEqual(
+                    len(confirm_calls),
+                    1,
+                    "Review-mode Tier-0 launch must flow through ConfirmPill policy",
+                )
 
                 mgr = computer_mod.get_manager(server.DATA_DIR)
                 sid = mgr._session_mgr.session_id
@@ -5227,6 +5246,358 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertIn("reset", c3["macos_screen_recording"]["fix"].lower())
         self.assertIn("relaunch", c3["macos_screen_recording"]["fix"].lower())
         self.assertTrue(c3["macos_accessibility"]["ok"])
+
+    def test_voice_to_mouse_competitor_parity_engine_fixes(self):
+        """Verify Fixes A-G: /computer/mode sync, ConfirmPill voice race & cue, honest Guide summary,
+        display_id threading + tried coords in previous_steps, settle delay, and computer.voice_toggle."""
+        from praisonaiagents.computer.protocols import (
+            ActionResult,
+            ComputerAction,
+            ConfirmPillResult,
+            DisplayGeometry,
+            FrameEnvelope,
+            NormPoint,
+        )
+
+        # --- Fix A: POST /computer/mode auth + idle sync without starting session ---
+        st_unauth, _, _ = self._call_json("POST", "/computer/mode", {"mode": "drive"})
+        self.assertEqual(st_unauth, 401)
+
+        st_bad, body_bad, _ = self._call_json(
+            "POST", "/computer/mode", {"mode": "invalid-mode"}, headers=self._auth_headers()
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertFalse(body_bad.get("ok"))
+
+        self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+        st_m, body_m, _ = self._call_json(
+            "POST", "/computer/mode", {"mode": "drive"}, headers=self._auth_headers()
+        )
+        self.assertEqual(st_m, 200)
+        self.assertTrue(body_m.get("ok"))
+        self.assertEqual(body_m.get("mode"), "drive")
+        self.assertNotEqual(body_m.get("state"), "running", "/computer/mode while idle must not start a session")
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        self.assertEqual(mgr._session["mode"], "drive")
+        self.assertEqual(mgr._session_mgr.mode, "drive")
+
+        # --- Fix D & E: Honest Guide mode summary + multi-monitor display_id threading ---
+        captured_display_ids: list[Any] = []
+        a11y_display_ids: list[Any] = []
+        overlay_display_ids: list[Any] = []
+
+        class _MultiMonitorDriver:
+            def __init__(self):
+                self._notifs: dict[str, list[Any]] = {}
+                self.rpc_calls: list[tuple[str, dict]] = []
+                self.audio_started = False
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                self._notifs.setdefault(method, []).append(cb)
+
+            def trigger_notification(self, method, params=None):
+                for cb in list(self._notifs.get(method, [])):
+                    cb(params or {})
+
+            def call_rpc(self, method, params=None, **_kw):
+                p = dict(params or {})
+                self.rpc_calls.append((method, p))
+                if method == "overlay_annotate":
+                    overlay_display_ids.append(p.get("display_id"))
+                return {"ok": True}
+
+            def start_audio(self, aec_enabled=True):
+                self.audio_started = True
+                return {"ok": True, "generation": 1}
+
+            def stop_audio(self):
+                self.audio_started = False
+                return {"ok": True}
+
+            def recv_audio_frame(self, timeout_s=0.05):
+                time.sleep(min(timeout_s, 0.02))
+                return None
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                captured_display_ids.append(display_id)
+                eff_did = display_id or "display-1"
+                geom = DisplayGeometry(eff_did, 0, 0, 1000, 1000, 1000, 1000, 1.0, True)
+                return FrameEnvelope(
+                    image_bytes=b"\x89PNG\r\n\x1a\nfake",
+                    mime_type="image/png",
+                    width=1000,
+                    height=1000,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    display_id=eff_did,
+                    geometry=geom,
+                )
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True, display_id=None):
+                a11y_display_ids.append(display_id)
+                return None
+
+            def frontmost_app(self):
+                return (101, "Finder")
+
+            def window_at(self, point, display_id=None):
+                return (101, "Finder")
+
+            def is_secure_input_active(self):
+                return False
+
+            def execute_action(self, action):
+                return ActionResult(success=True, delivered_via="desktop_gui", message="Clicked target")
+
+            def release_all_modifiers(self):
+                pass
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+        mm_drv = _MultiMonitorDriver()
+        self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
+        def _guide_planner(goal, frame, a11y, **_kw):
+            return ComputerAction(
+                verb="click",
+                point=NormPoint(320.0, 480.0),
+                metadata={"label": "Click Export button", "thought": "Highlight Export"},
+            )
+
+        with (
+            mock.patch.dict(os.environ, {"PRAISONAI_COMPUTER_SOCKET": str(self.tmp_dir / "mm.sock")}),
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=mm_drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_guide_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_g, raw_g, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "export file", "mode": "guide", "display_id": "display-2", "max_steps": 3},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_g, 200)
+        g_evts = self._parse_sse(raw_g)
+        done_summaries = [p.get("summary", "") for k, p in g_evts if k == "done"]
+        self.assertTrue(done_summaries)
+        self.assertIn("Guide mode (highlight only)", done_summaries[-1])
+        self.assertIn("Click Export button", done_summaries[-1])
+        self.assertIn("Drive mode", done_summaries[-1])
+        self.assertIn("display-2", captured_display_ids)
+        self.assertIn("display-2", a11y_display_ids)
+        self.assertIn("display-2", overlay_display_ids)
+
+        # --- Fix E (part 2): Tried (x, y) coordinates included in previous_steps ---
+        recorded_histories: list[list[str]] = []
+        drive_step = [0]
+
+        def _coord_planner(goal, frame, a11y, **kw):
+            drive_step[0] += 1
+            recorded_histories.append(list(kw.get("previous_steps") or []))
+            if drive_step[0] == 1:
+                return ComputerAction(
+                    verb="click",
+                    point=NormPoint(321.4, 479.6),
+                    metadata={"label": "Click Search"},
+                )
+            return ComputerAction(verb="stop", metadata={"done": True, "final_answer": "Done."})
+
+        with (
+            mock.patch.dict(os.environ, {"PRAISONAI_COMPUTER_SOCKET": str(self.tmp_dir / "mm.sock")}),
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=mm_drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_coord_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_d, _, _ = self._call_raw(
+                "POST",
+                "/computer/task",
+                {"goal": "click submit", "mode": "drive", "max_steps": 3},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_d, 200)
+        self.assertGreaterEqual(len(recorded_histories), 2)
+        self.assertTrue(
+            any("@(321,480)" in entry for entry in recorded_histories[1]),
+            f"Expected tried coords @(321,480) in previous_steps, got {recorded_histories[1]!r}",
+        )
+
+        # --- Fix F: Settle delay helpers & interruptibility ---
+        self.assertEqual(computer_mod._settle_delay_for_verb("click"), 0.25)
+        self.assertEqual(computer_mod._settle_delay_for_verb("launch"), 0.65)
+        self.assertEqual(computer_mod._settle_delay_for_verb("wait"), 0.0)
+        self.assertFalse(computer_mod._should_apply_settle_delay(mm_drv))
+
+        class _RealishDriver:
+            pass
+
+        _RealishDriver.__module__ = "praisonai.computer.drivers.bridge_driver"
+        self.assertTrue(computer_mod._should_apply_settle_delay(_RealishDriver()))
+        with mock.patch.dict(os.environ, {"PRAISONAI_SKIP_SETTLE_DELAY": "1"}):
+            self.assertFalse(computer_mod._should_apply_settle_delay(_RealishDriver()))
+
+        # --- Fix G: Bridge computer.voice_toggle notification toggles voice cleanly ---
+        spoken_texts: list[str] = []
+
+        def _fake_stt(_pcm, _sr=16000):
+            return ""
+
+        def _fake_tts(text):
+            spoken_texts.append(text)
+            return b"\x00\x00" * 16
+
+        self._call_json("POST", "/computer/mode", {"mode": "drive"}, headers=self._auth_headers())
+        with (
+            mock.patch.dict(os.environ, {"PRAISONAI_COMPUTER_SOCKET": str(self.tmp_dir / "mm.sock")}),
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=mm_drv),
+            mock.patch.object(
+                computer_mod, "_build_stt_provider", return_value=(_fake_stt, "test_stt", "")
+            ),
+            mock.patch.object(
+                computer_mod, "_build_tts_provider", return_value=(_fake_tts, "test_tts")
+            ),
+        ):
+            self.assertFalse(mgr._voice.active)
+            mm_drv.trigger_notification("computer.voice_toggle", {"active": True, "source": "hud"})
+            deadline = time.monotonic() + 2.0
+            while not mgr._voice.active and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(mgr._voice.active, "computer.voice_toggle active=True must start voice")
+
+            # --- Fix B & C: Voice-while-ConfirmPill-open race + confirm event & TTS cue ---
+            confirm_entered = threading.Event()
+            confirm_release = threading.Event()
+            dismiss_reasons: list[str] = []
+            confirm_events: list[tuple[str, dict]] = []
+            orig_broadcast = mgr._voice._broadcast
+
+            def _capture_broadcast(ev_type, data):
+                confirm_events.append((ev_type, dict(data)))
+                orig_broadcast(ev_type, data)
+
+            class _BlockingConfirmOverlay:
+                def request_confirmation(self, req, **_kw):
+                    confirm_entered.set()
+                    confirm_release.wait(timeout=3.0)
+                    return ConfirmPillResult(
+                        request_id=getattr(req, "request_id", "confirm-1"),
+                        approved=False,
+                        reason="dismissed",
+                        physical_verified=False,
+                    )
+
+                def dismiss_confirm(self, reason="cancelled"):
+                    dismiss_reasons.append(reason)
+                    confirm_release.set()
+
+            vlm_calls = [0]
+
+            def _confirm_planner(goal, frame, a11y, **_kw):
+                vlm_calls[0] += 1
+                return ComputerAction(
+                    verb="click",
+                    point=NormPoint(500.0, 500.0),
+                    metadata={"label": "Delete item"},
+                )
+
+            # Attach blocking overlay to live engine and switch to review mode so click requires ConfirmPill
+            mgr._session_mgr.active_overlay = _BlockingConfirmOverlay()
+            if mgr._session_mgr.active_tools is not None:
+                mgr._session_mgr.active_tools.overlay = mgr._session_mgr.active_overlay
+                if getattr(mgr._session_mgr.active_tools, "engine", None) is not None:
+                    mgr._session_mgr.active_tools.engine.overlay = mgr._session_mgr.active_overlay
+
+            with (
+                mock.patch.object(mgr._voice, "_broadcast", side_effect=_capture_broadcast),
+                mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_confirm_planner),
+                mock.patch.object(
+                    server,
+                    "load_settings",
+                    return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+                ),
+            ):
+                task_box: dict[str, Any] = {}
+
+                def _run_blocking_task():
+                    task_box["res"] = mgr.run_task_loop(
+                        "Delete item",
+                        mode="review",
+                        max_steps=2,
+                        emit_fn=lambda ev_t, ev_d: confirm_events.append((ev_t, dict(ev_d))),
+                    )
+
+                worker_t = threading.Thread(target=_run_blocking_task, daemon=True)
+                worker_t.start()
+                self.assertTrue(confirm_entered.wait(timeout=2.5), "ConfirmPill was never entered")
+                self.assertIsNotNone(mgr.get_pending_confirm())
+                self.assertTrue(
+                    any(t == "confirm" and "Delete item" in str(d.get("summary", "")) for t, d in confirm_events),
+                    "ConfirmPill must emit a confirm event before blocking",
+                )
+                # Wait briefly for async TTS cue "Please confirm: ..."
+                cue_deadline = time.monotonic() + 1.5
+                while not any("Please confirm" in s for s in spoken_texts) and time.monotonic() < cue_deadline:
+                    time.sleep(0.02)
+                self.assertTrue(
+                    any("Please confirm" in s for s in spoken_texts),
+                    f"Expected confirmation TTS cue, got {spoken_texts!r}",
+                )
+
+                # 1) Uttering "Yes." while ConfirmPill open must NOT cancel or dismiss ConfirmPill!
+                duplex = mgr._voice._duplex
+                loop = mgr._voice._loop
+                self.assertIsNotNone(duplex)
+                self.assertIsNotNone(loop)
+                duplex._active_request = "Delete item"
+                fut_yes = asyncio.run_coroutine_threadsafe(duplex.process_transcript("Yes."), loop)
+                fut_yes.result(timeout=2.0)
+
+                self.assertEqual(dismiss_reasons, [], "Saying 'Yes.' must NOT dismiss ConfirmPill")
+                self.assertIsNotNone(mgr.get_pending_confirm(), "Saying 'Yes.' must keep ConfirmPill alive")
+                self.assertEqual(vlm_calls[0], 1, "Saying 'Yes.' must NOT trigger another VLM turn")
+                self.assertTrue(
+                    any("click Allow" in s for s in spoken_texts),
+                    f"Saying 'Yes.' must speak click-Allow guidance, got {spoken_texts!r}",
+                )
+
+                # 2) Uttering "No!" while ConfirmPill open must dismiss, cancel, speak "Cancelled.", and NOT re-plan!
+                fut_no = asyncio.run_coroutine_threadsafe(duplex.process_transcript("No!"), loop)
+                fut_no.result(timeout=2.0)
+                worker_t.join(timeout=2.0)
+
+                self.assertIn("voice_denied", dismiss_reasons, "Saying 'No!' must dismiss ConfirmPill")
+                self.assertIsNone(mgr.get_pending_confirm())
+                self.assertEqual(vlm_calls[0], 1, "Saying 'No!' must NOT start a new VLM turn")
+                self.assertTrue(
+                    any("Cancelled." in s for s in spoken_texts),
+                    f"Saying 'No!' must speak 'Cancelled.', got {spoken_texts!r}",
+                )
+                self.assertTrue(
+                    any(t == "done" and d.get("cancelled") is True and d.get("summary") == "Cancelled." for t, d in confirm_events),
+                    "Saying 'No!' must broadcast a cancelled done event",
+                )
+
+            # Toggle voice off via bridge notification
+            mm_drv.trigger_notification("computer.voice_toggle", {"active": False, "source": "hud"})
+            deadline_off = time.monotonic() + 2.0
+            while mgr._voice.active and time.monotonic() < deadline_off:
+                time.sleep(0.02)
+            self.assertFalse(mgr._voice.active, "computer.voice_toggle active=False must stop voice")
 
 
 if __name__ == "__main__":

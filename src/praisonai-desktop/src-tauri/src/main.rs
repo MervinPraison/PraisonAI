@@ -1416,11 +1416,11 @@ fn make_escape_cancel_callback(
     })
 }
 
-/// Default maximum longest edge (px) when JPEG-encoding bridge screenshots so 4K/5K
-/// displays stay well below the 4 MiB wire frame cap.
-const BRIDGE_CAPTURE_MAX_EDGE: u32 = 1280;
+/// Default maximum longest edge (px) when JPEG-encoding bridge screenshots so 3440×1440
+/// ultrawide and 4K/5K displays keep small UI text legible while staying below the 4 MiB cap.
+const BRIDGE_CAPTURE_MAX_EDGE: u32 = 1920;
 /// Default JPEG quality for bridge screenshots.
-const BRIDGE_CAPTURE_JPEG_QUALITY: u8 = 72;
+const BRIDGE_CAPTURE_JPEG_QUALITY: u8 = 80;
 
 /// Pure-Rust RFC 4648 standard base64 encoder matching Python `base64.b64decode`.
 fn base64_encode(input: &[u8]) -> String {
@@ -1615,8 +1615,44 @@ fn validate_launch_app_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Launch a validated native desktop application by name.
-fn launch_application_native(app_name: &str) -> Result<(), DriverError> {
+/// Poll interval (ms) after launching an application on macOS while waiting for activation.
+#[cfg(target_os = "macos")]
+const LAUNCH_ACTIVATE_POLL_INTERVAL_MS: u64 = 75;
+/// Maximum wall-clock wait (ms) for a launched macOS application to become frontmost.
+#[cfg(target_os = "macos")]
+const LAUNCH_ACTIVATE_TIMEOUT_MS: u64 = 1_500;
+
+/// Check whether `frontmost` matches a requested application name (case-insensitive,
+/// stripping optional `.app` suffix and accepting localized name or bundle ID containment).
+#[cfg(any(target_os = "macos", test))]
+fn launch_target_matches_frontmost(requested: &str, frontmost: &AppWindowInfo) -> bool {
+    let trimmed = requested.trim();
+    let req_base = trimmed
+        .strip_suffix(".app")
+        .or_else(|| trimmed.strip_suffix(".APP"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if req_base.is_empty() {
+        return false;
+    }
+    let front_name = frontmost.app_name.trim().to_ascii_lowercase();
+    if !front_name.is_empty()
+        && (front_name == req_base
+            || front_name.contains(&req_base)
+            || (front_name.len() >= 3 && req_base.contains(&front_name)))
+    {
+        return true;
+    }
+    let front_bundle = frontmost.bundle_id.trim().to_ascii_lowercase();
+    !front_bundle.is_empty() && front_bundle.contains(&req_base)
+}
+
+/// Launch a validated native desktop application by name and wait briefly for activation.
+fn launch_application_native(
+    app_name: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(), DriverError> {
     let clean_name = validate_launch_app_name(app_name).map_err(DriverError::InvalidInput)?;
     #[cfg(target_os = "macos")]
     {
@@ -1626,16 +1662,33 @@ fn launch_application_native(app_name: &str) -> Result<(), DriverError> {
         let status = cmd
             .status()
             .map_err(|e| DriverError::Backend(format!("failed to launch '{clean_name}': {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(DriverError::Backend(format!(
+        if !status.success() {
+            return Err(DriverError::Backend(format!(
                 "failed to launch '{clean_name}' (exit status: {status})"
-            )))
+            )));
         }
+        let deadline = Instant::now() + Duration::from_millis(LAUNCH_ACTIVATE_TIMEOUT_MS);
+        while Instant::now() < deadline {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(DriverError::Backend(
+                    "emergency stop active — launch activation wait aborted".to_string(),
+                ));
+            }
+            let frontmost = praisonai_computer_core::frontmost_app_macos();
+            if launch_target_matches_frontmost(&clean_name, &frontmost) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(LAUNCH_ACTIVATE_POLL_INTERVAL_MS)));
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = cancel_flag;
         Err(DriverError::Unsupported(format!(
             "native launch verb is unsupported on {} for '{clean_name}'",
             std::env::consts::OS
@@ -2007,6 +2060,14 @@ trait BridgeRpcBackend {
     fn window_at(&self, _x: f64, _y: f64) -> AppWindowInfo {
         AppWindowInfo::default()
     }
+    fn resolve_a11y_display_bounds(
+        &self,
+        displays: &[DisplayInfo],
+        display_id: Option<&str>,
+        _pid: Option<u32>,
+    ) -> (f64, f64, f64, f64) {
+        resolve_display_bounds(displays, display_id)
+    }
     fn snapshot_a11y(
         &self,
         _pid: Option<u32>,
@@ -2156,6 +2217,20 @@ fn a11y_snapshot_to_json(
     })
 }
 
+fn display_bounds_tuple(d: &DisplayInfo) -> Option<(f64, f64, f64, f64)> {
+    if d.width_pt.is_finite()
+        && d.width_pt > 0.0
+        && d.height_pt.is_finite()
+        && d.height_pt > 0.0
+    {
+        let ox = if d.origin_x.is_finite() { d.origin_x } else { 0.0 };
+        let oy = if d.origin_y.is_finite() { d.origin_y } else { 0.0 };
+        Some((ox, oy, d.width_pt, d.height_pt))
+    } else {
+        None
+    }
+}
+
 fn resolve_display_bounds(
     displays: &[DisplayInfo],
     display_id: Option<&str>,
@@ -2163,19 +2238,37 @@ fn resolve_display_bounds(
     let target = praisonai_computer_core::macos::find_display_by_id(displays, display_id)
         .or_else(|| displays.iter().find(|d| d.is_primary))
         .or_else(|| displays.first());
-    match target {
-        Some(d)
-            if d.width_pt.is_finite()
-                && d.width_pt > 0.0
-                && d.height_pt.is_finite()
-                && d.height_pt > 0.0 =>
-        {
-            let ox = if d.origin_x.is_finite() { d.origin_x } else { 0.0 };
-            let oy = if d.origin_y.is_finite() { d.origin_y } else { 0.0 };
-            (ox, oy, d.width_pt, d.height_pt)
-        }
-        _ => (0.0, 0.0, 1440.0, 900.0),
+    target
+        .and_then(display_bounds_tuple)
+        .unwrap_or((0.0, 0.0, 1440.0, 900.0))
+}
+
+/// When `display_id` was omitted, refine normalization bounds to the display containing the
+/// snapshot's actual UI nodes so Monitor 2/3 windows never have their bounds wiped to `None`.
+fn refine_a11y_bounds_for_nodes(
+    displays: &[DisplayInfo],
+    display_id: Option<&str>,
+    snap: &A11ySnapshot,
+    fallback: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    if display_id.is_some() || displays.len() <= 1 {
+        return fallback;
     }
+    let first_center = snap.nodes.iter().find_map(|n| {
+        (n.x.is_finite()
+            && n.y.is_finite()
+            && n.width.is_finite()
+            && n.height.is_finite()
+            && n.width > 0.0
+            && n.height > 0.0)
+            .then_some((n.x + n.width * 0.5, n.y + n.height * 0.5))
+    });
+    first_center
+        .and_then(|center| {
+            praisonai_computer_core::macos::select_active_display(displays, Some(center), None)
+        })
+        .and_then(display_bounds_tuple)
+        .unwrap_or(fallback)
 }
 
 type LogicalPointPair = (Option<(f64, f64)>, Option<(f64, f64)>);
@@ -2364,8 +2457,10 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let displays = backend.list_displays().unwrap_or_default();
-            let (ox, oy, w, h) = resolve_display_bounds(&displays, display_id);
+            let (ox, oy, w, h) = backend.resolve_a11y_display_bounds(&displays, display_id, pid);
             let snap = backend.snapshot_a11y(pid, max_nodes, ox, oy, w, h);
+            let (ox, oy, w, h) =
+                refine_a11y_bounds_for_nodes(&displays, display_id, &snap, (ox, oy, w, h));
             JsonRpcResponse::ok(req.id, a11y_snapshot_to_json(&snap, ox, oy, w, h))
         }
         "execute_action" => {
@@ -2578,14 +2673,10 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let displays = backend.list_displays().unwrap_or_default();
-                let target = display_id
-                    .and_then(|wanted| {
-                        displays
-                            .iter()
-                            .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
-                    })
-                    .or_else(|| displays.iter().find(|d| d.is_primary))
-                    .or_else(|| displays.first());
+                let target =
+                    praisonai_computer_core::macos::find_display_by_id(&displays, display_id)
+                        .or_else(|| displays.iter().find(|d| d.is_primary))
+                        .or_else(|| displays.first());
                 match target {
                     Some(d) => d.norm1000_to_point(raw_x, raw_y),
                     None => (raw_x, raw_y),
@@ -2949,6 +3040,30 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         }
     }
 
+    fn resolve_a11y_display_bounds(
+        &self,
+        displays: &[DisplayInfo],
+        display_id: Option<&str>,
+        pid: Option<u32>,
+    ) -> (f64, f64, f64, f64) {
+        if display_id.is_some() {
+            return resolve_display_bounds(displays, display_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(active) =
+                praisonai_computer_core::macos::active_display_for_pid_macos(displays, pid)
+            {
+                if let Some(bounds) = display_bounds_tuple(active) {
+                    return bounds;
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = pid;
+        resolve_display_bounds(displays, None)
+    }
+
     fn snapshot_a11y(
         &self,
         pid: Option<u32>,
@@ -2977,7 +3092,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     }
 
     fn launch_application(&self, app_name: &str) -> Result<(), DriverError> {
-        launch_application_native(app_name)
+        let cancel_flag = self
+            .app
+            .try_state::<AppState>()
+            .map(|s| Arc::clone(&s.emergency_stopped));
+        launch_application_native(app_name, cancel_flag.as_deref())
     }
 
     fn audio_start(&self, aec_enabled: Option<bool>) -> Result<AudioEngineStatus, String> {
@@ -6388,6 +6507,7 @@ mod hotkey_tests {
         parked_target_batches: Mutex<Vec<Vec<(f64, f64)>>>,
         permission_requests: Mutex<Vec<String>>,
         permission_resets: Mutex<Vec<String>>,
+        window_at_calls: Mutex<Vec<(f64, f64)>>,
     }
 
     impl MockBridgeBackend {
@@ -6437,6 +6557,7 @@ mod hotkey_tests {
                 parked_target_batches: Mutex::new(Vec::new()),
                 permission_requests: Mutex::new(Vec::new()),
                 permission_resets: Mutex::new(Vec::new()),
+                window_at_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -6576,6 +6697,11 @@ mod hotkey_tests {
                 generation: 0,
                 last_error: None,
             })
+        }
+
+        fn window_at(&self, x: f64, y: f64) -> AppWindowInfo {
+            self.window_at_calls.lock().unwrap().push((x, y));
+            AppWindowInfo::default()
         }
 
         fn snapshot_a11y(
@@ -8427,5 +8553,122 @@ mod hotkey_tests {
             12_000,
             None,
         ));
+    }
+
+    #[test]
+    fn bridge_capture_resolution_window_at_aliases_and_launch_matching() {
+        // Higher bridge capture resolution & JPEG quality for ultrawide / 4K VLM legibility.
+        assert_eq!(BRIDGE_CAPTURE_MAX_EDGE, 1920);
+        assert_eq!(BRIDGE_CAPTURE_JPEG_QUALITY, 80);
+
+        // Post-launch activation name matching handles case-insensitivity, .app suffix, and aliases.
+        let safari = AppWindowInfo {
+            pid: Some(100),
+            app_name: "Safari".into(),
+            bundle_id: "com.apple.Safari".into(),
+            window_title: "Start Page".into(),
+        };
+        assert!(launch_target_matches_frontmost("safari", &safari));
+        assert!(launch_target_matches_frontmost("Safari.app", &safari));
+        assert!(!launch_target_matches_frontmost("Notes", &safari));
+
+        let vscode = AppWindowInfo {
+            pid: Some(200),
+            app_name: "Code".into(),
+            bundle_id: "com.microsoft.VSCode".into(),
+            window_title: "main.rs".into(),
+        };
+        assert!(launch_target_matches_frontmost("Visual Studio Code", &vscode));
+
+        // window_at RPC supports unified display aliases ("display-1", "display-0", "primary").
+        let backend = MockBridgeBackend::sample();
+        {
+            let mut guard = backend.displays.lock().unwrap();
+            let list = guard.as_mut().unwrap();
+            list[0].id = "display-69733248".into();
+            list[0].numeric_id = 69_733_248;
+            list.push(DisplayInfo {
+                id: "display-459012".into(),
+                numeric_id: 459_012,
+                name: "Ultrawide".into(),
+                origin_x: 1512.0,
+                origin_y: 0.0,
+                width_pt: 3440.0,
+                height_pt: 1440.0,
+                pixel_width: 3440,
+                pixel_height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            });
+        }
+
+        let _ = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(90)),
+                "window_at",
+                serde_json::json!({
+                    "x": 500.0,
+                    "y": 500.0,
+                    "normalized": true,
+                    "display_id": "display-1",
+                }),
+            ),
+        );
+        let _ = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(91)),
+                "window_at",
+                serde_json::json!({
+                    "x": 500.0,
+                    "y": 500.0,
+                    "normalized": true,
+                    "display_id": "primary",
+                }),
+            ),
+        );
+        let calls = backend.window_at_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!((calls[0].0 - (1512.0 + 1720.0)).abs() < 1e-6);
+        assert!((calls[0].1 - 720.0).abs() < 1e-6);
+        assert!((calls[1].0 - 756.0).abs() < 1e-6);
+        assert!((calls[1].1 - 491.0).abs() < 1e-6);
+
+        // snapshot_a11y with display_id=None and Monitor 2 nodes preserves non-null bounds.
+        *backend.a11y_snap.lock().unwrap() = Some(A11ySnapshot {
+            app_name: "Chrome".into(),
+            bundle_id: "com.google.Chrome".into(),
+            pid: Some(555),
+            nodes: vec![praisonai_computer_core::A11yNodeInfo {
+                node_id: "ax-0".into(),
+                role: "AXButton".into(),
+                title: "Submit".into(),
+                value: String::new(),
+                x: 1512.0 + 1720.0,
+                y: 720.0,
+                width: 172.0,
+                height: 72.0,
+                enabled: true,
+                focused: false,
+                secure: false,
+            }],
+            truncated: false,
+            secure_rects: vec![],
+        });
+        let a11y_mon2 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(92)),
+                "snapshot_a11y",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        let b = &a11y_mon2["nodes"][0]["bounds"];
+        assert!(!b.is_null(), "Monitor 2 node bounds must not be wiped to null");
+        assert!((b["x"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+        assert!((b["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
     }
 }

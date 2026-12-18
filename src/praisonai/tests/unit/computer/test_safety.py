@@ -136,14 +136,14 @@ def test_stage4_action_time_app_scope_enforces_both_frontmost_and_target_window(
 def test_stage5_mandatory_confirm_escalations():
     fw = SafetyFirewall()
 
-    # Escalation verbs
-    v_launch = fw.evaluate(
-        ComputerAction(verb="launch", app_name="Calculator"),
+    # Escalation verbs (spotlight stays gated even in drive mode)
+    v_spot = fw.evaluate(
+        ComputerAction(verb="spotlight", text="Terminal"),
         frontmost_app="Finder",
         mode="drive",
     )
-    assert v_launch.decision == "confirm"
-    assert "escalation_verb:launch" in v_launch.reason
+    assert v_spot.decision == "confirm"
+    assert "escalation_verb:spotlight" in v_spot.reason
 
     # OS switcher hotkeys (with modifier alias normalization)
     for keys in (
@@ -209,3 +209,88 @@ def test_stage5_mandatory_confirm_escalations():
     )
     assert v_card.decision == "confirm"
     assert v_card.reason == "card_number_in_text"
+
+
+def test_drive_mode_benign_launch_allowed_while_preserving_security_gates():
+    fw = SafetyFirewall()
+
+    # 1. Benign launch in drive mode (including opening Terminal and Safari) -> allow
+    for app in ("Terminal", "Safari", "Google Chrome", "Notes", "Calculator"):
+        fw.repeat_guard.reset()
+        v = fw.evaluate(
+            ComputerAction(verb="launch", app_name=app),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v.decision == "allow", f"benign launch of {app} should be allowed in drive mode"
+
+    # 2. Input/interaction verbs inside Terminal STILL require confirm (or deny for destructive shell)
+    fw.repeat_guard.reset()
+    v_rm = fw.evaluate(
+        ComputerAction(verb="type", text="rm -rf /"),
+        frontmost_app="Terminal",
+        mode="drive",
+    )
+    assert v_rm.decision == "deny"
+    assert v_rm.reason.startswith("destructive_command:")
+
+    for act in (
+        ComputerAction(verb="type", text="ls -la"),
+        ComputerAction(verb="press", key="Return"),
+        ComputerAction(verb="hotkey", keys=("ctrl", "c")),
+        ComputerAction(verb="click", point=NormPoint(300.0, 300.0)),
+        ComputerAction(verb="double_click", point=NormPoint(300.0, 300.0)),
+        ComputerAction(verb="right_click", point=NormPoint(300.0, 300.0)),
+        ComputerAction(
+            verb="drag",
+            point=NormPoint(100.0, 100.0),
+            end_point=NormPoint(200.0, 200.0),
+        ),
+        ComputerAction(verb="paste", text="echo hi"),
+    ):
+        fw.repeat_guard.reset()
+        v_term = fw.evaluate(act, frontmost_app="Terminal", mode="drive")
+        assert v_term.decision == "confirm", f"{act.verb} inside Terminal must require confirm"
+        assert v_term.reason.startswith("terminal_or_devtools:")
+
+    # 3. High-risk credential vaults remain fail-closed (hard-denied in Stage 2)
+    for blocked_app in ("Keychain Access", "1Password", "Bitwarden", "KeePassXC", "Passwords"):
+        fw.repeat_guard.reset()
+        v_vault = fw.evaluate(
+            ComputerAction(verb="launch", app_name=blocked_app),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v_vault.decision == "deny", f"launch({blocked_app}) must fail closed"
+        assert v_vault.reason.startswith("system_ui_blocked:")
+
+    # 4. High-risk admin/settings/password-manager apps require confirmation even on launch
+    for sens_app in ("System Settings", "System Preferences", "LastPass", "Dashlane", "Disk Utility"):
+        fw.repeat_guard.reset()
+        v_sens = fw.evaluate(
+            ComputerAction(verb="launch", app_name=sens_app),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v_sens.decision == "confirm", f"launch({sens_app}) must require confirm"
+        assert v_sens.reason.startswith("sensitive_launch_app:")
+
+    # 5. Review mode STILL requires confirm for actions including launch
+    for app in ("Terminal", "Safari"):
+        fw.repeat_guard.reset()
+        v_rev = fw.evaluate(
+            ComputerAction(verb="launch", app_name=app),
+            frontmost_app="Finder",
+            mode="review",
+        )
+        assert v_rev.decision == "confirm", f"review mode launch({app}) must require confirm"
+        assert v_rev.reason == "review_mode_mutation:launch"
+
+    fw.repeat_guard.reset()
+    v_rev_click = fw.evaluate(
+        ComputerAction(verb="click", point=NormPoint(100.0, 100.0)),
+        frontmost_app="Safari",
+        mode="review",
+    )
+    assert v_rev_click.decision == "confirm"
+    assert v_rev_click.reason == "review_mode_mutation:click"

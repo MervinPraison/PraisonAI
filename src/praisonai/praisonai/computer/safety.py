@@ -105,7 +105,40 @@ TERMINAL_AND_DEVTOOLS_APPS: frozenset[str] = frozenset(
     }
 )
 
-ESCALATION_VERBS: frozenset[str] = frozenset({"launch", "spotlight"})
+ESCALATION_VERBS: frozenset[str] = frozenset({"spotlight"})
+
+# High-risk credential, admin, and system-configuration apps that STILL require
+# explicit ConfirmPill approval even for a benign ``launch`` in ``drive`` mode
+# (password vaults & auth prompts in SYSTEM_UI_BLOCKLIST are hard-denied in Stage 2).
+SENSITIVE_LAUNCH_APPS: frozenset[str] = frozenset(
+    {
+        "system settings",
+        "system preferences",
+        "com.apple.systempreferences",
+        "com.apple.systemsettings",
+        "disk utility",
+        "com.apple.diskutility",
+        "directory utility",
+        "activity monitor",
+        "com.apple.activitymonitor",
+        "migration assistant",
+        "control panel",
+        "registry editor",
+        "regedit",
+        "regedit.exe",
+        "task manager",
+        "taskmgr",
+        "taskmgr.exe",
+        "lastpass",
+        "dashlane",
+        "nordpass",
+        "proton pass",
+        "enpass",
+        "roboform",
+        "keeper",
+        "wallet",
+    }
+)
 
 # Hard-denied lock, logout, and force-quit hotkeys (canonicalized modifier order).
 HARD_DENY_HOTKEYS: frozenset[str] = frozenset(
@@ -1511,7 +1544,8 @@ class SafetyFirewall:
                 self._action_count += 1
 
         # Stage 2: Unbypassable SYSTEM_UI/vault blocklist, hard-deny hotkeys & shell deny
-        for candidate in (frontmost_app, target_window_app, action.app_name):
+        launch_target = (action.app_name or action.text or "").strip() if verb == "launch" else ""
+        for candidate in (frontmost_app, target_window_app, action.app_name, launch_target):
             matched = _match_app_set(candidate, SYSTEM_UI_BLOCKLIST)
             if matched is not None:
                 return SafetyVerdict(
@@ -1608,6 +1642,33 @@ class SafetyFirewall:
                 risk_level="high",
             )
 
+        if verb == "launch":
+            if not launch_target:
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason="escalation_verb:launch",
+                    risk_level="high",
+                )
+            sens_launch_hit = _match_app_set(launch_target, SENSITIVE_LAUNCH_APPS)
+            if sens_launch_hit is not None:
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason=f"sensitive_launch_app:{sens_launch_hit}",
+                    risk_level="high",
+                )
+            if mode_norm == "review":
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason="review_mode_mutation:launch",
+                    risk_level="medium",
+                )
+            if mode_norm not in ("drive", "background"):
+                return SafetyVerdict(
+                    decision="confirm",
+                    reason="escalation_verb:launch",
+                    risk_level="high",
+                )
+
         if hotkey in OS_SWITCHER_HOTKEYS:
             return SafetyVerdict(
                 decision="confirm",
@@ -1615,14 +1676,18 @@ class SafetyFirewall:
                 risk_level="high",
             )
 
-        for candidate in (frontmost_app, target_window_app, action.app_name):
-            term_hit = _match_app_set(candidate, TERMINAL_AND_DEVTOOLS_APPS)
-            if term_hit is not None:
-                return SafetyVerdict(
-                    decision="confirm",
-                    reason=f"terminal_or_devtools:{term_hit}",
-                    risk_level="high",
-                )
+        # Benign app opening (verb == "launch") may open Terminal hands-free in
+        # drive mode, but ALL input/interaction verbs targeting a terminal or
+        # DevTools window MUST still require explicit confirmation.
+        if verb != "launch":
+            for candidate in (frontmost_app, target_window_app, action.app_name):
+                term_hit = _match_app_set(candidate, TERMINAL_AND_DEVTOOLS_APPS)
+                if term_hit is not None:
+                    return SafetyVerdict(
+                        decision="confirm",
+                        reason=f"terminal_or_devtools:{term_hit}",
+                        risk_level="high",
+                    )
 
         if verb in ("type", "paste") and len(action.text) > MAX_TYPE_CHARS:
             return SafetyVerdict(
@@ -1694,6 +1759,13 @@ class SafetyFirewall:
                         risk_level="high",
                     )
 
+        if mode_norm == "review" and verb not in _READ_ONLY_VERBS:
+            return SafetyVerdict(
+                decision="confirm",
+                reason=f"review_mode_mutation:{verb}",
+                risk_level="medium",
+            )
+
         return SafetyVerdict(decision="allow", reason="", risk_level="low")
 
 
@@ -1703,6 +1775,7 @@ __all__ = [
     "SYSTEM_UI_BLOCKLIST",
     "TERMINAL_AND_DEVTOOLS_APPS",
     "ESCALATION_VERBS",
+    "SENSITIVE_LAUNCH_APPS",
     "HARD_DENY_HOTKEYS",
     "OS_SWITCHER_HOTKEYS",
     "SENSITIVE_ACTION_WORDS",

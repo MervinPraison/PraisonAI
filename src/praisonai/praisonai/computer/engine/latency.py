@@ -925,6 +925,27 @@ class LatencyEngine:
             )
         return str(did) if did is not None and str(did).strip() else None
 
+    @staticmethod
+    def _call_with_optional_display_id(
+        fn: Callable[..., Any],
+        *args: Any,
+        display_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Any:
+        if display_id is None:
+            return fn(*args, **kwargs)
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_kw = "display_id" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return fn(*args, display_id=display_id, **kwargs)
+        return fn(*args, **kwargs)
+
     def _query_window_at(
         self,
         point: Any,
@@ -1060,13 +1081,20 @@ class LatencyEngine:
             if (self.frame_fence is not None and hasattr(self.frame_fence, "current_generation"))
             else (frame.generation_id if frame is not None else action.generation_id)
         )
+        resolved_app = (
+            action.app_name
+            if (action.verb == "launch" and action.app_name)
+            else (frontmost_app or action.app_name or "")
+        )
+        resolved_display_id = self._resolve_action_display_id(action, frame)
         req = ConfirmPillRequest(
             request_id=f"confirm-{action_id}",
             action=action,
             reason=reason or "confirmation_required",
             risk_level=risk_level or "high",
             anchor=action.point,
-            app_name=frontmost_app or action.app_name,
+            app_name=resolved_app,
+            display_id=resolved_display_id,
         )
 
         freeze_cm = getattr(self.safety, "confirm_pill_freeze", None)
@@ -1364,16 +1392,24 @@ class LatencyEngine:
         after_frame: Optional[FrameEnvelope] = None
         after_a11y: Optional[A11yTree] = None
         after_app = before_app
+        verify_display_id = self._resolve_action_display_id(action, before_frame)
         try:
             _, after_app = self.driver.frontmost_app()
         except Exception as exc:
             logger.debug("Post-action frontmost_app failed: %s", exc)
         try:
-            after_frame = self.driver.capture_frame()
+            after_frame = self._call_with_optional_display_id(
+                self.driver.capture_frame,
+                display_id=verify_display_id,
+            )
         except Exception as exc:
             logger.debug("Post-action capture_frame failed: %s", exc)
         try:
-            after_a11y = self.driver.snapshot_a11y(redact_secrets=True)
+            after_a11y = self._call_with_optional_display_id(
+                self.driver.snapshot_a11y,
+                display_id=verify_display_id,
+                redact_secrets=True,
+            )
         except Exception as exc:
             logger.debug("Post-action snapshot_a11y failed: %s", exc)
 
@@ -1568,8 +1604,13 @@ class LatencyEngine:
                 label=label
                 or f"{action.verb} {action.text or action.key or action.target_ref or ''}".strip(),
             )
+            guide_display_id = self._resolve_action_display_id(action, frame)
             if self.overlay is not None:
-                self.overlay.show_annotation(annotation)
+                self._call_with_optional_display_id(
+                    self.overlay.show_annotation,
+                    annotation,
+                    display_id=guide_display_id,
+                )
             res = ActionResult(
                 success=True,
                 action_id=action_id,

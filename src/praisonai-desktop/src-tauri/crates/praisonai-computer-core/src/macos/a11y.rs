@@ -33,6 +33,30 @@ pub struct SecureRectScanResult {
     pub truncated: bool,
 }
 
+/// Returns `true` when an Accessibility node is a pure unnamed structural container
+/// that should NOT consume a `max_nodes` output slot while still recursing into its children
+/// so real interactive and labeled elements are surfaced first.
+pub fn should_skip_emitted_structural_node(
+    role: &str,
+    title: &str,
+    value: &str,
+    focused: bool,
+    secure: bool,
+) -> bool {
+    if focused || secure || !title.trim().is_empty() || !value.trim().is_empty() {
+        return false;
+    }
+    matches!(
+        role.trim(),
+        "AXGroup"
+            | "AXSplitGroup"
+            | "AXScrollArea"
+            | "AXLayoutArea"
+            | "AXUnknown"
+            | "AXToolbar"
+    )
+}
+
 /// Returns `true` when an Accessibility role is a true non-container leaf, menu, or chrome
 /// element that can never enclose a password/credential input and therefore should not have
 /// its children queried during fast secure-rect scanning.
@@ -349,6 +373,10 @@ pub fn snapshot_a11y_macos_for_display(
         };
     };
 
+    // Best-effort enable manual accessibility for Chromium/Electron/WebKit apps so DOM
+    // accessibility trees are exposed (harmless kAXErrorAttributeUnsupported no-op on AppKit).
+    ax_enable_manual_accessibility(&app_elem);
+
     let root = ax_copy_attribute(&app_elem, "AXFocusedWindow")
         .or_else(|| ax_copy_attribute(&app_elem, "AXMainWindow"))
         .unwrap_or(app_elem);
@@ -359,13 +387,16 @@ pub fn snapshot_a11y_macos_for_display(
     let mut nodes = Vec::with_capacity(limit.min(DEFAULT_A11Y_MAX_NODES));
     let mut secure_rects = Vec::new();
     let mut truncated = false;
-    let max_queue_size = limit.saturating_mul(4).max(256);
+    let max_queue_size = limit.saturating_mul(8).max(512);
+    let max_visited = limit.saturating_mul(16).max(1024);
+    let mut visited: usize = 0;
 
     while let Some(elem) = queue.pop_front() {
-        if nodes.len() >= limit {
+        if nodes.len() >= limit || visited >= max_visited {
             truncated = true;
             break;
         }
+        visited += 1;
 
         let role = ax_copy_string(&elem, "AXRole").unwrap_or_default();
         let subrole = ax_copy_string(&elem, "AXSubrole");
@@ -414,7 +445,15 @@ pub fn snapshot_a11y_macos_for_display(
             secure_rects.push(rect);
         }
 
-        nodes.push(node);
+        if !should_skip_emitted_structural_node(
+            &node.role,
+            &node.title,
+            &node.value,
+            node.focused,
+            node.secure,
+        ) {
+            nodes.push(node);
+        }
 
         if let Some(children) = ax_copy_children(&elem) {
             for child in children {
@@ -427,7 +466,7 @@ pub fn snapshot_a11y_macos_for_display(
         }
     }
 
-    if !queue.is_empty() && nodes.len() >= limit {
+    if !queue.is_empty() && (nodes.len() >= limit || visited >= max_visited) {
         truncated = true;
     }
 
@@ -949,6 +988,99 @@ fn bundle_id_for_pid_macos(pid: u32) -> Option<String> {
     (!bid.is_empty()).then_some(bid)
 }
 
+/// Locate the logical center `(cx, cy)` of the topmost normal-layer on-screen macOS window
+/// owned by `target_pid` (fast `< 1 ms` `CGWindowListCopyWindowInfo` query, fail-open to `None`).
+#[cfg(target_os = "macos")]
+pub fn window_center_for_pid_macos(target_pid: u32) -> Option<(f64, f64)> {
+    use objc2_core_graphics::{
+        kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
+        CGWindowListCopyWindowInfo, CGWindowListOption,
+    };
+    use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+
+    if target_pid == 0 {
+        return None;
+    }
+
+    let cf_list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    let ns_list: &NSArray = unsafe { &*(std::ptr::from_ref(&*cf_list).cast::<NSArray>()) };
+    let layer_key: &NSString = unsafe { &*(kCGWindowLayer as *const _ as *const NSString) };
+    let bounds_key: &NSString = unsafe { &*(kCGWindowBounds as *const _ as *const NSString) };
+    let pid_key: &NSString = unsafe { &*(kCGWindowOwnerPID as *const _ as *const NSString) };
+
+    let key_x = NSString::from_str("X");
+    let key_y = NSString::from_str("Y");
+    let key_w = NSString::from_str("Width");
+    let key_h = NSString::from_str("Height");
+
+    let count = ns_list.count();
+    for idx in 0..count {
+        let obj = ns_list.objectAtIndex(idx);
+        let Some(dict) = obj.downcast_ref::<NSDictionary>() else {
+            continue;
+        };
+        let layer = dict
+            .objectForKey(layer_key)
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .map(|n| n.longLongValue())
+            .unwrap_or(-1);
+        if layer != 0 {
+            continue;
+        }
+        let owner_pid = dict
+            .objectForKey(pid_key)
+            .and_then(|v| v.downcast::<NSNumber>().ok())
+            .and_then(|n| u32::try_from(n.longLongValue()).ok());
+        if owner_pid != Some(target_pid) {
+            continue;
+        }
+        let Some(bounds_obj) = dict.objectForKey(bounds_key) else {
+            continue;
+        };
+        let Ok(bounds) = bounds_obj.downcast::<NSDictionary>() else {
+            continue;
+        };
+        let (Some(bx), Some(by), Some(bw), Some(bh)) = (
+            dict_number_f64(&bounds, &key_x),
+            dict_number_f64(&bounds, &key_y),
+            dict_number_f64(&bounds, &key_w),
+            dict_number_f64(&bounds, &key_h),
+        ) else {
+            continue;
+        };
+        if bw >= 32.0 && bh >= 32.0 && bx.is_finite() && by.is_finite() {
+            return Some((bx + bw * 0.5, by + bh * 0.5));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn window_center_for_pid_macos(_target_pid: u32) -> Option<(f64, f64)> {
+    None
+}
+
+/// Return the logical center `(cx, cy)` of the frontmost non-PraisonAI application's topmost
+/// normal-layer window on macOS (fail-open to `None` if PraisonAI itself is frontmost or no
+/// normal window is found).
+#[cfg(target_os = "macos")]
+pub fn focused_window_center_macos() -> Option<(f64, f64)> {
+    let frontmost = frontmost_app_macos();
+    let pid = frontmost.pid?;
+    if pid == std::process::id() {
+        return None;
+    }
+    window_center_for_pid_macos(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn focused_window_center_macos() -> Option<(f64, f64)> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn topmost_window_title_for_pid_macos(target_pid: u32) -> Option<String> {
     use objc2_core_graphics::{
@@ -1027,6 +1159,11 @@ mod ax_ffi {
             attribute: *const c_void,
             value: *mut *mut c_void,
         ) -> i32;
+        pub fn AXUIElementSetAttributeValue(
+            element: *const c_void,
+            attribute: *const c_void,
+            value: *const c_void,
+        ) -> i32;
         pub fn AXValueGetTypeID() -> usize;
         pub fn AXValueGetValue(
             value: *const c_void,
@@ -1037,6 +1174,7 @@ mod ax_ffi {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        pub static kCFBooleanTrue: *const c_void;
         pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
         pub fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
@@ -1105,6 +1243,19 @@ fn ax_set_messaging_timeout(element: &OwnedCf, timeout_secs: f32) {
         if ax_ffi::CFGetTypeID(element.as_ptr()) == ax_ffi::AXUIElementGetTypeID() {
             let _ = ax_ffi::AXUIElementSetMessagingTimeout(element.as_ptr(), timeout_secs);
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ax_enable_manual_accessibility(app_elem: &OwnedCf) {
+    let attr = objc2_foundation::NSString::from_str("AXManualAccessibility");
+    let attr_ptr = std::ptr::from_ref(&*attr).cast::<std::ffi::c_void>();
+    unsafe {
+        let _ = ax_ffi::AXUIElementSetAttributeValue(
+            app_elem.as_ptr(),
+            attr_ptr,
+            ax_ffi::kCFBooleanTrue,
+        );
     }
 }
 
@@ -1735,5 +1886,58 @@ mod tests {
             Some(std::process::id() as i32),
             (0.0, 0.0, 1440.0, 900.0),
         );
+    }
+
+    #[test]
+    fn should_skip_emitted_structural_node_prunes_unnamed_containers_only() {
+        for role in [
+            "AXGroup",
+            "AXSplitGroup",
+            "AXScrollArea",
+            "AXLayoutArea",
+            "AXUnknown",
+            "AXToolbar",
+        ] {
+            assert!(
+                should_skip_emitted_structural_node(role, "", "", false, false),
+                "unnamed unfocused structural role `{role}` should be skipped"
+            );
+            assert!(
+                should_skip_emitted_structural_node(role, "   ", "\t", false, false),
+                "whitespace-only structural role `{role}` should be skipped"
+            );
+            assert!(
+                !should_skip_emitted_structural_node(role, "Sidebar", "", false, false),
+                "labeled structural role `{role}` should be kept"
+            );
+            assert!(
+                !should_skip_emitted_structural_node(role, "", "val", false, false),
+                "valued structural role `{role}` should be kept"
+            );
+            assert!(
+                !should_skip_emitted_structural_node(role, "", "", true, false),
+                "focused structural role `{role}` should be kept"
+            );
+            assert!(
+                !should_skip_emitted_structural_node(role, "", "", false, true),
+                "secure structural role `{role}` should never be skipped"
+            );
+        }
+
+        for interactive in [
+            "AXButton",
+            "AXTextField",
+            "AXSecureTextField",
+            "AXLink",
+            "AXCheckBox",
+            "AXMenuItem",
+            "AXStaticText",
+            "AXWindow",
+        ] {
+            assert!(
+                !should_skip_emitted_structural_node(interactive, "", "", false, false),
+                "interactive/content role `{interactive}` should always be emitted"
+            );
+        }
     }
 }
