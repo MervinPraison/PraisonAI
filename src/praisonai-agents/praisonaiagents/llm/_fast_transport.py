@@ -93,6 +93,7 @@ def _sdk_uses_httpx2():
         from importlib.metadata import requires
         return any(r.replace(" ", "").lower().startswith("httpx2") for r in requires("openai") or ())
     except Exception:  # noqa: BLE001 - openai missing or unreadable metadata: assume httpx
+        logger.debug("Could not read openai's requirements; assuming httpx", exc_info=True)
         return False
 
 
@@ -404,8 +405,12 @@ class FastTransport:
         closer = _close_on_shutdown(session)
         await closer.__anext__()  # registers with the loop's async-generator shutdown
         with self._lock:
-            self._sessions[loop] = (session, closer)
-        return session
+            entry = self._sessions.get(loop)
+            if entry is None or entry[0].closed:
+                self._sessions[loop] = (session, closer)
+                return session
+        await closer.aclose()  # another first call on this loop stored its session meanwhile
+        return entry[0]
 
 
 async def _close_on_shutdown(session):

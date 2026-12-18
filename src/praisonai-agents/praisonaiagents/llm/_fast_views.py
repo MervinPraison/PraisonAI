@@ -94,8 +94,11 @@ def build_sdk_object(data):
     from openai.types.chat import ChatCompletion
     try:
         from openai._models import construct_type
-    except ImportError:  # a later SDK moved it: build the same model through pydantic's public API
-        return ChatCompletion.model_validate(data)
+    except ImportError:  # a later SDK moved it: build the model through pydantic's public API
+        try:
+            return ChatCompletion.model_validate(data)
+        except ValueError:  # construct_type never validates; keep a response it would have accepted
+            return ChatCompletion.model_construct(**data)
     return construct_type(type_=ChatCompletion, value=data)
 
 

@@ -8,6 +8,7 @@ transport and the built-in one.
 import asyncio
 import json
 import os
+import time
 import socket
 import subprocess
 import sys
@@ -113,7 +114,7 @@ def test_plain_chat_matches_the_sdk(monkeypatch, transport):
     assert _bodies(s2)[0]["response_format"] is None  # nulls are sent, as the SDK does
     assert s2.requests[0][0] == s1.requests[0][0] == "/v1/chat/completions"
     assert s2.requests[0][1]["authorization"] == s1.requests[0][1]["authorization"] == "Bearer sk-local-fake"
-    if type(transport).__name__ == "FastTransport":  # the header set the built-in transport sends, pinned
+    if isinstance(transport, FastTransport):  # the header set the built-in transport sends, pinned
         assert set(s2.requests[0][1]) == {"host", "user-agent", "accept-encoding", "authorization",
                                           "content-type", "accept", "content-length"}
         assert s2.requests[0][1]["user-agent"] == "praisonaiagents"
@@ -439,12 +440,13 @@ def test_other_attributes_and_close_do_not_build_the_sdk_needlessly(monkeypatch,
 
 # -- the point of the fast path -----------------------------------------------
 
+@pytest.mark.parametrize("run", ["agent.start('ping')", "asyncio.run(agent.astart('ping'))"])
 @pytest.mark.parametrize("register", ["_fast_client.register_llm_transport(FakeLLMTransport())",
                                       "pass  # the built-in transport"])
-def test_plain_chat_never_imports_openai(tmp_path, register):
+def test_plain_chat_never_imports_openai(tmp_path, register, run):
     here = os.path.dirname(__file__)
     script = textwrap.dedent(f"""
-        import os, sys
+        import asyncio, os, sys
         sys.path[:0] = [{os.path.dirname(os.path.dirname(here))!r}, {_fast_client.__file__.rsplit(os.sep, 3)[0]!r}]
         from unit.llm._fake_llm_transport import FakeLLMTransport, ScriptedServer, completion
         from praisonaiagents.llm import _fast_client
@@ -453,7 +455,7 @@ def test_plain_chat_never_imports_openai(tmp_path, register):
         server = ScriptedServer([(200, {{}}, completion("pong"))])
         os.environ["OPENAI_BASE_URL"] = server.url
         agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
-        print(agent.start("ping"), "openai" in sys.modules)
+        print({run}, "openai" in sys.modules)
     """)
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith("OPENAI_") and k.upper() not in _fast_client._SDK_ONLY_ENV}
@@ -801,3 +803,40 @@ def test_closed_async_client_does_not_open_a_new_sdk_client(monkeypatch, transpo
 def test_text_body_keeps_its_declared_charset():
     assert _fast_client._parse({"content-type": "text/plain; charset=iso-8859-1"}, b"caf\xe9") == "café"
     assert _fast_client._parse({"content-type": "text/plain; charset=nope"}, b"ok") == "ok"
+
+
+def test_public_fallback_reads_an_http_date_retry_after():
+    import email.utils
+    tools = _fast_client._SdkErrors()
+    tools._private = None
+    when = email.utils.formatdate(time.time() + 30, usegmt=True)
+    assert 25 < tools.delay(2, 2, {"retry-after": when}) <= 30
+    assert tools.delay(2, 2, {"retry-after-ms": "5", "retry-after": when}) == 0.005  # numeric first
+
+
+def test_missing_construct_type_still_accepts_what_it_accepted(monkeypatch):
+    import builtins
+    from praisonaiagents.llm import _fast_views
+    real_import = builtins.__import__
+
+    def no_construct_type(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "openai._models" and fromlist and "construct_type" in fromlist:
+            raise ImportError("moved")
+        return real_import(name, globals, locals, fromlist, level)
+    monkeypatch.setattr(builtins, "__import__", no_construct_type)
+    data = completion()
+    del data["created"]  # construct_type accepts this; model_validate does not
+    assert _fast_views.build_sdk_object(data).id == data["id"]
+
+
+def test_close_during_backoff_stops_the_next_attempt(monkeypatch, transport):
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(500, {"retry-after-ms": "5"}, {"error": {"message": "x"}})])
+    try:
+        client = OpenAIClient(base_url=server.url, max_retries=2).sync_client
+        monkeypatch.setattr(_fast_client, "_sleep", lambda delay: client.close())
+        with pytest.raises(RuntimeError, match="closed"):
+            client.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}])
+        assert len(server.requests) == 1
+    finally:
+        server.close()

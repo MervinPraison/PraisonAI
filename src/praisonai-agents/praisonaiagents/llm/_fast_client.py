@@ -185,6 +185,7 @@ class _SdkErrors:
             helper = openai.OpenAI(api_key="unused", base_url="http://localhost/v1")
             self._private = (helper._should_retry, helper._calculate_retry_timeout,
                              helper._make_status_error_from_response, FinalRequestOptions.construct)
+            helper.close()  # only its methods are used; none of them sends
         except (ImportError, AttributeError, TypeError) as e:
             logger.warning("PRAISONAI_NATIVE: openai %s changed internals the fast path reads (%s); "
                            "using its public error classes and standard retry rules.",
@@ -209,11 +210,12 @@ class _SdkErrors:
             return self._private[1](remaining, opts, headers)
         import random
         for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+            value = (headers or {}).get(name)
             try:
-                wait = float((headers or {}).get(name)) * scale
+                wait = float(value) * scale
             except (TypeError, ValueError):
-                continue
-            if 0 < wait <= 60:
+                wait = _http_date_wait(value) if name == "retry-after" else None
+            if wait is not None and 0 < wait <= 60:
                 return wait
         return min(0.5 * 2.0 ** (max_retries - remaining), 8.0) * (1 - 0.25 * random.random())
 
@@ -231,6 +233,15 @@ class _SdkErrors:
         name = _PUBLIC_ERRORS.get(response.status_code) \
             or ("InternalServerError" if response.status_code >= 500 else "APIStatusError")
         return getattr(self.openai, name)(message, response=response, body=err)
+
+
+def _http_date_wait(value):
+    """Seconds until an HTTP-date ``Retry-After``, or ``None``."""
+    import email.utils
+    try:
+        return email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
 
 
 _PUBLIC_ERRORS = {400: "BadRequestError", 401: "AuthenticationError", 403: "PermissionDeniedError",
@@ -410,9 +421,11 @@ class FastOpenAIClient(_FastClientBase):
 
         The shared transport stays open for other clients.
         """
-        self._closed = True
-        if self._sdk_client is not None:
-            return self._sdk_client.close()
+        with self._sdk_lock:  # an SDK client built concurrently sees the flag and closes itself
+            self._closed = True
+            client = self._sdk_client
+        if client is not None:
+            return client.close()
         return None
 
     def __enter__(self):
@@ -436,6 +449,8 @@ class FastOpenAIClient(_FastClientBase):
             if not isinstance(result, _Retry):
                 return result
             _sleep(result.delay)
+            if self._closed:  # closed during the wait: no new attempt, as a closed SDK client
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
 
 
 class AsyncFastOpenAIClient(_FastClientBase):
@@ -443,9 +458,11 @@ class AsyncFastOpenAIClient(_FastClientBase):
 
     def close(self):
         """Async twin of :meth:`FastOpenAIClient.close`; returns a coroutine, as ``AsyncOpenAI.close()`` does."""
-        self._closed = True
-        if self._sdk_client is not None:
-            return self._sdk_client.close()
+        with self._sdk_lock:
+            self._closed = True
+            client = self._sdk_client
+        if client is not None:
+            return client.close()
         return asyncio.sleep(0)
 
     async def __aenter__(self):
@@ -472,6 +489,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if not isinstance(result, _Retry):
                 return result
             await asyncio.sleep(result.delay)
+            if self._closed:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
 
 
 def _parse(headers, body):
