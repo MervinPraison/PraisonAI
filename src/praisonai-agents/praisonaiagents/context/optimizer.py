@@ -337,8 +337,8 @@ class PruneToolsOptimizer(BaseOptimizer):
         result.extend(system_msgs)
         
         # Keep recent messages intact
-        recent = other_msgs[-self.preserve_recent:]
-        older = other_msgs[:-self.preserve_recent] if len(other_msgs) > self.preserve_recent else []
+        boundary = max(0, len(other_msgs) - self.preserve_recent)
+        older, recent = other_msgs[:boundary], other_msgs[boundary:]
         
         # Prune older tool outputs
         for msg in older:
@@ -359,10 +359,14 @@ class PruneToolsOptimizer(BaseOptimizer):
                 # Truncate if too long (use smart format)
                 if isinstance(content, str) and len(content) > limit:
                     pruned_msg = msg.copy()
-                    tail_size = min(limit // 5, 500)
-                    head = content[:limit - tail_size]
-                    tail = content[-tail_size:] if tail_size > 0 else ""
-                    pruned_msg["content"] = f"{head}\n...[{len(content):,} chars, showing first/last portions]...\n{tail}"
+                    marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+                    remaining = limit - len(marker)
+                    if remaining < 5:
+                        pruned_msg["content"] = content[:max(0, limit)]
+                    else:
+                        tail_size = min(remaining // 5, 500)
+                        head = content[:remaining - tail_size]
+                        pruned_msg["content"] = head + marker + content[-tail_size:]
                     pruned_msg["_pruned"] = True
                     pruned_msg["_original_length"] = len(content)
                     result.append(pruned_msg)
