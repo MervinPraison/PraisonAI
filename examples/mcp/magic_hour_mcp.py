@@ -13,13 +13,13 @@ Resources:
 Requirements:
     - pip install "praisonaiagents[mcp]"
     - MAGIC_HOUR_API_KEY environment variable set
-    - OPENAI_API_KEY environment variable set (only when running --prompt)
+    - Model provider credentials for --prompt (OPENAI_API_KEY for the default model)
 
 Usage:
     # Read-only tool discovery (default, does not spend credits)
     python examples/mcp/magic_hour_mcp.py --list-tools
 
-    # Run an agent prompt against Magic Hour MCP
+    # Run an agent prompt with read-only Magic Hour MCP tools
     python examples/mcp/magic_hour_mcp.py --prompt "Check my Magic Hour account details."
 """
 
@@ -27,9 +27,9 @@ import argparse
 import os
 import sys
 
-from praisonaiagents import Agent, MCP
+from praisonaiagents import MCP, Agent
 
-DEFAULT_MCP_URL = "https://mcp.magichour.ai/?profile=core"
+MCP_URL = "https://mcp.magichour.ai/?profile=core"
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         "--prompt",
         type=str,
         default=None,
-        help="Prompt to run with a PraisonAI Agent connected to Magic Hour MCP.",
+        help="Run a PraisonAI Agent with read-only Magic Hour MCP tools.",
     )
     parser.add_argument(
         "--llm",
@@ -68,48 +68,50 @@ def main() -> int:
         )
         return 1
 
-    mcp_url = os.environ.get("MAGIC_HOUR_MCP_URL", DEFAULT_MCP_URL).strip() or DEFAULT_MCP_URL
+    read_only_prompt = bool(args.prompt) and not args.list_tools
+    read_only_tools = [
+        "get_account_info",
+        "wait_for_image_project",
+        "wait_for_video_project",
+        "wait_for_audio_project",
+    ]
 
     with MCP(
-        mcp_url,
+        MCP_URL,
         headers={"Authorization": f"Bearer {api_key}"},
         timeout=60,
+        allowed_tools=read_only_tools if read_only_prompt else None,
     ) as magic_hour_mcp:
         tools = magic_hour_mcp.get_tools()
         if not tools:
             print(
-                f"Error: No tools discovered from Magic Hour MCP at {mcp_url}. "
+                f"Error: No tools discovered from Magic Hour MCP at {MCP_URL}. "
                 "Verify MAGIC_HOUR_API_KEY and network connectivity.",
                 file=sys.stderr,
             )
             return 1
 
-        if args.list_tools or not args.prompt:
+        if not read_only_prompt:
             tool_names = sorted(getattr(t, "__name__", str(t)) for t in tools)
-            print(f"Connected to {mcp_url} ({len(tool_names)} tools):")
+            print(f"Connected to {MCP_URL} ({len(tool_names)} tools):")
             for name in tool_names:
                 print(f"  - {name}")
             return 0
 
-        if not os.environ.get("OPENAI_API_KEY", "").strip():
-            print(
-                "Error: OPENAI_API_KEY is required when running with --prompt.",
-                file=sys.stderr,
-            )
-            return 1
-
         agent = Agent(
             name="MagicHourMediaAgent",
             instructions=(
-                "You create and edit AI images, videos, and audio using Magic Hour MCP tools. "
-                "Call each creation tool at most once per request because generation consumes credits. "
-                "Omit resolution unless the user explicitly requests one so each tool uses its default. "
-                "Retain the returned project ID, poll until terminal status, and return the signed download URL."
+                "Check the Magic Hour account or an existing project. "
+                "For project checks, ask for the project ID if it is missing. "
+                "Report the status returned by the tool, and include the download URL if available."
             ),
             llm=args.llm,
             tools=magic_hour_mcp,
         )
-        result = agent.start(args.prompt)
+        result = agent.start(args.prompt, stream=False)
+        if not result:
+            print("Error: The agent returned no response.", file=sys.stderr)
+            return 1
         print(result)
         return 0
 
