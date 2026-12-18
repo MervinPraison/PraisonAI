@@ -218,6 +218,9 @@ class TruncateOptimizer(BaseOptimizer):
                 if msg.get("role") != "system":
                     result.pop(i)
                     break
+            else:
+                # Only system messages remain. Another pass cannot free space.
+                break
 
         # The budget loop above pops the first non-system message, which can be
         # an assistant ``tool_calls`` message whose ``role="tool"`` result stays
