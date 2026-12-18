@@ -444,6 +444,57 @@ class TestCheckpointService:
             assert f.read() == "x" * 100
 
     @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="filenames are not raw bytes on Windows")
+    async def test_service_restore_with_non_utf8_filename(
+        self, temp_workspace, temp_storage
+    ):
+        """A tracked file whose name is not valid UTF-8 must not break restore.
+
+        Regression: the oversized-restore guard decoded ``ls-tree -z``
+        output as strict UTF-8 and only caught RuntimeError, so restore()
+        raised UnicodeDecodeError instead of returning a CheckpointResult,
+        even for a small unchanged file.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base")
+        assert base.success
+
+        name = b"bad-\xff\xfe.txt"
+        path = os.path.join(os.fsencode(temp_workspace), name)
+        try:
+            with open(path, "wb") as f:
+                f.write(b"small")
+        except OSError:
+            pytest.skip("filesystem rejects non-UTF-8 filenames")
+        small = await service.save("non-utf8 name")
+        assert small.success
+
+        # Grown past the cap, the guard must still see the file (its name
+        # round-trips through git) and reject discarding it.
+        with open(path, "wb") as f:
+            f.write(b"x" * 100)
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert os.fsdecode(name) in rejected.error
+        with open(path, "rb") as f:
+            assert f.read() == b"x" * 100
+
+        # With the oversized content gone, restoring works and brings the
+        # checkpointed version back under its exact byte name.
+        os.remove(path)
+        assert (await service.restore(small.checkpoint.id)).success
+        with open(path, "rb") as f:
+            assert f.read() == b"small"
+
+    @pytest.mark.asyncio
     async def test_service_list_checkpoints(self, temp_workspace, temp_storage):
         """Test listing checkpoints."""
         service = CheckpointService(

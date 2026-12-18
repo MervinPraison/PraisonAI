@@ -365,11 +365,15 @@ class CheckpointService:
             process.kill()
             raise RuntimeError(f"Git command timed out after 30 seconds: {' '.join(args)}")
         
+        # surrogateescape: git echoes raw filename bytes, which need not be
+        # valid UTF-8. Decoding strictly raised UnicodeDecodeError out of
+        # restore() for such files; surrogates round-trip back to the exact
+        # bytes through os.* calls and subprocess arguments.
         if process.returncode != 0:
-            error_msg = stderr.decode().strip()
+            error_msg = stderr.decode("utf-8", "surrogateescape").strip()
             raise RuntimeError(f"Git command failed: {' '.join(args)}\n{error_msg}")
-        
-        return stdout.decode().strip()
+
+        return stdout.decode("utf-8", "surrogateescape").strip()
     
     def _get_sanitized_env(self) -> Dict[str, str]:
         """Get environment with git variables sanitized."""
