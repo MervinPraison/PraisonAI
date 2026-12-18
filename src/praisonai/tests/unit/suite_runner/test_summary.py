@@ -123,6 +123,7 @@ def test_report_command_supports_legacy_and_partial_totals(tmp_path):
     for raw in (
         {"totals": {"passed": 2, "total": 3}},
         {"metadata": {"totals": {"passed": 2, "timeout": 1}}},
+        {"metadata": {"totals": {}}, "totals": {"passed": 2, "total": 3}},
     ):
         (tmp_path / "report.json").write_text(json.dumps(raw), encoding="utf-8")
         result = CliRunner().invoke(app, ["report", "--dir", str(tmp_path)])

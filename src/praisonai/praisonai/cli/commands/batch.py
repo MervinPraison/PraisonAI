@@ -803,7 +803,7 @@ def batch_report(
     # Summary
     metadata = report_data.get("metadata") or {}
     totals = metadata.get("totals")
-    if totals is None:
+    if not totals:
         totals = report_data.get("totals") or {}
     for line in summary_lines(totals):
         typer.echo(line)
