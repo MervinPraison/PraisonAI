@@ -361,20 +361,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
-        explicit = (os.getenv('OPENAI_MODEL_NAME') or os.getenv('PRAISONAI_MODEL') or '').strip()
+        explicit = os.getenv('OPENAI_MODEL_NAME', '').strip() or os.getenv('PRAISONAI_MODEL', '').strip()
         if explicit:
             return explicit
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
             if os.environ.get(key_var):
                 return model
         return DEFAULT_MODEL
-
-    @classmethod
-    def clear_default_model_cache(cls) -> None:
-        """Drop the memoised default so the next resolve re-reads the environment."""
-        with cls._env_cache_lock:
-            cls._default_model = None
-            cls._default_model_checked = False
 
     @classmethod
     def _get_default_model(cls):

@@ -51,7 +51,7 @@ export const FALLBACK_DEFAULT_MODEL = 'gpt-6-luna';
  * resolveDefaultModel(); // 'anthropic/claude-sonnet-5-5'
  */
 export function resolveDefaultModel(): string {
-  const explicit = (getEnv('OPENAI_MODEL_NAME') || getEnv('PRAISONAI_MODEL') || '').trim();
+  const explicit = getEnv('OPENAI_MODEL_NAME')?.trim() || getEnv('PRAISONAI_MODEL')?.trim();
   if (explicit) return explicit;
   for (const [keyVar, model] of PROVIDER_DEFAULT_MODELS) {
     if (getEnv(keyVar)) return model;
