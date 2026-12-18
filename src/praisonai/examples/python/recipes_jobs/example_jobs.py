@@ -2,15 +2,14 @@
 """
 Recipe Async Jobs Example
 
-This example demonstrates how to submit recipes as async jobs
-to a jobs server with webhooks and idempotency.
+This example demonstrates how to submit and poll a job on the Jobs server.
 
 Requirements:
-    pip install praisonai httpx
+    pip install "praisonai[api]" httpx
 
 Usage:
     1. Start the jobs server:
-       python -m uvicorn praisonai.jobs.server:create_app --port 8005 --factory
+       praisonai serve jobs --port 8005
     
     2. Run this example:
        python example_jobs.py
@@ -58,7 +57,7 @@ def main():
         for i in range(max_polls):
             status_result = handler.status(job_id)
             status = status_result.get("status")
-            progress = status_result.get("progress", 0)
+            progress = status_result["progress"]["percentage"]
             
             print(f"   [{i+1}/{max_polls}] Status: {status}, Progress: {progress}%")
             
@@ -66,6 +65,9 @@ def main():
                 break
             
             time.sleep(5)
+        else:
+            print(f"   Job {job_id} is still running or queued. Check its status later.")
+            return
         
         print("\n3. Getting result...")
         
@@ -73,7 +75,7 @@ def main():
         result = handler.result(job_id)
         print(f"   Status: {result.get('status')}")
         
-        if result.get("result"):
+        if result.get("result") is not None:
             output = str(result.get("result"))
             print(f"   Result preview: {output[:200]}...")
         
@@ -85,7 +87,7 @@ def main():
     except Exception as e:
         print(f"\n   Error: {e}")
         print("\n   Make sure the jobs server is running:")
-        print("   python -m uvicorn praisonai.jobs.server:create_app --port 8005 --factory")
+        print("   praisonai serve jobs --port 8005")
     
     print("\n" + "=" * 60)
     print("Example completed!")
