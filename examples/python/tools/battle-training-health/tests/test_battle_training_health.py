@@ -15,7 +15,8 @@ class PreflightTest(unittest.TestCase):
     def test_missing_hook_and_forbidden_token(self):
         r = preflight_controller("const controller={tick(o){fetch('/x')}};")
         self.assertFalse(r["ok"])
-        self.assertTrue(any("draft" in i for i in r["issues"]))
+        self.assertTrue(any("hello" in i for i in r["issues"]))
+        self.assertTrue(any("draft" in w for w in r["warnings"]))
         self.assertTrue(any("fetch" in i for i in r["issues"]))
 
 
@@ -27,6 +28,19 @@ class ReplayHealthTest(unittest.TestCase):
         r = replay_health(recs)
         self.assertEqual((r["games"], r["wins"]), (3, 1))
         self.assertTrue(r["healthy"])
+
+    def test_real_replay_format(self):
+        recs = [{"header": {"bots": [{"name": "a"}, {"name": "b"}]}, "ticks": [],
+                 "result": {"winner": 1, "reason": "elimination", "ticks": 900}},
+                {"header": {"bots": [{"name": "a"}, {"name": "b"}]}, "ticks": [],
+                 "result": {"winner": None, "reason": "timeout", "ticks": 4800}}]
+        r = replay_health(recs, side=1)
+        self.assertEqual((r["games"], r["wins"], r["draws"]), (2, 1, 1))
+        self.assertIsNone(r["avg_refused"])
+
+    def test_unknown_format_raises(self):
+        with self.assertRaises(ValueError):
+            replay_health([{"outcome": "won"}])
 
     def test_empty(self):
         self.assertIsNone(replay_health([])["win_rate"])
@@ -58,6 +72,50 @@ class PreflightEdgeTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertTrue(any("exceeds" in i for i in r["issues"]))
         self.assertTrue(any("Math.random" in i for i in r["issues"]))
+
+
+class RedirectTest(unittest.TestCase):
+    def _hop(self, newurl):
+        import battle_training_health as m
+        req = m.urllib.request.Request("https://api.battle.training/api/bots/x")
+        return m._SameHostRedirect().redirect_request(req, None, 302, "Found", {}, newurl)
+
+    def test_cross_host_redirect_refused(self):
+        with self.assertRaises(ValueError):
+            self._hop("https://evil.example/x")
+
+    def test_downgrade_userinfo_port_trailing_dot_refused(self):
+        for url in ("http://api.battle.training/x",
+                    "https://api.battle.training@evil.example/x",
+                    "https://user:pass@api.battle.training/x",
+                    "https://api.battle.training:8443/x",
+                    "https://api.battle.training./x",
+                    "ftp://api.battle.training/x",
+                    "//evil.example/x"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                self._hop(url)
+
+    def test_same_host_https_allowed(self):
+        req = self._hop("https://api.battle.training/api/bots/y")
+        self.assertEqual(req.full_url, "https://api.battle.training/api/bots/y")
+
+
+class PreflightDraftTest(unittest.TestCase):
+    def test_absent_draft_warns_but_other_checks_still_fail(self):
+        r = preflight_controller("const c={hello(h){},tick(o){fetch('/x')}};")
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("draft" in w for w in r["warnings"]))
+
+    def test_broken_draft_is_issue_not_warning(self):
+        for src in ("const c={draft:null,hello(h){},tick(o){}};",
+                    "const c={draft(h){},hello(h){},tick(o){}};"):
+            r = preflight_controller(src)
+            self.assertFalse(r["ok"], src)
+            self.assertTrue(any("draft" in i for i in r["issues"]), src)
+
+    def test_non_string_source_raises(self):
+        with self.assertRaises(TypeError):
+            preflight_controller(None)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
