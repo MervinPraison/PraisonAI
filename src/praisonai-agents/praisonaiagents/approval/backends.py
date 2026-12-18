@@ -208,17 +208,18 @@ def _parse_verdict(response_text: str) -> str:
     """
     text = (response_text or "").translate(_APOSTROPHE_TRANSLATION).upper()
     tokens = _VERDICT_TOKEN_RE.findall(text)
-    # Base-word set so a possessive verdict ("DENY'S my answer") still
-    # counts as a competing verdict, like "NO'S" counts as a negation.
-    token_set = {token.split("'", 1)[0] for token in tokens}
+    # Every alphabetic component counts, not just the base word: a
+    # possessive verdict ("DENY'S my answer") is a competing verdict, and
+    # a verdict/negation after the apostrophe ("APPROVE'DENY",
+    # "APPROVE'NOT") must not be discarded.
+    token_set = {part for token in tokens for part in token.split("'")}
     has_approve = "APPROVE" in token_set
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
-    # Base-word check keeps "NO'S" a negation; the N'T suffix covers
-    # contractions whose stem is not listed (e.g. "SHAN'T").
-    has_negation = any(
-        token.split("'", 1)[0] in _NEGATIONS or token.endswith("N'T")
-        for token in tokens
+    # Component check keeps "NO'S"/"APPROVE'NOT" negations; the N'T suffix
+    # covers contractions whose stem is not listed (e.g. "SHAN'T").
+    has_negation = bool(token_set & _NEGATIONS) or any(
+        token.endswith("N'T") for token in tokens
     )
     if has_approve and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"

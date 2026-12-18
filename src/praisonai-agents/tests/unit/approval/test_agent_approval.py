@@ -291,6 +291,11 @@ class TestVerdictParser:
         assert _parse_verdict("Approve? Havent decided.") == "DENY"
         assert _parse_verdict("It hasnt earned an approve") == "DENY"
         assert _parse_verdict("I couldnt approve this") == "DENY"
+        # Verdict/negation after the apostrophe must not be discarded.
+        assert _parse_verdict("APPROVE'DENY") == "DENY"
+        assert _parse_verdict("APPROVE'NOT") == "DENY"
+        assert _parse_verdict("APPROVE'ESCALATE") == "DENY"
+        assert _parse_verdict("APPROVE'NEVER") == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
