@@ -301,6 +301,12 @@ class TestVerdictParser:
         assert _parse_verdict("APPROVE'NOT") == "DENY"
         assert _parse_verdict("APPROVE'ESCALATE") == "DENY"
         assert _parse_verdict("APPROVE'NEVER") == "DENY"
+        # Spaced contraction fragments must not slip past as approvals.
+        assert _parse_verdict("I don 't approve this") == "DENY"
+        assert _parse_verdict("I can 't approve this") == "DENY"
+        assert _parse_verdict("I won 't approve this") == "DENY"
+        assert _parse_verdict("I don' t approve this") == "DENY"
+        assert _parse_verdict("I don t approve this") == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""

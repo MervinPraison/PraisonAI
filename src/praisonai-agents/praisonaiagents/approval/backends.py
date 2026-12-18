@@ -129,6 +129,15 @@ def _sanitise_arguments(arguments: dict) -> dict:
 
 
 _VERDICT_TOKEN_RE = re.compile(r"[A-Z]+(?:'[A-Z]+)?")
+# Spaced contraction fragments ("don 't", "don' t", "don t") rejoin before
+# tokenising, else the stem and T split and the negation is lost. The
+# apostrophe join needs a letter on both sides, so quoted verdicts
+# ("'APPROVE'") are untouched.
+_SPACED_APOSTROPHE_RE = re.compile(r"(?<=[A-Z])\s*'\s*(?=[A-Z])")
+_SPACED_NT_RE = re.compile(
+    r"\b(DON|CAN|WON|ISN|AREN|WASN|WEREN|HASN|HAVEN|HADN|COULDN|WOULDN|"
+    r"SHOULDN|DIDN|DOESN|MUSTN|AIN|MIGHTN|NEEDN|OUGHTN|DAREN|SHAN|MAYN)\s+T\b"
+)
 # Apostrophe variants an LLM may emit (left/right single quote, modifier
 # letter apostrophe, backtick, acute accent, prime) normalised to ASCII so
 # contractions such as "won‘t" still tokenise as WON'T instead of slipping
@@ -213,6 +222,7 @@ def _parse_verdict(response_text: str) -> str:
     ambiguous, mixed, or negated — denies.
     """
     text = (response_text or "").translate(_APOSTROPHE_TRANSLATION).upper()
+    text = _SPACED_NT_RE.sub(r"\1'T", _SPACED_APOSTROPHE_RE.sub("'", text))
     tokens = _VERDICT_TOKEN_RE.findall(text)
     # Every alphabetic component counts, not just the base word: a
     # possessive verdict ("DENY'S my answer") is a competing verdict, and
