@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 
 from .models import (
     ContextSnapshot, ContextLedger, BudgetAllocation, MonitorConfig, ContextSegment
@@ -431,6 +432,7 @@ class ContextMonitor:
         self._last_snapshot: Optional[ContextSnapshot] = None
         self._turn_count = 0
         self._tool_call_count = 0
+        self._snapshot_files: dict[Path, tuple[int, int]] = {}
     
     @classmethod
     def from_config(cls, config: MonitorConfig) -> "ContextMonitor":
@@ -615,24 +617,34 @@ class ContextMonitor:
         return warnings
     
     def _atomic_write(self, path: Path, content: str) -> None:
-        """Write content atomically using temp file + rename."""
-        # Ensure parent directory exists
+        """Publish a complete snapshot, preserving first-write rename semantics."""
+        path = path.absolute()
         path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write to temp file
-        temp_path = path.with_suffix(path.suffix + ".tmp")
-
+        temp_path = None
         try:
-            temp_path.write_text(content, encoding="utf-8")
-            # Atomic replace. Path.rename() fails on Windows when the target
-            # exists, so every snapshot after the first would raise there.
-            os.replace(temp_path, path)
-        except Exception:
-            # Clean up temp file on error
-            if temp_path.exists():
-                temp_path.unlink()
-            raise
-    
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as staged:
+                temp_path = Path(staged.name)
+                staged.write(content)
+            stat = temp_path.stat()
+            try:
+                current = path.lstat()
+            except FileNotFoundError:
+                current = None
+
+            if current is not None and self._snapshot_files.get(path) == (current.st_dev, current.st_ino):
+                os.replace(temp_path, path)
+            else:
+                # Windows rejects a first write over a file this monitor did
+                # not publish. POSIX retains its existing rename behavior.
+                temp_path.rename(path)
+            self._snapshot_files[path] = (stat.st_dev, stat.st_ino)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
     def get_last_snapshot(self) -> Optional[ContextSnapshot]:
         """Get the last snapshot."""
         return self._last_snapshot

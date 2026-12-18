@@ -1,6 +1,8 @@
 """Tests for context monitor module."""
 
 import tempfile
+
+import pytest
 import os
 from pathlib import Path
 
@@ -118,6 +120,26 @@ class TestContextMonitor:
 
             assert "2,000" in Path(path).read_text()
             assert not os.path.exists(path + ".tmp")
+
+    def test_first_windows_write_preserves_an_existing_destination(self, tmp_path, monkeypatch):
+        from praisonaiagents.context.monitor import ContextMonitor
+
+        path = tmp_path / "context.txt"
+        path.write_text("existing context", encoding="utf-8")
+        sibling = tmp_path / "context.txt.tmp"
+        sibling.write_text("other writer", encoding="utf-8")
+
+        def windows_rename(self, target):
+            raise FileExistsError(target)
+
+        monkeypatch.setattr(Path, "rename", windows_rename)
+        monitor = ContextMonitor(enabled=True, path=str(path))
+
+        with pytest.raises(FileExistsError):
+            monitor._atomic_write(path, "new snapshot")
+        assert path.read_text(encoding="utf-8") == "existing context"
+        assert sibling.read_text(encoding="utf-8") == "other writer"
+        assert sorted(tmp_path.iterdir()) == [path, sibling]
 
     def test_snapshot_json_format(self):
         """Test snapshot with JSON format."""
