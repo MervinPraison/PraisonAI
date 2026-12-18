@@ -156,7 +156,10 @@ class TestDeclaration:
 
 @pytest.mark.parametrize("async_execution", [False, True])
 @pytest.mark.parametrize("approved", [False, True])
-def test_only_human_approved_output_reaches_later_tasks(team, async_execution, approved):
+def test_only_human_approved_output_reaches_later_tasks(monkeypatch, tmp_path, async_execution, approved):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="reviewer", instructions="Read fixture", output="silent")
     backend = _Backend(approved)
     get_approval_registry().set_backend(backend)
     observed = []
@@ -169,7 +172,7 @@ def test_only_human_approved_output_reaches_later_tasks(team, async_execution, a
         name="followup", description="Follow up",
         handler=lambda ctx: observed.append(ctx.variables.get("reviewed")) or "done",
     )
-    team = AgentTeam(agents=team.agents, tasks=[draft, followup], output="silent")
+    team = AgentTeam(agents=[agent], tasks=[draft, followup], output="silent")
 
     if async_execution:
         asyncio.run(team.astart())

@@ -1750,14 +1750,6 @@ class AgentTeam(SpawnAnnounceProtocol):
         if getattr(decision, "approved", False):
             return task_output, False
         reason = getattr(decision, "reason", None) or "a reviewer rejected this output"
-        if task.retry_count >= _task_retry_limit(self, task):
-            task.status = "failed"
-            raise Exception(
-                f"Task {task_id} was rejected by a reviewer after "
-                f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
-            )
-        task.retry_count += 1
-        task.status = "in progress"
         # Reuse the slot the guardrail retry already fills, so the reviewer's
         # reason reaches the re-run's prompt through machinery that exists.
         # Must be the SAME shape the guardrail writes: Process._build_task_context
@@ -1768,6 +1760,14 @@ class AgentTeam(SpawnAnnounceProtocol):
             'validated_task': getattr(task, 'name', None) or getattr(task, 'description', None),
             'rejected_output': str(getattr(task_output, 'raw', task_output)),
         }
+        if task.retry_count >= _task_retry_limit(self, task):
+            task.status = "failed"
+            raise Exception(
+                f"Task {task_id} was rejected by a reviewer after "
+                f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
+            )
+        task.retry_count += 1
+        task.status = "in progress"
         return task_output, True
 
     def _apply_task_guardrail(self, task, task_id, task_output):
@@ -1814,6 +1814,11 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info("Task %s: Guardrail validation passed", task_id)
             return task_output, False
 
+        task.validation_feedback = {
+            "validation_response": error,
+            "validated_task": task.name or task.description,
+            "rejected_output": task_output.raw,
+        }
         if task.retry_count >= _task_retry_limit(self, task):
             task.status = "failed"
             failure = "due to guardrail processing error" if processing_error else "guardrail validation"
@@ -1823,11 +1828,6 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         task.retry_count += 1
         task.status = "in progress"
-        task.validation_feedback = {
-            "validation_response": error,
-            "validated_task": task.name or task.description,
-            "rejected_output": task_output.raw,
-        }
         logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)
         return task_output, True
 
@@ -2264,6 +2264,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         """Halt the team when a failed task has ``on_error='stop'`` (the default)."""
         if getattr(task, "status", None) != "failed":
             return
+        if _requires_task_output_review(task):
+            # Workflow routing and context read task.result independently of variables.
+            # A rejected candidate belongs in validation feedback, never in results.
+            task.result = None
         # In hierarchical mode, the Manager agent owns flow control and may
         # re-delegate after a worker task exhausts its retry budget.
         if self.process == "hierarchical":

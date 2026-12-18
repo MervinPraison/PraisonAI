@@ -383,3 +383,46 @@ def test_continue_allows_later_tasks_without_replaying_provider_error(monkeypatc
     assert len(calls) == 1
     assert first.status == "failed"
     assert second.status == "completed"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("approved", [False, True])
+def test_workflow_uses_only_accepted_decisions(monkeypatch, tmp_path, entry, approved):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    prompts = []
+    branches = []
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+
+    def collect_prompt(self, prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return "DONE"
+
+    monkeypatch.setattr(Agent, "chat", collect_prompt)
+    first = Task(
+        name="gate", description="Check the draft", handler=lambda ctx: "publish",
+        when="{{previous_output}} contains publish", then_task="approved", else_task="fallback",
+        is_start=True, on_error="continue", max_retries=0,
+        guardrail=lambda output: (approved, output if approved else "cannot publish"),
+        rerun=False,
+    )
+    fallback = Task(
+        name="fallback", description="Review next steps", agent=agent,
+        context=[first], on_error="continue", rerun=False,
+    )
+    publish = Task(
+        name="approved", description="Publish", rerun=False,
+        handler=lambda ctx: branches.append("published") or "done",
+    )
+    team = AgentTeam(agents=[agent], tasks=[first, fallback, publish], process="workflow", output="silent")
+
+    _run(team, entry)
+
+    if approved:
+        assert branches == ["published"]
+        assert not prompts
+    else:
+        assert fallback.status == "completed"
+        assert len(prompts) == 1
+        assert "publish" not in prompts[0]
+        assert first.validation_feedback["rejected_output"] == "publish"
