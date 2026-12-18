@@ -559,10 +559,10 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
 // Computer-use live voice, multimodal tool results, VLM planner, and image
-// processing ship in praisonaiagents>=1.9.7, praisonai>=4.9.6, and pillow>=10.0.0.
+// processing ship in praisonaiagents>=1.9.7, praisonai>=4.9.7, and pillow>=10.0.0.
 pub const ENGINE_PACKAGES: &[&str] = &[
     "praisonaiagents>=1.9.7",
-    "praisonai>=4.9.6",
+    "praisonai>=4.9.7",
     "pillow>=10.0.0",
 ];
 
@@ -870,7 +870,7 @@ mod tests {
             step.args
         );
         assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.7"));
-        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.6"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.7"));
         assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
     }
 }
