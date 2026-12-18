@@ -112,6 +112,11 @@ def test_plain_chat_matches_the_sdk(monkeypatch, transport):
     assert _bodies(s2)[0]["response_format"] is None  # nulls are sent, as the SDK does
     assert s2.requests[0][0] == s1.requests[0][0] == "/v1/chat/completions"
     assert s2.requests[0][1]["authorization"] == s1.requests[0][1]["authorization"] == "Bearer sk-local-fake"
+    if type(transport).__name__ == "FastTransport":  # the header set the built-in transport sends, pinned
+        assert set(s2.requests[0][1]) == {"host", "user-agent", "accept-encoding", "authorization",
+                                          "content-type", "accept", "content-length"}
+        assert s2.requests[0][1]["user-agent"] == "praisonaiagents"
+        assert s2.requests[0][1]["accept-encoding"] == "gzip, deflate"
     assert str(fast) == str(sdk) and repr(fast) == repr(sdk)
     assert fast.model_dump() == sdk.model_dump()
     assert fast.choices[0].message.content == sdk.choices[0].message.content == "hello"
@@ -227,6 +232,24 @@ def test_status_errors_and_retries_match_the_sdk(monkeypatch, transport, status,
         assert len(s2.requests) == (3 if "retry-after-ms" in headers else 1)
 
 
+@pytest.mark.parametrize("status,headers", [
+    (400, {}), (401, {}), (403, {}), (404, {}), (409, {"x-should-retry": "false"}), (422, {}),
+    (429, {"retry-after-ms": "5"}), (500, {"retry-after-ms": "5"}), (503, {"x-should-retry": "false"}),
+])
+def test_public_fallback_when_sdk_internals_move(monkeypatch, transport, status, headers):
+    """A later openai without the private helpers still gets the SDK's errors and retries."""
+    import openai
+    tools = _fast_client._SdkErrors()
+    tools._private = None
+    monkeypatch.setattr(_fast_client, "_SDK_TOOLS", tools)
+    body = {"error": {"message": f"stub {status}", "type": "server_error", "code": "c", "param": None}}
+    (sdk, s1), (fast, s2) = _both(monkeypatch, transport, [(status, headers, body)], _error_create(2))
+    assert type(sdk) is type(fast) and fast.status_code == sdk.status_code and fast.body == sdk.body
+    if int(openai.__version__.split(".")[0]) >= 3:  # 1.x put the whole body in the message
+        assert str(fast) == str(sdk)
+    assert len(s1.requests) == len(s2.requests)
+
+
 def test_retry_then_success_matches_the_sdk(monkeypatch, transport):
     script = [(500, {"retry-after-ms": "5"}, {"error": {"message": "x"}}), (200, {}, completion())]
     (sdk, s1), (fast, s2) = _both(monkeypatch, transport, script, _error_create(2))
@@ -235,7 +258,7 @@ def test_retry_then_success_matches_the_sdk(monkeypatch, transport):
 
 def test_backoff_wait_comes_from_the_sdk(monkeypatch, transport):
     waits = []
-    monkeypatch.setattr(_fast_client.time, "sleep", waits.append)
+    monkeypatch.setattr(_fast_client, "_sleep", waits.append)
     script = [(500, {}, {"error": {"message": "x"}})]
     _set_mode(monkeypatch, True)
     server = ScriptedServer(script)
@@ -488,8 +511,10 @@ def test_private_sdk_symbols_used_still_exist():
     from openai import _base_client
     from openai._models import FinalRequestOptions, construct_type
 
-    _, hx, options = _fast_client._sdk_tools()
-    assert hx is (getattr(_base_client, "httpx2", None) or _base_client.httpx) and options is FinalRequestOptions
+    tools = _fast_client._sdk_tools()
+    assert tools._private is not None, "the SDK's private helpers moved; the public fallback is in use"
+    assert tools.hx is (getattr(_base_client, "httpx2", None) or _base_client.httpx)
+    hx, options = tools.hx, FinalRequestOptions
     for name, params in [("_should_retry", ["self", "response"]),
                          ("_calculate_retry_timeout", ["self", "remaining_retries", "options", "response_headers"]),
                          ("_make_status_error_from_response", ["self", "response"])]:

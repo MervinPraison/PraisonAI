@@ -9,6 +9,13 @@ The flag and the registered transport are re-read on every call.
 Eligibility is decided before any byte is sent, and a request the transport
 started is never re-sent through the SDK. Errors, retry rules and printed
 responses come from the installed openai SDK, imported only when needed.
+
+Differences a caller can see when the flag is on:
+
+* Responses are ``FastView`` objects. Attribute access, ``str``/``repr``,
+  ``model_dump``, ``==``, copy and pickle match the SDK's ``ChatCompletion``,
+  but ``isinstance(resp, ChatCompletion)`` is False.
+* Requests carry ``User-Agent: praisonaiagents`` and no ``X-Stainless-*`` headers.
 """
 
 import asyncio
@@ -52,10 +59,16 @@ def register_llm_transport(transport):
     _transport = transport
 
 
+def native_flag_on(value=None):
+    """Whether ``PRAISONAI_NATIVE`` (or ``value``) turns the fast path on: 1, true, yes or on."""
+    raw = os.environ.get("PRAISONAI_NATIVE", "") if value is None else value
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def get_llm_transport():
     """The registered transport when ``PRAISONAI_NATIVE`` is on, else ``None``."""
     global _transport
-    if os.environ.get("PRAISONAI_NATIVE", "").strip().lower() not in ("1", "true", "yes", "on"):
+    if not native_flag_on():
         return None
     if _transport is _DEFAULT:
         _transport = _load_default_transport()
@@ -150,19 +163,86 @@ def _wire(value):
     raise _Ineligible(type(value).__name__)
 
 
+class _SdkErrors:
+    """The installed SDK's retry rules and errors, via its private helpers when present.
+
+    If a later openai release drops one of them, the same behaviour comes from
+    the SDK's public error classes and documented retry rules instead (one warning).
+    """
+
+    def __init__(self):
+        import openai
+        from openai import _base_client
+        self.openai = openai
+        self.hx = getattr(_base_client, "httpx2", None) or getattr(_base_client, "httpx", None)
+        try:
+            from openai._models import FinalRequestOptions
+            helper = openai.OpenAI(api_key="unused", base_url="http://localhost/v1")
+            self._private = (helper._should_retry, helper._calculate_retry_timeout,
+                             helper._make_status_error_from_response, FinalRequestOptions.construct)
+        except (ImportError, AttributeError, TypeError) as e:
+            logger.warning("PRAISONAI_NATIVE: openai %s changed internals the fast path reads (%s); "
+                           "using its public error classes and standard retry rules.",
+                           getattr(openai, "__version__", "?"), e)
+            self._private = None
+        if self.hx is None:
+            import importlib
+            import importlib.util
+            self.hx = importlib.import_module("httpx2" if importlib.util.find_spec("httpx2") else "httpx")
+
+    def should_retry(self, response):
+        if self._private:
+            return self._private[0](response)
+        flag = response.headers.get("x-should-retry")
+        if flag in ("true", "false"):
+            return flag == "true"
+        return response.status_code in (408, 409, 429) or response.status_code >= 500
+
+    def delay(self, remaining, max_retries, headers):
+        if self._private:
+            opts = self._private[3](method="post", url="/chat/completions", max_retries=max_retries)
+            return self._private[1](remaining, opts, headers)
+        import random
+        for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+            try:
+                wait = float((headers or {}).get(name)) * scale
+            except (TypeError, ValueError):
+                continue
+            if 0 < wait <= 60:
+                return wait
+        return min(0.5 * 2.0 ** (max_retries - remaining), 8.0) * (1 - 0.25 * random.random())
+
+    def status_error(self, response):
+        if self._private:
+            return self._private[2](response)
+        body = response.text.strip()
+        try:
+            body = json.loads(body)
+        except ValueError:
+            pass
+        err = body.get("error", body) if isinstance(body, dict) else body
+        message = err.get("message") if isinstance(err, dict) else None
+        message = f"Error code: {response.status_code}" + (f" - {message}" if isinstance(message, str) and message else "")
+        name = _PUBLIC_ERRORS.get(response.status_code) \
+            or ("InternalServerError" if response.status_code >= 500 else "APIStatusError")
+        return getattr(self.openai, name)(message, response=response, body=err)
+
+
+_PUBLIC_ERRORS = {400: "BadRequestError", 401: "AuthenticationError", 403: "PermissionDeniedError",
+                  404: "NotFoundError", 409: "ConflictError", 422: "UnprocessableEntityError",
+                  429: "RateLimitError"}
+
+
 def _sdk_tools():
-    """``(helper client, httpx module, FinalRequestOptions)`` from the installed SDK (error path only)."""
-    import openai
-    from openai import _base_client
-    from openai._models import FinalRequestOptions
+    """The :class:`_SdkErrors` for the installed SDK (error path only)."""
     global _SDK_TOOLS
     if _SDK_TOOLS is None:
-        hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
-        _SDK_TOOLS = (openai.OpenAI(api_key="unused", base_url="http://localhost/v1"), hx, FinalRequestOptions)
+        _SDK_TOOLS = _SdkErrors()
     return _SDK_TOOLS
 
 
 _SDK_TOOLS = None
+_sleep = time.sleep  # tests replace this, not time.sleep for the whole process
 
 
 class _Completions:
@@ -185,10 +265,18 @@ class _Chat:
         return getattr(self._owner._sdk().chat, name)
 
 
+# Options the SDK stores unchanged; base_url and timeout come back normalised, so they read from it.
+_LOCAL_TYPES = {"api_key": str, "max_retries": int}
+
+
 def _option(name):
     """A client option: read from the SDK client (exact types); assignment reaches both routes."""
     def get(self):
-        return getattr(self._sdk(), name)
+        with self._sdk_lock:
+            client, value = self._sdk_client, self._options[name]
+        if client is None and name in _LOCAL_TYPES and type(value) is _LOCAL_TYPES[name]:
+            return value  # same value and type the SDK client would give; no need to build it
+        return getattr(self._sdk() if client is None else client, name)
 
     def set(self, value):
         with self._sdk_lock:
@@ -228,6 +316,7 @@ class _FastClientBase:
     def _sdk(self):
         with self._sdk_lock:
             if self._sdk_client is None:
+                logger.debug("Fast LLM path: building the openai SDK client")
                 client = self._sdk_factory()
                 for name, value in self._assigned.items():
                     setattr(client, name, value)
@@ -278,14 +367,13 @@ class _FastClientBase:
         """The result, or a ``_Retry`` with the SDK's wait; raises the SDK's error."""
         remaining = max_retries - attempt
         if not isinstance(outcome, tuple):
-            helper, hx, options = _sdk_tools()
-            import openai
+            tools = _sdk_tools()
+            hx, openai = tools.hx, tools.openai
             request = hx.Request("POST", url)
             if not isinstance(outcome, LLMTransportError):  # a transport bug: report it, never re-send
                 raise openai.APIConnectionError(request=request) from outcome
-            opts = options.construct(method="post", url="/chat/completions", max_retries=max_retries)
             if remaining > 0:
-                return _Retry(helper._calculate_retry_timeout(remaining, opts, None))
+                return _Retry(tools.delay(remaining, max_retries, None))
             cause = getattr(hx, _HTTPX_ERRORS.get(outcome.kind, "ConnectError"))(str(outcome))
             cause.__cause__ = outcome.__cause__ or outcome
             err_cls = openai.APITimeoutError if outcome.kind.endswith("_timeout") else openai.APIConnectionError
@@ -293,13 +381,13 @@ class _FastClientBase:
         status, headers, body = outcome
         if 200 <= status < 300:
             return _parse(headers, body)
-        helper, hx, options = _sdk_tools()
+        tools = _sdk_tools()
+        hx = tools.hx
         response = hx.Response(status, headers=list(headers.items()) if isinstance(headers, dict) else list(headers),
                                content=body, request=hx.Request("POST", url))
-        if remaining > 0 and helper._should_retry(response):
-            opts = options.construct(method="post", url="/chat/completions", max_retries=max_retries)
-            return _Retry(helper._calculate_retry_timeout(remaining, opts, response.headers))
-        raise helper._make_status_error_from_response(response) from None
+        if remaining > 0 and tools.should_retry(response):
+            return _Retry(tools.delay(remaining, max_retries, response.headers))
+        raise tools.status_error(response) from None
 
 
 class FastOpenAIClient(_FastClientBase):
@@ -335,7 +423,7 @@ class FastOpenAIClient(_FastClientBase):
             result = self._step(attempt, url, max_retries, outcome)
             if not isinstance(result, _Retry):
                 return result
-            time.sleep(result.delay)
+            _sleep(result.delay)
 
 
 class AsyncFastOpenAIClient(_FastClientBase):

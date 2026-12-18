@@ -29,6 +29,9 @@ _KEEPALIVE_EXPIRY = 5.0  # httpx default, seconds
 _MAX_IDLE = 100  # openai's max_keepalive_connections
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _USER_AGENT = "praisonaiagents"
+# Sent on every request. Unlike the SDK there are no X-Stainless-* headers and the
+# User-Agent names praisonaiagents, not OpenAI/Python. Compressed bodies are decoded below.
+_BASE_HEADERS = {"User-Agent": _USER_AGENT, "Accept-Encoding": "gzip, deflate"}
 
 
 def _header(headers, name):
@@ -301,7 +304,7 @@ class FastTransport:
                 conn.close()
                 raise LLMTransportError("connect", str(e)) from e
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        send_headers = {"User-Agent": _USER_AGENT, **headers}
+        send_headers = {**_BASE_HEADERS, **headers}
         if proxy is not None and scheme == "http":  # forward proxy: absolute-form target
             target = url.split("#")[0]
             if proxy[2]:
@@ -376,8 +379,7 @@ class FastTransport:
                 _discard(self._sessions.pop(other)[0])
         connector = aiohttp.TCPConnector(limit=1000, limit_per_host=0, keepalive_timeout=_KEEPALIVE_EXPIRY)
         session = aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
-                                        skip_auto_headers=("Accept-Encoding",),
-                                        headers={"User-Agent": _USER_AGENT})
+                                        headers=_BASE_HEADERS)
         closer = _close_on_shutdown(session)
         await closer.__anext__()  # registers with the loop's async-generator shutdown
         with self._lock:

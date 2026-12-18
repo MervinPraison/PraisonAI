@@ -81,8 +81,11 @@ class _Tree:
 
 def build_sdk_object(data):
     """The object the openai SDK builds from a chat completion's JSON."""
-    from openai._models import construct_type
     from openai.types.chat import ChatCompletion
+    try:
+        from openai._models import construct_type
+    except ImportError:  # a later SDK moved it: build the same model through pydantic's public API
+        return ChatCompletion.model_validate(data)
     return construct_type(type_=ChatCompletion, value=data)
 
 

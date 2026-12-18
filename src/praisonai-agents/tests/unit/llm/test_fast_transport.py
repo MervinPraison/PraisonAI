@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import logging
 import socket
+import sys
 import threading
 import time
 
@@ -188,7 +189,7 @@ def test_connection_refused_is_a_connect_error():
         assert isinstance(err.__cause__, (OSError, Exception))
 
 
-@pytest.mark.skipif(not hasattr(socket, "SO_REUSEPORT"), reason="needs Linux listen-backlog behaviour")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux listen-backlog behaviour")
 def test_connect_timeout_is_its_own_kind():
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
@@ -248,12 +249,12 @@ def test_disconnect_before_a_full_answer_is_a_protocol_error(server, answer):
         assert isinstance(err, LLMTransportError) and err.kind == "protocol", err
 
 
-def test_unrequested_gzip_body_is_decoded(server):
+def test_gzip_body_is_decoded(server):
     payload = gzip.compress(b'{"a":1}')
     srv = server(lambda r: ok(payload, extra=b"content-encoding: gzip\r\n"))
     for status, headers, body in both(FastTransport(), srv.url):
         assert body == b'{"a":1}' and "content-encoding" not in [k.lower() for k, _ in headers]
-    assert all("gzip" not in r["headers"].get("accept-encoding", "") for r in srv.requests)
+    assert [r["headers"].get("accept-encoding") for r in srv.requests] == ["gzip, deflate"] * 2  # as httpx asks
 
 
 # -- redirects (as httpx follows them for the openai SDK) ---------------------------

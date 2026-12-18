@@ -151,9 +151,17 @@ def _get_openai_classes():
 _SDK_CLASS_GETTERS = (_get_openai, _get_openai_classes)
 
 
+def _native_flag():
+    """True when PRAISONAI_NATIVE turns the fast path on (unset: no import)."""
+    if not os.environ.get("PRAISONAI_NATIVE"):
+        return False
+    from ._fast_client import native_flag_on
+    return native_flag_on()
+
+
 def _fast_or_sdk(owner, build, is_async):
     """The opt-in fast client (PRAISONAI_NATIVE=1 with a transport), else ``build()``."""
-    if not os.environ.get("PRAISONAI_NATIVE"):
+    if not _native_flag():
         return build()
     from . import _fast_client
     transport = _fast_client.get_llm_transport()
@@ -3325,7 +3333,7 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
             except (TypeError, ValueError):
                 normalized_max_retries = None
     current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout(),
-                      os.environ.get("PRAISONAI_NATIVE"))
+                      _native_flag())
     
     # Thread-safe client creation
     with _global_client_lock:
