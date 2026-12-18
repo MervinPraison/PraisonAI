@@ -308,7 +308,9 @@ class IgnoreMatcher:
                         else:
                             if inner.startswith("^"):
                                 inner = "\\" + inner
-                            parts.append(f"[{inner}]")
+                            # Positive classes stay in one component
+                            # too: a range like [.-0] spans /.
+                            parts.append(f"(?:(?![/])[{inner}])")
                         i = end + 1
                 else:
                     parts.append(re.escape(pattern[i]))

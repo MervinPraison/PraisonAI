@@ -489,7 +489,9 @@ export class IgnoreMatcher {
               parts.push(`[^/${inner}]`);
             } else {
               if (inner.startsWith('^')) inner = '\\' + inner;
-              parts.push(`[${inner}]`);
+              // Positive classes stay in one component too:
+              // a range like [.-0] spans /.
+              parts.push(`(?:(?![/])[${inner}])`);
             }
             i = end + 1;
           }

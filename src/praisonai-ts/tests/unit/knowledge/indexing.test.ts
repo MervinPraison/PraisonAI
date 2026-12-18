@@ -257,6 +257,14 @@ describe('IgnoreMatcher', () => {
     const nm = new IgnoreMatcher(['**/node_modules']);
     expect(nm.shouldIgnore('a/node_modules/pkg/index.js')).toBe(true);
     expect(nm.shouldIgnore('a/node_modules2/pkg/index.js')).toBe(false);
+    // a class never matches the separator, positive range included
+    const rng = new IgnoreMatcher(['**/a[.-0]b.txt']);
+    expect(rng.shouldIgnore('a/b.txt')).toBe(false);
+    expect(rng.shouldIgnore('a.b.txt')).toBe(true);
+    expect(rng.shouldIgnore('a0b.txt')).toBe(true);
+    const neg = new IgnoreMatcher(['**/a[!x]b.txt']);
+    expect(neg.shouldIgnore('a/b.txt')).toBe(false);
+    expect(neg.shouldIgnore('aab.txt')).toBe(true);
   });
 
   it('normalises Windows separators and matches path segments', () => {

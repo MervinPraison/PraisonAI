@@ -213,6 +213,12 @@ class TestIgnoreMatcher:
         assert cls.should_ignore("a/b.txt") is False
         assert cls.should_ignore("aab.txt") is True
 
+        # Neither does a positive class, even via a range over /.
+        rng = IgnoreMatcher(patterns=["**/a[.-0]b.txt"])
+        assert rng.should_ignore("a/b.txt") is False
+        assert rng.should_ignore("a.b.txt") is True
+        assert rng.should_ignore("a0b.txt") is True
+
         # A leading - in a negated class is literal, not a range
         # from the injected separator.
         dash = IgnoreMatcher(patterns=["**/[!-a].txt"])
