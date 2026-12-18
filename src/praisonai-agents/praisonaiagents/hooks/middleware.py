@@ -106,6 +106,21 @@ AfterToolFn = Callable[[ToolResponse], ToolResponse]
 WrapToolCallFn = Callable[[ToolRequest, Callable[[ToolRequest], ToolResponse]], ToolResponse]
 
 
+def _resolve(value: Any) -> Any:
+    """Return ``value``, or its result when it is awaitable.
+
+    The sync chain and the before/after hooks call each hook as a plain
+    function, so an ``async def`` hook hands back a coroutine. Run it to
+    completion so the hook takes effect instead of the coroutine object
+    replacing the request, the response or the tool result.
+    """
+    if inspect.isawaitable(value):
+        from ..utils.async_bridge import run_coroutine_from_any_context
+
+        return run_coroutine_from_any_context(value)
+    return value
+
+
 class MiddlewareChain:
     """Synchronous middleware chain executor.
     
@@ -140,7 +155,7 @@ class MiddlewareChain:
             next_handler = build_chain(index + 1)
             
             def handler(req: Any) -> Any:
-                return middleware(req, next_handler)
+                return _resolve(middleware(req, next_handler))
             
             return handler
         
@@ -445,25 +460,25 @@ class MiddlewareManager:
     def run_before_model(self, request: ModelRequest) -> ModelRequest:
         """Run all before_model hooks."""
         for hook in self._categorized['before_model']:
-            request = hook(request)
+            request = _resolve(hook(request))
         return request
     
     def run_after_model(self, response: ModelResponse) -> ModelResponse:
         """Run all after_model hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_model']):
-            response = hook(response)
+            response = _resolve(hook(response))
         return response
     
     def run_before_tool(self, request: ToolRequest) -> ToolRequest:
         """Run all before_tool hooks."""
         for hook in self._categorized['before_tool']:
-            request = hook(request)
+            request = _resolve(hook(request))
         return request
     
     def run_after_tool(self, response: ToolResponse) -> ToolResponse:
         """Run all after_tool hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_tool']):
-            response = hook(response)
+            response = _resolve(hook(response))
         return response
     
     def execute_model_call(
