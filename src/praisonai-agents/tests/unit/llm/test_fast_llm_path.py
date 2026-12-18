@@ -486,11 +486,26 @@ def test_plain_model_dump_follows_edits_like_the_sdk(monkeypatch, transport):
         message.content = "now"
         message.tool_calls[0].function.arguments = "{}"
         message.tool_calls.append(message.tool_calls[0])
+        message.reasoning_content = "added"  # an extra the reply didn't carry
     assert fast.choices[0].message.model_dump() == sdk.choices[0].message.model_dump()
+    assert fast.choices[0].message.model_dump()["reasoning_content"] == "added"
     sdk_call = sdk.choices[0].message.tool_calls[0]
     fast.choices[0].message.tool_calls[1] = sdk_call  # an SDK object put into a view: the SDK dumps it
     sdk.choices[0].message.tool_calls[1] = sdk_call
     assert fast.choices[0].message.model_dump() == sdk.choices[0].message.model_dump()
+
+
+def test_custom_tool_calls_stay_sdk_objects(monkeypatch, transport):
+    """openai 2+ has non-function tool calls; their replies are never views, so never dumped natively."""
+    custom = {"id": "call_2", "type": "custom", "custom": {"name": "grep", "input": "x"}}
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion(None, [custom]))])
+    try:
+        fast = _plain_create(server.url)
+    finally:
+        server.close()
+    assert type(fast).__name__ != "FastView"
+    assert fast.model_dump()["choices"][0]["message"]["tool_calls"][0]["type"] == "custom"
 
 
 # -- the point of the fast path -----------------------------------------------
