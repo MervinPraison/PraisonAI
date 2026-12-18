@@ -1975,14 +1975,22 @@ class AgentTeam(SpawnAnnounceProtocol):
             if task.status in ["not started", "in progress"]:
                 task_output = await self._aattempt_execute_task(task_id, task)
                 if task_output and self.completion_checker(task, task_output.raw):
-                    # Apply guardrail validation using shared helper (offloaded to
-                    # a thread so a blocking LLM guardrail does not stall the loop)
-                    task_output, should_retry = await self._aapply_task_guardrail(task, task_id, task_output)
-                    if not should_retry:
-                        # A person reviews only what already passed the automatic
-                        # checks, mirroring run_task. Without this an async task
-                        # with human_input=True would release unreviewed output.
-                        task_output, should_retry = await self._aapply_human_review(task, task_id, task_output)
+                    try:
+                        # Apply guardrail validation using shared helper (offloaded to
+                        # a thread so a blocking LLM guardrail does not stall the loop)
+                        task_output, should_retry = await self._aapply_task_guardrail(task, task_id, task_output)
+                        if not should_retry:
+                            # A person reviews only what already passed the automatic
+                            # checks, mirroring run_task. Without this an async task
+                            # with human_input=True would release unreviewed output.
+                            task_output, should_retry = await self._aapply_human_review(task, task_id, task_output)
+                    except Exception as exc:
+                        # An explicitly graceful task can end after validation
+                        # exhaustion. The default exception contract is unchanged.
+                        if task.status != "failed" or not self._should_continue_on_dep_failure(task_id):
+                            raise
+                        task._last_error = exc
+                        break
                     if should_retry:
                         retries += 1
                         continue
@@ -2745,14 +2753,22 @@ class AgentTeam(SpawnAnnounceProtocol):
             if task.status in ["not started", "in progress"]:
                 task_output = self._attempt_execute_task(task_id, task)
                 if task_output and self.completion_checker(task, task_output.raw):
-                    # Apply guardrail validation using shared helper
-                    task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
-                    if not should_retry:
-                        # A person reviews only what already passed the automatic
-                        # checks: waking someone to reject output a guardrail
-                        # would have caught wastes the one resource this feature
-                        # spends.
-                        task_output, should_retry = self._apply_human_review(task, task_id, task_output)
+                    try:
+                        # Apply guardrail validation using shared helper
+                        task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
+                        if not should_retry:
+                            # A person reviews only what already passed the automatic
+                            # checks: waking someone to reject output a guardrail
+                            # would have caught wastes the one resource this feature
+                            # spends.
+                            task_output, should_retry = self._apply_human_review(task, task_id, task_output)
+                    except Exception as exc:
+                        # An explicitly graceful task can end after validation
+                        # exhaustion. The default exception contract is unchanged.
+                        if task.status != "failed" or not self._should_continue_on_dep_failure(task_id):
+                            raise
+                        task._last_error = exc
+                        break
                     if should_retry:
                         retries += 1
                         continue
@@ -4608,6 +4624,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._team_stopped = False
         self._graceful_after_stop = set()
         original_tasks = self.tasks.copy()
+        from ..errors import BudgetExceededError
+
         self._build_plan_tasks(plan, original_tasks)
         
         # Step 5: Execute tasks using the proper Task execution system
@@ -4643,6 +4661,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             except _TaskStopped:
                 self._team_stopped = True
                 break
+            except (InterruptedError, BudgetExceededError, asyncio.CancelledError):
+                self._restore_plan_tasks(original_tasks)
+                raise
             except Exception as e:
                 console.print(f"[red]   ❌ Error: {e}[/red]")
                 logger.error(f"Error executing plan task {task_id}: {e}")
@@ -4655,6 +4676,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Keep plan-step tasks/results under _plan_tasks for introspection,
         # then restore the user's original task set as the canonical self.tasks.
+        self._restore_plan_tasks(original_tasks)
+
+    def _restore_plan_tasks(self, original_tasks):
         self._plan_tasks = self.tasks
         self.tasks = original_tasks
         with self._task_id_lock:
@@ -4775,6 +4799,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._team_stopped = False
         self._graceful_after_stop = set()
         original_tasks = self.tasks.copy()
+        from ..errors import BudgetExceededError
+
         self._build_plan_tasks(plan, original_tasks)
 
         for i, (task_id, task) in enumerate(list(self.tasks.items())):
@@ -4787,15 +4813,13 @@ class AgentTeam(SpawnAnnounceProtocol):
             except _TaskStopped:
                 self._team_stopped = True
                 break
+            except (InterruptedError, BudgetExceededError, asyncio.CancelledError):
+                self._restore_plan_tasks(original_tasks)
+                raise
             except Exception as e:
                 logger.error(f"Error executing plan task {task_id}: {e}")
 
-        self._plan_tasks = self.tasks
-        self.tasks = original_tasks
-        with self._task_id_lock:
-            self.task_id_counter = (
-                max(original_tasks.keys()) + 1 if original_tasks else 0
-            )
+        self._restore_plan_tasks(original_tasks)
 
     # Resource Lifecycle Management
     def close(self) -> None:

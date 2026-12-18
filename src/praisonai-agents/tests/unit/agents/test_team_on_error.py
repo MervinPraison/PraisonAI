@@ -249,3 +249,20 @@ def test_graceful_dependent_does_not_release_unrelated_tasks(monkeypatch, tmp_pa
     assert isinstance(output, dict)
     assert seen == ["graceful"]
     assert first.status == "failed"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_explicit_continue_after_exhausted_guardrail(monkeypatch, tmp_path, entry):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    first = Task(
+        name="first", description="First", handler=lambda ctx: "Rejected",
+        guardrail=lambda output: (False, "needs correction"),
+        on_error="continue", max_retries=0, retry_delay=0,
+    )
+    second = Task(name="second", description="Next", handler=lambda ctx: "DONE")
+    team = AgentTeam(agents=[agent], tasks=[first, second], output="silent")
+    _run(team, entry)
+    assert first.status == "failed"
+    assert second.status == "completed"
