@@ -2580,7 +2580,9 @@ class _ComputerSessionManager:
             _apply_retention_env(recording_retention)
             prune_expired_runs(recording_retention, runs_dir=target_runs)
 
-            sid = f"sess-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+            # Separate the timestamp from the suffix so the journal scrubber
+            # cannot read both numeric parts as one card number.
+            sid = f"sess-{int(time.time())}.{uuid.uuid4().hex[:8]}"
             self.state = "running"
             self.session_id = sid
             self.mode = mode
