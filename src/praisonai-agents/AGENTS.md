@@ -69,7 +69,7 @@ Each feature runs 3 ways: **CLI, YAML, Python**.
 │   │   └── src/
 │   ├── praisonai-rust/            # Rust SDK — see its own AGENTS.md
 │   ├── praisonai-desktop/         # Desktop app
-│   └── praisonai-mobile/          # Mobile app (React Native + praisonai-ts)
+│   └── praisonai-mobile/          # Mobile app (Tauri v2 + TypeScript + praisonai-ts)
 │
 ├── examples/                      # Main examples directory
 │   ├── python/                # Python examples (primary)

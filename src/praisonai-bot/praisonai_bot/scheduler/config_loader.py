@@ -89,8 +89,8 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
     delivery = _target("deliver")
     failure_delivery = _target("failure_deliver")
     # Leave the default constructor compatible with older core releases.
-    idle_options = {}
-    if any(key in spec for key in ("idle_only", "idle_threshold_seconds", "session_target")):
+    job_options = {}
+    if any(key in spec for key in ("idle_only", "idle_threshold_seconds", "session_target", "session_id")):
         from ..bots._config_schema import ScheduleConfigSchema
 
         # Validate after the existing loader's interval and channel-ID coercions.
@@ -107,10 +107,14 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
         if validated.idle_only:
             if not hasattr(ScheduleJob, "idle_only"):
                 raise ValueError("idle_only requires a newer praisonaiagents package")
-            idle_options = {
+            job_options = {
                 "idle_only": True,
                 "idle_threshold_seconds": validated.idle_threshold_seconds,
             }
+        if validated.session_id:
+            if not hasattr(ScheduleJob, "session_id"):
+                raise ValueError("session_id requires a newer praisonaiagents package")
+            job_options["session_id"] = validated.session_id
 
     return ScheduleJob(
         id=_stable_job_id(job_key),
@@ -123,7 +127,7 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
         failure_delivery=failure_delivery,
         pre_run=spec.get("pre_run"),
         enabled=spec.get("enabled", True),
-        **idle_options,
+        **job_options,
     )
 
 

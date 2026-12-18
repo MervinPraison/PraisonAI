@@ -2,3 +2,4 @@ src-tauri/target/
 frontend/node_modules/
 **/knowledge.db
 engine/media-output/
+engine/desktop_version.txt

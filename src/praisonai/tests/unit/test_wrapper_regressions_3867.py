@@ -46,7 +46,7 @@ def _db_with_async_stores():
     db._initialized = True
     db._conversation_store = _AsyncConversationStore()
     db._state_store = _AsyncStateStore()
-    db._init_stores = lambda: None
+    db._init_stores = lambda *_kinds: None
     return db
 
 
@@ -146,7 +146,7 @@ def test_aexport_and_aimport_session_roundtrip_on_async_store():
 
 
 def _noop_ainit(db):
-    async def _ainit():
+    async def _ainit(*_kinds):
         return None
 
     return _ainit

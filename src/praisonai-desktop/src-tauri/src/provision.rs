@@ -12,6 +12,9 @@
 //! `main.rs` where the real filesystem is.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::platform::Platform;
 
@@ -117,6 +120,25 @@ fn uv_installer_env(install_dir: &Path) -> Vec<(String, String)> {
         // Otherwise the installer edits the user's shell profiles, which is
         // not something an app should do to get its own dependency.
         ("UV_NO_MODIFY_PATH".into(), "1".into()),
+        // Honour OS trust stores behind corporate TLS proxies.
+        ("UV_NATIVE_TLS".into(), "true".into()),
+    ]
+}
+
+/// Persistent uv download cache inside the user's data directory so an
+/// interrupted setup resumes from cached wheels rather than redownloading.
+pub fn uv_cache_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("uv-cache")
+}
+
+/// Environment variables passed to EVERY `uv` invocation.
+///
+/// - `UV_NATIVE_TLS=true`: trusts the OS certificate store (corporate proxies).
+/// - `UV_CACHE_DIR=<data_dir>/uv-cache`: keeps partial downloads resumable.
+pub fn uv_env(data_dir: &Path) -> Vec<(String, String)> {
+    vec![
+        ("UV_NATIVE_TLS".into(), "true".into()),
+        ("UV_CACHE_DIR".into(), uv_cache_dir(data_dir).display().to_string()),
     ]
 }
 
@@ -149,6 +171,18 @@ pub fn venv_python(data_dir: &Path, platform: Platform) -> PathBuf {
 
 /// The whole plan, in order. `uv` is the resolved binary path.
 pub fn plan(uv: &Path, data_dir: &Path, packages: &[&str], platform: Platform) -> Vec<Step> {
+    plan_with_clear(uv, data_dir, packages, platform, false)
+}
+
+/// The whole plan, optionally passing `--clear` to `uv venv` when the
+/// `.praisonai-packages` stamp is missing or corrupt.
+pub fn plan_with_clear(
+    uv: &Path,
+    data_dir: &Path,
+    packages: &[&str],
+    platform: Platform,
+    clear_venv: bool,
+) -> Vec<Step> {
     let venv = venv_dir(data_dir);
     let s = |id, label, args: Vec<String>| Step {
         id,
@@ -156,34 +190,308 @@ pub fn plan(uv: &Path, data_dir: &Path, packages: &[&str], platform: Platform) -
         program: uv.display().to_string(),
         args,
     };
+    let mut venv_args = vec!["venv".into()];
+    if clear_venv {
+        venv_args.push("--clear".into());
+    }
+    venv_args.extend([
+        "--python".into(),
+        PYTHON_VERSION.into(),
+        venv.display().to_string(),
+    ]);
     let mut steps = vec![
         s(
             "python",
             "Installing Python",
             vec!["python".into(), "install".into(), PYTHON_VERSION.into()],
         ),
-        s(
-            "venv",
-            "Creating the environment",
-            vec![
-                "venv".into(),
-                "--python".into(),
-                PYTHON_VERSION.into(),
-                venv.display().to_string(),
-            ],
-        ),
+        s("venv", "Creating the environment", venv_args),
     ];
     // One install invocation, not one per package: uv resolves the whole set
     // together, and N invocations can resolve to a conflicting closure.
+    // Pass `--upgrade` so re-provisioning and repairs pull newer patch releases
+    // rather than staying pinned to an older version that still matches the floor.
     let mut install: Vec<String> = vec![
         "pip".into(),
         "install".into(),
+        "--upgrade".into(),
         "--python".into(),
         venv_python(data_dir, platform).display().to_string(),
     ];
     install.extend(packages.iter().map(|p| p.to_string()));
     steps.push(s("deps", "Installing PraisonAI", install));
     steps
+}
+
+/// Whether `uv venv` should receive `--clear` because `.praisonai-packages` is
+/// missing, empty, or corrupt/mismatched.
+pub fn should_clear_venv(existing_stamp: Option<&str>, packages: &[&str]) -> bool {
+    needs_reprovision(existing_stamp, packages)
+}
+
+/// Persisted checkpoint written to `<data_dir>/.provision-checkpoint.json` so
+/// relaunching after an interrupted setup skips completed steps cleanly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionCheckpoint {
+    #[serde(default)]
+    pub uv_done: bool,
+    #[serde(default)]
+    pub python_done: bool,
+    #[serde(default)]
+    pub venv_done: bool,
+}
+
+pub fn checkpoint_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(".provision-checkpoint.json")
+}
+
+pub fn load_checkpoint(data_dir: &Path) -> ProvisionCheckpoint {
+    std::fs::read_to_string(checkpoint_path(data_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_checkpoint(data_dir: &Path, cp: &ProvisionCheckpoint) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let json = serde_json::to_string_pretty(cp)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(checkpoint_path(data_dir), json)
+}
+
+/// Minimum free disk space (MB) recommended for Python + PraisonAI + uv cache.
+pub const MIN_FREE_DISK_MB: u64 = 512;
+
+/// Fast `<400 ms` first-run preflight snapshot returned by `provision_preflight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightResult {
+    pub disk_ok: bool,
+    pub free_mb: u64,
+    pub network_status: String,
+    pub has_uv: bool,
+    pub has_python: bool,
+}
+
+/// Classify a network/TLS error string into `"tls_error"` vs `"offline"`.
+pub fn classify_network_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("cert")
+        || lower.contains("x509")
+        || lower.contains("handshake")
+    {
+        "tls_error"
+    } else {
+        "offline"
+    }
+}
+
+/// Fast, bounded network reachability probe (`< 400 ms` guaranteed even when
+/// DNS stalls). Returns `"ok"`, `"offline"`, or `"tls_error"`.
+pub fn probe_network_status(timeout: Duration) -> &'static str {
+    // Detect broken custom CA bundle env vars immediately (common behind
+    // misconfigured corporate proxies).
+    for var in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"] {
+        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            if !Path::new(&val).is_file() {
+                return "tls_error";
+            }
+        }
+    }
+
+    let target = proxy_host_port().unwrap_or_else(|| "pypi.org:443".to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let connect_budget = timeout.min(Duration::from_millis(300));
+    std::thread::spawn(move || {
+        use std::net::{TcpStream, ToSocketAddrs};
+        let ok = target
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut addrs| addrs.next())
+            .map(|addr| TcpStream::connect_timeout(&addr, connect_budget).is_ok())
+            .unwrap_or(false);
+        let _ = tx.send(ok);
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(true) => "ok",
+        _ => "offline",
+    }
+}
+
+fn proxy_host_port() -> Option<String> {
+    let raw = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if host_port.contains(':') {
+        Some(host_port.to_string())
+    } else {
+        Some(format!("{host_port}:443"))
+    }
+}
+
+/// Available free disk space in MiB on the filesystem hosting `path` (or its
+/// nearest existing ancestor).
+pub fn free_disk_mb(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    if !probe.exists() {
+        probe = std::env::temp_dir();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let avail_bytes = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+        Some(avail_bytes / (1024 * 1024))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory_name: *const u16,
+                free_bytes_available_to_caller: *mut u64,
+                total_number_of_bytes: *mut u64,
+                total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok == 0 {
+            return None;
+        }
+        Some(avail / (1024 * 1024))
+    }
+}
+
+/// Parsed progress snapshot from a streamed provisioning stdout/stderr line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressUpdate {
+    pub pct: u8,
+    pub detail: String,
+}
+
+/// Default `(start_pct, done_pct)` band for each provisioning step.
+pub fn step_pct_band(step_id: &str) -> (u8, u8) {
+    match step_id {
+        "uv" => (5, 15),
+        "python" => (18, 40),
+        "venv" => (42, 55),
+        "deps" => (58, 100),
+        _ => (0, 100),
+    }
+}
+
+/// Strip ANSI escape sequences and trim control characters from a log line.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !c.is_control() || c == ' ' {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Extract an explicit `NN%` percentage from a line, if present.
+fn extract_inline_pct(line: &str) -> Option<u8> {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'%' && idx > 0 {
+            let mut start = idx;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < idx {
+                if let Ok(v) = line[start..idx].parse::<u16>() {
+                    if v <= 100 {
+                        return Some(v as u8);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse one streamed stdout/stderr line from a provisioning step into a
+/// monotonic percentage within that step's band plus concise user-readable detail.
+pub fn parse_progress_line(step_id: &str, raw_line: &str, current_pct: u8) -> Option<ProgressUpdate> {
+    let clean = strip_ansi(raw_line);
+    if clean.is_empty() {
+        return None;
+    }
+    let (start, end) = step_pct_band(step_id);
+    let span = end.saturating_sub(start).max(1);
+    let lower = clean.to_ascii_lowercase();
+
+    let raw_pct = if let Some(inline) = extract_inline_pct(&clean) {
+        start.saturating_add(((inline as u16 * span as u16) / 100) as u8)
+    } else if step_id == "deps" {
+        if lower.starts_with("installed ") {
+            95
+        } else if lower.starts_with("prepared ") || lower.starts_with("downloading ") {
+            (current_pct.max(66) + 2).min(90)
+        } else if lower.starts_with("resolved ") {
+            64
+        } else {
+            (current_pct.max(start) + 1).min(end.saturating_sub(2))
+        }
+    } else if lower.contains("download") || lower.contains("extract") || lower.contains("install") {
+        (current_pct.max(start) + 2).min(end.saturating_sub(2))
+    } else {
+        current_pct.max(start)
+    };
+
+    let pct = raw_pct.max(current_pct).min(end);
+    let detail: String = clean.chars().take(120).collect();
+    Some(ProgressUpdate { pct, detail })
 }
 
 /// Just the dependency-install step, for re-applying a changed package set into
@@ -250,7 +558,13 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // workflow surface (AgentsGenerator, AgentTeam, AgentFlow). Without it the
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
-pub const ENGINE_PACKAGES: &[&str] = &["praisonaiagents>=1.8.8", "praisonai>=4.7.5"];
+// Computer-use live voice, multimodal tool results, VLM planner, and image
+// processing ship in praisonaiagents>=1.9.7, praisonai>=4.9.6, and pillow>=10.0.0.
+pub const ENGINE_PACKAGES: &[&str] = &[
+    "praisonaiagents>=1.9.7",
+    "praisonai>=4.9.6",
+    "pillow>=10.0.0",
+];
 
 #[cfg(test)]
 mod tests {
@@ -455,5 +769,108 @@ mod tests {
     fn a_matching_stamp_is_not_drift_so_startup_stays_fast() {
         let stamp = stamp_contents(ENGINE_PACKAGES);
         assert!(!needs_reprovision(Some(&stamp), ENGINE_PACKAGES));
+    }
+
+    #[test]
+    fn uv_env_sets_native_tls_and_resumable_cache_dir() {
+        let env = uv_env(Path::new("/data"));
+        let expected_cache = Path::new("/data").join("uv-cache").to_string_lossy().into_owned();
+        assert!(env.iter().any(|(k, v)| k == "UV_NATIVE_TLS" && v == "true"), "{env:?}");
+        assert!(
+            env.iter().any(|(k, v)| k == "UV_CACHE_DIR" && v == &expected_cache),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn plan_with_clear_adds_clear_flag_to_venv_step_only_when_requested() {
+        let cleared = plan_with_clear(
+            Path::new("/uv"),
+            Path::new("/data"),
+            ENGINE_PACKAGES,
+            Platform::Mac,
+            true,
+        );
+        let venv_clear = cleared.iter().find(|s| s.id == "venv").unwrap();
+        assert!(venv_clear.args.iter().any(|a| a == "--clear"), "{:?}", venv_clear.args);
+
+        let normal = plan_with_clear(
+            Path::new("/uv"),
+            Path::new("/data"),
+            ENGINE_PACKAGES,
+            Platform::Mac,
+            false,
+        );
+        let venv_normal = normal.iter().find(|s| s.id == "venv").unwrap();
+        assert!(!venv_normal.args.iter().any(|a| a == "--clear"), "{:?}", venv_normal.args);
+    }
+
+    #[test]
+    fn should_clear_venv_when_stamp_missing_or_corrupt() {
+        assert!(should_clear_venv(None, ENGINE_PACKAGES));
+        assert!(should_clear_venv(Some("corrupt-garbage"), ENGINE_PACKAGES));
+        let valid = stamp_contents(ENGINE_PACKAGES);
+        assert!(!should_clear_venv(Some(&valid), ENGINE_PACKAGES));
+    }
+
+    #[test]
+    fn checkpoint_roundtrips_json_schema() {
+        let dir = std::env::temp_dir().join(format!("prov-cp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cp = ProvisionCheckpoint {
+            uv_done: true,
+            python_done: true,
+            venv_done: false,
+        };
+        save_checkpoint(&dir, &cp).expect("save checkpoint");
+        let raw = std::fs::read_to_string(checkpoint_path(&dir)).expect("read raw");
+        let val: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        assert_eq!(val["uv_done"], serde_json::json!(true));
+        assert_eq!(val["python_done"], serde_json::json!(true));
+        assert_eq!(val["venv_done"], serde_json::json!(false));
+        assert_eq!(load_checkpoint(&dir), cp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_progress_line_advances_monotonically_and_strips_ansi() {
+        let p1 = parse_progress_line("deps", "\x1b[32mResolved 42 packages in 1.2s\x1b[0m", 58)
+            .expect("resolved line");
+        assert_eq!(p1.pct, 64);
+        assert_eq!(p1.detail, "Resolved 42 packages in 1.2s");
+
+        let p2 = parse_progress_line("deps", "Downloading torch 50%", p1.pct)
+            .expect("downloading line");
+        assert!(p2.pct >= p1.pct && p2.pct <= 100, "got {}", p2.pct);
+
+        let p3 = parse_progress_line("deps", "Installed 42 packages in 4.1s", p2.pct)
+            .expect("installed line");
+        assert!(p3.pct >= 95 && p3.pct <= 100, "got {}", p3.pct);
+    }
+
+    #[test]
+    fn classify_network_error_distinguishes_tls_from_offline() {
+        assert_eq!(classify_network_error("certificate verify failed: self-signed"), "tls_error");
+        assert_eq!(classify_network_error("TLS handshake error"), "tls_error");
+        assert_eq!(classify_network_error("dns lookup failed: nodename nor servname"), "offline");
+    }
+
+    #[test]
+    fn free_disk_mb_reports_positive_space_on_temp_dir() {
+        let mb = free_disk_mb(&std::env::temp_dir()).expect("statvfs/diskfree should succeed");
+        assert!(mb > 0, "expected positive free MB, got {mb}");
+    }
+
+    #[test]
+    fn deps_step_passes_upgrade_and_includes_pillow_and_current_floors() {
+        let step = deps_step(Path::new("/uv"), Path::new("/data"), ENGINE_PACKAGES, Platform::Mac);
+        assert!(
+            step.args.iter().any(|a| a == "--upgrade"),
+            "deps_step must pass --upgrade so existing venvs pull newer releases: {:?}",
+            step.args
+        );
+        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.7"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.6"));
+        assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
     }
 }

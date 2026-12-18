@@ -24,7 +24,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Set,
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
+    from praisonaiagents.scheduler.models import DeliveryTarget
+    from praisonaiagents.scheduler.protocols import SessionActivityProtocol
 
+from praisonaiagents.agent.launch_security import token_matches
 from praisonaiagents.gateway import (
     GatewayConfig,
     SessionConfig,
@@ -50,6 +53,29 @@ from praisonaiagents.gateway.protocols import (
     HealthPressure,
     evaluate_pressure,
 )
+
+# Live deltas a full /ws client buffer may shed instead of evicting the
+# client (Issue #7727). Tool-call argument deltas stay reliable because
+# clients assemble them.
+_DROPPABLE_TYPES = frozenset({
+    EventType.TOKEN_STREAM.value,
+    EventType.REASONING_STREAM.value,
+    EventType.TOOL_PROGRESS_STREAM.value,
+})
+
+
+def _is_droppable(frame: Dict[str, Any]) -> bool:
+    """Return True when ``frame`` may be shed under buffer pressure.
+
+    Only a live delta that carries a sequence number qualifies: the client
+    sees the gap and resyncs. An unsequenced delta stays reliable.
+    """
+    event_type = frame.get("type")
+    event_type = getattr(event_type, "value", event_type)
+    if event_type not in _DROPPABLE_TYPES:
+        return False
+    return frame.get("seq") is not None or frame.get("sequence") is not None
+
 
 try:  # Trusted-proxy ingress attribution (Issue #5312); optional at import time.
     from praisonaiagents.gateway.protocols import (
@@ -242,6 +268,24 @@ class _ChannelBotOS:
         return None
 
 
+@dataclass(frozen=True)
+class _DeliverySessionActivity:
+    busy: bool
+    gap: Optional[float]
+
+    def is_session_busy(self, session_id: str) -> bool:
+        return self.busy
+
+    def seconds_since_activity(self, session_id: str) -> Optional[float]:
+        return self.gap
+
+
+def _routing_bot_account(bot: Any) -> Optional[str]:
+    """Match route bindings against the platform identity, not the storage label."""
+    user_id = getattr(getattr(bot, "bot_user", None), "user_id", None)
+    return str(user_id) if user_id is not None else None
+
+
 def _delivery_text_digest(text: str) -> str:
     """Short, stable digest of a delivery body for idempotency keys.
 
@@ -426,8 +470,7 @@ def _should_bypass_loopback_auth(
     if not is_loopback(client_host or ""):
         return False
     # Reject if proxy headers are present (indicates request went through proxy)
-    proxy_headers = ["x-forwarded-for", "via", "x-real-ip", "x-forwarded-host"]
-    if any(header in request_headers for header in proxy_headers):
+    if _has_forwarding_headers(request_headers):
         return False
     # A browser page on another site (foreign Origin) or a DNS-rebound name
     # (foreign Host) reaches 127.0.0.1 from a loopback peer too; only requests
@@ -435,6 +478,16 @@ def _should_bypass_loopback_auth(
     from praisonaiagents.agent.origin_guard import is_loopback_request
 
     return is_loopback_request(request_headers, check_host="host" in request_headers)
+
+
+# Headers a local reverse proxy adds when relaying a remote client. A
+# loopback peer carrying any of them is not a direct local connection.
+_FORWARDING_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "via", "x-forwarded-host")
+
+
+def _has_forwarding_headers(headers: Any) -> bool:
+    """Return True when ``headers`` show the request came through a proxy."""
+    return any(h in headers for h in _FORWARDING_HEADERS)
 
 
 class _ClientConn:
@@ -465,6 +518,7 @@ class _ClientConn:
         "buffered_bytes",
         "_task",
         "_closed",
+        "shed_frames",
     )
 
     def __init__(
@@ -484,6 +538,7 @@ class _ClientConn:
         self.buffered_bytes = 0
         self._task: Optional[asyncio.Task] = None
         self._closed = False
+        self.shed_frames = 0
 
     @staticmethod
     def _frame_size(data: Any) -> int:
@@ -508,12 +563,51 @@ class _ClientConn:
             return
         self._task = loop.create_task(self._drain())
 
-    def offer(self, data: Any) -> bool:
+    def offer(self, data: Any, *, droppable: bool = False) -> bool:
         """Try to enqueue a frame within the configured bounds.
 
         Returns ``True`` if the frame was admitted, ``False`` if admitting it
         would exceed a ceiling (the caller should evict this slow consumer).
+
+        A ``droppable`` frame (a live delta) that would exceed a ceiling is
+        shed instead: it is counted in ``shed_frames`` and ``True`` is
+        returned so the client stays connected. Its sequence number is never
+        delivered, so the client's gap detection triggers a resync. A frame
+        too large for the byte ceiling on its own is never shed: it could
+        never be delivered, so it is rejected like a reliable frame.
         """
+        size = self._frame_size(data)
+        oversized = self.max_buffered_bytes > 0 and size > self.max_buffered_bytes
+        if droppable and not oversized and not self._closed and not self._admits(size):
+            self.shed_frames += 1
+            logger.debug(
+                "Shed droppable frame for slow client %s (total shed=%d)",
+                self.client_id,
+                self.shed_frames,
+            )
+            return True
+        return self._offer(data, size)
+
+    def _admits(self, size: int) -> bool:
+        """Return whether a frame of ``size`` bytes fits within the ceilings.
+
+        Allows at least one in-flight frame so a single payload that fits the
+        byte ceiling is never spuriously rejected, but rejects a single frame
+        that already exceeds the ceiling on its own.
+        """
+        if self.max_queued_frames > 0 and self._queue.qsize() >= self.max_queued_frames:
+            return False
+        if self.max_buffered_bytes > 0 and (
+            size > self.max_buffered_bytes
+            or (
+                self.buffered_bytes + size > self.max_buffered_bytes
+                and self._queue.qsize() > 0
+            )
+        ):
+            return False
+        return True
+
+    def _offer(self, data: Any, size: Optional[int] = None) -> bool:
         if self._closed:
             return False
         # Lazily start the drain task. When a client is registered from a
@@ -524,19 +618,9 @@ class _ClientConn:
         # accumulating silently until the client is spuriously evicted.
         if self._task is None:
             self.start()
-        size = self._frame_size(data)
-        if self.max_queued_frames > 0 and self._queue.qsize() >= self.max_queued_frames:
-            return False
-        if self.max_buffered_bytes > 0 and (
-            size > self.max_buffered_bytes
-            or (
-                self.buffered_bytes + size > self.max_buffered_bytes
-                and self._queue.qsize() > 0
-            )
-        ):
-            # Allow at least one in-flight frame so a single payload that fits
-            # within the byte ceiling is never spuriously rejected, but reject a
-            # single frame that already exceeds the ceiling on its own.
+        if size is None:
+            size = self._frame_size(data)
+        if not self._admits(size):
             return False
         self._queue.put_nowait((data, size))
         self.buffered_bytes += size
@@ -1736,7 +1820,7 @@ class WebSocketGateway:
             data = self.health()
             # A probe needs only the status; channel names, supervision state
             # and counters are for an authenticated operator.
-            if _check_auth(request) is not None:
+            if await _check_auth(request) is not None:
                 data = {"status": data.get("status")}
             return JSONResponse(data)
         
@@ -1805,7 +1889,7 @@ class WebSocketGateway:
             (e.g. ``/info``) so channel names and message-flow volumes are not
             exposed to unauthenticated clients on externally bound gateways.
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             self._refresh_metric_gauges()
@@ -1816,8 +1900,53 @@ class WebSocketGateway:
                 self._metrics.render_prometheus(),
                 media_type="text/plain; version=0.0.4; charset=utf-8",
             )
-        
-        def _check_auth(request) -> Optional[JSONResponse]:
+
+        from .rate_limiter import RedisAuthRateLimiter, build_auth_rate_limiter
+        # Issue #5914: when ``push.redis`` is configured the auth limiters share
+        # buckets across replicas so limits are cluster-wide, not per-replica.
+        _auth_redis = getattr(getattr(self.config, "push", None), "redis", None)
+        # Failed operator-token attempts per source, same semantics as the
+        # pairing/approval/magic-link limiters (Issue #7574).
+        _operator_auth_rate = build_auth_rate_limiter(
+            _auth_redis, max_attempts=10, window_seconds=60
+        )
+
+        if isinstance(_operator_auth_rate, RedisAuthRateLimiter):
+            from anyio import CapacityLimiter, to_thread
+
+            # Preserve one in-flight check per gateway without occupying the event loop.
+            _operator_auth_workers = CapacityLimiter(1)
+        else:
+            _operator_auth_workers = None
+
+        async def _operator_token_check(token: str, peer_ip, headers) -> Tuple[bool, float]:
+            """Constant-time operator-token check behind the attempt lockout.
+
+            The single gate for the HTTP and WebSocket token paths. Returns
+            ``(ok, retry_after)``; ``retry_after > 0`` means the source is locked
+            out and the token was not compared. Only failures are counted. A
+            direct loopback peer (no forwarding headers) is never gated.
+            """
+            direct_local = is_loopback(peer_ip or "") and not _has_forwarding_headers(headers)
+            if direct_local:
+                return token_matches(token, self.config.auth_token), 0.0
+            key = _client_subject(peer_ip, headers)
+            if _operator_auth_workers is not None:
+                return await to_thread.run_sync(
+                    _check_and_record_operator_token, token, key, limiter=_operator_auth_workers,
+                )
+            return _check_and_record_operator_token(token, key)
+
+        def _check_and_record_operator_token(token: str, key: str) -> Tuple[bool, float]:
+            retry = _operator_auth_rate.time_until_allowed("operator_token", key)
+            if retry > 0:
+                return False, retry
+            if token_matches(token, self.config.auth_token):
+                return True, 0.0
+            _operator_auth_rate.allow("operator_token", key)  # record failure
+            return False, 0.0
+
+        async def _check_auth(request) -> Optional[JSONResponse]:
             """Validate auth token if configured. Returns error response or None.
 
             Accepts either:
@@ -1879,7 +2008,15 @@ class WebSocketGateway:
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            if not secrets.compare_digest(token, self.config.auth_token):
+            peer_ip = request.client.host if request.client else "unknown"
+            ok, retry = await _operator_token_check(token, peer_ip, request.headers)
+            if retry > 0:
+                return JSONResponse(
+                    {"error": "Too many attempts", "retry_after_seconds": round(retry)},
+                    status_code=429,
+                    headers={"Retry-After": str(max(1, int(retry)))},
+                )
+            if not ok:
                 return JSONResponse(
                     {"error": "Invalid authentication token"},
                     status_code=403,
@@ -1941,7 +2078,7 @@ class WebSocketGateway:
             handler cannot forget a check (``test_route_auth_guard.py``).
             """
             async def _guarded(request):
-                err = _check_auth(request) or (scope and _require_scope(request, scope))
+                err = await _check_auth(request) or (scope and _require_scope(request, scope))
                 return err or await handler(request)
             return _guarded
 
@@ -2060,7 +2197,7 @@ class WebSocketGateway:
             return f"operator:{subject}"
 
         async def info(request):
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             api_cfg = getattr(self.config, "api", None)
@@ -2117,8 +2254,8 @@ class WebSocketGateway:
             # Only a *direct* local connection is exempt: a loopback peer that
             # carries forwarding headers is a local proxy relaying remote
             # clients (uvicorn proxy_headers is off, #6428).
-            _direct_local = is_loopback(peer_ip) and not (
-                "x-forwarded-for" in websocket.headers or "forwarded" in websocket.headers
+            _direct_local = is_loopback(peer_ip) and not _has_forwarding_headers(
+                websocket.headers
             )
             if not _direct_local and not is_loopback(self._host):
                 if not _ws_upgrade_rate.allow("ws_upgrade", client_ip):
@@ -2230,10 +2367,28 @@ class WebSocketGateway:
                     ws_token = (
                         auth_header[7:] if auth_header.startswith("Bearer ") else ""
                     ) or websocket.query_params.get("token", "")
-                    if ws_token and secrets.compare_digest(ws_token, self.config.auth_token):
-                        authenticated = True
-                        operator_token = ws_token
-                
+                    if ws_token:
+                        ok, retry = await _operator_token_check(
+                            ws_token,
+                            websocket.client.host if websocket.client else "unknown",
+                            websocket.headers,
+                        )
+                        if retry > 0:
+                            await _reject_connection(
+                                websocket,
+                                close_code=4008,
+                                error=HelloError(
+                                    code=ConnectErrorCode.RATE_LIMITED,
+                                    message="Too many authentication attempts",
+                                    next_step=ConnectRecoveryStep.WAIT_THEN_RETRY,
+                                    retry_after_seconds=max(1, int(retry)),
+                                ),
+                            )
+                            return
+                        if ok:
+                            authenticated = True
+                            operator_token = ws_token
+
                 if not authenticated:
                     await _reject_connection(
                         websocket,
@@ -2326,7 +2481,6 @@ class WebSocketGateway:
         # Lazy-import approval machinery so it doesn't slow down startup
         # or fail if optional deps are missing.
         from .exec_approval import Resolution, get_exec_approval_manager
-        from .rate_limiter import build_auth_rate_limiter
         from .pairing_routes import create_pairing_routes
 
         _approval_mgr = get_exec_approval_manager()
@@ -2337,9 +2491,6 @@ class WebSocketGateway:
             await _approval_mgr.rehydrate()
         except Exception:
             logger.exception("Failed to rehydrate pending gateway approvals")
-        # Issue #5914: when ``push.redis`` is configured the auth limiters share
-        # buckets across replicas so limits are cluster-wide, not per-replica.
-        _auth_redis = getattr(getattr(self.config, "push", None), "redis", None)
         _approval_rate = build_auth_rate_limiter(
             _auth_redis, max_attempts=10, window_seconds=60
         )
@@ -2364,7 +2515,7 @@ class WebSocketGateway:
 
         async def approval_pending(request):
             """GET /api/approval/pending — list pending approval requests."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.APPROVALS)
@@ -2393,7 +2544,7 @@ class WebSocketGateway:
             Body: {"request_id": "...", "approved": true/false,
                    "reason": "...", "allow_always": false}
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.APPROVALS)
@@ -2454,7 +2605,7 @@ class WebSocketGateway:
             agent (legacy behaviour); when provided the grant is scoped to that
             agent only. Grants are durable and survive gateway restarts.
             """
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
 
@@ -2622,7 +2773,7 @@ class WebSocketGateway:
         # Channel control endpoints
         async def pause_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/pause — pause a channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2637,7 +2788,7 @@ class WebSocketGateway:
         
         async def resume_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/resume — resume a paused channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2652,7 +2803,7 @@ class WebSocketGateway:
         
         async def reconnect_channel_handler(request) -> JSONResponse:
             """POST /api/channels/{name}/reconnect — reconnect a channel."""
-            auth_err = _check_auth(request)
+            auth_err = await _check_auth(request)
             if auth_err:
                 return auth_err
             scope_err = _require_scope(request, OperatorScope.ADMIN)
@@ -2675,7 +2826,7 @@ class WebSocketGateway:
             await self.wake()
             return JSONResponse({"status": "awake", "was_dormant": was_dormant})
 
-        def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
+        async def _check_hook_auth(request, hook) -> Optional[JSONResponse]:
             """Authenticate an inbound hook request.
 
             Prefers a hook-specific ``auth`` secret when configured; otherwise
@@ -2687,7 +2838,7 @@ class WebSocketGateway:
             """
             secret = getattr(hook, "auth", None)
             if not secret:
-                return _check_auth(request)
+                return await _check_auth(request)
             auth_header = request.headers.get("authorization", "")
             token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
             if not token:
@@ -2722,7 +2873,7 @@ class WebSocketGateway:
             signed = callable(verify) and bool(getattr(hook, "secret", None))
             signature_only = signed and getattr(hook, "signature_only", False) is True
             if not signature_only or getattr(hook, "auth", None):
-                auth_err = _check_hook_auth(request, hook)
+                auth_err = await _check_hook_auth(request, hook)
                 if auth_err:
                     return auth_err
             elif not request.headers.get(getattr(hook, "signature_header", None) or ""):
@@ -6241,7 +6392,7 @@ class WebSocketGateway:
             return False
         conn = self._client_conns.get(client_id)
         if conn is not None:
-            if conn.offer(dict(data)):
+            if conn.offer(dict(data), droppable=_is_droppable(data)):
                 return True
             return self._evict_slow_consumer(client_id)
         return self._direct_send_to_client(client_id, ws, data)
@@ -8000,11 +8151,13 @@ class WebSocketGateway:
         """
         exclude_set = set(exclude or [])
         data = event.to_dict()
+        droppable = _is_droppable(data)
 
         # Per-connection send isolation: offer to each client's bounded queue
         # so one slow/stalled consumer cannot head-of-line block delivery to
-        # healthy clients. Clients whose buffer is exhausted are collected and
-        # evicted with a typed SLOW_CONSUMER reason after the fan-out.
+        # healthy clients. Clients whose buffer is exhausted by a reliable
+        # event are collected and evicted with a typed SLOW_CONSUMER reason
+        # after the fan-out; droppable live deltas are shed instead.
         slow: List[str] = []
         for client_id, ws in list(self._clients.items()):
             if client_id in exclude_set or not self._event_visible_to(event, client_id):
@@ -8013,7 +8166,7 @@ class WebSocketGateway:
             if conn is not None:
                 # Queue a per-client snapshot so a later mutation of ``data``
                 # cannot alter frames already buffered for other clients.
-                if not conn.offer(dict(data)):
+                if not conn.offer(dict(data), droppable=droppable):
                     slow.append(client_id)
             else:
                 # Compatibility fallback for directly-registered clients.
@@ -8647,6 +8800,8 @@ class WebSocketGateway:
             authored_by: ``"agent"`` or ``"external"`` (non-agent text such as
                 command stdout); decides the seeded mirror role (#5928).
         """
+        from praisonai_bot.bots._provenance import delivery_sender
+
         channel = getattr(delivery, "channel", "") or ""
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
@@ -8690,11 +8845,11 @@ class WebSocketGateway:
             outbox = self.scheduled_outbox
             if outbox is not None:
                 delivered = await self._deliver_via_outbox(
-                    outbox, router, route, text, idem, **notify,
+                    outbox, router, route, text, idem, source="scheduled", **notify,
                 )
             else:
                 delivered = await router.deliver(
-                    route, text, idempotency_key=idem, **notify,
+                    route, text, idempotency_key=idem, _delivery_source="scheduled", **notify,
                 )
             if delivered:
                 logger.info(
@@ -8725,9 +8880,11 @@ class WebSocketGateway:
             return False
 
         try:
-            await bot.send_message(
+            message = await delivery_sender(bot, "scheduled")(
                 channel_id, text, thread_id=thread_id,
             )
+            if message is False or getattr(message, "status", None) == "failed":
+                return False
             logger.info(
                 "Delivered scheduled result to %s:%s", channel, channel_id,
             )
@@ -8811,6 +8968,7 @@ class WebSocketGateway:
     async def _deliver_via_outbox(
         self, outbox: Any, router: Any, route: str, text: str, idem: str,
         category: Optional[str] = None, identity: Optional[str] = None,
+        *, source: Optional[str] = None,
     ) -> bool:
         """Deliver a scheduled result durably via the shared ``OutboundQueue``.
 
@@ -8829,7 +8987,7 @@ class WebSocketGateway:
                 target=route,
                 payload={
                     "text": text, "idempotency_key": idem,
-                    "category": category, "identity": identity,
+                    "category": category, "identity": identity, "source": source,
                 },
             )
         except Exception as e:  # pragma: no cover - defensive
@@ -8839,7 +8997,7 @@ class WebSocketGateway:
             )
             return await router.deliver(
                 route, text, idempotency_key=idem,
-                category=category, identity=identity,
+                category=category, identity=identity, _delivery_source=source,
             )
 
         # The ``scheduled_outbox`` is a single shared queue, so ``drain`` may
@@ -8857,6 +9015,7 @@ class WebSocketGateway:
                 category=payload.get("category"),
                 identity=payload.get("identity"),
                 _outbox_progress=(payload, checkpoint),
+                _delivery_source=payload.get("source"),
             )
 
         try:
@@ -8956,6 +9115,58 @@ class WebSocketGateway:
         last_message = messages[0].timestamp if messages else session.created_at
         return max(0.0, time.time() - last_message)
 
+    def _scheduled_delivery_activity(self, delivery: "DeliveryTarget") -> "SessionActivityProtocol":
+        """Scope a legacy idle check to the same channel route used for delivery."""
+        from praisonai_bot.bots.botos import BotOS
+
+        channel = delivery.channel
+        chat_id = str(delivery.channel_id) if delivery.channel_id is not None else ""
+        if not channel or not chat_id:
+            return self
+        bot = self._resolve_channel_bot(channel)
+        if bot is None:
+            return self
+        manager = BotOS._find_session_manager(bot)
+        activity = getattr(manager, "_delivery_activity", None)
+        if not callable(activity):
+            return self
+        channel_name = channel if channel in self._channel_bots else next(
+            (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
+        )
+        adapter = getattr(bot, "_adapter", None) or bot
+        storage_account = getattr(getattr(adapter, "config", None), "account", None) or "default"
+        route_account = _routing_bot_account(bot)
+        thread_id = str(delivery.thread_id) if delivery.thread_id is not None else ""
+        native_chat_id, native_thread_id = chat_id, thread_id
+        if thread_id and type(adapter).__name__ == "DiscordBot":
+            # Discord ingress uses the thread's own channel ID for storage.
+            native_chat_id, native_thread_id = thread_id, ""
+        # Outbound routes have no peer, role or guild facts. Include possible
+        # profiles only when the known channel, account and thread match.
+        profiles = {
+            binding.profile.strip()
+            for binding in self._routing_bindings.get(channel_name, ())
+            if binding.profile
+            and binding.channel_id in (None, native_chat_id)
+            and binding.thread_id in (None, thread_id)
+            and binding.account in (None, route_account)
+        }
+        session_id = delivery.session_id
+        native_busy, native_gap = activity(
+            session_id, native_chat_id, native_thread_id, storage_account, profiles,
+        )
+        gaps = [native_gap, self.seconds_since_activity(session_id)]
+        if thread_id and self._is_telegram_bot(bot):
+            # Gateway polling stores Telegram topic turns under the chat key.
+            # Keep observing those existing keys alongside thread-aware activity.
+            chat_busy, chat_gap = activity(session_id, chat_id, "", storage_account, profiles)
+            native_busy = native_busy or chat_busy
+            gaps.append(chat_gap)
+        return _DeliverySessionActivity(
+            native_busy or self.is_session_busy(session_id),
+            min((gap for gap in gaps if gap is not None), default=None),
+        )
+
     def _start_scheduler_tick(self, interval: float = 15.0) -> None:
         """Start a background task that polls the scheduler for due jobs.
 
@@ -8992,6 +9203,7 @@ class WebSocketGateway:
                 agent_resolver=_resolve_agent,
                 delivery_handler=self._deliver_scheduled_result,
                 session_activity=self,
+                _delivery_activity=self._scheduled_delivery_activity,
                 run_policy=self._build_run_policy(),
             )
             # Refresh the policy each tick from the (possibly hot-reloaded)
@@ -11369,8 +11581,7 @@ class WebSocketGateway:
                 if isinstance(raw_roles, list):
                     roles = [str(r) for r in raw_roles]
             channel_id = getattr(message.channel, "channel_id", None) if message.channel else None
-            bot_user = getattr(bot, "bot_user", None)
-            account = getattr(bot_user, "user_id", None) if bot_user else None
+            account = _routing_bot_account(bot)
             # Thread / guild / parent facts for finer routing (Issue #4839).
             # ``thread_id`` is on the envelope already; guild id and thread
             # parent, where a platform surfaces them (e.g. Discord), ride in
@@ -11555,7 +11766,7 @@ class WebSocketGateway:
                 if update.message.chat is not None
                 else None
             )
-            account = bot.bot_user.user_id if getattr(bot, "bot_user", None) else None
+            account = _routing_bot_account(bot)
             # Forum-topic id doubles as the thread fact for per-thread routing
             # (Issue #4839); the parent is the chat the topic lives under.
             thread_id = getattr(message, "thread_id", None)
@@ -11633,6 +11844,7 @@ class WebSocketGateway:
                     or getattr(update.message, "document", None)
                     or getattr(update.message, "voice", None)
                     or getattr(update.message, "audio", None)
+                    or getattr(update.message, "sticker", None)
                 )
                 generation = reset_generations.get(
                     _session_key(message, chat_id or ""), 0
@@ -11852,7 +12064,11 @@ class WebSocketGateway:
         # ``turn_lock`` still runs turns and resets one at a time, in order.
         app.add_handler(CommandHandler("new", handle_new, block=False))
         app.add_handler(CommandHandler("help", handle_help))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
+        # Stickers share the non-blocking text turn handler.
+        app.add_handler(MessageHandler(
+            (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,
+            handle_message, block=False,
+        ))
         app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice, block=False))
         # Inline buttons (pairing Approve/Deny, tool approvals) use the adapter's
         # own dispatcher, so no second getUpdates poller is needed (#6032).

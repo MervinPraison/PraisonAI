@@ -66,6 +66,34 @@ class DLQEntry:
     user_name: str
     error: str
     attempts: int
+    # JSON ``_AdmittedTurn`` frozen at admission (Issue #7159); "" for legacy
+    # entries. Replay with ``_AdmittedTurn.from_dict(json.loads(...))``.
+    authority: str = ""
+
+
+def enqueue_inbound(dlq: Any, *, authority: str = "", **fields: Any) -> Any:
+    """Enqueue on ``dlq``, passing ``authority`` only if it accepts it.
+
+    Custom duck-typed DLQs predating Issue #7159 keep working unchanged.
+    """
+    if authority:
+        import inspect
+
+        try:
+            params = inspect.signature(dlq.enqueue).parameters.values()
+        except (TypeError, ValueError):
+            params = ()
+        params = list(params)
+        if any(p.name == "authority" for p in params):
+            return dlq.enqueue(authority=authority, **fields)
+        if not params or any(p.kind is p.VAR_KEYWORD for p in params):
+            try:  # cannot tell from the signature; try, then fall back
+                return dlq.enqueue(authority=authority, **fields)
+            except TypeError as e:
+                if "authority" not in str(e):
+                    raise
+        logger.debug("DLQ %r does not accept authority; storing without it", dlq)
+    return dlq.enqueue(**fields)
 
 
 # Replay handler signature: takes an entry, returns True on success
@@ -134,11 +162,19 @@ class InboundDLQ:
                     thread_id TEXT DEFAULT '',
                     user_name TEXT DEFAULT '',
                     error TEXT DEFAULT '',
-                    attempts INTEGER DEFAULT 0
+                    attempts INTEGER DEFAULT 0,
+                    authority TEXT DEFAULT ''
                 )
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON entries(ts)")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+            if "authority" not in cols:  # migrate pre-#7159 databases
+                try:
+                    conn.execute("ALTER TABLE entries ADD COLUMN authority TEXT DEFAULT ''")
+                except sqlite3.OperationalError as e:  # another process migrated first
+                    if "duplicate column" not in str(e).lower():
+                        raise
 
     # ── Mutations ───────────────────────────────────────────────────
     def enqueue(
@@ -151,6 +187,7 @@ class InboundDLQ:
         chat_id: str = "",
         thread_id: str = "",
         user_name: str = "",
+        authority: str = "",
     ) -> int:
         """Persist a failed inbound message. Returns its row id.
 
@@ -165,12 +202,13 @@ class InboundDLQ:
                 cur = conn.execute(
                     """
                     INSERT INTO entries(ts, platform, user_id, prompt,
-                                        chat_id, thread_id, user_name, error)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                        chat_id, thread_id, user_name, error,
+                                        authority)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         time.time(), platform, user_id, prompt,
-                        chat_id, thread_id, user_name, error,
+                        chat_id, thread_id, user_name, error, authority or "",
                     ),
                 )
                 self._evict_overflow_locked(conn)
@@ -220,7 +258,8 @@ class InboundDLQ:
             rows = conn.execute(
                 """
                 SELECT id, ts, platform, user_id, prompt,
-                       chat_id, thread_id, user_name, error, attempts
+                       chat_id, thread_id, user_name, error, attempts,
+                       COALESCE(authority, '')
                 FROM entries
                 ORDER BY ts DESC
                 LIMIT ?
@@ -235,7 +274,8 @@ class InboundDLQ:
             rows = conn.execute(
                 """
                 SELECT id, ts, platform, user_id, prompt,
-                       chat_id, thread_id, user_name, error, attempts
+                       chat_id, thread_id, user_name, error, attempts,
+                       COALESCE(authority, '')
                 FROM entries
                 ORDER BY ts ASC
                 LIMIT ?

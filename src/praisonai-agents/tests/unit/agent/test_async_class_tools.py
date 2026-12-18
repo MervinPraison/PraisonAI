@@ -1,5 +1,7 @@
 """Class tools use the same entry point and arguments in sync and async runs."""
 
+from uuid import UUID
+
 import pytest
 
 from praisonaiagents import Agent
@@ -38,6 +40,32 @@ async def test_class_tools_dispatch_to_the_same_method(tool, name):
     arguments = {"quantity": "3", "unused": "ignore"}
     assert agent.execute_tool(name, arguments) == 6
     assert await agent.execute_tool_async(name, arguments) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("provided", [False, True])
+async def test_class_tools_receive_typed_retry_keys(mode, provided):
+    keys = []
+
+    class Lookup:
+        def run(self, idempotency_key: UUID | None = None):
+            keys.append(idempotency_key)
+            return "found"
+
+    agent = Agent(instructions="Check stock", tools=[Lookup], output="silent")
+    caller_key = UUID("2975124d-0190-4178-a68f-86ae68ced753")
+    arguments = {"idempotency_key": str(caller_key)} if provided else {}
+    if mode == "sync":
+        result = agent.execute_tool("Lookup", arguments)
+    else:
+        result = await agent.execute_tool_async("Lookup", arguments)
+
+    assert result == "found"
+    key, = keys
+    assert isinstance(key, UUID)
+    if provided:
+        assert key == caller_key
 
 
 @pytest.mark.asyncio

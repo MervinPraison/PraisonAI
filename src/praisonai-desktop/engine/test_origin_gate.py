@@ -48,12 +48,24 @@ class OriginPredicate(unittest.TestCase):
 
     def test_the_webview_origin_is_allowed_on_every_platform(self):
         for origin in ("tauri://localhost", "http://tauri.localhost",
-                       "https://tauri.localhost", "https://asset.localhost"):
+                       "https://tauri.localhost"):
             self.assertTrue(server.origin_allowed(origin), origin)
 
-    def test_localhost_dev_server_is_allowed(self):
-        for origin in ("http://localhost:1420", "http://127.0.0.1:8765"):
-            self.assertTrue(server.origin_allowed(origin), origin)
+    def test_localhost_dev_server_requires_dev_cors_flag(self):
+        prev = os.environ.pop("PRAISONAI_DEV_CORS", None)
+        try:
+            for origin in ("http://localhost:1420", "http://127.0.0.1:8765",
+                           "http://localhost:3000", "http://[::1]:5173"):
+                self.assertFalse(server.origin_allowed(origin), origin)
+            os.environ["PRAISONAI_DEV_CORS"] = "1"
+            for origin in ("http://localhost:1420", "http://127.0.0.1:8765",
+                           "http://localhost:3000", "http://[::1]:5173"):
+                self.assertTrue(server.origin_allowed(origin), origin)
+        finally:
+            if prev is None:
+                os.environ.pop("PRAISONAI_DEV_CORS", None)
+            else:
+                os.environ["PRAISONAI_DEV_CORS"] = prev
 
     def test_no_origin_is_allowed(self):
         """cli.py and curl are local processes; a token would protect nothing."""

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .daytona import DaytonaSandbox
     from .e2b import E2BSandbox
     from .novita import NovitaSandbox
+    from .gui_desktop import GuiDesktopConfig, DockerGuiSandbox, LumeVmSandbox
 
 
 def __getattr__(name: str):
@@ -45,6 +46,9 @@ def __getattr__(name: str):
     if name == "NovitaSandbox":
         from .novita import NovitaSandbox
         return NovitaSandbox
+    if name in ("GuiDesktopConfig", "DockerGuiSandbox", "LumeVmSandbox"):
+        from . import gui_desktop
+        return getattr(gui_desktop, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -57,5 +61,8 @@ __all__ = [
     "DaytonaSandbox",
     "E2BSandbox",
     "NovitaSandbox",
+    "GuiDesktopConfig",
+    "DockerGuiSandbox",
+    "LumeVmSandbox",
     "__version__",
 ]

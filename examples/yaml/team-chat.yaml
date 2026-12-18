@@ -1,10 +1,13 @@
-# AI team chat: four agents in one Telegram group
+# AI team chat: four agents working as one team
 #
-# Four agents share a Telegram group. Each one posts as its own bot, so you
+# Try it in your browser first (no tokens needed):
+#   praisonai-bot dashboard --config team-chat.yaml
+#
+# Then run it in a Telegram group. Each agent posts as its own bot, so you
 # watch the team work turn by turn instead of reading one combined reply.
 # At 07:00 the team runs a fresh research task and the lead posts the briefing.
 #
-# Setup:
+# Telegram setup:
 #   1. Create four bots with @BotFather and add all four to one group.
 #   2. Export TG_LEAD, TG_RESEARCHER, TG_WRITER, TG_CRITIC (bot tokens),
 #      TG_GROUP_ID (the group chat id) and TELEGRAM_ALLOWED_USERS.

@@ -1144,6 +1144,7 @@ async def run_browser_agent_with_progress(
                     continue
             
             # Timeout reached
+            result["status"] = "timeout"
             result["error"] = f"Timeout after {timeout}s"
             result["steps"] = step_count
             if step_count > 0:

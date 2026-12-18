@@ -89,3 +89,21 @@ def test_recap_max_chars_disabled_keeps_full_summary():
     ]
     out = build_recap(history, max_chars=0)
     assert len(out) > 3500
+
+
+def test_recap_bounds_recent_activity_without_losing_newest_turn():
+    history = _transcript(100)
+    before = copy.deepcopy(history)
+    for limit in (100, 3500):
+        out = build_recap(history, tail=len(history), max_chars=limit)
+        assert len(out) <= limit
+        assert "assistant reply 99" in out
+        assert history == before
+
+
+def test_recap_tiny_budget_and_disabled_limit():
+    history = [{"role": "user", "content": "a long message" * 10}]
+    for limit in (1, 12, 50):
+        assert len(build_recap(history, max_chars=limit)) <= limit
+        assert len(build_recap([], max_chars=limit)) <= limit
+    assert build_recap(history, max_chars=-1) == build_recap(history, max_chars=0)

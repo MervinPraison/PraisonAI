@@ -675,6 +675,7 @@ class BotSessionManager:
         chat_id: str = "",
         thread_id: str = "",
         chat_type: str = "",
+        _include_profile: bool = True,
     ) -> str:
         """Resolve a raw platform user id to the in-memory/store key.
 
@@ -737,12 +738,33 @@ class BotSessionManager:
         # ``chat()`` runs). The ContextVar never leaks across turns because
         # ``chat()`` resets it in ``finally``; the staged field is consumed by
         # the next ``chat()`` so it cannot silently persist either.
+        if not _include_profile:
+            return base
         profile_ns = _ACTIVE_PROFILE_NS.get()
         if profile_ns is None:
             profile_ns = self._staged_profile_namespace
-        if profile_ns:
-            return f"profile:{profile_ns}:{base}"
-        return base
+        return self._profile_storage_key(base, profile_ns)
+
+    @staticmethod
+    def _profile_storage_key(base: str, profile: Optional[str]) -> str:
+        return f"profile:{profile}:{base}" if profile else base
+
+    def _delivery_activity(
+        self, session_id: str, chat_id: str, thread_id: str, account: str,
+        profiles: set[str],
+    ) -> tuple[bool, Optional[float]]:
+        """Snapshot activity for a native delivery without consuming staged state."""
+        base_keys = {
+            self._storage_key(session_id, _include_profile=False),
+            self._storage_key(session_id, chat_id=chat_id, thread_id=thread_id,
+                              account=account, _include_profile=False),
+        }
+        keys = base_keys | {
+            self._profile_storage_key(base, profile) for base in base_keys for profile in profiles
+        }
+        busy = any(k in self._active_runs or self._in_flight.get(k, 0) for k in keys)
+        newest = max((self._last_active[k] for k in keys if k in self._last_active), default=None)
+        return busy, None if newest is None else max(0.0, time.monotonic() - newest)
 
     def _persist_key(self, storage_key: str) -> str:
         """Derive the persistent-store key from an in-memory storage key.
@@ -1184,6 +1206,60 @@ class BotSessionManager:
 
         return _restore
 
+    @staticmethod
+    def _freeze_authority(agent: Any, tool_policy: Optional[Any]) -> Optional[Dict[str, Any]]:
+        """Serialise the turn's admitted authority (Issue #7159).
+
+        Returns ``None`` (nothing frozen, legacy behaviour) when the policy is
+        not a core ``ToolPolicy`` (e.g. a custom ``filter_tools`` object).
+        """
+        try:
+            from praisonaiagents.gateway.protocols import ToolPolicy
+
+            from ._ingress import _AdmittedTurn
+        except ImportError:  # pragma: no cover - core predates Issue #7159
+            return None
+        if tool_policy is not None and not isinstance(tool_policy, ToolPolicy):
+            return None
+        name = getattr(agent, "name", "")
+        return _AdmittedTurn(
+            agent=name if isinstance(name, str) else "", tool_policy=tool_policy
+        ).to_dict()
+
+    def _readmit_tool_policy(
+        self, journal_key: str, agent: Any, tool_policy: Optional[Any]
+    ) -> Optional[Any]:
+        """Return the tool policy for a recovered ``journal_key`` turn.
+
+        A redelivered/recovered entry runs under the stricter of the scope it
+        was admitted with and the live config (Issue #7159), so a recovered
+        turn never gains tools that either one withholds; drift is logged.
+        Entries without a frozen grant keep today's behaviour (the live
+        ``tool_policy``).
+        """
+        getter = getattr(self._ingress_journal, "get_authority", None)
+        if not callable(getter):
+            return tool_policy
+        try:
+            from ._ingress import _AdmittedTurn
+
+            grant = _AdmittedTurn.from_dict(getter(journal_key))
+        except Exception as e:
+            logger.warning("Could not read frozen authority for %s: %s", journal_key, e)
+            return tool_policy
+        if grant is None:
+            return tool_policy
+        name = getattr(agent, "name", "")
+        if grant.tool_policy != tool_policy or (grant.agent and grant.agent != name):
+            logger.warning(
+                "Inbound turn %s re-admitted under the authority frozen at admission "
+                "(agent=%r); the live route now resolves differently. Send it as a "
+                "new message to apply the current gateway config.",
+                journal_key,
+                grant.agent,
+            )
+        return _stricter_tool_policy(grant.tool_policy, tool_policy)
+
     def _admission_context(self, user_id: str):
         """Return an async context manager admitting one inbound turn.
 
@@ -1306,6 +1382,11 @@ class BotSessionManager:
                 "user_name": user_name,
                 "correlation_id": cid,
             }
+            # Issue #7159: freeze the authority this turn is admitted under so a
+            # recovered redelivery re-applies it instead of the live config.
+            _authority = self._freeze_authority(agent, tool_policy)
+            if _authority is not None:
+                payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
                 platform=self._platform or "unknown",
                 account=account or "default",
@@ -1331,7 +1412,8 @@ class BotSessionManager:
                 except Exception as e:  # pragma: no cover — defensive
                     logger.debug("Failed to reset profile namespace: %s", e)
                 return ""
-                
+            tool_policy = self._readmit_tool_policy(journal_key, agent, tool_policy)
+
         # Resolve the routing context once so per_chat scope (Issue #2376)
         # keys the session and locks by the shared chat — not the sender —
         # for group/channel chats, while DMs and per_user stay sender-keyed.
@@ -1755,9 +1837,19 @@ class BotSessionManager:
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops
                             if self._dlq is not None and not isinstance(exc, BotRunTimeout):
                                 try:
+                                    from ._dlq import enqueue_inbound
+
+                                    _frozen = self._freeze_authority(
+                                        agent,
+                                        tool_policy.frozen
+                                        if isinstance(tool_policy, _ChainedToolFilter)
+                                        else tool_policy,
+                                    )
                                     await loop.run_in_executor(
                                         None,
-                                        lambda: self._dlq.enqueue(
+                                        lambda: enqueue_inbound(
+                                            self._dlq,
+                                            authority=json.dumps(_frozen) if _frozen else "",
                                             platform=self._platform,
                                             user_id=user_id,
                                             prompt=prompt,
@@ -1890,6 +1982,7 @@ class BotSessionManager:
                     self._in_flight[_inflight_key] = _n
                 else:
                     self._in_flight.pop(_inflight_key, None)
+                self._last_active[_inflight_key] = time.monotonic()
             # Issue #2454: release the admission slot for this turn (frees a
             # global concurrency slot and lets a queued waiter proceed). Done
             # first so capacity is returned promptly on every exit path.
@@ -2877,4 +2970,34 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
         attribution=attribution,
         timestamps=timestamps,
         timestamp_template=timestamp_template,
+    )
+
+
+class _ChainedToolFilter:
+    """Apply two ``filter_tools`` policies in turn, so a tool must pass both."""
+
+    def __init__(self, frozen: Any, live: Any) -> None:
+        self.frozen, self.live = frozen, live
+
+    def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
+        return self.live.filter_tools(self.frozen.filter_tools(tools))
+
+
+def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optional[Any]:
+    """Combine two tool policies so a tool must pass both (``None`` = no limit)."""
+    if frozen is None or live is None:
+        return live if frozen is None else frozen
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+    if type(live) is not ToolPolicy or type(frozen) is not ToolPolicy:
+        return _ChainedToolFilter(frozen, live)  # custom filter logic: apply both
+    allow = (
+        live.allow_tools if frozen.allow_tools is None
+        else frozen.allow_tools if live.allow_tools is None
+        else set(frozen.allow_tools) & set(live.allow_tools)
+    )
+    return ToolPolicy(
+        allow_tools=allow,
+        deny_tools=set(frozen.deny_tools) | set(live.deny_tools),
+        deny_substrings=list(dict.fromkeys([*frozen.deny_substrings, *live.deny_substrings])),
     )

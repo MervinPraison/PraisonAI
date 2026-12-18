@@ -6,22 +6,153 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::port_announce::{scan, AnnounceError};
 use crate::readiness::{classify_crash, is_ready_line};
 
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    /// Anonymous Windows Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`.
+    ///
+    /// Closing or crashing the shell automatically terminates `server.py`,
+    /// while `BREAKAWAY_OK` allows `training.py` to launch GPU training
+    /// subprocesses with `CREATE_BREAKAWAY_FROM_JOB`.
+    pub struct WindowsJobObject(*mut c_void);
+
+    // SAFETY: Win32 Job Object HANDLEs are process-wide kernel handles safe to
+    // transfer across threads and close from any thread.
+    unsafe impl Send for WindowsJobObject {}
+
+    impl WindowsJobObject {
+        pub fn attach(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                let assigned = AssignProcessToJobObject(job, child.as_raw_handle());
+                if assigned == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 pub struct Engine {
     pub port: u16,
     child: Child,
+    /// Held open for the life of the shell so that exiting (even via SIGKILL)
+    /// closes the pipe immediately and Python's stdin parent-death sentinel
+    /// observes EOF.
+    _stdin: Option<ChildStdin>,
+    #[cfg(windows)]
+    _job: Option<windows_job::WindowsJobObject>,
 }
 
 impl Engine {
+    /// Non-blocking check whether the engine process has exited unexpectedly.
+    pub fn try_exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            Ok(None) => None,
+            Err(e) => Some(format!("wait error: {e}")),
+        }
+    }
+
     /// Stop the child and wait for it. Idempotent: a child that has already
     /// exited returns `Ok`, because "already gone" is the outcome we wanted.
     pub fn shutdown(&mut self) {
+        // Close the parent-death sentinel pipe first so Python can observe EOF.
+        self._stdin = None;
         // Ask first, briefly. A hard kill alone skipped the engine's own
         // cleanup, so every quit left a lockfile claiming a live engine.
         //
@@ -134,14 +265,22 @@ pub fn start(
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("PRAISONAI_DESKTOP_VERSION", shell_version)
+        .env("EXIT_WITH_PARENT", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Parent-death sentinel on Unix: keep stdin piped and hold the write end
+    // inside `Engine` so that even `SIGKILL` of the shell immediately sends EOF.
+    #[cfg(unix)]
+    command.stdin(Stdio::piped());
     // No console window, and its own process group so stopping the engine also
     // stops what the engine spawned -- a training run must not outlive the app
     // holding a GPU.
     crate::reclaim::no_console(&mut command);
     detach_group(&mut command);
     let mut child = command.spawn().map_err(|e| StartError::Spawn(e.to_string()))?;
+    let stdin_sentinel = child.stdin.take();
+    #[cfg(windows)]
+    let job = windows_job::WindowsJobObject::attach(&child);
 
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -187,7 +326,13 @@ pub fn start(
                     // handing it to the UI, or the first message goes to whatever
                     // else happens to be listening.
                     if let Some(port) = announced.confirm(|port| probe_health(port, shell_version)) {
-                        return Ok(Engine { port, child });
+                        return Ok(Engine {
+                            port,
+                            child,
+                            _stdin: stdin_sentinel,
+                            #[cfg(windows)]
+                            _job: job,
+                        });
                     }
                 }
                 Ok(None) => {}
@@ -246,6 +391,160 @@ pub fn probe_health(port: u16, expected_shell_version: &str) -> bool {
         && crate::health::shell_version_matches(payload, expected_shell_version)
 }
 
+/// Verify an adopted engine's Bearer token and rebind it to the current shell's
+/// computer-use IPC bridge endpoint via `POST /computer/bridge-rebind`.
+///
+/// Returns `true` strictly on HTTP 200 OK.
+pub fn rebind_bridge(
+    port: u16,
+    adopted_token: &str,
+    socket: &str,
+    computer_token: &str,
+) -> bool {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let trimmed = adopted_token.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return false;
+    }
+
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(2000)));
+
+    let body = serde_json::json!({
+        "socket": socket,
+        "computer_token": computer_token,
+    })
+    .to_string();
+
+    let request = format!(
+        "POST /computer/bridge-rebind HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: tauri://localhost\r\n\
+         Authorization: Bearer {trimmed}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    if s.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    let _ = s.read_to_string(&mut response);
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    status == 200
+}
+
+/// Best-effort loopback HTTP GET returning parsed JSON (or raw string) on 2xx.
+pub fn http_get_json(
+    port: u16,
+    path: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+
+    let auth_header = bearer_token
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: tauri://localhost\r\n\
+         {auth_header}\
+         Connection: close\r\n\r\n"
+    );
+    s.write_all(request.as_bytes()).ok()?;
+
+    let mut response = String::new();
+    let _ = s.read_to_string(&mut response);
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let payload = response.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    if payload.is_empty() {
+        return None;
+    }
+    Some(
+        serde_json::from_str(payload)
+            .unwrap_or_else(|_| serde_json::Value::String(payload.to_string())),
+    )
+}
+
+/// Sliding-window restart budget for the runtime engine watchdog.
+///
+/// Permits up to 3 automatic restarts within 5 minutes with exponential-style
+/// backoff `1s -> 3s -> 5s`. Once exhausted within the window, returns `None`
+/// so the watchdog transitions to `"crashed"` instead of looping forever.
+#[derive(Debug, Clone)]
+pub struct RestartBudget {
+    attempts: Vec<Instant>,
+    window: Duration,
+    backoffs: Vec<Duration>,
+}
+
+impl Default for RestartBudget {
+    fn default() -> Self {
+        Self::new(
+            Duration::from_secs(300),
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            ],
+        )
+    }
+}
+
+impl RestartBudget {
+    pub fn new(window: Duration, backoffs: Vec<Duration>) -> Self {
+        Self {
+            attempts: Vec::new(),
+            window,
+            backoffs,
+        }
+    }
+
+    /// Consume the next backoff slot at `now`, or return `None` if all slots
+    /// within the sliding window are already used.
+    pub fn next_backoff(&mut self, now: Instant) -> Option<Duration> {
+        self.attempts
+            .retain(|ts| now.saturating_duration_since(*ts) < self.window);
+        if self.attempts.len() >= self.backoffs.len() {
+            return None;
+        }
+        let delay = self.backoffs[self.attempts.len()];
+        self.attempts.push(now);
+        Some(delay)
+    }
+
+    /// Clear recorded restart attempts (e.g. on user-initiated restart).
+    pub fn reset(&mut self) {
+        self.attempts.clear();
+    }
+}
+
 fn tail(buffer: &str) -> String {
     buffer.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
 }
@@ -297,5 +596,121 @@ mod lossy_reader {
     fn an_empty_stream_yields_nothing_rather_than_hanging() {
         let lines: Vec<String> = read_lines_lossy(&b""[..]).collect();
         assert!(lines.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stage2_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn restart_budget_enforces_three_attempts_with_1s_3s_5s_backoff_in_5m_window() {
+        let mut budget = RestartBudget::default();
+        let t0 = Instant::now();
+        assert_eq!(budget.next_backoff(t0), Some(Duration::from_secs(1)));
+        assert_eq!(
+            budget.next_backoff(t0 + Duration::from_secs(10)),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            budget.next_backoff(t0 + Duration::from_secs(20)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(budget.next_backoff(t0 + Duration::from_secs(30)), None);
+
+        // After 5 minutes pass from the earliest attempt, budget frees up.
+        assert_eq!(
+            budget.next_backoff(t0 + Duration::from_secs(301)),
+            Some(Duration::from_secs(5))
+        );
+        // After 5 minutes from all attempts, backoff resets to 1s.
+        assert_eq!(
+            budget.next_backoff(t0 + Duration::from_secs(700)),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn rebind_bridge_sends_authenticated_post_and_checks_200_ok() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = vec![0u8; 4096];
+            let n = conn.read(&mut req).expect("read");
+            let req_str = String::from_utf8_lossy(&req[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            let _ = conn.write_all(resp.as_bytes());
+            req_str
+        });
+
+        let ok = rebind_bridge(port, "adopt-tok-123", "/tmp/c.sock", "comp-tok-456");
+        assert!(ok, "expected 200 OK rebind to succeed");
+        let raw_req = server.join().unwrap();
+        assert!(raw_req.starts_with("POST /computer/bridge-rebind HTTP/1.1\r\n"), "{raw_req}");
+        assert!(raw_req.contains("Authorization: Bearer adopt-tok-123\r\n"), "{raw_req}");
+        assert!(raw_req.contains("Origin: tauri://localhost\r\n"), "{raw_req}");
+        assert!(raw_req.contains("\"socket\":\"/tmp/c.sock\""), "{raw_req}");
+        assert!(raw_req.contains("\"computer_token\":\"comp-tok-456\""), "{raw_req}");
+
+        // Empty or CRLF-containing tokens must fail fast without accepting.
+        assert!(!rebind_bridge(port, "", "/tmp/c.sock", "comp-tok-456"));
+        assert!(!rebind_bridge(
+            port,
+            "tok\r\nX-Injected: 1",
+            "/tmp/c.sock",
+            "comp-tok-456"
+        ));
+        assert!(!rebind_bridge(
+            port,
+            "tok\nX-Injected: 1",
+            "/tmp/c.sock",
+            "comp-tok-456"
+        ));
+    }
+
+    #[test]
+    fn rebind_bridge_rejects_non_200_responses() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        });
+
+        assert!(!rebind_bridge(port, "bad-tok", "/tmp/c.sock", "comp-tok"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_get_json_returns_parsed_body_on_200_and_none_on_error() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"ok":true,"version":2}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes());
+            req
+        });
+
+        let got = http_get_json(port, "/health", Some("my-tok"), Duration::from_secs(2))
+            .expect("should parse 200 JSON");
+        assert_eq!(got["ok"], serde_json::json!(true));
+        let req = server.join().unwrap();
+        assert!(req.contains("Authorization: Bearer my-tok\r\n"), "{req}");
     }
 }
