@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from praisonaiagents.tools.path_safety import resolve_inside
+
 
 def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
     """Restrict agent_file to PRAISONAI_JOBS_AGENT_ROOT (default: the cwd).
@@ -17,11 +19,14 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
         return agent_file
 
     root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
-
-    resolved = os.path.realpath(os.path.abspath(agent_file))
     root_resolved = os.path.realpath(os.path.abspath(root))
-    if resolved != root_resolved and not resolved.startswith(root_resolved.rstrip(os.sep) + os.sep):
+
+    # The job runner opens agent_file relative to the cwd, not to the root,
+    # so a relative path is made absolute against the cwd before the check.
+    try:
+        resolve_inside(root_resolved, os.path.abspath(agent_file))
+    except ValueError:
         raise ValueError(
             f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
-        )
+        ) from None
     return agent_file

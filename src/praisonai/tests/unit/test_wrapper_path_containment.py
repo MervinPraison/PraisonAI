@@ -105,6 +105,35 @@ def test_jobs_agent_file_defaults_to_cwd(box):
     assert validate_agent_file_path("inside.py") == "inside.py"
 
 
+def test_jobs_agent_file_uses_shared_resolve_inside(box, monkeypatch):
+    """The Jobs check delegates to the shared helper (#7749)."""
+    from praisonai.jobs import path_validation
+
+    calls = []
+    real = path_validation.resolve_inside
+
+    def spy(root, path):
+        calls.append((root, path))
+        return real(root, path)
+
+    monkeypatch.setattr(path_validation, "resolve_inside", spy)
+    assert path_validation.validate_agent_file_path("inside.py") == "inside.py"
+    assert calls == [(os.getcwd(), os.path.join(os.getcwd(), "inside.py"))]
+
+    with pytest.raises(ValueError, match="PRAISONAI_JOBS_AGENT_ROOT"):
+        path_validation.validate_agent_file_path(str(box["dirs"]["sibling"]) + "/x.yaml")
+
+
+def test_jobs_agent_file_relative_path_is_checked_against_cwd(box, monkeypatch):
+    """A relative agent_file is opened from the cwd, so it is checked from there."""
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    monkeypatch.setenv("PRAISONAI_JOBS_AGENT_ROOT", str(box["outside"]))
+    with pytest.raises(ValueError):
+        validate_agent_file_path(f"{MARKER}.py")
+    assert validate_agent_file_path(str(box["outside"] / f"{MARKER}.py"))
+
+
 # --- grep / glob tools: the cwd is the default root ------------------------
 
 
