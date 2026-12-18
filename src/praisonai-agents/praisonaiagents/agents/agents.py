@@ -389,15 +389,6 @@ class _TaskStopped(Exception):
         self.cause = cause
 
 
-def _is_fatal_task_error(exc: BaseException) -> bool:
-    """Return True for exceptions that must always abort the team immediately."""
-    if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-        return True
-    from ..errors import BudgetExceededError
-
-    return isinstance(exc, BudgetExceededError)
-
-
 def _execute_task_handler(agents_instance, task_id):
     """Execute a Task.handler and store the result as the task output.
 
@@ -2179,12 +2170,28 @@ class AgentTeam(SpawnAnnounceProtocol):
         return bool(getattr(task, 'skip_on_failure', False)) or \
             getattr(task, 'on_error', 'stop') == 'continue'
 
+    def _should_propagate_task_error(self, task_id, task, exc: Exception) -> bool:
+        from ..errors import BudgetExceededError, LLMError
+        from ..llm import LLMResponseError
+
+        if isinstance(exc, BudgetExceededError):
+            return True
+        if isinstance(exc, (LLMError, LLMResponseError)):
+            # Agent and Serve callers rely on the original provider error.
+            # The model runtime owns provider retries. Only a task which opts
+            # into graceful failure may let the team handle the error locally.
+            return not (
+                self._should_continue_on_dep_failure(task_id)
+                or self._has_graceful_dependent(task)
+            )
+        return False
+
     def _attempt_execute_task(self, task_id, task):
         """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
         try:
             return self.execute_task(task_id)
-        except BaseException as exc:
-            if _is_fatal_task_error(exc):
+        except Exception as exc:
+            if self._should_propagate_task_error(task_id, task, exc):
                 raise
             task._last_error = exc
             logger.warning(f"Task {task_id} attempt failed: {exc}")
@@ -2194,8 +2201,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
         try:
             return await self.aexecute_task(task_id)
-        except BaseException as exc:
-            if _is_fatal_task_error(exc):
+        except Exception as exc:
+            if self._should_propagate_task_error(task_id, task, exc):
                 raise
             task._last_error = exc
             logger.warning(f"Task {task_id} attempt failed: {exc}")

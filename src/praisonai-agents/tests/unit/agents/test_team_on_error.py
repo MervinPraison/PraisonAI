@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 from praisonaiagents import Agent, AgentTeam, Task
-from praisonaiagents.errors import BudgetExceededError
+from praisonaiagents.errors import BudgetExceededError, LLMError
 
 
 def _patch_fake_chat(monkeypatch, calls, fail_names=()):
@@ -173,3 +173,29 @@ def test_budget_exceeded_error_propagates_even_with_on_error_continue(monkeypatc
     team = AgentTeam(agents=[dummy], tasks=[t1], output="silent")
     with pytest.raises(BudgetExceededError):
         _run(team, entry)
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_default_team_failure_preserves_the_provider_error(monkeypatch, tmp_path, entry):
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    error = LLMError("Provider model unavailable")
+    attempts = []
+
+    def fail(ctx):
+        attempts.append(ctx)
+        raise error
+
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    task = Task(
+        name="report", description="Read fixture", expected_output="report",
+        handler=fail, max_retries=3, retry_delay=0,
+        async_execution=(entry == "astart"),
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    with pytest.raises(LLMError) as caught:
+        _run(team, entry)
+    assert caught.value is error
+    assert len(attempts) == 1
