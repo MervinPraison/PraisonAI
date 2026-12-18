@@ -3293,7 +3293,7 @@ class ComputerRoutesTests(unittest.TestCase):
         drv = _SecureMaskDriver()
 
         def _unmasked_jpeg():
-            return FrameEnvelope(
+            frame = FrameEnvelope(
                 image_bytes=b"\xff\xd8\xff\xe0UNMASKED_PASSWORD_PIXELS\xff\xd9",
                 mime_type="image/jpeg",
                 width=4,
@@ -3303,6 +3303,8 @@ class ComputerRoutesTests(unittest.TestCase):
                 geometry=geom,
                 display_id="main",
             )
+            frame.metadata = {"secure_rects_count": "unavailable"}
+            return frame
 
         def _raw_rgba_frame():
             # 4x4 RGBA solid white pixels (64 bytes)
@@ -3366,6 +3368,7 @@ class ComputerRoutesTests(unittest.TestCase):
             evts_fail = self._parse_sse(raw_fail)
             self.assertEqual(evts_fail[0][0], "error")
             self.assertEqual(evts_fail[0][1].get("code"), "unmaskable_secure_frame")
+            self.assertIsNone(evts_fail[0][1]["diagnostics"]["secure_rects_count"])
             self.assertEqual(len(vlm_frames), 0, "VLM must never receive an unmasked secure frame")
             frames_after = len(list((self.runs_dir / sid / "frames").glob("*")))
             self.assertEqual(

@@ -7169,7 +7169,10 @@ class ComputerManager:
                     # Mask secure/password field pixels before recording or sending to model.
                     safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
                     if not safe_to_emit:
-                        fmeta_diag = getattr(frame, "metadata", None) if frame is not None else None
+                        fmeta_diag = getattr(frame, "metadata", None)
+                        if not isinstance(fmeta_diag, Mapping):
+                            fmeta_diag = {}
+                        reported_count = fmeta_diag.get("secure_rects_count")
                         diag = {
                             "app_name": scrub_text(app_name),
                             "display_id": str(
@@ -7177,19 +7180,11 @@ class ComputerManager:
                                 or display_id
                                 or ""
                             ),
-                            "secure_rects_truncated": bool(
-                                isinstance(fmeta_diag, Mapping)
-                                and fmeta_diag.get("secure_rects_truncated") is True
-                            ),
-                            "secure_rects_masked": bool(
-                                isinstance(fmeta_diag, Mapping)
-                                and fmeta_diag.get("secure_rects_masked") is True
-                            ),
-                            "secure_rects_count": int(
-                                (fmeta_diag.get("secure_rects_count", 0) or 0)
-                                if isinstance(fmeta_diag, Mapping)
-                                else 0
-                            ),
+                            "secure_rects_truncated": fmeta_diag.get("secure_rects_truncated") is True,
+                            "secure_rects_masked": fmeta_diag.get("secure_rects_masked") is True,
+                            "secure_rects_count": reported_count
+                            if type(reported_count) is int and reported_count >= 0
+                            else None,
                             "tree_truncated": bool(getattr(a11y_tree, "truncated", False))
                             if a11y_tree is not None
                             else False,
