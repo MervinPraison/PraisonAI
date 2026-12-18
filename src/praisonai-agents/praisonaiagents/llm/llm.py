@@ -29,8 +29,8 @@ from ..errors import AgentErrorKind, BudgetExceededError, FailoverDecision, Idle
 from ..model_harness.guard import check_model_request
 # Gap 2: Tool call execution imports
 from ..tools.call_executor import (
-    ToolCall, ToolCapacityError, ToolTimeoutError, _run_with_timeout,
-    create_tool_call_executor, run_single_tool_call,
+    ToolCall, ToolCapacityError, ToolTimeoutError, _durable_iteration_kwargs,
+    _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
 from ..tools.schema import build_tool_definition
 from ._helpers import inject_steering, tool_parse_error_message, usage_detail, usage_value
@@ -310,12 +310,6 @@ def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
     ):
         return "error" not in tool_result[0]
     return True
-
-
-def _durable_iteration_kwargs(execute_tool_fn: Callable, index: int) -> Dict[str, int]:
-    if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
-        return {"_durable_iteration_index": index}
-    return {}
 
 
 async def _dispatch_async_tool(
