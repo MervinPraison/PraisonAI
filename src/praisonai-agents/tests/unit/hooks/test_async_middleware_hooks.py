@@ -28,7 +28,7 @@ def _run_tool(manager, calls):
 
 @wrap_tool_call
 async def async_wrap(req, call_next):
-    resp = call_next(req)
+    resp = await call_next(req)
     resp.result = resp.result.upper()
     return resp
 
@@ -115,3 +115,57 @@ def test_agent_execute_tool_runs_async_wrap_middleware(monkeypatch):
     assert calls == [5]
     assert asyncio.run(agent.execute_tool_async("charge_card", {"amount": 5})) == "CHARGED 5"
     assert calls == [5, 5]
+
+
+@pytest.mark.asyncio
+async def test_async_tool_hooks_keep_the_callers_loop(monkeypatch):
+    from praisonaiagents import Agent, tool
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    loop = asyncio.get_running_loop()
+    fixture = loop.create_future()
+    events = []
+
+    @before_tool
+    async def wait_for_arguments(request):
+        assert asyncio.get_running_loop() is loop
+        request.arguments["amount"] = await fixture
+        events.append("before")
+        return request
+
+    @wrap_tool_call
+    def sync_outer(request, call_next):
+        events.append("sync start")
+        response = call_next(request)
+        events.append("sync end")
+        return response
+
+    @wrap_tool_call
+    async def async_inner(request, call_next):
+        assert asyncio.get_running_loop() is loop
+        events.append("async start")
+        response = await call_next(request)
+        events.append("async end")
+        return response
+
+    @after_tool
+    async def finish(response):
+        assert asyncio.get_running_loop() is loop
+        events.append("after")
+        return response
+
+    @tool
+    async def double(amount: int) -> int:
+        """Double an amount."""
+        assert asyncio.get_running_loop() is loop
+        events.append("tool")
+        return 2 * amount
+
+    agent = Agent(
+        name="a", instructions="x", tools=[double],
+        hooks=[wait_for_arguments, sync_outer, async_inner, finish], output="silent",
+    )
+    loop.call_soon(fixture.set_result, 4)
+    result = await asyncio.wait_for(agent.execute_tool_async("double", {"amount": 5}), 3)
+    assert result == 8
+    assert events == ["before", "sync start", "async start", "tool", "after", "async end", "sync end"]

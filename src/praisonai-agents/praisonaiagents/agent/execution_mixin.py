@@ -1915,10 +1915,12 @@ Write the complete compiled report:"""
         The middleware manager and its ``wrap_tool_call`` chain are synchronous
         by contract, so they run in a thread-pool worker; the innermost handler
         schedules the actual async execution back on the current running loop
-        and blocks the worker on the result. This preserves short-circuit,
+        and blocks the worker on the result. Async hooks run on that same
+        loop and await their continuation. This preserves short-circuit,
         audit, and argument-mutation semantics for async tools.
         """
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
+        from ..hooks.middleware import _hook_awaitable_resolver
 
         loop = asyncio.get_running_loop()
         request = ToolRequest(
@@ -1978,8 +1980,23 @@ Write the complete compiled report:"""
             _handled.append(result)
             return ToolResponse(tool_name=req.tool_name, result=result)
 
+        def _resolve_hook(value):
+            async def await_value():
+                return await value
+
+            future = asyncio.run_coroutine_threadsafe(await_value(), loop)
+            try:
+                return future.result(timeout=worker_timeout)
+            except BaseException:
+                future.cancel()
+                raise
+
         def _run_chain():
-            return manager.execute_tool_call(request, _final_handler)
+            token = _hook_awaitable_resolver.set(_resolve_hook)
+            try:
+                return manager.execute_tool_call(request, _final_handler)
+            finally:
+                _hook_awaitable_resolver.reset(token)
 
         # run_in_executor does not copy ContextVars (unlike asyncio.to_thread);
         # run the chain in a copy of the caller's context so hooked async tools

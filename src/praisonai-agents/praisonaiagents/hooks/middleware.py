@@ -31,6 +31,7 @@ Usage:
 
 import asyncio
 import inspect
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, TypeVar, Generic
 from functools import wraps
@@ -106,6 +107,11 @@ AfterToolFn = Callable[[ToolResponse], ToolResponse]
 WrapToolCallFn = Callable[[ToolRequest, Callable[[ToolRequest], ToolResponse]], ToolResponse]
 
 
+_hook_awaitable_resolver: ContextVar[Optional[Callable]] = ContextVar(
+    "_hook_awaitable_resolver", default=None,
+)
+
+
 def _resolve(value: Any) -> Any:
     """Return ``value``, or its result when it is awaitable.
 
@@ -115,6 +121,9 @@ def _resolve(value: Any) -> Any:
     replacing the request, the response or the tool result.
     """
     if inspect.isawaitable(value):
+        resolver = _hook_awaitable_resolver.get()
+        if resolver is not None:
+            return resolver(value)
         from ..utils.async_bridge import run_coroutine_from_any_context
 
         return run_coroutine_from_any_context(value)
@@ -154,7 +163,14 @@ class MiddlewareChain:
             middleware = self._middlewares[index]
             next_handler = build_chain(index + 1)
             
+            async def await_next(req: Any) -> Any:
+                import asyncio
+
+                return await asyncio.to_thread(next_handler, req)
+
             def handler(req: Any) -> Any:
+                if inspect.iscoroutinefunction(middleware):
+                    return _resolve(middleware(req, await_next))
                 return _resolve(middleware(req, next_handler))
             
             return handler
@@ -244,7 +260,8 @@ def wrap_model_call(func: WrapModelCallFn) -> WrapModelCallFn:
     """Decorator to mark a function as a wrap_model_call middleware.
     
     The function receives (request, call_next) and should call call_next(request)
-    to continue the chain, or return early to short-circuit.
+    to continue the chain, or return early to short-circuit. An async
+    middleware awaits call_next(request).
     
     Example:
         @wrap_model_call
@@ -295,7 +312,8 @@ def wrap_tool_call(func: WrapToolCallFn) -> WrapToolCallFn:
     """Decorator to mark a function as a wrap_tool_call middleware.
     
     The function receives (request, call_next) and should call call_next(request)
-    to continue the chain, or return early to short-circuit.
+    to continue the chain, or return early to short-circuit. An async
+    middleware awaits call_next(request).
     
     Example:
         @wrap_tool_call
