@@ -68,12 +68,12 @@ def parse_completion(data):
 
 
 class _Tree:
-    """What a completion's views (and their shallow copies) share: an edit counter and handed-out lists."""
+    """What a completion's views (and their shallow copies) share: the lists handed out."""
 
-    __slots__ = ("version", "lists")
+    __slots__ = ("lists",)
 
     def __init__(self):
-        self.version, self.lists = 0, []  # lists: (JSON parent, name, list handed out)
+        self.lists = []  # (JSON parent, name, list handed out)
 
     def flush(self):
         """Write in-place edits of handed-out lists back to the JSON."""
@@ -82,7 +82,6 @@ class _Tree:
             if not isinstance(old, list) or len(old) != len(items) \
                     or any(a is not (b._raw if isinstance(b, FastView) else b) for a, b in zip(old, items)):
                 parent[name] = [v._raw if isinstance(v, FastView) else v for v in items]
-                self.version += 1
 
     def forget(self, parent, name):
         """``parent[name]`` was assigned: the list handed out for it no longer counts."""
@@ -135,13 +134,13 @@ class FastView:
     included, show up wherever the SDK object would show them.
     """
 
-    __slots__ = ("_raw", "_kind", "_tree", "_origin", "_kids", "_cache")
+    __slots__ = ("_raw", "_kind", "_tree", "_origin", "_kids")
 
     __hash__ = None  # unhashable, like the SDK's models
 
     def __init__(self, raw, kind="ChatCompletion", tree=None, origin=None):
         for name, value in (("_raw", raw), ("_kind", kind), ("_tree", tree or _Tree()),
-                            ("_origin", origin), ("_kids", {}), ("_cache", (-1, None))):
+                            ("_origin", origin), ("_kids", {})):
             object.__setattr__(self, name, value)
 
     def _wrap(self, name, value):
@@ -180,7 +179,6 @@ class FastView:
         self._tree.forget(self._raw, name)
         self._raw[name] = value
         self._kids[name] = value  # read back as assigned, as on the SDK object
-        self._tree.version += 1  # every SDK object built from this tree is stale
 
     def __reduce__(self):
         self._tree.flush()
@@ -188,6 +186,9 @@ class FastView:
 
     def __copy__(self):
         """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
+        for name in self._raw:  # wrap nested objects now, so the copy shares them rather than re-wrapping
+            if _CHILD.get((self._kind, name)) and name not in self._kids:
+                getattr(self, name)
         self._tree.flush()
         new = FastView(dict(self._raw), self._kind, self._tree, self._origin)  # same tree: shared edits count
         object.__setattr__(new, "_kids", dict(self._kids))
@@ -216,13 +217,10 @@ class FastView:
         return _child_class(parent_cls, name)
 
     def _sdk_object(self):
-        tree = self._tree
-        tree.flush()
-        version, obj = self._cache
-        if version != tree.version or obj is None:
-            obj = build_sdk_object(to_sdk(self._raw), self._sdk_class())  # assigned views become SDK objects
-            object.__setattr__(self, "_cache", (tree.version, obj))
-        return obj
+        # Built afresh each time: a list assigned to a field can be edited in place with no
+        # signal back to the view, so a cached object could show stale fields.
+        self._tree.flush()
+        return build_sdk_object(to_sdk(self._raw), self._sdk_class())  # assigned views become SDK objects
 
     def __repr__(self):
         return repr(self._sdk_object())

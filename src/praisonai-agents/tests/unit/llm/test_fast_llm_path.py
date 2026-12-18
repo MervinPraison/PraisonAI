@@ -877,3 +877,26 @@ def test_list_edits_reassignments_and_shared_copies_match_the_sdk(monkeypatch, t
         message.tool_calls.clear()
         results.append(response.model_dump())
     assert results[:2] == results[2:]
+
+
+def test_view_list_edits_after_copy_or_assignment_reach_model_dump(monkeypatch, transport):
+    import copy
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    script = [(200, {}, completion(tool_calls=[call]))]
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer(script * 2)
+    try:
+        response = _plain_create(server.url)
+        shallow = copy.copy(response)  # copied before choices is read
+        response.choices[0].message.tool_calls.clear()
+        shallow.choices[0].message.tool_calls  # noqa: B018 - read through the copy too
+        assert response.model_dump()["choices"][0]["message"]["tool_calls"] == []
+
+        message = _plain_create(server.url).choices[0].message
+        assigned = [message.tool_calls[0]]
+        message.tool_calls = assigned
+        assert len(message.model_dump()["tool_calls"]) == 1
+        assigned.clear()  # in place, after a dump
+        assert message.model_dump()["tool_calls"] == []
+    finally:
+        server.close()
