@@ -39,7 +39,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3799 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1878 |
+| ✅ Execution | 3 | 5 | 1882 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2718 |
 | ✅ Flow | 1 | 3 | 811 |
@@ -50,8 +50,8 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Image | 1 | 12 | 1848 |
 | ✅ Knowledge | 4 | 17 | 5494 |
 | ✅ LLM | 3 | 19 | 7407 |
-| ✅ Loops | 4 | 5 | 1604 |
-| ✅ MCP | 1 | 70 | 18147 |
+| ✅ Loops | 4 | 5 | 1616 |
+| ✅ MCP | 1 | 70 | 18148 |
 | ✅ Memory | 6 | 17 | 6813 |
 | ✅ OCR | 2 | 1 | 237 |
 | ✅ Observability | 2 | 24 | 2938 |
