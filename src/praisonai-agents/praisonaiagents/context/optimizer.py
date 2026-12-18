@@ -428,8 +428,12 @@ class NonDestructiveOptimizer(BaseOptimizer):
         system_msgs = [m for m in messages if m.get("role") == "system"]
         other_msgs = [m for m in messages if m.get("role") != "system"]
         
-        # Keep recent, tag older
+        # Keep recent, tag older. Don't start the kept window on a tool result
+        # whose assistant ``tool_calls`` message would be tagged: the effective
+        # history would then begin on an orphaned tool message (Issue #3089).
         keep_start = max(0, len(other_msgs) - self.preserve_recent)
+        while 0 < keep_start < len(other_msgs) and other_msgs[keep_start].get("role") == "tool":
+            keep_start -= 1
         
         result = []
         tagged_count = 0
