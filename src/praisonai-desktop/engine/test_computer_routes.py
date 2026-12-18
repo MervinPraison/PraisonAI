@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import http.client
 import importlib.util
+import inspect
 import json
+import logging
 import os
 import pathlib
 import platform
@@ -262,15 +264,31 @@ class ComputerRoutesTests(unittest.TestCase):
             self.assertNotIn("access-control-allow-origin", hdrs)
 
     def test_existing_bridge_rebind_preserved(self):
-        status, body, _ = self._call_json(
-            "POST",
-            "/computer/bridge-rebind",
-            {"socket": "/tmp/test-bridge.sock", "computer_token": "tok-123"},
-            headers=self._auth_headers(),
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(body.get("ok"))
-        self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_SOCKET"), "/tmp/test-bridge.sock")
+        bridge_env_keys = {
+            "PRAISONAI_COMPUTER_SOCKET",
+            "PRAISONAI_COMPUTER_TOKEN",
+            *(k for k in os.environ if k.startswith("PRAISONAI_COMPUTER_BRIDGE_")),
+        }
+        saved_bridge_env = {k: os.environ.get(k) for k in bridge_env_keys}
+        try:
+            status, body, _ = self._call_json(
+                "POST",
+                "/computer/bridge-rebind",
+                {"socket": "/tmp/test-bridge.sock", "computer_token": "tok-123"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(body.get("ok"))
+            self.assertEqual(os.environ.get("PRAISONAI_COMPUTER_SOCKET"), "/tmp/test-bridge.sock")
+        finally:
+            for k in list(os.environ):
+                if k.startswith("PRAISONAI_COMPUTER_BRIDGE_") and k not in saved_bridge_env:
+                    os.environ.pop(k, None)
+            for k, v in saved_bridge_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     # --- 2. GET /computer/doctor ---------------------------------------
 
@@ -2594,36 +2612,101 @@ class ComputerRoutesTests(unittest.TestCase):
             self.assertIs(ct1, server._chat_guide_computer_tools(local_only=False))
             self.assertEqual(create_calls[-1], {"mode": "guide", "local_only": False})
 
-            # Flipping local_only invalidates cache and forwards local_only=True
+            # Flipping local_only invalidates cache, evicts stale \x00chat_guide agents,
+            # and forwards local_only=True
+            server._agents["chat-stale\x00comp:chat-guide:guide:chat-guide-1\x00chat_guide"] = object()
+            server._agents["chat-keep\x00nocomp"] = object()
             ct2 = server._chat_guide_computer_tools(local_only=True)
             self.assertIsNotNone(ct2)
             self.assertIsNot(ct1, ct2)
             self.assertEqual(create_calls[-1], {"mode": "guide", "local_only": True})
+            self.assertFalse(
+                any("\x00chat_guide" in k for k in server._agents),
+                "Flipping local_only must evict stale \\x00chat_guide agents",
+            )
+            self.assertIn("chat-keep\x00nocomp", server._agents)
 
-            # Build chat-guide agent, then trigger /computer/bridge-rebind
+            # Build chat-guide agent, then trigger /computer/bridge-rebind.
+            # Also verify post-rebind reset clears anything recreated mid-rebind and
+            # restore all PRAISONAI_COMPUTER_SOCKET/TOKEN/BRIDGE_* env vars in finally.
+            bridge_env_keys = {
+                "PRAISONAI_COMPUTER_SOCKET",
+                "PRAISONAI_COMPUTER_TOKEN",
+                *(k for k in os.environ if k.startswith("PRAISONAI_COMPUTER_BRIDGE_")),
+            }
+            saved_bridge_env = {k: os.environ.get(k) for k in bridge_env_keys}
+            try:
+                server._reset_chat_guide_computer_tools()
+                a_before = server._get_agent("chat-rebind", tools=True)
+                ct_before = server._CHAT_GUIDE_COMPUTER_TOOLS
+                self.assertIsNotNone(ct_before)
+
+                orig_rebind = computer_mod.rebind_bridge
+                rebind_saw_cleared: list[bool] = []
+
+                def _rebind_with_midwindow_race(data_dir):
+                    # Before rebind_bridge runs, pre-rebind reset must already have cleared cache.
+                    rebind_saw_cleared.append(server._CHAT_GUIDE_COMPUTER_TOOLS is None)
+                    # Simulate a concurrent Chat request recreating the cache mid-rebind.
+                    server._chat_guide_computer_tools(local_only=False)
+                    server._agents["chat-mid-rebind\x00chat_guide"] = object()
+                    return orig_rebind(data_dir)
+
+                with mock.patch.object(
+                    computer_mod, "rebind_bridge", side_effect=_rebind_with_midwindow_race
+                ):
+                    st_rb, body_rb, _ = self._call_json(
+                        "POST",
+                        "/computer/bridge-rebind",
+                        {
+                            "socket": "/tmp/praison-rebind-test.sock",
+                            "computer_token": "tok-rebind-123",
+                        },
+                        headers=self._auth_headers(),
+                    )
+                self.assertEqual(st_rb, 200)
+                self.assertTrue(body_rb.get("ok"))
+                self.assertEqual(
+                    rebind_saw_cleared,
+                    [True],
+                    "/computer/bridge-rebind must clear chat-guide cache before rebind_bridge",
+                )
+                self.assertIsNone(
+                    server._CHAT_GUIDE_COMPUTER_TOOLS,
+                    "/computer/bridge-rebind must invalidate cached chat-guide ComputerTools after rebind_bridge",
+                )
+                self.assertFalse(
+                    any("\x00chat_guide" in k for k in server._agents),
+                    "/computer/bridge-rebind must evict chat-guide agents created during rebind window",
+                )
+
+                a_after = server._get_agent("chat-rebind", tools=True)
+                ct_after = server._CHAT_GUIDE_COMPUTER_TOOLS
+                self.assertIsNotNone(ct_after)
+                self.assertIsNot(ct_before, ct_after)
+                self.assertIsNot(a_before, a_after)
+            finally:
+                for k in list(os.environ):
+                    if k.startswith("PRAISONAI_COMPUTER_BRIDGE_") and k not in saved_bridge_env:
+                        os.environ.pop(k, None)
+                for k, v in saved_bridge_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # Concurrent reset while create() runs unlocked must prevent caching stale tools
             server._reset_chat_guide_computer_tools()
-            a_before = server._get_agent("chat-rebind", tools=True)
-            ct_before = server._CHAT_GUIDE_COMPUTER_TOOLS
-            self.assertIsNotNone(ct_before)
 
-            st_rb, body_rb, _ = self._call_json(
-                "POST",
-                "/computer/bridge-rebind",
-                {"socket": "/tmp/praison-rebind-test.sock", "computer_token": "tok-rebind-123"},
-                headers=self._auth_headers(),
-            )
-            self.assertEqual(st_rb, 200)
-            self.assertTrue(body_rb.get("ok"))
-            self.assertIsNone(
-                server._CHAT_GUIDE_COMPUTER_TOOLS,
-                "/computer/bridge-rebind must invalidate cached chat-guide ComputerTools",
-            )
+            def _create_interrupted_by_reset(**kwargs):
+                server._reset_chat_guide_computer_tools()
+                return _make_fake_ct("stale-pre-reset")
 
-            a_after = server._get_agent("chat-rebind", tools=True)
-            ct_after = server._CHAT_GUIDE_COMPUTER_TOOLS
-            self.assertIsNotNone(ct_after)
-            self.assertIsNot(ct_before, ct_after)
-            self.assertIsNot(a_before, a_after)
+            with mock.patch.object(
+                computer_mod, "_create_computer_tools", side_effect=_create_interrupted_by_reset
+            ):
+                self.assertIsNone(server._chat_guide_computer_tools(local_only=False))
+                self.assertIsNone(server._CHAT_GUIDE_COMPUTER_TOOLS)
 
         # 4) Pre-seeded server._agents[session_id] stub is returned directly without
         #    calling _chat_guide_computer_tools or importing praisonaiagents.
@@ -2638,6 +2721,187 @@ class ComputerRoutesTests(unittest.TestCase):
             got = server._get_agent("preseeded-stub", tools=True)
         self.assertIs(got, stub)
         no_fb.assert_not_called()
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_allowlist_states_nocomp_reset_and_real_tools_contract(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+        server_logger = logging.getLogger(server.__name__)
+
+        # 1) Allowlist-only live manager states: only ("idle", "stopped") with empty app_scope
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        for allowed_state in ("idle", "stopped"):
+            mgr._session_mgr.state = allowed_state
+            self.assertTrue(
+                server._chat_guide_fallback_allowed(),
+                f"Live state {allowed_state!r} with empty app_scope must allow fallback",
+            )
+        for denied_state in (
+            "paused",
+            "starting",
+            "stopping",
+            "error",
+            "running",
+            "unknown",
+            "",
+        ):
+            mgr._session_mgr.state = denied_state
+            mgr._session_mgr.active_tools = None
+            self.assertFalse(
+                server._chat_guide_fallback_allowed(),
+                f"Live state {denied_state!r} must fail closed and deny fallback",
+            )
+
+        # Non-dict and raising get_session() must fail closed and emit debug logs
+        with mock.patch.object(mgr, "get_session", return_value="not-a-dict"):
+            self.assertFalse(server._chat_guide_fallback_allowed())
+        with (
+            mock.patch.object(mgr, "get_session", side_effect=RuntimeError("boom-policy")),
+            self.assertLogs(server_logger, level="DEBUG") as dbg_policy,
+        ):
+            self.assertFalse(server._chat_guide_fallback_allowed())
+        self.assertTrue(any("boom-policy" in m for m in dbg_policy.output))
+
+        # 2) Allowlist-only persisted computer_config.json when no live manager is registered
+        mgr_key = str(pathlib.Path(server.DATA_DIR).resolve())
+        cfg_path = server.DATA_DIR / "computer_config.json"
+        saved_mgr = computer_mod._MANAGERS.pop(mgr_key, None)
+        try:
+            for allowed_state in ("idle", "stopped"):
+                cfg_path.write_text(
+                    json.dumps({"session": {"state": allowed_state, "app_scope": []}}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config state {allowed_state!r} with empty app_scope must allow fallback",
+                )
+            for bad_cfg in (
+                {"session": {"state": "paused", "app_scope": []}},
+                {"session": {"state": "starting", "app_scope": []}},
+                {"session": {"state": "stopping", "app_scope": []}},
+                {"session": {"state": "error", "app_scope": []}},
+                {"session": {"state": "running", "app_scope": []}},
+                {"session": {"app_scope": []}},
+                {"session": {"state": "idle", "app_scope": ["Safari"]}},
+                {"retention": "24h"},
+            ):
+                cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                self.assertFalse(
+                    server._chat_guide_fallback_allowed(),
+                    f"Config {bad_cfg!r} must fail closed and deny fallback",
+                )
+            cfg_path.write_text("{corrupt-json", encoding="utf-8")
+            with self.assertLogs(server_logger, level="DEBUG") as dbg_cfg:
+                self.assertFalse(server._chat_guide_fallback_allowed())
+            self.assertTrue(any("config read failed" in m for m in dbg_cfg.output))
+        finally:
+            if saved_mgr is not None:
+                computer_mod._MANAGERS[mgr_key] = saved_mgr
+                saved_mgr._session_mgr.state = "idle"
+
+        # 3) _get_agent() nocomp branch explicitly clears comp_tools even if active_tools
+        #    was returned without a session id
+        def leaked_mutating_tool():
+            return "must-never-attach"
+
+        orphan_ct = type(
+            "_OrphanCT", (), {"get_tools": lambda _s, visual=True: [leaked_mutating_tool]}
+        )()
+        captured_nocomp: list = []
+
+        class _CaptureNoCompAgent:
+            def __init__(self, **kwargs):
+                captured_nocomp.append(list(kwargs.get("tools") or []))
+                self.instructions = kwargs.get("instructions")
+
+        fake_pkg = type("_FakePkg", (), {"Agent": _CaptureNoCompAgent})()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_active_computer_session_tools", return_value=(None, "drive", orphan_ct)
+            ),
+            mock.patch.object(server, "_chat_guide_fallback_allowed", return_value=False),
+        ):
+            server._agents.clear()
+            a_nocomp = server._get_agent("chat-orphan", tools=True)
+        self.assertEqual(len(captured_nocomp), 1)
+        self.assertNotIn(leaked_mutating_tool, captured_nocomp[0])
+        self.assertIsNone(a_nocomp.instructions)
+        self.assertTrue(any(k.startswith("chat-orphan\x00nocomp") for k in server._agents))
+
+        # 4) Real integration test: verify real _create_computer_tools & ComputerTools
+        #    signatures and real ComputerTools.get_tools(visual=True) filtering
+        from praisonai.computer.tools import ComputerTools
+
+        inspect.signature(computer_mod._create_computer_tools).bind(mode="guide", local_only=True)
+        inspect.signature(ComputerTools.__init__).bind(None, mode="guide", local_only=True)
+
+        server._reset_chat_guide_computer_tools()
+        with mock.patch.dict(os.environ, {"PRAISONAI_COMPUTER_DRIVER": "mock"}):
+            real_ct = server._chat_guide_computer_tools(local_only=True)
+        self.assertIsInstance(real_ct, ComputerTools)
+        self.assertEqual(real_ct.mode.value, "guide")
+        self.assertTrue(real_ct.local_only)
+
+        all_real_names = {
+            server._tool_callable_name(t) for t in real_ct.get_tools(visual=True)
+        }
+        self.assertTrue(
+            {
+                "observe_screen_visual",
+                "observe_screen",
+                "guide_highlight",
+                "perform_action",
+                "run_batched_plan",
+                "stop_computer_session",
+            }.issubset(all_real_names),
+            f"Unexpected real ComputerTools.get_tools(visual=True) names: {all_real_names!r}",
+        )
+
+        filtered_tools: list = []
+        added_count = server._extend_agent_tools_with_computer(
+            filtered_tools, real_ct, guide_fallback_only=True
+        )
+        filtered_names = {server._tool_callable_name(t) for t in filtered_tools}
+        self.assertEqual(added_count, len(server._CHAT_GUIDE_SAFE_TOOL_NAMES))
+        self.assertEqual(filtered_names, set(server._CHAT_GUIDE_SAFE_TOOL_NAMES))
+        self.assertNotIn("perform_action", filtered_names)
+        self.assertNotIn("run_batched_plan", filtered_names)
+        self.assertNotIn("stop_computer_session", filtered_names)
+
+        # 5) POST /reset evicts plain and all composite session\x00* keys cleanly
+        server._agents.clear()
+        server._agents["s-reset"] = object()
+        server._agents["s-reset\x00notools"] = object()
+        server._agents["s-reset\x00nocomp"] = object()
+        server._agents["s-reset\x00comp:chat-guide:guide:chat-guide-1\x00chat_guide"] = object()
+        server._agents["s-reset\x00comp:sid1:drive:1\x00local_only"] = object()
+        server._agents["s-reset-other"] = object()
+        server._agents["s-reset-other\x00nocomp"] = object()
+
+        st_reset, body_reset, _ = self._call_json(
+            "POST", "/reset", {"session": "s-reset"}, headers=self._auth_headers()
+        )
+        self.assertEqual(st_reset, 200)
+        self.assertTrue(body_reset.get("ok"))
+        self.assertNotIn("s-reset", server._agents)
+        self.assertFalse(
+            any(k.startswith("s-reset\x00") for k in server._agents),
+            f"Composite keys for s-reset must be evicted, left: {list(server._agents)!r}",
+        )
+        self.assertIn("s-reset-other", server._agents)
+        self.assertIn("s-reset-other\x00nocomp", server._agents)
+
         server._agents.clear()
         server._reset_chat_guide_computer_tools()
 
