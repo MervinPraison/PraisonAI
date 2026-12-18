@@ -22,6 +22,14 @@ def _env():
     os.environ.setdefault("OPENAI_API_KEY", "sk-bench")
 
 
+def info():
+    """Whether the run took the PRAISONAI_NATIVE fast path, which never imports the openai SDK."""
+    import sys
+    if os.environ.get("PRAISONAI_NATIVE", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return {}
+    return {"native_active": "openai" not in sys.modules}
+
+
 def make_agent(instructions, tools=False):
     _env()
     return _m["Agent"](instructions=instructions, model=MODEL, output="silent",

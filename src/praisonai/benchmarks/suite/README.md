@@ -31,6 +31,12 @@ python src/praisonai/benchmarks/suite/bench.py run --profile standard --competit
 # Release run: more repeats, rigorous pyperf, container images
 python src/praisonai/benchmarks/suite/bench.py run --profile full
 
+# PRAISONAI_NATIVE fast path: B (today's path) vs C (same checkout, flag on), B/B noise repeat.
+# C runs only when named; a C run that imports the openai SDK is flagged in the compare.
+python src/praisonai/benchmarks/suite/bench.py run --profile native --out results/native
+python src/praisonai/benchmarks/suite/bench.py compare results/native/results.json results/native/results.json \
+    --baseline-id praisonaiagents-B --candidate-id praisonaiagents-C
+
 # A subset (naming an id from competitors.json includes it)
 python src/praisonai/benchmarks/suite/bench.py run --frameworks praisonaiagents-B,openai-direct
 

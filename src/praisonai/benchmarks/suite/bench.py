@@ -54,6 +54,13 @@ PROFILES = {
                      install_repeats=1, single_n=200, tool_n=100, flow_n=30, warmup=20,
                      conc_levels="1,4,16,32", conc_per_slot=25, soak_n=3000, history_turns=200,
                      first_task_runs=10, container=False, static=True, vulns=True, rust=True, npm=True),
+    # Native fast path: B (today's path) vs C (same checkout, PRAISONAI_NATIVE=1), with a B/B noise repeat.
+    "native": dict(frameworks="praisonaiagents-B,praisonaiagents-C,openai-direct", rounds=7,
+                   pyperf="--processes 8 --values 3 --warmups 1", startup_rounds=3,
+                   install_repeats=1, single_n=100, tool_n=50, flow_n=20, warmup=10,
+                   conc_levels="1,4,16,32", conc_per_slot=25, soak_n=1000, history_turns=100,
+                   first_task_runs=20, container=False, static=False, vulns=False, rust=False, npm=False,
+                   aa="praisonaiagents-B"),
     # Release check: more repeats, containers, more pyperf processes.
     "full": dict(frameworks="all", rounds=7, pyperf="--processes 8 --values 3 --warmups 1", startup_rounds=5,
                  install_repeats=3, single_n=500, tool_n=200, flow_n=50, warmup=50,
@@ -197,6 +204,8 @@ def summarize(values: list[float]) -> dict:
 def env_with(extra: dict | None = None, proxy_port: int | None = None) -> dict:
     e = dict(os.environ)
     e.update(BENCH_ENV)
+    for k in [k for k in e if k.upper().startswith("PRAISONAI_NATIVE")]:
+        del e[k]  # only a target's own "env" may switch the native path on
     e.pop("PYTHONDONTWRITEBYTECODE", None)
     for k in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
         e.pop(k, None)
@@ -305,6 +314,7 @@ class PythonTarget:
         self.venv = self.dir / "venv"
         self.install = [s.replace("{repo}", str(REPO)) for s in spec["install"]]
         self.adapter = HERE / "adapters" / spec["adapter"]
+        self.env = dict(spec.get("env") or {})  # per-target settings, e.g. PRAISONAI_NATIVE=1 for C
         self.result: dict = {"id": self.id, "label": spec["label"], "group": spec.get("group"),
                              "install_spec": spec["install"], "metrics": {}, "workloads": {},
                              "notes": [], "errors": []}
@@ -517,7 +527,8 @@ class PythonTarget:
                "--base-url", self.mock.base_url, "--out", out, "--log", self.dir / f"log-{workload}.txt"]
         for k, v in params.items():
             cmd += ["--param", f"{k}={v}"]
-        return run_worker(cmd, env=env_with({"BENCH_LIVE": "1"} if self.live else None, proxy_port=self.mock.port),
+        extra = {**self.env, **({"BENCH_LIVE": "1"} if self.live else {})}
+        return run_worker(cmd, env=env_with(extra, proxy_port=self.mock.port),
                           timeout=timeout, cwd=cwd or self.cwd, out=out)
 
     def wants(self, workload: str) -> bool:
@@ -529,7 +540,8 @@ class PythonTarget:
         cmd = [tools_py, "-m", "pyperf", "command", *self.cfg["pyperf"].split(), "--copy-env", "-q",
                "--name", name, "-o", out, *argv]
         try:
-            run(cmd, env=env_with(proxy_port=self.mock.port if self.mock else None), timeout=3600, cwd=self.cwd)
+            run(cmd, env=env_with(self.env, proxy_port=self.mock.port if self.mock else None), timeout=3600,
+                cwd=self.cwd)
             data = json.loads(out.read_text())
             vals = [v * 1e3 for r in data["benchmarks"][0]["runs"] for v in r.get("values", [])]
             # Startup is measured in several rounds interleaved across targets; the
@@ -753,7 +765,8 @@ def startup_metrics(t: PythonTarget, tools_py: Path, first_round: bool) -> None:
         return
     # import-time attribution (one run of -X importtime)
     with contextlib.suppress(Exception):
-        r = run([t.py, "-X", "importtime", "-c", t.spec["import_agent"]], env=env_with(), check=False, cwd=t.cwd)
+        r = run([t.py, "-X", "importtime", "-c", t.spec["import_agent"]], env=env_with(getattr(t, "env", None)),
+                check=False, cwd=t.cwd)
         rows = []
         for line in r.stderr.splitlines():
             if line.startswith("import time:") and "|" in line:
@@ -794,7 +807,8 @@ def _run_benchmarks(args, work: Path) -> Path:
     for f in comp:
         f.setdefault("group", "comparison")
     if wanted == "all":
-        chosen = [f for f in pool if with_comp or f["id"] not in comp_ids]
+        # Opt-in targets (e.g. C, the native fast path) run only when named or by their profile.
+        chosen = [f for f in pool if (with_comp or f["id"] not in comp_ids) and not f.get("opt_in")]
     else:
         chosen = [f for f in pool if f["id"] in names or (args.competitors and f["id"] in comp_ids)]
     do_rust = not args.no_rust and not args.live and (

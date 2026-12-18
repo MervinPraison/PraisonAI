@@ -503,6 +503,8 @@ def main():
         try:
             silence(a.log)
             result.update(WORKLOADS[a.workload](ad, a, p))
+            if hasattr(ad, "info"):  # e.g. whether the native fast path really served the run
+                result.update(ad.info())
             result["status"] = "ok"
         except Exception as e:  # recorded, never fatal to the suite
             import traceback
