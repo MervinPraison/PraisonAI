@@ -148,6 +148,29 @@ def _get_openai_classes():
     return openai.OpenAI, openai.AsyncOpenAI
 
 
+_SDK_CLASS_GETTERS = (_get_openai, _get_openai_classes)
+
+
+def _native_flag():
+    """True when PRAISONAI_NATIVE turns the fast path on (unset: no import)."""
+    if not os.environ.get("PRAISONAI_NATIVE"):
+        return False
+    from ._fast_client import native_flag_on
+    return native_flag_on()
+
+
+def _fast_or_sdk(owner, build, is_async):
+    """The opt-in fast client (PRAISONAI_NATIVE=1 with a transport), else ``build()``."""
+    if not _native_flag():
+        return build()
+    from . import _fast_client
+    transport = _fast_client.get_llm_transport()
+    if transport is None or (_get_openai, _get_openai_classes) != _SDK_CLASS_GETTERS:
+        return build()  # flag off, no transport, or a test replaced the SDK classes
+    cls = _fast_client.AsyncFastOpenAIClient if is_async else _fast_client.FastOpenAIClient
+    return cls(owner.api_key, owner.base_url, owner.max_retries, getattr(owner, "timeout", None), build)
+
+
 from ..agent.tool_execution import (
     _content_part_to_data_uri,
     _coerce_parts,
@@ -807,13 +830,16 @@ class OpenAIClient:
         """
         check_model_request(getattr(self, "model", None), "openai.chat.completions")
         if self._sync_client is None:
-            OpenAI, _ = _get_openai_classes()
             client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
             if self.max_retries is not None:
                 client_kwargs["max_retries"] = self.max_retries
             if getattr(self, "timeout", None) is not None:
                 client_kwargs["timeout"] = self.timeout
-            self._sync_client = OpenAI(**client_kwargs)
+
+            def build():
+                OpenAI, _ = _get_openai_classes()
+                return OpenAI(**client_kwargs)
+            self._sync_client = _fast_or_sdk(self, build, is_async=False)
         return self._sync_client
     
     @property
@@ -851,7 +877,6 @@ class OpenAIClient:
             ):
                 self._async_client = None
             if self._async_client is None:
-                _, AsyncOpenAI = _get_openai_classes()
                 client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
                 if self.max_retries is not None:
                     client_kwargs["max_retries"] = self.max_retries
@@ -864,9 +889,11 @@ class OpenAIClient:
                 # dropped above, that is the *new* loop, so the orphan task
                 # fails with "Event loop is closed" and is logged as
                 # "Task exception was never retrieved".
-                from openai import DefaultAsyncHttpxClient
-                client_kwargs["http_client"] = DefaultAsyncHttpxClient()
-                self._async_client = AsyncOpenAI(**client_kwargs)
+                def build():
+                    _, AsyncOpenAI = _get_openai_classes()
+                    from openai import DefaultAsyncHttpxClient
+                    return AsyncOpenAI(**client_kwargs, http_client=DefaultAsyncHttpxClient())
+                self._async_client = _fast_or_sdk(self, build, is_async=True)
                 self._async_client_loop = running_loop
                 self._async_client_owned = True
             elif (
@@ -3335,7 +3362,8 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
                 normalized_max_retries = int(_env_retries)
             except (TypeError, ValueError):
                 normalized_max_retries = None
-    current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout())
+    current_params = (normalized_api_key, normalized_base_url, normalized_max_retries, _env_timeout(),
+                      _native_flag())
     
     # Thread-safe client creation
     with _global_client_lock:

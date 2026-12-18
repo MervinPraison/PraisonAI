@@ -122,6 +122,7 @@ def _scan(rel: str, root: Path = _SRC) -> set:
 OPERATOR = frozenset({
     "praisonai-agents/praisonaiagents/decisions/system_one.py::asystem_one::aiohttp.ClientSession",
     "praisonai-agents/praisonaiagents/decisions/system_one.py::system_one::urlopen",
+    "praisonai-agents/praisonaiagents/llm/_fast_transport.py::FastTransport._session::aiohttp.ClientSession",
     "praisonai-agents/praisonaiagents/mcp/mcp_http_stream.py::HTTPStreamTransport.__aenter__::aiohttp.ClientSession",
     "praisonai-agents/praisonaiagents/session/api.py::Session._test_remote_connection::requests.get",
     "praisonai-agents/praisonaiagents/session/api.py::Session._test_remote_connection::requests.head",
