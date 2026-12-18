@@ -3,6 +3,7 @@
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.config import loader
 from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
 
@@ -17,6 +18,7 @@ from praisonaiagents.llm.model_providers import DEFAULT_MODEL
     ],
 )
 def test_agent_uses_model_environment_precedence(monkeypatch, openai, product, expected):
+    monkeypatch.setattr(loader, "_defaults_has_any_values", lambda: False)
     monkeypatch.setattr(Agent, "_default_model_checked", False)
     monkeypatch.setattr(Agent, "_default_model", None)
     if openai is None:
