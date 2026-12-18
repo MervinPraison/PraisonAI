@@ -1942,7 +1942,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             return
 
         if getattr(self, "_team_stopped", False) and task_id not in self._graceful_after_stop:
-            _record_skipped_task(self, task)
             return
 
         _span = _trace_task_begin(self, task)
@@ -2263,7 +2262,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             and not getattr(task, "skip_on_failure", False)
         ):
             self._team_stopped = True
-            self._graceful_after_stop = self._graceful_dependents(task)
+            self._graceful_after_stop.update(self._graceful_dependents(task))
             if self._graceful_after_stop:
                 return
             for other_id, other in self.tasks.items():
@@ -2720,7 +2719,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             return
 
         if getattr(self, "_team_stopped", False) and task_id not in self._graceful_after_stop:
-            _record_skipped_task(self, task)
             return
 
         _span = _trace_task_begin(self, task)

@@ -249,6 +249,7 @@ def test_graceful_dependent_does_not_release_unrelated_tasks(monkeypatch, tmp_pa
     assert isinstance(output, dict)
     assert seen == ["graceful"]
     assert first.status == "failed"
+    assert unrelated.status == "not started"
 
 
 @pytest.mark.parametrize("entry", ["start", "astart"])
@@ -266,3 +267,24 @@ def test_explicit_continue_after_exhausted_guardrail(monkeypatch, tmp_path, entr
     _run(team, entry)
     assert first.status == "failed"
     assert second.status == "completed"
+
+
+def test_independent_failures_keep_each_graceful_dependent(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    first = Task(name="first", description="First")
+    second = Task(name="second", description="Second")
+    recovery_one = Task(
+        name="recover_one", description="Recover first", context=[first], on_error="continue",
+    )
+    recovery_two = Task(
+        name="recover_two", description="Recover second", context=[second], on_error="continue",
+    )
+    team = AgentTeam(agents=[agent], tasks=[first, second, recovery_one, recovery_two], output="silent")
+    team._graceful_after_stop = set()
+    first.status = "failed"
+    second.status = "failed"
+    team._enforce_on_error(0, first)
+    team._enforce_on_error(1, second)
+    assert team._graceful_after_stop == {2, 3}
