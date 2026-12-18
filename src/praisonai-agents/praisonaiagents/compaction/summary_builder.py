@@ -102,6 +102,7 @@ class DefaultSummaryBuilder:
         completed: List[str] = []
         in_progress: List[str] = []
         pending: List[str] = []
+        trailing_context: List[str] = []
         files: List[str] = []
         active_task = ""
 
@@ -130,12 +131,14 @@ class DefaultSummaryBuilder:
             elif role == "tool" and body.strip():
                 completed.append(_clip(f"tool result: {body}"))
 
-            # Any turn with a question mark contributes an open question.
             if body and "?" in body:
-                for sentence in body.split("?"):
+                *questions, trailing = body.split("?")
+                for sentence in questions:
                     sentence = sentence.strip()
                     if sentence:
                         pending.append(_clip(sentence + "?"))
+                if role in ("user", "assistant") and trailing.strip():
+                    trailing_context.append(_clip(trailing))
 
             # Harvest file/path tokens verbatim from every turn.
             if body:
@@ -144,12 +147,19 @@ class DefaultSummaryBuilder:
                         files.append(match)
 
         # The most recent user turn (if different) is what's in progress.
+        latest = ""
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 latest = _clip(_text(msg.get("content")))
                 if latest and latest != active_task:
                     in_progress.append(latest)
                 break
+
+        # Keep facts from mixed turns without duplicating the task or latest request.
+        in_progress.extend(
+            statement for statement in trailing_context
+            if statement not in active_task and statement not in latest
+        )
 
         return SUMMARY_TEMPLATE.format(
             active_task=active_task or "(not specified)",
