@@ -329,8 +329,8 @@ class TestCompressionBenefitCheck:
 
 
     @pytest.mark.parametrize("has_session_cache", [False, True], ids=["local", "shared"])
-    def test_rejected_non_destructive_compaction_keeps_local_deduplication(self, has_session_cache):
-        from praisonaiagents.context.tokens import estimate_messages_tokens
+    def test_rejected_non_destructive_compaction_only_removes_adjacent_plain_repeats(self, has_session_cache):
+        from praisonaiagents.context.tokens import estimate_messages_tokens, estimate_tokens_heuristic
 
         cache = SessionDeduplicationCache() if has_session_cache else None
         only_seen_elsewhere = {
@@ -363,16 +363,23 @@ class TestCompressionBenefitCheck:
         }
         reply = {"role": "tool", "tool_call_id": "lookup", "content": "found the file"}
         latest = {"role": "user", "content": "Which file?"}
+        same_text_from_user = {"role": "user", "content": duplicate["content"]}
+        named = {"role": "assistant", "content": "Inventory checked. " * 8, "name": "reviewer"}
+        separated = {"role": "assistant", "content": "Checking the release note. " * 6}
+        follow_up = {"role": "user", "content": "Please check again."}
+        system_prompt = "Help with the project inventory."
+        prefix.extend([same_text_from_user, named, named.copy(), separated, follow_up, separated.copy()])
         expected = [*prefix, duplicate, call, reply, latest]
         messages = [*prefix, duplicate.copy(), duplicate, call, reply, latest]
 
-        result = manager.process(messages)
+        result = manager.process(messages, system_prompt=system_prompt)
 
         assert not result["optimized"]
         assert result["optimization_result"] is None
         assert result["messages"] == expected
-        assert result["tokens_before"] == estimate_messages_tokens(messages)
-        assert result["tokens_after"] == estimate_messages_tokens(expected)
+        overhead = estimate_tokens_heuristic(system_prompt)
+        assert result["tokens_before"] == estimate_messages_tokens(messages) + overhead
+        assert result["tokens_after"] == estimate_messages_tokens(expected) + overhead
         assert result["tokens_saved"] == result["tokens_before"] - result["tokens_after"]
 
 

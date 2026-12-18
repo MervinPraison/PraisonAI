@@ -362,11 +362,12 @@ class ContextManager:
         utilization = self._ledger.get_utilization()
         needs_optimization = utilization >= self.config.compact_threshold
         
+        original_total_tokens = self._ledger.get_total()
         result = {
             "messages": messages,
             "optimized": False,
-            "tokens_before": self._ledger.get_total(),
-            "tokens_after": self._ledger.get_total(),
+            "tokens_before": original_total_tokens,
+            "tokens_after": original_total_tokens,
             "tokens_saved": 0,
             "utilization": utilization,
             "warnings": self._ledger.get_warnings(),
@@ -417,17 +418,15 @@ class ContextManager:
                 result["warnings"] = self._ledger.get_warnings()
         
             elif dedup_saved > 0 and self.config.strategy == OptimizerStrategy.NON_DESTRUCTIVE:
-                # A declined compaction can still send the locally deduplicated
-                # history. Keep content only seen by another agent available.
+                # Keep roles and distinct turns when compaction is declined.
                 original_messages = result["messages"]
-                fallback = deduped_messages
-                if self._session_cache is not None:
-                    fallback = self._deduplicate_messages(original_messages, use_session_cache=False)
+                fallback = self._remove_adjacent_plain_repeats(original_messages)
+                result["tokens_before"] = original_total_tokens
                 if len(fallback) < len(original_messages):
+                    self._ledger.track_history(fallback)
                     result["messages"] = fallback
-                    result["tokens_before"] = original_history_tokens
-                    result["tokens_after"] = self._ledger.track_history(fallback)
-                    result["tokens_saved"] = original_history_tokens - result["tokens_after"]
+                    result["tokens_after"] = self._ledger.get_total()
+                    result["tokens_saved"] = original_total_tokens - result["tokens_after"]
                     result["utilization"] = self._ledger.get_utilization()
                     result["warnings"] = self._ledger.get_warnings()
 
@@ -539,8 +538,6 @@ class ContextManager:
     def _deduplicate_messages(
         self,
         messages: List[Dict[str, Any]],
-        *,
-        use_session_cache: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Remove duplicate content from messages.
@@ -552,7 +549,6 @@ class ContextManager:
 
         Args:
             messages: List of messages to deduplicate
-            use_session_cache: Also deduplicate messages previously seen by another agent
 
         Returns:
             Deduplicated list of messages
@@ -560,7 +556,6 @@ class ContextManager:
         if not messages:
             return messages
 
-        session_cache = self._session_cache if use_session_cache else None
         seen_hashes: set = set()
         result: List[Dict[str, Any]] = []
         last_user_idx = next(
@@ -591,9 +586,9 @@ class ContextManager:
 
                 # The current prompt is always kept.
                 if idx == last_user_idx:
-                    if session_cache:
+                    if self._session_cache:
                         # Register for cross-agent dedup, but never skip it here.
-                        session_cache.check_and_add(
+                        self._session_cache.check_and_add(
                             content_hash, self.agent_name, estimate_message_tokens(msg)
                         )
                     seen_hashes.add(content_hash)
@@ -606,9 +601,9 @@ class ContextManager:
                     continue
                 
                 # Check session-level cache for cross-agent deduplication
-                if session_cache:
+                if self._session_cache:
                     tokens = estimate_message_tokens(msg)
-                    if session_cache.check_and_add(content_hash, self.agent_name, tokens):
+                    if self._session_cache.check_and_add(content_hash, self.agent_name, tokens):
                         # Duplicate found in session cache - skip
                         logger.debug(f"[Context] Dedup: skipping session duplicate (hash={content_hash[:8]}, agent={self.agent_name}, tokens={tokens})")
                         continue
@@ -620,6 +615,25 @@ class ContextManager:
         result.reverse()
         return result
     
+    @staticmethod
+    def _remove_adjacent_plain_repeats(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep the latest copy of consecutive identical plain dialogue messages."""
+        result: List[Dict[str, Any]] = []
+        for message in messages:
+            content = message.get("content")
+            if (
+                result
+                and message == result[-1]
+                and message.keys() == {"role", "content"}
+                and message.get("role") in ("user", "assistant")
+                and isinstance(content, str)
+                and len(content) > 100
+            ):
+                result[-1] = message
+            else:
+                result.append(message)
+        return result
+
     def _take_snapshot(
         self,
         messages: List[Dict[str, Any]],
