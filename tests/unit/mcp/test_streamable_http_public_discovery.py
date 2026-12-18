@@ -138,8 +138,10 @@ class TestStreamableHttpPublicDiscovery(unittest.TestCase):
         self.assertEqual(bot_tool.required_params, ["name"])
         self.assertEqual(bot_tool.optional_params, ["include_matches"])
 
-    def test_parse_mcp_payload_supports_sse_stream_framing(self) -> None:
+    def test_parse_mcp_payload_supports_sse_stream_framing_and_empty_priming_events(self) -> None:
         sse_body = (
+            "id: prime-123\n"
+            "data: \n\n"
             "id: evt-1\n"
             "event: message\n"
             'data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}\n\n'
@@ -148,7 +150,11 @@ class TestStreamableHttpPublicDiscovery(unittest.TestCase):
         self.assertEqual(parsed["id"], 1)
         self.assertEqual(parsed["result"]["protocolVersion"], "2025-11-25")
 
-    def test_discover_scouting_tools_handshake_and_session_header_propagation(self) -> None:
+        malformed_sse = "id: evt-bad\ndata: {not-json}\n\n"
+        with self.assertRaises(example.StreamableHttpMcpError):
+            example.parse_mcp_payload(malformed_sse, "text/event-stream")
+
+    def test_discover_scouting_tools_handshake_headers_and_pagination(self) -> None:
         captured_requests: list[Any] = []
 
         def fake_urlopen(req: Any, timeout: float = 20.0) -> _FakeHttpResponse:
@@ -172,16 +178,33 @@ class TestStreamableHttpPublicDiscovery(unittest.TestCase):
             if method == "notifications/initialized":
                 return _FakeHttpResponse("", status=202)
             if method == "tools/list":
-                return _FakeHttpResponse(
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": body_obj["id"],
-                            "result": {"tools": SAMPLE_REMOTE_TOOLS},
-                        }
+                cursor = (body_obj.get("params") or {}).get("cursor")
+                if cursor is None:
+                    return _FakeHttpResponse(
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": body_obj["id"],
+                                "result": {
+                                    "tools": SAMPLE_REMOTE_TOOLS[:3],
+                                    "nextCursor": "page-2",
+                                },
+                            }
+                        )
                     )
-                )
-            raise AssertionError(f"Unexpected RPC method: {method}")
+                if cursor == "page-2":
+                    return _FakeHttpResponse(
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": body_obj["id"],
+                                "result": {
+                                    "tools": SAMPLE_REMOTE_TOOLS[3:],
+                                },
+                            }
+                        )
+                    )
+            raise AssertionError(f"Unexpected RPC method or cursor: {method}")
 
         client = example.StreamableHttpDiscoveryClient()
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
@@ -190,9 +213,11 @@ class TestStreamableHttpPublicDiscovery(unittest.TestCase):
         self.assertEqual(server_meta["serverInfo"]["name"], "battle.training")
         self.assertEqual(total, 6)
         self.assertEqual([t.name for t in tools], ["list_ladders", "get_ladder", "get_rules", "get_bot"])
-        self.assertEqual(len(captured_requests), 3)
-        tools_req = captured_requests[2][0]
-        self.assertEqual(tools_req.get_header("Mcp-session-id"), "sess-bt-42")
+        self.assertEqual(len(captured_requests), 4)
+        for idx in (1, 2, 3):
+            req_obj = captured_requests[idx][0]
+            self.assertEqual(req_obj.get_header("Mcp-session-id"), "sess-bt-42")
+            self.assertEqual(req_obj.get_header("Mcp-protocol-version"), "2025-11-25")
 
     def test_call_read_only_tool_blocks_write_tools(self) -> None:
         client = example.StreamableHttpDiscoveryClient()
@@ -235,7 +260,7 @@ class TestStreamableHttpPublicDiscovery(unittest.TestCase):
                 client.initialize()
         self.assertEqual(ctx.exception.rpc_code, -32601)
 
-    def test_build_praisonai_scouting_agent_wires_mcp_and_agent(self) -> None:
+    def test_build_praisonai_scouting_agent_enforces_allowed_tools_whitelist(self) -> None:
         mock_agent_cls = MagicMock(name="Agent")
         mock_mcp_cls = MagicMock(name="MCP")
         sentinel_mcp = object()
@@ -246,20 +271,32 @@ class TestStreamableHttpPublicDiscovery(unittest.TestCase):
             agent_cls=mock_agent_cls,
             mcp_cls=mock_mcp_cls,
         )
-        mock_mcp_cls.assert_called_once_with("https://api.battle.training/mcp", timeout=45)
+        mock_mcp_cls.assert_called_once_with(
+            "https://api.battle.training/mcp",
+            timeout=45.0,
+            allowed_tools=list(example.READ_ONLY_SCOUTING_TOOLS),
+        )
         mock_agent_cls.assert_called_once()
-        kwargs = mock_agent_cls.call_args.kwargs
-        self.assertEqual(kwargs["name"], "Arena Scouting Assistant")
-        self.assertIs(kwargs["tools"], sentinel_mcp)
+        instructions = mock_agent_cls.call_args.kwargs["instructions"]
+        self.assertIn("Never call account-mutating or upload tools.", instructions)
 
-    def test_cli_dry_run_outputs_valid_json_offline(self) -> None:
-        buf = io.StringIO()
-        with patch("sys.stdout", buf):
-            rc = example.run_cli(["--dry-run"])
-        self.assertEqual(rc, 0)
-        payload = json.loads(buf.getvalue())
-        self.assertEqual(payload["mode"], "dry-run")
-        self.assertEqual(payload["endpoint"], "https://api.battle.training/mcp")
+    def test_cli_validates_timeout_in_both_dry_run_and_live_modes(self) -> None:
+        buf_err = io.StringIO()
+        with patch("sys.stderr", buf_err):
+            rc_dry = example.run_cli(["--dry-run", "--timeout", "0"])
+            rc_live = example.run_cli(["--live", "--timeout", "0"])
+            rc_neg = example.run_cli(["--dry-run", "--timeout", "-5"])
+        self.assertEqual(rc_dry, 2)
+        self.assertEqual(rc_live, 2)
+        self.assertEqual(rc_neg, 2)
+
+        buf_out = io.StringIO()
+        with patch("sys.stdout", buf_out):
+            rc_ok = example.run_cli(["--dry-run", "--timeout", "15"])
+        self.assertEqual(rc_ok, 0)
+        plan = json.loads(buf_out.getvalue())
+        self.assertEqual(plan["mode"], "dry-run")
+        self.assertIn("allowed_tools=", plan["praisonai_snippet"])
 
 
 if __name__ == "__main__":
