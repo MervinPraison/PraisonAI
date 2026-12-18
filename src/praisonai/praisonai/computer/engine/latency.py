@@ -255,6 +255,7 @@ def _normalize_launch_target(
             break
         target = updated
     target = re.sub(r"[.!?]+$", "", target).strip().strip("\"'")
+    target = re.sub(r"\s+(?:app|application|window)$", "", target, flags=re.IGNORECASE).strip()
     if not target or target.lower() in _BARE_LAUNCH_DETERMINERS:
         return None
     is_url = bool(_URL_HINT_RE.match(target))
@@ -367,6 +368,18 @@ class InstantCommandGrammar:
         raw_trimmed = (utterance or "").strip()
         if not raw_trimmed:
             return None
+        # Unwrap LocalDuplexSession mid-flight correction framing
+        # ("Previous request: ...; correction: Open terminal window.") so direct
+        # Tier-0 voice commands still execute instantaneously.
+        m_corr = re.match(
+            r"^previous\s+request:.*?;\s*correction:\s*(.+)$",
+            raw_trimmed,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_corr:
+            raw_trimmed = m_corr.group(1).strip()
+            if not raw_trimmed:
+                return None
         if ";" in raw_trimmed:
             return None
 

@@ -16,11 +16,13 @@ use crate::macos::security::should_redact_accessibility_role;
 pub const DEFAULT_A11Y_MAX_NODES: usize = 128;
 
 /// Maximum Accessibility elements visited by [`scan_secure_rects_macos_for_display`].
-pub const MAX_SECURE_RECT_SCAN_NODES: usize = 8192;
+pub const MAX_SECURE_RECT_SCAN_NODES: usize = 16384;
 
 /// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`] so a hung
-/// remote Accessibility server can never stall screen capture.
-pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 150;
+/// remote Accessibility server can never stall screen capture while real WebKit/Electron
+/// windows (e.g. 783+ nodes in PraisonAI Desktop) finish scanning cleanly without false
+/// fail-closed truncation.
+pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 750;
 
 /// Per-call Mach IPC messaging timeout (seconds) applied to `AXUIElement`s during
 /// [`scan_secure_rects_macos_for_display`] so a hung remote app cannot stall past the budget.
@@ -508,6 +510,27 @@ trait SecureScanSource {
     fn logical_bounds(&self, node: &Self::Node) -> Option<(f64, f64, f64, f64)>;
     fn visible_children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
     fn children(&self, node: &Self::Node) -> Option<Vec<Self::Node>>;
+    /// Batched per-node read `(role, subrole, preferred_children)` used by [`scan_secure_rects_bfs`].
+    /// Implementations backed by macOS Accessibility override this with
+    /// `AXUIElementCopyMultipleAttributeValues` to fetch all 4 attributes in a single Mach IPC.
+    fn read_node_scan_attrs(
+        &self,
+        node: &Self::Node,
+    ) -> (String, Option<String>, Option<Vec<Self::Node>>) {
+        let role = self.role(node);
+        let subrole = self.subrole(node);
+        if self.had_read_failure()
+            || is_secure_a11y_node(&role, subrole.as_deref())
+            || should_prune_secure_scan_role(&role)
+        {
+            return (role, subrole, None);
+        }
+        let children = self
+            .visible_children(node)
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.children(node).filter(|v| !v.is_empty()));
+        (role, subrole, children)
+    }
     /// Returns `true` if any AX IPC call timed out or failed (`kAXErrorCannotComplete` /
     /// `kAXErrorFailure`) during the scan, requiring fail-closed `truncated = true`.
     fn had_read_failure(&self) -> bool {
@@ -663,9 +686,8 @@ where
         }
         visited += 1;
 
-        let role = source.role(&elem);
-        let subrole = source.subrole(&elem);
-        if source.had_read_failure() {
+        let (role, subrole, children) = source.read_node_scan_attrs(&elem);
+        if deadline_expired() || source.had_read_failure() {
             truncated = true;
             break;
         }
@@ -692,14 +714,6 @@ where
             continue;
         }
 
-        let children = source
-            .visible_children(&elem)
-            .filter(|v| !v.is_empty())
-            .or_else(|| source.children(&elem).filter(|v| !v.is_empty()));
-        if deadline_expired() || source.had_read_failure() {
-            truncated = true;
-            break;
-        }
         if let Some(children) = children {
             let remaining_budget = max_nodes.saturating_sub(visited);
             for child in children {
@@ -721,11 +735,61 @@ where
 #[cfg(target_os = "macos")]
 struct MacAxSecureScanSource {
     app_elem: OwnedCf,
+    scan_attrs_array: Option<OwnedCf>,
     read_failed: std::cell::Cell<bool>,
 }
 
 #[cfg(target_os = "macos")]
 impl MacAxSecureScanSource {
+    fn new(app_elem: OwnedCf) -> Self {
+        let s_role = objc2_foundation::NSString::from_str("AXRole");
+        let s_subrole = objc2_foundation::NSString::from_str("AXSubrole");
+        let s_vis = objc2_foundation::NSString::from_str("AXVisibleChildren");
+        let s_children = objc2_foundation::NSString::from_str("AXChildren");
+        let ptrs: [*const std::ffi::c_void; 4] = [
+            std::ptr::from_ref(&*s_role).cast::<std::ffi::c_void>(),
+            std::ptr::from_ref(&*s_subrole).cast::<std::ffi::c_void>(),
+            std::ptr::from_ref(&*s_vis).cast::<std::ffi::c_void>(),
+            std::ptr::from_ref(&*s_children).cast::<std::ffi::c_void>(),
+        ];
+        let scan_attrs_array = unsafe {
+            let arr = ax_ffi::CFArrayCreate(
+                std::ptr::null(),
+                ptrs.as_ptr(),
+                ptrs.len() as isize,
+                &ax_ffi::kCFTypeArrayCallBacks,
+            );
+            OwnedCf::from_owned(arr)
+        };
+        Self {
+            app_elem,
+            scan_attrs_array,
+            read_failed: std::cell::Cell::new(false),
+        }
+    }
+
+    fn inspect_multi_slot_error(&self, val_ptr: *const std::ffi::c_void) -> bool {
+        if val_ptr.is_null() {
+            return false;
+        }
+        unsafe {
+            if ax_ffi::CFGetTypeID(val_ptr) != ax_ffi::AXValueGetTypeID() {
+                return false;
+            }
+            let mut ax_err: i32 = ax_ffi::AX_ERROR_SUCCESS;
+            if ax_ffi::AXValueGetValue(
+                val_ptr,
+                ax_ffi::AX_VALUE_TYPE_AX_ERROR,
+                (&mut ax_err as *mut i32).cast::<std::ffi::c_void>(),
+            ) && is_incomplete_ax_error(ax_err)
+            {
+                self.read_failed.set(true);
+                return true;
+            }
+        }
+        false
+    }
+
     fn copy_attr(&self, elem: &OwnedCf, attr_name: &str) -> Option<OwnedCf> {
         match ax_copy_attribute_checked(elem, attr_name) {
             Ok(v) => v,
@@ -871,6 +935,114 @@ impl SecureScanSource for MacAxSecureScanSource {
         }
         Some(children)
     }
+
+    fn read_node_scan_attrs(
+        &self,
+        node: &Self::Node,
+    ) -> (String, Option<String>, Option<Vec<Self::Node>>) {
+        let Some(attrs_arr) = self.scan_attrs_array.as_ref() else {
+            let role = self.role(node);
+            let subrole = self.subrole(node);
+            if self.had_read_failure()
+                || is_secure_a11y_node(&role, subrole.as_deref())
+                || should_prune_secure_scan_role(&role)
+            {
+                return (role, subrole, None);
+            }
+            let children = self
+                .visible_children(node)
+                .filter(|v| !v.is_empty())
+                .or_else(|| self.children(node).filter(|v| !v.is_empty()));
+            return (role, subrole, children);
+        };
+
+        let mut out_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let err = unsafe {
+            ax_ffi::AXUIElementCopyMultipleAttributeValues(
+                node.as_ptr(),
+                attrs_arr.as_ptr(),
+                0,
+                &mut out_ptr,
+            )
+        };
+        if err != ax_ffi::AX_ERROR_SUCCESS {
+            if is_incomplete_ax_error(err) {
+                self.read_failed.set(true);
+            }
+            return (String::new(), None, None);
+        }
+        let Some(vals) = (unsafe { OwnedCf::from_owned(out_ptr) }) else {
+            return (String::new(), None, None);
+        };
+        unsafe {
+            if ax_ffi::CFGetTypeID(vals.as_ptr()) != ax_ffi::CFArrayGetTypeID()
+                || ax_ffi::CFArrayGetCount(vals.as_ptr()) < 4
+            {
+                return (String::new(), None, None);
+            }
+            let p_role = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 0);
+            let p_subrole = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 1);
+            let p_vis = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 2);
+            let p_children = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 3);
+
+            let _ = self.inspect_multi_slot_error(p_role);
+            let _ = self.inspect_multi_slot_error(p_subrole);
+
+            let role = if !p_role.is_null()
+                && ax_ffi::CFGetTypeID(p_role) == ax_ffi::CFStringGetTypeID()
+            {
+                let ns_str: &objc2_foundation::NSString =
+                    &*(p_role.cast::<objc2_foundation::NSString>());
+                ns_str.to_string()
+            } else {
+                String::new()
+            };
+            let subrole = if !p_subrole.is_null()
+                && ax_ffi::CFGetTypeID(p_subrole) == ax_ffi::CFStringGetTypeID()
+            {
+                let ns_str: &objc2_foundation::NSString =
+                    &*(p_subrole.cast::<objc2_foundation::NSString>());
+                Some(ns_str.to_string())
+            } else {
+                None
+            };
+
+            if self.had_read_failure()
+                || is_secure_a11y_node(&role, subrole.as_deref())
+                || should_prune_secure_scan_role(&role)
+            {
+                return (role, subrole, None);
+            }
+
+            let _ = self.inspect_multi_slot_error(p_vis);
+            let _ = self.inspect_multi_slot_error(p_children);
+            if self.had_read_failure() {
+                return (role, subrole, None);
+            }
+
+            let extract_children = |arr_ptr: *const std::ffi::c_void| -> Option<Vec<OwnedCf>> {
+                if arr_ptr.is_null() || ax_ffi::CFGetTypeID(arr_ptr) != ax_ffi::CFArrayGetTypeID() {
+                    return None;
+                }
+                let count = ax_ffi::CFArrayGetCount(arr_ptr);
+                if count <= 0 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    let child_ptr = ax_ffi::CFArrayGetValueAtIndex(arr_ptr, idx);
+                    if let Some(child) = OwnedCf::from_borrowed(child_ptr) {
+                        ax_set_messaging_timeout(&child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+                        out.push(child);
+                    }
+                }
+                if out.is_empty() { None } else { Some(out) }
+            };
+
+            let children = extract_children(p_vis).or_else(|| extract_children(p_children));
+            (role, subrole, children)
+        }
+    }
 }
 
 /// Fast, leaf-pruned Accessibility scan that locates sensitive credential/password field
@@ -915,10 +1087,7 @@ pub fn scan_secure_rects_macos_for_display(
     ax_set_messaging_timeout(&app_elem, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
 
     let deadline = Instant::now() + Duration::from_millis(SECURE_RECT_SCAN_DEADLINE_MS);
-    let source = MacAxSecureScanSource {
-        app_elem,
-        read_failed: std::cell::Cell::new(false),
-    };
+    let source = MacAxSecureScanSource::new(app_elem);
     scan_secure_rects_bfs(
         &source,
         display_bounds,
@@ -1159,6 +1328,12 @@ mod ax_ffi {
             attribute: *const c_void,
             value: *mut *mut c_void,
         ) -> i32;
+        pub fn AXUIElementCopyMultipleAttributeValues(
+            element: *const c_void,
+            attributes: *const c_void,
+            options: u32,
+            values: *mut *mut c_void,
+        ) -> i32;
         pub fn AXUIElementSetAttributeValue(
             element: *const c_void,
             attribute: *const c_void,
@@ -1175,6 +1350,7 @@ mod ax_ffi {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         pub static kCFBooleanTrue: *const c_void;
+        pub static kCFTypeArrayCallBacks: c_void;
         pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
         pub fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
@@ -1183,6 +1359,12 @@ mod ax_ffi {
         pub fn CFArrayGetTypeID() -> usize;
         pub fn CFBooleanGetTypeID() -> usize;
         pub fn CFNumberGetTypeID() -> usize;
+        pub fn CFArrayCreate(
+            allocator: *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            callbacks: *const c_void,
+        ) -> *mut c_void;
         pub fn CFArrayGetCount(array: *const c_void) -> isize;
         pub fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
         pub fn CFBooleanGetValue(boolean: *const c_void) -> bool;
@@ -1198,6 +1380,7 @@ mod ax_ffi {
     pub const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
     pub const AX_VALUE_TYPE_CGPOINT: u32 = 1;
     pub const AX_VALUE_TYPE_CGSIZE: u32 = 2;
+    pub const AX_VALUE_TYPE_AX_ERROR: u32 = 5;
     pub const CF_NUMBER_FLOAT64_TYPE: isize = 6;
 }
 

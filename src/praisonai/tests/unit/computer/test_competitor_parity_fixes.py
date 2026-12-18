@@ -621,3 +621,27 @@ def test_parse_vlm_response_string_norm1000_vs_unit_interval_coords() -> None:
         json.dumps({"verb": "click", "x": "0.5", "y": "1"})
     )
     assert a_frac_mixed is not None and a_frac_mixed.point == NormPoint(500.0, 1000.0)
+
+
+def test_tier0_grammar_handles_window_suffix_and_duplex_correction_wrapper() -> None:
+    from praisonai.computer.engine.latency import InstantCommandGrammar
+
+    g = InstantCommandGrammar(platform_name="darwin")
+
+    a_win = g.parse("Open terminal window.")
+    assert a_win is not None
+    assert a_win.verb == "launch"
+    assert a_win.app_name == "Terminal"
+
+    a_app = g.parse("Open Safari app.")
+    assert a_app is not None
+    assert a_app.verb == "launch"
+    assert a_app.app_name == "Safari"
+
+    a_corr = g.parse("Previous request: Halo, check, check.; correction: Open terminal window.")
+    assert a_corr is not None
+    assert a_corr.verb == "launch"
+    assert a_corr.app_name == "Terminal"
+
+    # Regular semicolon compound commands still escalate to VLM planner
+    assert g.parse("Open terminal; run ls") is None
