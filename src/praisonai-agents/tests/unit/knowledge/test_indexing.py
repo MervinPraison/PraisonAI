@@ -159,7 +159,31 @@ class TestIgnoreMatcher:
         
         assert matcher.should_ignore("debug.log") is True
         assert matcher.should_ignore("important.log") is False
-    
+
+    def test_double_star_patterns(self):
+        """** matches zero or more directories, anchored to the whole path."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        logs = IgnoreMatcher(patterns=["**/*.log"])
+        assert logs.should_ignore("a.log") is True
+        assert logs.should_ignore("x/a.log") is True
+        assert logs.should_ignore("x/a.log.bak") is False
+
+        docs = IgnoreMatcher(patterns=["docs/**"])
+        assert docs.should_ignore("docs/a.txt") is True
+        assert docs.should_ignore("mydocs/a.txt") is False
+
+        src = IgnoreMatcher(patterns=["src/**/*.py"])
+        assert src.should_ignore("src/a.py") is True
+        assert src.should_ignore("src/x/a.py") is True
+        assert src.should_ignore("xsrc/x/a.py") is False
+        assert src.should_ignore("src/a.py.bak") is False
+
+        modules = IgnoreMatcher(patterns=["**/node_modules/**"])
+        assert modules.should_ignore("node_modules/pkg/index.js") is True
+        assert modules.should_ignore("a/node_modules/pkg/index.js") is True
+        assert modules.should_ignore("a/node_modules2/pkg/index.js") is False
+
     def test_from_file(self):
         """IgnoreMatcher should load patterns from .praisonignore file."""
         from praisonaiagents.knowledge.indexing import IgnoreMatcher

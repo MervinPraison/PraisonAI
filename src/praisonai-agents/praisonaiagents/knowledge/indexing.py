@@ -235,15 +235,51 @@ class IgnoreMatcher:
         """Check if path matches pattern."""
         # Handle ** for recursive matching
         if "**" in pattern:
-            # Convert gitignore pattern to regex
-            # First escape special regex chars except * and /
-            regex_pattern = re.escape(pattern)
-            # Restore * and convert to regex
-            regex_pattern = regex_pattern.replace(r"\*\*", ".*")
-            regex_pattern = regex_pattern.replace(r"\*", "[^/]*")
-            # Match anywhere in path
+            # Translate to an anchored regex: ** spans zero or more
+            # directories, so "**/*.log" also matches a root-level "a.log"
+            # while "docs/**" does not match "mydocs/a.txt" and a trailing
+            # ".bak" does not slip through an unanchored search.
+            if pattern.startswith("/"):
+                pattern = pattern[1:]
+            if len(pattern) > 1 and pattern.endswith("/"):
+                pattern = pattern[:-1]
+            parts = []
+            i = 0
+            while i < len(pattern):
+                if pattern.startswith("/**/", i):
+                    parts.append(r"/(?:.*/)?")
+                    i += 4
+                elif pattern.startswith("**/", i):
+                    parts.append(r"(?:.*/)?")
+                    i += 3
+                elif pattern.startswith("/**", i) and i + 3 == len(pattern):
+                    parts.append(r"/.*")
+                    i += 3
+                elif pattern.startswith("**", i):
+                    parts.append(r".*")
+                    i += 2
+                elif pattern[i] == "*":
+                    parts.append(r"[^/]*")
+                    i += 1
+                elif pattern[i] == "?":
+                    parts.append(r"[^/]")
+                    i += 1
+                elif pattern[i] == "[":
+                    end = pattern.find("]", i + 1)
+                    if end == -1:
+                        parts.append(re.escape(pattern[i]))
+                        i += 1
+                    else:
+                        inner = pattern[i + 1:end].replace("\\", r"\\")
+                        if inner.startswith("!"):
+                            inner = "^" + inner[1:]
+                        parts.append(f"[{inner}]")
+                        i = end + 1
+                else:
+                    parts.append(re.escape(pattern[i]))
+                    i += 1
             try:
-                return bool(re.search(regex_pattern, path))
+                return bool(re.fullmatch("".join(parts), path))
             except re.error:
                 return False
         
