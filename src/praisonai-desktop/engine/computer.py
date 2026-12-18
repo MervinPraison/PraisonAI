@@ -7169,6 +7169,39 @@ class ComputerManager:
                     # Mask secure/password field pixels before recording or sending to model.
                     safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
                     if not safe_to_emit:
+                        fmeta_diag = getattr(frame, "metadata", None) if frame is not None else None
+                        diag = {
+                            "app_name": scrub_text(app_name),
+                            "display_id": str(
+                                (getattr(frame, "display_id", None) if frame is not None else None)
+                                or display_id
+                                or ""
+                            ),
+                            "secure_rects_truncated": bool(
+                                isinstance(fmeta_diag, Mapping)
+                                and fmeta_diag.get("secure_rects_truncated") is True
+                            ),
+                            "secure_rects_masked": bool(
+                                isinstance(fmeta_diag, Mapping)
+                                and fmeta_diag.get("secure_rects_masked") is True
+                            ),
+                            "secure_rects_count": int(
+                                (fmeta_diag.get("secure_rects_count", 0) or 0)
+                                if isinstance(fmeta_diag, Mapping)
+                                else 0
+                            ),
+                            "tree_truncated": bool(getattr(a11y_tree, "truncated", False))
+                            if a11y_tree is not None
+                            else False,
+                        }
+                        self._log(
+                            "unmaskable_secure_frame held: "
+                            f"app={diag['app_name']!r} display={diag['display_id']!r} "
+                            f"scan_truncated={diag['secure_rects_truncated']} "
+                            f"scan_masked={diag['secure_rects_masked']} "
+                            f"scan_count={diag['secure_rects_count']} "
+                            f"tree_truncated={diag['tree_truncated']}"
+                        )
                         msg = (
                             "Screenshot contains unmasked password/secure fields — "
                             "refusing to record or send to model."
@@ -7181,6 +7214,7 @@ class ComputerManager:
                                 "step": step,
                                 "code": "unmaskable_secure_frame",
                                 "error": msg,
+                                "diagnostics": diag,
                             },
                         )
                         emit(
@@ -7191,6 +7225,7 @@ class ComputerManager:
                                 "code": "unmaskable_secure_frame",
                                 "error": msg,
                                 "message": msg,
+                                "diagnostics": diag,
                             },
                         )
                         return {
@@ -7198,6 +7233,7 @@ class ComputerManager:
                             "task_id": task_id,
                             "code": "unmaskable_secure_frame",
                             "error": msg,
+                            "diagnostics": diag,
                         }
 
                     if tools is not None:
