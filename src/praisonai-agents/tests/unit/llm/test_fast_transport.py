@@ -16,6 +16,14 @@ from praisonaiagents.llm.protocols import LLMTransportError
 H = {"Content-Type": "application/json", "Authorization": "Bearer k"}
 
 
+@pytest.fixture(autouse=True)
+def clean_proxy_env(monkeypatch):
+    import os
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy") or name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUEST_METHOD"):
+            monkeypatch.delenv(name)
+
+
 class RawServer:
     """A loopback HTTP/1.1 server; ``reply(request)`` returns raw response bytes or None (hang)."""
 
@@ -147,7 +155,7 @@ def test_idle_connection_closed_by_the_server_is_dropped(server):
     srv = server(lambda r: ok())
     t = FastTransport()
     t.send("POST", srv.url, H, b"{}", (5, 5))
-    (conn, _), = t._idle[("http", "127.0.0.1", srv.port)]
+    (conn, _), = t._idle[("http", "127.0.0.1", srv.port, None)]
     conn.sock.shutdown(socket.SHUT_RD)  # looks like a server FIN: readable at EOF
     assert t.send("POST", srv.url, H, b"{}", (5, 5))[0] == 200
 
@@ -331,3 +339,84 @@ def test_missing_aiohttp_warns_once_and_uses_the_sdk(default_slot, monkeypatch, 
     from praisonaiagents.llm.openai_client import OpenAIClient
     import openai
     assert isinstance(OpenAIClient(api_key="k", base_url="http://127.0.0.1:9/v1").sync_client, openai.OpenAI)
+
+
+# -- proxies and CA settings ----------------------------------------------------
+
+def test_tunnel_through_a_connect_proxy_with_auth_and_custom_ca(clean_proxy_env, monkeypatch, tmp_path):
+    from ._fake_llm_transport import LocalProxy, ScriptedServer, completion, tls_files
+    ca, cert, key = tls_files(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    proxy, target = LocalProxy(), ScriptedServer([(200, {}, completion())], tls=(cert, key))
+    monkeypatch.setenv("https_proxy", proxy.url.replace("http://", "http://u%40x:p%3Aw@"))
+    try:
+        t = FastTransport()
+        assert t.env_reason(target.url) is None
+        for _ in range(2):
+            results = both(t, target.url + "/chat/completions")
+            assert [getattr(r, "kind", None) or r[0] for r in results] == [200, 200], results
+    finally:
+        proxy.close()
+        target.close()
+    # sync: one tunnel, reused; async: one per event loop (each asyncio.run here)
+    assert [(m, a) for m, _, a in proxy.seen] == [("CONNECT", "Basic dUB4OnA6dw==")] * 3
+    assert len(target.requests) == 4
+
+
+def test_unknown_ca_is_a_connect_error(clean_proxy_env, tmp_path):
+    from ._fake_llm_transport import ScriptedServer, completion, tls_files
+    _, cert, key = tls_files(tmp_path)
+    target = ScriptedServer([(200, {}, completion())], tls=(cert, key))
+    try:
+        for err in both(FastTransport(), target.url):
+            assert isinstance(err, LLMTransportError) and err.kind == "connect"
+    finally:
+        target.close()
+
+
+ENVS = [
+    {"HTTP_PROXY": "http://p:1"},
+    {"HTTPS_PROXY": "p:2", "http_proxy": "http://q:3"},
+    {"ALL_PROXY": "http://p:1", "NO_PROXY": "127.0.0.1,localhost"},
+    {"all_proxy": "http://p:1", "no_proxy": ".corp.example, example.org,::1"},
+    {"HTTP_PROXY": "http://p:1", "HTTPS_PROXY": "http://p:2", "NO_PROXY": "Example.ORG"},
+    {"ALL_PROXY": "http://p:1", "NO_PROXY": "10.0.0.0/8,*.svc.local"},
+    {"HTTP_PROXY": "http://p:1", "NO_PROXY": "*"},
+    {"HTTP_PROXY": "http://p:1", "REQUEST_METHOD": "GET"},
+]
+URLS = ["http://127.0.0.1:8000/v1", "http://localhost/v1", "https://api.openai.com/v1", "http://example.org/v1",
+        "http://a.example.org/v1", "http://wexample.org/v1", "https://x.corp.example/v1", "http://corp.example/v1",
+        "http://10.1.2.3/v1", "http://a.svc.local/v1", "http://[::1]:8000/v1", "http://host:8080/v1"]
+
+
+@pytest.mark.parametrize("env", ENVS, ids=range(len(ENVS)))
+def test_proxy_choice_matches_the_installed_httpx(clean_proxy_env, monkeypatch, env):
+    """Wherever the transport decides (no ``env_reason``), it picks what the SDK's httpx would."""
+    from openai import _base_client
+    hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
+    utils = __import__(hx.__name__ + "._utils", fromlist=["x"])
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    patterns = sorted((utils.URLPattern(k), v) for k, v in utils.get_environment_proxies().items())
+    t, decided = FastTransport(), 0
+    for url in URLS:
+        if t.env_reason(url):
+            continue
+        decided += 1
+        expected = next((v for p, v in patterns if p.matches(hx.URL(url))), None)
+        route = t._proxy_for(__import__("urllib.parse").parse.urlsplit(url))
+        got = None if route is None else route[3]
+        assert got == expected, (url, env)
+    assert decided >= len(URLS) // 2
+
+
+def test_entries_httpx_versions_read_differently_send_the_call_to_the_sdk(monkeypatch):
+    monkeypatch.setenv("ALL_PROXY", "http://p:1")
+    monkeypatch.setenv("NO_PROXY", "host:8080")
+    assert FastTransport().env_reason("https://api.openai.com/v1")
+    monkeypatch.setenv("NO_PROXY", "10.0.0.0/8")
+    assert FastTransport().env_reason("http://10.1.2.3/v1") and not FastTransport().env_reason("http://a.b/v1")
+    monkeypatch.setenv("NO_PROXY", "")
+    for proxy in ("socks5://p:1", "https://p:1", "http://us%3Aer:pw@p:1"):
+        monkeypatch.setenv("ALL_PROXY", proxy)
+        assert FastTransport().env_reason("http://a.b/v1"), proxy

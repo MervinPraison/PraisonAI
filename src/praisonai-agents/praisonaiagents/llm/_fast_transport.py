@@ -5,9 +5,15 @@ aiohttp. Both follow redirects and keep idle connections the way the openai
 SDK's httpx client does, verify TLS against the same roots, and report
 failures as :class:`LLMTransportError` kinds. Imported only when the flag is
 set; ``http.client``, ``ssl`` and aiohttp load on first use.
+
+Proxies (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``/``NO_PROXY``, upper or
+lower case) and CA overrides (``SSL_CERT_FILE``/``SSL_CERT_DIR``) are honoured
+as httpx does; :meth:`FastTransport.env_reason` names any setting outside the
+supported subset so the caller can use the SDK instead.
 """
 
 import asyncio
+import ipaddress
 import os
 import threading
 import time
@@ -87,10 +93,12 @@ def _sdk_uses_httpx2():
         return False
 
 
-def _new_ssl_context():
+def _new_ssl_context(cafile, capath):
     """TLS roots the installed openai SDK verifies against (httpx: certifi; httpx2: the system)."""
     import ssl
-    if _sdk_uses_httpx2():
+    if cafile or capath:  # httpx and httpx2: SSL_CERT_FILE wins over SSL_CERT_DIR
+        ctx = ssl.create_default_context(cafile=cafile or None, capath=None if cafile else capath)
+    elif _sdk_uses_httpx2():
         import platform
         if platform.system() in ("Windows", "Darwin"):
             try:
@@ -110,6 +118,60 @@ def _new_ssl_context():
     return ctx
 
 
+def _parse_proxy_env():
+    """httpx's ``get_environment_proxies``, limited to forms both httpx and httpx2 read the same way."""
+    import base64
+    import re
+    from urllib.parse import unquote
+    from urllib.request import getproxies
+    found = getproxies()
+    proxies = {}
+    for scheme in ("http", "https", "all"):
+        value = found.get(scheme)
+        if not value:
+            continue
+        parts = urlsplit(value if "://" in value else f"http://{value}")
+        if parts.scheme != "http" or not parts.hostname:
+            return {}, [], f"unsupported {scheme} proxy {parts.scheme}://"
+        try:
+            port = parts.port or 80
+        except ValueError:
+            return {}, [], f"invalid {scheme} proxy port"
+        auth = None
+        if ":" in unquote(parts.username or ""):
+            return {}, [], f"{scheme} proxy user name has a colon"  # aiohttp refuses it (RFC 7617)
+        if parts.username is not None:
+            raw = f"{unquote(parts.username)}:{unquote(parts.password or '')}".encode("utf-8")
+            auth = "Basic " + base64.b64encode(raw).decode("ascii")
+        proxies[scheme] = (parts.hostname, port, auth, f"http://{parts.netloc}")  # aiohttp reads the credentials
+    rules = []  # (kind, value): "exact"/"suffix" bypass the proxy; "cidr"/"star"/"other" read differently
+    for entry in (h.strip() for h in found.get("no", "").split(",")):
+        if not entry:
+            continue
+        if entry == "*":
+            return {}, [], None
+        entry = entry.lower()
+        try:
+            address = ipaddress.ip_address(entry)
+            rules.append(("exact", str(address)))
+            continue
+        except ValueError:
+            pass
+        if "/" in entry and "://" not in entry:
+            rules.append(("cidr", entry))  # httpx2 matches the network; httpx only its first address
+        elif entry.startswith("*.") and "*" not in entry[1:] and entry.isascii() and ":" not in entry:
+            rules.append(("star", re.compile(f"^.+{re.escape(entry[1:])}$")))
+        elif any(c in entry for c in ":/[*") or not entry.isascii():
+            rules.append(("other", entry))
+        elif entry == "localhost":
+            rules.append(("exact", entry))
+        elif entry.startswith("."):  # ".example.com": subdomains only
+            rules.append(("suffix", re.compile(f"^.+{re.escape(entry)}$")))
+        else:  # "example.com": the domain and its subdomains
+            rules.append(("suffix", re.compile(f"^(.+\\.)?{re.escape(entry)}$")))
+    return proxies, rules, None
+
+
 class FastTransport:
     """:class:`LLMTransportProtocol` on ``http.client`` (sync) and aiohttp (async)."""
 
@@ -117,7 +179,8 @@ class FastTransport:
         self._lock = threading.Lock()
         self._idle = {}  # pool key -> [(connection, idle since)]
         self._pid = os.getpid()
-        self._ssl = None
+        self._ssl = {}  # (SSL_CERT_FILE, SSL_CERT_DIR) -> context
+        self._proxy_cache = (None, None)
         self._sessions = {}  # event loop -> (aiohttp session, closing generator)
 
     def __del__(self):
@@ -125,9 +188,56 @@ class FastTransport:
             _discard(session)
 
     def _ssl_context(self):
-        if self._ssl is None:
-            self._ssl = _new_ssl_context()
-        return self._ssl
+        key = (os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+        ctx = self._ssl.get(key)
+        if ctx is None:
+            ctx = self._ssl[key] = _new_ssl_context(*key)
+        return ctx
+
+    def env_reason(self, url):
+        """Why this request's proxy/CA environment can't be honoured here, or ``None``."""
+        if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+            try:
+                self._ssl_context()  # httpx fails at client creation on a bad path; let the SDK say so
+            except Exception as e:  # noqa: BLE001 - reported as the reason
+                return f"CA settings: {e}"
+        route = self._route(urlsplit(url))
+        return route if isinstance(route, str) else None
+
+    def _proxies(self):
+        """``(proxies by scheme, no-proxy rules, unsupported reason)`` from the environment, cached."""
+        key = tuple(sorted((k, v) for k, v in os.environ.items() if k.lower().endswith("_proxy"))) \
+            + ("REQUEST_METHOD" in os.environ,)
+        cached_key, value = self._proxy_cache
+        if cached_key != key:
+            value = _parse_proxy_env()
+            self._proxy_cache = (key, value)
+        return value
+
+    def _route(self, parts):
+        """``None`` (direct), the proxy as ``(host, port, Proxy-Authorization, url)``, or a reason (str)
+        when httpx and httpx2 could decide differently for this URL."""
+        proxies, rules, reason = self._proxies()
+        proxy = proxies.get(parts.scheme) or proxies.get("all")
+        if reason or proxy is None:
+            return reason or None
+        host = (parts.hostname or "").lower()
+        try:
+            host = str(ipaddress.ip_address(host))
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        unsure = None
+        for kind, rule in rules:
+            if (kind == "exact" and host == rule) or (kind == "suffix" and rule.match(host)):
+                return None
+            if kind == "other" or (kind == "cidr" and is_ip) or (kind == "star" and rule.match(host)):
+                unsure = getattr(rule, "pattern", rule)
+        return f"NO_PROXY entry {unsure!r} is read differently by httpx versions" if unsure else proxy
+
+    def _proxy_for(self, parts):
+        route = self._route(parts)
+        return None if isinstance(route, str) else route
 
     # -- sync -----------------------------------------------------------------
 
@@ -167,10 +277,17 @@ class FastTransport:
         parts = urlsplit(url)
         scheme, host, port = _origin(parts)
         connect_timeout, read_timeout = timeout
-        key = (scheme, host, port)
+        proxy = self._proxy_for(parts)
+        key = (scheme, host, port, proxy)
         conn = self._checkout(key)
         if conn is None:
-            if scheme == "https":
+            if proxy is not None and scheme == "https":  # CONNECT tunnel, then TLS to the target
+                conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=connect_timeout,
+                                                   context=self._ssl_context())
+                conn.set_tunnel(parts.hostname, port, headers={"Proxy-Authorization": proxy[2]} if proxy[2] else None)
+            elif proxy is not None:
+                conn = http.client.HTTPConnection(proxy[0], proxy[1], timeout=connect_timeout)
+            elif scheme == "https":
                 conn = http.client.HTTPSConnection(parts.hostname, port, timeout=connect_timeout,
                                                    context=self._ssl_context())
             else:
@@ -185,6 +302,10 @@ class FastTransport:
                 raise LLMTransportError("connect", str(e)) from e
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         send_headers = {"User-Agent": _USER_AGENT, **headers}
+        if proxy is not None and scheme == "http":  # forward proxy: absolute-form target
+            target = url.split("#")[0]
+            if proxy[2]:
+                send_headers["Proxy-Authorization"] = proxy[2]
         try:
             conn.sock.settimeout(read_timeout)
             try:
@@ -225,6 +346,9 @@ class FastTransport:
         body = json_body
         for _ in range(_MAX_REDIRECTS + 1):
             kwargs = {"ssl": self._ssl_context()} if url.startswith("https:") else {}
+            proxy = self._proxy_for(urlsplit(url))
+            if proxy is not None:
+                kwargs["proxy"] = proxy[3]
             try:
                 async with session.request(method, url, data=body, headers=headers, allow_redirects=False,
                                            timeout=client_timeout, **kwargs) as response:

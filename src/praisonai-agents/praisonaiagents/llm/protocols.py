@@ -278,6 +278,11 @@ class LLMTransportProtocol(Protocol):
     httpx does. ``timeout`` is ``(connect, read)`` seconds, each per phase
     (``None`` = no limit). Non-2xx answers are returned, not raised; failures
     to get any answer raise :class:`LLMTransportError`.
+
+    A transport that reads proxy and CA variables (``HTTP(S)_PROXY``,
+    ``ALL_PROXY``, ``NO_PROXY``, ``SSL_CERT_FILE``, ``SSL_CERT_DIR``) itself also
+    defines ``env_reason(url) -> Optional[str]``: why a request must go to the
+    SDK instead, or ``None``. Without it, any of those variables means the SDK.
     """
 
     def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,

@@ -301,9 +301,18 @@ def test_ineligible_calls_go_to_the_sdk(monkeypatch, transport, extra):
     assert client.sync_client._sdk_client is not None
 
 
-@pytest.mark.parametrize("env", ["OPENAI_CUSTOM_HEADERS", "OPENAI_LOG", "HTTPS_PROXY", "no_proxy", "SSL_CERT_FILE"])
+@pytest.mark.parametrize("env", [
+    {"OPENAI_CUSTOM_HEADERS": "x"}, {"OPENAI_LOG": "info"},
+    # proxy and CA settings: the minimal transport ignores them; the built-in one reads the
+    # forms httpx and httpx2 agree on, so these are ones it can't vouch for
+    {"HTTPS_PROXY": "x", "HTTP_PROXY": "socks5://127.0.0.1:9"},
+    {"no_proxy": "10.0.0.0/8", "HTTP_PROXY": "http://127.0.0.1:9"},
+    {"ALL_PROXY": "https://127.0.0.1:9"},
+    {"SSL_CERT_FILE": "/nonexistent/ca.pem"},
+])
 def test_sdk_only_environment_goes_to_the_sdk(monkeypatch, transport, env):
-    monkeypatch.setenv(env, "x" if env != "OPENAI_LOG" else "info")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
     _set_mode(monkeypatch, True)
     server = ScriptedServer([(200, {}, completion())])
     try:
@@ -314,6 +323,53 @@ def test_sdk_only_environment_goes_to_the_sdk(monkeypatch, transport, env):
     finally:
         server.close()
     assert transport.calls == []
+
+
+@pytest.mark.parametrize("scenario", ["forward", "tunnel", "no_proxy", "ca_only"])
+def test_proxy_and_ca_environment_match_the_sdk(monkeypatch, transport, tmp_path, scenario):
+    if not hasattr(transport, "env_reason"):
+        pytest.skip("the minimal test transport leaves proxies and CAs to the SDK")
+    from ._fake_llm_transport import LocalProxy, tls_files
+    tls = None
+    if scenario in ("tunnel", "ca_only"):
+        ca, cert, key = tls_files(tmp_path)
+        monkeypatch.setenv("SSL_CERT_FILE", ca)
+        tls = (cert, key)
+    proxy = LocalProxy()
+    with_auth = proxy.url.replace("http://", "http://user:p%40ss@")
+    if scenario == "forward":
+        monkeypatch.setenv("http_proxy", with_auth)
+    elif scenario == "tunnel":
+        monkeypatch.setenv("HTTPS_PROXY", with_auth)
+    elif scenario == "no_proxy":
+        monkeypatch.setenv("ALL_PROXY", proxy.url)
+        monkeypatch.setenv("NO_PROXY", "example.com, 127.0.0.1")
+    out = []
+    try:
+        for fast in (False, True):
+            _set_mode(monkeypatch, fast)
+            server = ScriptedServer([(200, {}, completion())], tls=tls)
+            transport.calls.clear()
+            seen = len(proxy.seen)
+            try:
+                result = _plain_create(server.url)
+            finally:
+                server.close()
+            assert bool(transport.calls) is fast
+            port = server.url.rsplit(":", 1)[1].split("/")[0]
+            out.append((str(result), [(m, t.replace(port, "PORT"), a) for m, t, a in proxy.seen[seen:]],
+                        _bodies(server)))
+    finally:
+        proxy.close()
+    (sdk, sdk_proxy, sdk_bodies), (fast, fast_proxy, fast_bodies) = out
+    assert sdk == fast and sdk_bodies == fast_bodies
+    assert sdk_proxy == fast_proxy
+    expected = {"forward": "GET-or-POST", "tunnel": "CONNECT", "no_proxy": None, "ca_only": None}[scenario]
+    if expected is None:
+        assert fast_proxy == []
+    else:
+        assert fast_proxy and fast_proxy[0][2] == "Basic dXNlcjpwQHNz"  # user:p@ss
+        assert fast_proxy[0][0] == ("CONNECT" if expected == "CONNECT" else "POST")
 
 
 def test_info_http_logging_goes_to_the_sdk(monkeypatch, transport):

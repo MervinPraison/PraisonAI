@@ -97,10 +97,11 @@ def _sdk_patched():
     return any(not (getattr(f, "__module__", None) or "").startswith("openai") for f in found)
 
 
-def _env_reason():
+def _env_reason(transport):
+    honours_env = hasattr(transport, "env_reason")  # it reads proxy/CA variables itself
     for name in os.environ:
         upper = name.upper()
-        if (upper.startswith("OPENAI_") and upper not in _OPENAI_ENV) or upper in _SDK_ONLY_ENV:
+        if (upper.startswith("OPENAI_") and upper not in _OPENAI_ENV) or (upper in _SDK_ONLY_ENV and not honours_env):
             return name
     for name in ("openai", "httpx", "httpx2"):
         if logging.getLogger(name).isEnabledFor(logging.INFO):  # the SDK logs each request there
@@ -205,7 +206,9 @@ class FastOpenAIClient:
         if not isinstance(self._api_key, str) or not isinstance(base, str) \
                 or not base.startswith(("http://", "https://")) or "?" in base or "#" in base:
             raise _Ineligible("client options")
-        reason = _env_reason() or (_sdk_patched() and "patched openai SDK")
+        url = (base if base.endswith("/") else base + "/") + "chat/completions"
+        reason = _env_reason(self._transport) or (_sdk_patched() and "patched openai SDK") \
+            or (hasattr(self._transport, "env_reason") and self._transport.env_reason(url))
         if reason:
             raise _Ineligible(reason)
         data = json.dumps(_wire(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -214,7 +217,6 @@ class FastOpenAIClient:
         for env, header in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
             if os.environ.get(env):
                 headers[header] = os.environ[env]
-        url = (base if base.endswith("/") else base + "/") + "chat/completions"
         return url, headers, data, timeout
 
     def _step(self, attempt, url, outcome):
