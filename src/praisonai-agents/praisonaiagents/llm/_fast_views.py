@@ -1,8 +1,9 @@
 """Attribute views over a chat completion's JSON for the opt-in fast path.
 
-Reading a field never imports openai. ``str``/``repr``/``model_dump*`` build
-the real openai object the SDK would have returned (lazily, once) and
-delegate to it, so hooks and history see exactly what they see today.
+Reading a field never imports openai, and neither does a plain ``model_dump()``
+of a choice, message or tool call (the tool loop's call). ``str``/``repr`` and
+the other ``model_*`` methods build the real openai object the SDK would have
+returned and delegate to it, so hooks and history see exactly what they see today.
 Views cover the usual shape of a completion; :func:`parse_completion` returns
 the real SDK object for anything else (logprobs, annotations, audio, ...).
 """
@@ -40,6 +41,10 @@ _LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls")))
 # returned as the SDK object.
 _SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Message": ("annotations", "audio")}
 _DELEGATED = ("to_dict", "to_json")
+# Kinds whose declared fields are the same in every supported SDK, all the way down, so a
+# plain model_dump() can be built from the JSON without importing openai (the tool loop calls it).
+_NATIVE_DUMP = frozenset(("Choice", "Message", "ToolCall", "Function"))
+_JSON_SCALARS = (str, int, float, bool, type(None))
 
 
 def _viewable(node, kind):
@@ -159,6 +164,8 @@ class FastView:
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
+        if name == "model_dump" and self._kind in _NATIVE_DUMP:
+            return self._model_dump
         if name.startswith("model_") or name in _DELEGATED:
             return getattr(self._sdk_object(), name)
         kids = self._kids
@@ -206,6 +213,17 @@ class FastView:
             return self._sdk_object() == other
         return NotImplemented
 
+    def _model_dump(self, **kwargs):
+        """``model_dump()`` as the SDK object returns it, built without importing openai.
+
+        Only the plain call is built here; any argument goes to the SDK object.
+        """
+        if kwargs:
+            return self._sdk_object().model_dump(**kwargs)
+        self._tree.flush()
+        out = _native_dump(self)
+        return self._sdk_object().model_dump() if out is _NO_NATIVE else out
+
     def _sdk_class(self):
         if self._origin is None:
             return None  # ChatCompletion
@@ -227,6 +245,46 @@ class FastView:
 
     def __str__(self):
         return str(self._sdk_object())
+
+
+_NO_NATIVE = object()
+
+
+def _native_dump(view):
+    """Declared fields in SDK order (None when missing), then extras; ``_NO_NATIVE`` if unsure."""
+    if view._kind not in _NATIVE_DUMP:
+        return _NO_NATIVE
+    raw, fields = view._raw, _FIELDS[view._kind]
+    out = {}
+    for name in fields + tuple(k for k in raw if k not in fields):
+        if name in view._kids:
+            value = view._kids[name]
+        elif name in raw and _CHILD.get((view._kind, name)):
+            value = getattr(view, name)  # wrap it, so it dumps with its own declared fields
+        else:
+            value = raw.get(name)
+        value = _dump_value(value, view, name)
+        if value is _NO_NATIVE:
+            return _NO_NATIVE
+        out[name] = value
+    return out
+
+
+def _dump_value(value, view, name):
+    if isinstance(value, FastView):
+        return _native_dump(value)
+    if isinstance(value, _JSON_SCALARS):
+        return value
+    if isinstance(value, dict):
+        if _CHILD.get((view._kind, name)):
+            return _NO_NATIVE  # a model-typed field holding a plain dict: let the SDK decide
+        items = {k: _dump_value(v, view, None) for k, v in value.items()}
+        return _NO_NATIVE if _NO_NATIVE in items.values() else items
+    if isinstance(value, list):
+        child = _CHILD.get((view._kind, name))
+        items = [_NO_NATIVE if child and isinstance(v, dict) else _dump_value(v, view, None) for v in value]
+        return _NO_NATIVE if any(v is _NO_NATIVE for v in items) else items
+    return _NO_NATIVE  # SDK objects and anything else: the SDK serialises them
 
 
 def to_sdk(value):
