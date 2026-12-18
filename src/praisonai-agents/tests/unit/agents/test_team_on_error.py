@@ -253,20 +253,66 @@ def test_graceful_dependent_does_not_release_unrelated_tasks(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("entry", ["start", "astart"])
-def test_explicit_continue_after_exhausted_guardrail(monkeypatch, tmp_path, entry):
+@pytest.mark.parametrize("approved", [False, True])
+def test_guardrail_publishes_only_accepted_handler_output(monkeypatch, tmp_path, entry, approved):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    observed = []
     first = Task(
-        name="first", description="First", handler=lambda ctx: "Rejected",
-        guardrail=lambda output: (False, "needs correction"),
+        name="first", description="First", handler=lambda ctx: "candidate",
+        output_variable="reviewed",
+        guardrail=lambda output: (approved, output if approved else "needs correction"),
         on_error="continue", max_retries=0, retry_delay=0,
+        async_execution=(entry == "astart"),
     )
-    second = Task(name="second", description="Next", handler=lambda ctx: "DONE")
+    second = Task(
+        name="second", description="Next",
+        handler=lambda ctx: observed.append(ctx.variables.get("reviewed")) or "DONE",
+    )
     team = AgentTeam(agents=[agent], tasks=[first, second], output="silent")
     _run(team, entry)
-    assert first.status == "failed"
+    assert first.status == ("completed" if approved else "failed")
     assert second.status == "completed"
+    assert observed == (["candidate"] if approved else [None])
+
+
+@pytest.mark.asyncio
+async def test_parallel_stops_preserve_late_graceful_dependents(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    second_started = asyncio.Event()
+    first_failing = asyncio.Event()
+    observed = []
+
+    async def fail_first(ctx):
+        await second_started.wait()
+        first_failing.set()
+        raise RuntimeError("First task failed")
+
+    async def fail_second(ctx):
+        second_started.set()
+        await first_failing.wait()
+        raise RuntimeError("Second task failed")
+
+    first = Task(
+        name="first", description="First", handler=fail_first,
+        async_execution=True, max_retries=0, retry_delay=0,
+    )
+    second = Task(
+        name="second", description="Second", handler=fail_second,
+        async_execution=True, max_retries=0, retry_delay=0,
+    )
+    recovery = Task(
+        name="recovery", description="Recover", context=[second], on_error="continue",
+        handler=lambda ctx: observed.append("recovered") or "DONE",
+    )
+    team = AgentTeam(agents=[agent], tasks=[first, second, recovery], output="silent")
+    await asyncio.wait_for(team.astart(), timeout=5)
+    assert first.status == second.status == "failed"
+    assert recovery.status == "completed"
+    assert observed == ["recovered"]
 
 
 def test_independent_failures_keep_each_graceful_dependent(monkeypatch, tmp_path):

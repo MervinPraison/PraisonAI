@@ -269,6 +269,10 @@ def _task_has_custom_handler(task):
 _MISSING_TASK_VARIABLE = object()
 
 
+def _requires_task_output_review(task):
+    return bool(getattr(task, "_guardrail_fn", None) or getattr(task, "human_input", False))
+
+
 def _publish_task_variable(team, task, output):
     """Expose the task result to dependent tasks and their conditions."""
     name = getattr(task, "output_variable", None)
@@ -360,7 +364,8 @@ def _finalize_task_handler_result(agents_instance, task, result):
     )
     task.result = task_output
 
-    _publish_task_variable(agents_instance, task, task_output)
+    if not _requires_task_output_review(task):
+        _publish_task_variable(agents_instance, task, task_output)
 
     task.status = "completed"
     return TaskResult(task_output=task_output, success=True)
@@ -727,7 +732,7 @@ def _process_task_result(agents_instance, context, agent_output):
 
         task.result = task_output
 
-        if not getattr(task, "_guardrail_fn", None):
+        if not _requires_task_output_review(task):
             _publish_task_variable(agents_instance, task, task_output)
 
         # Fail-closed: when structured output was requested but not produced,
@@ -2003,7 +2008,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     
                     task.status = "completed"
                     task._last_error = None
-                    if task._guardrail_fn:
+                    if _requires_task_output_review(task):
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
                     try:
@@ -2046,13 +2051,13 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info(f"Task {task_id} failed after {retries} attempts.")
         self._enforce_on_error(task_id, task)
 
-    @staticmethod
-    async def _gather_with_isolation(coros):
+    async def _gather_with_isolation(self, coros):
         """Gather async tasks with exception isolation.
 
         Uses return_exceptions=True so a single failure does not orphan its
         siblings (leaving them running in the background to mutate shared state).
-        The first exception is re-raised after all siblings have settled.
+        Propagate exceptions once all siblings have settled. A later sibling
+        can permit a graceful dependent to run even if an earlier one stopped.
         """
         results = await asyncio.gather(*coros, return_exceptions=True)
         stopped = None
@@ -2062,7 +2067,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     stopped = result
             elif isinstance(result, BaseException):
                 raise result
-        if stopped is not None:
+        if stopped is not None and not self._graceful_after_stop:
             raise stopped
         return results
 
@@ -2781,7 +2786,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     
                     task.status = "completed"
                     task._last_error = None
-                    if task._guardrail_fn:
+                    if _requires_task_output_review(task):
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
                     try:
