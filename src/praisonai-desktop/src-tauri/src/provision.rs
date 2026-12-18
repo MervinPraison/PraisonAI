@@ -209,9 +209,12 @@ pub fn plan_with_clear(
     ];
     // One install invocation, not one per package: uv resolves the whole set
     // together, and N invocations can resolve to a conflicting closure.
+    // Pass `--upgrade` so re-provisioning and repairs pull newer patch releases
+    // rather than staying pinned to an older version that still matches the floor.
     let mut install: Vec<String> = vec![
         "pip".into(),
         "install".into(),
+        "--upgrade".into(),
         "--python".into(),
         venv_python(data_dir, platform).display().to_string(),
     ];
@@ -555,9 +558,13 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // workflow surface (AgentsGenerator, AgentTeam, AgentFlow). Without it the
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
-// Computer-use live voice, multimodal tool results, and VLM planner ship in
-// praisonaiagents>=1.9.5 and praisonai>=4.9.4.
-pub const ENGINE_PACKAGES: &[&str] = &["praisonaiagents>=1.9.5", "praisonai>=4.9.4"];
+// Computer-use live voice, multimodal tool results, VLM planner, and image
+// processing ship in praisonaiagents>=1.9.7, praisonai>=4.9.6, and pillow>=10.0.0.
+pub const ENGINE_PACKAGES: &[&str] = &[
+    "praisonaiagents>=1.9.7",
+    "praisonai>=4.9.6",
+    "pillow>=10.0.0",
+];
 
 #[cfg(test)]
 mod tests {
@@ -852,5 +859,18 @@ mod tests {
     fn free_disk_mb_reports_positive_space_on_temp_dir() {
         let mb = free_disk_mb(&std::env::temp_dir()).expect("statvfs/diskfree should succeed");
         assert!(mb > 0, "expected positive free MB, got {mb}");
+    }
+
+    #[test]
+    fn deps_step_passes_upgrade_and_includes_pillow_and_current_floors() {
+        let step = deps_step(Path::new("/uv"), Path::new("/data"), ENGINE_PACKAGES, Platform::Mac);
+        assert!(
+            step.args.iter().any(|a| a == "--upgrade"),
+            "deps_step must pass --upgrade so existing venvs pull newer releases: {:?}",
+            step.args
+        );
+        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.7"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.6"));
+        assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
     }
 }

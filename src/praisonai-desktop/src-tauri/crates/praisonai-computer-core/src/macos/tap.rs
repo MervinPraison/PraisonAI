@@ -7,8 +7,9 @@
 //!   virtual modifiers do not cause false positives.
 //! - Exempts clicks targeting PraisonAI's own HUD/ConfirmPill windows via CGEvent field `92`
 //!   (`kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent`).
-//! - Detects physical Double-`Esc` (`<= 450 ms`, ignoring key autorepeat) and physical
-//!   mouse takeover (`>= 30 pt` Euclidean displacement).
+//! - Detects physical Double-`Esc` (`<= 450 ms`, ignoring key autorepeat), instant
+//!   non-exempt physical `MouseDown`, and physical mouse takeover (`>= 90 pt` Euclidean
+//!   displacement within a `600 ms` sliding window).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +22,14 @@ use crate::schema::is_praisonai_event_tag;
 /// Maximum interval between two physical `Escape` key presses to trigger Double-Esc stop.
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 
-/// Minimum physical pointer movement (in macOS points) required to trigger user takeover.
-pub const PHYSICAL_MOUSE_TAKEOVER_DISTANCE_PT: f64 = 30.0;
+/// Minimum physical pointer movement (in macOS points) within [`PHYSICAL_MOUSE_WINDOW_MS`]
+/// required to trigger user takeover.
+pub const PHYSICAL_MOUSE_TAKEOVER_DISTANCE_PT: f64 = 90.0;
+
+/// Sliding time window (ms) over which pointer displacement is measured for
+/// [`PreemptionEvent::PhysicalMouseTakeover`]. Slow pointer drift older than this window
+/// resets the anchor instead of accumulating false takeovers.
+pub const PHYSICAL_MOUSE_WINDOW_MS: u64 = 600;
 
 /// macOS virtual key code for `Escape` (`kVK_Escape`).
 pub const MACOS_KEYCODE_ESCAPE: u16 = 53;
@@ -75,7 +82,7 @@ pub struct TapRawEvent {
 pub struct PreemptionStateMachine {
     own_hud_window_numbers: HashSet<i64>,
     last_escape_ms: Option<u64>,
-    mouse_anchor: Option<(f64, f64)>,
+    mouse_anchor: Option<(f64, f64, u64)>,
     needs_reenable: bool,
 }
 
@@ -152,28 +159,58 @@ impl PreemptionStateMachine {
                     None
                 }
             }
-            TapRawEventKind::MouseMoved { x, y } | TapRawEventKind::MouseDown { x, y } => {
+            TapRawEventKind::MouseDown { x, y } => {
                 if !x.is_finite() || !y.is_finite() {
                     return None;
                 }
-                // Field-92 own-HUD click exemption: interacting with PraisonAI's HUD or
-                // ConfirmPill must never falsely trip physical user takeover.
+                // Field-92 own-window exemption (main, HUD, ConfirmPill): refresh anchor
+                // before returning so exiting our own window never computes snap-distance
+                // against a stale pre-HUD anchor.
                 if event.handling_window_number > 0
                     && self
                         .own_hud_window_numbers
                         .contains(&event.handling_window_number)
                 {
+                    self.mouse_anchor = Some((x, y, event.timestamp_ms));
                     return None;
                 }
 
-                if let Some((ax, ay)) = self.mouse_anchor {
+                // Non-exempt physical mouse click triggers takeover immediately.
+                let dist = self
+                    .mouse_anchor
+                    .map(|(ax, ay, _)| ((x - ax).powi(2) + (y - ay).powi(2)).sqrt())
+                    .unwrap_or(0.0);
+                self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt: dist })
+            }
+            TapRawEventKind::MouseMoved { x, y } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                // Field-92 own-window exemption (main, HUD, ConfirmPill): refresh anchor
+                // before returning so exiting our own window never computes snap-distance
+                // against a stale pre-HUD anchor.
+                if event.handling_window_number > 0
+                    && self
+                        .own_hud_window_numbers
+                        .contains(&event.handling_window_number)
+                {
+                    self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                    return None;
+                }
+
+                if let Some((ax, ay, anchor_ms)) = self.mouse_anchor {
+                    if event.timestamp_ms.saturating_sub(anchor_ms) > PHYSICAL_MOUSE_WINDOW_MS {
+                        self.mouse_anchor = Some((x, y, event.timestamp_ms));
+                        return None;
+                    }
                     let dist = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
                     if dist >= PHYSICAL_MOUSE_TAKEOVER_DISTANCE_PT {
-                        self.mouse_anchor = Some((x, y));
+                        self.mouse_anchor = Some((x, y, event.timestamp_ms));
                         return Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt: dist });
                     }
                 } else {
-                    self.mouse_anchor = Some((x, y));
+                    self.mouse_anchor = Some((x, y, event.timestamp_ms));
                 }
                 None
             }
@@ -294,9 +331,16 @@ impl MacPreemptionMonitor {
         }
     }
 
+    /// Reset transient Double-Esc and mouse anchor state (e.g., when a session starts or resumes).
+    pub fn reset_run_state(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.reset_run_state();
+        }
+    }
+
     /// Start a real passive `kCGEventTapOptionListenOnly` session event tap on a dedicated
-    /// `CFRunLoop` background thread and invoke `on_preempt` whenever Double-Esc or
-    /// `>= 30 pt` physical pointer movement/drag occurs.
+    /// `CFRunLoop` background thread and invoke `on_preempt` whenever Double-Esc, non-exempt
+    /// physical `MouseDown`, or `>= 90 pt` physical pointer movement/drag within `600 ms` occurs.
     ///
     /// Returns `Err("accessibility_required")` cleanly without panicking if `CGEventTapCreate`
     /// returns `NULL` (e.g. Accessibility permission is not granted).
@@ -821,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_takeover_requires_30pt_and_exempts_synthetic_and_own_hud_field_92() {
+    fn mouse_takeover_requires_90pt_within_window_and_exempts_synthetic_and_own_windows() {
         let mut sm = PreemptionStateMachine::new();
         sm.register_own_hud_window(777);
 
@@ -849,22 +893,10 @@ mod tests {
             None
         );
 
-        // Physical click on PraisonAI's own HUD (field 92 == 777) 300pt away is exempt.
+        // Small jitter (89.9 pt within 600ms) does not trigger takeover.
         assert_eq!(
             sm.classify(&TapRawEvent {
-                kind: TapRawEventKind::MouseDown { x: 400.0, y: 100.0 },
-                timestamp_ms: 30,
-                user_data: 0,
-                modifier_flags: 0,
-                handling_window_number: 777,
-            }),
-            None
-        );
-
-        // Small jitter (29.9 pt) does not trigger takeover.
-        assert_eq!(
-            sm.classify(&TapRawEvent {
-                kind: TapRawEventKind::MouseMoved { x: 129.9, y: 100.0 },
+                kind: TapRawEventKind::MouseMoved { x: 189.9, y: 100.0 },
                 timestamp_ms: 40,
                 user_data: 0,
                 modifier_flags: 0,
@@ -873,9 +905,9 @@ mod tests {
             None
         );
 
-        // Physical move >= 30 pt triggers takeover.
+        // Fast physical drag >= 90 pt within 600ms triggers takeover.
         let ev = sm.classify(&TapRawEvent {
-            kind: TapRawEventKind::MouseMoved { x: 130.0, y: 100.0 },
+            kind: TapRawEventKind::MouseMoved { x: 190.0, y: 100.0 },
             timestamp_ms: 50,
             user_data: 0,
             modifier_flags: 0,
@@ -883,8 +915,141 @@ mod tests {
         });
         assert!(matches!(
             ev,
-            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) if distance_pt >= 30.0
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) if distance_pt >= 90.0
         ));
+
+        // Physical click/move on PraisonAI's own window (field 92 == 777) 300pt away is exempt
+        // AND updates the anchor to (490, 100) so exiting the window never snap-triggers.
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseDown { x: 490.0, y: 100.0 },
+                timestamp_ms: 80,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 777,
+            }),
+            None
+        );
+        assert_eq!(
+            sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 510.0, y: 105.0 },
+                timestamp_ms: 100,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None,
+            "exiting exempted own-window must not snap-trigger against stale pre-HUD anchor"
+        );
+    }
+
+    #[test]
+    fn slow_pointer_drift_over_600ms_does_not_trigger_takeover() {
+        let mut sm = PreemptionStateMachine::new();
+        // Drift 40pt every 700ms across 10 steps (400pt total over 7s) — must NEVER trigger.
+        for step in 0..10u64 {
+            let ev = sm.classify(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved {
+                    x: 100.0 + (step as f64) * 40.0,
+                    y: 100.0,
+                },
+                timestamp_ms: 1_000 + step * (PHYSICAL_MOUSE_WINDOW_MS + 100),
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            });
+            assert_eq!(ev, None, "slow drift at step {step} must reset anchor, not trigger");
+        }
+    }
+
+    #[test]
+    fn non_exempt_physical_mouse_down_triggers_immediately() {
+        let mut sm = PreemptionStateMachine::new();
+        sm.register_own_hud_window(777);
+
+        // Even with no prior mouse anchor, clicking a non-exempt window triggers immediately.
+        let ev = sm.classify(&TapRawEvent {
+            kind: TapRawEventKind::MouseDown { x: 250.0, y: 250.0 },
+            timestamp_ms: 100,
+            user_data: 0,
+            modifier_flags: 0,
+            handling_window_number: 12,
+        });
+        assert!(matches!(
+            ev,
+            Some(PreemptionEvent::PhysicalMouseTakeover { .. })
+        ));
+
+        // Clicking the exact same coordinate (0pt displacement) still triggers immediately.
+        let ev2 = sm.classify(&TapRawEvent {
+            kind: TapRawEventKind::MouseDown { x: 250.0, y: 250.0 },
+            timestamp_ms: 150,
+            user_data: 0,
+            modifier_flags: 0,
+            handling_window_number: 12,
+        });
+        assert!(matches!(
+            ev2,
+            Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) if distance_pt == 0.0
+        ));
+    }
+
+    #[test]
+    fn monitor_reset_run_state_clears_escape_and_mouse_anchors() {
+        let monitor = MacPreemptionMonitor::new();
+        monitor.start().expect("start monitor");
+
+        // Prime first Esc and a mouse anchor at (100, 100).
+        assert_eq!(
+            monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::KeyDown {
+                    keycode: MACOS_KEYCODE_ESCAPE,
+                    is_autorepeat: false,
+                },
+                timestamp_ms: 1000,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 100.0, y: 100.0 },
+                timestamp_ms: 1000,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
+
+        // Reset run state: subsequent Esc within 450ms and move 200pt away must re-anchor cleanly.
+        monitor.reset_run_state();
+
+        assert_eq!(
+            monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::KeyDown {
+                    keycode: MACOS_KEYCODE_ESCAPE,
+                    is_autorepeat: false,
+                },
+                timestamp_ms: 1100,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            monitor.process_raw_event(&TapRawEvent {
+                kind: TapRawEventKind::MouseMoved { x: 300.0, y: 100.0 },
+                timestamp_ms: 1100,
+                user_data: 0,
+                modifier_flags: 0,
+                handling_window_number: 12,
+            }),
+            None
+        );
     }
 
     #[test]
@@ -1022,7 +1187,7 @@ mod tests {
         // so we can verify both the <= 256 cap and oldest-first eviction.
         let mut x = 0.0;
         for i in 1..=1_000usize {
-            let step = 30.0 + i as f64;
+            let step = PHYSICAL_MOUSE_TAKEOVER_DISTANCE_PT + i as f64;
             x += step;
             let emitted = monitor.process_raw_event(&TapRawEvent {
                 kind: TapRawEventKind::MouseMoved { x, y: 0.0 },
@@ -1049,17 +1214,17 @@ mod tests {
             drained.push(ev);
         }
         assert_eq!(drained.len(), MAX_QUEUED_PREEMPTION_EVENTS);
-        // Oldest surviving event should be iteration 1_000 - 256 + 1 = 745 (step = 775.0).
+        // Oldest surviving event should be iteration 1_000 - 256 + 1 = 745 (step = 835.0).
         match drained.first() {
             Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) => {
-                assert!((distance_pt - 775.0).abs() < 1e-6, "got {distance_pt}");
+                assert!((distance_pt - 835.0).abs() < 1e-6, "got {distance_pt}");
             }
             other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
         }
-        // Newest surviving event should be iteration 1_000 (step = 1030.0).
+        // Newest surviving event should be iteration 1_000 (step = 1090.0).
         match drained.last() {
             Some(PreemptionEvent::PhysicalMouseTakeover { distance_pt }) => {
-                assert!((distance_pt - 1030.0).abs() < 1e-6, "got {distance_pt}");
+                assert!((distance_pt - 1090.0).abs() < 1e-6, "got {distance_pt}");
             }
             other => panic!("expected PhysicalMouseTakeover, got {other:?}"),
         }

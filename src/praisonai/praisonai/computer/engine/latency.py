@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
+import os
 import re
 import sys
 import time
@@ -95,10 +96,174 @@ _KEY_ALIASES: Dict[str, str] = {
 }
 
 _COMPOSITE_CONNECTOR_RE = re.compile(r"(?:;|\b(?:and|then)\b)", re.IGNORECASE)
+_LAUNCH_COMPOUND_RE = re.compile(
+    r"(?:\s+(?:and|then|to)\s+\S|\b(?:click|type)\s+)",
+    re.IGNORECASE,
+)
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|kindly)[,\s]+|(?:can|could|would|will)\s+you(?:\s+please)?[,\s]+)+",
+    re.IGNORECASE,
+)
+_POLITE_SUFFIX_RE = re.compile(r"(?:[,\s]+please)+$", re.IGNORECASE)
+_LAUNCH_TARGET_PREFIX_RE = re.compile(
+    r"^(?:the|my|a|an|this|our|up)\s+",
+    re.IGNORECASE,
+)
+_APP_SUFFIX_RE = re.compile(r"\s+(?:app|application)$", re.IGNORECASE)
+_BARE_LAUNCH_DETERMINERS = frozenset({"the", "my", "a", "an", "this", "our", "up"})
+_NON_APP_TARGETS = frozenset(
+    {
+        "downloads",
+        "desktop",
+        "documents",
+        "pictures",
+        "movies",
+        "home",
+        "trash",
+        "email",
+        "inbox",
+        "folder",
+        "file",
+        "window",
+        "tab",
+        "new tab",
+        "new window",
+        "link",
+        "page",
+        "menu",
+        "document",
+        "it",
+        "this",
+        "that",
+        "up",
+    }
+)
+_APP_ALIASES: Dict[str, str] = {
+    "terminal": "Terminal",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "safari": "Safari",
+    "finder": "Finder",
+    "notes": "Notes",
+    "slack": "Slack",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    "code": "Visual Studio Code",
+    "calculator": "Calculator",
+    "calendar": "Calendar",
+    "messages": "Messages",
+    "mail": "Mail",
+    "spotify": "Spotify",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
+    "firefox": "Firefox",
+    "brave": "Brave Browser",
+    "brave browser": "Brave Browser",
+    "arc": "Arc",
+    "xcode": "Xcode",
+    "notion": "Notion",
+    "figma": "Figma",
+    "discord": "Discord",
+    "music": "Music",
+    "photos": "Photos",
+    "preview": "Preview",
+    "textedit": "TextEdit",
+    "text edit": "TextEdit",
+    "activity monitor": "Activity Monitor",
+}
+_SAFE_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+&-]{0,59}$")
 _URL_HINT_RE = re.compile(
     r"^(?:https?://\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?)$",
     re.IGNORECASE,
 )
+
+
+def _is_known_or_installed_app(
+    target: str,
+    platform_name: Optional[str] = None,
+) -> Optional[str]:
+    """Return canonical app name iff *target* is a known alias or verified installed app.
+
+    Never returns a value for generic nouns, folders, or unverified targets
+    (e.g. ``"Downloads"``, ``"Downloads Folder"``, ``"email"``, ``"my budget spreadsheet"``)
+    so those route cleanly to the VLM planner instead of hijacking Tier-0 launch.
+    """
+    cleaned = str(target or "").strip().strip("\"'")
+    if not cleaned:
+        return None
+    cleaned = _APP_SUFFIX_RE.sub("", cleaned).strip()
+    if cleaned.lower().endswith(".app"):
+        cleaned = cleaned[:-4].strip()
+    if not cleaned or len(cleaned) > 60 or len(cleaned.split()) > 4:
+        return None
+    if any(ch in cleaned for ch in ("/", "\\", "~")):
+        return None
+
+    low = re.sub(r"\s+", " ", cleaned).lower()
+    if low in _NON_APP_TARGETS:
+        return None
+
+    plat = str(platform_name or sys.platform).strip().lower()
+    is_darwin = plat.startswith("darwin") or plat == "macos"
+
+    if low in ("settings", "system settings", "system preferences"):
+        return "System Settings" if is_darwin else "Settings"
+    if low == "zoom":
+        return "zoom.us" if is_darwin else "Zoom"
+    if low in _APP_ALIASES:
+        return _APP_ALIASES[low]
+
+    if is_darwin and _SAFE_APP_NAME_RE.match(cleaned):
+        app_dirs = (
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            os.path.expanduser("~/Applications"),
+        )
+        for app_dir in app_dirs:
+            direct = os.path.join(app_dir, f"{cleaned}.app")
+            if os.path.isdir(direct):
+                return cleaned
+            try:
+                with os.scandir(app_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.lower().endswith(".app") and name[:-4].lower() == low:
+                            if entry.is_dir():
+                                return name[:-4]
+            except OSError:
+                continue
+
+    return None
+
+
+def _normalize_launch_target(
+    raw_target: str,
+    platform_name: Optional[str] = None,
+) -> Optional[Tuple[str, bool]]:
+    """Normalize a single-intent Tier-0 launch target into ``(target, is_url)`` or ``None``."""
+    target = re.sub(r"[.!?]+$", "", (raw_target or "").strip()).strip()
+    target = _POLITE_SUFFIX_RE.sub("", target).strip()
+    if not target:
+        return None
+    if _COMPOSITE_CONNECTOR_RE.search(target) or _LAUNCH_COMPOUND_RE.search(target):
+        return None
+    while True:
+        updated = _LAUNCH_TARGET_PREFIX_RE.sub("", target).strip()
+        if updated == target:
+            break
+        target = updated
+    target = re.sub(r"[.!?]+$", "", target).strip().strip("\"'")
+    if not target or target.lower() in _BARE_LAUNCH_DETERMINERS:
+        return None
+    is_url = bool(_URL_HINT_RE.match(target))
+    if is_url:
+        return target, True
+    canonical = _is_known_or_installed_app(target, platform_name=platform_name)
+    if canonical is None:
+        return None
+    return canonical, False
 
 
 def _is_browser_app(app_name: str) -> bool:
@@ -165,7 +330,7 @@ class InstantCommandGrammar:
 
     _PRESS_RE = re.compile(r"^(?:press|hit|tap)\s+(?:the\s+)?([a-z0-9_-]+)(?:\s+key)?$")
     _SCROLL_RE = re.compile(r"^scroll\s+(up|down|left|right)(?:\s+(\d+))?$")
-    _OPEN_RE = re.compile(r"^open\s+(.+)$", re.IGNORECASE)
+    _OPEN_RE = re.compile(r"^(?:open|launch)\s+(.+)$", re.IGNORECASE)
 
     def __init__(
         self,
@@ -174,7 +339,8 @@ class InstantCommandGrammar:
         clock: Callable[[], float] = time.monotonic,
         repeat_window_s: float = 15.0,
     ) -> None:
-        self.platform_name = str(platform_name or sys.platform).strip().lower()
+        self._platform = str(platform_name or sys.platform).strip().lower()
+        self.platform_name = self._platform
         self._clock = clock
         self.repeat_window_s = max(0.0, float(repeat_window_s))
         self._last_action: Optional[ComputerAction] = None
@@ -331,17 +497,28 @@ class InstantCommandGrammar:
                 ComputerAction(verb="press", key=mapped, metadata={"tier": "T0"})
             )
 
-        m_open = self._OPEN_RE.match(raw_trimmed.rstrip(".!?").strip())
+        open_candidate = re.sub(r"[.!?]+$", "", raw_trimmed).strip()
+        open_candidate = _POLITE_PREFIX_RE.sub("", open_candidate).strip()
+        open_candidate = _POLITE_SUFFIX_RE.sub("", open_candidate).strip()
+        m_open = self._OPEN_RE.match(open_candidate)
         if m_open:
-            target = m_open.group(1).strip()
-            if target and not _COMPOSITE_CONNECTOR_RE.search(target):
-                is_url = bool(_URL_HINT_RE.match(target))
+            normalized = _normalize_launch_target(
+                m_open.group(1), platform_name=self._platform
+            )
+            if normalized is not None:
+                target, is_url = normalized
                 return self._remember(
                     ComputerAction(
                         verb="launch",
                         text=target,
                         app_name="" if is_url else target,
-                        metadata={"tier": "T0", "target": target, "is_url": is_url},
+                        metadata={
+                            "tier": "T0",
+                            "target": target,
+                            "is_url": is_url,
+                            "label": f"Open {target}",
+                            "thought": f"Opening {target} directly via Tier-0 instant command.",
+                        },
                     )
                 )
 

@@ -1486,14 +1486,32 @@ def _local_macos_open_permission_pane(kind: str) -> bool:
         return False
 
 
+def _stale_engine_message(running_ver: str, cli_ver: str) -> str:
+    if running_ver and cli_ver and running_ver != cli_ver:
+        return (
+            f"Running PraisonAI.app engine (v{running_ver}) is older than this CLI (v{cli_ver}) "
+            "and does not support this route. Quit and relaunch PraisonAI.app to finish upgrading."
+        )
+    if running_ver:
+        return (
+            f"Running PraisonAI.app engine (v{running_ver}) does not support this route. "
+            "Quit and relaunch PraisonAI.app to load the updated engine."
+        )
+    return (
+        f"Running PraisonAI.app engine does not support this route (CLI v{cli_ver}). "
+        "Quit and relaunch PraisonAI.app to load the updated engine."
+    )
+
+
 def _local_macos_permissions_fallback(
     *,
     request_kind: Optional[str],
     reset_kind: Optional[str],
     open_settings: Optional[str],
     as_json: bool,
+    stale_engine_warning: Optional[str] = None,
 ) -> Optional[int]:
-    """Run local macOS fallback for --reset / --request / --open-settings when engine is offline."""
+    """Run local macOS fallback for --reset / --request / --open-settings when engine is offline or stale."""
     if sys.platform != "darwin":
         return None
     if reset_kind:
@@ -1507,7 +1525,7 @@ def _local_macos_permissions_fallback(
                 shell=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            err_data = {
+            err_data: Dict[str, Any] = {
                 "ok": False,
                 "kind": reset_kind,
                 "reset_service": service,
@@ -1515,9 +1533,13 @@ def _local_macos_permissions_fallback(
                 "fallback": True,
                 "error": f"Failed to run tccutil reset: {exc}",
             }
+            if stale_engine_warning:
+                err_data["stale_engine_warning"] = stale_engine_warning
             if as_json:
                 _emit_json(err_data)
             else:
+                if stale_engine_warning:
+                    print(f"warning: {stale_engine_warning}", file=sys.stderr)
                 print(f"error: {err_data['error']}", file=sys.stderr)
             return _client.EXIT_ERROR
 
@@ -1533,13 +1555,17 @@ def _local_macos_permissions_fallback(
                 "fallback": True,
                 "error": detail,
             }
+            if stale_engine_warning:
+                err_data["stale_engine_warning"] = stale_engine_warning
             if as_json:
                 _emit_json(err_data)
             else:
+                if stale_engine_warning:
+                    print(f"warning: {stale_engine_warning}", file=sys.stderr)
                 print(f"error: {detail}", file=sys.stderr)
             return _client.EXIT_ERROR
 
-        ok_data = {
+        ok_data: Dict[str, Any] = {
             "ok": True,
             "kind": reset_kind,
             "reset_service": service,
@@ -1551,9 +1577,13 @@ def _local_macos_permissions_fallback(
                 "Re-enable PraisonAI in System Settings."
             ),
         }
+        if stale_engine_warning:
+            ok_data["stale_engine_warning"] = stale_engine_warning
         if as_json:
             _emit_json(ok_data)
         else:
+            if stale_engine_warning:
+                print(f"warning: {stale_engine_warning}", file=sys.stderr)
             print(f"reset_service     {service}")
             print(f"bundle_id         {_MACOS_BUNDLE_ID}")
             print(f"opened_settings   {opened}")
@@ -1563,7 +1593,7 @@ def _local_macos_permissions_fallback(
     target = request_kind or open_settings
     if target:
         opened = _local_macos_open_permission_pane(target)
-        data = {
+        data: Dict[str, Any] = {
             "ok": opened,
             "kind": target,
             "opened": opened,
@@ -1575,9 +1605,13 @@ def _local_macos_permissions_fallback(
                 else f"Could not open macOS System Settings for {target}."
             ),
         }
+        if stale_engine_warning:
+            data["stale_engine_warning"] = stale_engine_warning
         if as_json:
             _emit_json(data)
         else:
+            if stale_engine_warning:
+                print(f"warning: {stale_engine_warning}", file=sys.stderr)
             print(data["message"])
         return _client.EXIT_OK if opened else _client.EXIT_ERROR
     return None
@@ -2075,7 +2109,7 @@ def cmd_computer(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int
     as_json = _wants_json(args)
     sub = args.computer_cmd
     try:
-        c, _ = _get_client(args, hooks=hooks)
+        c, health = _get_client(args, hooks=hooks)
     except _client.EngineClientError as exc:
         if sub == "permissions" and exc.exit_code == _client.EXIT_NOT_FOUND:
             fb_rc = _local_macos_permissions_fallback(
@@ -2107,6 +2141,32 @@ def cmd_computer(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -> int
             return _cmd_computer_runs(args, c, as_json)
         return _client.EXIT_USAGE
     except _client.EngineClientError as exc:
+        if exc.status == 404:
+            running_ver = (
+                str((health or {}).get("shell_version") or "").strip()
+                if isinstance(health, Mapping)
+                else ""
+            )
+            cli_ver = _read_desktop_version()
+            warn_msg = _stale_engine_message(running_ver, cli_ver)
+            if sub == "permissions" and sys.platform == "darwin":
+                req_kind = getattr(args, "request_kind", None)
+                rst_kind = getattr(args, "reset_kind", None)
+                open_set = getattr(args, "open_settings", None)
+                if req_kind or rst_kind or open_set:
+                    fb_rc = _local_macos_permissions_fallback(
+                        request_kind=req_kind,
+                        reset_kind=rst_kind,
+                        open_settings=open_set,
+                        as_json=as_json,
+                        stale_engine_warning=warn_msg,
+                    )
+                    if fb_rc is not None:
+                        return fb_rc
+            is_version_mismatch = bool(cli_ver and (not running_ver or running_ver != cli_ver))
+            is_missing_route = "no such" in (exc.message or "").lower()
+            if (is_version_mismatch or is_missing_route) and not exc.hint:
+                exc.hint = warn_msg
         return _emit_error(exc, as_json=as_json)
 
 

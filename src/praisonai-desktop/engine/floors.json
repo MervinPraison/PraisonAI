@@ -1,4 +1,5 @@
 {
-  "praisonaiagents": "1.9.5",
-  "praisonai": "4.9.4"
+  "praisonaiagents": "1.9.7",
+  "praisonai": "4.9.6",
+  "pillow": "10.0.0"
 }
