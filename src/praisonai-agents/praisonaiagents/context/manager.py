@@ -382,18 +382,20 @@ class ContextManager:
             )
         
         # Step 1: Deduplicate messages before optimization
+        original_history_tokens = estimate_messages_tokens(messages)
         deduped_messages = self._deduplicate_messages(messages)
-        dedup_saved = estimate_messages_tokens(messages) - estimate_messages_tokens(deduped_messages)
+        deduped_history_tokens = estimate_messages_tokens(deduped_messages)
+        dedup_saved = original_history_tokens - deduped_history_tokens
         if dedup_saved > 0:
             self._add_history_event(
                 OptimizationEventType.CAP_OUTPUTS,
-                tokens_before=estimate_messages_tokens(messages),
-                tokens_after=estimate_messages_tokens(deduped_messages),
+                tokens_before=original_history_tokens,
+                tokens_after=deduped_history_tokens,
                 tokens_saved=dedup_saved,
                 details={"reason": "deduplication", "messages_removed": len(messages) - len(deduped_messages)},
             )
             messages = deduped_messages
-            result["tokens_before"] = estimate_messages_tokens(messages)
+            result["tokens_before"] = deduped_history_tokens
         
         # Step 2: Auto-compact if needed
         if self.config.auto_compact and needs_optimization:
@@ -414,6 +416,21 @@ class ContextManager:
                 result["utilization"] = self._ledger.get_utilization()
                 result["warnings"] = self._ledger.get_warnings()
         
+            elif dedup_saved > 0 and self.config.strategy == OptimizerStrategy.NON_DESTRUCTIVE:
+                # A declined compaction can still send the locally deduplicated
+                # history. Keep content only seen by another agent available.
+                original_messages = result["messages"]
+                fallback = deduped_messages
+                if self._session_cache is not None:
+                    fallback = self._deduplicate_messages(original_messages, use_session_cache=False)
+                if len(fallback) < len(original_messages):
+                    result["messages"] = fallback
+                    result["tokens_before"] = original_history_tokens
+                    result["tokens_after"] = self._ledger.track_history(fallback)
+                    result["tokens_saved"] = original_history_tokens - result["tokens_after"]
+                    result["utilization"] = self._ledger.get_utilization()
+                    result["warnings"] = self._ledger.get_warnings()
+
         # Pre-optimization snapshot
         if self.config.snapshot_timing in ("pre_optimization", "both"):
             self._take_snapshot(messages, tools, trigger, "pre_optimization")
@@ -522,6 +539,8 @@ class ContextManager:
     def _deduplicate_messages(
         self,
         messages: List[Dict[str, Any]],
+        *,
+        use_session_cache: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Remove duplicate content from messages.
@@ -533,6 +552,7 @@ class ContextManager:
 
         Args:
             messages: List of messages to deduplicate
+            use_session_cache: Also deduplicate messages previously seen by another agent
 
         Returns:
             Deduplicated list of messages
@@ -540,6 +560,7 @@ class ContextManager:
         if not messages:
             return messages
 
+        session_cache = self._session_cache if use_session_cache else None
         seen_hashes: set = set()
         result: List[Dict[str, Any]] = []
         last_user_idx = next(
@@ -570,9 +591,9 @@ class ContextManager:
 
                 # The current prompt is always kept.
                 if idx == last_user_idx:
-                    if self._session_cache:
+                    if session_cache:
                         # Register for cross-agent dedup, but never skip it here.
-                        self._session_cache.check_and_add(
+                        session_cache.check_and_add(
                             content_hash, self.agent_name, estimate_message_tokens(msg)
                         )
                     seen_hashes.add(content_hash)
@@ -585,9 +606,9 @@ class ContextManager:
                     continue
                 
                 # Check session-level cache for cross-agent deduplication
-                if self._session_cache:
+                if session_cache:
                     tokens = estimate_message_tokens(msg)
-                    if self._session_cache.check_and_add(content_hash, self.agent_name, tokens):
+                    if session_cache.check_and_add(content_hash, self.agent_name, tokens):
                         # Duplicate found in session cache - skip
                         logger.debug(f"[Context] Dedup: skipping session duplicate (hash={content_hash[:8]}, agent={self.agent_name}, tokens={tokens})")
                         continue
