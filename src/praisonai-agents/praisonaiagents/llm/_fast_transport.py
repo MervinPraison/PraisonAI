@@ -203,7 +203,10 @@ class FastTransport:
         key += tuple(_mtime(p) for p in key)  # a CA file replaced in place gets a fresh context
         ctx = self._ssl.get(key)
         if ctx is None:
-            ctx = self._ssl[key] = _new_ssl_context(*key[:2])
+            ctx = _new_ssl_context(*key[:2])
+            for old in [k for k in self._ssl if k[:2] == key[:2]]:
+                del self._ssl[old]  # a replaced CA file's old context is not kept forever
+            self._ssl[key] = ctx
         return ctx
 
     def env_reason(self, url):

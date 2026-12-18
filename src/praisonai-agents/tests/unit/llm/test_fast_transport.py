@@ -481,3 +481,4 @@ def test_ca_file_replaced_in_place_gets_a_fresh_context(tmp_path, monkeypatch):
     assert t._ssl_context() is first
     os.utime(ca, ns=(1, 1))
     assert t._ssl_context() is not first
+    assert len(t._ssl) == 1  # the replaced file's old context is dropped
