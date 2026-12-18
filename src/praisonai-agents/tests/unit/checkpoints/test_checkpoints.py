@@ -363,6 +363,47 @@ class TestCheckpointService:
             assert f.read() == "x" * 100
 
     @pytest.mark.asyncio
+    async def test_service_oversized_tracked_file_not_recorded_as_deleted(
+        self, temp_workspace, temp_storage
+    ):
+        """A tracked file growing past max_file_size is skipped, not deleted.
+
+        Regression: unstaging via ``git rm --cached`` staged a deletion for
+        already-tracked files, so the next checkpoint recorded the file as
+        deleted and restoring that checkpoint removed it from disk.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        small = await service.save("small version")
+        assert small.success
+
+        with open(data, "w") as f:
+            f.write("x" * 100)
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        grown = await service.save("grown version")
+        assert grown.success
+
+        diff = await service.diff(small.checkpoint.id, grown.checkpoint.id)
+        assert [f.path for f in diff.files] == ["other.txt"]
+
+        # Restoring the "grown" checkpoint must not delete the file; the
+        # oversized content is skipped, so the last checkpointed version
+        # is what the checkpoint holds.
+        assert (await service.restore(small.checkpoint.id)).success
+        assert (await service.restore(grown.checkpoint.id)).success
+        with open(data) as f:
+            assert f.read() == "small"
+
+    @pytest.mark.asyncio
     async def test_service_list_checkpoints(self, temp_workspace, temp_storage):
         """Test listing checkpoints."""
         service = CheckpointService(

@@ -408,8 +408,14 @@ class CheckpointService:
                     if os.path.islink(abs_path) or not os.path.isfile(abs_path):
                         continue
                     if os.lstat(abs_path).st_size > max_size:
-                        # Keep the file on disk; only drop it from the index.
-                        await self._run_git("rm", "--cached", "--quiet", "--", path)
+                        # Keep the file on disk and skip staging it. Reset
+                        # the index entry to HEAD rather than `rm --cached`:
+                        # for an already-tracked file, `rm --cached` stages
+                        # a deletion, so the checkpoint would record the
+                        # file as deleted and restoring it would remove the
+                        # file. Reset also unstages a brand-new oversized
+                        # file, which has no HEAD entry to restore.
+                        await self._run_git("reset", "--quiet", "HEAD", "--", path)
                         logger.debug(f"Skipped oversized file from checkpoint: {path}")
                 except Exception as e:
                     logger.debug(f"Could not evaluate size of {path}: {e}")
