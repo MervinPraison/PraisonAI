@@ -241,6 +241,14 @@ class IgnoreMatcher:
             # ".bak" does not slip through an unanchored search.
             if pattern.startswith("/"):
                 pattern = pattern[1:]
+            # Leading ./ is the same relative path; ** patterns are
+            # anchored, so absolute paths need a **/ prefix to match.
+            while path.startswith("./"):
+                path = path[2:]
+            # Collapse adjacent recursive components: each **/ would
+            # otherwise emit its own (?:.*/)? and backtrack badly.
+            pattern = re.sub(r"(?:\*\*/)+(?=\*\*/|\*\*$|[^*])", "**/", pattern)
+            pattern = re.sub(r"/\*\*(?:/\*\*)+$", "/**", pattern)
             # A trailing slash means directory-only: everything under
             # the matched directory is ignored too.
             directory_only = len(pattern) > 1 and pattern.endswith("/")
@@ -285,17 +293,33 @@ class IgnoreMatcher:
                         if negated:
                             inner = inner[1:]
                         inner = inner.replace("\\", r"\\").replace("]", r"\]")
-                        if inner.startswith("^"):
-                            inner = "\\" + inner
-                        parts.append(f"[{'^' if negated else ''}{inner}]")
+                        if negated:
+                            # A class matches within one component only.
+                            parts.append(f"[^/{inner}]")
+                        else:
+                            if inner.startswith("^"):
+                                inner = "\\" + inner
+                            parts.append(f"[{inner}]")
                         i = end + 1
                 else:
                     parts.append(re.escape(pattern[i]))
                     i += 1
             if directory_only:
-                parts.append(r"(?:/.*)?")
+                # Require a descendant so a regular file with the
+                # directory's name is not skipped.
+                parts.append(r"/.*")
+            regex = "".join(parts)
             try:
-                return bool(re.fullmatch("".join(parts), path))
+                if re.fullmatch(regex, path, re.DOTALL):
+                    return True
+                # A matched directory excludes everything under it,
+                # so also test ancestor prefixes at component
+                # boundaries (callers check file paths only).
+                segments = path.split("/")
+                return any(
+                    re.fullmatch(regex, "/".join(segments[:i]), re.DOTALL)
+                    for i in range(1, len(segments))
+                )
             except re.error:
                 return False
         
