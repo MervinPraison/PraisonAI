@@ -2311,37 +2311,56 @@ _CHAT_GUIDE_LOCK = threading.Lock()
 _CHAT_GUIDE_COMPUTER_TOOLS = None
 _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
 _CHAT_GUIDE_COMPUTER_TOOLS_REV = 0
+_CHAT_GUIDE_GEN = 0
 
+_CHAT_GUIDE_ALLOWED_STATES = frozenset({"idle", "stopped"})
 _CHAT_GUIDE_SAFE_TOOL_NAMES = frozenset(
     {"observe_screen_visual", "observe_screen", "guide_highlight"}
 )
 
 
-def _reset_chat_guide_computer_tools() -> None:
-    """Drop the cached idle Guide ComputerTools instance and any chat-guide agents."""
-    global _CHAT_GUIDE_COMPUTER_TOOLS, _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY
-    with _CHAT_GUIDE_LOCK:
-        _CHAT_GUIDE_COMPUTER_TOOLS = None
-        _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+def _evict_chat_guide_agents() -> None:
+    """Remove all cached chat-guide fallback agents without holding _CHAT_GUIDE_LOCK."""
     with _agent_lock:
         for k in [k for k in _agents if "\x00chat_guide" in k]:
             _agents.pop(k, None)
 
 
+def _reset_chat_guide_computer_tools() -> None:
+    """Drop the cached idle Guide ComputerTools instance and any chat-guide agents."""
+    global _CHAT_GUIDE_COMPUTER_TOOLS, _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY, _CHAT_GUIDE_GEN
+    with _CHAT_GUIDE_LOCK:
+        _CHAT_GUIDE_COMPUTER_TOOLS = None
+        _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+        _CHAT_GUIDE_GEN += 1
+    _evict_chat_guide_agents()
+
+
 def _has_non_empty_app_scope(raw_scope) -> bool:
-    return isinstance(raw_scope, (list, tuple, set)) and any(
-        isinstance(a, str) and a.strip() for a in raw_scope
-    )
+    if raw_scope is None:
+        return False
+    if isinstance(raw_scope, str):
+        return bool(raw_scope.strip())
+    if isinstance(raw_scope, (list, tuple, set)):
+        return any(
+            (isinstance(a, str) and bool(a.strip())) or (not isinstance(a, str) and a is not None)
+            for a in raw_scope
+        )
+    return True
 
 
 def _chat_guide_fallback_allowed() -> bool:
-    """Return False when Computer session policy forbids unscoped idle Guide fallback.
+    """Return True only when Computer session policy allows idle Guide fallback.
 
-    Fail closed when:
-    - The Computer session is explicitly ``paused`` (respect user pause).
-    - A non-empty ``app_scope`` is configured (never bypass scoped capture with
-      an unscoped host-wide fallback).
-    - The Computer session policy cannot be inspected cleanly.
+    Allowlist-only, fail-closed policy:
+    - Live Computer manager (if present) or persisted ``computer_config.json``
+      must explicitly report state in ``("idle", "stopped")`` AND an empty
+      ``app_scope``.
+    - All other states (``"paused"``, ``"starting"``, ``"stopping"``, ``"error"``,
+      ``"running"`` with ``active_tools is None``, or unknown/unreadable state)
+      are denied.
+    - When no live manager exists and ``computer_config.json`` does not exist
+      yet (fresh install), idle unscoped fallback is allowed.
     """
     comp_mod = sys.modules.get("computer")
     if comp_mod is not None:
@@ -2358,26 +2377,37 @@ def _chat_guide_fallback_allowed() -> bool:
                     info = status_fn()
                 if not isinstance(info, dict):
                     return False
-                if str(info.get("state") or "").strip().lower() == "paused":
+                state = str(info.get("state") or "").strip().lower()
+                if state not in _CHAT_GUIDE_ALLOWED_STATES:
                     return False
                 if _has_non_empty_app_scope(info.get("app_scope")):
                     return False
                 return True
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug(
+                "chat guide fallback policy check failed: %s", exc
+            )
             return False
     cfg_path = DATA_DIR / "computer_config.json"
-    if not cfg_path.is_file():
+    if not cfg_path.exists() and not cfg_path.is_symlink():
         return True
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        sess = data.get("session") if isinstance(data, dict) else None
-        if isinstance(sess, dict):
-            if str(sess.get("state") or "").strip().lower() == "paused":
-                return False
-            if _has_non_empty_app_scope(sess.get("app_scope")):
-                return False
+        if not isinstance(data, dict):
+            return False
+        sess = data.get("session")
+        if not isinstance(sess, dict):
+            return False
+        state = str(sess.get("state") or "").strip().lower()
+        if state not in _CHAT_GUIDE_ALLOWED_STATES:
+            return False
+        if _has_non_empty_app_scope(sess.get("app_scope")):
+            return False
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).debug(
+            "chat guide fallback config read failed: %s", exc
+        )
         return False
 
 
@@ -2388,43 +2418,81 @@ def _chat_guide_computer_tools(local_only: bool = False):
     still observe / guide / annotate without requiring the user to Start a
     session first. When a live session exists, prefer ``active_tools`` instead.
     Transient creation errors are never permanently cached, and toggling
-    ``local_only`` invalidates the cached instance.
+    ``local_only`` invalidates the cached instance and evicts stale chat-guide
+    agents.
     """
     global _CHAT_GUIDE_COMPUTER_TOOLS
     global _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY
     global _CHAT_GUIDE_COMPUTER_TOOLS_REV
+    global _CHAT_GUIDE_GEN
 
     want_local_only = bool(local_only)
+    evict_agents = False
     with _CHAT_GUIDE_LOCK:
+        cached = _CHAT_GUIDE_COMPUTER_TOOLS
+        cached_local_only = _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY
         if (
-            _CHAT_GUIDE_COMPUTER_TOOLS is not None
-            and _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY == want_local_only
-            and not getattr(_CHAT_GUIDE_COMPUTER_TOOLS, "stopped", False)
+            cached is not None
+            and cached_local_only == want_local_only
+            and not getattr(cached, "stopped", False)
         ):
-            return _CHAT_GUIDE_COMPUTER_TOOLS
+            return cached
 
         # Reset stale instance when local_only changed or instance was stopped.
-        _CHAT_GUIDE_COMPUTER_TOOLS = None
-        _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+        if cached is not None or (
+            cached_local_only is not None and cached_local_only != want_local_only
+        ):
+            _CHAT_GUIDE_COMPUTER_TOOLS = None
+            _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
+            _CHAT_GUIDE_GEN += 1
+            evict_agents = True
+        gen = _CHAT_GUIDE_GEN
 
-        try:
-            _computer = _import_computer_module()
-            create = getattr(_computer, "_create_computer_tools", None)
-            if not callable(create):
-                return None
-            tools_obj = create(mode="guide", local_only=want_local_only)
-            if tools_obj is None:
-                return None
-            _CHAT_GUIDE_COMPUTER_TOOLS_REV += 1
-            try:
-                tools_obj._praison_tools_rev = f"chat-guide-{_CHAT_GUIDE_COMPUTER_TOOLS_REV}"
-            except Exception:  # noqa: BLE001
-                pass
-            _CHAT_GUIDE_COMPUTER_TOOLS = tools_obj
-            _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = want_local_only
-            return tools_obj
-        except Exception:  # noqa: BLE001
+    if evict_agents:
+        _evict_chat_guide_agents()
+
+    try:
+        _computer = _import_computer_module()
+        create = getattr(_computer, "_create_computer_tools", None)
+        if not callable(create):
             return None
+        tools_obj = create(mode="guide", local_only=want_local_only)
+        if tools_obj is None:
+            return None
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).debug(
+            "chat guide computer tools creation failed: %s", exc
+        )
+        return None
+
+    evict_after = False
+    with _CHAT_GUIDE_LOCK:
+        cached = _CHAT_GUIDE_COMPUTER_TOOLS
+        if (
+            cached is not None
+            and _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY == want_local_only
+            and not getattr(cached, "stopped", False)
+        ):
+            return cached
+        if _CHAT_GUIDE_GEN != gen:
+            # Reset (e.g. bridge rebind) or local_only flip occurred during
+            # unlocked construction; discard this pre-invalidation instance.
+            return None
+        if cached is not None:
+            evict_after = True
+        _CHAT_GUIDE_COMPUTER_TOOLS_REV += 1
+        try:
+            tools_obj._praison_tools_rev = f"chat-guide-{_CHAT_GUIDE_COMPUTER_TOOLS_REV}"
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug(
+                "chat guide tools rev tag skipped: %s", exc
+            )
+        _CHAT_GUIDE_COMPUTER_TOOLS = tools_obj
+        _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = want_local_only
+
+    if evict_after:
+        _evict_chat_guide_agents()
+    return tools_obj
 
 
 def _tool_callable_name(tool) -> str:
@@ -2485,6 +2553,9 @@ def _get_agent(session_id: str = "default", tools: bool = True):
             + ("\x00local_only" if local_only else "")
         )
     else:
+        comp_tools = None
+        comp_sid = None
+        comp_mode = ""
         # Preserve pre-seeded stubs (e.g. server._agents[session_id] = StubAgent(...))
         # when no Computer session is running, without touching ComputerTools or
         # importing praisonaiagents.
@@ -2494,7 +2565,7 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                 return _agents[plain_key]
 
         # When Chat tools are on and no Computer session is live, attach
-        # Guide-safe read-only/annotation tools unless paused or app_scope is set.
+        # Guide-safe read-only/annotation tools unless Computer policy denies fallback.
         if _chat_guide_fallback_allowed():
             fallback = _chat_guide_computer_tools(local_only=local_only)
             if fallback is not None:
@@ -2511,6 +2582,8 @@ def _get_agent(session_id: str = "default", tools: bool = True):
                 + ("\x00chat_guide" if chat_guide_fallback else "")
             )
         else:
+            comp_tools = None
+            chat_guide_fallback = False
             key = f"{session_id}\x00nocomp" + ("\x00local_only" if local_only else "")
 
     with _agent_lock:
@@ -3615,8 +3688,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 _computer = _import_computer_module()
                 _computer.rebind_bridge(DATA_DIR)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "computer bridge rebind failed: %s", exc
+                )
+            finally:
+                _reset_chat_guide_computer_tools()
             log("rebound computer bridge endpoint")
             self._json({"ok": True})
             return
