@@ -2375,36 +2375,271 @@ class ComputerRoutesTests(unittest.TestCase):
         server._agents.clear()
 
         # 3) With tools on and no running Computer session, Chat still gets
-        # Guide-safe computer tools via the chat-guide fallback.
+        # Guide-safe read-only/annotation computer tools via the chat-guide
+        # fallback — and NEVER stop_computer_session or mutating Drive tools.
         mgr._session_mgr.state = "idle"
         mgr._session_mgr.session_id = None
         mgr._session_mgr.active_tools = None
-        guide_sentinel = lambda: "guide-ok"  # noqa: E731
+        server._reset_chat_guide_computer_tools()
+
+        def observe_screen_visual():
+            return "visual-ok"
+
+        def observe_screen():
+            return "observe-ok"
+
+        def guide_highlight():
+            return "highlight-ok"
+
+        def perform_action():
+            return "mutating-should-not-attach"
+
+        def run_batched_plan():
+            return "batch-should-not-attach"
+
+        def stop_computer_session():
+            return "stop-should-not-attach"
+
         fake_guide = type(
             "_FakeGuideCT",
             (),
             {
-                "get_tools": lambda _s, visual=True: [guide_sentinel],
-                "_praison_tools_rev": "chat-guide",
+                "get_tools": lambda _s, visual=True: [
+                    observe_screen_visual,
+                    observe_screen,
+                    guide_highlight,
+                    perform_action,
+                    run_batched_plan,
+                    stop_computer_session,
+                ],
+                "_praison_tools_rev": "chat-guide-1",
             },
         )()
         captured_guide: list = []
+        captured_instructions: list = []
 
         class _DummyGuideAgent:
             def __init__(self, **kwargs):
                 captured_guide.append(list(kwargs.get("tools") or []))
+                captured_instructions.append(kwargs.get("instructions") or "")
                 self.instructions = kwargs.get("instructions")
 
+        fake_pkg = type("_FakePraisonPkg", (), {"Agent": _DummyGuideAgent})()
         with (
-            mock.patch("praisonaiagents.Agent", _DummyGuideAgent),
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
             mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
             mock.patch.object(server, "_chat_guide_computer_tools", return_value=fake_guide),
         ):
             server._agents.clear()
             server._get_agent("chat-no-session", tools=True)
         self.assertEqual(len(captured_guide), 1)
-        self.assertIn(guide_sentinel, captured_guide[0])
+        self.assertIn(observe_screen_visual, captured_guide[0])
+        self.assertIn(observe_screen, captured_guide[0])
+        self.assertIn(guide_highlight, captured_guide[0])
+        self.assertNotIn(stop_computer_session, captured_guide[0])
+        self.assertNotIn(perform_action, captured_guide[0])
+        self.assertNotIn(run_batched_plan, captured_guide[0])
+        self.assertIn("observe_screen_visual", captured_instructions[0])
+        self.assertIn("observe_screen", captured_instructions[0])
+        self.assertIn("guide_highlight", captured_instructions[0])
+        self.assertNotIn("computer_observe", captured_instructions[0])
+        self.assertNotIn("computer_guide", captured_instructions[0])
+        self.assertNotIn("computer_annotate", captured_instructions[0])
         server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+    def test_chat_guide_fallback_pause_scope_local_only_rebind_and_stub(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+        def observe_screen_visual():
+            return "visual-ok"
+
+        def observe_screen():
+            return "observe-ok"
+
+        def guide_highlight():
+            return "highlight-ok"
+
+        def stop_computer_session():
+            return "stop-must-not-be-exposed"
+
+        def _make_fake_ct(tag: str):
+            return type(
+                "_FakeGuideCT",
+                (),
+                {
+                    "tag": tag,
+                    "get_tools": lambda _s, visual=True: [
+                        observe_screen_visual,
+                        observe_screen,
+                        guide_highlight,
+                        stop_computer_session,
+                    ],
+                },
+            )()
+
+        captured_tools: list = []
+
+        class _CaptureAgent:
+            def __init__(self, **kwargs):
+                captured_tools.append(list(kwargs.get("tools") or []))
+                self.instructions = kwargs.get("instructions")
+
+        fake_pkg = type("_FakePraisonPkg", (), {"Agent": _CaptureAgent})()
+
+        # Ensure clean baseline: idle, no app_scope, local_only=False
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+
+        # 1) Paused Computer session must NOT fall back to idle Guide tools
+        mgr._session_mgr.state = "paused"
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_chat_guide_computer_tools", return_value=_make_fake_ct("paused-deny")
+            ) as mock_fb,
+        ):
+            server._agents.clear()
+            captured_tools.clear()
+            a_paused = server._get_agent("chat-paused", tools=True)
+        mock_fb.assert_not_called()
+        self.assertEqual(len(captured_tools), 1)
+        self.assertNotIn(observe_screen_visual, captured_tools[0])
+        self.assertNotIn(guide_highlight, captured_tools[0])
+        self.assertIsNone(a_paused.instructions)
+
+        # 2) Non-empty app_scope must NOT fall back to unscoped idle Guide tools
+        mgr._session_mgr.state = "idle"
+        st_sc, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": ["Safari"]},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_sc, 200)
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_chat_guide_computer_tools", return_value=_make_fake_ct("scope-deny")
+            ) as mock_fb_scope,
+        ):
+            captured_tools.clear()
+            a_scoped = server._get_agent("chat-scoped", tools=True)
+        mock_fb_scope.assert_not_called()
+        self.assertEqual(len(captured_tools), 1)
+        self.assertNotIn(observe_screen_visual, captured_tools[0])
+        self.assertIsNone(a_scoped.instructions)
+
+        # Clearing app_scope restores idle Guide fallback (without reusing the nocomp agent)
+        st_clr, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": []},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_clr, 200)
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server, "_chat_guide_computer_tools", return_value=_make_fake_ct("scope-cleared")
+            ),
+        ):
+            captured_tools.clear()
+            a_unscoped = server._get_agent("chat-scoped", tools=True)
+        self.assertIsNot(a_scoped, a_unscoped)
+        self.assertIn(observe_screen_visual, captured_tools[0])
+        self.assertNotIn(stop_computer_session, captured_tools[0])
+
+        # 3) Transient creation error is NOT permanently cached, local_only is forwarded
+        #    and flipping local_only invalidates/rebuilds the cached instance, and
+        #    POST /computer/bridge-rebind invalidates the cache.
+        create_calls: list = []
+        created_instances: list = []
+        fail_first = {"should_fail": True}
+
+        def _fake_create(**kwargs):
+            create_calls.append(dict(kwargs))
+            if fail_first["should_fail"]:
+                fail_first["should_fail"] = False
+                raise RuntimeError("transient bridge startup error")
+            inst = _make_fake_ct(f"inst-{len(created_instances) + 1}")
+            created_instances.append(inst)
+            return inst
+
+        server._reset_chat_guide_computer_tools()
+        server._agents.clear()
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": fake_pkg}),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(computer_mod, "_create_computer_tools", side_effect=_fake_create),
+        ):
+            # First call hits transient error -> returns None, NOT permanently cached
+            self.assertIsNone(server._chat_guide_computer_tools(local_only=False))
+            # Second call succeeds and caches instance 1
+            ct1 = server._chat_guide_computer_tools(local_only=False)
+            self.assertIsNotNone(ct1)
+            self.assertIs(ct1, server._chat_guide_computer_tools(local_only=False))
+            self.assertEqual(create_calls[-1], {"mode": "guide", "local_only": False})
+
+            # Flipping local_only invalidates cache and forwards local_only=True
+            ct2 = server._chat_guide_computer_tools(local_only=True)
+            self.assertIsNotNone(ct2)
+            self.assertIsNot(ct1, ct2)
+            self.assertEqual(create_calls[-1], {"mode": "guide", "local_only": True})
+
+            # Build chat-guide agent, then trigger /computer/bridge-rebind
+            server._reset_chat_guide_computer_tools()
+            a_before = server._get_agent("chat-rebind", tools=True)
+            ct_before = server._CHAT_GUIDE_COMPUTER_TOOLS
+            self.assertIsNotNone(ct_before)
+
+            st_rb, body_rb, _ = self._call_json(
+                "POST",
+                "/computer/bridge-rebind",
+                {"socket": "/tmp/praison-rebind-test.sock", "computer_token": "tok-rebind-123"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_rb, 200)
+            self.assertTrue(body_rb.get("ok"))
+            self.assertIsNone(
+                server._CHAT_GUIDE_COMPUTER_TOOLS,
+                "/computer/bridge-rebind must invalidate cached chat-guide ComputerTools",
+            )
+
+            a_after = server._get_agent("chat-rebind", tools=True)
+            ct_after = server._CHAT_GUIDE_COMPUTER_TOOLS
+            self.assertIsNotNone(ct_after)
+            self.assertIsNot(ct_before, ct_after)
+            self.assertIsNot(a_before, a_after)
+
+        # 4) Pre-seeded server._agents[session_id] stub is returned directly without
+        #    calling _chat_guide_computer_tools or importing praisonaiagents.
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+        stub = object()
+        server._agents["preseeded-stub"] = stub
+        with (
+            mock.patch.dict(sys.modules, {"praisonaiagents": None}),
+            mock.patch.object(server, "_chat_guide_computer_tools") as no_fb,
+        ):
+            got = server._get_agent("preseeded-stub", tools=True)
+        self.assertIs(got, stub)
+        no_fb.assert_not_called()
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
 
     def test_local_only_bypass_resistance_models_task_knowledge_and_builtin_tools(self):
         # 1) Bare cloud model names with :tag and non-OpenAI cloud models on loopback must be rejected
