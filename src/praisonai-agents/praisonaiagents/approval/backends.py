@@ -128,8 +128,8 @@ def _sanitise_arguments(arguments: dict) -> dict:
     return cleaned
 
 
-_VERDICT_TOKEN_RE = re.compile(r"[A-Z]+")
-_NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN"})
+_VERDICT_TOKEN_RE = re.compile(r"[A-Z]+(?:'[A-Z]+)?")
+_NEGATIONS = frozenset({"NOT", "NO", "NEVER", "CANNOT", "DONT", "DON", "CANT", "CAN"})
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
@@ -164,12 +164,15 @@ def _parse_verdict(response_text: str) -> str:
     (without a competing verdict) defers to a human; everything else — empty,
     ambiguous, mixed, or negated — denies.
     """
-    tokens = _VERDICT_TOKEN_RE.findall((response_text or "").upper())
+    text = (response_text or "").replace("\u2019", "'").upper()
+    tokens = _VERDICT_TOKEN_RE.findall(text)
     token_set = set(tokens)
     has_approve = "APPROVE" in token_set
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
-    has_negation = bool(token_set & _NEGATIONS)
+    has_negation = bool(token_set & _NEGATIONS) or any(
+        token.endswith("N'T") for token in tokens
+    )
     if has_approve and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"
     if has_escalate and not has_deny and not has_approve:

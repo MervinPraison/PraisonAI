@@ -271,6 +271,10 @@ class TestVerdictParser:
         assert _parse_verdict("do not approve") == "DENY"
         assert _parse_verdict("I would never approve this") == "DENY"
         assert _parse_verdict("No, do not approve") == "DENY"
+        assert _parse_verdict("I cannot approve this") == "DENY"
+        assert _parse_verdict("I won't approve this") == "DENY"
+        assert _parse_verdict("I shouldn\u2019t approve this") == "DENY"
+        assert _parse_verdict("I didn't approve this") == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
