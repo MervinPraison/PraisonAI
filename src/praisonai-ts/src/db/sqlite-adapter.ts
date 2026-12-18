@@ -203,7 +203,9 @@ function unavailableError(
         'Run `npm rebuild better-sqlite3` (or reinstall) under the Node version you run with.',
     );
   }
-  if (/Could not locate the bindings file/i.test(joined)) {
+  if (failures.some(({ driver, error }) =>
+    driver === 'better-sqlite3' && /Could not locate the bindings file/i.test(describeError(error)),
+  )) {
     hints.push(
       "better-sqlite3's compiled binding is missing. Run " +
         '`npm rebuild better-sqlite3` under the Node version you run with.',
