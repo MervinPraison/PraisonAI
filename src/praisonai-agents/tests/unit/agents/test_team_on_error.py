@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 from praisonaiagents import Agent, AgentTeam, Task
-from praisonaiagents.errors import BudgetExceededError, LLMError
+from praisonaiagents.errors import BudgetExceededError, LLMError, ToolExecutionError
 
 
 def _patch_fake_chat(monkeypatch, calls, fail_names=()):
@@ -199,3 +199,53 @@ def test_default_team_failure_preserves_the_provider_error(monkeypatch, tmp_path
         _run(team, entry)
     assert caught.value is error
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("error", [InterruptedError("cancelled"), ToolExecutionError("terminal", is_retryable=False)])
+def test_cancelled_or_terminal_task_is_not_replayed(monkeypatch, tmp_path, entry, error):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    attempts = []
+
+    def fail(ctx):
+        attempts.append(ctx)
+        raise error
+
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    task = Task(
+        name="report", description="Read fixture", expected_output="report",
+        handler=fail, max_retries=3, retry_delay=0,
+        async_execution=(entry == "astart"),
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+    with pytest.raises(type(error)) as caught:
+        _run(team, entry)
+    assert caught.value is error
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_graceful_dependent_does_not_release_unrelated_tasks(monkeypatch, tmp_path, entry):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def fail(ctx):
+        raise RuntimeError("first task failed")
+
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    first = Task(name="first", description="First", handler=fail, retry_delay=0, max_retries=0)
+    unrelated = Task(
+        name="other", description="Unrelated", context=["independent input"],
+        handler=lambda ctx: seen.append("unrelated") or "done",
+    )
+    graceful = Task(
+        name="graceful", description="Recover", context=[first], on_error="continue",
+        handler=lambda ctx: seen.append("graceful") or "done",
+    )
+    team = AgentTeam(agents=[agent], tasks=[first, unrelated, graceful], output="silent")
+    output = _run(team, entry)
+    assert isinstance(output, dict)
+    assert seen == ["graceful"]
+    assert first.status == "failed"

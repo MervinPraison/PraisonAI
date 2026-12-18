@@ -1941,6 +1941,10 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info(f"Task with ID {task_id} is already completed")
             return
 
+        if getattr(self, "_team_stopped", False) and task_id not in self._graceful_after_stop:
+            _record_skipped_task(self, task)
+            return
+
         _span = _trace_task_begin(self, task)
         _status = "failed"
         try:
@@ -2037,9 +2041,15 @@ class AgentTeam(SpawnAnnounceProtocol):
         The first exception is re-raised after all siblings have settled.
         """
         results = await asyncio.gather(*coros, return_exceptions=True)
+        stopped = None
         for result in results:
-            if isinstance(result, BaseException):
+            if isinstance(result, _TaskStopped):
+                if stopped is None:
+                    stopped = result
+            elif isinstance(result, BaseException):
                 raise result
+        if stopped is not None:
+            raise stopped
         return results
 
     @staticmethod
@@ -2171,18 +2181,24 @@ class AgentTeam(SpawnAnnounceProtocol):
             getattr(task, 'on_error', 'stop') == 'continue'
 
     def _should_propagate_task_error(self, task_id, task, exc: Exception) -> bool:
-        from ..errors import BudgetExceededError, LLMError
+        from ..errors import BudgetExceededError, LLMError, ToolExecutionError
         from ..llm import LLMResponseError
+        from ..llm.error_classifier import is_replay_unsafe_chain
 
-        if isinstance(exc, BudgetExceededError):
+        if (
+            isinstance(exc, (BudgetExceededError, InterruptedError))
+            or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
+            or is_replay_unsafe_chain(exc)
+        ):
             return True
-        if isinstance(exc, (LLMError, LLMResponseError)):
+        provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
+        if provider_response or isinstance(exc, (LLMError, LLMResponseError)):
             # Agent and Serve callers rely on the original provider error.
             # The model runtime owns provider retries. Only a task which opts
             # into graceful failure may let the team handle the error locally.
             return not (
                 self._should_continue_on_dep_failure(task_id)
-                or self._has_graceful_dependent(task)
+                or self._graceful_dependents(task)
             )
         return False
 
@@ -2208,10 +2224,11 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.warning(f"Task {task_id} attempt failed: {exc}")
             return None
 
-    def _has_graceful_dependent(self, failed_task) -> bool:
-        """True if a direct dependent of ``failed_task`` opted into continuing."""
+    def _graceful_dependents(self, failed_task) -> set[int]:
+        """Return the direct dependents that opted into continuing."""
         failed_id = getattr(failed_task, "id", None)
         failed_name = getattr(failed_task, "name", None)
+        allowed = set()
         for other_id, other in self.tasks.items():
             if other is failed_task:
                 continue
@@ -2219,11 +2236,11 @@ class AgentTeam(SpawnAnnounceProtocol):
                 continue
             deps = getattr(other, "context", None) or []
             if any(getattr(dep, "id", None) == failed_id for dep in deps):
-                return True
+                allowed.add(other_id)
             prevs = getattr(other, "previous_tasks", None) or []
             if failed_name and failed_name in prevs:
-                return True
-        return False
+                allowed.add(other_id)
+        return allowed
 
     def _enforce_on_error(self, task_id, task):
         """Halt the team when a failed task has ``on_error='stop'`` (the default)."""
@@ -2236,8 +2253,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         if (
             getattr(task, "on_error", "stop") == "stop"
             and not getattr(task, "skip_on_failure", False)
-            and not self._has_graceful_dependent(task)
         ):
+            self._team_stopped = True
+            self._graceful_after_stop = self._graceful_dependents(task)
+            if self._graceful_after_stop:
+                return
             for other_id, other in self.tasks.items():
                 if other is task or getattr(other, "status", None) != "not started":
                     continue
@@ -2252,6 +2272,7 @@ class AgentTeam(SpawnAnnounceProtocol):
     async def arun_all_tasks(self):
         """Async version of run_all_tasks method"""
         self._team_stopped = False
+        self._graceful_after_stop = set()
         # Sync tasks run in executor threads that outlive a cancelled await;
         # the stop scope tells their agent turns to exit (Issue #6266).
         from ..agent.chat_mixin import _stop_scope
@@ -2690,6 +2711,10 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info(f"Task with ID {task_id} is already completed")
             return
 
+        if getattr(self, "_team_stopped", False) and task_id not in self._graceful_after_stop:
+            _record_skipped_task(self, task)
+            return
+
         _span = _trace_task_begin(self, task)
         _status = "failed"
         try:
@@ -2782,6 +2807,7 @@ class AgentTeam(SpawnAnnounceProtocol):
     def run_all_tasks(self):
         """Synchronous version of run_all_tasks method"""
         self._team_stopped = False
+        self._graceful_after_stop = set()
         # The sync entry point (.start()/.run()) drives tasks one at a time and
         # cannot batch async_execution=True tasks via asyncio.gather the way
         # arun_all_tasks does. Warn once so the parallel fan-out feature the
@@ -4579,6 +4605,8 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         # Store original tasks and build plan-step tasks via the shared helper
         # so start() and astart() always construct identical plan tasks.
+        self._team_stopped = False
+        self._graceful_after_stop = set()
         original_tasks = self.tasks.copy()
         self._build_plan_tasks(plan, original_tasks)
         
@@ -4612,6 +4640,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                     console.print("[green]   ✅ Completed[/green]")
                 else:
                     console.print(f"[yellow]   ⚠️ Task status: {task.status}[/yellow]")
+            except _TaskStopped:
+                self._team_stopped = True
+                break
             except Exception as e:
                 console.print(f"[red]   ❌ Error: {e}[/red]")
                 logger.error(f"Error executing plan task {task_id}: {e}")
@@ -4741,6 +4772,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         except Exception:
             logger.debug("Could not emit plan_created trace event", exc_info=True)
 
+        self._team_stopped = False
+        self._graceful_after_stop = set()
         original_tasks = self.tasks.copy()
         self._build_plan_tasks(plan, original_tasks)
 
@@ -4751,6 +4784,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                 await self.arun_task(task_id)
                 if task.status == "completed" and i < len(self._todo_list.items):
                     self._todo_list.complete(self._todo_list.items[i].id)
+            except _TaskStopped:
+                self._team_stopped = True
+                break
             except Exception as e:
                 logger.error(f"Error executing plan task {task_id}: {e}")
 
