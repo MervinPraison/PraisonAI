@@ -509,14 +509,19 @@ def test_plain_model_dump_follows_edits_like_the_sdk(monkeypatch, transport):
 
 
 def test_plain_model_dump_matches_the_sdk_when_required_fields_are_missing(monkeypatch, transport):
-    """Some OpenAI-compatible servers leave out index, finish_reason or a tool call id."""
+    """Some OpenAI-compatible servers leave out index, finish_reason, role, a tool call id or arguments.
+
+    (A tool call without ``type`` is never a view, so the SDK dumps it.)"""
     body = _tool_reply()
     choice = body["choices"][0]
-    del choice["index"], choice["finish_reason"], choice["message"]["tool_calls"][0]["id"]
+    call = choice["message"]["tool_calls"][0]
+    del choice["index"], choice["finish_reason"], choice["message"]["role"], call["id"], call["function"]["arguments"]
     (sdk, _), (fast, _) = _both(monkeypatch, transport, [(200, {}, body)], _plain_create)
     assert type(fast).__name__ == "FastView"
     for f, s in [(fast.choices[0], sdk.choices[0]),
-                 (fast.choices[0].message.tool_calls[0], sdk.choices[0].message.tool_calls[0])]:
+                 (fast.choices[0].message, sdk.choices[0].message),
+                 (fast.choices[0].message.tool_calls[0], sdk.choices[0].message.tool_calls[0]),
+                 (fast.choices[0].message.tool_calls[0].function, sdk.choices[0].message.tool_calls[0].function)]:
         assert f.model_dump() == s.model_dump()
         assert list(f.model_dump()) == list(s.model_dump())
 
