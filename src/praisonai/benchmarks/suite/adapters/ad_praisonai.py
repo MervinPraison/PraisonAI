@@ -23,9 +23,18 @@ def _env():
 
 
 def info():
-    """Whether the run took the PRAISONAI_NATIVE fast path, which never imports the openai SDK."""
+    """Whether the run took the PRAISONAI_NATIVE fast path, which never imports the openai SDK.
+
+    A proxy: it shows the SDK stayed out of the process, which the fast path guarantees and
+    today's path never does. It cannot tell which transport carried each request.
+    """
     import sys
-    if os.environ.get("PRAISONAI_NATIVE", "").strip().lower() not in ("1", "true", "yes", "on"):
+    try:  # the SDK's own reading of the flag, where the installed version has one
+        from praisonaiagents.llm._fast_client import native_flag_on
+    except ImportError:
+        def native_flag_on():
+            return os.environ.get("PRAISONAI_NATIVE", "").strip().lower() in ("1", "true", "yes", "on")
+    if not native_flag_on():
         return {}
     return {"native_active": "openai" not in sys.modules}
 

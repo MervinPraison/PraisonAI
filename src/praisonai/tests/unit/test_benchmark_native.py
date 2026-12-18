@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -9,13 +10,18 @@ SUITE = Path(__file__).resolve().parents[2] / "benchmarks" / "suite"
 
 
 def _load(name):
-    spec = importlib.util.spec_from_file_location(f"benchmark_native_{name}", SUITE / f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"benchmark_native_{name.replace('/', '_')}",
+                                                  SUITE / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
+    before = set(sys.modules)
     sys.path.insert(0, str(SUITE))
     try:
         spec.loader.exec_module(mod)
     finally:
         sys.path.remove(str(SUITE))
+        for extra in set(sys.modules) - before:  # suite modules imported by bare name stay private
+            if (getattr(sys.modules[extra], "__file__", None) or "").startswith(str(SUITE)):
+                del sys.modules[extra]
     return mod
 
 
@@ -95,7 +101,24 @@ def test_adapter_reports_engagement_only_when_asked(monkeypatch):
     assert ad.info() == {"native_active": True}
 
 
-def test_a_failing_probe_does_not_fail_the_run():
-    src = (SUITE / "worker.py").read_text()
-    status = src.index('result["status"] = "ok"')
-    assert status < src.index("ad.info()") and "info_error" in src
+def test_a_failing_probe_does_not_fail_the_run(tmp_path):
+    adapter = tmp_path / "ad_fake.py"
+    adapter.write_text("BASE_URL = None\ndef do_import():\n    pass\n"
+                       "def info():\n    raise RuntimeError('probe broke')\n")
+    out = tmp_path / "out.json"
+    subprocess.run([sys.executable, str(SUITE / "worker.py"), "--adapter", str(adapter), "--workload", "import",
+                    "--base-url", "http://127.0.0.1:9/v1", "--out", str(out)], check=True, timeout=120,
+                   cwd=tmp_path)
+    result = json.loads(out.read_text())
+    assert result["status"] == "ok" and "probe broke" in result["info_error"]
+
+
+def test_a_target_that_asked_for_the_flag_must_confirm_it():
+    """If the flag never reaches the worker (no native_active), or the probe fails, C is flagged."""
+    report = _load("report")
+    ok = {"status": "ok"}
+    b = {"metrics": {}, "workloads": {"single": [ok]}}
+    c = {"metrics": {}, "target_env": {"PRAISONAI_NATIVE": "1"},
+         "workloads": {"single": [dict(ok), dict(ok, info_error="x"), dict(ok, native_active=True)]}}
+    rows = [r for r in report.health(b, c) if "Native fast path" in r[1]]
+    assert rows and rows[0][2] == "n/a" and rows[0][3] == "2 run(s)"

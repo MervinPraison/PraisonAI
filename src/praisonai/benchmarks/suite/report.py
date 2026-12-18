@@ -430,11 +430,19 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
             # Failed rounds are left out of the derived metrics, so flag a higher failure share here.
             out.append(("", f"Workload `{name}` has more failed rounds", f"{okn(wb, name)} ok, {badn(wb, name)} failed",
                         f"{okn(wc, name)} ok, {badn(wc, name)} failed"))
-    def off(w):  # runs that asked for the native fast path but imported the openai SDK
-        return sum(1 for runs in w.values() for r in runs if r.get("native_active") is False)
-    if off(wb) or off(wc):
-        out.append(("", "Native fast path not used (openai SDK was imported)",
-                     f"{off(wb)} run(s)" if off(wb) else "n/a", f"{off(wc)} run(s)" if off(wc) else "n/a"))
+    def off(x, w):
+        """Runs that asked for the native fast path but can't show they took it.
+
+        False means the openai SDK was imported. A target configured with the flag whose run
+        has no answer (the flag never reached the worker, or the probe failed) counts too.
+        """
+        asked = bool((x.get("target_env") or {}).get("PRAISONAI_NATIVE"))
+        return sum(1 for runs in w.values() for r in runs if r.get("status") == "ok" and (
+            r.get("native_active") is False or (asked and r.get("native_active") is not True)))
+    nb, nc = off(b, wb), off(c, wc)
+    if nb or nc:
+        out.append(("", "Native fast path not used or not confirmed",
+                    f"{nb} run(s)" if nb else "n/a", f"{nc} run(s)" if nc else "n/a"))
     sb = ((b.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
     sc = ((c.get("metrics") or {}).get("m16_api_calls_per_task") or {}).get("success_rate") or {}
     for name, x in sb.items():

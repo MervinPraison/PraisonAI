@@ -318,6 +318,8 @@ class PythonTarget:
         self.result: dict = {"id": self.id, "label": spec["label"], "group": spec.get("group"),
                              "install_spec": spec["install"], "metrics": {}, "workloads": {},
                              "notes": [], "errors": []}
+        if self.target_env:
+            self.result["target_env"] = dict(self.target_env)  # lets the report check what was asked
         self.mock: Mock | None = None
         # Every benchmarked process runs in an empty directory: some frameworks
         # read project files from the working directory (PraisonAI loads
