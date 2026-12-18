@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -287,6 +287,10 @@ struct AppState {
     /// Passive macOS `CGEventTap` preemption monitor (started while overlay is active).
     #[cfg(target_os = "macos")]
     preemption_monitor: Arc<praisonai_computer_core::macos::tap::MacPreemptionMonitor>,
+    /// Epoch-ms deadline while native input actions are actively driving pointer/keyboard.
+    motor_active_until_ms: AtomicU64,
+    /// Epoch-ms grace deadline after session start/resume suppressing false mouse takeovers.
+    resume_grace_until_ms: AtomicU64,
     /// True when Startup Safe Mode was triggered by 2+ consecutive fast crashes.
     safe_mode: bool,
     /// Tracks dynamically spawned computer overlay windows and ConfirmPill state.
@@ -724,6 +728,85 @@ fn apply_voice_state_update(
     (snap, state_event, transcript_event)
 }
 
+/// Active motor window (ms) after dispatching a real native input action during which
+/// physical mouse takeover preemption is armed.
+const MOTOR_ACTIVE_WINDOW_MS: u64 = 3_000;
+
+/// Grace window (ms) after session start or resume during which physical mouse takeover
+/// preemption is suppressed while the user releases the mouse.
+const RESUME_GRACE_WINDOW_MS: u64 = 1_500;
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn mark_motor_active(state: &AppState) {
+    let deadline = now_unix_ms().saturating_add(MOTOR_ACTIVE_WINDOW_MS);
+    state
+        .motor_active_until_ms
+        .fetch_max(deadline, Ordering::SeqCst);
+}
+
+fn reset_preemption_for_session_resume(state: &AppState) {
+    #[cfg(target_os = "macos")]
+    state.preemption_monitor.reset_run_state();
+    let grace_deadline = now_unix_ms().saturating_add(RESUME_GRACE_WINDOW_MS);
+    state
+        .resume_grace_until_ms
+        .fetch_max(grace_deadline, Ordering::SeqCst);
+}
+
+/// Decide whether an observed native preemption trigger should pause the active session.
+///
+/// - `DoubleEscape` (and other explicit non-mouse triggers) stay ALWAYS armed whenever
+///   `overlay::should_preempt_for_state(trust_state, has_confirm)` is true.
+/// - `PhysicalMouseTakeover` ONLY fires when `should_preempt_for_state` is true AND
+///   `now_ms >= resume_grace_until_ms` AND `now_ms <= motor_active_until_ms` (with a
+///   non-zero motor window) AND voice is NOT actively `"listening"` or `"speaking"`.
+#[cfg(any(target_os = "macos", test))]
+fn should_dispatch_preemption_trigger(
+    trigger: &praisonai_computer_core::driver::PreemptionEvent,
+    trust_state: &str,
+    has_confirm: bool,
+    now_ms: u64,
+    resume_grace_until_ms: u64,
+    motor_active_until_ms: u64,
+    active_voice_state: Option<&str>,
+) -> bool {
+    use praisonai_computer_core::driver::PreemptionEvent;
+
+    if matches!(trigger, PreemptionEvent::TapReenabledAfterTimeout) {
+        return false;
+    }
+    if !overlay::should_preempt_for_state(trust_state, has_confirm) {
+        return false;
+    }
+    if matches!(trigger, PreemptionEvent::PhysicalMouseTakeover { .. }) {
+        if now_ms < resume_grace_until_ms {
+            return false;
+        }
+        if motor_active_until_ms == 0 || now_ms > motor_active_until_ms {
+            return false;
+        }
+        if let Some(vs) = active_voice_state {
+            let norm = vs.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "listening" | "speaking") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Register PraisonAI Desktop's own windows with the passive macOS preemption monitor so
+/// pointer events over them are ignored for mouse-takeover detection.
+///
+/// The `"main"` window is explicitly exempted alongside the HUD and ConfirmPill overlays so
+/// interacting with PraisonAI Desktop's own UI (Start/Mic/Resume controls) never falsely
+/// triggers `physical_mouse_takeover`, while `DoubleEscape` remains armed globally in Drive mode.
 #[cfg(target_os = "macos")]
 fn register_overlay_windows_for_preemption(
     app: &tauri::AppHandle,
@@ -731,7 +814,7 @@ fn register_overlay_windows_for_preemption(
 ) {
     use praisonai_desktop_core::computer::panel_macos::macos_window_number;
 
-    for label in [HUD_LABEL, CONFIRM_LABEL] {
+    for label in ["main", HUD_LABEL, CONFIRM_LABEL] {
         if let Some(win) = app.get_webview_window(label) {
             if let Some(win_num) = macos_window_number(&win) {
                 monitor.register_own_hud_window(win_num);
@@ -790,10 +873,26 @@ fn start_macos_preemption_monitor(
             };
 
             let hud_state = st.overlay.hud_state();
+            let voice_snap = st
+                .voice_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let now_ms = now_unix_ms();
+            let resume_grace_until_ms = st.resume_grace_until_ms.load(Ordering::SeqCst);
+            let motor_active_until_ms = st.motor_active_until_ms.load(Ordering::SeqCst);
+            let active_voice_state = voice_snap
+                .active
+                .then_some(voice_snap.voice_state.as_str());
             if !st.overlay.is_drive_mode_active()
-                || !overlay::should_preempt_for_state(
+                || !should_dispatch_preemption_trigger(
+                    &trigger,
                     &hud_state.state,
                     st.overlay.has_active_confirm(),
+                    now_ms,
+                    resume_grace_until_ms,
+                    motor_active_until_ms,
+                    active_voice_state,
                 )
             {
                 return;
@@ -1131,6 +1230,7 @@ fn trigger_computer_toggle_guide(app: &tauri::AppHandle, source: &str) {
                             let _ = overlay::close_overlay_stopped(&app_handle, &state.overlay);
                             return None;
                         } else {
+                            reset_preemption_for_session_resume(&state);
                             #[cfg(target_os = "macos")]
                             start_macos_preemption_monitor(&app_handle, &state.preemption_monitor);
                         }
@@ -1316,11 +1416,11 @@ fn make_escape_cancel_callback(
     })
 }
 
-/// Default maximum longest edge (px) when JPEG-encoding bridge screenshots so 4K/5K
-/// displays stay well below the 4 MiB wire frame cap.
-const BRIDGE_CAPTURE_MAX_EDGE: u32 = 1280;
+/// Default maximum longest edge (px) when JPEG-encoding bridge screenshots so 3440×1440
+/// ultrawide and 4K/5K displays keep small UI text legible while staying below the 4 MiB cap.
+const BRIDGE_CAPTURE_MAX_EDGE: u32 = 1920;
 /// Default JPEG quality for bridge screenshots.
-const BRIDGE_CAPTURE_JPEG_QUALITY: u8 = 72;
+const BRIDGE_CAPTURE_JPEG_QUALITY: u8 = 80;
 
 /// Pure-Rust RFC 4648 standard base64 encoder matching Python `base64.b64decode`.
 fn base64_encode(input: &[u8]) -> String {
@@ -1515,8 +1615,44 @@ fn validate_launch_app_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Launch a validated native desktop application by name.
-fn launch_application_native(app_name: &str) -> Result<(), DriverError> {
+/// Poll interval (ms) after launching an application on macOS while waiting for activation.
+#[cfg(target_os = "macos")]
+const LAUNCH_ACTIVATE_POLL_INTERVAL_MS: u64 = 75;
+/// Maximum wall-clock wait (ms) for a launched macOS application to become frontmost.
+#[cfg(target_os = "macos")]
+const LAUNCH_ACTIVATE_TIMEOUT_MS: u64 = 1_500;
+
+/// Check whether `frontmost` matches a requested application name (case-insensitive,
+/// stripping optional `.app` suffix and accepting localized name or bundle ID containment).
+#[cfg(any(target_os = "macos", test))]
+fn launch_target_matches_frontmost(requested: &str, frontmost: &AppWindowInfo) -> bool {
+    let trimmed = requested.trim();
+    let req_base = trimmed
+        .strip_suffix(".app")
+        .or_else(|| trimmed.strip_suffix(".APP"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    if req_base.is_empty() {
+        return false;
+    }
+    let front_name = frontmost.app_name.trim().to_ascii_lowercase();
+    if !front_name.is_empty()
+        && (front_name == req_base
+            || front_name.contains(&req_base)
+            || (front_name.len() >= 3 && req_base.contains(&front_name)))
+    {
+        return true;
+    }
+    let front_bundle = frontmost.bundle_id.trim().to_ascii_lowercase();
+    !front_bundle.is_empty() && front_bundle.contains(&req_base)
+}
+
+/// Launch a validated native desktop application by name and wait briefly for activation.
+fn launch_application_native(
+    app_name: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(), DriverError> {
     let clean_name = validate_launch_app_name(app_name).map_err(DriverError::InvalidInput)?;
     #[cfg(target_os = "macos")]
     {
@@ -1526,16 +1662,33 @@ fn launch_application_native(app_name: &str) -> Result<(), DriverError> {
         let status = cmd
             .status()
             .map_err(|e| DriverError::Backend(format!("failed to launch '{clean_name}': {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(DriverError::Backend(format!(
+        if !status.success() {
+            return Err(DriverError::Backend(format!(
                 "failed to launch '{clean_name}' (exit status: {status})"
-            )))
+            )));
         }
+        let deadline = Instant::now() + Duration::from_millis(LAUNCH_ACTIVATE_TIMEOUT_MS);
+        while Instant::now() < deadline {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(DriverError::Backend(
+                    "emergency stop active — launch activation wait aborted".to_string(),
+                ));
+            }
+            let frontmost = praisonai_computer_core::frontmost_app_macos();
+            if launch_target_matches_frontmost(&clean_name, &frontmost) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(LAUNCH_ACTIVATE_POLL_INTERVAL_MS)));
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = cancel_flag;
         Err(DriverError::Unsupported(format!(
             "native launch verb is unsupported on {} for '{clean_name}'",
             std::env::consts::OS
@@ -1907,6 +2060,14 @@ trait BridgeRpcBackend {
     fn window_at(&self, _x: f64, _y: f64) -> AppWindowInfo {
         AppWindowInfo::default()
     }
+    fn resolve_a11y_display_bounds(
+        &self,
+        displays: &[DisplayInfo],
+        display_id: Option<&str>,
+        _pid: Option<u32>,
+    ) -> (f64, f64, f64, f64) {
+        resolve_display_bounds(displays, display_id)
+    }
     fn snapshot_a11y(
         &self,
         _pid: Option<u32>,
@@ -2056,6 +2217,20 @@ fn a11y_snapshot_to_json(
     })
 }
 
+fn display_bounds_tuple(d: &DisplayInfo) -> Option<(f64, f64, f64, f64)> {
+    if d.width_pt.is_finite()
+        && d.width_pt > 0.0
+        && d.height_pt.is_finite()
+        && d.height_pt > 0.0
+    {
+        let ox = if d.origin_x.is_finite() { d.origin_x } else { 0.0 };
+        let oy = if d.origin_y.is_finite() { d.origin_y } else { 0.0 };
+        Some((ox, oy, d.width_pt, d.height_pt))
+    } else {
+        None
+    }
+}
+
 fn resolve_display_bounds(
     displays: &[DisplayInfo],
     display_id: Option<&str>,
@@ -2063,19 +2238,37 @@ fn resolve_display_bounds(
     let target = praisonai_computer_core::macos::find_display_by_id(displays, display_id)
         .or_else(|| displays.iter().find(|d| d.is_primary))
         .or_else(|| displays.first());
-    match target {
-        Some(d)
-            if d.width_pt.is_finite()
-                && d.width_pt > 0.0
-                && d.height_pt.is_finite()
-                && d.height_pt > 0.0 =>
-        {
-            let ox = if d.origin_x.is_finite() { d.origin_x } else { 0.0 };
-            let oy = if d.origin_y.is_finite() { d.origin_y } else { 0.0 };
-            (ox, oy, d.width_pt, d.height_pt)
-        }
-        _ => (0.0, 0.0, 1440.0, 900.0),
+    target
+        .and_then(display_bounds_tuple)
+        .unwrap_or((0.0, 0.0, 1440.0, 900.0))
+}
+
+/// When `display_id` was omitted, refine normalization bounds to the display containing the
+/// snapshot's actual UI nodes so Monitor 2/3 windows never have their bounds wiped to `None`.
+fn refine_a11y_bounds_for_nodes(
+    displays: &[DisplayInfo],
+    display_id: Option<&str>,
+    snap: &A11ySnapshot,
+    fallback: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    if display_id.is_some() || displays.len() <= 1 {
+        return fallback;
     }
+    let first_center = snap.nodes.iter().find_map(|n| {
+        (n.x.is_finite()
+            && n.y.is_finite()
+            && n.width.is_finite()
+            && n.height.is_finite()
+            && n.width > 0.0
+            && n.height > 0.0)
+            .then_some((n.x + n.width * 0.5, n.y + n.height * 0.5))
+    });
+    first_center
+        .and_then(|center| {
+            praisonai_computer_core::macos::select_active_display(displays, Some(center), None)
+        })
+        .and_then(display_bounds_tuple)
+        .unwrap_or(fallback)
 }
 
 type LogicalPointPair = (Option<(f64, f64)>, Option<(f64, f64)>);
@@ -2264,8 +2457,10 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let displays = backend.list_displays().unwrap_or_default();
-            let (ox, oy, w, h) = resolve_display_bounds(&displays, display_id);
+            let (ox, oy, w, h) = backend.resolve_a11y_display_bounds(&displays, display_id, pid);
             let snap = backend.snapshot_a11y(pid, max_nodes, ox, oy, w, h);
+            let (ox, oy, w, h) =
+                refine_a11y_bounds_for_nodes(&displays, display_id, &snap, (ox, oy, w, h));
             JsonRpcResponse::ok(req.id, a11y_snapshot_to_json(&snap, ox, oy, w, h))
         }
         "execute_action" => {
@@ -2478,14 +2673,10 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let displays = backend.list_displays().unwrap_or_default();
-                let target = display_id
-                    .and_then(|wanted| {
-                        displays
-                            .iter()
-                            .find(|d| d.id == wanted || d.numeric_id.to_string() == wanted)
-                    })
-                    .or_else(|| displays.iter().find(|d| d.is_primary))
-                    .or_else(|| displays.first());
+                let target =
+                    praisonai_computer_core::macos::find_display_by_id(&displays, display_id)
+                        .or_else(|| displays.iter().find(|d| d.is_primary))
+                        .or_else(|| displays.first());
                 match target {
                     Some(d) => d.norm1000_to_point(raw_x, raw_y),
                     None => (raw_x, raw_y),
@@ -2778,16 +2969,12 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                         f64::from(frame.height) / scale,
                     )
                 });
-            let snap = praisonai_computer_core::snapshot_a11y_macos_for_display(
+            let scan = praisonai_computer_core::macos::scan_secure_rects_macos_for_display(
                 None,
-                512,
-                origin_x,
-                origin_y,
-                disp_w,
-                disp_h,
+                (origin_x, origin_y, disp_w, disp_h),
             );
-            let truncated = snap.truncated;
-            if snap.secure_rects.is_empty() {
+            let truncated = scan.truncated;
+            if scan.secure_rects.is_empty() {
                 let (masked, count) = finalize_secure_rect_mask_status(truncated, 0);
                 return SecureMaskResult {
                     masked,
@@ -2796,10 +2983,10 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                     masked_rects: Vec::new(),
                 };
             }
-            let mut pixel_rects: Vec<SecureRect> = Vec::with_capacity(snap.secure_rects.len());
+            let mut pixel_rects: Vec<SecureRect> = Vec::with_capacity(scan.secure_rects.len());
             let mut masked_rects: Vec<serde_json::Value> =
-                Vec::with_capacity(snap.secure_rects.len());
-            for nr in snap.secure_rects {
+                Vec::with_capacity(scan.secure_rects.len());
+            for nr in scan.secure_rects {
                 let (px, py, pw, ph) = nr.to_pixel_bounds(frame.width, frame.height);
                 if pw > 0 && ph > 0 {
                     pixel_rects.push(SecureRect::new(px, py, pw, ph));
@@ -2853,6 +3040,30 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         }
     }
 
+    fn resolve_a11y_display_bounds(
+        &self,
+        displays: &[DisplayInfo],
+        display_id: Option<&str>,
+        pid: Option<u32>,
+    ) -> (f64, f64, f64, f64) {
+        if display_id.is_some() {
+            return resolve_display_bounds(displays, display_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(active) =
+                praisonai_computer_core::macos::active_display_for_pid_macos(displays, pid)
+            {
+                if let Some(bounds) = display_bounds_tuple(active) {
+                    return bounds;
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = pid;
+        resolve_display_bounds(displays, None)
+    }
+
     fn snapshot_a11y(
         &self,
         pid: Option<u32>,
@@ -2881,7 +3092,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
     }
 
     fn launch_application(&self, app_name: &str) -> Result<(), DriverError> {
-        launch_application_native(app_name)
+        let cancel_flag = self
+            .app
+            .try_state::<AppState>()
+            .map(|s| Arc::clone(&s.emergency_stopped));
+        launch_application_native(app_name, cancel_flag.as_deref())
     }
 
     fn audio_start(&self, aec_enabled: Option<bool>) -> Result<AudioEngineStatus, String> {
@@ -2945,13 +3160,10 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 let opened = overlay::open_overlay(&self.app, &state.overlay).is_ok();
                 if opened && !is_current_session_epoch(&state.session_gate, epoch) {
                     let _ = overlay::close_overlay_stopped(&self.app, &state.overlay);
-                } else {
+                } else if opened {
+                    reset_preemption_for_session_resume(&state);
                     #[cfg(target_os = "macos")]
-                    if opened {
-                        register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = opened;
+                    register_overlay_windows_for_preemption(&self.app, &self.preemption_monitor);
                 }
             }
         }
@@ -3003,34 +3215,45 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         displays: &[DisplayInfo],
         target_pid: Option<u32>,
     ) -> Result<(), DriverError> {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(pid) = target_pid {
-                self.input
-                    .clone()
-                    .with_private_target(pid, None)
-                    .dispatch(action, displays)
-            } else {
+        if let Some(state) = self.app.try_state::<AppState>() {
+            mark_motor_active(&state);
+        }
+        let result = {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(pid) = target_pid {
+                    self.input
+                        .clone()
+                        .with_private_target(pid, None)
+                        .dispatch(action, displays)
+                } else {
+                    self.input.dispatch(action, displays)
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ = target_pid;
                 self.input.dispatch(action, displays)
             }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = target_pid;
+                self.driver.dispatch(action, displays)
+            }
+            #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+            {
+                let _ = (action, displays, target_pid);
+                Err(DriverError::Unsupported(
+                    "native input driver unavailable on this platform".into(),
+                ))
+            }
+        };
+        if result.is_ok() {
+            if let Some(state) = self.app.try_state::<AppState>() {
+                mark_motor_active(&state);
+            }
         }
-        #[cfg(windows)]
-        {
-            let _ = target_pid;
-            self.input.dispatch(action, displays)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = target_pid;
-            self.driver.dispatch(action, displays)
-        }
-        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-        {
-            let _ = (action, displays, target_pid);
-            Err(DriverError::Unsupported(
-                "native input driver unavailable on this platform".into(),
-            ))
-        }
+        result
     }
 
     fn release_all_modifiers(&self) -> Result<(), DriverError> {
@@ -3073,7 +3296,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         let Some(state) = self.app.try_state::<AppState>() else {
             return Err((-32000, "app state unavailable".into()));
         };
+        let prev_state = state.overlay.hud_state().state;
         let hud = overlay::emit_hud_state(&self.app, &state.overlay, params);
+        if hud.state == "drive" && prev_state != "drive" {
+            reset_preemption_for_session_resume(&state);
+        }
         // Never clear `emergency_stopped` from untrusted bridge RPCs; only latch it on stop.
         if hud.state == "stopped" {
             let _epoch = state
@@ -3146,6 +3373,7 @@ impl BridgeHandler for DesktopBridgeHandler {
                         if tray::current_computer_status() == ComputerTrayStatus::Idle {
                             tray::set_computer_status(&self.app, ComputerTrayStatus::Observing);
                         }
+                        reset_preemption_for_session_resume(&state);
                         #[cfg(target_os = "macos")]
                         start_macos_preemption_monitor(&self.app, &self.preemption_monitor);
                         JsonRpcResponse::ok(
@@ -4218,6 +4446,7 @@ async fn computer_overlay_open(
                 if tray::current_computer_status() == ComputerTrayStatus::Idle {
                     tray::set_computer_status(&app_handle, ComputerTrayStatus::Observing);
                 }
+                reset_preemption_for_session_resume(&state);
                 #[cfg(target_os = "macos")]
                 {
                     start_macos_preemption_monitor(&app_handle, &state.preemption_monitor);
@@ -4339,6 +4568,9 @@ async fn computer_resume(
             },
         )
         .unwrap_or(false);
+        if cleared {
+            reset_preemption_for_session_resume(&state);
+        }
         Ok((cleared, state.emergency_stopped.load(Ordering::SeqCst)))
     })
     .await
@@ -4689,6 +4921,8 @@ async fn hud_set_session_paused(
     if let Some(state) = app.try_state::<AppState>() {
         if paused {
             overlay::cancel_pending_confirm(&app, &state.overlay, "paused");
+        } else {
+            reset_preemption_for_session_resume(&state);
         }
         let target_hud_state = if paused {
             "paused".to_string()
@@ -5897,6 +6131,8 @@ fn main() {
                 voice_state: Mutex::new(VoiceHudSnapshot::default()),
                 #[cfg(target_os = "macos")]
                 preemption_monitor,
+                motor_active_until_ms: AtomicU64::new(0),
+                resume_grace_until_ms: AtomicU64::new(0),
                 safe_mode,
                 overlay: OverlayState::default(),
                 provision_child_pid: Mutex::new(None),
@@ -6271,6 +6507,7 @@ mod hotkey_tests {
         parked_target_batches: Mutex<Vec<Vec<(f64, f64)>>>,
         permission_requests: Mutex<Vec<String>>,
         permission_resets: Mutex<Vec<String>>,
+        window_at_calls: Mutex<Vec<(f64, f64)>>,
     }
 
     impl MockBridgeBackend {
@@ -6320,6 +6557,7 @@ mod hotkey_tests {
                 parked_target_batches: Mutex::new(Vec::new()),
                 permission_requests: Mutex::new(Vec::new()),
                 permission_resets: Mutex::new(Vec::new()),
+                window_at_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -6459,6 +6697,11 @@ mod hotkey_tests {
                 generation: 0,
                 last_error: None,
             })
+        }
+
+        fn window_at(&self, x: f64, y: f64) -> AppWindowInfo {
+            self.window_at_calls.lock().unwrap().push((x, y));
+            AppWindowInfo::default()
         }
 
         fn snapshot_a11y(
@@ -8148,5 +8391,284 @@ mod hotkey_tests {
             resolve_input_action_logical_targets(&raw_click, &[]),
             (Some((120.0, 240.0)), None)
         );
+    }
+
+    #[test]
+    fn should_dispatch_preemption_trigger_gates_mouse_takeover_while_keeping_double_esc_armed() {
+        use praisonai_computer_core::driver::PreemptionEvent;
+
+        let double_esc = PreemptionEvent::DoubleEscape { elapsed_ms: 180 };
+        let mouse_takeover = PreemptionEvent::PhysicalMouseTakeover { distance_pt: 120.0 };
+        let tap_reenabled = PreemptionEvent::TapReenabledAfterTimeout;
+
+        // TapReenabledAfterTimeout never dispatches preemption.
+        assert!(!should_dispatch_preemption_trigger(
+            &tap_reenabled,
+            "drive",
+            false,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+
+        // DoubleEscape is ALWAYS armed in "drive" without confirm — even during resume grace,
+        // when no motor action has run, and while voice is listening/speaking.
+        assert!(should_dispatch_preemption_trigger(
+            &double_esc,
+            "drive",
+            false,
+            10_000,
+            11_500,
+            0,
+            Some("listening"),
+        ));
+        assert!(should_dispatch_preemption_trigger(
+            &double_esc,
+            "drive",
+            false,
+            10_000,
+            11_500,
+            5_000,
+            Some("speaking"),
+        ));
+
+        // DoubleEscape does NOT fire outside "drive" or while ConfirmPill is open.
+        assert!(!should_dispatch_preemption_trigger(
+            &double_esc,
+            "guide",
+            false,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &double_esc,
+            "paused",
+            false,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &double_esc,
+            "drive",
+            true,
+            10_000,
+            0,
+            20_000,
+            None,
+        ));
+
+        // PhysicalMouseTakeover fires when actively driving, past grace, inside motor window,
+        // and not actively listening/speaking.
+        assert!(should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            9_500,
+            12_000,
+            None,
+        ));
+        assert!(should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            10_000, // exact grace boundary allowed
+            10_000, // exact motor boundary allowed
+            Some("thinking"),
+        ));
+
+        // PhysicalMouseTakeover suppressed during resume grace window.
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            10_001,
+            12_000,
+            None,
+        ));
+
+        // PhysicalMouseTakeover suppressed while idle / waiting for VLM (no active motor window).
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            0,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            9_999,
+            None,
+        ));
+
+        // PhysicalMouseTakeover suppressed while voice is actively "listening" or "speaking".
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            12_000,
+            Some("listening"),
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            false,
+            10_000,
+            0,
+            12_000,
+            Some("SPEAKING"),
+        ));
+
+        // PhysicalMouseTakeover suppressed outside "drive" or with ConfirmPill open.
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "guide",
+            false,
+            10_000,
+            0,
+            12_000,
+            None,
+        ));
+        assert!(!should_dispatch_preemption_trigger(
+            &mouse_takeover,
+            "drive",
+            true,
+            10_000,
+            0,
+            12_000,
+            None,
+        ));
+    }
+
+    #[test]
+    fn bridge_capture_resolution_window_at_aliases_and_launch_matching() {
+        // Higher bridge capture resolution & JPEG quality for ultrawide / 4K VLM legibility.
+        assert_eq!(BRIDGE_CAPTURE_MAX_EDGE, 1920);
+        assert_eq!(BRIDGE_CAPTURE_JPEG_QUALITY, 80);
+
+        // Post-launch activation name matching handles case-insensitivity, .app suffix, and aliases.
+        let safari = AppWindowInfo {
+            pid: Some(100),
+            app_name: "Safari".into(),
+            bundle_id: "com.apple.Safari".into(),
+            window_title: "Start Page".into(),
+        };
+        assert!(launch_target_matches_frontmost("safari", &safari));
+        assert!(launch_target_matches_frontmost("Safari.app", &safari));
+        assert!(!launch_target_matches_frontmost("Notes", &safari));
+
+        let vscode = AppWindowInfo {
+            pid: Some(200),
+            app_name: "Code".into(),
+            bundle_id: "com.microsoft.VSCode".into(),
+            window_title: "main.rs".into(),
+        };
+        assert!(launch_target_matches_frontmost("Visual Studio Code", &vscode));
+
+        // window_at RPC supports unified display aliases ("display-1", "display-0", "primary").
+        let backend = MockBridgeBackend::sample();
+        {
+            let mut guard = backend.displays.lock().unwrap();
+            let list = guard.as_mut().unwrap();
+            list[0].id = "display-69733248".into();
+            list[0].numeric_id = 69_733_248;
+            list.push(DisplayInfo {
+                id: "display-459012".into(),
+                numeric_id: 459_012,
+                name: "Ultrawide".into(),
+                origin_x: 1512.0,
+                origin_y: 0.0,
+                width_pt: 3440.0,
+                height_pt: 1440.0,
+                pixel_width: 3440,
+                pixel_height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            });
+        }
+
+        let _ = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(90)),
+                "window_at",
+                serde_json::json!({
+                    "x": 500.0,
+                    "y": 500.0,
+                    "normalized": true,
+                    "display_id": "display-1",
+                }),
+            ),
+        );
+        let _ = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(91)),
+                "window_at",
+                serde_json::json!({
+                    "x": 500.0,
+                    "y": 500.0,
+                    "normalized": true,
+                    "display_id": "primary",
+                }),
+            ),
+        );
+        let calls = backend.window_at_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!((calls[0].0 - (1512.0 + 1720.0)).abs() < 1e-6);
+        assert!((calls[0].1 - 720.0).abs() < 1e-6);
+        assert!((calls[1].0 - 756.0).abs() < 1e-6);
+        assert!((calls[1].1 - 491.0).abs() < 1e-6);
+
+        // snapshot_a11y with display_id=None and Monitor 2 nodes preserves non-null bounds.
+        *backend.a11y_snap.lock().unwrap() = Some(A11ySnapshot {
+            app_name: "Chrome".into(),
+            bundle_id: "com.google.Chrome".into(),
+            pid: Some(555),
+            nodes: vec![praisonai_computer_core::A11yNodeInfo {
+                node_id: "ax-0".into(),
+                role: "AXButton".into(),
+                title: "Submit".into(),
+                value: String::new(),
+                x: 1512.0 + 1720.0,
+                y: 720.0,
+                width: 172.0,
+                height: 72.0,
+                enabled: true,
+                focused: false,
+                secure: false,
+            }],
+            truncated: false,
+            secure_rects: vec![],
+        });
+        let a11y_mon2 = dispatch_bridge_rpc(
+            &backend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(92)),
+                "snapshot_a11y",
+                serde_json::json!({}),
+            ),
+        )
+        .result
+        .unwrap();
+        let b = &a11y_mon2["nodes"][0]["bounds"];
+        assert!(!b.is_null(), "Monitor 2 node bounds must not be wiped to null");
+        assert!((b["x"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+        assert!((b["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
     }
 }

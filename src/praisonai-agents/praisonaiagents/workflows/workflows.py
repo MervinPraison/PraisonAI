@@ -6197,6 +6197,21 @@ class WorkflowManager:
                     **(variables or {}),
                 }
                 start_step = checkpoint_data.get("completed_steps", 0)
+                # Checkpoints written by older versions counted a failed
+                # on_error="stop" step as completed. Rewind so it is re-run and
+                # drop its stale failure from the restored results.
+                if (
+                    results
+                    and 0 < start_step <= len(workflow.steps)
+                    and results[-1].get("status") == "failed"
+                ):
+                    failed_step = workflow.steps[start_step - 1]
+                    if (
+                        getattr(failed_step, "name", None) == results[-1].get("step")
+                        and getattr(failed_step, "on_error", "stop") == "stop"
+                    ):
+                        results = results[:-1]
+                        start_step -= 1
                 resumed_from_step = start_step
                 self._log(f"Resuming workflow from step {start_step + 1}")
 
@@ -6362,13 +6377,14 @@ class WorkflowManager:
                 self._log(f"Workflow stopped early at step '{step.name}'")
                 break
 
-            # Save checkpoint after each step if enabled
             if checkpoint:
+                # Save even on the first failure so resume can retry it.
+                retry_step = not step_result["success"] and step.on_error == "stop"
                 self._save_checkpoint(
                     name=checkpoint,
                     workflow_name=workflow_name,
-                    completed_steps=i + 1,
-                    results=results,
+                    completed_steps=i if retry_step else i + 1,
+                    results=results[:-1] if retry_step else results,
                     variables=all_variables,
                     definition_fingerprint=state.get("definition_fingerprint")
                 )

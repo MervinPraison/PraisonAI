@@ -245,8 +245,15 @@ impl DisplayInfo {
         } else {
             0.0
         };
-        let x = self.origin_x + (nx / 1000.0) * width;
-        let y = self.origin_y + (ny / 1000.0) * height;
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor.max(1.0)
+        } else {
+            1.0
+        };
+        let max_x = self.origin_x + (width - 1.0 / scale).max(0.0);
+        let max_y = self.origin_y + (height - 1.0 / scale).max(0.0);
+        let x = (self.origin_x + (nx / 1000.0) * width).min(max_x);
+        let y = (self.origin_y + (ny / 1000.0) * height).min(max_y);
         (x, y)
     }
 
@@ -892,8 +899,10 @@ mod tests {
         assert!((nx - 500.0).abs() < 1e-6);
         assert!((ny - 500.0).abs() < 1e-6);
 
-        // Out-of-bounds and NaN inputs clamp safely.
-        assert_eq!(secondary.norm1000_to_point(-50.0, 2000.0), (-1920.0, 1200.0));
+        // Out-of-bounds and NaN inputs clamp safely, keeping 1000.0 inside the last physical
+        // pixel (`width_pt - 1/scale`) so right/bottom edges never leak onto an adjacent monitor.
+        assert_eq!(secondary.norm1000_to_point(-50.0, 2000.0), (-1920.0, 1199.5));
+        assert_eq!(secondary.norm1000_to_point(1000.0, 1000.0), (-0.5, 1199.5));
         assert_eq!(
             secondary.norm1000_to_point(f64::NAN, f64::INFINITY),
             (-1920.0, 120.0)

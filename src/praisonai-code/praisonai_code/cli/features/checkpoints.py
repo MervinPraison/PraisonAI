@@ -40,17 +40,21 @@ class CheckpointsHandler:
     def feature_name(self) -> str:
         return "checkpoints"
     
+    def _create_service(self):
+        from praisonaiagents.checkpoints import CheckpointService
+
+        kwargs = {"workspace_dir": self.workspace_dir}
+        if self.storage_dir:
+            kwargs["storage_dir"] = self.storage_dir
+        return CheckpointService(**kwargs)
+
     async def _get_service(self):
         """Lazy load the checkpoint service."""
         if self._service is None:
-            from praisonaiagents.checkpoints import CheckpointService
-            kwargs = {"workspace_dir": self.workspace_dir}
-            if self.storage_dir:
-                kwargs["storage_dir"] = self.storage_dir
-            self._service = CheckpointService(**kwargs)
+            self._service = self._create_service()
             await self._service.initialize()
         return self._service
-    
+
     async def save(self, message: str, allow_empty: bool = False, quiet: bool = False) -> bool:
         """
         Save a checkpoint.
@@ -125,7 +129,7 @@ class CheckpointsHandler:
             self._print_error(f"Failed to rewind: {result.error}")
             return False
 
-    async def list_checkpoints(self, limit: int = 20) -> List[dict]:
+    async def list_checkpoints(self, limit: int = 20, *, display: bool = True) -> List[dict]:
         """
         List all checkpoints.
         
@@ -135,13 +139,25 @@ class CheckpointsHandler:
         Returns:
             List of checkpoint dictionaries
         """
+        if not display:
+            from inspect import signature
+
+            service = self._create_service()
+
+            if "strict" not in signature(service.list_checkpoints).parameters:
+                raise RuntimeError("Please upgrade praisonaiagents to use checkpoint list --json.")
+            checkpoints = await service.list_checkpoints(limit=limit, strict=True)
+            fields = ("id", "short_id", "message", "timestamp", "step")
+            return [{field: checkpoint[field] for field in fields}
+                    for checkpoint in (cp.to_dict() for cp in checkpoints)]
+
         service = await self._get_service()
         checkpoints = await service.list_checkpoints(limit=limit)
-        
+
         if not checkpoints:
             self._print_info("No checkpoints found")
             return []
-        
+
         self._print_checkpoints_table(checkpoints)
         return [cp.to_dict() for cp in checkpoints]
     
@@ -187,7 +203,7 @@ class CheckpointsHandler:
         """
         service = await self._get_service()
         diff = await service.diff(from_id, to_id)
-        
+
         self._print_diff(diff)
         return diff.to_dict()
     

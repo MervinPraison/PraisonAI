@@ -1587,6 +1587,104 @@ class DesktopCliLoopbackE2ETests(unittest.TestCase):
         self.assertIn("--reset accessibility", out_single)
         self.assertNotIn("--reset all", out_single)
 
+    def test_computer_cli_404_stale_engine_fallback_and_relaunch_hint(self):
+        import subprocess as _subprocess
+
+        engine_cli_mod = getattr(desktop_cli, "_engine_cli", desktop_cli)
+        orig_request_json = engine_cli_mod._client.DesktopEngineClient.request_json
+        orig_subproc_run = _subprocess.run
+        tcc_calls = []
+
+        def _spy_tcc_run(argv, *a, **kw):
+            if argv and str(argv[0]).endswith("tccutil"):
+                tcc_calls.append(list(argv))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+            return orig_subproc_run(argv, *a, **kw)
+
+        def _fake_stale_404(self_client, method, path, *a, **kw):
+            if path == "/health":
+                return 200, {"ok": True, "version": engine_cli_mod._client.PROTOCOL_VERSION, "shell_version": "0.2.0"}
+            if path in ("/computer/permissions/reset", "/computer/permissions/request", "/computer/voice/status"):
+                raise engine_cli_mod._client.EngineClientError(
+                    "No such computer route.",
+                    exit_code=engine_cli_mod._client.EXIT_ERROR,
+                    status=404,
+                    code="not_found",
+                )
+            return orig_request_json(self_client, method, path, *a, **kw)
+
+        # 1) HTTP 404 on --reset all against older running engine (0.2.0 vs CLI 0.3.0) -> macOS local fallback + stale_engine_warning (JSON)
+        with (
+            mock.patch.object(engine_cli_mod.sys, "platform", "darwin"),
+            mock.patch.object(engine_cli_mod, "_read_desktop_version", return_value="0.3.0"),
+            mock.patch.object(
+                engine_cli_mod._client.DesktopEngineClient,
+                "request_json",
+                autospec=True,
+                side_effect=_fake_stale_404,
+            ),
+            mock.patch.object(_subprocess, "run", side_effect=_spy_tcc_run),
+            mock.patch.object(engine_cli_mod, "_local_macos_open_permission_pane", return_value=True) as open_mock,
+        ):
+            rc_j, out_j, err_j = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--reset", "all"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_j, 0, err_j)
+            parsed = json.loads(out_j)
+            self.assertTrue(parsed["ok"])
+            self.assertTrue(parsed["fallback"])
+            self.assertEqual(parsed["reset_service"], "All")
+            self.assertIn("stale_engine_warning", parsed)
+            self.assertIn("0.2.0", parsed["stale_engine_warning"])
+            self.assertIn("0.3.0", parsed["stale_engine_warning"])
+            self.assertIn("relaunch", parsed["stale_engine_warning"].lower())
+            self.assertEqual(len(tcc_calls), 1)
+            open_mock.assert_called_once_with("all")
+
+            # 2) Same 404 fallback in text mode prints clear warning to stderr
+            rc_t, out_t, err_t = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "permissions", "--reset", "all"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_t, 0, err_t)
+            self.assertIn("Reset macOS All permission", out_t)
+            self.assertIn("warning:", err_t.lower())
+            self.assertIn("0.2.0", err_t)
+            self.assertIn("0.3.0", err_t)
+            self.assertIn("relaunch", err_t.lower())
+
+            # 3) --request on stale 404 also falls back on macOS with stale_engine_warning
+            rc_rq, out_rq, err_rq = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "permissions", "--request", "accessibility"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertEqual(rc_rq, 0, err_rq)
+            parsed_rq = json.loads(out_rq)
+            self.assertTrue(parsed_rq["ok"])
+            self.assertTrue(parsed_rq["fallback"])
+            self.assertIn("stale_engine_warning", parsed_rq)
+
+            # 4) Other computer subcommand hitting HTTP 404 against stale engine emits actionable relaunch hint
+            rc_v, _out_v, err_v = self._run_cli(
+                ["--home", str(self.data_dir), "--json", "computer", "voice", "status"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertNotEqual(rc_v, 0)
+            parsed_v = json.loads(err_v)
+            self.assertFalse(parsed_v["ok"])
+            self.assertIn("suggested_action", parsed_v)
+            self.assertIn("relaunch", parsed_v["suggested_action"].lower())
+            self.assertIn("PraisonAI.app", parsed_v["suggested_action"])
+
+            rc_vt, _out_vt, err_vt = self._run_cli(
+                ["--home", str(self.data_dir), "--format", "text", "computer", "voice", "status"],
+                env_override={"PRAISONAI_ENGINE_TOKEN": None},
+            )
+            self.assertNotEqual(rc_vt, 0)
+            self.assertIn("hint:", err_vt.lower())
+            self.assertIn("relaunch", err_vt.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

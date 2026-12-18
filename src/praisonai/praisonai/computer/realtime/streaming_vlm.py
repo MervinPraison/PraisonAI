@@ -44,7 +44,7 @@ SUPPORTED_VERBS = frozenset(
     }
 )
 
-_VERB_ALIASES = {
+VERB_ALIASES: dict[str, str] = {
     "left_click": "click",
     "single_click": "click",
     "middle_click": "click",
@@ -68,6 +68,7 @@ _VERB_ALIASES = {
     "finished": "stop",
     "done": "stop",
 }
+_VERB_ALIASES = VERB_ALIASES
 
 _NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
@@ -712,6 +713,7 @@ class StreamingVLMLoop:
 
 __all__ = [
     "SUPPORTED_VERBS",
+    "VERB_ALIASES",
     "parse_action_line",
     "StreamingVLMLoop",
 ]

@@ -569,6 +569,38 @@ describe('db() controls', () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
+  it('explains a missing compiled better-sqlite3 binding', async () => {
+    jest.doMock('better-sqlite3', () => class {
+      constructor() {
+        throw new Error('Could not locate the bindings file. Tried:');
+      }
+    }, { virtual: true });
+    const file = tmpFile('missing-native-binding');
+    const adapter = new SqliteDbAdapter({ filename: file, driver: 'better-sqlite3' });
+
+    try {
+      await expect(adapter.connect()).rejects.toThrow(
+        /compiled binding is missing.*npm rebuild better-sqlite3/,
+      );
+      expect(adapter.isConnected()).toBe(false);
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      jest.dontMock('better-sqlite3');
+    }
+  });
+
+  it('does not suggest rebuilding better-sqlite3 for a custom loader', async () => {
+    const adapter = new SqliteDbAdapter({
+      filename: tmpFile('custom-loader'),
+      driverLoader: async () => {
+        throw new Error('Could not locate the bindings file. Tried:');
+      },
+    });
+
+    await expect(adapter.connect()).rejects.toThrow(/custom: Could not locate the bindings file/);
+    await expect(adapter.connect()).rejects.not.toThrow(/npm rebuild better-sqlite3/);
+  });
+
   it('better-sqlite3, pinned, either works or explains how to fix its native binding', async () => {
     const file = path.join(tmpDir, 'pinned-better.db');
     const adapter = new SqliteDbAdapter({ filename: file, driver: 'better-sqlite3' });

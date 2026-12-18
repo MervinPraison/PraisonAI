@@ -115,6 +115,128 @@ pub fn find_display_by_id<'a>(
     None
 }
 
+fn display_contains_point_half_open(d: &DisplayInfo, x: f64, y: f64) -> bool {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !d.origin_x.is_finite()
+        || !d.origin_y.is_finite()
+        || !d.width_pt.is_finite()
+        || !d.height_pt.is_finite()
+        || d.width_pt <= 0.0
+        || d.height_pt <= 0.0
+    {
+        return false;
+    }
+    x >= d.origin_x
+        && x < d.origin_x + d.width_pt
+        && y >= d.origin_y
+        && y < d.origin_y + d.height_pt
+}
+
+fn display_contains_point_closed(d: &DisplayInfo, x: f64, y: f64) -> bool {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !d.origin_x.is_finite()
+        || !d.origin_y.is_finite()
+        || !d.width_pt.is_finite()
+        || !d.height_pt.is_finite()
+        || d.width_pt <= 0.0
+        || d.height_pt <= 0.0
+    {
+        return false;
+    }
+    x >= d.origin_x
+        && x <= d.origin_x + d.width_pt
+        && y >= d.origin_y
+        && y <= d.origin_y + d.height_pt
+}
+
+fn find_display_containing_point(
+    displays: &[DisplayInfo],
+    point: (f64, f64),
+) -> Option<&DisplayInfo> {
+    displays
+        .iter()
+        .find(|d| display_contains_point_half_open(d, point.0, point.1))
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|d| display_contains_point_closed(d, point.0, point.1))
+        })
+}
+
+/// Select the active display when the caller does not specify an explicit `display_id`.
+///
+/// Precedence:
+/// 1. Display containing `focused_window_center` (frontmost non-PraisonAI app window).
+/// 2. Display containing `cursor_pos` (current global OS cursor location).
+/// 3. Primary display (`is_primary == true`), or the first display if none is marked primary.
+pub fn select_active_display(
+    displays: &[DisplayInfo],
+    focused_window_center: Option<(f64, f64)>,
+    cursor_pos: Option<(f64, f64)>,
+) -> Option<&DisplayInfo> {
+    if let Some(center) = focused_window_center {
+        if let Some(d) = find_display_containing_point(displays, center) {
+            return Some(d);
+        }
+    }
+    if let Some(cursor) = cursor_pos {
+        if let Some(d) = find_display_containing_point(displays, cursor) {
+            return Some(d);
+        }
+    }
+    displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+}
+
+#[cfg(target_os = "macos")]
+fn cursor_location_macos() -> Option<(f64, f64)> {
+    use objc2_core_graphics::CGEvent;
+    let ev = CGEvent::new(None)?;
+    let loc = CGEvent::location(Some(&ev));
+    (loc.x.is_finite() && loc.y.is_finite()).then_some((loc.x, loc.y))
+}
+
+/// Resolve the active macOS display ID using the frontmost non-PraisonAI app's focused window
+/// center, falling back to the global cursor position and then the primary display.
+#[cfg(target_os = "macos")]
+pub fn active_display_id_macos(displays: &[DisplayInfo]) -> Option<String> {
+    let focused_center = crate::macos::a11y::focused_window_center_macos();
+    let cursor_pos = cursor_location_macos();
+    select_active_display(displays, focused_center, cursor_pos).map(|d| d.id.clone())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn active_display_id_macos(displays: &[DisplayInfo]) -> Option<String> {
+    select_active_display(displays, None, None).map(|d| d.id.clone())
+}
+
+/// Resolve the active macOS display for an optional target PID (preferring that PID's topmost
+/// window center, then the frontmost non-PraisonAI window center, then cursor, then primary).
+#[cfg(target_os = "macos")]
+pub fn active_display_for_pid_macos(
+    displays: &[DisplayInfo],
+    pid: Option<u32>,
+) -> Option<&DisplayInfo> {
+    let window_center = pid
+        .filter(|&p| p > 0)
+        .and_then(crate::macos::a11y::window_center_for_pid_macos)
+        .or_else(crate::macos::a11y::focused_window_center_macos);
+    let cursor_pos = cursor_location_macos();
+    select_active_display(displays, window_center, cursor_pos)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn active_display_for_pid_macos(
+    displays: &[DisplayInfo],
+    _pid: Option<u32>,
+) -> Option<&DisplayInfo> {
+    select_active_display(displays, None, None)
+}
+
 /// Classify a ScreenCaptureKit `SCStreamError` code into a structured [`CaptureError`].
 ///
 /// Crucially maps [`SC_STREAM_ERROR_USER_DECLINED`] (`-3801`) directly to
@@ -493,10 +615,16 @@ fn capture_macos_display_live(display_id: Option<&str>) -> Result<CapturedFrame,
     };
 
     let displays = list_macos_displays_live()?;
-    let target = find_display_by_id(&displays, display_id)
+    let requested = display_id.map(str::trim).filter(|s| !s.is_empty());
+    let active_id = if requested.is_none() {
+        active_display_id_macos(&displays)
+    } else {
+        None
+    };
+    let target = find_display_by_id(&displays, requested.or(active_id.as_deref()))
         .cloned()
         .ok_or_else(|| {
-            CaptureError::DisplayNotFound(display_id.unwrap_or("primary").to_string())
+            CaptureError::DisplayNotFound(requested.unwrap_or("primary").to_string())
         })?;
 
     let image = CGDisplayCreateImage(target.numeric_id).ok_or_else(|| {
@@ -796,5 +924,75 @@ mod tests {
             Some("display-459012")
         );
         assert!(find_display_by_id(&displays, Some("display-999")).is_none());
+    }
+
+    #[test]
+    fn select_active_display_prefers_focused_window_then_cursor_then_primary() {
+        // 3-monitor layout: 1080p Primary + 3440x1440 Ultrawide + 4K Retina.
+        let displays = vec![
+            DisplayInfo {
+                id: "display-1080p".to_string(),
+                numeric_id: 1,
+                name: "Primary 1080p".to_string(),
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: "display-ultrawide".to_string(),
+                numeric_id: 2,
+                name: "Ultrawide 3440x1440".to_string(),
+                origin_x: 1920.0,
+                origin_y: 0.0,
+                width_pt: 3440.0,
+                height_pt: 1440.0,
+                pixel_width: 3440,
+                pixel_height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            DisplayInfo {
+                id: "display-4k".to_string(),
+                numeric_id: 3,
+                name: "4K Retina".to_string(),
+                origin_x: 5360.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 3840,
+                pixel_height: 2160,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        // 1. Focused window on Monitor 2 (Ultrawide) wins even when cursor is on Monitor 3.
+        assert_eq!(
+            select_active_display(&displays, Some((3600.0, 700.0)), Some((6000.0, 500.0)))
+                .map(|d| d.id.as_str()),
+            Some("display-ultrawide")
+        );
+
+        // 2. No focused window + cursor on Monitor 3 (4K) selects Monitor 3.
+        assert_eq!(
+            select_active_display(&displays, None, Some((5360.0, 540.0))).map(|d| d.id.as_str()),
+            Some("display-4k")
+        );
+
+        // 3. Neither focused window nor cursor (or out-of-bounds coordinates) falls back to Primary.
+        assert_eq!(
+            select_active_display(&displays, None, None).map(|d| d.id.as_str()),
+            Some("display-1080p")
+        );
+        assert_eq!(
+            select_active_display(&displays, Some((99_999.0, 99_999.0)), Some((f64::NAN, 0.0)))
+                .map(|d| d.id.as_str()),
+            Some("display-1080p")
+        );
     }
 }

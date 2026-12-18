@@ -1390,6 +1390,7 @@
         step: '▸',
         annotation: '✦',
         action: '⚡',
+        confirm: '⚠',
         transcript: '🎙',
         voice: '🎙',
         done: '✓',
@@ -2445,8 +2446,9 @@
       state.mode = nextMode;
       renderModeHint();
       renderPermissions();
+      if (!isEngineReady()) return;
       const activeSession = state.sessionStatus === 'running' || state.sessionStatus === 'paused';
-      if (activeSession && isEngineReady()) {
+      if (activeSession) {
         const res = await safeEngineJson('/computer/session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2465,6 +2467,39 @@
             `Could not switch session to ${state.mode} mode.`,
           );
         }
+        return;
+      }
+      let res = await safeEngineJson('/computer/mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: state.mode }),
+      });
+      if (!res.ok && res.status === 404 && state.voiceActive) {
+        res = await safeEngineJson('/computer/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: state.mode }),
+        });
+      }
+      if (res.ok && res.data) {
+        if (res.data.mode && ['guide', 'review', 'drive', 'dry-run'].includes(res.data.mode)) {
+          state.mode = res.data.mode;
+          modeSelect.value = state.mode;
+          renderModeHint();
+          renderPermissions();
+        }
+        if (state.voiceActive) {
+          sessionFeedback.classList.remove('is-error');
+          sessionFeedback.classList.add('is-ok');
+          sessionFeedback.textContent = `Switched mode to ${state.mode}.`;
+        }
+      } else if (!res.ok && state.voiceActive) {
+        sessionFeedback.classList.remove('is-ok');
+        sessionFeedback.classList.add('is-error');
+        sessionFeedback.textContent = sanitizePlainError(
+          res.data && (res.data.error || res.data.message),
+          `Could not switch mode to ${state.mode}.`,
+        );
       }
     }
 
@@ -2518,6 +2553,24 @@
           detail: ev.detail || ev.text || ev.thought || '',
           status: ev.status || 'overlay',
         });
+        return;
+      }
+      if (eventType === 'confirm') {
+        const rawSummary = String(ev.summary || ev.label || ev.message || 'Action requires confirmation.').trim();
+        const appName = String(ev.app_name || '').trim();
+        const detail = ev.voice_hint
+          ? rawSummary
+          : (appName && !rawSummary.toLowerCase().includes(appName.toLowerCase())
+            ? `Waiting for confirmation (${appName}): ${rawSummary}`
+            : `Waiting for confirmation: ${rawSummary}`);
+        appendFeedItem({
+          kind: 'confirm',
+          label: 'Confirm',
+          detail,
+          status: ev.status || 'pending',
+        });
+        sessionFeedback.classList.remove('is-error', 'is-ok');
+        sessionFeedback.textContent = detail;
         return;
       }
       if (eventType === 'action') {
@@ -2737,8 +2790,53 @@
         }
         return;
       }
+      if (eventType === 'task_start') {
+        if (state.sessionStatus === 'idle' || state.sessionStatus === 'stopped') {
+          state.sessionStatus = 'running';
+          renderSessionState();
+        }
+        if (ev.mode && ['guide', 'review', 'drive', 'dry-run'].includes(ev.mode)) {
+          state.mode = ev.mode;
+          modeSelect.value = state.mode;
+          renderModeHint();
+          renderPermissions();
+        }
+        refreshSession().catch(() => {});
+        return;
+      }
+      if (eventType === 'confirm') {
+        if (state.sessionStatus === 'idle' || state.sessionStatus === 'stopped') {
+          state.sessionStatus = 'running';
+          renderSessionState();
+        }
+        handleTaskStreamEvent('confirm', ev);
+        refreshSession().catch(() => {});
+        return;
+      }
       if (eventType === 'action' || eventType === 'step' || eventType === 'annotation') {
+        if (state.sessionStatus === 'idle' || state.sessionStatus === 'stopped') {
+          state.sessionStatus = 'running';
+          renderSessionState();
+          refreshSession().catch(() => {});
+        }
         handleTaskStreamEvent(eventType, ev);
+        return;
+      }
+      if (eventType === 'done' || eventType === 'task_done') {
+        const summary = String(ev.summary || ev.message || '').trim();
+        if (summary) {
+          appendFeedItem({
+            kind: 'done',
+            label: 'Done',
+            detail: summary,
+            status: 'done',
+          });
+          sessionFeedback.classList.remove('is-error');
+          sessionFeedback.classList.add('is-ok');
+          sessionFeedback.textContent = summary;
+          refreshRuns().catch(() => {});
+        }
+        refreshSession().catch(() => {});
         return;
       }
       if (eventType === 'error') {
@@ -2766,8 +2864,19 @@
           state.voiceActive = false;
           state.voiceLevel = 0;
         }
-        state.voiceTranscript = sanitizePlainError(ev.error || ev.message, 'Voice session error.');
+        const msg = sanitizePlainError(ev.error || ev.message, 'Voice session error.');
+        state.voiceTranscript = msg;
         renderVoiceControls();
+        appendFeedItem({
+          kind: 'error',
+          label: 'Error',
+          detail: msg,
+          status: 'error',
+        });
+        sessionFeedback.classList.remove('is-ok');
+        sessionFeedback.classList.add('is-error');
+        sessionFeedback.textContent = msg;
+        refreshSession().catch(() => {});
       }
     }
 

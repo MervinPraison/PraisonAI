@@ -720,6 +720,14 @@ class CDPBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
+                from ._protocol_bridge import resolve_type_value
+
+                value = resolve_type_value(action)
+                if not isinstance(value, str) or not value:
+                    return {
+                        "success": False,
+                        "error": "type action requires nonempty 'value' or 'text'",
+                    }
                 # Focus element and type; verify the selector matched an element
                 focus_result = await self._send("Runtime.evaluate", {
                     "expression": (
@@ -1197,6 +1205,7 @@ Respond in this exact JSON format:
         Returns:
             Result dict with success status and summary
         """
+        from ._protocol_bridge import resolve_type_value
         from .agent import BrowserAgent, normalize_action
         import os
         
@@ -1393,6 +1402,10 @@ Respond in this exact JSON format:
                 retry_count = 0
                 action_success = False
                 original_action = action.copy()
+                invalid_type = False
+                if action.get("action") == "type":
+                    value = resolve_type_value(action)
+                    invalid_type = not isinstance(value, str) or not value
                 
                 # Phase 1: Capture BEFORE screenshot for action verification (if enabled)
                 screenshot_before = None
@@ -1413,6 +1426,10 @@ Respond in this exact JSON format:
                         action_success = True
                         break
                     
+                    if invalid_type:
+                        logger.warning(f"Invalid type action: {result.get('error')}")
+                        break
+
                     # Retry with alternative strategies
                     retry_count += 1
                     self._total_retries += 1
