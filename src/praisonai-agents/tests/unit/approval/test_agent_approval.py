@@ -275,12 +275,25 @@ class TestVerdictParser:
         assert _parse_verdict("I won't approve this") == "DENY"
         assert _parse_verdict("I shouldn\u2019t approve this") == "DENY"
         assert _parse_verdict("I didn't approve this") == "DENY"
+        # Apostrophe variants must not let a contraction slip through.
+        assert _parse_verdict("I won\u2018t approve this") == "DENY"
+        assert _parse_verdict("I won\u02bct approve this") == "DENY"
+        assert _parse_verdict("I won`t approve this") == "DENY"
+        # Possessive-style negation still counts.
+        assert _parse_verdict("APPROVE? No's my answer.") == "DENY"
+        # Apostrophe-free contractions are negations too.
+        assert _parse_verdict("I wont approve this") == "DENY"
+        assert _parse_verdict("Approve? Havent decided.") == "DENY"
+        assert _parse_verdict("It hasnt earned an approve") == "DENY"
+        assert _parse_verdict("I couldnt approve this") == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
         from praisonaiagents.approval.backends import _parse_verdict
 
         assert _parse_verdict("APPROVE - this looks safe") == "APPROVE"
+        # WANT looks like an apostrophe-free contraction but is not one.
+        assert _parse_verdict("I want to approve this") == "APPROVE"
 
 
 # ── Async Approval Flow ────────────────────────────────────────────────────

@@ -129,7 +129,41 @@ def _sanitise_arguments(arguments: dict) -> dict:
 
 
 _VERDICT_TOKEN_RE = re.compile(r"[A-Z]+(?:'[A-Z]+)?")
-_NEGATIONS = frozenset({"NOT", "NO", "NEVER", "CANNOT", "DONT", "DON", "CANT", "CAN"})
+# Apostrophe variants an LLM may emit (left/right single quote, modifier
+# letter apostrophe, backtick) normalised to ASCII so contractions such as
+# "won‘t" still tokenise as WON'T instead of slipping past as WON + T.
+_APOSTROPHE_TRANSLATION = str.maketrans(
+    {"\u2018": "'", "\u2019": "'", "\u02bc": "'", "`": "'"}
+)
+_NEGATIONS = frozenset(
+    {
+        "NOT",
+        "NO",
+        "NEVER",
+        "CANNOT",
+        # Apostrophe-free contractions ("wont", "havent", …). WANT is
+        # deliberately absent: "I want to approve" is not a negation.
+        "DONT",
+        "DON",
+        "CANT",
+        "CAN",
+        "WONT",
+        "HAVENT",
+        "HASNT",
+        "HADNT",
+        "COULDNT",
+        "WOULDNT",
+        "SHOULDNT",
+        "DIDNT",
+        "DOESNT",
+        "ISNT",
+        "ARENT",
+        "WASNT",
+        "WERENT",
+        "MUSTNT",
+        "AINT",
+    }
+)
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
@@ -164,14 +198,17 @@ def _parse_verdict(response_text: str) -> str:
     (without a competing verdict) defers to a human; everything else — empty,
     ambiguous, mixed, or negated — denies.
     """
-    text = (response_text or "").replace("\u2019", "'").upper()
+    text = (response_text or "").translate(_APOSTROPHE_TRANSLATION).upper()
     tokens = _VERDICT_TOKEN_RE.findall(text)
     token_set = set(tokens)
     has_approve = "APPROVE" in token_set
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set
-    has_negation = bool(token_set & _NEGATIONS) or any(
-        token.endswith("N'T") for token in tokens
+    # Base-word check keeps "NO'S" a negation; the N'T suffix covers
+    # contractions whose stem is not listed (e.g. "SHAN'T").
+    has_negation = any(
+        token.split("'", 1)[0] in _NEGATIONS or token.endswith("N'T")
+        for token in tokens
     )
     if has_approve and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"
