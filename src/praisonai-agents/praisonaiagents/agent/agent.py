@@ -355,12 +355,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     def _resolve_default_model(cls):
         """Resolve a provider-aware default model from present credentials.
 
-        Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) > first
-        provider whose credential env var is set > ``DEFAULT_MODEL``.
+        Precedence (matches TypeScript ``resolveDefaultModel``):
+        ``OPENAI_MODEL_NAME`` > ``PRAISONAI_MODEL`` > first provider whose
+        credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
-        explicit = os.getenv('OPENAI_MODEL_NAME')
+        explicit = os.getenv('OPENAI_MODEL_NAME', '').strip() or os.getenv('PRAISONAI_MODEL', '').strip()
         if explicit:
             return explicit
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
@@ -702,7 +703,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
             llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
                 Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
-                Defaults to OPENAI_MODEL_NAME env var or "gpt-4o-mini".
+                Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
+                provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
             model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
