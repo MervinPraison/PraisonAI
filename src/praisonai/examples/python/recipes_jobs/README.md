@@ -35,12 +35,14 @@ praisonai run submit "Analyze news" --recipe news-analyzer
 # Wait for completion
 praisonai run submit "Quick task" --wait
 
+# Stream progress
+praisonai run submit "Long task" --stream
+
 # With webhook
 praisonai run submit "Task" --webhook-url https://example.com/callback
 
 # With idempotency
 praisonai run submit "Task" --idempotency-key order-123
-
 ```
 
 ### Check status
