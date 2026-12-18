@@ -262,7 +262,7 @@ TS-only members: `options`?
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:423`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:429`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:510` (ctor `src/praisonai-ts/src/agent/handoff.ts:764`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 13 TS-only of 21
 
