@@ -3257,7 +3257,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """Snapshot per-task run state so a batch can restore it afterwards.
 
         Captures the fields that ``run_task``/``arun_task`` mutate during a run
-        (``status``, ``result``, ``retry_count``) plus caller-defined
+        (``status``, ``result``, ``retry_count``, validation feedback) plus caller-defined
         ``variables``, keeping the public Task API backward-compatible.
         ``propagated`` records whether those variables were copied from the
         team's ``variables`` so a restore keeps that ownership tracking.
@@ -3270,6 +3270,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 "status": getattr(task, "status", None),
                 "result": getattr(task, "result", None),
                 "retry_count": getattr(task, "retry_count", None),
+                "validation_feedback": getattr(task, "validation_feedback", None),
                 "variables": variables,
                 "propagated": variables is not None and propagated.get(task_id) is variables,
             }
@@ -3287,6 +3288,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         for task in self.tasks.values():
             task.status = "not started"
             task.result = None
+            task.validation_feedback = None
             if hasattr(task, "retry_count"):
                 task.retry_count = 0
             task.variables = {}
@@ -3322,6 +3324,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             for task_id, task in self.tasks.items():
                 task.status = "not started"
                 task.result = None
+                task.validation_feedback = None
                 if hasattr(task, "retry_count"):
                     task.retry_count = 0
                 if task_id in propagated and getattr(task, "variables", None) is propagated[task_id]:
@@ -3346,6 +3349,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 continue
             task.status = state["status"]
             task.result = state["result"]
+            task.validation_feedback = state["validation_feedback"]
             if state["retry_count"] is not None:
                 task.retry_count = state["retry_count"]
             task.variables = state["variables"]
@@ -3696,6 +3700,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             if task is None:
                 continue
             task.status = state.get("status") or getattr(task, "status", "not started")
+            task.validation_feedback = None
             if state.get("result") is not None:
                 # The checkpoint reduced a TaskOutput to text; a remaining task
                 # that consumes this predecessor through workflow dependencies or

@@ -426,3 +426,50 @@ def test_workflow_uses_only_accepted_decisions(monkeypatch, tmp_path, entry, app
         assert len(prompts) == 1
         assert "publish" not in prompts[0]
         assert first.validation_feedback["rejected_output"] == "publish"
+
+
+@pytest.mark.parametrize("async_execution", [False, True])
+@pytest.mark.parametrize("lifecycle", ["repeat", "batch", "restore"])
+def test_rejected_draft_does_not_leak_between_inputs(monkeypatch, tmp_path, async_execution, lifecycle):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    prompts = []
+    rejected = "Rejected draft from only the first input"
+
+    def chat(self, prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return rejected if len(prompts) == 1 else "Accepted draft"
+
+    async def achat(self, prompt, *args, **kwargs):
+        return chat(self, prompt, *args, **kwargs)
+
+    monkeypatch.setattr(Agent, "chat", chat)
+    monkeypatch.setattr(Agent, "achat", achat)
+    agent = Agent(name="reporter", instructions="Read fixture", output="silent")
+    task = Task(
+        name="draft", description="Draft {{name}}", agent=agent,
+        guardrail=lambda output: (False, "first draft rejected") if output.raw == rejected else (True, output),
+        on_error="continue", max_retries=0, async_execution=async_execution,
+    )
+    team = AgentTeam(agents=[agent], tasks=[task], output="silent")
+
+    if lifecycle == "batch":
+        inputs = [{"name": "first input"}, {"name": "second input"}]
+        if async_execution:
+            asyncio.run(team.astart_for_each(inputs))
+        else:
+            team.start_for_each(inputs)
+        assert task.validation_feedback is None
+    else:
+        entry = "astart" if async_execution else "start"
+        snapshot = team._serialisable_task_state()
+        _run(team, entry, content="first input")
+        assert task.validation_feedback["rejected_output"] == rejected
+        if lifecycle == "restore":
+            assert team._restore_serialised_task_state(snapshot) == 1
+        _run(team, entry, content="second input")
+
+    assert len(prompts) == 2
+    assert "second input" in prompts[1]
+    assert rejected not in prompts[1]
+    assert "first draft rejected" not in prompts[1]
