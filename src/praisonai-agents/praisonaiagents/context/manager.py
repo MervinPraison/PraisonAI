@@ -70,19 +70,24 @@ class SessionDeduplicationCache:
             True if duplicate (already exists), False if new
         """
         with self._lock:
-            if content_hash in self._cache:
+            owner = self._cache.get(content_hash)
+            if owner is not None and owner != agent_name:
                 self._stats["duplicates_prevented"] += 1
                 self._stats["tokens_saved"] += tokens
-                return True  # Duplicate
-            
-            # LRU eviction if at capacity
-            if len(self._cache) >= self._max_size:
-                # Remove oldest entry
-                oldest_key = next(iter(self._cache))
-                del self._cache[oldest_key]
-            
+                return True  # Duplicate from another agent
+
+            if owner is None:
+                # LRU eviction if at capacity
+                if len(self._cache) >= self._max_size:
+                    # Remove oldest entry
+                    oldest_key = next(iter(self._cache))
+                    del self._cache[oldest_key]
+            else:
+                # Refresh recency when the same agent re-sees its own history
+                del self._cache[content_hash]
+
             self._cache[content_hash] = agent_name
-            return False  # New content
+            return False  # New content (or already owned by this agent)
     
     def get_stats(self) -> Dict[str, int]:
         """Get deduplication statistics."""
@@ -383,17 +388,25 @@ class ContextManager:
         
         # Step 1: Deduplicate messages before optimization
         deduped_messages = self._deduplicate_messages(messages)
-        dedup_saved = estimate_messages_tokens(messages) - estimate_messages_tokens(deduped_messages)
+        dedup_before = estimate_messages_tokens(messages)
+        dedup_after = estimate_messages_tokens(deduped_messages)
+        dedup_saved = dedup_before - dedup_after
         if dedup_saved > 0:
             self._add_history_event(
                 OptimizationEventType.CAP_OUTPUTS,
-                tokens_before=estimate_messages_tokens(messages),
-                tokens_after=estimate_messages_tokens(deduped_messages),
+                tokens_before=dedup_before,
+                tokens_after=dedup_after,
                 tokens_saved=dedup_saved,
                 details={"reason": "deduplication", "messages_removed": len(messages) - len(deduped_messages)},
             )
             messages = deduped_messages
-            result["tokens_before"] = estimate_messages_tokens(messages)
+            result["messages"] = messages
+            result["optimized"] = True
+            result["tokens_after"] = dedup_after
+            result["tokens_saved"] = dedup_saved
+            self._ledger.track_history(messages)
+            result["utilization"] = self._ledger.get_utilization()
+            result["warnings"] = self._ledger.get_warnings()
         
         # Step 2: Auto-compact if needed
         if self.config.auto_compact and needs_optimization:
@@ -406,7 +419,7 @@ class ContextManager:
                 result["messages"] = optimized_messages
                 result["optimized"] = True
                 result["tokens_after"] = opt_result.optimized_tokens
-                result["tokens_saved"] = opt_result.tokens_saved
+                result["tokens_saved"] = dedup_saved + opt_result.tokens_saved
                 result["optimization_result"] = opt_result
                 
                 # Update ledger
