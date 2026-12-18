@@ -283,6 +283,8 @@ class LLMTransportProtocol(Protocol):
     ``ALL_PROXY``, ``NO_PROXY``, ``SSL_CERT_FILE``, ``SSL_CERT_DIR``) itself also
     defines ``env_reason(url) -> Optional[str]``: why a request must go to the
     SDK instead, or ``None``. Without it, any of those variables means the SDK.
+    An :class:`LLMTransportError` whose ``retryable`` attribute is ``False`` is
+    raised to the caller at once instead of being retried.
     """
 
     def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,
