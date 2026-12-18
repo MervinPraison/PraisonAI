@@ -131,6 +131,7 @@ def run(
     """
     # Lazy import to avoid loading at CLI startup
     from praisonai.suite_runner import ExamplesSource, SuiteExecutor, RunResult
+    from praisonai.suite_runner.summary import summary_lines
     
     # Resolve paths
     examples_path = path or _get_default_examples_path()
@@ -234,19 +235,13 @@ def run(
     
     # Print summary
     totals = report.totals
-    total_count = sum(totals.values())
     
     if not quiet:
         typer.echo("\n" + "=" * 60)
         typer.echo("SUMMARY")
         typer.echo("=" * 60)
-        typer.echo(f"  ✅ Passed:  {totals['passed']}")
-        typer.echo(f"  ❌ Failed:  {totals['failed']}")
-        typer.echo(f"  ⏭️ Skipped: {totals['skipped']}")
-        typer.echo(f"  ⏱️ Timeout: {totals['timeout']}")
-        typer.echo(f"  ⚠️ XFail:   {totals['xfail']}")
-        typer.echo("  ─────────────────")
-        typer.echo(f"  Total:     {total_count}")
+        for line in summary_lines(totals):
+            typer.echo(line)
         typer.echo("=" * 60)
         
         if output_dir.exists():
