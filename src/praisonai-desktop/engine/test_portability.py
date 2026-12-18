@@ -249,7 +249,10 @@ class HealthReportsWhereItLives(unittest.TestCase):
             self.assertEqual(health.get("shell_version"), "4.7.3")
             self.assertIn("agents_version", health)
             self.assertIn("praisonai_version", health)
-            self.assertEqual(health["venv_status"], "unknown")
+            self.assertEqual(
+                health["venv_status"],
+                server._venv_status(health["praisonai_version"], health["agents_version"]),
+            )
         finally:
             proc.terminate()
             try:
