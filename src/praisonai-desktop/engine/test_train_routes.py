@@ -483,10 +483,15 @@ class GgufExportRoutes(unittest.TestCase):
         "    os.makedirs('lora_model')\n"
         "    sys.exit(0)\n"
         "model = sys.argv[sys.argv.index('--model-dir') + 1]\n"
-        "if sys.argv[sys.argv.index('--quant') + 1] == 'q8_0':\n"
+        "quant = sys.argv[sys.argv.index('--quant') + 1]\n"
+        "if quant == 'q8_0':\n"
         "    print('llama.cpp could not be built')\n"
         "    sys.exit(1)\n"
-        "os.makedirs(os.path.join(model, 'gguf'))\n"
+        "if quant == 'q5_k_m':\n"
+        "    os.makedirs(os.path.join(model, 'gguf_gguf'), exist_ok=True)\n"
+        "    open(os.path.join(model, 'gguf_gguf', 'model.Q5_K_M.gguf'), 'wb').write(b'GGUF')\n"
+        "    sys.exit(0)\n"
+        "os.makedirs(os.path.join(model, 'gguf'), exist_ok=True)\n"
         "open(os.path.join(model, 'gguf', 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n")
 
     @classmethod
@@ -517,6 +522,26 @@ class GgufExportRoutes(unittest.TestCase):
         export = self._exported(self._finished_run(), "q4_k_m")
         self.assertEqual(export["state"], "done", export)
         self.assertTrue(export["artifacts"][0].endswith("model.Q4_K_M.gguf"), export)
+        self.assertTrue(export["output_dir"].endswith(os.sep + "gguf"), export)
+
+    def test_unsloth_gguf_gguf_route_exports_and_reports_actual_output_dir(self):
+        export = self._exported(self._finished_run(), "q5_k_m")
+        self.assertEqual(export["state"], "done", export)
+        self.assertTrue(export["artifacts"][0].endswith("model.Q5_K_M.gguf"), export)
+        self.assertTrue(export["output_dir"].endswith(os.sep + "gguf_gguf"), export)
+
+    def test_symlinked_gguf_gguf_route_is_refused(self):
+        run_id = self._finished_run()
+        outside = tempfile.mkdtemp(prefix="praison-route-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        link_path = os.path.join(self.engine.home, "runs", run_id, "lora_model", "gguf_gguf")
+        try:
+            os.symlink(outside, link_path)
+        except OSError:
+            self.skipTest("symlinks unavailable in this environment")
+        status, body = self.engine.request(f"/train/export/{run_id}", {"quant": "q5_k_m"})
+        self.assertEqual(status, 400, body)
+        self.assertIn("inside the trained model folder", body.get("error", ""))
 
     def test_a_failed_export_reports_the_exporter_message(self):
         export = self._exported(self._finished_run(), "q8_0")
@@ -676,6 +701,36 @@ class DeleteChats(unittest.TestCase):
         status, body = self.engine.request("/chats/..", method="DELETE")
         self.assertEqual(status, 400, body)
         self.assertFalse(body.get("ok", True))
+
+
+class ShutdownStopsExport(unittest.TestCase):
+    """_stop_everything must still call stop_export() even if stop() raises."""
+
+    def test_stop_export_runs_even_when_stop_raises(self):
+        if str(ENGINE_DIR) not in sys.path:
+            sys.path.insert(0, str(ENGINE_DIR))
+        import server
+
+        calls = []
+
+        class FlakyTrainer:
+            def stop(self):
+                calls.append("stop")
+                raise RuntimeError("stop failed")
+
+            def stop_export(self):
+                calls.append("stop_export")
+
+        previous = server._TRAINER
+        server._TRAINER = FlakyTrainer()
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                server._stop_everything()
+        finally:
+            server._TRAINER = previous
+
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(calls, ["stop", "stop_export"])
 
 
 if __name__ == "__main__":

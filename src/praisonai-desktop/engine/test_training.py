@@ -1284,6 +1284,7 @@ class GgufExport(unittest.TestCase):
         names = sorted(os.path.basename(p) for p in export["artifacts"])
         self.assertEqual(names, ["Modelfile", "model.Q4_K_M.gguf"])
         run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        self.assertEqual(export["output_dir"], os.path.join(run_dir, "lora_model", "gguf"))
         for path in export["artifacts"]:
             self.assertTrue(os.path.realpath(path).startswith(run_dir + os.sep), path)
 
@@ -1340,6 +1341,100 @@ class GgufExport(unittest.TestCase):
         self.assertTrue(_wait(lambda: run.state in training.TERMINAL))
         with self.assertRaisesRegex(ValueError, "only a finished run"):
             self.trainer.export_gguf(run.id)
+
+    def test_unsloth_gguf_gguf_artifacts_are_discovered(self):
+        unsloth_script = os.path.join(self.scripts, "unsloth_exporter.py")
+        with open(unsloth_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model-dir') + 1]\n"
+                "out = os.path.join(model, 'gguf_gguf')\n"
+                "os.makedirs(out, exist_ok=True)\n"
+                "open(os.path.join(out, 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n"
+                "open(os.path.join(out, 'Modelfile'), 'w').write('FROM ./model.Q4_K_M.gguf\\n')\n"
+            )
+        run = self._finished_run()
+        with mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{unsloth_script}" llm'
+        }):
+            export = self._export(run, "q4_k_m")
+        self.assertEqual(export["state"], training.DONE, export)
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        expected_dir = os.path.join(run_dir, "lora_model", "gguf_gguf")
+        self.assertEqual(export["output_dir"], expected_dir)
+        self.assertEqual(
+            sorted(os.path.basename(p) for p in export["artifacts"]),
+            ["Modelfile", "model.Q4_K_M.gguf"],
+        )
+        for path in export["artifacts"]:
+            self.assertEqual(os.path.dirname(path), expected_dir)
+
+    def test_symlinked_gguf_gguf_is_rejected_fail_closed(self):
+        outside = tempfile.mkdtemp(prefix="praison-outside-gguf-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        with open(os.path.join(outside, "escaped.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+
+        # 1) Pre-existing symlink at <model_dir>/gguf_gguf is rejected before spawn.
+        run = self._finished_run()
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        link_path = os.path.join(run_dir, "lora_model", "gguf_gguf")
+        try:
+            os.symlink(outside, link_path)
+        except OSError:
+            self.skipTest("symlinks unavailable in this environment")
+        with self.assertRaisesRegex(ValueError, "inside the trained model folder"):
+            self.trainer.export_gguf(run.id, "q4_k_m")
+        self.assertIsNone(run.export)
+
+        # 2) Symlink created during export at <model_dir>/gguf_gguf is ignored fail-closed.
+        run2 = self._finished_run()
+        symlink_script = os.path.join(self.scripts, "symlink_exporter.py")
+        with open(symlink_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model-dir') + 1]\n"
+                f"os.symlink({outside!r}, os.path.join(model, 'gguf_gguf'))\n"
+            )
+        with mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{symlink_script}" llm'
+        }):
+            export = self._export(run2, "q4_k_m")
+        self.assertEqual(export["state"], training.FAILED, export)
+        self.assertEqual(export["artifacts"], [])
+        self.assertIsNone(export["output_dir"])
+        self.assertIn("no .gguf", export["error"])
+
+    def test_unexpected_exception_in_wait_for_export_marks_failed_and_releases_lock(self):
+        run = self._finished_run()
+        real_artifacts = training._export_artifacts
+        calls = {"n": 0}
+
+        def flaky_artifacts(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_artifacts(*args, **kwargs)
+            raise RuntimeError("artifact scan exploded")
+
+        with mock.patch("training._export_artifacts", side_effect=flaky_artifacts):
+            export = self._export(run, "q4_k_m")
+
+        self.assertEqual(export["state"], training.FAILED, export)
+        self.assertIn("artifact scan exploded", export["error"])
+        self.assertIsNone(self.trainer._export_proc,
+                          "failed export monitoring leaked _export_proc and wedged the GPU lock")
+
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        leftover_scratch = [name for name in os.listdir(run_dir) if name.startswith("gguf-export-")]
+        self.assertEqual(leftover_scratch, [], f"scratch directory leaked: {leftover_scratch}")
+
+        # A subsequent training run and a subsequent export must both succeed (no 409 wedge).
+        next_run = self._finished_run()
+        self.assertEqual(next_run.state, training.DONE)
+        second_export = self._export(next_run, "q4_k_m")
+        self.assertEqual(second_export["state"], training.DONE, second_export)
 
 
 if __name__ == "__main__":

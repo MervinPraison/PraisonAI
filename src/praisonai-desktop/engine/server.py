@@ -3955,6 +3955,24 @@ def _start_parent_watchdog() -> None:
         ).start()
 
 
+def _stop_everything(*_):
+    # The trainer runs in its own session (start_new_session=True), so a
+    # signal aimed at the engine's process group never reaches it. If the
+    # engine simply exits, the fine-tune is reparented to init and keeps
+    # the GPU with nothing left that can find or stop it. Trainer.stop()
+    # terminates the trainer's own group first, so quit takes it down too.
+    if _TRAINER is not None:
+        try:
+            _TRAINER.stop()
+        except Exception:  # noqa: BLE001 - never block the quit
+            pass
+        try:
+            _TRAINER.stop_export()
+        except Exception:  # noqa: BLE001 - never block the quit
+            pass
+    sys.exit(0)
+
+
 def main():
     # Port 0: the kernel assigns a free one, so a collision is impossible.
     # Set before construction: the socket is bound inside __init__, so a later
@@ -3968,20 +3986,6 @@ def main():
     atexit.register(clear_engine_token)
     print(f"{PORT_MARKER}{port}", flush=True)
     print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
-
-    def _stop_everything(*_):
-        # The trainer runs in its own session (start_new_session=True), so a
-        # signal aimed at the engine's process group never reaches it. If the
-        # engine simply exits, the fine-tune is reparented to init and keeps
-        # the GPU with nothing left that can find or stop it. Trainer.stop()
-        # terminates the trainer's own group first, so quit takes it down too.
-        if _TRAINER is not None:
-            try:
-                _TRAINER.stop()
-                _TRAINER.stop_export()
-            except Exception:  # noqa: BLE001 - never block the quit
-                pass
-        sys.exit(0)
 
     register_exit_signals(_stop_everything)
     _start_parent_watchdog()

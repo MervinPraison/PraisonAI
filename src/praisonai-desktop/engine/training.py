@@ -631,9 +631,10 @@ class Trainer:
             os.path.join(run_dir, str(config.get("final_model_dir") or "lora_model")))
         if os.path.commonpath([run_dir, model_dir]) != run_dir or not os.path.isdir(model_dir):
             raise ValueError("no trained model in this run's folder")
-        output_dir = os.path.join(model_dir, "gguf")
-        if os.path.islink(output_dir) or os.path.realpath(output_dir) != output_dir:
-            raise ValueError("the GGUF output directory must be inside the trained model folder")
+        output_dirs = tuple(os.path.join(model_dir, name) for name in EXPORT_OUTPUT_SUBDIRS)
+        for candidate in output_dirs:
+            if not _is_confined_export_dir(model_dir, candidate):
+                raise ValueError("the GGUF output directory must be inside the trained model folder")
         override = os.environ.get("PRAISONAI_TRAIN_CMD", "").strip()
         base = (split_command(override) if override
                 else [self.python, "-m", "praisonai_train", "llm"])
@@ -653,7 +654,7 @@ class Trainer:
             if self._export_proc is not None or (self.current and self.current.state not in TERMINAL):
                 raise RuntimeError("another training or export job is using the GPU; "
                                    "wait for it to finish")
-            before = _export_artifacts(output_dir)
+            before = _export_artifacts(output_dirs, model_dir=model_dir)
             # Same lock as shutdown, so stop_export waits for Popen to publish
             # the process handle before deciding whether it must stop a child.
             scratch = None
@@ -671,26 +672,50 @@ class Trainer:
                 raise RuntimeError(f"could not start the exporter: {exc}") from exc
             self._export_proc = proc
             run.export = {"state": RUNNING, "quant": quant, "started": time.time(),
-                          "ended": None, "error": None, "artifacts": []}
+                          "ended": None, "error": None, "artifacts": [], "output_dir": None}
             threading.Thread(target=self._wait_for_export,
-                             args=(run, proc, log_path, output_dir, before, scratch),
+                             args=(run, proc, log_path, model_dir, output_dirs, before, scratch),
                              daemon=True).start()
             return dict(run.export)
 
-    def _wait_for_export(self, run, proc, log_path, output_dir, before, scratch):
-        code = proc.wait()
-        scratch.cleanup()
-        artifacts = sorted(path for path, stamp in _export_artifacts(output_dir).items()
-                           if before.get(path) != stamp)
+    def _wait_for_export(self, run, proc, log_path, model_dir, output_dirs, before, scratch):
+        artifacts = []
+        actual_output_dir = None
         error = None
-        if code != 0:
-            error = _last_meaningful_line(log_path) or f"exit {code}"
-        elif not any(path.lower().endswith(".gguf") for path in artifacts):
-            error = "the exporter finished but wrote no .gguf file"
-        with self._lock:
-            run.export = {**run.export, "state": FAILED if error else DONE, "error": error,
-                          "ended": time.time(), "artifacts": artifacts, "log": log_path}
-            self._export_proc = None
+        try:
+            code = proc.wait()
+            artifacts = sorted(
+                path for path, stamp in _export_artifacts(output_dirs, model_dir=model_dir).items()
+                if before.get(path) != stamp
+            )
+            gguf_artifacts = [path for path in artifacts if path.lower().endswith(".gguf")]
+            if code != 0:
+                error = _last_meaningful_line(log_path) or f"exit {code}"
+            elif not gguf_artifacts:
+                error = "the exporter finished but wrote no .gguf file"
+            else:
+                actual_output_dir = _matching_output_dir(output_dirs, gguf_artifacts[0])
+        except Exception as exc:  # noqa: BLE001 - never leave export running or GPU lock wedged
+            detail = str(exc).strip()
+            error = (f"export failed unexpectedly: {detail}" if detail
+                     else f"export failed unexpectedly ({type(exc).__name__})")
+        finally:
+            if scratch is not None:
+                try:
+                    scratch.cleanup()
+                except Exception:  # noqa: BLE001 - best-effort temp cleanup
+                    pass
+            with self._lock:
+                run.export = {
+                    **(run.export or {}),
+                    "state": FAILED if error else DONE,
+                    "error": error,
+                    "ended": time.time(),
+                    "artifacts": artifacts,
+                    "output_dir": actual_output_dir,
+                    "log": log_path,
+                }
+                self._export_proc = None
 
     def stop_export(self):
         """End a live export with the engine, as stop() does for training."""
@@ -701,6 +726,7 @@ class Trainer:
 
 
 EXPORT_QUANTS = ("q4_k_m", "q5_k_m", "q8_0", "f16")
+EXPORT_OUTPUT_SUBDIRS = ("gguf", "gguf_gguf")
 
 
 def _read_config(path):
@@ -740,22 +766,77 @@ def _export_load_settings(config):
     return result
 
 
-def _export_artifacts(output_dir):
+def _is_confined_export_dir(model_dir, candidate):
+    """True when `candidate` is not a symlink and resolves strictly inside `model_dir`."""
+    if os.path.islink(candidate):
+        return False
+    real_model = os.path.realpath(model_dir)
+    real_candidate = os.path.realpath(candidate)
+    if real_candidate != candidate or real_candidate == real_model:
+        return False
+    try:
+        return os.path.commonpath([real_model, real_candidate]) == real_model
+    except ValueError:
+        return False
+
+
+def _matching_output_dir(output_dirs, artifact_path):
+    """Return the candidate export root containing `artifact_path`."""
+    real_artifact = os.path.realpath(artifact_path)
+    for candidate in output_dirs:
+        real_candidate = os.path.realpath(candidate)
+        try:
+            if os.path.commonpath([real_candidate, real_artifact]) == real_candidate:
+                return candidate
+        except ValueError:
+            continue
+    return os.path.dirname(artifact_path)
+
+
+def _export_artifacts(output_dirs, model_dir=None):
     """Metadata for local artifacts so pre-existing files do not count as new output."""
+    if isinstance(output_dirs, (str, os.PathLike)):
+        roots = (os.fspath(output_dirs),)
+    else:
+        roots = tuple(os.fspath(d) for d in output_dirs)
+    real_model = os.path.realpath(model_dir) if model_dir is not None else None
     found = {}
-    if os.path.realpath(output_dir) != output_dir:
-        return found
-    for root, _dirs, files in os.walk(output_dir):
-        for name in files:
-            if name.lower().endswith(".gguf") or name == "Modelfile":
-                path = os.path.join(root, name)
-                if os.path.islink(path):
+    for output_dir in roots:
+        if os.path.islink(output_dir):
+            continue
+        real_output = os.path.realpath(output_dir)
+        if real_output != output_dir:
+            continue
+        if real_model is not None:
+            if real_output == real_model:
+                continue
+            try:
+                if os.path.commonpath([real_model, real_output]) != real_model:
                     continue
-                try:
-                    stat = os.stat(path)
-                except OSError:
-                    continue
-                found[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+            except ValueError:
+                continue
+        if not os.path.isdir(output_dir):
+            continue
+        for root, dirs, files in os.walk(output_dir, followlinks=False):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for name in files:
+                if name.lower().endswith(".gguf") or name == "Modelfile":
+                    path = os.path.join(root, name)
+                    if os.path.islink(path):
+                        continue
+                    real_path = os.path.realpath(path)
+                    try:
+                        if os.path.commonpath([real_output, real_path]) != real_output:
+                            continue
+                        if real_model is not None and os.path.commonpath([real_model, real_path]) != real_model:
+                            continue
+                    except ValueError:
+                        continue
+                    try:
+                        stat = os.stat(path)
+                    except OSError:
+                        continue
+                    found[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
     return found
 
 
