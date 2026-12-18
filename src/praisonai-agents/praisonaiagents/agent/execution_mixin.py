@@ -1956,6 +1956,12 @@ Write the complete compiled report:"""
 
         def _submit(awaitable):
             async def invoke():
+                # The caller may cancel after scheduling but before this
+                # coroutine's first turn on the event loop.
+                if cancelled:
+                    if inspect.iscoroutine(awaitable):
+                        awaitable.close()
+                    raise asyncio.CancelledError()
                 token = _hook_awaitable_resolver.set(None)
                 try:
                     return await awaitable

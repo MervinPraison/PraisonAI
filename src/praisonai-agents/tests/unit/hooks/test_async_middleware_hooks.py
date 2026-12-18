@@ -200,3 +200,42 @@ def test_async_wrap_fails_before_dispatch_on_a_synchronous_chain():
     with pytest.raises(TypeError, match="synchronous continuation"):
         _run_tool(MiddlewareManager([async_wrap]), calls)
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_middleware_discards_work_queued_for_the_loop(monkeypatch):
+    from concurrent.futures import Future
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    queued = asyncio.Event()
+    scheduled = []
+    calls = []
+
+    def queue_without_starting(coroutine, loop):
+        scheduled.append(coroutine)
+        loop.call_soon_threadsafe(queued.set)
+        return Future()
+
+    async def record(amount: int) -> int:
+        """Record an amount."""
+        calls.append(amount)
+        return amount
+
+    @before_tool
+    def keep_request(request):
+        return request
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", queue_without_starting)
+    agent = Agent(
+        name="a", instructions="x", tools=[record], hooks=[keep_request], output="silent",
+    )
+    turn = asyncio.create_task(agent.execute_tool_async("record", {"amount": 5}))
+    await asyncio.wait_for(queued.wait(), timeout=3)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    assert len(scheduled) == 1
+    with pytest.raises(asyncio.CancelledError):
+        await scheduled[0]
+    assert calls == []
