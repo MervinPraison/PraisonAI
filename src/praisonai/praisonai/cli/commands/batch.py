@@ -801,7 +801,10 @@ def batch_report(
     typer.echo("=" * 60)
     
     # Summary
-    totals = report_data["metadata"]["totals"]
+    metadata = report_data.get("metadata") or {}
+    totals = metadata.get("totals")
+    if totals is None:
+        totals = report_data.get("totals") or {}
     for line in summary_lines(totals):
         typer.echo(line)
     typer.echo("=" * 60)

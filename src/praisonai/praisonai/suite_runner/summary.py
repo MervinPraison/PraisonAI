@@ -24,15 +24,18 @@ def summary_lines(totals: Dict[str, int], ci: bool = False) -> List[str]:
     """Return the per-status rows and the Total line for ``RunReport.totals``.
 
     Args:
-        totals: ``RunReport.totals``; its ``total`` entry is the item count.
+        totals: Status counts from a current or older run report. Missing
+            status counts are zero and a missing total is derived from them.
         ci: Plain-text rows without icons, for CI logs.
     """
+    status_counts = {key: totals.get(key, 0) for key, _, _ in _ROWS}
+    total = totals.get("total", sum(status_counts.values()))
     if ci:
-        lines = [f"  {f'{label.upper()}:':<9}{totals[key]}" for key, _, label in _ROWS]
+        lines = [f"  {f'{label.upper()}:':<9}{status_counts[key]}" for key, _, label in _ROWS]
         lines.append("  -----------------")
-        lines.append(f"  {'TOTAL:':<9}{totals['total']}")
+        lines.append(f"  {'TOTAL:':<9}{total}")
     else:
-        lines = [f"  {icon} {f'{label}:':<9}{totals[key]}" for key, icon, label in _ROWS]
+        lines = [f"  {icon} {f'{label}:':<9}{status_counts[key]}" for key, icon, label in _ROWS]
         lines.append("  ─────────────────")
-        lines.append(f"  {'Total:':<11}{totals['total']}")
+        lines.append(f"  {'Total:':<11}{total}")
     return lines

@@ -115,3 +115,19 @@ class TestBatchSummary:
 
         assert "slow.py" in result.output
         assert "Exceeded 60s timeout" in result.output
+
+
+def test_report_command_supports_legacy_and_partial_totals(tmp_path):
+    from praisonai.cli.commands.batch import app
+
+    for raw in (
+        {"totals": {"passed": 2, "total": 3}},
+        {"metadata": {"totals": {"passed": 2, "timeout": 1}}},
+    ):
+        (tmp_path / "report.json").write_text(json.dumps(raw), encoding="utf-8")
+        result = CliRunner().invoke(app, ["report", "--dir", str(tmp_path)])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.split("Passed:", 1)[1].split()[0] == "2"
+        assert result.output.split("XFail:", 1)[1].split()[0] == "0"
+        assert "Total:     3" in result.output
