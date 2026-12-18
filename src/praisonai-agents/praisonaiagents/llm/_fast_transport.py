@@ -122,6 +122,13 @@ def _new_ssl_context(cafile, capath):
     return ctx
 
 
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns if path else None
+    except OSError:
+        return None
+
+
 def _parse_proxy_env():
     """httpx's ``get_environment_proxies``, limited to forms both httpx and httpx2 read the same way."""
     import base64
@@ -193,9 +200,10 @@ class FastTransport:
 
     def _ssl_context(self):
         key = (os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+        key += tuple(_mtime(p) for p in key)  # a CA file replaced in place gets a fresh context
         ctx = self._ssl.get(key)
         if ctx is None:
-            ctx = self._ssl[key] = _new_ssl_context(*key)
+            ctx = self._ssl[key] = _new_ssl_context(*key[:2])
         return ctx
 
     def env_reason(self, url):
@@ -247,7 +255,9 @@ class FastTransport:
         """
         route = self._route(parts)
         if isinstance(route, str):
-            raise LLMTransportError("connect", f"redirect target needs proxy routing this path can't decide ({route})")
+            err = LLMTransportError("connect", f"redirect target needs proxy routing this path can't decide ({route})")
+            err.retryable = False  # the same redirect would be refused again
+            raise err
         return route
 
     # -- sync -----------------------------------------------------------------

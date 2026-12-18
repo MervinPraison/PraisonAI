@@ -443,7 +443,7 @@ def test_redirect_to_an_undecidable_proxy_route_is_an_error_not_a_direct_send(se
                  lambda: run(t.asend("POST", origin.url, H, b"{}", (5, 5)))):
         with pytest.raises(LLMTransportError) as info:
             call()
-        assert info.value.kind == "connect"
+        assert info.value.kind == "connect" and info.value.retryable is False  # never retried
     assert target.requests == []
 
 
@@ -468,3 +468,16 @@ def test_idle_connections_expire_across_destinations_and_close(server, monkeypat
     assert [k[2] for k in t._idle] == [b.port]
     t.close()
     assert t._idle == {}
+
+
+def test_ca_file_replaced_in_place_gets_a_fresh_context(tmp_path, monkeypatch):
+    import os
+    ca = tmp_path / "ca.pem"
+    ca.write_text("")
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    t = FastTransport()
+    monkeypatch.setattr(_fast_transport, "_new_ssl_context", lambda f, d: object())
+    first = t._ssl_context()
+    assert t._ssl_context() is first
+    os.utime(ca, ns=(1, 1))
+    assert t._ssl_context() is not first

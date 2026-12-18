@@ -395,7 +395,7 @@ class _FastClientBase:
             request = hx.Request("POST", url)
             if not isinstance(outcome, LLMTransportError):  # a transport bug: report it, never re-send
                 raise openai.APIConnectionError(request=request) from outcome
-            if remaining > 0:
+            if remaining > 0 and getattr(outcome, "retryable", True):
                 return _Retry(tools.delay(remaining, max_retries, None))
             cause = getattr(hx, _HTTPX_ERRORS.get(outcome.kind, "ConnectError"))(str(outcome))
             cause.__cause__ = outcome.__cause__ or outcome
