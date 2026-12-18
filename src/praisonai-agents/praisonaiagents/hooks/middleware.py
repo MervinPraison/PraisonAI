@@ -164,7 +164,14 @@ class MiddlewareChain:
             next_handler = build_chain(index + 1)
             
             def handler(req: Any) -> Any:
-                return middleware(req, next_handler)
+                if inspect.iscoroutinefunction(middleware):
+                    raise TypeError("Wrap middleware must use a synchronous continuation")
+                response = middleware(req, next_handler)
+                if inspect.isawaitable(response):
+                    if inspect.iscoroutine(response):
+                        response.close()
+                    raise TypeError("Wrap middleware must use a synchronous continuation")
+                return response
 
             return handler
         

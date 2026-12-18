@@ -1922,7 +1922,14 @@ Write the complete compiled report:"""
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
         from ..hooks.middleware import _hook_awaitable_resolver
 
+        import concurrent.futures
+        import inspect
+        import threading
+
         loop = asyncio.get_running_loop()
+        pending = set()
+        pending_lock = threading.Lock()
+        cancelled = False
         request = ToolRequest(
             tool_name=function_name,
             arguments=arguments,
@@ -1947,27 +1954,41 @@ Write the complete compiled report:"""
 
         _handled = []  # what the innermost handler returned, to spot a middleware rewrite
 
-        def _final_handler(req):
-            import concurrent.futures
-            token = _hook_awaitable_resolver.set(None)
+        def _submit(awaitable):
+            async def invoke():
+                token = _hook_awaitable_resolver.set(None)
+                try:
+                    return await awaitable
+                finally:
+                    _hook_awaitable_resolver.reset(token)
+
+            with pending_lock:
+                if cancelled:
+                    if inspect.iscoroutine(awaitable):
+                        awaitable.close()
+                    raise asyncio.CancelledError()
+                future = asyncio.run_coroutine_threadsafe(invoke(), loop)
+                pending.add(future)
             try:
-                future = asyncio.run_coroutine_threadsafe(
-                    self._execute_tool_async_with_retry(
-                        req.tool_name, req.arguments, tool_call_id, tools_override
-                    ),
-                    loop,
-                )
+                return future.result(timeout=worker_timeout)
+            except BaseException:
+                future.cancel()
+                raise
             finally:
-                _hook_awaitable_resolver.reset(token)
+                with pending_lock:
+                    pending.discard(future)
+
+        def _final_handler(req):
             try:
-                result = future.result(timeout=worker_timeout)
+                result = _submit(self._execute_tool_async_with_retry(
+                    req.tool_name, req.arguments, tool_call_id, tools_override
+                ))
             except concurrent.futures.TimeoutError:
                 # The scheduled coroutine did not finish within the bound. Request
                 # cancellation on the running loop so it stops rather than leaking,
                 # and surface the same structured timeout error the direct async
                 # path returns (retryable=False: an uncancellable side effect must
                 # not be re-run).
-                future.cancel()
                 logger.warning(
                     "Middleware async tool '%s' timed out after %ss (agent=%s, run_id=%s, tool_call_id=%s)",
                     req.tool_name,
@@ -1984,23 +2005,8 @@ Write the complete compiled report:"""
             _handled.append(result)
             return ToolResponse(tool_name=req.tool_name, result=result)
 
-        def _resolve_hook(value):
-            async def await_value():
-                token = _hook_awaitable_resolver.set(None)
-                try:
-                    return await value
-                finally:
-                    _hook_awaitable_resolver.reset(token)
-
-            future = asyncio.run_coroutine_threadsafe(await_value(), loop)
-            try:
-                return future.result(timeout=worker_timeout)
-            except BaseException:
-                future.cancel()
-                raise
-
         def _run_chain():
-            token = _hook_awaitable_resolver.set(_resolve_hook)
+            token = _hook_awaitable_resolver.set(_submit)
             try:
                 return manager.execute_tool_call(request, _final_handler)
             finally:
@@ -2010,7 +2016,15 @@ Write the complete compiled report:"""
         # run the chain in a copy of the caller's context so hooked async tools
         # still see session identity, cancel state and the handoff chain.
         import contextvars
-        response = await loop.run_in_executor(None, contextvars.copy_context().run, _run_chain)
+        try:
+            response = await loop.run_in_executor(None, contextvars.copy_context().run, _run_chain)
+        except asyncio.CancelledError:
+            with pending_lock:
+                cancelled = True
+                unfinished = tuple(pending)
+            for future in unfinished:
+                future.cancel()
+            raise
         final = response.result if isinstance(response, ToolResponse) else response
         # On the sync path middleware wraps the swap, so it sees (and may redact)
         # the compact view. Here it sees the full result: if it replaced that

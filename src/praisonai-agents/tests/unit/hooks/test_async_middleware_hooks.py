@@ -151,3 +151,52 @@ async def test_async_tool_hooks_keep_the_callers_loop(monkeypatch):
     result = await asyncio.wait_for(agent.execute_tool_async("double", {"amount": 5}), 3)
     assert result == 8
     assert events == ["before", "sync start", "tool", "after", "sync end"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_async_before_hook_prevents_tool_dispatch(monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    entered = asyncio.Event()
+    hook_cancelled = asyncio.Event()
+    blocked = asyncio.Event()
+    calls = []
+
+    @before_tool
+    async def wait_for_release(request):
+        entered.set()
+        try:
+            await blocked.wait()
+        finally:
+            hook_cancelled.set()
+        return request
+
+    async def record(amount: int) -> int:
+        """Record an amount."""
+        calls.append(amount)
+        return amount
+
+    agent = Agent(
+        name="a", instructions="x", tools=[record],
+        hooks=[wait_for_release], output="silent",
+    )
+    turn = asyncio.create_task(agent.execute_tool_async("record", {"amount": 5}))
+    await asyncio.wait_for(entered.wait(), timeout=3)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    await asyncio.wait_for(hook_cancelled.wait(), timeout=3)
+    blocked.set()
+    assert calls == []
+
+
+def test_async_wrap_fails_before_dispatch_on_a_synchronous_chain():
+    @wrap_tool_call
+    async def async_wrap(req, call_next):
+        return await call_next(req)
+
+    calls = []
+    with pytest.raises(TypeError, match="synchronous continuation"):
+        _run_tool(MiddlewareManager([async_wrap]), calls)
+    assert calls == []
