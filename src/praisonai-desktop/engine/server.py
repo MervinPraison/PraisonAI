@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import secrets
 import signal
 import stat
@@ -1818,10 +1819,10 @@ def unsupported_model_reason(model: str) -> "str | None":
     return None
 
 
-def _installed_version() -> str:
+def _installed_version(package: str = "praisonaiagents") -> str:
     try:
         from importlib.metadata import version
-        return version("praisonaiagents")
+        return version(package)
     except Exception:
         return "unknown"
 
@@ -1832,6 +1833,21 @@ def _vtuple(v: str):
         digits = "".join(c for c in part if c.isdigit())
         out.append(int(digits) if digits else 0)
     return tuple(out)
+
+
+def _venv_status(praisonai_version: str, agents_version: str) -> str:
+    """Compare installed stable wheel versions with the shell's install floors."""
+    from client import load_required_floors
+
+    floors = load_required_floors()
+    unknown = False
+    for package, installed in (("praisonai", praisonai_version), ("praisonaiagents", agents_version)):
+        minimum = floors.get(package, "")
+        if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) for value in (installed, minimum)):
+            unknown = True
+        elif _vtuple(installed) < _vtuple(minimum):
+            return "skew"
+    return "unknown" if unknown else "aligned"
 
 
 def check_for_update(timeout: float = 4.0) -> dict:
@@ -3031,10 +3047,14 @@ class Handler(BaseHTTPRequestHandler):
         # PRAISONAI_DESKTOP_HOME or XDG_DATA_HOME -- so the page must ask
         # rather than reproduce the default and hand the user a path the app
         # is not actually using.
+        praisonai_version = _installed_version("praisonai")
+        agents_version = _installed_version()
         body = json.dumps({"ok": True, "version": PROTOCOL_VERSION,
                            "shell_version": os.environ.get(
                                "PRAISONAI_DESKTOP_VERSION", "unknown"),
-                           "agents_version": _installed_version(),
+                           "praisonai_version": praisonai_version,
+                           "agents_version": agents_version,
+                           "venv_status": _venv_status(praisonai_version, agents_version),
                            # Whether the LiteLLM provider path is importable, so
                            # the picker can mark slashed provider ids this build
                            # cannot run rather than offering them silently.

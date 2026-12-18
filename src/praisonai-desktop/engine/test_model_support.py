@@ -24,6 +24,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 _HOME = tempfile.mkdtemp(prefix="praison-model-support-")
 os.environ["PRAISONAI_DESKTOP_HOME"] = _HOME
@@ -83,9 +84,8 @@ class ModelSupportOverTheWire(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read().decode()
 
-    def test_a_slashed_id_is_rejected_when_litellm_is_absent(self):
-        if server.litellm_available():
-            self.skipTest("litellm is installed in this venv; the guard is inert")
+    @patch.object(server, "litellm_available", return_value=False)
+    def test_a_slashed_id_is_rejected_when_litellm_is_absent(self, _capability):
         status, body = self.call("POST", "/settings", {"model": "ollama/llama3.2"})
         self.assertGreaterEqual(status, 400)
         self.assertLess(status, 500)
@@ -93,9 +93,8 @@ class ModelSupportOverTheWire(unittest.TestCase):
         self.assertFalse(payload.get("ok"))
         self.assertIn("ollama/llama3.2", payload.get("error", ""))
 
-    def test_a_rejected_write_does_not_change_the_model(self):
-        if server.litellm_available():
-            self.skipTest("litellm is installed in this venv; the guard is inert")
+    @patch.object(server, "litellm_available", return_value=False)
+    def test_a_rejected_write_does_not_change_the_model(self, _capability):
         self.call("POST", "/settings", {"model": "gpt-6-luna"})
         self.call("POST", "/settings", {"model": "ollama/llama3.2"})
         self.assertEqual(server.load_settings().get("model"), "gpt-6-luna",
