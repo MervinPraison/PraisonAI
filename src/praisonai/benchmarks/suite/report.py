@@ -436,7 +436,8 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
         False means the openai SDK was imported. A target configured with the flag whose run
         has no answer (the flag never reached the worker, or the probe failed) counts too.
         """
-        asked = bool((x.get("target_env") or {}).get("PRAISONAI_NATIVE"))
+        flag = str((x.get("target_env") or {}).get("PRAISONAI_NATIVE", "")).strip().lower()
+        asked = flag in ("1", "true", "yes", "on")  # the values the SDK accepts
         return sum(1 for runs in w.values() for r in runs if r.get("status") == "ok" and (
             r.get("native_active") is False or (asked and r.get("native_active") is not True)))
     nb, nc = off(b, wb), off(c, wc)

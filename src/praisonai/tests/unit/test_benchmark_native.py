@@ -122,3 +122,11 @@ def test_a_target_that_asked_for_the_flag_must_confirm_it():
          "workloads": {"single": [dict(ok), dict(ok, info_error="x"), dict(ok, native_active=True)]}}
     rows = [r for r in report.health(b, c) if "Native fast path" in r[1]]
     assert rows and rows[0][2] == "n/a" and rows[0][3] == "2 run(s)"
+
+
+def test_a_target_with_the_flag_off_is_not_asked_to_confirm():
+    report = _load("report")
+    ok = {"status": "ok"}
+    b = {"metrics": {}, "workloads": {"single": [ok]}}
+    c = {"metrics": {}, "target_env": {"PRAISONAI_NATIVE": "0"}, "workloads": {"single": [dict(ok)]}}
+    assert not any("Native fast path" in r[1] for r in report.health(b, c))

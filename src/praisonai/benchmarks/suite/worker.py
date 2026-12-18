@@ -506,7 +506,8 @@ def main():
             result["status"] = "ok"
             if hasattr(ad, "info"):  # e.g. whether the native fast path really served the run
                 try:
-                    result.update(ad.info())
+                    for k, v in ad.info().items():
+                        result.setdefault(k, v)  # never overwrites the workload's own fields
                 except Exception as e:  # a broken probe never fails a good run
                     result["info_error"] = f"{type(e).__name__}: {e}"[:200]
         except Exception as e:  # recorded, never fatal to the suite
