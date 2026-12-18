@@ -385,6 +385,23 @@ Works with internationalization!
             assert "naïve" in props.metadata["notes"]  # accented character
             assert "émphasis" in props.metadata["notes"]  # accented character
 
+    def test_read_properties_utf8_bom(self):
+        """A SKILL.md saved as UTF-8 with a byte order mark (Windows Notepad,
+        PowerShell 5 ``Out-File -Encoding utf8``) still loads."""
+        from praisonaiagents.skills.parser import read_properties
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            skill_dir = Path(tmpdir) / "bom-skill"
+            skill_dir.mkdir()
+            content = "---\nname: bom-skill\ndescription: Saved with a BOM\n---\n\n# Body\n"
+            with open(skill_dir / "SKILL.md", "w", encoding="utf-8-sig") as f:
+                f.write(content)
+
+            props = read_properties(skill_dir)
+
+            assert props.name == "bom-skill"
+            assert props.description == "Saved with a BOM"
+
 
 class TestReadPropertiesAutomation:
     """Tests for parsing the optional automation frontmatter block."""

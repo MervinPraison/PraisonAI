@@ -18,7 +18,7 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 64 | 20416 |
+| ✅ Agent | 22 | 64 | 20458 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
 | ✅ Approval | 1 | 9 | 4640 |
@@ -27,7 +27,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Autonomy | 3 | 7 | 3080 |
 | ✅ Bots | 7 | 41 | 17787 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 125 | 40601 |
+| ✅ CLI | 5 | 125 | 40619 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5071 |
@@ -39,19 +39,19 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3799 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1878 |
+| ✅ Execution | 3 | 5 | 1882 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2718 |
 | ✅ Flow | 1 | 3 | 811 |
 | ✅ Gateway | 7 | 109 | 43620 |
 | ✅ Guardrails | 5 | 5 | 2967 |
 | ✅ Handoffs | 11 | 6 | 3007 |
-| ✅ Hooks | 2 | 9 | 5409 |
+| ✅ Hooks | 2 | 9 | 5413 |
 | ✅ Image | 1 | 12 | 1848 |
 | ✅ Knowledge | 4 | 17 | 5494 |
 | ✅ LLM | 3 | 19 | 7407 |
-| ✅ Loops | 4 | 5 | 1604 |
-| ✅ MCP | 1 | 70 | 18147 |
+| ✅ Loops | 4 | 5 | 1616 |
+| ✅ MCP | 1 | 70 | 18148 |
 | ✅ Memory | 6 | 17 | 6813 |
 | ✅ OCR | 2 | 1 | 237 |
 | ✅ Observability | 2 | 24 | 2938 |
@@ -81,7 +81,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Video | 2 | 11 | 1472 |
 | ✅ Vision | 2 | 1 | 329 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 9971 |
+| ✅ Workflows | 5 | 22 | 10036 |
 
 ## Documentation Without Features
 

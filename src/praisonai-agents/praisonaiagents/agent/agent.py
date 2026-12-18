@@ -355,12 +355,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     def _resolve_default_model(cls):
         """Resolve a provider-aware default model from present credentials.
 
-        Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) > first
-        provider whose credential env var is set > ``DEFAULT_MODEL``.
+        Precedence (matches TypeScript ``resolveDefaultModel``):
+        ``OPENAI_MODEL_NAME`` > ``PRAISONAI_MODEL`` > first provider whose
+        credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
-        explicit = os.getenv('OPENAI_MODEL_NAME')
+        explicit = os.getenv('OPENAI_MODEL_NAME', '').strip() or os.getenv('PRAISONAI_MODEL', '').strip()
         if explicit:
             return explicit
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
@@ -388,22 +389,27 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """
         if not model or self._llm_explicit or self._panel_descriptor is not None:
             return
+        # Resolve the adopted model as if it had been supplied at construction.
+        # A provider-prefixed process default does not pin the custom route
+        # when the container selects a bare model.
+        options = self._llm_option_kwargs.copy()
+        if self.reasoning_effort is None:
+            options.pop("reasoning_effort", None)
+        else:
+            options["reasoning_effort"] = self.reasoning_effort
+        has_failover = getattr(self, "_failover_manager", None) is not None
+        resolved = resolve_agent_llm_init_params(
+            model, self._openai_base_url, self._openai_api_key, self.auth,
+            options, self._get_default_model, has_failover=has_failover,
+        )
+        model, params = resolved or (model, None)
+        if params is None and (self.auth or has_failover):
+            params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         self.llm = model
+        self._llm_init_params = params
+        self._using_custom_llm = params is not None
         self._llm_instance = None
-        # A used agent caches a dispatcher (chat_mixin) bound to the old model --
-        # the OpenAI path bakes model= into it, the custom path wraps the old
-        # llm_instance. Drop it so the next chat rebuilds against the new model.
-        if getattr(self, '_unified_dispatcher', None) is not None:
-            self._unified_dispatcher = None
-        if self._llm_init_params is not None:
-            # base_url path: keep the connection settings, swap the model.
-            self._llm_init_params = {**self._llm_init_params, 'model': model}
-        elif isinstance(model, str) and "/" in model:
-            params = {'model': model, **self._llm_option_kwargs}
-            if self.api_key:
-                params['api_key'] = self.api_key
-            self._llm_init_params = params
-            self._using_custom_llm = True
+        self._unified_dispatcher = None
 
     def _wire_deferred_history_callback(self):
         """Point the LLM instance's deferred re-injection at the Agent's own history.
@@ -702,7 +708,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
             llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
                 Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
-                Defaults to OPENAI_MODEL_NAME env var or "gpt-4o-mini".
+                Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
+                provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
             model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.

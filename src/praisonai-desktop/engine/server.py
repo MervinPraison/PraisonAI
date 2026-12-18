@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import secrets
 import signal
 import stat
@@ -1818,10 +1819,10 @@ def unsupported_model_reason(model: str) -> "str | None":
     return None
 
 
-def _installed_version() -> str:
+def _installed_version(package: str = "praisonaiagents") -> str:
     try:
         from importlib.metadata import version
-        return version("praisonaiagents")
+        return version(package)
     except Exception:
         return "unknown"
 
@@ -1832,6 +1833,21 @@ def _vtuple(v: str):
         digits = "".join(c for c in part if c.isdigit())
         out.append(int(digits) if digits else 0)
     return tuple(out)
+
+
+def _venv_status(praisonai_version: str, agents_version: str) -> str:
+    """Compare installed stable wheel versions with the shell's install floors."""
+    from client import load_required_floors
+
+    floors = load_required_floors()
+    unknown = False
+    for package, installed in (("praisonai", praisonai_version), ("praisonaiagents", agents_version)):
+        minimum = floors.get(package, "")
+        if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) for value in (installed, minimum)):
+            unknown = True
+        elif _vtuple(installed) < _vtuple(minimum):
+            return "skew"
+    return "unknown" if unknown else "aligned"
 
 
 def check_for_update(timeout: float = 4.0) -> dict:
@@ -2904,6 +2920,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, 404)
             return
 
+        if route == "/train/export":
+            run_id = (parse_qs(urlparse(self.path).query).get("run") or [""])[0]
+            run = self._training().get(run_id)
+            if run is None:
+                self._json({"ok": False, "error": "no such run"}, 404)
+                return
+            self._json({"ok": True, "export": run.export})
+            return
+
         if self.path == "/train/runs":
             # list() first: history is a bounded deque, which cannot be
             # sliced. The cap is MAX_HISTORY, so this slice is belt and braces.
@@ -3022,10 +3047,14 @@ class Handler(BaseHTTPRequestHandler):
         # PRAISONAI_DESKTOP_HOME or XDG_DATA_HOME -- so the page must ask
         # rather than reproduce the default and hand the user a path the app
         # is not actually using.
+        praisonai_version = _installed_version("praisonai")
+        agents_version = _installed_version()
         body = json.dumps({"ok": True, "version": PROTOCOL_VERSION,
                            "shell_version": os.environ.get(
                                "PRAISONAI_DESKTOP_VERSION", "unknown"),
-                           "agents_version": _installed_version(),
+                           "praisonai_version": praisonai_version,
+                           "agents_version": agents_version,
+                           "venv_status": _venv_status(praisonai_version, agents_version),
                            # Whether the LiteLLM provider path is importable, so
                            # the picker can mark slashed provider ids this build
                            # cannot run rather than offering them silently.
@@ -3297,6 +3326,21 @@ class Handler(BaseHTTPRequestHandler):
             self._drain()
             status = self._bots().stop_gateway()
             self._json({"ok": True, "gateway": status})
+            return
+
+        if route.startswith("/train/export/"):
+            run_id = unquote(route[len("/train/export/"):].strip("/"))
+            quant = self._body().get("quant") or "q4_k_m"
+            try:
+                export = self._training().export_gguf(run_id, quant)
+            except LookupError as exc:
+                self._json({"ok": False, "error": str(exc)}, 404)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except RuntimeError as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+            else:
+                self._json({"ok": True, "export": export})
             return
 
         if route == "/train/preflight":
@@ -3871,29 +3915,43 @@ class Handler(BaseHTTPRequestHandler):
                 _forget(run_id)
 
 
+def _parent_watchdog_exit() -> None:
+    """Stop the export and clean up before hard exit; active training can be adopted."""
+    if _TRAINER is not None:
+        try:
+            _TRAINER.stop_export()
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup during parent death
+            logging.getLogger(__name__).debug("Could not stop GGUF export during parent exit: %s", exc)
+    try:
+        clear_lock()
+    except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    try:
+        clear_engine_token()
+    except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    os._exit(0)
+
+
 def _start_parent_watchdog() -> None:
     """Exit cleanly when the supervising parent shell dies (EXIT_WITH_PARENT=1).
 
     Watches both piped stdin EOF (immediate notification when the OS closes the
     parent's pipe handle on crash/SIGKILL) and parent-PID reparenting as a
-    cross-platform fallback. Calls ``os._exit(0)`` after best-effort lock
-    cleanup so detached training workers survive a shell crash/restart.
+    cross-platform fallback. Stop the GGUF exporter because export state is
+    held in the engine. Detached training can survive for adoption on restart.
+    Clean up the engine lock and token before calling ``os._exit(0)``.
     """
     if os.environ.get("EXIT_WITH_PARENT") != "1":
         return
 
     initial_ppid = os.getppid()
+    exiting = threading.Lock()
 
     def _exit_now() -> None:
-        try:
-            clear_lock()
-        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
-            pass
-        try:
-            clear_engine_token()
-        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
-            pass
-        os._exit(0)
+        if not exiting.acquire(blocking=False):
+            return
+        _parent_watchdog_exit()
 
     stdin_is_pipe = False
     try:
@@ -3931,6 +3989,24 @@ def _start_parent_watchdog() -> None:
         ).start()
 
 
+def _stop_everything(*_):
+    # The trainer runs in its own session (start_new_session=True), so a
+    # signal aimed at the engine's process group never reaches it. If the
+    # engine simply exits, the fine-tune is reparented to init and keeps
+    # the GPU with nothing left that can find or stop it. Trainer.stop()
+    # terminates the trainer's own group first, so quit takes it down too.
+    if _TRAINER is not None:
+        try:
+            _TRAINER.stop()
+        except Exception:  # noqa: BLE001 - never block the quit
+            pass
+        try:
+            _TRAINER.stop_export()
+        except Exception:  # noqa: BLE001 - never block the quit
+            pass
+    sys.exit(0)
+
+
 def main():
     # Port 0: the kernel assigns a free one, so a collision is impossible.
     # Set before construction: the socket is bound inside __init__, so a later
@@ -3944,19 +4020,6 @@ def main():
     atexit.register(clear_engine_token)
     print(f"{PORT_MARKER}{port}", flush=True)
     print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
-
-    def _stop_everything(*_):
-        # The trainer runs in its own session (start_new_session=True), so a
-        # signal aimed at the engine's process group never reaches it. If the
-        # engine simply exits, the fine-tune is reparented to init and keeps
-        # the GPU with nothing left that can find or stop it. Trainer.stop()
-        # terminates the trainer's own group first, so quit takes it down too.
-        if _TRAINER is not None:
-            try:
-                _TRAINER.stop()
-            except Exception:  # noqa: BLE001 - never block the quit
-                pass
-        sys.exit(0)
 
     register_exit_signals(_stop_everything)
     _start_parent_watchdog()

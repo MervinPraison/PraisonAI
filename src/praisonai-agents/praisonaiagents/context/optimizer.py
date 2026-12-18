@@ -218,6 +218,9 @@ class TruncateOptimizer(BaseOptimizer):
                 if msg.get("role") != "system":
                     result.pop(i)
                     break
+            else:
+                # Only system messages remain. Another pass cannot free space.
+                break
 
         # The budget loop above pops the first non-system message, which can be
         # an assistant ``tool_calls`` message whose ``role="tool"`` result stays
@@ -337,8 +340,8 @@ class PruneToolsOptimizer(BaseOptimizer):
         result.extend(system_msgs)
         
         # Keep recent messages intact
-        recent = other_msgs[-self.preserve_recent:]
-        older = other_msgs[:-self.preserve_recent] if len(other_msgs) > self.preserve_recent else []
+        boundary = max(0, len(other_msgs) - self.preserve_recent)
+        older, recent = other_msgs[:boundary], other_msgs[boundary:]
         
         # Prune older tool outputs
         for msg in older:
@@ -354,15 +357,20 @@ class PruneToolsOptimizer(BaseOptimizer):
                     continue
                 
                 # Get per-tool limit or use default
-                limit = self.tool_limits.get(tool_name, self.max_output_chars)
+                # Normalize before comparing so an already empty result stays untouched.
+                limit = max(0, self.tool_limits.get(tool_name, self.max_output_chars))
                 
                 # Truncate if too long (use smart format)
                 if isinstance(content, str) and len(content) > limit:
                     pruned_msg = msg.copy()
-                    tail_size = min(limit // 5, 500)
-                    head = content[:limit - tail_size]
-                    tail = content[-tail_size:] if tail_size > 0 else ""
-                    pruned_msg["content"] = f"{head}\n...[{len(content):,} chars, showing first/last portions]...\n{tail}"
+                    marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+                    remaining = limit - len(marker)
+                    if remaining < 5:
+                        pruned_msg["content"] = content[:limit]
+                    else:
+                        tail_size = min(remaining // 5, 500)
+                        head = content[:remaining - tail_size]
+                        pruned_msg["content"] = head + marker + content[-tail_size:]
                     pruned_msg["_pruned"] = True
                     pruned_msg["_original_length"] = len(content)
                     result.append(pruned_msg)
@@ -420,8 +428,12 @@ class NonDestructiveOptimizer(BaseOptimizer):
         system_msgs = [m for m in messages if m.get("role") == "system"]
         other_msgs = [m for m in messages if m.get("role") != "system"]
         
-        # Keep recent, tag older
+        # Keep recent, tag older. Don't start the kept window on a tool result
+        # whose assistant ``tool_calls`` message would be tagged: the effective
+        # history would then begin on an orphaned tool message (Issue #3089).
         keep_start = max(0, len(other_msgs) - self.preserve_recent)
+        while 0 < keep_start < len(other_msgs) and other_msgs[keep_start].get("role") == "tool":
+            keep_start -= 1
         
         result = []
         tagged_count = 0
