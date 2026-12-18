@@ -529,6 +529,13 @@ class TestSessionDeduplicationCache:
         assert cache.get_stats()["duplicates_prevented"] == prior_hits
 
         assert second.process(history)["messages"] == history
+        assert cache.get_stats()["duplicates_prevented"] == prior_hits
+        second.config.auto_compact = True
+        second.config.compact_threshold = 0.00001
+        optimized = second.process(history, system_prompt="Instructions")
+        assert optimized["optimized"] is True
+        assert optimized["messages"][-1] == history[-1]
+        assert optimized["tokens_saved"] == optimized["tokens_before"] - optimized["tokens_after"]
         assert cache.get_stats()["duplicates_prevented"] > prior_hits
 
 

@@ -69,11 +69,20 @@ class SessionDeduplicationCache:
         Returns:
             True if another owner registered the hash, False otherwise
         """
+        return self._check_and_add(content_hash, agent_name, tokens, count_hit=True)
+
+    def _record_savings(self, count: int, tokens: int) -> None:
+        with self._lock:
+            self._stats["duplicates_prevented"] += count
+            self._stats["tokens_saved"] += tokens
+
+    def _check_and_add(self, content_hash, agent_name, tokens, *, count_hit):
         with self._lock:
             owner = self._cache.get(content_hash)
             if owner is not None and owner != agent_name:
-                self._stats["duplicates_prevented"] += 1
-                self._stats["tokens_saved"] += tokens
+                if count_hit:
+                    self._stats["duplicates_prevented"] += 1
+                    self._stats["tokens_saved"] += tokens
                 return True  # Duplicate from another agent
 
             if owner is None:
@@ -389,23 +398,32 @@ class ContextManager:
                 details={"utilization": utilization, "threshold": self.config.compact_threshold},
             )
         
-        # Register history in the shared cache and use the candidate only
-        # when the normal compaction path accepts a shorter request.
-        candidate = self._deduplicate_messages(messages)
+        # Record shared history even for fitting requests. Count savings only
+        # when the deduplicated candidate is actually sent to the model.
+        session_savings: List[int] = []
+        candidate = self._deduplicate_messages(messages, session_savings=session_savings)
         if self.config.auto_compact and needs_optimization:
-            optimized_messages, opt_result = self._optimize_with_benefit_check(
-                candidate,
-                self._budget.history_budget,
-            )
+            before_dedup = estimate_messages_tokens(messages)
+            after_dedup = estimate_messages_tokens(candidate)
+            target = self._budget.history_budget
+            opt_result = None
+            dedup_fits = after_dedup < before_dedup and after_dedup <= target
+            if dedup_fits:
+                optimized_messages = candidate
+            else:
+                optimized_messages, opt_result = self._optimize_with_benefit_check(candidate, target)
 
-            if opt_result and opt_result.tokens_saved > 0:
-                dedup_saved = estimate_messages_tokens(messages) - estimate_messages_tokens(candidate)
-                if dedup_saved > 0:
+            if dedup_fits or (opt_result and opt_result.tokens_saved > 0):
+                if after_dedup < before_dedup:
                     self._add_history_event(
                         OptimizationEventType.CAP_OUTPUTS,
-                        tokens_saved=dedup_saved,
+                        tokens_before=before_dedup,
+                        tokens_after=after_dedup,
+                        tokens_saved=before_dedup - after_dedup,
                         details={"reason": "deduplication", "messages_removed": len(messages) - len(candidate)},
                     )
+                    if self._session_cache and session_savings:
+                        self._session_cache._record_savings(len(session_savings), sum(session_savings))
                 result["messages"] = optimized_messages
                 result["optimized"] = True
                 result["optimization_result"] = opt_result
@@ -524,6 +542,8 @@ class ContextManager:
     def _deduplicate_messages(
         self,
         messages: List[Dict[str, Any]],
+        *,
+        session_savings: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Remove duplicate content from messages.
@@ -574,8 +594,8 @@ class ContextManager:
                 if idx == last_user_idx:
                     if self._session_cache:
                         # Register for cross-agent dedup, but never skip it here.
-                        self._session_cache.check_and_add(
-                            content_hash, self._session_cache_owner, estimate_message_tokens(msg)
+                        self._session_cache._check_and_add(
+                            content_hash, self._session_cache_owner, 0, count_hit=False
                         )
                     seen_hashes.add(content_hash)
                     result.append(msg)
@@ -589,7 +609,11 @@ class ContextManager:
                 # Check session-level cache for cross-agent deduplication
                 if self._session_cache:
                     tokens = estimate_message_tokens(msg)
-                    if self._session_cache.check_and_add(content_hash, self._session_cache_owner, tokens):
+                    if self._session_cache._check_and_add(
+                        content_hash, self._session_cache_owner, tokens, count_hit=session_savings is None
+                    ):
+                        if session_savings is not None:
+                            session_savings.append(tokens)
                         # Duplicate found in session cache - skip
                         logger.debug(f"[Context] Dedup: skipping session duplicate (hash={content_hash[:8]}, agent={self.agent_name}, tokens={tokens})")
                         continue
