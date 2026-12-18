@@ -409,7 +409,7 @@ def test_other_attributes_and_close_do_not_build_the_sdk_needlessly(monkeypatch,
     fast_sync = client.sync_client
     client.close()
     assert fast_sync._sdk_client is None
-    assert not hasattr(_fast_client.AsyncFastOpenAIClient(transport, "k", None, None, None, None), "aclose")
+    assert not hasattr(_fast_client.AsyncFastOpenAIClient("k", None, None, None, None), "aclose")
     assert fast_sync.embeddings is fast_sync._sdk_client.embeddings  # delegated, built on first use
 
 
@@ -442,23 +442,69 @@ def test_plain_chat_never_imports_openai(tmp_path, register):
 
 # -- drift guards against the installed SDK -----------------------------------
 
+def _model_types(annotation):
+    import typing
+    import pydantic
+    if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
+        return [annotation]
+    return [m for arg in typing.get_args(annotation) for m in _model_types(arg)]
+
+
 def test_tables_match_the_installed_sdk():
     import inspect
     from openai.resources.chat.completions import Completions
-    from openai.types import completion_usage as usage
-    from openai.types.chat import ChatCompletion, ChatCompletionMessage
-    from openai.types.chat import chat_completion, chat_completion_message_tool_call as tool_call
-    from praisonaiagents.llm._fast_views import _FIELDS
+    from openai.types.chat import ChatCompletion
+    from praisonaiagents.llm._fast_views import _CHILD, _FIELDS, _LATER, _LISTS, _SDK_ONLY
 
     assert _fast_client._CHAT_FIELDS <= set(inspect.signature(Completions.create).parameters)
-    for kind, cls in [("ChatCompletion", ChatCompletion), ("Choice", chat_completion.Choice),
-                      ("Message", ChatCompletionMessage), ("Function", tool_call.Function),
-                      ("Usage", usage.CompletionUsage), ("CompletionTokensDetails", usage.CompletionTokensDetails),
-                      ("PromptTokensDetails", usage.PromptTokensDetails)]:
-        assert set(cls.model_fields) <= set(_FIELDS[kind]), kind
+    checked = set()
+
+    def walk(kind, cls):  # every nested model of ChatCompletion has a view or goes to the SDK
+        checked.add(kind)
+        assert set(_FIELDS[kind]) <= set(cls.model_fields) <= set(_FIELDS[kind]) | set(_LATER.get(kind, ())), kind
+        for name, field in cls.model_fields.items():
+            models = _model_types(field.annotation)
+            if not models or name in _SDK_ONLY.get(kind, ()):
+                continue
+            assert (kind, name) in _CHILD, (kind, name)
+            assert ((kind, name) in _LISTS) == ("List" in str(field.annotation) or "list" in str(field.annotation))
+            for model in models:
+                if kind == "Message" and name == "tool_calls" and "function" not in model.model_fields:
+                    continue  # openai 2+: other tool call types are returned as SDK objects
+                walk(_CHILD[kind, name], model)
+
+    walk("ChatCompletion", ChatCompletion)
+    assert checked == set(_FIELDS)
     from openai._constants import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT
     assert DEFAULT_MAX_RETRIES == _fast_client._SDK_DEFAULT_MAX_RETRIES
     assert (DEFAULT_TIMEOUT.connect, DEFAULT_TIMEOUT.read) == _fast_client._SDK_DEFAULT_TIMEOUT
+
+
+def test_private_sdk_symbols_used_still_exist():
+    import importlib
+    import inspect
+
+    import openai
+    from openai import _base_client
+    from openai._models import FinalRequestOptions, construct_type
+
+    _, hx, options = _fast_client._sdk_tools()
+    assert hx is (getattr(_base_client, "httpx2", None) or _base_client.httpx) and options is FinalRequestOptions
+    for name, params in [("_should_retry", ["self", "response"]),
+                         ("_calculate_retry_timeout", ["self", "remaining_retries", "options", "response_headers"]),
+                         ("_make_status_error_from_response", ["self", "response"])]:
+        assert list(inspect.signature(getattr(openai.OpenAI, name)).parameters) == params, name
+    assert {"type_", "value"} <= set(inspect.signature(construct_type).parameters)
+    opts = FinalRequestOptions.construct(method="post", url="/chat/completions", max_retries=2)
+    assert (opts.method, opts.url, opts.max_retries) == ("post", "/chat/completions", 2)
+    for cls_name in _fast_client._HTTPX_ERRORS.values():
+        assert issubclass(getattr(hx, cls_name), hx.HTTPError), cls_name
+    assert {"request"} <= set(inspect.signature(openai.APIConnectionError.__init__).parameters)
+    assert {"request"} <= set(inspect.signature(openai.APITimeoutError.__init__).parameters)
+    for module, cls, attr in _fast_client._PATCH_POINTS:  # the patch check looks at real functions
+        if module.startswith("openai"):
+            assert inspect.isfunction(getattr(getattr(importlib.import_module(module), cls), attr)), (cls, attr)
+    assert not _fast_client._sdk_patched()
 
 
 @pytest.mark.parametrize("env,per_call,expected", [
@@ -475,3 +521,228 @@ def test_timeouts_follow_the_sdk(monkeypatch, transport, env, per_call, expected
     finally:
         server.close()
     assert transport.calls[0][4] == expected
+
+
+# -- review follow-ups ----------------------------------------------------------
+
+def _sdk_plain(url, **options):
+    import openai
+    return openai.OpenAI(api_key="sk-local-fake", base_url=url, **options)
+
+
+def test_assigned_client_options_reach_both_routes(monkeypatch, transport):
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion())])
+    try:
+        fast = OpenAIClient(base_url="http://127.0.0.1:9/v1", max_retries=5).sync_client
+        fast.base_url, fast.api_key, fast.timeout, fast.max_retries = server.url, "sk-new", 7, 0
+        fast.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}])
+        fast.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}], extra_headers={"X": "1"})
+    finally:
+        server.close()
+    (_, url, headers, _, timeout), = transport.calls  # the second call went to the SDK
+    assert url == server.url + "/chat/completions" and headers["Authorization"] == "Bearer sk-new"
+    assert timeout == (7, 7)
+    assert [h["authorization"] for _, h, _ in server.requests] == ["Bearer sk-new"] * 2
+    assert (fast.api_key, fast.timeout, fast.max_retries) == ("sk-new", 7, 0)
+    fast.api_key = "sk-newer"  # the SDK client exists now: both see it
+    assert fast._sdk_client.api_key == "sk-newer"
+
+
+def _logprobs_completion():
+    body = completion("see [1]")
+    body["choices"][0]["logprobs"] = {"content": [{"token": "see", "logprob": -0.25, "bytes": [115],
+                                                   "top_logprobs": [{"token": "see", "logprob": -0.25}]}],
+                                      "refusal": None}
+    body["choices"][0]["message"]["annotations"] = [
+        {"type": "url_citation", "url_citation": {"url": "https://e.x", "title": "E", "start_index": 4,
+                                                  "end_index": 7}}]
+    return body
+
+
+@pytest.mark.parametrize("body,view", [
+    (_logprobs_completion(), False),
+    (dict(completion(), metadata={"a": "b"}), True),
+    (completion(None, [dict(TOOL_CALL, type="custom", custom={"name": "n", "input": "i"})]), False),
+    (dict(completion(), choices=[dict(completion()["choices"][0], logprobs=None)]), True),
+])
+def test_nested_fields_read_as_on_the_sdk_object(monkeypatch, transport, body, view):
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, [(200, {}, body)], _plain_create)
+    assert (type(fast).__name__ == "FastView") is view and str(fast) == str(sdk) and fast == sdk
+    for name in ("metadata", "moderation"):  # declared by openai 2+ only
+        assert repr(getattr(fast, name, "absent")) == repr(getattr(sdk, name, "absent"))
+    assert repr(getattr(fast.usage.prompt_tokens_details, "image_tokens", "absent")) \
+        == repr(getattr(sdk.usage.prompt_tokens_details, "image_tokens", "absent"))
+    choice, sdk_choice = fast.choices[0], sdk.choices[0]
+    if sdk_choice.logprobs is not None:
+        assert choice.logprobs.content[0].logprob == sdk_choice.logprobs.content[0].logprob == -0.25
+        assert choice.logprobs.content[0].top_logprobs[0].token == "see"
+        assert choice.message.annotations[0].url_citation.url == "https://e.x"
+    if sdk_choice.message.tool_calls:
+        assert repr(choice.message.tool_calls[0]) == repr(sdk_choice.message.tool_calls[0])
+
+
+def test_views_copy_deepcopy_pickle_and_compare_like_sdk_objects(monkeypatch, transport):
+    import copy
+    import pickle
+    script = [(200, {}, completion(None, [TOOL_CALL]))]
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, script, _plain_create)
+    message = fast.choices[0].message
+    history = [{"role": "assistant", "content": None, "tool_calls": message.tool_calls}]
+    copied = copy.deepcopy(history)
+    call = copied[0]["tool_calls"][0]
+    assert call == message.tool_calls[0] == sdk.choices[0].message.tool_calls[0]
+    call.function.name = "renamed"
+    assert message.tool_calls[0].function.name == "get_weather" and "renamed" in str(call)
+    assert call != message.tool_calls[0]
+    shallow = copy.copy(message)
+    shallow.content = "changed"
+    assert message.content is None and shallow.content == "changed"
+    loaded = pickle.loads(pickle.dumps(fast))
+    assert str(loaded) == str(fast) and loaded == fast == sdk
+    with pytest.raises(TypeError):
+        hash(fast)  # like the SDK's models
+    with pytest.raises(TypeError):
+        hash(sdk)
+
+
+@pytest.mark.parametrize("option,value", [("timeout", "httpx-timeout"), ("max_retries", -1), ("max_retries", 1.5)])
+def test_unsupported_client_options_go_to_the_sdk(monkeypatch, transport, option, value):
+    if value == "httpx-timeout":
+        from openai import _base_client
+        value = (getattr(_base_client, "httpx2", None) or _base_client.httpx).Timeout(3.0)
+    _set_mode(monkeypatch, True)
+    results = []
+    for build in (lambda url: OpenAIClient(base_url=url).sync_client, _sdk_plain):
+        server = ScriptedServer([(500, {}, {"error": {"message": "x"}}), (200, {}, completion())])
+        try:
+            try:
+                client = build(server.url)
+                setattr(client, option, value)
+                results.append(str(client.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}])))
+            except Exception as e:  # noqa: BLE001 - compared with the SDK's own outcome
+                results.append(repr(e))
+            results.append(len(server.requests))
+        finally:
+            server.close()
+    assert transport.calls == [] and results[:2] == results[2:]
+
+
+def test_negative_max_retries_from_the_environment_goes_to_the_sdk(monkeypatch, transport):
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "-1")
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion())])
+    try:
+        try:
+            result = _plain_create(server.url)
+        except Exception as e:  # noqa: BLE001 - openai 2+ rejects it; 1.x sends once
+            result = e
+    finally:
+        server.close()
+    assert result is not None and transport.calls == []
+
+
+def test_wrapped_sdk_methods_keep_the_sdk_route(monkeypatch, transport):
+    import functools
+
+    from openai.resources.chat.completions import Completions
+    seen = []
+    original = Completions.create
+
+    @functools.wraps(original)
+    def traced(self, *args, **kwargs):
+        seen.append(kwargs["model"])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Completions, "create", traced)
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion())])
+    try:
+        _plain_create(server.url)
+    finally:
+        server.close()
+    assert seen == ["gpt-4o-mini"] and transport.calls == []
+
+
+def test_closed_client_fails_like_a_closed_sdk_client(monkeypatch, transport):
+    import asyncio
+    _set_mode(monkeypatch, True)
+    args = {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+
+    def outcome(call):
+        try:
+            return repr(call())
+        except Exception as e:  # noqa: BLE001 - compared with the SDK's own error
+            return type(e), str(e)
+
+    with OpenAIClient(base_url="http://127.0.0.1:9/v1", max_retries=0).sync_client as fast:
+        pass
+    sdk = _sdk_plain("http://127.0.0.1:9/v1", max_retries=0)
+    sdk.close()
+    assert outcome(lambda: fast.chat.completions.create(**args)) == outcome(lambda: sdk.chat.completions.create(**args))
+
+    async def run_async():
+        import openai
+        async with _fast_client.AsyncFastOpenAIClient(
+                "k", "http://127.0.0.1:9/v1", 0, None,
+                lambda: openai.AsyncOpenAI(api_key="k", base_url="http://127.0.0.1:9/v1", max_retries=0)) as afast:
+            pass
+        asdk = openai.AsyncOpenAI(api_key="k", base_url="http://127.0.0.1:9/v1", max_retries=0)
+        await asdk.close()
+        out = []
+        for client in (afast, asdk):
+            try:
+                await client.chat.completions.create(**args)
+            except Exception as e:  # noqa: BLE001 - compared with the SDK's own error
+                out.append((type(e), str(e)))
+        return out
+
+    a, b = asyncio.run(run_async())
+    assert a == b and transport.calls == []
+    assert not hasattr(fast, "__aenter__") and not hasattr(_fast_client.AsyncFastOpenAIClient, "__enter__")
+
+
+def test_unexpected_transport_errors_become_connection_errors(monkeypatch, transport):
+    import openai
+    boom = ValueError("transport bug")
+
+    def broken(*args):
+        transport.calls.append(args)
+        raise boom
+
+    monkeypatch.setattr(transport, "send", broken)
+    with pytest.raises(openai.APIConnectionError) as caught:
+        _set_mode(monkeypatch, True)
+        _error_create(2)("http://127.0.0.1:9/v1")
+    assert caught.value.__cause__ is boom and len(transport.calls) == 1  # never re-sent
+
+
+@pytest.mark.parametrize("headers,body", [
+    ({}, [1, 2]), ({}, b"not json"), ({}, b""), ({"content-type": "text/plain"}, b"plain text"),
+    ({"content-type": "text/plain"}, json.dumps(completion()).encode()), ({}, b"\"a string\""),
+])
+def test_unusual_success_bodies_match_the_sdk(monkeypatch, transport, headers, body):
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, [(200, headers, body)], _plain_create)
+    if isinstance(sdk, Exception):
+        assert type(sdk) is type(fast) and str(sdk) == str(fast)
+    else:
+        assert type(sdk) is type(fast) or type(fast).__name__ == "FastView"
+        assert repr(sdk) == repr(fast)
+
+
+def test_turning_the_flag_off_reroutes_existing_clients(monkeypatch, transport):
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, completion())])
+    try:
+        fast = OpenAIClient(base_url=server.url).sync_client
+        args = {"model": "m", "messages": [{"role": "user", "content": "x"}]}
+        fast.chat.completions.create(**args)
+        _set_mode(monkeypatch, False)
+        fast.chat.completions.create(**args)
+        _set_mode(monkeypatch, True)
+        replacement = FakeLLMTransport()
+        _fast_client.register_llm_transport(replacement)
+        fast.chat.completions.create(**args)
+    finally:
+        server.close()
+    assert len(transport.calls) == 1 and len(replacement.calls) == 1 and len(server.requests) == 3

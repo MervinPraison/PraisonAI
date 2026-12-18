@@ -5,6 +5,7 @@ With the flag set, ``OpenAIClient.sync_client``/``async_client`` return a
 (the built-in ``_fast_transport`` unless another one is registered).
 Eligible non-streaming ``chat.completions.create`` calls go through the
 transport; every other call goes to a real openai client built on first use.
+The flag and the registered transport are re-read on every call.
 Eligibility is decided before any byte is sent, and a request the transport
 started is never re-sent through the SDK. Errors, retry rules and printed
 responses come from the installed openai SDK, imported only when needed.
@@ -19,7 +20,7 @@ import threading
 import time
 
 from .._logging import get_logger
-from ._fast_views import FastView, build_sdk_object, to_sdk
+from ._fast_views import FastView, parse_completion, to_sdk
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -86,15 +87,38 @@ class _Ineligible(Exception):
     """This call must go to the openai SDK; nothing has been sent."""
 
 
+# Methods a test or an instrumentation library may wrap to see or fake the SDK's requests.
+_PATCH_POINTS = (("openai", "OpenAI", "__init__"), ("openai", "AsyncOpenAI", "__init__"),
+                 ("openai.resources.chat.completions", "Completions", "create"),
+                 ("openai.resources.chat.completions", "AsyncCompletions", "create"),
+                 ("openai._base_client", "SyncAPIClient", "request"),
+                 ("openai._base_client", "AsyncAPIClient", "request"),
+                 ("httpx", "Client", "send"), ("httpx", "AsyncClient", "send"),
+                 ("httpx2", "Client", "send"), ("httpx2", "AsyncClient", "send"))
+
+
 def _sdk_patched():
-    """True when a test has replaced the SDK's client or create methods (keep its route)."""
+    """True when the SDK's client, create or send methods were replaced or wrapped (keep its route).
+
+    Every layer of a ``functools.wraps`` chain must be a plain function defined in
+    that package, so mocks, wrapt proxies and decorators added by tests or
+    instrumentation libraries all count.
+    """
     import sys
-    openai, chat = sys.modules.get("openai"), sys.modules.get("openai.resources.chat.completions")
-    found = [getattr(c, "__init__", None) for c in (getattr(openai, "OpenAI", None),
-                                                     getattr(openai, "AsyncOpenAI", None)) if c]
-    found += [getattr(c, "create", None) for c in (getattr(chat, "Completions", None),
-                                                    getattr(chat, "AsyncCompletions", None)) if c]
-    return any(not (getattr(f, "__module__", None) or "").startswith("openai") for f in found)
+    import types
+    for module_name, class_name, attr in _PATCH_POINTS:
+        cls = getattr(sys.modules.get(module_name), class_name, None)
+        if cls is None:
+            continue
+        home = os.path.dirname(getattr(sys.modules.get(module_name.split(".")[0]), "__file__", None) or "")
+        layer, depth = getattr(cls, attr, None), 0
+        while layer is not None and depth < 32:  # outermost wrapper first
+            depth += 1
+            if type(layer) is not types.FunctionType or not home \
+                    or not layer.__code__.co_filename.startswith(home + os.sep):
+                return True
+            layer = getattr(layer, "__wrapped__", None)
+    return False
 
 
 def _env_reason(transport):
@@ -161,22 +185,55 @@ class _Chat:
         return getattr(self._owner._sdk().chat, name)
 
 
-class FastOpenAIClient:
-    """Stands in for ``openai.OpenAI``; see the module docstring."""
+def _option(name):
+    """A client option: read from the SDK client (exact types); assignment reaches both routes."""
+    def get(self):
+        return getattr(self._sdk(), name)
 
-    def __init__(self, transport, api_key, base_url, max_retries, timeout, sdk_factory):
-        self._transport, self._api_key, self._sdk_factory = transport, api_key, sdk_factory
-        self._base_url = base_url
-        self._max_retries = _SDK_DEFAULT_MAX_RETRIES if max_retries is None else max_retries
-        self._timeout = _SDK_DEFAULT_TIMEOUT if timeout is None else (timeout, timeout)
+    def set(self, value):
+        with self._sdk_lock:
+            self._options[name] = value
+            self._assigned[name] = value
+            client = self._sdk_client
+        if client is not None:
+            setattr(client, name, value)
+    return property(get, set)
+
+
+def _timeout_pair(value):
+    """``(connect, read)`` for a timeout the transport takes (a number or ``None``), else ``_Ineligible``."""
+    if value is _DEFAULT:
+        return _SDK_DEFAULT_TIMEOUT
+    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+        raise _Ineligible("timeout type")
+    return value, value
+
+
+class _FastClientBase:
+    """What :class:`FastOpenAIClient` and :class:`AsyncFastOpenAIClient` share."""
+
+    api_key, base_url, timeout, max_retries = (_option(n) for n in ("api_key", "base_url", "timeout", "max_retries"))
+
+    def __init__(self, api_key, base_url, max_retries, timeout, sdk_factory):
+        self._sdk_factory = sdk_factory
+        self._options = {"api_key": api_key, "base_url": base_url,
+                         "max_retries": _SDK_DEFAULT_MAX_RETRIES if max_retries is None else max_retries,
+                         "timeout": _DEFAULT if timeout is None else timeout}
+        self._assigned = {}  # options set after construction; applied to the SDK client too
         self._sdk_client = None
+        self._closed = False
         self._sdk_lock = threading.Lock()
         self.chat = _Chat(self)
 
     def _sdk(self):
         with self._sdk_lock:
             if self._sdk_client is None:
-                self._sdk_client = self._sdk_factory()
+                client = self._sdk_factory()
+                for name, value in self._assigned.items():
+                    setattr(client, name, value)
+                if self._closed and not isinstance(self, AsyncFastOpenAIClient):
+                    client.close()  # used after close(): fail as a closed SDK client does
+                self._sdk_client = client
             return self._sdk_client
 
     def __getattr__(self, name):
@@ -184,112 +241,146 @@ class FastOpenAIClient:
             raise AttributeError(name)  # AsyncOpenAI has no aclose; don't build one to find out
         return getattr(self._sdk(), name)
 
-    def close(self):
-        if self._sdk_client is not None:
-            return self._sdk_client.close()
-        return None
-
     def _prepare(self, kwargs):
-        """The request to send, or raise ``_Ineligible`` (nothing sent yet)."""
+        """``(transport, request)`` to send, or raise ``_Ineligible`` (nothing sent yet)."""
+        transport = get_llm_transport()  # re-read: the flag or the registration may have changed
+        if transport is None or self._closed:
+            raise _Ineligible("flag off or no transport" if transport is None else "client closed")
         if kwargs.get("stream") or not {"model", "messages"} <= kwargs.keys():
             raise _Ineligible("stream or missing args")
+        options = dict(self._options)
         body = dict(kwargs)
-        timeout = self._timeout
-        if "timeout" in body:
-            per_call = body.pop("timeout")
-            if per_call is not None and (isinstance(per_call, bool) or not isinstance(per_call, (int, float))):
-                raise _Ineligible("timeout type")
-            timeout = (per_call, per_call)
+        timeout = _timeout_pair(body.pop("timeout") if "timeout" in body else options["timeout"])
         if not body.keys() <= _CHAT_FIELDS:
             raise _Ineligible("unknown kwarg")
-        base = self._base_url or "https://api.openai.com/v1"
-        if not isinstance(self._api_key, str) or not isinstance(base, str) \
+        api_key, base, max_retries = options["api_key"], options["base_url"] or "https://api.openai.com/v1", \
+            options["max_retries"]
+        if not isinstance(api_key, str) or not isinstance(base, str) \
                 or not base.startswith(("http://", "https://")) or "?" in base or "#" in base:
             raise _Ineligible("client options")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise _Ineligible("max_retries")  # the SDK rejects or reads it its own way
         url = (base if base.endswith("/") else base + "/") + "chat/completions"
-        reason = _env_reason(self._transport) or (_sdk_patched() and "patched openai SDK") \
-            or (hasattr(self._transport, "env_reason") and self._transport.env_reason(url))
+        reason = _env_reason(transport) or (_sdk_patched() and "patched openai SDK") \
+            or (hasattr(transport, "env_reason") and transport.env_reason(url))
         if reason:
             raise _Ineligible(reason)
         data = json.dumps(_wire(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json",
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                    "Accept": "application/json"}
         for env, header in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
             if os.environ.get(env):
                 headers[header] = os.environ[env]
-        return url, headers, data, timeout
+        return transport, (url, headers, data, timeout, max_retries)
 
-    def _step(self, attempt, url, outcome):
+    @staticmethod
+    def _step(attempt, url, max_retries, outcome):
         """The result, or a ``_Retry`` with the SDK's wait; raises the SDK's error."""
-        remaining = self._max_retries - attempt
+        remaining = max_retries - attempt
         if not isinstance(outcome, tuple):
             helper, hx, options = _sdk_tools()
-            opts = options.construct(method="post", url="/chat/completions", max_retries=self._max_retries)
+            import openai
+            request = hx.Request("POST", url)
+            if not isinstance(outcome, LLMTransportError):  # a transport bug: report it, never re-send
+                raise openai.APIConnectionError(request=request) from outcome
+            opts = options.construct(method="post", url="/chat/completions", max_retries=max_retries)
             if remaining > 0:
                 return _Retry(helper._calculate_retry_timeout(remaining, opts, None))
-            import openai
             cause = getattr(hx, _HTTPX_ERRORS.get(outcome.kind, "ConnectError"))(str(outcome))
             cause.__cause__ = outcome.__cause__ or outcome
-            request = hx.Request("POST", url)
             err_cls = openai.APITimeoutError if outcome.kind.endswith("_timeout") else openai.APIConnectionError
             raise err_cls(request=request) from cause
         status, headers, body = outcome
         if 200 <= status < 300:
-            return _parse(body)
+            return _parse(headers, body)
         helper, hx, options = _sdk_tools()
         response = hx.Response(status, headers=list(headers.items()) if isinstance(headers, dict) else list(headers),
                                content=body, request=hx.Request("POST", url))
         if remaining > 0 and helper._should_retry(response):
-            opts = options.construct(method="post", url="/chat/completions", max_retries=self._max_retries)
+            opts = options.construct(method="post", url="/chat/completions", max_retries=max_retries)
             return _Retry(helper._calculate_retry_timeout(remaining, opts, response.headers))
         raise helper._make_status_error_from_response(response) from None
 
+
+class FastOpenAIClient(_FastClientBase):
+    """Stands in for ``openai.OpenAI``; see the module docstring."""
+
+    def close(self):
+        """Close like the SDK client: later calls fail as they would on a closed SDK client.
+
+        The shared transport stays open for other clients.
+        """
+        self._closed = True
+        if self._sdk_client is not None:
+            return self._sdk_client.close()
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
     def _create(self, kwargs):
         try:
-            url, headers, data, timeout = self._prepare(kwargs)
+            transport, (url, headers, data, timeout, max_retries) = self._prepare(kwargs)
         except _Ineligible as why:
             logger.debug("Fast LLM path not used: %s", why)
             return self._sdk().chat.completions.create(**to_sdk(kwargs))
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(max_retries + 1):
             try:
-                outcome = self._transport.send("POST", url, headers, data, timeout)
-            except LLMTransportError as err:
+                outcome = transport.send("POST", url, headers, data, timeout)
+            except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
-            result = self._step(attempt, url, outcome)
+            result = self._step(attempt, url, max_retries, outcome)
             if not isinstance(result, _Retry):
                 return result
             time.sleep(result.delay)
 
 
-class AsyncFastOpenAIClient(FastOpenAIClient):
+class AsyncFastOpenAIClient(_FastClientBase):
     """Stands in for ``openai.AsyncOpenAI``."""
 
     def close(self):
+        """Async twin of :meth:`FastOpenAIClient.close`; returns a coroutine, as ``AsyncOpenAI.close()`` does."""
+        self._closed = True
         if self._sdk_client is not None:
             return self._sdk_client.close()
-        return asyncio.sleep(0)  # AsyncOpenAI.close() is a coroutine too
+        return asyncio.sleep(0)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self.close()
 
     async def _create(self, kwargs):
         try:
-            url, headers, data, timeout = self._prepare(kwargs)
+            transport, (url, headers, data, timeout, max_retries) = self._prepare(kwargs)
         except _Ineligible as why:
             logger.debug("Fast LLM path not used: %s", why)
-            return await self._sdk().chat.completions.create(**to_sdk(kwargs))
-        for attempt in range(self._max_retries + 1):
+            client = self._sdk()
+            if self._closed and not client.is_closed():
+                await client.close()  # used after close(): fail as a closed SDK client does
+            return await client.chat.completions.create(**to_sdk(kwargs))
+        for attempt in range(max_retries + 1):
             try:
-                outcome = await self._transport.asend("POST", url, headers, data, timeout)
-            except LLMTransportError as err:
+                outcome = await transport.asend("POST", url, headers, data, timeout)
+            except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
-            result = self._step(attempt, url, outcome)
+            result = self._step(attempt, url, max_retries, outcome)
             if not isinstance(result, _Retry):
                 return result
             await asyncio.sleep(result.delay)
 
 
-def _parse(body):
-    """What the SDK returns for a 2xx body: a ChatCompletion (here a view), or the text."""
+def _parse(headers, body):
+    """What the SDK returns for a 2xx body: a ChatCompletion (a view when one fits), or the text."""
+    items = headers.items() if isinstance(headers, dict) else headers
+    content_type = next((v for k, v in items if k.lower() == "content-type"), "*").split(";")[0]
+    if content_type.endswith("json"):
+        return parse_completion(json.loads(body))  # invalid JSON raises, as in the SDK
     try:
-        data = json.loads(body)
+        return parse_completion(json.loads(body))
     except ValueError:
         return body.decode("utf-8", "replace")
-    return FastView(data) if isinstance(data, dict) else build_sdk_object(data)

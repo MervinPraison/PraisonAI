@@ -160,8 +160,7 @@ def _fast_or_sdk(owner, build, is_async):
     if transport is None or (_get_openai, _get_openai_classes) != _SDK_CLASS_GETTERS:
         return build()  # flag off, no transport, or a test replaced the SDK classes
     cls = _fast_client.AsyncFastOpenAIClient if is_async else _fast_client.FastOpenAIClient
-    return cls(transport, owner.api_key, owner.base_url, owner.max_retries,
-               getattr(owner, "timeout", None), build)
+    return cls(owner.api_key, owner.base_url, owner.max_retries, getattr(owner, "timeout", None), build)
 
 
 from ..agent.tool_execution import (

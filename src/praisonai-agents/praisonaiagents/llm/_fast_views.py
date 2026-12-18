@@ -3,22 +3,30 @@
 Reading a field never imports openai. ``str``/``repr``/``model_dump*`` build
 the real openai object the SDK would have returned (lazily, once) and
 delegate to it, so hooks and history see exactly what they see today.
+Views cover the usual shape of a completion; :func:`parse_completion` returns
+the real SDK object for anything else (logprobs, annotations, audio, ...).
 """
 
-# Declared fields per openai type (a superset across supported SDK versions):
-# a declared field missing from the JSON reads as None, as on the SDK object.
+# Fields every supported openai SDK (1.68.2 .. 3.x) declares per type: one missing
+# from the JSON reads as None, as on the SDK object.
 _FIELDS = {
-    "ChatCompletion": ("id", "choices", "created", "model", "object", "metadata", "moderation",
-                       "service_tier", "system_fingerprint", "usage"),
+    "ChatCompletion": ("id", "choices", "created", "model", "object", "service_tier", "system_fingerprint",
+                       "usage"),
     "Choice": ("finish_reason", "index", "logprobs", "message"),
     "Message": ("content", "refusal", "role", "annotations", "audio", "function_call", "tool_calls"),
-    "ToolCall": ("id", "function", "custom", "type"),
+    "ToolCall": ("id", "function", "type"),  # the "function" variant; others use the SDK object
     "Function": ("arguments", "name"),
     "Usage": ("completion_tokens", "prompt_tokens", "total_tokens",
               "completion_tokens_details", "prompt_tokens_details"),
     "CompletionTokensDetails": ("accepted_prediction_tokens", "audio_tokens", "reasoning_tokens",
-                                "rejected_prediction_tokens", "text_tokens"),
-    "PromptTokensDetails": ("audio_tokens", "cache_write_tokens", "cached_tokens", "image_tokens", "text_tokens"),
+                                "rejected_prediction_tokens"),
+    "PromptTokensDetails": ("audio_tokens", "cached_tokens"),
+}
+# Fields only newer SDKs declare: a missing one is read from the SDK object (None or AttributeError).
+_LATER = {
+    "ChatCompletion": ("metadata", "moderation"),
+    "CompletionTokensDetails": ("text_tokens",),
+    "PromptTokensDetails": ("cache_write_tokens", "image_tokens", "text_tokens"),
 }
 _CHILD = {
     ("ChatCompletion", "choices"): "Choice", ("ChatCompletion", "usage"): "Usage",
@@ -27,7 +35,48 @@ _CHILD = {
     ("Usage", "completion_tokens_details"): "CompletionTokensDetails",
     ("Usage", "prompt_tokens_details"): "PromptTokensDetails",
 }
+_LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls")))
+# Declared fields whose SDK type has no view here: a response with a value in one is
+# returned as the SDK object.
+_SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Message": ("annotations", "audio")}
 _DELEGATED = ("to_dict", "to_json")
+
+
+def _viewable(node, kind):
+    """True when every model-typed value under ``node`` has a view (else use the SDK object)."""
+    if not isinstance(node, dict):
+        return False
+    if any(node.get(name) not in (None, []) for name in _SDK_ONLY.get(kind, ())):
+        return False
+    if kind == "ToolCall" and node.get("type") != "function":
+        return False  # openai 2+ builds another class for other tool call types
+    for (parent, name), child in _CHILD.items():
+        value = node.get(name) if parent == kind else None
+        if value is None:
+            continue
+        if (parent, name) in _LISTS:
+            if not isinstance(value, list) or not all(_viewable(v, child) for v in value):
+                return False
+        elif not _viewable(value, child):
+            return False
+    return True
+
+
+def parse_completion(data):
+    """What the SDK returns for a chat completion's decoded JSON: a view when one fits."""
+    return FastView(data) if _viewable(data, "ChatCompletion") else build_sdk_object(data)
+
+
+class _Tree:
+    """The JSON root shared by a completion's views, and its SDK object once built."""
+
+    __slots__ = ("raw", "sdk")
+
+    def __init__(self, raw):
+        self.raw, self.sdk = raw, None
+
+    def __reduce__(self):  # copies and pickles carry the JSON, not the cached SDK object
+        return _Tree, (self.raw,)
 
 
 def build_sdk_object(data):
@@ -42,16 +91,17 @@ class FastView:
 
     __slots__ = ("_raw", "_kind", "_tree", "_path", "_kids")
 
+    __hash__ = None  # unhashable, like the SDK's models
+
     def __init__(self, raw, kind="ChatCompletion", tree=None, path=()):
-        for name, value in (("_raw", raw), ("_kind", kind), ("_tree", tree or [raw, None]),
+        for name, value in (("_raw", raw), ("_kind", kind), ("_tree", tree or _Tree(raw)),
                             ("_path", path), ("_kids", {})):
             object.__setattr__(self, name, value)
 
     def _wrap(self, name, value):
         kind = _CHILD.get((self._kind, name))
-        declared = name in _FIELDS.get(self._kind, ())
-        if not declared:
-            return value  # undeclared extras stay plain JSON, as on the SDK object
+        if kind is None:
+            return value  # extras and non-model fields stay plain JSON, as on the SDK object
         path = self._path + (name,)
         if isinstance(value, dict):
             return FastView(value, kind, self._tree, path)
@@ -73,20 +123,36 @@ class FastView:
             return value
         if name in _FIELDS.get(self._kind, ()):
             return None
+        if name in _LATER.get(self._kind, ()):
+            return getattr(self._sdk_object(), name)
         raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
 
     def __setattr__(self, name, value):
         if name.startswith("_"):
             raise AttributeError(name)
         self._raw[name] = value
-        self._kids.pop(name, None)
-        self._tree[1] = None  # rebuild the SDK object on the next str()/model_dump()
+        self._kids[name] = value  # read back as assigned, as on the SDK object
+        self._tree.sdk = None  # rebuild the SDK object on the next str()/model_dump()
+
+    def __reduce__(self):
+        return FastView, (self._raw, self._kind, self._tree, self._path)
+
+    def __copy__(self):  # a copy never shares state with the original (pydantic's copy doesn't either)
+        import copy
+        return copy.deepcopy(self)
+
+    def __eq__(self, other):
+        if isinstance(other, FastView):
+            return self._kind == other._kind and self._raw == other._raw
+        if type(other).__module__.startswith("openai."):
+            return self._sdk_object() == other
+        return NotImplemented
 
     def _sdk_object(self):
         tree = self._tree
-        if tree[1] is None:
-            tree[1] = build_sdk_object(tree[0])
-        node = tree[1]
+        if tree.sdk is None:
+            tree.sdk = build_sdk_object(tree.raw)
+        node = tree.sdk
         for step in self._path:
             node = node[step] if isinstance(step, int) else getattr(node, step)
         return node
