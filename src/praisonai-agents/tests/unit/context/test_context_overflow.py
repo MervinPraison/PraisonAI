@@ -507,23 +507,29 @@ class TestSessionDeduplicationCache:
             for m in out2
         )
 
-    def test_process_returns_deduplicated_messages_when_dedup_saves_tokens(self):
-        """When deduplication removes a message and auto-compact does not run,
-        process() must return the deduplicated list rather than the original."""
-        from praisonaiagents.context.manager import ContextManager
+    def test_fitting_history_preserves_turns_and_distinct_session_owners(self):
+        from praisonaiagents.context.manager import ContextManager, SessionDeduplicationCache
 
-        dup_text = "Repeated paragraph " + ("details " * 40)
-        messages = [
-            {"role": "user", "content": dup_text},
+        cache = SessionDeduplicationCache()
+        first = ContextManager(agent_name="worker", session_cache=cache)
+        second = ContextManager(agent_name="worker", session_cache=cache)
+        paragraph = "Repeated paragraph " + ("details " * 40)
+        history = [
+            {"role": "user", "content": paragraph},
             {"role": "assistant", "content": "ack"},
-            {"role": "user", "content": dup_text},
+            {"role": "user", "content": paragraph},
             {"role": "user", "content": "latest question"},
         ]
-        cm = ContextManager(model="gpt-4o-mini", agent_name="dedup_agent")
-        res = cm.process(messages=messages, system_prompt="sys", tools=[])
-        assert len(res["messages"]) == 3
-        assert res["optimized"] is True
-        assert res["tokens_saved"] > 0
+
+        first.process(history)
+        prior_hits = cache.get_stats()["duplicates_prevented"]
+        same = first.process(history, system_prompt="Instructions")
+        assert same["messages"] == history
+        assert same["tokens_after"] == same["tokens_before"]
+        assert cache.get_stats()["duplicates_prevented"] == prior_hits
+
+        assert second.process(history)["messages"] == history
+        assert cache.get_stats()["duplicates_prevented"] > prior_hits
 
 
 class TestOverflowRecovery:

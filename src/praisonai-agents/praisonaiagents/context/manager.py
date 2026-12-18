@@ -52,22 +52,22 @@ class SessionDeduplicationCache:
         Args:
             max_size: Maximum number of hashes to cache (LRU eviction)
         """
-        self._cache: Dict[str, str] = {}  # hash -> agent_name
+        self._cache: Dict[str, object] = {}  # hash -> owner
         self._lock = threading.Lock()
         self._max_size = max_size
         self._stats = {"duplicates_prevented": 0, "tokens_saved": 0}
     
-    def check_and_add(self, content_hash: str, agent_name: str, tokens: int = 0) -> bool:
+    def check_and_add(self, content_hash: str, agent_name: object, tokens: int = 0) -> bool:
         """
-        Check if content hash exists and add if new.
+        Check whether this hash was registered by another owner.
         
         Args:
             content_hash: Hash of the content
-            agent_name: Name of the agent adding this content
+            agent_name: Identity of the owner adding this content
             tokens: Estimated tokens in this content
             
         Returns:
-            True if duplicate (already exists), False if new
+            True if another owner registered the hash, False otherwise
         """
         with self._lock:
             owner = self._cache.get(content_hash)
@@ -78,6 +78,8 @@ class SessionDeduplicationCache:
 
             if owner is None:
                 # LRU eviction if at capacity
+                if not self._max_size:
+                    return False
                 if len(self._cache) >= self._max_size:
                     # Remove oldest entry
                     oldest_key = next(iter(self._cache))
@@ -284,6 +286,7 @@ class ContextManager:
         
         # Session-level deduplication cache (shared across agents in workflow)
         self._session_cache = session_cache
+        self._session_cache_owner = object()
         
         # Core components
         self._budgeter = ContextBudgeter(
@@ -386,47 +389,33 @@ class ContextManager:
                 details={"utilization": utilization, "threshold": self.config.compact_threshold},
             )
         
-        # Step 1: Deduplicate messages before optimization
-        deduped_messages = self._deduplicate_messages(messages)
-        dedup_before = estimate_messages_tokens(messages)
-        dedup_after = estimate_messages_tokens(deduped_messages)
-        dedup_saved = dedup_before - dedup_after
-        if dedup_saved > 0:
-            self._add_history_event(
-                OptimizationEventType.CAP_OUTPUTS,
-                tokens_before=dedup_before,
-                tokens_after=dedup_after,
-                tokens_saved=dedup_saved,
-                details={"reason": "deduplication", "messages_removed": len(messages) - len(deduped_messages)},
-            )
-            messages = deduped_messages
-            result["messages"] = messages
-            result["optimized"] = True
-            result["tokens_after"] = dedup_after
-            result["tokens_saved"] = dedup_saved
-            self._ledger.track_history(messages)
-            result["utilization"] = self._ledger.get_utilization()
-            result["warnings"] = self._ledger.get_warnings()
-        
-        # Step 2: Auto-compact if needed
+        # Register history in the shared cache and use the candidate only
+        # when the normal compaction path accepts a shorter request.
+        candidate = self._deduplicate_messages(messages)
         if self.config.auto_compact and needs_optimization:
             optimized_messages, opt_result = self._optimize_with_benefit_check(
-                messages,
+                candidate,
                 self._budget.history_budget,
             )
-            
+
             if opt_result and opt_result.tokens_saved > 0:
+                dedup_saved = estimate_messages_tokens(messages) - estimate_messages_tokens(candidate)
+                if dedup_saved > 0:
+                    self._add_history_event(
+                        OptimizationEventType.CAP_OUTPUTS,
+                        tokens_saved=dedup_saved,
+                        details={"reason": "deduplication", "messages_removed": len(messages) - len(candidate)},
+                    )
                 result["messages"] = optimized_messages
                 result["optimized"] = True
-                result["tokens_after"] = opt_result.optimized_tokens
-                result["tokens_saved"] = dedup_saved + opt_result.tokens_saved
                 result["optimization_result"] = opt_result
-                
-                # Update ledger
+
                 self._ledger.track_history(optimized_messages)
+                result["tokens_after"] = self._ledger.get_total()
+                result["tokens_saved"] = result["tokens_before"] - result["tokens_after"]
                 result["utilization"] = self._ledger.get_utilization()
                 result["warnings"] = self._ledger.get_warnings()
-        
+
         # Pre-optimization snapshot
         if self.config.snapshot_timing in ("pre_optimization", "both"):
             self._take_snapshot(messages, tools, trigger, "pre_optimization")
@@ -586,7 +575,7 @@ class ContextManager:
                     if self._session_cache:
                         # Register for cross-agent dedup, but never skip it here.
                         self._session_cache.check_and_add(
-                            content_hash, self.agent_name, estimate_message_tokens(msg)
+                            content_hash, self._session_cache_owner, estimate_message_tokens(msg)
                         )
                     seen_hashes.add(content_hash)
                     result.append(msg)
@@ -600,7 +589,7 @@ class ContextManager:
                 # Check session-level cache for cross-agent deduplication
                 if self._session_cache:
                     tokens = estimate_message_tokens(msg)
-                    if self._session_cache.check_and_add(content_hash, self.agent_name, tokens):
+                    if self._session_cache.check_and_add(content_hash, self._session_cache_owner, tokens):
                         # Duplicate found in session cache - skip
                         logger.debug(f"[Context] Dedup: skipping session duplicate (hash={content_hash[:8]}, agent={self.agent_name}, tokens={tokens})")
                         continue
