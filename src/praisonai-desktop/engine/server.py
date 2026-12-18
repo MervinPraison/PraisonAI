@@ -3916,11 +3916,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _parent_watchdog_exit() -> None:
-    """Stop active trainer/export subprocesses and clean up before hard exit."""
-    try:
-        _stop_everything()
-    except (SystemExit, Exception):  # noqa: BLE001 - best-effort cleanup during parent death
-        pass
+    """Stop the export and clean up before hard exit; active training can be adopted."""
+    if _TRAINER is not None:
+        try:
+            _TRAINER.stop_export()
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup during parent death
+            logging.getLogger(__name__).debug("Could not stop GGUF export during parent exit: %s", exc)
     try:
         clear_lock()
     except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
@@ -3937,10 +3938,9 @@ def _start_parent_watchdog() -> None:
 
     Watches both piped stdin EOF (immediate notification when the OS closes the
     parent's pipe handle on crash/SIGKILL) and parent-PID reparenting as a
-    cross-platform fallback. Stops active training and GGUF export subprocesses
-    via ``_stop_everything()`` and performs best-effort lock cleanup before
-    calling ``os._exit(0)`` so child jobs in their own process sessions never
-    outlive the app on the GPU.
+    cross-platform fallback. Stop the GGUF exporter because export state is
+    held in the engine. Detached training can survive for adoption on restart.
+    Clean up the engine lock and token before calling ``os._exit(0)``.
     """
     if os.environ.get("EXIT_WITH_PARENT") != "1":
         return

@@ -733,37 +733,30 @@ class ShutdownStopsExport(unittest.TestCase):
         self.assertEqual(caught.exception.code, 0)
         self.assertEqual(calls, ["stop", "stop_export"])
 
-    def test_parent_watchdog_exit_stops_trainer_and_export_before_os_exit(self):
+    def test_parent_watchdog_exit_preserves_training_and_attempts_export_cleanup(self):
         if str(ENGINE_DIR) not in sys.path:
             sys.path.insert(0, str(ENGINE_DIR))
         import server
 
         events = []
+        trainer = mock.Mock(spec=["stop", "stop_export"])
 
-        class FlakyTrainer:
-            def stop(self):
-                events.append("stop")
-                raise RuntimeError("stop failed")
+        def failed_export_cleanup():
+            events.append("stop_export")
+            raise RuntimeError("export cleanup failed")
 
-            def stop_export(self):
-                events.append("stop_export")
+        trainer.stop_export.side_effect = failed_export_cleanup
+        with (
+            mock.patch.object(server, "_TRAINER", trainer),
+            mock.patch.object(server, "clear_lock", side_effect=lambda: events.append("clear_lock")),
+            mock.patch.object(server, "clear_engine_token", side_effect=lambda: events.append("clear_token")),
+            mock.patch.object(server.os, "_exit", side_effect=lambda code: events.append(("os._exit", code))),
+        ):
+            server._parent_watchdog_exit()
 
-        previous = server._TRAINER
-        server._TRAINER = FlakyTrainer()
-        try:
-            with mock.patch.object(server, "_stop_everything", wraps=server._stop_everything) as stop_all, \
-                    mock.patch.object(server, "clear_lock", side_effect=lambda: events.append("clear_lock")), \
-                    mock.patch.object(server, "clear_engine_token", side_effect=lambda: events.append("clear_token")), \
-                    mock.patch.object(server.os, "_exit", side_effect=lambda code: events.append(("os._exit", code))):
-                server._parent_watchdog_exit()
-        finally:
-            server._TRAINER = previous
-
-        stop_all.assert_called_once_with()
-        self.assertEqual(
-            events,
-            ["stop", "stop_export", "clear_lock", "clear_token", ("os._exit", 0)],
-        )
+        trainer.stop.assert_not_called()
+        trainer.stop_export.assert_called_once_with()
+        self.assertEqual(events, ["stop_export", "clear_lock", "clear_token", ("os._exit", 0)])
 
     @unittest.skipIf(os.name == "nt", "POSIX stdin pipe EOF watchdog; Windows uses Job Objects")
     def test_parent_stdin_eof_stops_live_export_subprocess(self):
