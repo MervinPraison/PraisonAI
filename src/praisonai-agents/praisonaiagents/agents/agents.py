@@ -379,6 +379,25 @@ def _resolve_coroutine_sync(coro):
     return run_coroutine_from_any_context(coro, timeout=None)
 
 
+class _TaskStopped(Exception):
+    """Internal control-flow signal raised when a failed task stops the team."""
+
+    def __init__(self, task_id, task_name: str, cause: Optional[BaseException] = None):
+        super().__init__(f"Task '{task_name}' failed with on_error='stop'")
+        self.task_id = task_id
+        self.task_name = task_name
+        self.cause = cause
+
+
+def _is_fatal_task_error(exc: BaseException) -> bool:
+    """Return True for exceptions that must always abort the team immediately."""
+    if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+        return True
+    from ..errors import BudgetExceededError
+
+    return isinstance(exc, BudgetExceededError)
+
+
 def _execute_task_handler(agents_instance, task_id):
     """Execute a Task.handler and store the result as the task output.
 
@@ -1959,7 +1978,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = await self.aexecute_task(task_id)
+                task_output = await self._aattempt_execute_task(task_id, task)
                 if task_output and self.completion_checker(task, task_output.raw):
                     # Apply guardrail validation using shared helper (offloaded to
                     # a thread so a blocking LLM guardrail does not stall the loop)
@@ -1974,6 +1993,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         continue
                     
                     task.status = "completed"
+                    task._last_error = None
                     if task._guardrail_fn:
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
@@ -2015,6 +2035,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         if retries == attempt_limit and task.status != "completed":
             task.status = "failed"  # Set failed status to match sync behavior
             logger.info(f"Task {task_id} failed after {retries} attempts.")
+        self._enforce_on_error(task_id, task)
 
     @staticmethod
     async def _gather_with_isolation(coros):
@@ -2124,14 +2145,20 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         for dep in getattr(task, 'context', None) or []:
             dep_id = getattr(dep, 'id', None)
-            if dep_id in self.tasks and self.tasks[dep_id].status == "failed":
+            if (
+                dep_id in self.tasks
+                and self.tasks[dep_id].status == "failed"
+                and not self._should_continue_on_dep_failure(dep_id)
+            ):
                 return True
 
         previous = getattr(task, 'previous_tasks', None) or []
         if previous:
             by_name = {t.name: t for t in self.tasks.values()}
             if any(
-                name in by_name and by_name[name].status == "failed"
+                name in by_name
+                and by_name[name].status == "failed"
+                and not self._should_continue_on_dep_failure(by_name[name].id)
                 for name in previous
             ):
                 return True
@@ -2152,13 +2179,78 @@ class AgentTeam(SpawnAnnounceProtocol):
         return bool(getattr(task, 'skip_on_failure', False)) or \
             getattr(task, 'on_error', 'stop') == 'continue'
 
+    def _attempt_execute_task(self, task_id, task):
+        """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
+        try:
+            return self.execute_task(task_id)
+        except BaseException as exc:
+            if _is_fatal_task_error(exc):
+                raise
+            task._last_error = exc
+            logger.warning(f"Task {task_id} attempt failed: {exc}")
+            return None
+
+    async def _aattempt_execute_task(self, task_id, task):
+        """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
+        try:
+            return await self.aexecute_task(task_id)
+        except BaseException as exc:
+            if _is_fatal_task_error(exc):
+                raise
+            task._last_error = exc
+            logger.warning(f"Task {task_id} attempt failed: {exc}")
+            return None
+
+    def _has_graceful_dependent(self, failed_task) -> bool:
+        """True if a direct dependent of ``failed_task`` opted into continuing."""
+        failed_id = getattr(failed_task, "id", None)
+        failed_name = getattr(failed_task, "name", None)
+        for other_id, other in self.tasks.items():
+            if other is failed_task:
+                continue
+            if not self._should_continue_on_dep_failure(other_id):
+                continue
+            deps = getattr(other, "context", None) or []
+            if any(getattr(dep, "id", None) == failed_id for dep in deps):
+                return True
+            prevs = getattr(other, "previous_tasks", None) or []
+            if failed_name and failed_name in prevs:
+                return True
+        return False
+
+    def _enforce_on_error(self, task_id, task):
+        """Halt the team when a failed task has ``on_error='stop'`` (the default)."""
+        if getattr(task, "status", None) != "failed":
+            return
+        if (
+            getattr(task, "on_error", "stop") == "stop"
+            and not getattr(task, "skip_on_failure", False)
+            and not self._has_graceful_dependent(task)
+        ):
+            for other_id, other in self.tasks.items():
+                if other is task or getattr(other, "status", None) != "not started":
+                    continue
+                if self._deps_failed(other_id) and not self._should_continue_on_dep_failure(other_id):
+                    other.status = "failed"
+            raise _TaskStopped(
+                task_id,
+                getattr(task, "name", None) or str(task_id),
+                getattr(task, "_last_error", None),
+            )
+
     async def arun_all_tasks(self):
         """Async version of run_all_tasks method"""
+        self._team_stopped = False
         # Sync tasks run in executor threads that outlive a cancelled await;
         # the stop scope tells their agent turns to exit (Issue #6266).
         from ..agent.chat_mixin import _stop_scope
         with _stop_scope():
-            return await self._arun_all_tasks()
+            try:
+                return await self._arun_all_tasks()
+            except _TaskStopped as stopped:
+                self._team_stopped = True
+                logger.info(f"Stopping team execution: {stopped}")
+                return None
 
     async def _arun_all_tasks(self):
         process = Process(
@@ -2503,7 +2595,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         }
         
         # By default, return only the final agent's response
-        if not return_dict:
+        if not return_dict and not getattr(self, "_team_stopped", False):
             # Prefer the tracked last real task id (set by hierarchical runs so
             # the synthetic manager_task never masks the real final result);
             # otherwise fall back to the last task in insertion order.
@@ -2615,7 +2707,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = self.execute_task(task_id)
+                task_output = self._attempt_execute_task(task_id, task)
                 if task_output and self.completion_checker(task, task_output.raw):
                     # Apply guardrail validation using shared helper
                     task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
@@ -2630,6 +2722,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                         continue
                     
                     task.status = "completed"
+                    task._last_error = None
                     if task._guardrail_fn:
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
@@ -2673,9 +2766,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         if retries == attempt_limit and task.status != "completed":
             task.status = "failed"  # Set failed status
             logger.info(f"Task {task_id} failed after {retries} attempts.")
+        self._enforce_on_error(task_id, task)
 
     def run_all_tasks(self):
         """Synchronous version of run_all_tasks method"""
+        self._team_stopped = False
         # The sync entry point (.start()/.run()) drives tasks one at a time and
         # cannot batch async_execution=True tasks via asyncio.gather the way
         # arun_all_tasks does. Warn once so the parallel fan-out feature the
@@ -2698,34 +2793,38 @@ class AgentTeam(SpawnAnnounceProtocol):
             max_iter=self.max_iter,
         )
         
-        if self.process == "workflow":
-            for task_id in process.workflow():
-                if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
-                    self.tasks[task_id].status = "failed"
-                    continue
-                self.run_task(task_id)
-        elif self.process == "sequential":
-            for task_id in process.sequential():
-                self.run_task(task_id)
-        elif self.process == "hierarchical":
-            # See arun_all_tasks: capture the last real task id before the
-            # synthetic manager_task is injected so the return path doesn't
-            # surface the Manager's own generic output.
-            self._last_real_task_id = self._last_hierarchical_task_id()
-            # Drive the generator manually so the real id assigned to the yielded
-            # synthetic manager_task is sent back via .send(). A plain `for` only
-            # calls __next__() (i.e. send(None)), leaving manager_task_id
-            # permanently None and defeating the generator's self-delegation guard.
-            gen = process.hierarchical()
-            try:
-                task_id = next(gen)
-                while True:
-                    if isinstance(task_id, Task):
-                        task_id = self.add_task(task_id)
+        try:
+            if self.process == "workflow":
+                for task_id in process.workflow():
+                    if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
+                        self.tasks[task_id].status = "failed"
+                        continue
                     self.run_task(task_id)
-                    task_id = gen.send(task_id)
-            except StopIteration:
-                pass
+            elif self.process == "sequential":
+                for task_id in process.sequential():
+                    self.run_task(task_id)
+            elif self.process == "hierarchical":
+                # See arun_all_tasks: capture the last real task id before the
+                # synthetic manager_task is injected so the return path doesn't
+                # surface the Manager's own generic output.
+                self._last_real_task_id = self._last_hierarchical_task_id()
+                # Drive the generator manually so the real id assigned to the yielded
+                # synthetic manager_task is sent back via .send(). A plain `for` only
+                # calls __next__() (i.e. send(None)), leaving manager_task_id
+                # permanently None and defeating the generator's self-delegation guard.
+                gen = process.hierarchical()
+                try:
+                    task_id = next(gen)
+                    while True:
+                        if isinstance(task_id, Task):
+                            task_id = self.add_task(task_id)
+                        self.run_task(task_id)
+                        task_id = gen.send(task_id)
+                except StopIteration:
+                    pass
+        except _TaskStopped as stopped:
+            self._team_stopped = True
+            logger.info(f"Stopping team execution: {stopped}")
 
     def to_graph(self) -> Dict[str, Any]:
         """This team's definition as graph data (``praisonai.graph/1``).
@@ -3040,7 +3139,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         }
         
         # By default, return only the final agent's response
-        if not return_dict:
+        if not return_dict and not getattr(self, "_team_stopped", False):
             # Prefer the tracked last real task id (set by hierarchical runs so
             # the synthetic manager_task never masks the real final result);
             # otherwise fall back to the last task in insertion order.

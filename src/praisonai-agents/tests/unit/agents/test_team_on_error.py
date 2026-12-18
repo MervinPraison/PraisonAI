@@ -1,0 +1,175 @@
+"""Regression tests for AgentTeam Task.on_error / skip_on_failure handling (#7816 Gap 2)."""
+
+import asyncio
+
+import pytest
+from praisonaiagents import Agent, AgentTeam, Task
+from praisonaiagents.errors import BudgetExceededError
+
+
+def _patch_fake_chat(monkeypatch, calls, fail_names=()):
+    def fake_chat(self, prompt, *args, **kwargs):
+        calls.append(self.name)
+        return None if self.name in fail_names else f"OUT-{self.name}"
+
+    async def fake_achat(self, prompt, *args, **kwargs):
+        return fake_chat(self, prompt, *args, **kwargs)
+
+    monkeypatch.setattr(Agent, "chat", fake_chat)
+    monkeypatch.setattr(Agent, "achat", fake_achat)
+
+
+def _run(team, entry, **kwargs):
+    if entry == "astart":
+        return asyncio.run(team.astart(**kwargs))
+    return team.start(**kwargs)
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize(
+    ("on_error", "skip_on_failure"),
+    [("continue", True), ("continue", False), ("stop", True)],
+)
+def test_on_error_continue_retries_raising_handler_and_continues(
+    monkeypatch, entry, on_error, skip_on_failure
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-offline")
+    calls = []
+    _patch_fake_chat(monkeypatch, calls)
+
+    def boom(ctx):
+        calls.append("handler")
+        raise ConnectionError("enrichment API down")
+
+    steady = Agent(name="steady", instructions="s", output="silent")
+    t1 = Task(
+        name="enrich",
+        description="enrich",
+        expected_output="x",
+        handler=boom,
+        on_error=on_error,
+        skip_on_failure=skip_on_failure,
+        max_retries=3,
+        retry_delay=0,
+        async_execution=(entry == "astart"),
+    )
+    t2 = Task(
+        name="report",
+        description="report",
+        expected_output="x",
+        agent=steady,
+    )
+
+    team = AgentTeam(agents=[steady], tasks=[t1, t2], output="silent")
+    result = _run(team, entry)
+
+    assert calls == ["handler", "handler", "handler", "steady"]
+    assert t1.status == "failed"
+    assert isinstance(getattr(t1, "_last_error", None), ConnectionError)
+    assert t2.status == "completed"
+    assert result == "OUT-steady"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+@pytest.mark.parametrize("return_dict", [True, False])
+def test_on_error_stop_halts_team_after_failed_task(monkeypatch, entry, return_dict):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-offline")
+    calls = []
+    _patch_fake_chat(monkeypatch, calls, fail_names=("dud",))
+
+    gather = Agent(name="gather", instructions="gather", output="silent")
+    dud = Agent(name="dud", instructions="dud", output="silent")
+    publish = Agent(name="publish", instructions="publish", output="silent")
+
+    t0 = Task(name="gather", description="gather", expected_output="x", agent=gather)
+    t1 = Task(
+        name="compliance_check",
+        description="check",
+        expected_output="x",
+        agent=dud,
+        on_error="stop",
+        max_retries=1,
+        retry_delay=0,
+        async_execution=(entry == "astart"),
+    )
+    t2 = Task(
+        name="publish",
+        description="publish",
+        expected_output="x",
+        agent=publish,
+        context=[t0],
+    )
+
+    team = AgentTeam(agents=[gather, dud, publish], tasks=[t0, t1, t2], output="silent")
+    result = _run(team, entry, return_dict=return_dict)
+
+    assert calls == ["gather", "dud"]
+    assert t0.status == "completed"
+    assert t1.status == "failed"
+    assert t2.status == "not started"
+    assert isinstance(result, dict)
+    assert result["task_status"][t1.id] == "failed"
+    assert result["task_status"][t2.id] == "not started"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_on_error_stop_retries_raising_handler_then_stops_team(monkeypatch, entry):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-offline")
+    calls = []
+    _patch_fake_chat(monkeypatch, calls)
+
+    def boom(ctx):
+        calls.append("boom")
+        raise RuntimeError("upstream 503")
+
+    after = Agent(name="after", instructions="after", output="silent")
+    t1 = Task(
+        name="gate",
+        description="gate",
+        expected_output="x",
+        handler=boom,
+        on_error="stop",
+        max_retries=2,
+        retry_delay=0,
+        async_execution=(entry == "astart"),
+    )
+    t2 = Task(
+        name="publish",
+        description="publish",
+        expected_output="x",
+        agent=after,
+    )
+
+    team = AgentTeam(agents=[after], tasks=[t1, t2], output="silent")
+    result = _run(team, entry, return_dict=True)
+
+    assert calls == ["boom", "boom"]
+    assert t1.status == "failed"
+    assert isinstance(getattr(t1, "_last_error", None), RuntimeError)
+    assert t2.status != "completed"
+    assert result["task_status"][t1.id] == "failed"
+    assert result["task_status"][t2.id] != "completed"
+
+
+@pytest.mark.parametrize("entry", ["start", "astart"])
+def test_budget_exceeded_error_propagates_even_with_on_error_continue(monkeypatch, entry):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-offline")
+
+    def over_budget(ctx):
+        raise BudgetExceededError("budget exhausted")
+
+    dummy = Agent(name="dummy", instructions="d", output="silent")
+    t1 = Task(
+        name="expensive",
+        description="expensive",
+        expected_output="x",
+        handler=over_budget,
+        on_error="continue",
+        skip_on_failure=True,
+        max_retries=3,
+        retry_delay=0,
+        async_execution=(entry == "astart"),
+    )
+    team = AgentTeam(agents=[dummy], tasks=[t1], output="silent")
+    with pytest.raises(BudgetExceededError):
+        _run(team, entry)
