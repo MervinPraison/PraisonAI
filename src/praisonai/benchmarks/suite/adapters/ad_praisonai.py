@@ -29,6 +29,7 @@ def info():
     today's path never does. It cannot tell which transport carried each request.
     """
     import sys
+    sdk_loaded = "openai" in sys.modules  # read first: the flag lookup below imports SDK modules
     try:  # the SDK's own reading of the flag, where the installed version has one
         from praisonaiagents.llm._fast_client import native_flag_on
     except ImportError:
@@ -36,7 +37,7 @@ def info():
             return os.environ.get("PRAISONAI_NATIVE", "").strip().lower() in ("1", "true", "yes", "on")
     if not native_flag_on():
         return {}
-    return {"native_active": "openai" not in sys.modules}
+    return {"native_active": not sdk_loaded}
 
 
 def make_agent(instructions, tools=False):
