@@ -104,6 +104,21 @@ async function resolveImageModel(modelString: string) {
  * ```
  */
 export async function generateImage(options: GenerateImageOptions): Promise<GenerateImageResult> {
+  // Use the native queued API without loading a second provider or retrying a paid submission.
+  if (options.model.startsWith('pixelrouter/')) {
+    if ((options.n ?? 1) !== 1 || options.size || options.seed !== undefined || options.headers || options.providerOptions || options.maxRetries) {
+      throw new Error('Pixel Router accepts one text prompt and aspectRatio. Leave retries disabled.');
+    }
+    const { pixelRouter, downloadMedia } = await import('./pixelrouter');
+    const model = options.model.slice('pixelrouter/'.length);
+    if (!model) throw new Error('Use pixelrouter/auto or pixelrouter/vendor/model');
+    const result = await pixelRouter(undefined, options.abortSignal).generate({
+      type: 'image', model, prompt: options.prompt, aspect_ratio: options.aspectRatio ?? '1:1',
+    });
+    const { buffer, mimeType } = await downloadMedia(result.url, 'image', options.abortSignal);
+    return { images: [{ uint8Array: buffer, base64: buffer.toString('base64'), mimeType }], warnings: [] };
+  }
+
   const sdk = await requireAISDK('aiGenerateImage');
 
   const model = await resolveImageModel(options.model);
