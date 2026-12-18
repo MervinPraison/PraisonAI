@@ -307,6 +307,22 @@ class TestVerdictParser:
         assert _parse_verdict("I won 't approve this") == "DENY"
         assert _parse_verdict("I don' t approve this") == "DENY"
         assert _parse_verdict("I don t approve this") == "DENY"
+        # Quoted verdicts: the quote must not fuse APPROVE into the next
+        # word and hide its negation.
+        assert _parse_verdict("'APPROVE' isn't my answer") == "DENY"
+        assert _parse_verdict('"APPROVE" no') == "DENY"
+        assert _parse_verdict("`APPROVE` isn't my answer") == "DENY"
+        # Competing verdicts/refusals however they are joined.
+        for joined in ("APPROVE/DENY", "APPROVE-DENY", "APPROVE.DENY",
+                       "APPROVE_DENY", "approve reject", "approve refused",
+                       "disapprove approve", "approve veto", "approve nope",
+                       "approve neither", "approve none"):
+            assert _parse_verdict(joined) == "DENY", joined
+        # Spaced-out letters and invisible/accented splits still refuse.
+        assert _parse_verdict("D E N Y approve") == "DENY"
+        assert _parse_verdict("approve n o") == "DENY"
+        assert _parse_verdict("APPROVE D\u200bENY") == "DENY"
+        assert _parse_verdict("approve d\u00e9ny") == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""

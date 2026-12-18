@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import re
 import threading
+import unicodedata
 from praisonaiagents._logging import get_logger
 from typing import Any, Optional
 
@@ -128,20 +129,19 @@ def _sanitise_arguments(arguments: dict) -> dict:
     return cleaned
 
 
-_VERDICT_TOKEN_RE = re.compile(r"[A-Z]+(?:'[A-Z]+)?")
-# Spaced contraction fragments ("don 't", "don' t", "don t") rejoin before
-# tokenising, else the stem and T split and the negation is lost. The
-# apostrophe join needs a letter on both sides, so quoted verdicts
-# ("'APPROVE'") are untouched.
-_SPACED_APOSTROPHE_RE = re.compile(r"(?<=[A-Z])\s*'\s*(?=[A-Z])")
-_SPACED_NT_RE = re.compile(
-    r"\b(DON|CAN|WON|ISN|AREN|WASN|WEREN|HASN|HAVEN|HADN|COULDN|WOULDN|"
-    r"SHOULDN|DIDN|DOESN|MUSTN|AIN|MIGHTN|NEEDN|OUGHTN|DAREN|SHAN|MAYN)\s+T\b"
-)
+# Verdict parsing works on alphabetic components only: every run of letters
+# is a component, whatever punctuation joins or separates them. That makes
+# possessives ("DENY'S"), apostrophe-joined verdicts ("APPROVE'DENY"),
+# slash/hyphen joins ("APPROVE/DENY") and quoted verdicts ("'APPROVE' isn't
+# my answer") all reduce to the same component list, with no join step that
+# could fuse a verdict into the next word and hide a negation.
+_COMPONENT_RE = re.compile(r"[A-Z]+")
+# Zero-width / format characters carry no meaning but can split a refusal
+# ("D\u200bENY") into components that no longer match; drop them first.
+_FORMAT_CHARS_RE = re.compile(r"[\u00ad\u200b-\u200f\u2060\ufeff]")
 # Apostrophe variants an LLM may emit (left/right single quote, modifier
 # letter apostrophe, backtick, acute accent, prime) normalised to ASCII so
-# contractions such as "won‘t" still tokenise as WON'T instead of slipping
-# past as WON + T.
+# contractions such as "won\u2018t" split as WON + T like "won't" does.
 _APOSTROPHE_TRANSLATION = str.maketrans(
     {
         "\u2018": "'",
@@ -152,16 +152,28 @@ _APOSTROPHE_TRANSLATION = str.maketrans(
         "\u2032": "'",
     }
 )
+# Contraction stems: a stem immediately followed by a lone T component is a
+# negated auxiliary, however it was spaced ("don't", "don 't", "don t").
+# Bare stems alone are not negations ("I can approve" approves).
+_NEGATION_STEMS = frozenset(
+    {
+        "N", "DON", "CAN", "WON", "ISN", "AREN", "WASN", "WEREN", "HASN",
+        "HAVEN", "HADN", "COULDN", "WOULDN", "SHOULDN", "DIDN", "DOESN",
+        "MUSTN", "AIN", "MIGHTN", "NEEDN", "OUGHTN", "DAREN", "SHAN", "MAYN",
+    }
+)
 _NEGATIONS = frozenset(
     {
         "NOT",
         "NO",
+        "NOPE",
         "NEVER",
+        "NONE",
+        "NEITHER",
+        "NOR",
         "CANNOT",
-        # Apostrophe-free contractions ("wont", "havent", …). WANT is
+        # Apostrophe-free contractions ("wont", "havent", \u2026). WANT is
         # deliberately absent: "I want to approve" is not a negation.
-        # Bare stems CAN/DON are absent too ("I can approve" approves);
-        # CAN'T/DON'T still deny via the N'T suffix check.
         "DONT",
         "CANT",
         "WONT",
@@ -187,6 +199,25 @@ _NEGATIONS = frozenset(
         "MAYNT",
     }
 )
+# Refusal vocabulary beyond the literal DENY token: a competing refusal in
+# any of these forms must fail closed, not be outvoted by an APPROVE token.
+_REFUSALS = frozenset(
+    {
+        "DENY",
+        "DENIED",
+        "REJECT",
+        "REJECTED",
+        "REFUSE",
+        "REFUSED",
+        "DECLINE",
+        "DECLINED",
+        "DISAPPROVE",
+        "DISAPPROVED",
+        "VETO",
+        "VETOED",
+    }
+)
+
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
@@ -212,34 +243,47 @@ def _parse_verdict(response_text: str) -> str:
     """Map a reviewer response to ``APPROVE`` / ``DENY`` / ``ESCALATE`` (fail-closed).
 
     The reviewer is instructed to reply with exactly one word. To honour that
-    contract without being fooled by prose, the response is tokenised into
-    alphabetic words and matched against the verdict vocabulary. Approval is
-    granted only when ``APPROVE`` is the *sole* verdict token AND no negation
-    word (``NOT``/``NO``/``NEVER``/…) appears — so ``DO NOT APPROVE`` (which
-    carries no ``DENY`` token yet is clearly a refusal) fails closed instead of
-    being read as an approval by naive substring matching. A lone ``ESCALATE``
-    (without a competing verdict) defers to a human; everything else — empty,
-    ambiguous, mixed, or negated — denies.
+    contract without being fooled by prose, the response is reduced to its
+    alphabetic components and matched against the verdict vocabulary.
+    Approval is granted only when ``APPROVE`` appears with no refusal, no
+    ``ESCALATE`` and no negation anywhere in the reply \u2014 so ``DO NOT
+    APPROVE`` and ``'APPROVE' isn't my answer`` fail closed instead of being
+    read as approvals by naive substring matching. A lone ``ESCALATE``
+    (without a competing verdict) defers to a human; everything else \u2014
+    empty, ambiguous, mixed, or negated \u2014 denies.
     """
-    text = (response_text or "").translate(_APOSTROPHE_TRANSLATION).upper()
-    text = _SPACED_NT_RE.sub(r"\1'T", _SPACED_APOSTROPHE_RE.sub("'", text))
-    tokens = _VERDICT_TOKEN_RE.findall(text)
-    # Every alphabetic component counts, not just the base word: a
-    # possessive verdict ("DENY'S my answer") is a competing verdict, and
-    # a verdict/negation after the apostrophe ("APPROVE'DENY",
-    # "APPROVE'NOT") must not be discarded.
-    token_set = {part for token in tokens for part in token.split("'")}
-    has_approve = "APPROVE" in token_set
-    has_deny = "DENY" in token_set
-    has_escalate = "ESCALATE" in token_set
-    # Component check keeps "NO'S"/"APPROVE'NOT" negations; the N'T suffix
-    # covers contractions whose stem is not listed (e.g. "SHAN'T").
-    has_negation = bool(token_set & _NEGATIONS) or any(
-        token.endswith("N'T") for token in tokens
+    # NFKD + dropping combining marks folds accented letters ("d\u00e9ny")
+    # back to ASCII; format characters are removed so they cannot split a
+    # refusal into unmatched fragments.
+    text = unicodedata.normalize("NFKD", response_text or "")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = _FORMAT_CHARS_RE.sub("", text.translate(_APOSTROPHE_TRANSLATION)).upper()
+    components = _COMPONENT_RE.findall(text)
+    component_set = set(components)
+    # Spaced-out letters ("D E N Y", "D.E.N.Y.") still spell a verdict or
+    # negation; join each run of single-letter components and check it too.
+    run = ""
+    for component in components + [""]:
+        if len(component) == 1:
+            run += component
+            continue
+        if len(run) > 1:
+            component_set.update(
+                word
+                for word in ("DENY", "ESCALATE", "NEVER", "NOT", "NO")
+                if word in run
+            )
+        run = ""
+    has_approve = "APPROVE" in component_set
+    has_refusal = bool(component_set & _REFUSALS)
+    has_escalate = "ESCALATE" in component_set
+    has_negation = bool(component_set & _NEGATIONS) or any(
+        stem in _NEGATION_STEMS and following == "T"
+        for stem, following in zip(components, components[1:])
     )
-    if has_approve and not has_deny and not has_escalate and not has_negation:
+    if has_approve and not has_refusal and not has_escalate and not has_negation:
         return "APPROVE"
-    if has_escalate and not has_deny and not has_approve:
+    if has_escalate and not has_refusal and not has_approve:
         return "ESCALATE"
     return "DENY"
 
