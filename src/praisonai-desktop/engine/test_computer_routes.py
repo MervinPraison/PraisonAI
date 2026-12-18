@@ -3131,13 +3131,17 @@ class ComputerRoutesTests(unittest.TestCase):
                 return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
             ),
         ):
-            # Start session -> pause -> run task -> MUST resume same session_id (not supersede!)
-            st_s, body_s, _ = self._call_json(
-                "POST",
-                "/computer/session",
-                {"action": "start", "mode": "drive"},
-                headers=self._auth_headers(),
-            )
+            # These synthetic ID parts match the card filter if joined with a hyphen.
+            with (
+                mock.patch.object(computer_mod.time, "time", return_value=1797592475),
+                mock.patch.object(computer_mod.uuid, "uuid4", return_value=mock.Mock(hex="00000007")),
+            ):
+                st_s, body_s, _ = self._call_json(
+                    "POST",
+                    "/computer/session",
+                    {"action": "start", "mode": "drive"},
+                    headers=self._auth_headers(),
+                )
             self.assertEqual(st_s, 200)
             orig_sid = body_s.get("session_id")
             self.assertTrue(orig_sid)

@@ -495,6 +495,10 @@ body.studio .inner.studio-wrap{max-width:52rem}
 .tnote{font-size:.76rem;color:var(--bad);margin-top:.6rem}
 .tnote:empty{display:none}
 #tError{white-space:pre-line}
+#tExport{font-size:.76rem;margin-top:.6rem;white-space:pre-line;overflow-wrap:anywhere}
+#tExport:empty{display:none}
+#tExport.bad{color:var(--bad)}
+.trun .tbtn{font-size:.7rem;padding:.2rem .55rem}
 
 /* Utility classes standing in for inline style attributes.
    A style="" attribute is governed by style-src, and Tauri stamps a nonce on
@@ -776,6 +780,7 @@ body.studio .inner.studio-wrap{max-width:52rem}
         <div class="tcard" id="tHistoryCard" hidden>
           <div class="sectlbl runshd">Previous runs</div>
           <div id="tHistory"></div>
+          <p id="tExport" role="status" aria-live="polite"></p>
         </div>
       </div>
     </section>
@@ -3978,10 +3983,66 @@ async function loadHistory(){
       meta.textContent=[run.last_loss!=null?`loss ${run.last_loss.toFixed(4)}`:null,
                         formatElapsed(run.elapsed)].filter(Boolean).join(' · ');
       row.append(pill,id,grow,meta);
+      if(run.state==='done'){
+        const exp=document.createElement('button');
+        exp.type='button'; exp.className='tbtn ghost'; exp.textContent='Export GGUF';
+        exp.disabled=exportPending;
+        exp.addEventListener('click',()=>exportRun(run.id));
+        row.append(exp);
+      }
       if(run.error){ row.title=run.error; }
       tHistory.appendChild(row);
     });
   }catch(e){ /* the history is a convenience; a failure here must not block training */ }
+}
+
+/* GGUF export of a finished run, via `praisonai-train export gguf` in the engine.
+   Started only by this button; the engine refuses it while the GPU is busy. */
+const tExport=document.getElementById('tExport');
+let exportPending=false;
+function showExport(runId,exp){
+  tExport.classList.toggle('bad',exp.state==='failed');
+  tExport.textContent=exp.state==='running'?`Exporting ${runId} to GGUF (${exp.quant})…`
+    :exp.state==='done'?`Exported ${runId}:\n${exp.artifacts.join('\n')}`
+    :`Export of ${runId} failed: ${exp.error}`;
+}
+function setExportPending(pending){
+  exportPending=pending;
+  for(const button of tHistory.querySelectorAll('button')) button.disabled=pending;
+}
+async function exportRun(runId){
+  if(exportPending) return;
+  setExportPending(true);
+  const finish=()=>setExportPending(false);
+  const base=`http://127.0.0.1:${PORT}/train/export`;
+  try{
+    const res=await engineFetch(`${base}/${encodeURIComponent(runId)}`,{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({quant:'q4_k_m'})});
+    const body=await res.json();
+    if(!res.ok) throw new Error(body.error||`the engine refused the export (${res.status})`);
+    showExport(runId,body.export);
+    let retry=0;
+    const poll=async()=>{
+      try{
+        const res=await engineFetch(`${base}?run=${encodeURIComponent(runId)}`);
+        const data=await res.json();
+        if(!res.ok||!data.export) throw new Error(data.error||'the export status is unavailable');
+        retry=0;
+        showExport(runId,data.export);
+        if(data.export.state==='running'){ setTimeout(poll,1000); return; }
+      }catch(err){
+        if(++retry<=3){ setTimeout(poll,3000); return; }
+        tExport.classList.add('bad');
+        tExport.textContent=`Could not check export ${runId}: ${err.message}`;
+      }
+      finish();
+    };
+    setTimeout(poll,1000);
+  }catch(err){
+    tExport.classList.add('bad');
+    tExport.textContent=`Could not export ${runId}: ${err.message}`;
+    finish();
+  }
 }
 
 async function refreshTraining(){
