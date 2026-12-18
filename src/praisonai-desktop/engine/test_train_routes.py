@@ -473,6 +473,66 @@ class TrainConcurrency(unittest.TestCase):
         self.assertIsNone(self.engine.proc.poll(), "the engine process exited")
 
 
+class GgufExportRoutes(unittest.TestCase):
+    """POST /train/export/<run> then poll GET /train/export?run=<run>."""
+
+    # One script plays both subcommands, as praisonai_train does.
+    FIXTURE = (
+        "import os, sys\n"
+        "if sys.argv[1] == 'llm':\n"
+        "    os.makedirs('lora_model')\n"
+        "    sys.exit(0)\n"
+        "model = sys.argv[sys.argv.index('--model-dir') + 1]\n"
+        "if sys.argv[sys.argv.index('--quant') + 1] == 'q8_0':\n"
+        "    print('llama.cpp could not be built')\n"
+        "    sys.exit(1)\n"
+        "os.makedirs(os.path.join(model, 'gguf'))\n"
+        "open(os.path.join(model, 'gguf', 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = EngineProcess(_python(cls.FIXTURE) + " llm")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def _finished_run(self):
+        status, body = self.engine.request("/train/start", {"config": CONFIG})
+        self.assertEqual(status, 200, body)
+        run_id = body["run"]["id"]
+        self.assertTrue(_wait(lambda: (self.engine.request("/train/status")[1]
+                                       .get("run") or {}).get("state") == "done"))
+        return run_id
+
+    def _exported(self, run_id, quant):
+        status, body = self.engine.request(f"/train/export/{run_id}", {"quant": quant})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["export"]["state"], "running")
+        poll = lambda: self.engine.request(f"/train/export?run={run_id}")[1]["export"]
+        self.assertTrue(_wait(lambda: poll()["state"] != "running"))
+        return poll()
+
+    def test_a_finished_run_exports_and_reports_the_gguf(self):
+        export = self._exported(self._finished_run(), "q4_k_m")
+        self.assertEqual(export["state"], "done", export)
+        self.assertTrue(export["artifacts"][0].endswith("model.Q4_K_M.gguf"), export)
+
+    def test_a_failed_export_reports_the_exporter_message(self):
+        export = self._exported(self._finished_run(), "q8_0")
+        self.assertEqual(export["state"], "failed")
+        self.assertIn("llama.cpp", export["error"])
+
+    def test_unknown_runs_and_bad_quants_are_refused(self):
+        status, _ = self.engine.request("/train/export/no-such-run", {"quant": "q4_k_m"})
+        self.assertEqual(status, 404)
+        status, _ = self.engine.request("/train/export?run=no-such-run")
+        self.assertEqual(status, 404)
+        status, body = self.engine.request(
+            f"/train/export/{self._finished_run()}", {"quant": "iq1_s"})
+        self.assertEqual(status, 400, body)
+
+
 class ChatsListing(unittest.TestCase):
     """A stray file in chats/ must not drop the connection.
 

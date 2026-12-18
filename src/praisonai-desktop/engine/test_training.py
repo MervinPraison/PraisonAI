@@ -1215,5 +1215,121 @@ class Preflight(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 3, out.stderr)
 
+
+# Stands in for `praisonai-train export gguf`: the real argv reaches it, only
+# the interpreter and module are substituted through PRAISONAI_TRAIN_CMD.
+FIXTURE_EXPORTER = """\
+import os, sys, time
+args = sys.argv[1:]
+assert args[:2] == ["export", "gguf"], args
+model, quant = args[args.index("--model-dir") + 1], args[args.index("--quant") + 1]
+assert os.path.isfile(args[args.index("--config") + 1])
+if quant == "q8_0":
+    print("Not enough disk space for GGUF export: need 9.0 GiB, have 2.0 GiB")
+    sys.exit(1)
+if quant == "q5_k_m":
+    time.sleep(3)
+if quant != "f16":
+    os.makedirs(os.path.join(model, "gguf"), exist_ok=True)
+    open(os.path.join(model, "gguf", "model.Q4_K_M.gguf"), "wb").write(b"GGUF")
+    open(os.path.join(model, "gguf", "Modelfile"), "w").write("FROM ./model.Q4_K_M.gguf\\n")
+print("Exported model to gguf.")
+"""
+
+
+class GgufExport(unittest.TestCase):
+    """Exporting a finished run's model through the Train CLI."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="praison-export-")
+        self.scripts = tempfile.mkdtemp(prefix="praison-export-fixture-")
+        script = os.path.join(self.scripts, "exporter.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(FIXTURE_EXPORTER)
+        env = mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{script}" llm'})
+        env.start()
+        self.addCleanup(env.stop)
+        self.trainer = training.Trainer(self.home, sys.executable)
+        self.trainer.command_builder = _script("import os; os.makedirs('lora_model')")
+
+    def tearDown(self):
+        self.trainer.stop()
+        self.trainer.stop_export()
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.scripts, ignore_errors=True)
+
+    def _finished_run(self, **config):
+        run = self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d.json", **config})
+        self.assertTrue(_wait(lambda: run.state in training.TERMINAL), run.state)
+        self.assertEqual(run.state, training.DONE, run.error)
+        return run
+
+    def _export(self, run, quant):
+        self.trainer.export_gguf(run.id, quant)
+        self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING), run.export)
+        return run.export
+
+    def test_a_successful_export_reports_its_artifacts_inside_the_run(self):
+        run = self._finished_run()
+        export = self._export(run, "q4_k_m")
+        self.assertEqual(export["state"], training.DONE, export)
+        names = sorted(os.path.basename(p) for p in export["artifacts"])
+        self.assertEqual(names, ["Modelfile", "model.Q4_K_M.gguf"])
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        for path in export["artifacts"]:
+            self.assertTrue(os.path.realpath(path).startswith(run_dir + os.sep), path)
+
+    def test_a_failed_export_says_why(self):
+        export = self._export(self._finished_run(), "q8_0")
+        self.assertEqual(export["state"], training.FAILED)
+        self.assertIn("Not enough disk space", export["error"])
+        self.assertEqual(export["artifacts"], [])
+
+    def test_an_export_that_writes_no_gguf_is_not_reported_done(self):
+        export = self._export(self._finished_run(), "f16")
+        self.assertEqual(export["state"], training.FAILED)
+        self.assertIn("no .gguf", export["error"])
+
+    def test_a_second_export_while_one_runs_is_refused(self):
+        run = self._finished_run()
+        self.trainer.export_gguf(run.id, "q5_k_m")
+        with self.assertRaises(RuntimeError):
+            self.trainer.export_gguf(run.id, "q4_k_m")
+        self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING))
+
+    def test_quitting_ends_a_live_export(self):
+        run = self._finished_run()
+        self.trainer.export_gguf(run.id, "q5_k_m")
+        self.assertTrue(_wait(lambda: self.trainer._export_proc is not None))
+        self.trainer.stop_export()
+        self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING, 2.5))
+        self.assertEqual(run.export["state"], training.FAILED)
+
+    def test_unsupported_exports_are_refused_before_anything_runs(self):
+        run = self._finished_run()
+        with self.assertRaises(LookupError):
+            self.trainer.export_gguf("no-such-run")
+        with self.assertRaises(ValueError):
+            self.trainer.export_gguf(run.id, "q4_k_m --hf me/x")
+        remote = self._finished_run(remote={"host": "gpubox"})
+        with self.assertRaisesRegex(ValueError, "remote"):
+            self.trainer.export_gguf(remote.id)
+        escaped = self._finished_run(final_model_dir="..")
+        with self.assertRaisesRegex(ValueError, "no trained model"):
+            self.trainer.export_gguf(escaped.id)
+        with mock.patch.dict(os.environ, {"PRAISONAI_TRAIN_CMD": f'"{sys.executable}" x.py'}):
+            with self.assertRaisesRegex(ValueError, "must end in `llm`"):
+                self.trainer.export_gguf(run.id)
+        self.assertTrue(all(r.export is None for r in self.trainer.history))
+
+    def test_an_unfinished_run_cannot_be_exported(self):
+        self.trainer.command_builder = _script("import sys; sys.exit(1)")
+        run = self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d.json"})
+        self.assertTrue(_wait(lambda: run.state in training.TERMINAL))
+        with self.assertRaisesRegex(ValueError, "only a finished run"):
+            self.trainer.export_gguf(run.id)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2904,6 +2904,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, 404)
             return
 
+        if route == "/train/export":
+            run_id = (parse_qs(urlparse(self.path).query).get("run") or [""])[0]
+            run = self._training().get(run_id)
+            if run is None:
+                self._json({"ok": False, "error": "no such run"}, 404)
+                return
+            self._json({"ok": True, "export": run.export})
+            return
+
         if self.path == "/train/runs":
             # list() first: history is a bounded deque, which cannot be
             # sliced. The cap is MAX_HISTORY, so this slice is belt and braces.
@@ -3297,6 +3306,21 @@ class Handler(BaseHTTPRequestHandler):
             self._drain()
             status = self._bots().stop_gateway()
             self._json({"ok": True, "gateway": status})
+            return
+
+        if route.startswith("/train/export/"):
+            run_id = unquote(route[len("/train/export/"):].strip("/"))
+            quant = self._body().get("quant") or "q4_k_m"
+            try:
+                export = self._training().export_gguf(run_id, quant)
+            except LookupError as exc:
+                self._json({"ok": False, "error": str(exc)}, 404)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except RuntimeError as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+            else:
+                self._json({"ok": True, "export": export})
             return
 
         if route == "/train/preflight":
@@ -3954,6 +3978,7 @@ def main():
         if _TRAINER is not None:
             try:
                 _TRAINER.stop()
+                _TRAINER.stop_export()
             except Exception:  # noqa: BLE001 - never block the quit
                 pass
         sys.exit(0)

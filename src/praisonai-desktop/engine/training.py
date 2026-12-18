@@ -176,6 +176,7 @@ class Run:
         # an unrelated process. The start time pins which process the pid meant,
         # exactly as src-tauri/src/adopt.rs does for the engine.
         self.pid_start = None
+        self.export = None           # the latest GGUF export of this run, if any
         self._lock = threading.Lock()
 
     # -- event history --------------------------------------------------
@@ -237,6 +238,7 @@ class Trainer:
         self.command_builder = command_builder
         self.dir = os.path.join(str(home), "runs")
         self.current = None
+        self._export_proc = None     # the live `export gguf` child, if any
         # Finished runs are kept so the history list can show them, but not
         # without limit -- each retains its event ring and metric series.
         self.history = collections.deque(maxlen=MAX_HISTORY)
@@ -600,6 +602,115 @@ class Trainer:
             if run.id == run_id:
                 return run
         return None
+
+    # -- exporting -------------------------------------------------------
+    def export_gguf(self, run_id, quant="q4_k_m"):
+        """Run `praisonai-train export gguf` on a finished local run's model.
+
+        The model directory is taken from the run's own config and must sit
+        inside the run's folder, so a request can only export what this run
+        trained. The exporter's own disk and GPU checks still apply.
+        """
+        if quant not in EXPORT_QUANTS:
+            raise ValueError(f"quant must be one of: {', '.join(EXPORT_QUANTS)}")
+        run = self.get(run_id)
+        if run is None:
+            raise LookupError(f"no such run: {run_id}")
+        if run.state != DONE:
+            raise ValueError(f"run {run.id} is {run.state}; only a finished run can be exported")
+        config = _read_config(run.config_path)
+        if config.get("remote"):
+            raise ValueError("this run trained on a remote host; export it there "
+                             "with `praisonai-train export gguf`")
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        model_dir = os.path.realpath(
+            os.path.join(run_dir, str(config.get("final_model_dir") or "lora_model")))
+        if os.path.commonpath([run_dir, model_dir]) != run_dir or not os.path.isdir(model_dir):
+            raise ValueError(f"no trained model in this run's folder: {model_dir}")
+        override = os.environ.get("PRAISONAI_TRAIN_CMD", "").strip()
+        base = (split_command(override) if override
+                else [self.python, "-m", "praisonai_train", "llm"])
+        if base[-1:] != ["llm"]:
+            raise ValueError("PRAISONAI_TRAIN_CMD must end in `llm` for Desktop to export with it")
+        argv = base[:-1] + ["export", "gguf", "--model-dir", model_dir,
+                            "--config", run.config_path, "--quant", quant]
+        with self._lock:
+            # One GPU runs one job: an export loads the model just as training does.
+            if (self.current and self.current.state not in TERMINAL) or any(
+                    (r.export or {}).get("state") == RUNNING for r in self.history):
+                raise RuntimeError("another training or export job is using the GPU; "
+                                   "wait for it to finish")
+            run.export = {"state": RUNNING, "quant": quant, "started": time.time(),
+                          "ended": None, "error": None, "artifacts": []}
+        threading.Thread(target=self._run_export, args=(run, argv, run_dir),
+                         daemon=True).start()
+        return dict(run.export)
+
+    def _run_export(self, run, argv, run_dir):
+        started, log_path = run.export["started"], os.path.join(run_dir, "export.log")
+        kwargs = _new_process_group()
+        if "creationflags" in kwargs:  # an export need not outlive the shell
+            kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+        error = None
+        try:
+            with open(log_path, "w", encoding="utf-8") as log:
+                self._export_proc = subprocess.Popen(
+                    argv, cwd=run_dir, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+                code = self._export_proc.wait()
+        except OSError as exc:
+            code, error = None, f"could not start the exporter: {exc}"
+        artifacts = _export_artifacts(run_dir, started)
+        if code == 0 and not artifacts:
+            error = "the exporter finished but wrote no .gguf file"
+        elif code not in (0, None):
+            error = _last_meaningful_line(log_path) or f"exit {code}"
+        # Replaced whole, so a status read never sees a half-updated record.
+        run.export = {**run.export, "state": FAILED if error else DONE, "error": error,
+                      "ended": time.time(), "artifacts": artifacts, "log": log_path}
+
+    def stop_export(self):
+        """End a live export with the engine, as stop() does for training."""
+        proc = self._export_proc
+        if proc is not None and proc.poll() is None:
+            _terminate_group(proc)
+
+
+EXPORT_QUANTS = ("q4_k_m", "q5_k_m", "q8_0", "f16")
+
+
+def _read_config(path):
+    """A run's config.yaml as a dict; {} when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return {}
+    try:
+        import yaml
+        data = yaml.safe_load(text)
+    except ImportError:          # _write_config fell back to JSON
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+    except Exception:            # noqa: BLE001 -- yaml.YAMLError
+        data = None
+    return data if isinstance(data, dict) else {}
+
+
+def _export_artifacts(run_dir, since):
+    """GGUF files and Modelfiles written inside the run folder by this export."""
+    found = []
+    for root, _dirs, files in os.walk(run_dir):   # does not follow symlinks
+        for name in files:
+            if name.lower().endswith(".gguf") or name == "Modelfile":
+                path = os.path.join(root, name)
+                try:
+                    if os.path.getmtime(path) >= since - 1:
+                        found.append(path)
+                except OSError:
+                    pass
+    return sorted(found)
 
 
 # What each method needs beyond a model and a dataset.

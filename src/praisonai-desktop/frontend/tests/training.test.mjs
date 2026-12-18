@@ -69,7 +69,7 @@ function createProgressStream(url, opts, streams) {
 }
 
 async function boot({ status = { run: null, metrics: [] }, start, runs = { runs: [] }, preflight,
-                      token = TEST_TOKEN, progressStatus } = {}) {
+                      token = TEST_TOKEN, progressStatus, exportStart, exportStatus } = {}) {
   const calls = [];
   const streams = [];
   const dom = new JSDOM(HTML, {
@@ -104,6 +104,13 @@ async function boot({ status = { run: null, metrics: [] }, start, runs = { runs:
         }
         if (u.includes('/train/preflight') && preflight) {
           return { ok: true, status: 200, json: async () => preflight };
+        }
+        if (u.includes('/train/export/')) {
+          const reply = exportStart || { ok: true, export: { state: 'running', quant: 'q4_k_m', artifacts: [] } };
+          return { ok: reply.ok !== false, status: reply.status || 200, json: async () => reply };
+        }
+        if (u.includes('/train/export?')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, export: exportStatus }) };
         }
         if (u.includes('/train/stop')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
         if (u.includes('/train/status')) return { ok: true, status: 200, json: async () => status };
@@ -384,6 +391,65 @@ test('previous runs are listed with their outcome', async () => {
   assert.match(rows[0].textContent, /1h 2m/);
   assert.match(rows[1].textContent, /failed/);
   assert.equal(rows[1].title, 'CUDA out of memory', 'the failure reason is unreachable');
+});
+
+const FINISHED = { runs: [
+  { id: 'run-a', state: 'done', elapsed: 60, last_loss: 0.2, error: null },
+  { id: 'run-b', state: 'failed', elapsed: 5, last_loss: null, error: 'CUDA out of memory' }] };
+const exportButton = (row) => [...row.querySelectorAll('button')].find((b) => /Export GGUF/.test(b.textContent));
+
+test('only a finished run offers Export GGUF', async () => {
+  const { doc } = await boot({ runs: FINISHED });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  const rows = doc.getElementById('tHistory').children;
+  assert.ok(exportButton(rows[0]), 'the finished run has no Export button');
+  assert.equal(exportButton(rows[1]), undefined, 'a failed run offered Export');
+});
+
+test('Export GGUF posts for that run and shows the artifact when it is done', async () => {
+  const gguf = '/home/me/runs/run-a/lora_model/gguf/model.Q4_K_M.gguf';
+  const { doc, calls } = await boot({ runs: FINISHED,
+    exportStatus: { state: 'done', quant: 'q4_k_m', artifacts: [gguf], error: null } });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  const button = exportButton(doc.getElementById('tHistory').children[0]);
+  click(button);
+  await settle();
+  const [post] = posted(calls, '/train/export/');
+  assert.ok(post, 'pressing Export sent nothing');
+  assert.equal(post.path, '/train/export/run-a');
+  assert.deepEqual(post.body, { quant: 'q4_k_m' });
+  assert.match(doc.getElementById('tExport').textContent, /Exporting run-a/);
+  assert.equal(button.disabled, true, 'Export stayed pressable mid-export');
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.ok(calls.some((c) => c.path === '/train/export?run=run-a'), 'the export was never polled');
+  assert.match(doc.getElementById('tExport').textContent, /model\.Q4_K_M\.gguf/);
+  assert.equal(button.disabled, false);
+});
+
+test('a failed export shows the exporter reason', async () => {
+  const { doc } = await boot({ runs: FINISHED,
+    exportStatus: { state: 'failed', quant: 'q4_k_m', artifacts: [], error: 'Not enough disk space: need 9 GiB' } });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  click(exportButton(doc.getElementById('tHistory').children[0]));
+  await new Promise((r) => setTimeout(r, 1300));
+  const out = doc.getElementById('tExport');
+  assert.match(out.textContent, /failed: Not enough disk space/);
+  assert.ok(out.classList.contains('bad'));
+});
+
+test('a refused export shows the engine message and re-enables the button', async () => {
+  const { doc } = await boot({ runs: FINISHED,
+    exportStart: { ok: false, status: 400, error: 'this run trained on a remote host' } });
+  click(doc.getElementById('viewTrain'));
+  await settle();
+  const button = exportButton(doc.getElementById('tHistory').children[0]);
+  click(button);
+  await settle();
+  assert.match(doc.getElementById('tExport').textContent, /remote host/);
+  assert.equal(button.disabled, false);
 });
 
 test('the method hint changes with the method', async () => {
