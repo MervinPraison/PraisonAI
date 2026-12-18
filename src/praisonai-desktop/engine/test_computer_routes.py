@@ -5291,6 +5291,7 @@ class ComputerRoutesTests(unittest.TestCase):
                 self._notifs: dict[str, list[Any]] = {}
                 self.rpc_calls: list[tuple[str, dict]] = []
                 self.audio_started = False
+                self._audio_stop_ev = threading.Event()
                 self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
 
             def get_permissions(self):
@@ -5312,14 +5313,16 @@ class ComputerRoutesTests(unittest.TestCase):
 
             def start_audio(self, aec_enabled=True):
                 self.audio_started = True
+                self._audio_stop_ev.clear()
                 return {"ok": True, "generation": 1}
 
             def stop_audio(self):
                 self.audio_started = False
+                self._audio_stop_ev.set()
                 return {"ok": True}
 
             def recv_audio_frame(self, timeout_s=0.05):
-                time.sleep(min(timeout_s, 0.02))
+                self._audio_stop_ev.wait(timeout=min(timeout_s, 0.02))
                 return None
 
             def capture_frame(self, display_id=None, app_scope=None):
@@ -5439,7 +5442,8 @@ class ComputerRoutesTests(unittest.TestCase):
 
         # --- Fix F: Settle delay helpers & interruptibility ---
         self.assertEqual(computer_mod._settle_delay_for_verb("click"), 0.25)
-        self.assertEqual(computer_mod._settle_delay_for_verb("launch"), 0.65)
+        self.assertEqual(computer_mod._settle_delay_for_verb("launch"), 0.20)
+        self.assertEqual(computer_mod._settle_delay_for_verb("open_app"), 0.20)
         self.assertEqual(computer_mod._settle_delay_for_verb("wait"), 0.0)
         self.assertFalse(computer_mod._should_apply_settle_delay(mm_drv))
 
@@ -5453,12 +5457,31 @@ class ComputerRoutesTests(unittest.TestCase):
 
         # --- Fix G: Bridge computer.voice_toggle notification toggles voice cleanly ---
         spoken_texts: list[str] = []
+        confirm_cue_spoken = threading.Event()
+        voice_started_ev = threading.Event()
+        voice_stopped_ev = threading.Event()
+        orig_voice_start = mgr._voice.start
+        orig_voice_stop = mgr._voice.stop
+
+        def _tracked_voice_start(*a, **kw):
+            try:
+                return orig_voice_start(*a, **kw)
+            finally:
+                voice_started_ev.set()
+
+        def _tracked_voice_stop(*a, **kw):
+            try:
+                return orig_voice_stop(*a, **kw)
+            finally:
+                voice_stopped_ev.set()
 
         def _fake_stt(_pcm, _sr=16000):
             return ""
 
         def _fake_tts(text):
             spoken_texts.append(text)
+            if "Please confirm" in text:
+                confirm_cue_spoken.set()
             return b"\x00\x00" * 16
 
         self._call_json("POST", "/computer/mode", {"mode": "drive"}, headers=self._auth_headers())
@@ -5471,12 +5494,15 @@ class ComputerRoutesTests(unittest.TestCase):
             mock.patch.object(
                 computer_mod, "_build_tts_provider", return_value=(_fake_tts, "test_tts")
             ),
+            mock.patch.object(mgr._voice, "start", side_effect=_tracked_voice_start),
+            mock.patch.object(mgr._voice, "stop", side_effect=_tracked_voice_stop),
         ):
             self.assertFalse(mgr._voice.active)
             mm_drv.trigger_notification("computer.voice_toggle", {"active": True, "source": "hud"})
-            deadline = time.monotonic() + 2.0
-            while not mgr._voice.active and time.monotonic() < deadline:
-                time.sleep(0.02)
+            self.assertTrue(
+                voice_started_ev.wait(timeout=3.0),
+                "computer.voice_toggle active=True did not complete voice start in time",
+            )
             self.assertTrue(mgr._voice.active, "computer.voice_toggle active=True must start voice")
 
             # --- Fix B & C: Voice-while-ConfirmPill-open race + confirm event & TTS cue ---
@@ -5491,6 +5517,8 @@ class ComputerRoutesTests(unittest.TestCase):
                 orig_broadcast(ev_type, data)
 
             class _BlockingConfirmOverlay:
+                __slots__ = ()
+
                 def request_confirmation(self, req, **_kw):
                     confirm_entered.set()
                     confirm_release.wait(timeout=3.0)
@@ -5515,12 +5543,14 @@ class ComputerRoutesTests(unittest.TestCase):
                     metadata={"label": "Delete item"},
                 )
 
-            # Attach blocking overlay to live engine and switch to review mode so click requires ConfirmPill
-            mgr._session_mgr.active_overlay = _BlockingConfirmOverlay()
+            # Attach strict __slots__ blocking overlay to live engine and switch to review mode
+            # so click requires ConfirmPill; any runtime monkeypatch on overlay would raise AttributeError.
+            shared_overlay = _BlockingConfirmOverlay()
+            mgr._session_mgr.active_overlay = shared_overlay
             if mgr._session_mgr.active_tools is not None:
-                mgr._session_mgr.active_tools.overlay = mgr._session_mgr.active_overlay
+                mgr._session_mgr.active_tools.overlay = shared_overlay
                 if getattr(mgr._session_mgr.active_tools, "engine", None) is not None:
-                    mgr._session_mgr.active_tools.engine.overlay = mgr._session_mgr.active_overlay
+                    mgr._session_mgr.active_tools.engine.overlay = shared_overlay
 
             with (
                 mock.patch.object(mgr._voice, "_broadcast", side_effect=_capture_broadcast),
@@ -5545,16 +5575,17 @@ class ComputerRoutesTests(unittest.TestCase):
                 worker_t.start()
                 self.assertTrue(confirm_entered.wait(timeout=2.5), "ConfirmPill was never entered")
                 self.assertIsNotNone(mgr.get_pending_confirm())
+                self.assertIs(
+                    mgr._session_mgr.active_tools.engine.overlay,
+                    shared_overlay,
+                    "Shared LatencyEngine.overlay must remain untouched during execution",
+                )
                 self.assertTrue(
                     any(t == "confirm" and "Delete item" in str(d.get("summary", "")) for t, d in confirm_events),
                     "ConfirmPill must emit a confirm event before blocking",
                 )
-                # Wait briefly for async TTS cue "Please confirm: ..."
-                cue_deadline = time.monotonic() + 1.5
-                while not any("Please confirm" in s for s in spoken_texts) and time.monotonic() < cue_deadline:
-                    time.sleep(0.02)
                 self.assertTrue(
-                    any("Please confirm" in s for s in spoken_texts),
+                    confirm_cue_spoken.wait(timeout=2.5),
                     f"Expected confirmation TTS cue, got {spoken_texts!r}",
                 )
 
@@ -5563,6 +5594,15 @@ class ComputerRoutesTests(unittest.TestCase):
                 loop = mgr._voice._loop
                 self.assertIsNotNone(duplex)
                 self.assertIsNotNone(loop)
+                from praisonai.computer.realtime.duplex import LocalDuplexSession
+
+                self.assertIsInstance(duplex, LocalDuplexSession)
+                self.assertEqual(type(duplex).__name__, "_ConfirmAwareDuplexSession")
+                self.assertNotIn(
+                    "process_transcript",
+                    duplex.__dict__,
+                    "duplex.process_transcript must be overridden via subclass, not instance monkeypatch",
+                )
                 duplex._active_request = "Delete item"
                 fut_yes = asyncio.run_coroutine_threadsafe(duplex.process_transcript("Yes."), loop)
                 fut_yes.result(timeout=2.0)
@@ -5582,6 +5622,10 @@ class ComputerRoutesTests(unittest.TestCase):
 
                 self.assertIn("voice_denied", dismiss_reasons, "Saying 'No!' must dismiss ConfirmPill")
                 self.assertIsNone(mgr.get_pending_confirm())
+                self.assertIsNone(
+                    duplex.active_request,
+                    "Saying 'No!' must clear active_request cleanly via complete_request()",
+                )
                 self.assertEqual(vlm_calls[0], 1, "Saying 'No!' must NOT start a new VLM turn")
                 self.assertTrue(
                     any("Cancelled." in s for s in spoken_texts),
@@ -5594,10 +5638,107 @@ class ComputerRoutesTests(unittest.TestCase):
 
             # Toggle voice off via bridge notification
             mm_drv.trigger_notification("computer.voice_toggle", {"active": False, "source": "hud"})
-            deadline_off = time.monotonic() + 2.0
-            while mgr._voice.active and time.monotonic() < deadline_off:
-                time.sleep(0.02)
+            self.assertTrue(
+                voice_stopped_ev.wait(timeout=3.0),
+                "computer.voice_toggle active=False did not complete voice stop in time",
+            )
             self.assertFalse(mgr._voice.active, "computer.voice_toggle active=False must stop voice")
+
+    def test_start_voice_propagates_mode_error_and_confirm_tracking_overlay_no_mutation(self):
+        """Verify start_voice propagates set_mode errors and _ConfirmTrackingOverlay never mutates its inner overlay."""
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+
+        # 1) Invalid mode rejected upfront by POST /computer/voice/start
+        st_inv, body_inv, _ = self._call_json(
+            "POST",
+            "/computer/voice/start",
+            {"voice_mode": "hands-free", "mode": "bogus-mode"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_inv, 400)
+        self.assertFalse(body_inv.get("ok"))
+        self.assertEqual(body_inv.get("code"), "invalid_mode")
+
+        # 2) Non-200 return from mgr.set_mode inside start_voice must be logged & propagated without starting audio
+        audio_started = [False]
+
+        class _NoAudioBridge:
+            def get_permissions(self):
+                return {"microphone": "granted"}
+
+            def start_audio(self, aec_enabled=True):
+                audio_started[0] = True
+                return {"ok": True, "generation": 1}
+
+        with (
+            mock.patch.object(mgr, "_query_bridge_permissions", return_value={"microphone": "granted"}),
+            mock.patch.object(
+                computer_mod, "_build_stt_provider", return_value=(lambda _p, _sr=16000: "", "test_stt", "")
+            ),
+            mock.patch.object(
+                computer_mod, "_build_tts_provider", return_value=(lambda _t: b"", "test_tts")
+            ),
+            mock.patch.object(
+                mgr,
+                "set_mode",
+                return_value=(400, {"ok": False, "error": "mode rejected by policy"}),
+            ),
+            mock.patch.object(mgr._session_mgr, "ensure_bridge_driver", return_value=_NoAudioBridge()),
+            self.assertLogs(computer_mod.logger, level="WARNING") as log_ctx,
+        ):
+            st_fail, body_fail = mgr._voice.start(voice_mode="hands-free", mode="drive")
+
+        self.assertEqual(st_fail, 400)
+        self.assertEqual(body_fail, {"ok": False, "error": "mode rejected by policy"})
+        self.assertFalse(mgr._voice.active)
+        self.assertFalse(audio_started[0], "Audio must not start when set_mode fails")
+        self.assertTrue(
+            any("mode rejected by policy" in msg for msg in log_ctx.output),
+            f"Expected warning log for failed set_mode, got {log_ctx.output!r}",
+        )
+
+        # 3) _ConfirmTrackingOverlay delegates cleanly and never mutates the underlying shared overlay
+        class _StrictSlotsOverlay:
+            __slots__ = ("calls", "tag")
+
+            def __init__(self):
+                self.calls: list[str] = []
+                self.tag = "shared-overlay-marker"
+
+            def request_confirmation(self, req, *, extra=None):
+                self.calls.append(f"{getattr(req, 'request_id', '')}:{extra}")
+                return {"approved": True}
+
+        shared = _StrictSlotsOverlay()
+        orig_method = shared.request_confirmation
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        spoken_cues: list[str] = []
+        cancel_ev = threading.Event()
+        wrapper = computer_mod._ConfirmTrackingOverlay(
+            shared,
+            mgr=mgr,
+            task_id="task-track-1",
+            step=1,
+            label="Click Send",
+            verb="click",
+            cancel_ev=cancel_ev,
+            journal=None,
+            emit=lambda ev_t, ev_d: emitted.append((ev_t, dict(ev_d))),
+        )
+        self.assertEqual(wrapper.tag, "shared-overlay-marker")
+        req_obj = type("_Req", (), {"request_id": "req-42", "app_name": "Mail", "reason": "send_email"})()
+        with mock.patch.object(mgr._voice, "speak_cue", side_effect=spoken_cues.append):
+            res = wrapper.request_confirmation(req_obj, extra="ok")
+
+        self.assertEqual(res, {"approved": True})
+        self.assertEqual(shared.calls, ["req-42:ok"])
+        self.assertEqual(shared.request_confirmation, orig_method)
+        self.assertIsNone(mgr.get_pending_confirm(), "Pending confirm must be cleared in finally")
+        self.assertTrue(
+            any(t == "confirm" and d.get("request_id") == "req-42" for t, d in emitted),
+            f"Expected confirm event, got {emitted!r}",
+        )
+        self.assertEqual(spoken_cues, ["Please confirm: Click Send in Mail"])
 
 
 if __name__ == "__main__":

@@ -694,22 +694,21 @@ def _safe_int(val: Any, default: int = 0) -> int:
     return int(round(parsed)) if parsed is not None else default
 
 
+def _is_unit_interval_coords(values: Sequence[float]) -> bool:
+    """Return True only when all coords are in [0.0, 1.0] and at least one is strictly fractional.
+
+    Integers (0, 1), integer strings ("0", "1"), and NORM1000 strings ("500", "250")
+    are never mistaken for [0.0, 1.0] unit-interval fractions.
+    """
+    return all(0.0 <= v <= 1.0 for v in values) and any(0.0 < v < 1.0 for v in values)
+
+
 def _make_norm_point(raw_x: Any, raw_y: Any) -> Optional[NormPoint]:
     fx = _safe_float(raw_x)
     fy = _safe_float(raw_y)
     if fx is None or fy is None:
         return None
-    # Auto-scale [0.0, 1.0] unit-interval fractional coordinates to NORM1000
-    # without distorting genuine integer (0, 0) or (1, 1) NORM1000 coordinates.
-    has_fractional_type = (
-        isinstance(raw_x, (float, str)) or isinstance(raw_y, (float, str))
-    )
-    if (
-        has_fractional_type
-        and 0.0 <= fx <= 1.0
-        and 0.0 <= fy <= 1.0
-        and (0.0 < fx < 1.0 or 0.0 < fy < 1.0)
-    ):
+    if _is_unit_interval_coords((fx, fy)):
         fx *= 1000.0
         fy *= 1000.0
     return NormPoint(x=fx, y=fy).clamped()
@@ -734,13 +733,7 @@ def _extract_bbox_center_point(val: Any) -> Optional[NormPoint]:
         return None
     cx = (x1 + x2) / 2.0
     cy = (y1 + y2) / 2.0
-    coords = (x1, y1, x2, y2)
-    raw_has_frac = any(isinstance(v, (float, str)) for v in val[:4])
-    if (
-        raw_has_frac
-        and all(0.0 <= c <= 1.0 for c in coords)
-        and any(0.0 < c < 1.0 for c in coords)
-    ):
+    if _is_unit_interval_coords((x1, y1, x2, y2)):
         cx *= 1000.0
         cy *= 1000.0
     return NormPoint(x=cx, y=cy).clamped()
@@ -751,7 +744,7 @@ def _parse_vlm_response_to_action(
     frame: Optional[FrameEnvelope] = None,
 ) -> Optional[ComputerAction]:
     """Convert strict JSON VLM planner response (or fallback DSL line) into ``ComputerAction``."""
-    from ..realtime.streaming_vlm import _VERB_ALIASES, parse_action_line
+    from ..realtime.streaming_vlm import VERB_ALIASES, parse_action_line
 
     frame_disp = (
         (frame.display_id or (frame.geometry.display_id if frame.geometry is not None else None))
@@ -800,7 +793,7 @@ def _parse_vlm_response_to_action(
     if not raw_verb:
         return None
     verb = _EXTRA_VLM_VERB_ALIASES.get(
-        raw_verb, _VERB_ALIASES.get(raw_verb, raw_verb)
+        raw_verb, VERB_ALIASES.get(raw_verb, raw_verb)
     )
 
     # Resilient coordinate extraction (flat x/y, from_x/from_y, point, coordinate(s), start, bbox).
@@ -841,10 +834,10 @@ def _parse_vlm_response_to_action(
     text = str(data.get("text") or "")
     key = str(data.get("key") or "").strip()
     if verb == "press" and not key:
-        if keys:
+        if len(keys) == 1:
             key = keys[0]
-            keys = keys[1:] if len(keys) > 1 else ()
-        elif text.strip():
+            keys = ()
+        elif not keys and text.strip():
             key = text.strip()
 
     final_answer = str(data.get("final_answer") or "")

@@ -294,3 +294,79 @@ def test_drive_mode_benign_launch_allowed_while_preserving_security_gates():
     )
     assert v_rev_click.decision == "confirm"
     assert v_rev_click.reason == "review_mode_mutation:click"
+
+
+def test_launch_path_normalization_url_gating_and_background_mode_fail_closed():
+    fw = SafetyFirewall()
+
+    # 1. Path forms of Stage-2 blocked apps (vaults / auth prompts) -> hard DENY in drive mode
+    for blocked_path in (
+        "/Applications/1Password.app",
+        "/Applications/1Password.app/",
+        "/Applications/Utilities/Keychain Access.app",
+        r"C:\Program Files\1Password\1Password.exe",
+        "/usr/share/applications/bitwarden.desktop",
+    ):
+        fw.repeat_guard.reset()
+        v = fw.evaluate(
+            ComputerAction(verb="launch", app_name=blocked_path),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v.decision == "deny", f"{blocked_path} must be hard-denied in drive mode"
+        assert v.reason.startswith("system_ui_blocked:")
+
+    # 2. Path forms of Stage-5 sensitive admin/settings apps -> CONFIRM (sensitive_launch_app)
+    for sens_path in (
+        "/System/Applications/Utilities/Disk Utility.app",
+        "/System/Applications/System Settings.app",
+        r"C:\Windows\System32\regedit.exe",
+    ):
+        fw.repeat_guard.reset()
+        v = fw.evaluate(
+            ComputerAction(verb="launch", app_name=sens_path),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v.decision == "confirm", f"{sens_path} must require confirm in drive mode"
+        assert v.reason.startswith("sensitive_launch_app:")
+
+    # 3. Arbitrary path forms (even for benign apps) and URL/URI targets -> fail-closed CONFIRM
+    for path_or_url in (
+        "/Applications/Safari.app",
+        "../Safari.app",
+        r"C:\Program Files\Safari\Safari.exe",
+        "https://example.com",
+        "http://internal.local/admin",
+        "file:///etc/passwd",
+        "mailto:victim@example.com",
+        "javascript:alert(1)",
+        "ssh://root@example.com",
+    ):
+        fw.repeat_guard.reset()
+        v = fw.evaluate(
+            ComputerAction(verb="launch", app_name=path_or_url),
+            frontmost_app="Finder",
+            mode="drive",
+        )
+        assert v.decision == "confirm", f"{path_or_url} must fail closed to confirm"
+        assert v.reason.startswith("launch_path_or_url:")
+
+    # 4. Unattended background mode MUST NOT auto-allow launch (confirm required)
+    fw.repeat_guard.reset()
+    v_bg = fw.evaluate(
+        ComputerAction(verb="launch", app_name="Terminal"),
+        frontmost_app="Finder",
+        mode="background",
+    )
+    assert v_bg.decision == "confirm"
+    assert v_bg.reason == "escalation_verb:launch"
+
+    # 5. Drive mode still allows benign bare app names
+    fw.repeat_guard.reset()
+    v_drive = fw.evaluate(
+        ComputerAction(verb="launch", app_name="Terminal"),
+        frontmost_app="Finder",
+        mode="drive",
+    )
+    assert v_drive.decision == "allow"

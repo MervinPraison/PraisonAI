@@ -166,8 +166,8 @@ _CORRECTION_UTTERANCE_RE = re.compile(
 _CONFIRM_PUNCT_STRIP_RE = re.compile(r"^[\s.,!?;:'\"()\[\]]+|[\s.,!?;:'\"()\[\]]+$")
 
 _VERB_SETTLE_DELAYS: Dict[str, float] = {
-    "launch": 0.65,
-    "open_app": 0.65,
+    "launch": 0.20,
+    "open_app": 0.20,
     "click": 0.25,
     "double_click": 0.25,
     "triple_click": 0.25,
@@ -2177,8 +2177,8 @@ class _ComputerSessionManager:
         for hook in hooks:
             try:
                 hook(payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("voice_toggle hook failed: %s", scrub_text(str(exc)))
 
     def handle_preempt(self, reason: str = "user_input") -> None:
         """Handle an unsolicited bridge ``preempt`` notification cleanly."""
@@ -2978,6 +2978,149 @@ class _ComputerSessionManager:
             }
 
 
+class _ConfirmTrackingOverlay:
+    """Lightweight delegating wrapper that tracks ConfirmPill state without mutating the shared overlay."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        mgr: "ComputerManager",
+        task_id: str,
+        step: int,
+        label: str,
+        verb: str,
+        cancel_ev: threading.Event,
+        journal: Any,
+        emit: Callable[[str, Dict[str, Any]], None],
+    ) -> None:
+        self._inner = inner
+        self._mgr = mgr
+        self._task_id = task_id
+        self._step = step
+        self._label = label
+        self._verb = verb
+        self._cancel_ev = cancel_ev
+        self._journal = journal
+        self._emit = emit
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def request_confirmation(self, req: Any, *args: Any, **kwargs: Any) -> Any:
+        req_id = str(getattr(req, "request_id", "") or f"confirm-{self._task_id}-{self._step}")
+        req_app = scrub_text(str(getattr(req, "app_name", "") or ""))
+        req_reason = scrub_text(str(getattr(req, "reason", "") or ""))
+        req_summary = scrub_text(self._label or self._verb or req_reason or "Action")
+        pending_info: Dict[str, Any] = {
+            "request_id": req_id,
+            "action_id": req_id,
+            "task_id": self._task_id,
+            "summary": req_summary,
+            "app_name": req_app,
+            "reason": req_reason,
+            "cancel_event": self._cancel_ev,
+        }
+        with self._mgr._task_lock:
+            self._mgr._pending_confirm = pending_info
+        confirm_payload = {
+            "task_id": self._task_id,
+            "step": self._step,
+            "request_id": req_id,
+            "summary": req_summary,
+            "app_name": req_app,
+            "reason": req_reason,
+            "status": "pending",
+        }
+        _record_journal_event(self._journal, "confirm", confirm_payload)
+        self._emit("confirm", confirm_payload)
+        cue = (
+            f"Please confirm: {req_summary} in {req_app}"
+            if req_app and req_app.lower() not in req_summary.lower()
+            else f"Please confirm: {req_summary}"
+        )
+        self._mgr._voice.speak_cue(cue)
+        try:
+            return self._inner.request_confirmation(req, *args, **kwargs)
+        finally:
+            with self._mgr._task_lock:
+                if self._mgr._pending_confirm is pending_info:
+                    self._mgr._pending_confirm = None
+
+
+def _build_step_engine_with_overlay(engine_obj: Any, overlay: Any) -> Any:
+    """Return a shallow ``LatencyEngine`` bound to *overlay* without mutating *engine_obj* or its overlay."""
+    try:
+        from praisonai.computer.engine.latency import LatencyEngine
+    except Exception as exc:
+        logger.debug("LatencyEngine import unavailable for overlay wrapper: %s", exc)
+        return engine_obj
+    if not isinstance(engine_obj, LatencyEngine):
+        return engine_obj
+    try:
+        step_engine = type(engine_obj)(
+            mode=engine_obj.mode,
+            driver=engine_obj.driver,
+            overlay=overlay,
+            grammar=engine_obj.grammar,
+            motor=engine_obj.motor,
+            decider=engine_obj.decider,
+            planner_fn=engine_obj.planner_fn,
+            safety=engine_obj.safety,
+            frame_fence=engine_obj.frame_fence,
+            idempotency_lock=engine_obj.idempotency_lock,
+            telemetry=engine_obj.telemetry,
+            app_scope=engine_obj.app_scope,
+            actionability_gate=engine_obj.actionability_gate,
+            preemption=engine_obj.preemption,
+            verifier=engine_obj.verifier,
+            verify_post_action=engine_obj.verify_post_action,
+            progress_tracker=engine_obj.progress_tracker,
+            journal=engine_obj.journal,
+            clock=getattr(engine_obj, "_clock", time.monotonic),
+        )
+        step_engine._last_resolved_node = getattr(engine_obj, "_last_resolved_node", None)
+        step_engine._last_screen_changed = getattr(engine_obj, "_last_screen_changed", False)
+        return step_engine
+    except Exception as exc:
+        logger.debug("Failed to construct per-step LatencyEngine with tracking overlay: %s", exc)
+        return engine_obj
+
+
+_CONFIRM_AWARE_DUPLEX_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_confirm_aware_duplex_cls(base_cls: type) -> type:
+    """Return a cached ``_ConfirmAwareDuplexSession`` subclass of *base_cls*."""
+    cached = _CONFIRM_AWARE_DUPLEX_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _ConfirmAwareDuplexSession(base_cls):  # type: ignore[valid-type, misc]
+        """``LocalDuplexSession`` subclass that intercepts ConfirmPill voice utterances cleanly."""
+
+        def __init__(
+            self,
+            *args: Any,
+            confirm_handler: Optional[Callable[[str, Any], Any]] = None,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self._confirm_handler = confirm_handler
+
+        async def process_transcript(self, raw_transcript: str) -> Any:
+            if self._confirm_handler is not None:
+                handled = self._confirm_handler(raw_transcript, self)
+                if asyncio.iscoroutine(handled):
+                    handled = await handled
+                if handled:
+                    return None
+            return await super().process_transcript(raw_transcript)
+
+    _CONFIRM_AWARE_DUPLEX_CLS_CACHE[base_cls] = _ConfirmAwareDuplexSession
+    return _ConfirmAwareDuplexSession
+
+
 class _ComputerVoiceController:
     """Full-duplex desktop voice controller wired to DesktopBridge audio + LocalDuplexSession."""
 
@@ -3087,8 +3230,8 @@ class _ComputerVoiceController:
             try:
                 self._set_state("speaking", caption=cleaned)
                 await speak_fn(cleaned)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("speak_cue TTS playback failed: %s", scrub_text(str(exc)))
             finally:
                 if not self._stop_event.is_set():
                     with self._lock:
@@ -3100,8 +3243,8 @@ class _ComputerVoiceController:
 
         try:
             asyncio.run_coroutine_threadsafe(_do_speak(), loop)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("speak_cue scheduling failed: %s", scrub_text(str(exc)))
 
     def start(
         self,
@@ -3225,7 +3368,31 @@ class _ComputerVoiceController:
 
         # 3. Acquire persistent bridge driver & start audio capture/playback pipeline.
         if norm_mode is not None:
-            self._mgr.set_mode({"mode": norm_mode})
+            mode_status, mode_body = self._mgr.set_mode({"mode": norm_mode})
+            if mode_status != 200:
+                err_msg = scrub_text(
+                    str(
+                        (mode_body.get("error") if isinstance(mode_body, Mapping) else "")
+                        or f"Failed to set computer mode '{norm_mode}'."
+                    )
+                )
+                logger.warning(
+                    "start_voice set_mode(%r) failed with status %s: %s",
+                    norm_mode,
+                    mode_status,
+                    err_msg,
+                )
+                with self._lock:
+                    self.active = False
+                    self.voice_state = "error"
+                    self.last_error = err_msg
+                self._revert_hud_voice_off()
+                return (
+                    mode_status,
+                    dict(mode_body)
+                    if isinstance(mode_body, Mapping)
+                    else {"ok": False, "error": err_msg},
+                )
         drv = self._mgr._session_mgr.ensure_bridge_driver(timeout_s=5.0)
         if drv is None:
             err_msg = "Desktop bridge is not connected for voice audio."
@@ -3386,9 +3553,12 @@ class _ComputerVoiceController:
                 )
                 if duplex_obj is not None:
                     try:
-                        duplex_obj._active_request = None
-                    except Exception:
-                        pass
+                        duplex_obj.complete_request()
+                    except Exception as exc:
+                        logger.debug(
+                            "duplex.complete_request failed on voice deny: %s",
+                            scrub_text(str(exc)),
+                        )
                 self._mgr.cancel_pending_confirm(reason="voice_denied")
                 cancel_msg = "Cancelled."
                 self._broadcast(
@@ -3403,12 +3573,18 @@ class _ComputerVoiceController:
                     self._set_state("speaking", caption=cancel_msg)
                     try:
                         await duplex_obj.speak(cancel_msg)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "TTS speak failed for cancel confirmation: %s",
+                            scrub_text(str(exc)),
+                        )
                     try:
                         duplex_obj.complete_request()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(
+                            "duplex.complete_request failed after cancel TTS: %s",
+                            scrub_text(str(exc)),
+                        )
                 with self._lock:
                     still_cur = self._request_gen == my_gen
                 if still_cur and not self._stop_event.is_set():
@@ -3439,8 +3615,11 @@ class _ComputerVoiceController:
                 self._set_state("speaking", caption=hint)
                 try:
                     await duplex_obj.speak(hint)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        "TTS speak failed for confirm hint: %s",
+                        scrub_text(str(exc)),
+                    )
             if not self._stop_event.is_set():
                 next_st = "listening" if self.voice_mode == "hands-free" else "ready"
                 self._set_state(next_st, caption="")
@@ -3553,26 +3732,16 @@ class _ComputerVoiceController:
                     duplex_cfg = DuplexConfig(async_dispatch=True)
                 except TypeError:
                     duplex_cfg = DuplexConfig()
-                duplex = LocalDuplexSession(
+                duplex_cls = _get_confirm_aware_duplex_cls(LocalDuplexSession)
+                duplex = duplex_cls(
                     duplex_cfg,
                     stt_fn=stt_fn,
                     tts_fn=tts_fn,
                     play_fn=_play_fn,
                     on_request=_on_request,
                     on_stop=_on_stop,
+                    confirm_handler=_handle_pending_confirm_utterance,
                 )
-                orig_process_transcript = getattr(duplex, "process_transcript", None)
-                if callable(orig_process_transcript):
-                    async def _guarded_process_transcript(
-                        raw_transcript: str,
-                        _orig: Callable[..., Any] = orig_process_transcript,
-                        _dup: Any = duplex,
-                    ) -> Any:
-                        if await _handle_pending_confirm_utterance(raw_transcript, _dup):
-                            return None
-                        return await _orig(raw_transcript)
-
-                    duplex.process_transcript = _guarded_process_transcript  # type: ignore[method-assign]
                 with self._lock:
                     self._loop = loop
                     self._duplex = duplex
@@ -7312,8 +7481,8 @@ class ComputerManager:
                                 else:
                                     hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
                                 rendered = True
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.debug("guide_highlight failed: %s", scrub_text(str(exc)))
                     point_dict = (
                         {"x": float(pt.x), "y": float(pt.y)} if pt is not None else None
                     )
@@ -7421,71 +7590,32 @@ class ComputerManager:
                     engine_journal = getattr(engine_obj, "journal", None)
                     seq_before = getattr(journal, "_seq", None) if journal is not None else None
                     engine_overlay = getattr(engine_obj, "overlay", None)
-                    orig_req_confirm = (
+                    step_engine = engine_obj
+                    if engine_overlay is not None and callable(
                         getattr(engine_overlay, "request_confirmation", None)
-                        if engine_overlay is not None
-                        else None
-                    )
-                    wrapped_confirm = False
-                    if engine_overlay is not None and callable(orig_req_confirm):
-                        def _tracked_request_confirmation(
-                            req: Any,
-                            *c_args: Any,
-                            _orig: Callable[..., Any] = orig_req_confirm,
-                            **c_kwargs: Any,
-                        ) -> Any:
-                            req_id = str(getattr(req, "request_id", "") or f"confirm-{task_id}-{step}")
-                            req_app = scrub_text(str(getattr(req, "app_name", "") or ""))
-                            req_reason = scrub_text(str(getattr(req, "reason", "") or ""))
-                            req_summary = scrub_text(label or verb or req_reason or "Action")
-                            pending_info: Dict[str, Any] = {
-                                "request_id": req_id,
-                                "action_id": req_id,
-                                "task_id": task_id,
-                                "summary": req_summary,
-                                "app_name": req_app,
-                                "reason": req_reason,
-                                "cancel_event": cancel_ev,
-                            }
-                            with self._task_lock:
-                                self._pending_confirm = pending_info
-                            confirm_payload = {
-                                "task_id": task_id,
-                                "step": step,
-                                "request_id": req_id,
-                                "summary": req_summary,
-                                "app_name": req_app,
-                                "reason": req_reason,
-                                "status": "pending",
-                            }
-                            _record_journal_event(journal, "confirm", confirm_payload)
-                            emit("confirm", confirm_payload)
-                            cue = (
-                                f"Please confirm: {req_summary} in {req_app}"
-                                if req_app and req_app.lower() not in req_summary.lower()
-                                else f"Please confirm: {req_summary}"
-                            )
-                            self._voice.speak_cue(cue)
-                            try:
-                                return _orig(req, *c_args, **c_kwargs)
-                            finally:
-                                with self._task_lock:
-                                    if self._pending_confirm is pending_info:
-                                        self._pending_confirm = None
-
-                        try:
-                            engine_overlay.request_confirmation = _tracked_request_confirmation
-                            wrapped_confirm = True
-                        except Exception:
-                            wrapped_confirm = False
+                    ):
+                        tracking_overlay = _ConfirmTrackingOverlay(
+                            engine_overlay,
+                            mgr=self,
+                            task_id=task_id,
+                            step=step,
+                            label=label,
+                            verb=verb,
+                            cancel_ev=cancel_ev,
+                            journal=journal,
+                            emit=emit,
+                        )
+                        step_engine = _build_step_engine_with_overlay(engine_obj, tracking_overlay)
                     try:
-                        res = engine_obj.execute_action(
+                        res = step_engine.execute_action(
                             action,
                             frame=frame,
                             a11y_tree=a11y_tree,
                             tier="T0" if used_tier0 else "T3",
                             label=label,
                         )
+                        if step_engine is not engine_obj:
+                            engine_obj._last_screen_changed = step_engine._last_screen_changed
                         exec_success = bool(getattr(res, "success", False))
                         exec_summary = scrub_text(str(getattr(res, "message", "") or label))
                         blocked_reason = str(getattr(res, "blocked_reason", "") or "")
@@ -7513,12 +7643,6 @@ class ComputerManager:
                         exec_status = "error"
                         blocked_reason = "execution_error"
                         exec_summary = scrub_text(str(exc))
-                    finally:
-                        if wrapped_confirm and engine_overlay is not None:
-                            try:
-                                engine_overlay.request_confirmation = orig_req_confirm
-                            except Exception:
-                                pass
                 else:
                     exec_status = "unavailable"
                     blocked_reason = "tools_unavailable"

@@ -1144,16 +1144,26 @@ class MacOSComputerDriver(BaseComputerDriver):
             target_app = (action.app_name or action.text or "").strip()
             if not target_app:
                 return ActionResult(success=False, message="missing_app_name")
-            is_url = bool(action.metadata.get("is_url")) or target_app.lower().startswith(
-                ("http://", "https://")
-            )
-            cmd = ["open", target_app] if is_url else ["open", "-a", target_app]
+            low_target = target_app.lower()
+            if (
+                bool(action.metadata.get("is_url"))
+                or "://" in target_app
+                or low_target.startswith(
+                    ("mailto:", "javascript:", "file:", "ssh:", "tel:", "data:", "http:", "https:")
+                )
+            ):
+                return ActionResult(
+                    success=False,
+                    blocked_reason="url_launch_unsupported",
+                    message=f"url_launch_unsupported:{target_app}",
+                    metadata={"attempted": False},
+                )
             ok = False
             returncode: Optional[int] = None
             method = "open"
             try:
                 proc = subprocess.run(
-                    cmd,
+                    ["open", "-a", target_app],
                     capture_output=True,
                     timeout=5.0,
                 )
@@ -1163,7 +1173,7 @@ class MacOSComputerDriver(BaseComputerDriver):
                 logger.debug("open command failed for %r: %s", target_app, exc)
                 ok = False
 
-            if not ok and not is_url:
+            if not ok:
                 appkit = _try_appkit()
                 if appkit is not None:
                     method = "launch"
@@ -1174,7 +1184,7 @@ class MacOSComputerDriver(BaseComputerDriver):
             meta: Dict[str, Any] = {"attempted": True}
             if returncode is not None:
                 meta["returncode"] = returncode
-            if ok and not is_url:
+            if ok:
                 activated, active_app = self._verify_app_activated(target_app)
                 meta["activated"] = activated
                 if active_app:

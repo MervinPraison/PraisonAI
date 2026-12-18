@@ -485,3 +485,139 @@ def test_macos_driver_click_dwell_and_launch_open_a_activation(monkeypatch: pyte
     assert seen_cmds == [["open", "-a", "Terminal"]]
     assert res_launch.metadata.get("activated") is True
     assert res_launch.metadata.get("frontmost_app") == "Terminal"
+
+    # launch must NOT hand unvalidated URLs to `/usr/bin/open`
+    url_cmds: List[List[str]] = []
+    with patch(
+        "praisonai.computer.drivers.macos.subprocess.run",
+        side_effect=lambda cmd, **kw: url_cmds.append(list(cmd)),
+    ):
+        for bad_act in (
+            ComputerAction(verb="launch", app_name="https://example.com"),
+            ComputerAction(verb="launch", text="file:///etc/passwd"),
+            ComputerAction(verb="launch", text="example.com", metadata={"is_url": True}),
+        ):
+            res_url = driver.execute_action(bad_act)
+            assert res_url.success is False
+            assert res_url.blocked_reason == "url_launch_unsupported"
+    assert url_cmds == []
+
+
+# ---------------------------------------------------------------------------
+# Review polish fixes: press chord preservation, string NORM1000, VERB_ALIASES
+# ---------------------------------------------------------------------------
+
+
+def test_press_multi_key_chord_preserved_through_parser_macos_and_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from praisonai.computer.drivers.bridge import DesktopBridgeDriver
+    from praisonai.computer.realtime.streaming_vlm import VERB_ALIASES, _VERB_ALIASES
+
+    # Public VERB_ALIASES export with backward-compatible _VERB_ALIASES alias
+    assert VERB_ALIASES is _VERB_ALIASES
+    assert VERB_ALIASES["left_click"] == "click"
+
+    # 1. Multi-key press keeps key="" and full keys tuple intact
+    act_chord = _parse_vlm_response_to_action(
+        json.dumps({"verb": "press", "keys": ["cmd", "l"]})
+    )
+    assert act_chord is not None
+    assert act_chord.verb == "press"
+    assert act_chord.key == ""
+    assert act_chord.keys == ("cmd", "l")
+
+    act_3key = _parse_vlm_response_to_action(
+        json.dumps({"verb": "press", "keys": ["ctrl", "shift", "p"]})
+    )
+    assert act_3key is not None
+    assert act_3key.key == ""
+    assert act_3key.keys == ("ctrl", "shift", "p")
+
+    # 2. Single-key list folds into key with empty keys tuple; text fallback still works
+    act_single = _parse_vlm_response_to_action(
+        json.dumps({"verb": "press", "keys": ["Return"]})
+    )
+    assert act_single is not None
+    assert act_single.key == "Return"
+    assert act_single.keys == ()
+
+    act_text = _parse_vlm_response_to_action(
+        json.dumps({"verb": "press", "text": "enter"})
+    )
+    assert act_text is not None
+    assert act_text.key == "enter"
+    assert act_text.keys == ()
+
+    # 3. MacOSComputerDriver receives the full ("cmd", "l") chord
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fake_quartz = MagicMock()
+    fake_quartz.kCGEventSourceStatePrivate = 1
+    fake_quartz.kCGHIDEventTap = 0
+    seen_chords: List[Tuple[str, ...]] = []
+    driver = MacOSComputerDriver()
+    with (
+        patch("praisonai.computer.drivers.macos._try_quartz", return_value=fake_quartz),
+        patch.object(
+            driver,
+            "_post_key_chord",
+            side_effect=lambda _q, _s, ks: (seen_chords.append(tuple(ks)) or True, "+".join(ks)),
+        ),
+    ):
+        mac_res = driver.execute_action(act_chord)
+    assert mac_res.success is True
+    assert seen_chords == [("cmd", "l")]
+    assert mac_res.message == "hid:press:cmd+l"
+
+    # 4. DesktopBridgeDriver serializes the full ["cmd", "l"] chord in RPC params
+    rpc_calls: List[Tuple[str, Dict[str, Any]]] = []
+    bridge = DesktopBridgeDriver(endpoint="/tmp/fake-bridge.sock", token="test-token")
+    with patch.object(
+        bridge,
+        "call_rpc",
+        side_effect=lambda method, params=None: (
+            rpc_calls.append((method, dict(params or {}))) or {"success": True}
+        ),
+    ):
+        br_res = bridge.execute_action(act_chord)
+    assert br_res.success is True
+    assert len(rpc_calls) == 1
+    method, payload = rpc_calls[0]
+    assert method == "execute_action"
+    assert payload["verb"] == "press"
+    assert payload["key"] == ""
+    assert payload["keys"] == ["cmd", "l"]
+
+
+def test_parse_vlm_response_string_norm1000_vs_unit_interval_coords() -> None:
+    # String-typed NORM1000 coordinates and integer strings "0"/"1" must NOT be scaled
+    a_norm_str = _parse_vlm_response_to_action(
+        json.dumps({"verb": "click", "x": "500", "y": "250"})
+    )
+    assert a_norm_str is not None and a_norm_str.point == NormPoint(500.0, 250.0)
+
+    a_one_zero_str = _parse_vlm_response_to_action(
+        json.dumps({"verb": "click", "x": "1", "y": "0"})
+    )
+    assert a_one_zero_str is not None and a_one_zero_str.point == NormPoint(1.0, 0.0)
+
+    a_zero_str = _parse_vlm_response_to_action(
+        json.dumps({"verb": "click", "x": "0", "y": "0"})
+    )
+    assert a_zero_str is not None and a_zero_str.point == NormPoint(0.0, 0.0)
+
+    # Strictly fractional unit-interval values (float or string) DO scale to NORM1000
+    a_frac_float = _parse_vlm_response_to_action(
+        json.dumps({"verb": "click", "x": 0.5, "y": 0.25})
+    )
+    assert a_frac_float is not None and a_frac_float.point == NormPoint(500.0, 250.0)
+
+    a_frac_str = _parse_vlm_response_to_action(
+        json.dumps({"verb": "click", "x": "0.5", "y": "0.25"})
+    )
+    assert a_frac_str is not None and a_frac_str.point == NormPoint(500.0, 250.0)
+
+    a_frac_mixed = _parse_vlm_response_to_action(
+        json.dumps({"verb": "click", "x": "0.5", "y": "1"})
+    )
+    assert a_frac_mixed is not None and a_frac_mixed.point == NormPoint(500.0, 1000.0)

@@ -728,6 +728,57 @@ def _tab_then_press(text: str) -> bool:
     return bool(_TAB_THEN_PRESS_RE.search(text))
 
 
+_LAUNCH_TARGET_SUFFIXES: tuple[str, ...] = (".app", ".exe", ".lnk", ".desktop")
+
+_LAUNCH_URL_SCHEMES: tuple[str, ...] = (
+    "mailto:",
+    "javascript:",
+    "file:",
+    "ssh:",
+    "tel:",
+    "data:",
+    "http:",
+    "https:",
+)
+
+
+def _normalize_launch_target(target: str) -> str:
+    """Normalize a launch target to its lowercased bare app name (basename without app/exec suffix)."""
+    if not target:
+        return ""
+    cleaned = normalize_anti_homoglyph(target).strip().rstrip("/\\").strip()
+    if not cleaned:
+        return ""
+    base = cleaned.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    while True:
+        stripped = False
+        for suffix in _LAUNCH_TARGET_SUFFIXES:
+            if base.endswith(suffix):
+                base = base[: -len(suffix)].strip()
+                stripped = True
+                break
+        if not stripped:
+            break
+    return base
+
+
+def _is_path_or_url_launch_target(target: str) -> bool:
+    """Return True if a launch target looks like a filesystem path or URL/URI."""
+    if not target:
+        return False
+    for variant in (target.strip(), normalize_anti_homoglyph(target).strip()):
+        low = variant.lower()
+        if (
+            "/" in variant
+            or "\\" in variant
+            or ".." in variant
+            or "://" in variant
+            or low.startswith(_LAUNCH_URL_SCHEMES)
+        ):
+            return True
+    return False
+
+
 def _normalize_app_token(name: str) -> str:
     low = normalize_anti_homoglyph(name).strip().lower()
     if low.endswith(".app"):
@@ -1545,7 +1596,14 @@ class SafetyFirewall:
 
         # Stage 2: Unbypassable SYSTEM_UI/vault blocklist, hard-deny hotkeys & shell deny
         launch_target = (action.app_name or action.text or "").strip() if verb == "launch" else ""
-        for candidate in (frontmost_app, target_window_app, action.app_name, launch_target):
+        launch_target_norm = _normalize_launch_target(launch_target) if launch_target else ""
+        for candidate in (
+            frontmost_app,
+            target_window_app,
+            action.app_name,
+            launch_target,
+            launch_target_norm,
+        ):
             matched = _match_app_set(candidate, SYSTEM_UI_BLOCKLIST)
             if matched is not None:
                 return SafetyVerdict(
@@ -1649,20 +1707,24 @@ class SafetyFirewall:
                     reason="escalation_verb:launch",
                     risk_level="high",
                 )
-            sens_launch_hit = _match_app_set(launch_target, SENSITIVE_LAUNCH_APPS)
-            if sens_launch_hit is not None:
+            for launch_candidate in (launch_target, launch_target_norm):
+                sens_launch_hit = _match_app_set(launch_candidate, SENSITIVE_LAUNCH_APPS)
+                if sens_launch_hit is not None:
+                    return SafetyVerdict(
+                        decision="confirm",
+                        reason=f"sensitive_launch_app:{sens_launch_hit}",
+                        risk_level="high",
+                    )
+            if _is_path_or_url_launch_target(launch_target):
                 return SafetyVerdict(
                     decision="confirm",
-                    reason=f"sensitive_launch_app:{sens_launch_hit}",
+                    reason=f"launch_path_or_url:{launch_target}",
                     risk_level="high",
                 )
-            if mode_norm == "review":
-                return SafetyVerdict(
-                    decision="confirm",
-                    reason="review_mode_mutation:launch",
-                    risk_level="medium",
-                )
-            if mode_norm not in ("drive", "background"):
+            # Only ExecutionMode.DRIVE may auto-allow benign bare app names;
+            # review mode falls through to the unified review-mode mutation check below,
+            # while background/assist/other modes fail closed to confirm here.
+            if mode_norm not in ("drive", "review"):
                 return SafetyVerdict(
                     decision="confirm",
                     reason="escalation_verb:launch",
