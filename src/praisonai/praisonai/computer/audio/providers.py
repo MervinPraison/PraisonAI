@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -46,14 +47,24 @@ DEFAULT_VLM_SYSTEM_PROMPT: str = (
     '  "end_y": number or null,\n'
     '  "text": string or "",\n'
     '  "app_name": "<optional app name for launch>",\n'
+    '  "key": string or "",\n'
     '  "keys": [string, ...],\n'
+    '  "delta_x": integer or 0,\n'
     '  "delta_y": integer or 0,\n'
+    '  "duration_ms": integer or 0,\n'
+    '  "target_ref": string or null,\n'
     '  "label": "short human-readable label for overlay",\n'
     '  "thought": "brief reasoning",\n'
     '  "done": boolean,\n'
     '  "final_answer": string or ""\n'
     "}\n"
-    "Set done=true and verb='stop' when the goal is complete."
+    "Guidelines:\n"
+    '- Use "key" for verb="press" (e.g. "Return", "Escape", "Tab"), "keys" for verb="hotkey", and "duration_ms" for verb="wait".\n'
+    '- For verb="scroll", use pixel units in "delta_x" and "delta_y": negative delta_y scrolls down (e.g. -300), positive delta_y scrolls up; negative delta_x scrolls left, positive delta_x scrolls right.\n'
+    '- Match runtime OS shortcuts: on macOS use "cmd" (e.g. ["cmd", "l"]); on Windows/Linux use "ctrl" (e.g. ["ctrl", "l"]).\n'
+    "- When the Accessibility Tree includes @(x,y) coordinates for a matching control, prefer those exact coordinates over visual estimation (and set target_ref when available).\n"
+    '- To open or switch to an application (including as step 1 of a multi-step goal like "Open Chrome and search..."), use verb: "launch" with app_name.\n'
+    "- Set done=true and verb='stop' when the goal is complete."
 )
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -87,6 +98,10 @@ _BARE_CLOUD_MODEL_PREFIXES = (
 
 _REASONING_TOKEN_MODEL_RE = re.compile(
     r"^(?:gpt-[56](?:$|[^0-9])|o[134](?:$|[-:_.\s]|mini|pro|preview))"
+)
+
+_REASONING_NONE_EFFORT_MODEL_RE = re.compile(
+    r"^(?:gpt-6(?:$|[^0-9])|gpt-5\.[1-9][0-9]*(?:$|[^0-9]))"
 )
 
 _WINDOWS_SAPI_TTS_SCRIPT = (
@@ -199,14 +214,34 @@ def _is_ollama_or_local_model(model: str) -> bool:
     return False
 
 
-def _uses_max_completion_tokens(model_name: str) -> bool:
-    """Return True for OpenAI GPT-5/GPT-6 and o1/o3/o4 reasoning models."""
+def _normalize_openai_model_id(model_name: str) -> str:
+    """Strip optional ``openrouter/`` and ``openai/`` prefixes and lowercase."""
     raw = (model_name or "").strip().lower()
     if raw.startswith("openrouter/"):
         raw = raw[len("openrouter/") :]
     if raw.startswith("openai/"):
         raw = raw[len("openai/") :]
-    return bool(_REASONING_TOKEN_MODEL_RE.match(raw))
+    return raw
+
+
+def _uses_max_completion_tokens(model_name: str) -> bool:
+    """Return True for OpenAI GPT-5/GPT-6 and o1/o3/o4 reasoning models."""
+    return bool(_REASONING_TOKEN_MODEL_RE.match(_normalize_openai_model_id(model_name)))
+
+
+def _default_reasoning_effort(model_name: str) -> Optional[str]:
+    """Return the lowest-latency ``reasoning_effort`` for OpenAI reasoning models.
+
+    GPT-6 and GPT-5.1+/5.2+/5.4+ support ``"none"`` to avoid hidden reasoning tokens
+    exhausting ``max_completion_tokens`` or adding multi-second VLM latency; earlier
+    GPT-5 and o-series reasoning models use ``"low"``. Non-reasoning models return ``None``.
+    """
+    raw = _normalize_openai_model_id(model_name)
+    if not _REASONING_TOKEN_MODEL_RE.match(raw):
+        return None
+    if _REASONING_NONE_EFFORT_MODEL_RE.match(raw):
+        return "none"
+    return "low"
 
 
 def _is_bad_request_error(exc: BaseException) -> bool:
@@ -630,53 +665,181 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+_EXTRA_VLM_VERB_ALIASES: Dict[str, str] = {
+    "open": "launch",
+    "open_app": "launch",
+    "launch_app": "launch",
+    "start_app": "launch",
+    "finish": "stop",
+    "finished": "stop",
+    "done": "stop",
+    "complete": "stop",
+    "completed": "stop",
+    "terminate": "stop",
+}
+
+
+def _safe_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    parsed = _safe_float(val)
+    return int(round(parsed)) if parsed is not None else default
+
+
+def _is_unit_interval_coords(values: Sequence[float]) -> bool:
+    """Return True only when all coords are in [0.0, 1.0] and at least one is strictly fractional.
+
+    Integers (0, 1), integer strings ("0", "1"), and NORM1000 strings ("500", "250")
+    are never mistaken for [0.0, 1.0] unit-interval fractions.
+    """
+    return all(0.0 <= v <= 1.0 for v in values) and any(0.0 < v < 1.0 for v in values)
+
+
+def _make_norm_point(raw_x: Any, raw_y: Any) -> Optional[NormPoint]:
+    fx = _safe_float(raw_x)
+    fy = _safe_float(raw_y)
+    if fx is None or fy is None:
+        return None
+    if _is_unit_interval_coords((fx, fy)):
+        fx *= 1000.0
+        fy *= 1000.0
+    return NormPoint(x=fx, y=fy).clamped()
+
+
+def _extract_point_from_value(val: Any) -> Optional[NormPoint]:
+    if isinstance(val, (list, tuple)) and len(val) >= 2:
+        return _make_norm_point(val[0], val[1])
+    if isinstance(val, Mapping) and "x" in val and "y" in val:
+        return _make_norm_point(val["x"], val["y"])
+    return None
+
+
+def _extract_bbox_center_point(val: Any) -> Optional[NormPoint]:
+    if not isinstance(val, (list, tuple)) or len(val) < 4:
+        return None
+    x1 = _safe_float(val[0])
+    y1 = _safe_float(val[1])
+    x2 = _safe_float(val[2])
+    y2 = _safe_float(val[3])
+    if x1 is None or y1 is None or x2 is None or y2 is None:
+        return None
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    if _is_unit_interval_coords((x1, y1, x2, y2)):
+        cx *= 1000.0
+        cy *= 1000.0
+    return NormPoint(x=cx, y=cy).clamped()
+
+
 def _parse_vlm_response_to_action(
     raw_text: str,
     frame: Optional[FrameEnvelope] = None,
 ) -> Optional[ComputerAction]:
     """Convert strict JSON VLM planner response (or fallback DSL line) into ``ComputerAction``."""
+    from ..realtime.streaming_vlm import VERB_ALIASES, parse_action_line
+
+    frame_disp = (
+        (frame.display_id or (frame.geometry.display_id if frame.geometry is not None else None))
+        if frame is not None
+        else None
+    )
+
     data = _extract_json_object(raw_text)
     if data is None:
-        from ..realtime.streaming_vlm import parse_action_line
+        fallback_act = parse_action_line(raw_text)
+        if fallback_act is not None and frame is not None:
+            if fallback_act.generation_id is None:
+                fallback_act.generation_id = frame.generation_id
+            if frame_disp and not getattr(fallback_act, "display_id", None):
+                fallback_act.display_id = frame_disp
+        return fallback_act
 
-        return parse_action_line(raw_text)
+    # Unwrap tool-call style {"name": "...", "arguments": {...}} envelopes.
+    if "arguments" in data:
+        args_val = data.get("arguments")
+        if isinstance(args_val, str):
+            try:
+                args_val = json.loads(args_val)
+            except json.JSONDecodeError:
+                args_val = None
+        if isinstance(args_val, Mapping):
+            merged: Dict[str, Any] = dict(args_val)
+            for carry_key in ("done", "display_id", "label", "thought", "final_answer"):
+                if carry_key not in merged and carry_key in data:
+                    merged[carry_key] = data[carry_key]
+            if not any(merged.get(k) for k in ("verb", "action", "type", "name")):
+                if data.get("name"):
+                    merged["name"] = data["name"]
+            data = merged
 
     done = bool(data.get("done", False))
-    verb = str(data.get("verb") or ("stop" if done else "")).strip().lower()
-    if done and not verb:
-        verb = "stop"
-    if not verb:
+    raw_verb = str(
+        data.get("verb")
+        or data.get("action")
+        or data.get("type")
+        or data.get("name")
+        or ("stop" if done else "")
+    ).strip().lower()
+    if done and not raw_verb:
+        raw_verb = "stop"
+    if not raw_verb:
         return None
+    verb = _EXTRA_VLM_VERB_ALIASES.get(
+        raw_verb, VERB_ALIASES.get(raw_verb, raw_verb)
+    )
 
-    x = data.get("x")
-    y = data.get("y")
-    point = (
-        NormPoint(x=float(x), y=float(y)).clamped()
-        if x is not None and y is not None
-        else None
-    )
-    end_x = data.get("end_x")
-    end_y = data.get("end_y")
-    end_point = (
-        NormPoint(x=float(end_x), y=float(end_y)).clamped()
-        if end_x is not None and end_y is not None
-        else None
-    )
+    # Resilient coordinate extraction (flat x/y, from_x/from_y, point, coordinate(s), start, bbox).
+    point = _make_norm_point(data.get("x"), data.get("y"))
+    if point is None:
+        point = _make_norm_point(data.get("from_x"), data.get("from_y"))
+    if point is None:
+        for key_name in ("point", "coordinate", "coordinates", "start", "start_coordinate"):
+            if key_name in data:
+                point = _extract_point_from_value(data.get(key_name))
+                if point is not None:
+                    break
+    if point is None:
+        for bbox_key in ("bbox_2d", "bbox"):
+            if bbox_key in data:
+                point = _extract_bbox_center_point(data.get(bbox_key))
+                if point is not None:
+                    break
+
+    end_point = _make_norm_point(data.get("end_x"), data.get("end_y"))
+    if end_point is None:
+        end_point = _make_norm_point(data.get("to_x"), data.get("to_y"))
+    if end_point is None:
+        for end_key in ("end", "to", "end_coordinate", "end_point"):
+            if end_key in data:
+                end_point = _extract_point_from_value(data.get(end_key))
+                if end_point is not None:
+                    break
 
     raw_keys = data.get("keys")
     if isinstance(raw_keys, (list, tuple)):
-        keys = tuple(str(k) for k in raw_keys if str(k).strip())
+        keys = tuple(str(k).strip() for k in raw_keys if str(k).strip())
     elif isinstance(raw_keys, str) and raw_keys.strip():
         keys = tuple(k.strip() for k in raw_keys.split("+") if k.strip())
     else:
         keys = ()
 
-    key = str(data.get("key") or "")
-    if verb == "press" and not key and len(keys) == 1:
-        key = keys[0]
-        keys = ()
-
     text = str(data.get("text") or "")
+    key = str(data.get("key") or "").strip()
+    if verb == "press" and not key:
+        if len(keys) == 1:
+            key = keys[0]
+            keys = ()
+        elif not keys and text.strip():
+            key = text.strip()
+
     final_answer = str(data.get("final_answer") or "")
     if verb == "stop" and not text and final_answer:
         text = final_answer
@@ -689,9 +852,20 @@ def _parse_vlm_response_to_action(
         if app_name:
             text = app_name
 
-    delta_x = int(data.get("delta_x") or 0)
-    delta_y = int(data.get("delta_y") or 0)
-    duration_ms = int(data.get("duration_ms") or 0)
+    delta_x = _safe_int(data.get("delta_x"), 0)
+    delta_y = _safe_int(data.get("delta_y"), 0)
+    if verb == "scroll" and delta_x == 0 and delta_y == 0:
+        direction = str(data.get("direction") or "").strip().lower()
+        amount = abs(_safe_int(data.get("amount"), 300)) or 300
+        if direction == "down":
+            delta_y = -amount
+        elif direction == "up":
+            delta_y = amount
+        elif direction == "left":
+            delta_x = -amount
+        elif direction == "right":
+            delta_x = amount
+    duration_ms = max(0, _safe_int(data.get("duration_ms"), 0))
 
     metadata: Dict[str, Any] = {
         "tier": "T3",
@@ -705,11 +879,12 @@ def _parse_vlm_response_to_action(
     else:
         target_ref = None
 
-    frame_disp = (
-        (frame.display_id or (frame.geometry.display_id if frame.geometry is not None else None))
-        if frame is not None
+    raw_disp = data.get("display_id")
+    resolved_disp = (
+        str(raw_disp).strip()
+        if raw_disp is not None and str(raw_disp).strip()
         else None
-    )
+    ) or frame_disp or None
     return ComputerAction(
         verb=verb,
         point=point,
@@ -722,7 +897,7 @@ def _parse_vlm_response_to_action(
         target_ref=target_ref,
         app_name=app_name,
         generation_id=frame.generation_id if frame is not None else None,
-        display_id=frame_disp or None,
+        display_id=resolved_disp,
         duration_ms=duration_ms,
         metadata=metadata,
     )
@@ -738,16 +913,44 @@ def _encode_frame_for_vlm(frame: Optional[FrameEnvelope]) -> Tuple[Optional[str]
     return base64.b64encode(encoded_bytes).decode("ascii"), mime or "image/jpeg"
 
 
+def _human_os_name() -> str:
+    if sys.platform == "darwin":
+        return "macOS"
+    if sys.platform == "win32":
+        return "Windows"
+    return "Linux"
+
+
 def _build_vlm_user_prompt(
     instruction: str,
     a11y_tree: Optional[A11yTree] = None,
     *,
     mode: Optional[str] = None,
     previous_steps: Optional[Sequence[Any]] = None,
+    frame: Optional[FrameEnvelope] = None,
 ) -> str:
     parts: List[str] = []
+    env_bits: List[str] = [f"OS: {_human_os_name()}"]
+    if frame is not None:
+        disp_id = frame.display_id or (
+            frame.geometry.display_id if frame.geometry is not None else ""
+        )
+        geom = frame.geometry
+        disp_desc_parts: List[str] = []
+        if disp_id:
+            disp_desc_parts.append(f"id={disp_id}")
+        if geom is not None:
+            disp_desc_parts.append(
+                f"{int(round(geom.width_pt))}x{int(round(geom.height_pt))}pt"
+            )
+            disp_desc_parts.append(f"scale={geom.scale_factor:g}x")
+        elif frame.width and frame.height:
+            disp_desc_parts.append(f"{frame.width}x{frame.height}px")
+        if disp_desc_parts:
+            env_bits.append("Display: " + " ".join(disp_desc_parts))
     if mode:
-        parts.append(f"Execution mode: {mode}")
+        env_bits.append(f"Execution mode: {mode}")
+    parts.append(" | ".join(env_bits))
     if a11y_tree is not None:
         from ..realtime.ollama_vision import _format_a11y_summary
 
@@ -856,7 +1059,7 @@ def build_vlm_action_planner(
 
             b64_img, mime = _encode_frame_for_vlm(frame)
             user_prompt = _build_vlm_user_prompt(
-                instruction, a11y_tree, mode=mode, previous_steps=previous_steps
+                instruction, a11y_tree, mode=mode, previous_steps=previous_steps, frame=frame
             )
             content_blocks: List[Dict[str, Any]] = []
             if b64_img:
@@ -939,7 +1142,7 @@ def build_vlm_action_planner(
 
             b64_img, mime = _encode_frame_for_vlm(frame)
             user_prompt = _build_vlm_user_prompt(
-                instruction, a11y_tree, mode=mode, previous_steps=previous_steps
+                instruction, a11y_tree, mode=mode, previous_steps=previous_steps, frame=frame
             )
             parts: List[Dict[str, Any]] = [{"text": user_prompt}]
             if b64_img:
@@ -1030,28 +1233,55 @@ def build_vlm_action_planner(
             "response_format": {"type": "json_object"},
         }
         if use_completion_tokens:
-            create_kwargs["max_completion_tokens"] = 512
+            create_kwargs["max_completion_tokens"] = 2048
+            default_effort = _default_reasoning_effort(req_model)
+            if default_effort:
+                create_kwargs["reasoning_effort"] = default_effort
         else:
             create_kwargs["temperature"] = 0.0
             create_kwargs["max_tokens"] = 512
-        try:
-            return client.chat.completions.create(**create_kwargs)
-        except Exception as exc:
-            if not _is_bad_request_error(exc):
-                raise
-            logger.debug(
-                "Retrying OpenAI VLM planner after HTTP 400 without response_format: %s",
-                exc,
-            )
-            retry_kwargs: Dict[str, Any] = {
-                "model": req_model,
-                "messages": messages,
-            }
-            if use_completion_tokens:
-                retry_kwargs["max_completion_tokens"] = 512
-            else:
-                retry_kwargs["max_tokens"] = 512
-            return client.chat.completions.create(**retry_kwargs)
+
+        for attempt in range(3):
+            try:
+                return client.chat.completions.create(**create_kwargs)
+            except Exception as exc:
+                if not _is_bad_request_error(exc) or attempt >= 2:
+                    raise
+                err_lower = str(exc).lower()
+                reasoning_rejected = "reasoning_effort" in create_kwargs and (
+                    "reasoning_effort" in err_lower or "reasoning effort" in err_lower
+                )
+                format_rejected = "response_format" in create_kwargs and (
+                    "response_format" in err_lower or "json_object" in err_lower
+                )
+                dropped: List[str] = []
+                if reasoning_rejected:
+                    create_kwargs.pop("reasoning_effort", None)
+                    dropped.append("reasoning_effort")
+                if format_rejected:
+                    create_kwargs.pop("response_format", None)
+                    dropped.append("response_format")
+                if not dropped:
+                    if "response_format" in create_kwargs:
+                        create_kwargs.pop("response_format", None)
+                        dropped.append("response_format")
+                        if "temperature" in create_kwargs:
+                            create_kwargs.pop("temperature", None)
+                            dropped.append("temperature")
+                    elif "reasoning_effort" in create_kwargs:
+                        create_kwargs.pop("reasoning_effort", None)
+                        dropped.append("reasoning_effort")
+                    elif "temperature" in create_kwargs:
+                        create_kwargs.pop("temperature", None)
+                        dropped.append("temperature")
+                    else:
+                        raise
+                logger.debug(
+                    "Retrying OpenAI VLM planner after HTTP 400 without %s: %s",
+                    ", ".join(dropped),
+                    exc,
+                )
+        raise RuntimeError("OpenAI VLM planner retry loop exhausted unexpectedly")
 
     def _openai_vlm_planner(
         instruction: str,
@@ -1067,7 +1297,7 @@ def build_vlm_action_planner(
         client = OpenAI(**client_kwargs)
         b64_img, mime = _encode_frame_for_vlm(frame)
         user_prompt = _build_vlm_user_prompt(
-            instruction, a11y_tree, mode=mode, previous_steps=previous_steps
+            instruction, a11y_tree, mode=mode, previous_steps=previous_steps, frame=frame
         )
         user_content: Union[str, List[Dict[str, Any]]]
         if b64_img:
@@ -1075,7 +1305,10 @@ def build_vlm_action_planner(
                 {"type": "text", "text": user_prompt},
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{b64_img}"},
+                    "image_url": {
+                        "url": f"data:{mime};base64,{b64_img}",
+                        "detail": "high",
+                    },
                 },
             ]
         else:

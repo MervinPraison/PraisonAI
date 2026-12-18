@@ -154,6 +154,7 @@ def batch_run(
     
     # Lazy import to avoid loading at CLI startup
     from praisonai.suite_runner import BatchSource, SuiteExecutor, RunResult
+    from praisonai.suite_runner.summary import summary_lines
     
     # Resolve paths
     search_path = Path(path).resolve() if path else Path.cwd().resolve()
@@ -333,7 +334,6 @@ def batch_run(
     
     # Print summary
     totals = report.totals
-    total_count = sum(totals.values())
     
     if not quiet:
         if ci:
@@ -341,12 +341,8 @@ def batch_run(
             print("=" * 60)
             print("SUMMARY")
             print("=" * 60)
-            print(f"  PASSED:  {totals['passed']}")
-            print(f"  FAILED:  {totals['failed']}")
-            print(f"  SKIPPED: {totals['skipped']}")
-            print(f"  TIMEOUT: {totals['timeout']}")
-            print("  -----------------")
-            print(f"  TOTAL:   {total_count}")
+            for line in summary_lines(totals, ci=True):
+                print(line)
             print("=" * 60)
             if not no_report and output_dir.exists():
                 print(f"Reports: {output_dir}")
@@ -354,12 +350,8 @@ def batch_run(
             typer.echo("\n" + "=" * 60)
             typer.echo("SUMMARY")
             typer.echo("=" * 60)
-            typer.echo(f"  ✅ Passed:  {totals['passed']}")
-            typer.echo(f"  ❌ Failed:  {totals['failed']}")
-            typer.echo(f"  ⏭️ Skipped: {totals['skipped']}")
-            typer.echo(f"  ⏱️ Timeout: {totals['timeout']}")
-            typer.echo("  ─────────────────")
-            typer.echo(f"  Total:     {total_count}")
+            for line in summary_lines(totals):
+                typer.echo(line)
             typer.echo("=" * 60)
             
             if not no_report and output_dir.exists():
@@ -387,6 +379,7 @@ def _run_parallel(
     import sys
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from praisonai.suite_runner import RunResult, RunReport, SuiteReporter
+    from praisonai.suite_runner.summary import summary_lines
     from datetime import timezone
     
     if ci:
@@ -559,31 +552,22 @@ def _run_parallel(
     
     # Print summary
     totals = report.totals
-    total_count = sum(totals.values())
     
     if ci:
         print("-" * 60)
         print("")
         print("SUMMARY")
         print("=" * 60)
-        print(f"  PASSED:  {totals['passed']}")
-        print(f"  FAILED:  {totals['failed']}")
-        print(f"  SKIPPED: {totals['skipped']}")
-        print(f"  TIMEOUT: {totals['timeout']}")
-        print("  -----------------")
-        print(f"  TOTAL:   {total_count}")
+        for line in summary_lines(totals, ci=True):
+            print(line)
         print("=" * 60)
         print(f"Reports: {output_dir}")
     else:
         typer.echo("-" * 60)
         typer.echo("\nSUMMARY")
         typer.echo("=" * 60)
-        typer.echo(f"  ✅ Passed:  {totals['passed']}")
-        typer.echo(f"  ❌ Failed:  {totals['failed']}")
-        typer.echo(f"  ⏭️ Skipped: {totals['skipped']}")
-        typer.echo(f"  ⏱️ Timeout: {totals['timeout']}")
-        typer.echo("  ─────────────────")
-        typer.echo(f"  Total:     {total_count}")
+        for line in summary_lines(totals):
+            typer.echo(line)
         typer.echo("=" * 60)
         typer.echo(f"\n📁 Reports saved to: {output_dir}")
     
@@ -792,6 +776,7 @@ def batch_report(
         praisonai batch report --dir ~/Downloads/reports/batch/20240115_120000
     """
     import json
+    from praisonai.suite_runner.summary import summary_lines
     
     # Find report directory
     if report_dir:
@@ -816,16 +801,17 @@ def batch_report(
     typer.echo("=" * 60)
     
     # Summary
-    totals = report_data.get("totals", {})
-    typer.echo(f"  ✅ Passed:  {totals.get('passed', 0)}")
-    typer.echo(f"  ❌ Failed:  {totals.get('failed', 0)}")
-    typer.echo(f"  ⏭️ Skipped: {totals.get('skipped', 0)}")
-    typer.echo(f"  ⏱️ Timeout: {totals.get('timeout', 0)}")
+    metadata = report_data.get("metadata") or {}
+    totals = metadata.get("totals")
+    if not totals:
+        totals = report_data.get("totals") or {}
+    for line in summary_lines(totals):
+        typer.echo(line)
     typer.echo("=" * 60)
     
     if format in ("failures", "full"):
         results = report_data.get("results", [])
-        failures = [r for r in results if r.get("status") == "failed"]
+        failures = [r for r in results if r.get("status") in ("failed", "timeout")]
         
         if failures:
             typer.echo("\n❌ FAILURES:")
@@ -841,7 +827,10 @@ def batch_report(
         typer.echo("-" * 60)
         for r in results:
             status = r.get("status", "unknown")
-            icon = {"passed": "✅", "failed": "❌", "skipped": "⏭️", "timeout": "⏱️"}.get(status, "?")
+            icon = {
+                "passed": "✅", "failed": "❌", "skipped": "⏭️",
+                "timeout": "⏱️", "not_run": "📝", "xfail": "⚠️",
+            }.get(status, "?")
             duration = r.get("duration_seconds", 0)
             typer.echo(f"  {icon} {r.get('source_path', 'unknown')} ({duration:.2f}s)")
     

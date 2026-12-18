@@ -20,6 +20,7 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = "1"
 
 [dependencies]
 praisonai-computer-core = { path = "crates/praisonai-computer-core" }
@@ -42,9 +43,9 @@ getrandom = "0.3"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "process", "rt-multi-thread", "macros"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# macOS 26 Tahoe tao#1171 crash guard and non-activating overlay NSPanel.
+# macOS 26/27 AppKit method encoding guard and zero-swizzle floating overlay windows.
 objc2 = { version = "0.6", features = ["relax-sign-encoding"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "block2", "objc2-core-graphics"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSScreen", "NSWindow", "block2", "objc2-core-graphics"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSObject"] }
 block2 = "0.6"

@@ -95,6 +95,8 @@ def run(agent_file: str,
         agent_yaml: str | None = None,
         cli_config: dict | None = None,
         adapter_registry: Any = None,
+        agent_callback: Any = None,
+        task_callback: Any = None,
         **kwargs: Any) -> str:
     """One-line Python entry point. Equivalent to `praisonai <agent_file>`.
 
@@ -104,6 +106,8 @@ def run(agent_file: str,
     forwarded through ``cli_config`` to the generator, mirroring the CLI's
     pass-through. ``adapter_registry`` is the ``AgentsGenerator`` DI seam:
     framework selection and validation use it instead of the process default.
+    ``agent_callback`` / ``task_callback`` are forwarded to ``AgentsGenerator``
+    unchanged, so they reach the framework adapter that invokes them.
     """
     from .agents_generator import AgentsGenerator
 
@@ -126,6 +130,8 @@ def run(agent_file: str,
         cli_config=cli_config,
         adapter=adapter,
         adapter_registry=adapter_registry,
+        agent_callback=agent_callback,
+        task_callback=task_callback,
     ) as gen:
         return gen.generate_crew_and_kickoff()
 
@@ -137,10 +143,12 @@ async def arun(agent_file: str,
                agent_yaml: str | None = None,
                cli_config: dict | None = None,
                adapter_registry: Any = None,
+               agent_callback: Any = None,
+               task_callback: Any = None,
                **kwargs: Any) -> str:
     """Async equivalent of `run()` using native async framework adapters.
 
-    Accepts the same loose keyword arguments as :func:`run`.
+    Accepts the same loose keyword arguments and callbacks as :func:`run`.
     """
     import asyncio
 
@@ -176,5 +184,7 @@ async def arun(agent_file: str,
         cli_config=cli_config,
         adapter=adapter,
         adapter_registry=adapter_registry,
+        agent_callback=agent_callback,
+        task_callback=task_callback,
     ) as gen:
         return await gen.agenerate_crew_and_kickoff()

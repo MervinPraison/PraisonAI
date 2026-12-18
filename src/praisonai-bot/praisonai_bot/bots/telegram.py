@@ -835,6 +835,7 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                         or getattr(update.message, "document", None)
                         or getattr(update.message, "voice", None)
                         or getattr(update.message, "audio", None)
+                        or getattr(update.message, "sticker", None)
                     )
                     chat_id = update.message.chat_id
                     if chat_id is not None and should_debounce_inbound(
@@ -1534,7 +1535,13 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         # agent's vision capability via the same message pipeline.
         self._application.add_handler(
             MessageHandler(
-                (filters.PHOTO | filters.VIDEO | filters.Document.ALL) & ~filters.COMMAND,
+                (
+                    filters.PHOTO
+                    | filters.VIDEO
+                    | filters.Document.ALL
+                    | filters.Sticker.ALL
+                )
+                & ~filters.COMMAND,
                 handle_message,
             )
         )
@@ -1941,6 +1948,12 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
                 kind = "document"
             await _fetch(doc, kind, filename=getattr(doc, "file_name", None))
 
+        # Static stickers are WEBP images the vision path can read (Issue
+        # #7786). Animated/video stickers keep only the text placeholder.
+        sticker = getattr(update.message, "sticker", None)
+        if _is_static_sticker(sticker):
+            await _fetch(sticker, "image", filename="sticker.webp")
+
         return paths
 
     async def _transcribe_audio(self, update) -> Optional[str]:
@@ -2086,74 +2099,16 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
         native Telegram voice note. Best-effort — any failure is logged and the
         already-sent text stands, so voice never breaks a reply.
         """
-        if not text or not text.strip():
-            return
-        from ._tts import (
-            resolve_tts_config,
-            should_voice_reply,
-            split_sentences,
-            synthesize_voice_reply,
+        from ._tts import deliver_voice_reply
+
+        # Policy, sentence streaming (Issue #4918), fallback and cleanup are
+        # shared with every adapter; Telegram only supplies the native send.
+        await deliver_voice_reply(
+            text,
+            self.config,
+            lambda path: self._deliver_voice_clip(chat_id, path),
+            inbound_was_voice=inbound_was_voice,
         )
-
-        cfg = resolve_tts_config(self.config)
-        if not should_voice_reply(cfg, inbound_was_voice=inbound_was_voice):
-            return
-
-        # Streaming path (Issue #4918): synthesise & deliver sentence-by-sentence
-        # so time-to-first-audio is first-sentence latency, not whole-reply
-        # latency. Failure semantics are audible-output-aware: if nothing has
-        # played yet we fall back to whole-file TTS; once any clip has been
-        # delivered we never replay from the beginning.
-        # The aggregate narration cap is a whole-reply safeguard, so honour it
-        # against the full text before entering the per-sentence loop — checking
-        # only per sentence would let an over-long reply through when each
-        # clause is individually under the limit.
-        if cfg.stream and not (
-            cfg.max_chars and cfg.max_chars > 0 and len(text) > cfg.max_chars
-        ):
-            sentences = split_sentences(text)
-            if len(sentences) > 1:
-                delivered_any = False
-                try:
-                    for sentence in sentences:
-                        clip = await asyncio.to_thread(
-                            synthesize_voice_reply, sentence, cfg
-                        )
-                        if not clip or not os.path.exists(clip):
-                            # Skip a failed clause once audio is already playing;
-                            # otherwise fall back to whole-file synthesis below.
-                            if delivered_any:
-                                continue
-                            break
-                        await self._deliver_voice_clip(chat_id, clip)
-                        delivered_any = True
-                except Exception as e:
-                    # Best-effort: a delivery failure must never escape and abort
-                    # later media/presentation/hook processing. If partial audio
-                    # already played we stop here; otherwise fall through to the
-                    # whole-file path below.
-                    logger.error(f"Failed to stream voice reply: {e}")
-                    if delivered_any:
-                        return
-                if delivered_any:
-                    return
-            # Single sentence, or first-clause failure with nothing played →
-            # fall through to the whole-file path below.
-
-        audio_path: Optional[str] = None
-        try:
-            audio_path = await asyncio.to_thread(synthesize_voice_reply, text, cfg)
-            if not audio_path or not os.path.exists(audio_path):
-                return
-            await self._deliver_voice_clip(chat_id, audio_path)
-        except Exception as e:
-            logger.error(f"Failed to send voice reply: {e}")
-        finally:
-            if audio_path and os.path.exists(audio_path):
-                try:
-                    os.remove(audio_path)
-                except OSError:
-                    pass
 
     async def _deliver_voice_clip(self, chat_id: int, audio_path: str) -> None:
         """Send a single synthesised clip as a Telegram voice note, then delete.
@@ -2698,6 +2653,39 @@ def _is_reply_to_bot(update, bot: "TelegramBot") -> bool:
         return False
 
 
+def _sticker_label_part(value, limit: int = 64) -> str:
+    """Return ``value`` as a short single-line label, or ``""`` if not text.
+
+    Sticker metadata is sender-controlled, so brackets and control characters
+    are dropped to keep it inside the ``[sticker: ...]`` frame.
+    """
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(
+        ch for ch in value if ch.isprintable() and ch not in "[]"
+    ).strip()
+    return cleaned[:limit]
+
+
+def _sticker_placeholder(sticker) -> str:
+    """Render a Telegram sticker as turn text, e.g. ``[sticker: 👍 (set: cats)]``."""
+    emoji = _sticker_label_part(getattr(sticker, "emoji", None), limit=16)
+    set_name = _sticker_label_part(getattr(sticker, "set_name", None))
+    label = emoji or "unknown"
+    if set_name:
+        label = f"{label} (set: {set_name})"
+    return f"[sticker: {label}]"
+
+
+def _is_static_sticker(sticker) -> bool:
+    """True for a static (WEBP) sticker; animated (TGS) and video (WEBM) are not."""
+    return (
+        sticker is not None
+        and getattr(sticker, "is_animated", False) is False
+        and getattr(sticker, "is_video", False) is False
+    )
+
+
 async def process_inbound_telegram_message(
     update,  # Telegram Update
     bot: TelegramBot,
@@ -2737,6 +2725,11 @@ async def process_inbound_telegram_message(
         # itself is downloaded and forwarded to the agent's vision capability
         # by the caller via TelegramBot._cache_inbound_telegram_media().
         message_text = update.message.caption or "[Media received]"
+    elif getattr(update.message, "sticker", None) is not None:
+        # Inbound sticker (Issue #7786): often the whole message. Describe it
+        # from Telegram's own metadata so the turn is not silently dropped;
+        # static stickers are also cached as an image for the vision path.
+        message_text = _sticker_placeholder(update.message.sticker)
 
     if not message_text:
         return None

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import secrets
 import signal
 import stat
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 # The shell matches this exact prefix. Printed once, after the socket is bound,
 # so a port announced here is always a port that is actually listening.
@@ -1818,10 +1819,10 @@ def unsupported_model_reason(model: str) -> "str | None":
     return None
 
 
-def _installed_version() -> str:
+def _installed_version(package: str = "praisonaiagents") -> str:
     try:
         from importlib.metadata import version
-        return version("praisonaiagents")
+        return version(package)
     except Exception:
         return "unknown"
 
@@ -1832,6 +1833,21 @@ def _vtuple(v: str):
         digits = "".join(c for c in part if c.isdigit())
         out.append(int(digits) if digits else 0)
     return tuple(out)
+
+
+def _venv_status(praisonai_version: str, agents_version: str) -> str:
+    """Compare installed stable wheel versions with the shell's install floors."""
+    from client import load_required_floors
+
+    floors = load_required_floors()
+    unknown = False
+    for package, installed in (("praisonai", praisonai_version), ("praisonaiagents", agents_version)):
+        minimum = floors.get(package, "")
+        if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) for value in (installed, minimum)):
+            unknown = True
+        elif _vtuple(installed) < _vtuple(minimum):
+            return "skew"
+    return "unknown" if unknown else "aligned"
 
 
 def check_for_update(timeout: float = 4.0) -> dict:
@@ -2627,8 +2643,21 @@ class Handler(BaseHTTPRequestHandler):
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
         parts = route.strip("/").split("/")
-        mgr = self._studio()
+        body_drained = False
+
+        def _read_body() -> dict:
+            nonlocal body_drained
+            body_drained = True
+            return self._body()
+
+        def _ensure_drained() -> None:
+            nonlocal body_drained
+            if not body_drained:
+                body_drained = True
+                self._drain()
+
         try:
+            mgr = self._studio()
             if method == "GET":
                 if route == "/studio/models":
                     self._json(mgr.models())
@@ -2666,17 +2695,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                _ensure_drained()
                 self.send_error(404)
                 return
 
             if method == "POST":
                 if route == "/studio/projects":
-                    payload = self._body()
+                    payload = _read_body()
                     project = mgr.create_project(payload.get("name") or "Untitled")
                     self._json({"ok": True, "project": project})
                     return
                 if len(parts) == 4 and parts[3] == "generate":
-                    payload = self._body()
+                    payload = _read_body()
                     jobs = mgr.start_generate(
                         parts[2],
                         kind=payload.get("kind") or "video",
@@ -2696,7 +2726,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
                 if len(parts) == 4 and parts[3] == "assets":
-                    payload = self._body()
+                    payload = _read_body()
                     asset = mgr.add_image_asset(
                         parts[2],
                         payload.get("filename") or "upload.png",
@@ -2706,26 +2736,30 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True, "asset": asset})
                     return
                 if len(parts) == 4 and parts[3] == "timeline":
-                    payload = self._body()
+                    payload = _read_body()
                     result = mgr.set_timeline(
                         parts[2], list(payload.get("timeline") or [])
                     )
                     self._json({"ok": True, **result})
                     return
                 if len(parts) == 4 and parts[3] == "export":
-                    payload = self._body()
+                    payload = _read_body()
                     result = mgr.export_timeline(
                         parts[2], payload.get("output_name") or "export.mp4"
                     )
                     self._json({"ok": True, **result})
                     return
+                _ensure_drained()
                 self.send_error(404)
                 return
 
+            _ensure_drained()
             self.send_error(405)
         except (ValueError, TypeError, KeyError) as exc:
+            _ensure_drained()
             self._json({"ok": False, "error": str(exc)}, 400)
         except (RuntimeError, OSError) as exc:
+            _ensure_drained()
             self._json({"ok": False, "error": str(exc)}, 500)
 
     def _workspace_dispatch(self, method: str) -> None:
@@ -2769,6 +2803,7 @@ class Handler(BaseHTTPRequestHandler):
         self._cors()
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
         idle = 0
         while True:
@@ -2885,6 +2920,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)}, 404)
             return
 
+        if route == "/train/export":
+            run_id = (parse_qs(urlparse(self.path).query).get("run") or [""])[0]
+            run = self._training().get(run_id)
+            if run is None:
+                self._json({"ok": False, "error": "no such run"}, 404)
+                return
+            self._json({"ok": True, "export": run.export})
+            return
+
         if self.path == "/train/runs":
             # list() first: history is a bounded deque, which cannot be
             # sliced. The cap is MAX_HISTORY, so this slice is belt and braces.
@@ -2964,14 +3008,25 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/chats":
             self._json({"chats": list_chats()})
             return
-        if self.path.startswith("/chats/"):
+        if route.startswith("/chats/"):
             # 404 rather than an empty chat: /fork and /messages already refuse
             # an unknown id, and fabricating one here meant opening a deleted
             # conversation showed a blank transcript instead of saying so.
-            cid = self.path.rsplit("/", 1)[-1]
-            if not _chat_path(cid).is_file():
+            cid = unquote(route.rsplit("/", 1)[-1])
+            try:
+                chat_file = _chat_path(cid)
+            except ValueError:
+                self._json({"ok": False, "error": "invalid chat id"}, 400)
+                return
+            if not chat_file.is_file():
                 self._json({"ok": False, "error": "no such conversation"}, 404)
                 return
+            raw_flag = (
+                (parse_qs(urlparse(self.path).query).get("raw") or ["0"])[0]
+                .strip()
+                .lower()
+                in ("1", "true", "yes")
+            )
             chat = load_chat(cid)
             for m in chat.get("messages", []):
                 if m.get("role") == "assistant" and m.get("versions"):
@@ -2979,7 +3034,8 @@ class Handler(BaseHTTPRequestHandler):
                     m["version_count"] = len(m["versions"])
                     m["version_active"] = min(
                         max(int(m.get("active", 0)), 0), len(m["versions"]) - 1)
-                    m.pop("versions", None)   # the client only needs the one
+                    if not raw_flag:
+                        m.pop("versions", None)   # the client only needs the one
             self._json(chat)
             return
         if self.path != "/health":
@@ -2991,10 +3047,14 @@ class Handler(BaseHTTPRequestHandler):
         # PRAISONAI_DESKTOP_HOME or XDG_DATA_HOME -- so the page must ask
         # rather than reproduce the default and hand the user a path the app
         # is not actually using.
+        praisonai_version = _installed_version("praisonai")
+        agents_version = _installed_version()
         body = json.dumps({"ok": True, "version": PROTOCOL_VERSION,
                            "shell_version": os.environ.get(
                                "PRAISONAI_DESKTOP_VERSION", "unknown"),
-                           "agents_version": _installed_version(),
+                           "praisonai_version": praisonai_version,
+                           "agents_version": agents_version,
+                           "venv_status": _venv_status(praisonai_version, agents_version),
                            # Whether the LiteLLM provider path is importable, so
                            # the picker can mark slashed provider ids this build
                            # cannot run rather than offering them silently.
@@ -3026,6 +3086,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"ok": True, "channel": ch})
             return
+        self._drain()
         self.send_error(404)
 
     def do_DELETE(self):
@@ -3038,20 +3099,28 @@ class Handler(BaseHTTPRequestHandler):
             self._computer_dispatch("DELETE", route)
             return
         if route.startswith("/bots/channels/"):
-            channel_id = route.rsplit("/", 1)[-1]
-            ok = self._bots().delete_channel(channel_id)
+            self._drain()
+            channel_id = unquote(route.rsplit("/", 1)[-1])
+            try:
+                ok = self._bots().delete_channel(channel_id)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 404)
+                return
             if not ok:
                 self._json({"ok": False, "error": "no such channel"}, 404)
                 return
             self._json({"ok": True})
             return
-        if not self.path.startswith("/chats/"):
+        if not route.startswith("/chats/"):
+            self._drain()
             self.send_error(404)
             return
+        self._drain()
+        cid = unquote(route.rsplit("/", 1)[-1])
         try:
-            _chat_path(self.path.rsplit("/", 1)[-1]).unlink(missing_ok=True)
-        except ValueError as exc:
-            self._json({"ok": False, "error": str(exc)}, 400)
+            _chat_path(cid).unlink(missing_ok=True)
+        except ValueError:
+            self._json({"ok": False, "error": "invalid chat id"}, 400)
             return
         except OSError as exc:
             # Reporting a delete that did not happen is how a conversation
@@ -3134,6 +3203,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route == "/knowledge/reindex":
+            self._drain()
             try:
                 st = self._knowledge().reindex()
             except (ValueError, RuntimeError) as exc:
@@ -3186,6 +3256,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route == "/onboarding/complete":
+            self._drain()
             save_settings({"onboarding_complete": True})
             self._json({"ok": True, **onboarding_payload()})
             return
@@ -3213,6 +3284,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route.startswith("/bots/channels/") and route.endswith("/start"):
+            self._drain()
             channel_id = route.split("/")[3]
             try:
                 ch = self._bots().start_channel(channel_id)
@@ -3226,6 +3298,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route.startswith("/bots/channels/") and route.endswith("/stop"):
+            self._drain()
             channel_id = route.split("/")[3]
             try:
                 ch = self._bots().stop_channel(channel_id)
@@ -3250,8 +3323,24 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route == "/bots/gateway/stop":
+            self._drain()
             status = self._bots().stop_gateway()
             self._json({"ok": True, "gateway": status})
+            return
+
+        if route.startswith("/train/export/"):
+            run_id = unquote(route[len("/train/export/"):].strip("/"))
+            quant = self._body().get("quant") or "q4_k_m"
+            try:
+                export = self._training().export_gguf(run_id, quant)
+            except LookupError as exc:
+                self._json({"ok": False, "error": str(exc)}, 404)
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+            except RuntimeError as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+            else:
+                self._json({"ok": True, "export": export})
             return
 
         if route == "/train/preflight":
@@ -3317,7 +3406,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("/cancel/"):
             self._drain()
-            run_id = route.rsplit("/", 1)[-1]
+            run_id = unquote(route.rsplit("/", 1)[-1])
             known = cancel_run(run_id)
             body = json.dumps({"ok": known, "run_id": run_id,
                                "error": None if known else "no such active run"}).encode()
@@ -3330,7 +3419,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route.startswith("/approve/"):
-            aid = route.rsplit("/", 1)[-1]
+            aid = unquote(route.rsplit("/", 1)[-1])
             # A malformed or absent body must never mean "allow".
             choice = self._body().get("choice", "deny")
             ok = resolve_approval(aid, choice)
@@ -3339,11 +3428,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if route == "/settings":
-            length = int(self.headers.get("Content-Length") or 0)
             try:
-                patch = json.loads(self.rfile.read(length) or b"{}")
+                patch = json.loads(self._drain() or b"{}")
             except (ValueError, TypeError):
-                self.send_error(400)
+                self._json({"ok": False, "error": "invalid JSON body"}, 400)
+                return
+            if not isinstance(patch, dict):
+                self._json({"ok": False, "error": "JSON object body required"}, 400)
                 return
             # Reject a model this build cannot run before it is saved, so the
             # failure lands here with an explanation rather than on the first
@@ -3353,26 +3444,32 @@ class Handler(BaseHTTPRequestHandler):
                 if reason is not None:
                     self._json({"ok": False, "error": reason}, 422)
                     return
-            if "launch_at_login" in patch:
-                # Persist what actually happened, not what was asked. Writing
-                # the request first made the toggle report a login item that
-                # was never registered -- and survive restarts saying so.
-                result = set_launch_at_login(bool(patch["launch_at_login"]))
-                patch = {**patch, "launch_at_login": bool(result.get("enabled"))}
-                saved = dict(save_settings(patch))
-                saved["launch_at_login_result"] = result
-            else:
-                saved = save_settings(patch)
+            try:
+                if "launch_at_login" in patch:
+                    # Persist what actually happened, not what was asked. Writing
+                    # the request first made the toggle report a login item that
+                    # was never registered -- and survive restarts saying so.
+                    result = set_launch_at_login(bool(patch["launch_at_login"]))
+                    patch = {**patch, "launch_at_login": bool(result.get("enabled"))}
+                    saved = dict(save_settings(patch))
+                    saved["launch_at_login_result"] = result
+                else:
+                    saved = save_settings(patch)
+            except RuntimeError as exc:
+                self._json({"ok": False, "error": str(exc)}, 500)
+                return
             # Redacted: this is the reply that carried the key in cleartext.
             self._json(redacted(saved))
             return
 
-        if self.path == "/mcp":
-            length = int(self.headers.get("Content-Length") or 0)
+        if route == "/mcp":
             try:
-                body = json.loads(self.rfile.read(length) or b"{}")
+                body = json.loads(self._drain() or b"{}")
             except (ValueError, TypeError):
-                self.send_error(400)
+                self._json({"ok": False, "error": "invalid JSON body"}, 400)
+                return
+            if not isinstance(body, dict):
+                self._json({"ok": False, "error": "expected JSON object"}, 400)
                 return
             try:
                 servers = update_mcp(body)
@@ -3509,12 +3606,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "no such message"}, 404)
             return
 
-        if self.path == "/reset":
-            length = int(self.headers.get("Content-Length") or 0)
+        if route == "/reset":
             try:
-                session = json.loads(self.rfile.read(length) or b"{}").get("session", "default")
+                reset_body = json.loads(self._drain() or b"{}")
             except (ValueError, TypeError):
-                session = "default"
+                self._json({"ok": False, "error": "invalid JSON body"}, 400)
+                return
+            if not isinstance(reset_body, dict):
+                self._json({"ok": False, "error": "JSON object body required"}, 400)
+                return
+            session = reset_body.get("session", "default")
             with _agent_lock:
                 _agents.pop(session, None)
             body = json.dumps({"ok": True}).encode()
@@ -3526,12 +3627,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        if self.path != "/chat":
+        if route != "/chat":
+            self._drain()
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length") or 0)
         try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
+            payload = json.loads(self._drain() or b"{}")
+            if not isinstance(payload, dict):
+                self._json({"ok": False, "error": "JSON object body required"}, 400)
+                return
             prompt = payload.get("prompt", "")
             run_id = str(payload.get("run_id") or "")
             session = payload.get("session", "default")
@@ -3811,29 +3915,43 @@ class Handler(BaseHTTPRequestHandler):
                 _forget(run_id)
 
 
+def _parent_watchdog_exit() -> None:
+    """Stop the export and clean up before hard exit; active training can be adopted."""
+    if _TRAINER is not None:
+        try:
+            _TRAINER.stop_export()
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup during parent death
+            logging.getLogger(__name__).debug("Could not stop GGUF export during parent exit: %s", exc)
+    try:
+        clear_lock()
+    except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    try:
+        clear_engine_token()
+    except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
+        pass
+    os._exit(0)
+
+
 def _start_parent_watchdog() -> None:
     """Exit cleanly when the supervising parent shell dies (EXIT_WITH_PARENT=1).
 
     Watches both piped stdin EOF (immediate notification when the OS closes the
     parent's pipe handle on crash/SIGKILL) and parent-PID reparenting as a
-    cross-platform fallback. Calls ``os._exit(0)`` after best-effort lock
-    cleanup so detached training workers survive a shell crash/restart.
+    cross-platform fallback. Stop the GGUF exporter because export state is
+    held in the engine. Detached training can survive for adoption on restart.
+    Clean up the engine lock and token before calling ``os._exit(0)``.
     """
     if os.environ.get("EXIT_WITH_PARENT") != "1":
         return
 
     initial_ppid = os.getppid()
+    exiting = threading.Lock()
 
     def _exit_now() -> None:
-        try:
-            clear_lock()
-        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
-            pass
-        try:
-            clear_engine_token()
-        except Exception:  # noqa: BLE001 - best-effort cleanup during parent death
-            pass
-        os._exit(0)
+        if not exiting.acquire(blocking=False):
+            return
+        _parent_watchdog_exit()
 
     stdin_is_pipe = False
     try:
@@ -3871,6 +3989,24 @@ def _start_parent_watchdog() -> None:
         ).start()
 
 
+def _stop_everything(*_):
+    # The trainer runs in its own session (start_new_session=True), so a
+    # signal aimed at the engine's process group never reaches it. If the
+    # engine simply exits, the fine-tune is reparented to init and keeps
+    # the GPU with nothing left that can find or stop it. Trainer.stop()
+    # terminates the trainer's own group first, so quit takes it down too.
+    if _TRAINER is not None:
+        try:
+            _TRAINER.stop()
+        except Exception:  # noqa: BLE001 - never block the quit
+            pass
+        try:
+            _TRAINER.stop_export()
+        except Exception:  # noqa: BLE001 - never block the quit
+            pass
+    sys.exit(0)
+
+
 def main():
     # Port 0: the kernel assigns a free one, so a collision is impossible.
     # Set before construction: the socket is bound inside __init__, so a later
@@ -3884,19 +4020,6 @@ def main():
     atexit.register(clear_engine_token)
     print(f"{PORT_MARKER}{port}", flush=True)
     print(f"praisonai runtime listening on 127.0.0.1:{port}", flush=True)
-
-    def _stop_everything(*_):
-        # The trainer runs in its own session (start_new_session=True), so a
-        # signal aimed at the engine's process group never reaches it. If the
-        # engine simply exits, the fine-tune is reparented to init and keeps
-        # the GPU with nothing left that can find or stop it. Trainer.stop()
-        # terminates the trainer's own group first, so quit takes it down too.
-        if _TRAINER is not None:
-            try:
-                _TRAINER.stop()
-            except Exception:  # noqa: BLE001 - never block the quit
-                pass
-        sys.exit(0)
 
     register_exit_signals(_stop_everything)
     _start_parent_watchdog()

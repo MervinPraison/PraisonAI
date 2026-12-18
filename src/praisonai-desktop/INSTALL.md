@@ -26,6 +26,43 @@ or ad-hoc builds; each platform's behavior is detailed below.
 Not sure which Mac you have:  → About This Mac. "Chip" means Apple silicon,
 "Processor" means Intel.
 
+### Install via Homebrew
+
+```sh
+brew install --cask mervinpraison/tap/praisonai
+```
+
+To upgrade later:
+
+```sh
+brew upgrade --cask praisonai
+```
+
+> **Note:** On ad-hoc signed releases (when Apple Developer ID notarization is not configured), see the quarantine note below if Gatekeeper blocks the first launch.
+
+### Desktop CLI (`praisonai-desktop`)
+
+Installing via Homebrew Cask on macOS, `.deb`/`.rpm` on Linux, or the NSIS installer on Windows also puts `praisonai-desktop` on your `PATH` so you can inspect and drive the live app from the terminal:
+
+```sh
+praisonai-desktop --version
+praisonai-desktop open
+praisonai-desktop doctor
+praisonai-desktop engine health
+praisonai-desktop computer permissions
+praisonai-desktop computer status
+praisonai-desktop computer task "describe what is on screen" --mode dry-run
+praisonai-desktop api GET /computer/doctor
+```
+
+- **Launch or focus the GUI:** `praisonai-desktop open` launches the desktop window (or focuses it if already running).
+- **macOS DMG installs:** dragging the `.dmg` to `/Applications` does not create a `PATH` symlink automatically. Either install via Homebrew Cask above or link it manually:
+  ```sh
+  sudo ln -sf /Applications/PraisonAI.app/Contents/MacOS/praisonai-desktop /usr/local/bin/praisonai-desktop
+  ```
+- **Ad-hoc macOS builds:** if macOS Gatekeeper blocks running `praisonai-desktop` from the terminal on an ad-hoc build, clear quarantine on the app bundle first with `xattr -dr com.apple.quarantine /Applications/PraisonAI.app`.
+- **Windows:** the NSIS installer registers `%LOCALAPPDATA%\PraisonAI\bin` on your User `PATH`; open a **new terminal** window after installation so the updated `PATH` takes effect.
+
 ### Signed & notarized releases
 
 Official releases built with Apple Developer ID credentials are signed,

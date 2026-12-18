@@ -11844,6 +11844,7 @@ class WebSocketGateway:
                     or getattr(update.message, "document", None)
                     or getattr(update.message, "voice", None)
                     or getattr(update.message, "audio", None)
+                    or getattr(update.message, "sticker", None)
                 )
                 generation = reset_generations.get(
                     _session_key(message, chat_id or ""), 0
@@ -12063,7 +12064,11 @@ class WebSocketGateway:
         # ``turn_lock`` still runs turns and resets one at a time, in order.
         app.add_handler(CommandHandler("new", handle_new, block=False))
         app.add_handler(CommandHandler("help", handle_help))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
+        # Stickers share the non-blocking text turn handler.
+        app.add_handler(MessageHandler(
+            (filters.TEXT & ~filters.COMMAND) | filters.Sticker.ALL,
+            handle_message, block=False,
+        ))
         app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice, block=False))
         # Inline buttons (pairing Approve/Deny, tool approvals) use the adapter's
         # own dispatcher, so no second getUpdates poller is needed (#6032).

@@ -23,15 +23,18 @@ use std::sync::{Arc, Mutex};
 
 use praisonai_computer_core::schema::{ConfirmPillPayload, NormAnchor};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "macos"))]
+use tauri::{PhysicalPosition, PhysicalSize};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
-    Runtime, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Runtime, WebviewUrl,
+    WebviewWindowBuilder,
 };
 use tokio::sync::oneshot;
 
 use crate::computer::panel_macos::{
-    configure_macos_overlay_panel, macos_notch_top_inset_for_app,
-    start_macos_escape_monitor_for_app, MacosEscapeMonitorGuard,
+    configure_macos_overlay_window, macos_notch_top_inset_for_app,
+    show_overlay_without_activating, start_macos_escape_monitor_for_app,
+    unregister_overlay_window, MacosEscapeMonitorGuard,
 };
 use crate::computer::panel_win32::{
     configure_win32_overlay_window, start_win32_escape_poller, Win32EscapePollerGuard,
@@ -127,6 +130,8 @@ impl LogicalRect {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorRect {
     pub display_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_name: Option<String>,
     pub index: usize,
     pub bounds: LogicalRect,
     pub work_area: LogicalRect,
@@ -248,6 +253,8 @@ pub struct OverlayState {
     pub hud_rect: Mutex<Option<LogicalRect>>,
     pub primary_work_area: Mutex<Option<LogicalRect>>,
     pub primary_bounds: Mutex<Option<LogicalRect>>,
+    pub primary_scale_factor: Mutex<f64>,
+    pub primary_notch_inset: Mutex<f64>,
     active_confirm: Mutex<Option<ActiveConfirm>>,
     pub capture_excluded: AtomicBool,
     pub hud_state: Mutex<HudTrustState>,
@@ -266,6 +273,8 @@ impl Default for OverlayState {
             hud_rect: Mutex::new(None),
             primary_work_area: Mutex::new(None),
             primary_bounds: Mutex::new(None),
+            primary_scale_factor: Mutex::new(1.0),
+            primary_notch_inset: Mutex::new(0.0),
             active_confirm: Mutex::new(None),
             capture_excluded: AtomicBool::new(false),
             hud_state: Mutex::new(HudTrustState::default()),
@@ -309,6 +318,18 @@ impl OverlayState {
 
     pub fn current_generation_id(&self) -> u64 {
         self.generation_id.load(Ordering::SeqCst)
+    }
+
+    pub fn primary_scale_factor(&self) -> f64 {
+        let scale = *self
+            .primary_scale_factor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
     }
 
     pub fn bump_generation_id(&self) -> u64 {
@@ -843,6 +864,108 @@ pub fn hud_position_for_work_area(
     LogicalRect::new(x, y, effective_w, effective_h)
 }
 
+/// Compute any remaining notch clearance beyond what `work_area` already excludes from
+/// `bounds`, preventing double-counting macOS `visibleFrame` + `safeAreaInsets.top`.
+pub fn effective_extra_notch_inset(
+    bounds: LogicalRect,
+    work_area: LogicalRect,
+    raw_notch_inset: f64,
+) -> f64 {
+    let raw = if raw_notch_inset.is_finite() {
+        raw_notch_inset.max(0.0)
+    } else {
+        0.0
+    };
+    let already_excluded = if bounds.y.is_finite() && work_area.y.is_finite() {
+        (work_area.y - bounds.y).max(0.0)
+    } else {
+        0.0
+    };
+    (raw - already_excluded).max(0.0)
+}
+
+/// Choose a parked logical `(x, y)` position for `current_hud` inside `work_area`
+/// (respecting `notch_inset_pt` on the top row) when ANY point in `targets` falls
+/// within `margin_px` (default `48.0`) of `current_hud` (`Visibility.park`).
+///
+/// Returns `None` when `targets` contains no finite points or none occlude `current_hud`.
+/// Otherwise selects the first candidate position whose padded rect avoids **all** targets
+/// (or, on tiny displays where every candidate overlaps at least one target, the candidate
+/// maximizing the minimum distance to `targets`).
+pub fn choose_hud_parking_position(
+    work_area: LogicalRect,
+    notch_inset_pt: f64,
+    current_hud: LogicalRect,
+    targets: &[(f64, f64)],
+    margin_px: f64,
+) -> Option<(f64, f64)> {
+    let finite_targets: Vec<(f64, f64)> = targets
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if finite_targets.is_empty() {
+        return None;
+    }
+
+    let margin = if margin_px.is_finite() {
+        margin_px.max(0.0)
+    } else {
+        HUD_PARK_MARGIN_PX
+    };
+    if !finite_targets
+        .iter()
+        .any(|&(tx, ty)| current_hud.contains_with_margin(tx, ty, margin))
+    {
+        return None;
+    }
+
+    let notch = if notch_inset_pt.is_finite() {
+        notch_inset_pt.max(0.0)
+    } else {
+        0.0
+    };
+    let edge = HUD_TOP_MARGIN;
+    let min_x = work_area.x + edge;
+    let max_x = (work_area.x + work_area.width - current_hud.width - edge).max(min_x);
+    let max_y = (work_area.y + work_area.height - current_hud.height - edge).max(work_area.y);
+    let min_y = (work_area.y + notch + edge).clamp(work_area.y, max_y);
+    let center_x =
+        (work_area.x + (work_area.width - current_hud.width) / 2.0).clamp(min_x, max_x);
+
+    let candidates = [
+        (center_x, max_y), // bottom-center
+        (center_x, min_y), // top-center
+        (max_x, max_y),    // bottom-right
+        (min_x, max_y),    // bottom-left
+        (max_x, min_y),    // top-right
+        (min_x, min_y),    // top-left
+    ];
+
+    for (cx, cy) in candidates {
+        let candidate_rect = LogicalRect::new(cx, cy, current_hud.width, current_hud.height);
+        if finite_targets
+            .iter()
+            .all(|&(tx, ty)| !candidate_rect.contains_with_margin(tx, ty, margin))
+        {
+            return Some((cx, cy));
+        }
+    }
+
+    // Tiny display fallback: choose the candidate maximizing the minimum distance to all targets.
+    candidates.into_iter().max_by(|(ax, ay), (bx, by)| {
+        let min_dist_sq = |cx: f64, cy: f64| {
+            let mid_x = cx + current_hud.width / 2.0;
+            let mid_y = cy + current_hud.height / 2.0;
+            finite_targets
+                .iter()
+                .map(|&(tx, ty)| (mid_x - tx).powi(2) + (mid_y - ty).powi(2))
+                .fold(f64::INFINITY, f64::min)
+        };
+        min_dist_sq(*ax, *ay).total_cmp(&min_dist_sq(*bx, *by))
+    })
+}
+
 /// Park the HUD away from a synthetic target coordinate `(target_x, target_y)` if the
 /// target falls within `margin_px` (default `48.0`) of `hud_rect` (`Visibility.park`).
 ///
@@ -855,48 +978,17 @@ pub fn park_hud_if_occluding(
     work_area: LogicalRect,
     margin_px: f64,
 ) -> Option<(f64, f64)> {
-    let margin = if margin_px.is_finite() {
-        margin_px.max(0.0)
+    choose_hud_parking_position(work_area, 0.0, hud_rect, &[(target_x, target_y)], margin_px)
+}
+
+/// Convert physical-pixel coordinates (e.g. from Windows DXGI `DisplayInfo`) into logical
+/// overlay coordinates using the primary monitor's DPI `scale_factor`.
+pub fn scale_physical_target_to_logical(x: f64, y: f64, scale_factor: f64) -> (f64, f64) {
+    if scale_factor.is_finite() && scale_factor > 1.0 {
+        (x / scale_factor, y / scale_factor)
     } else {
-        HUD_PARK_MARGIN_PX
-    };
-    if !hud_rect.contains_with_margin(target_x, target_y, margin) {
-        return None;
+        (x, y)
     }
-
-    let edge = HUD_TOP_MARGIN;
-    let min_x = work_area.x + edge;
-    let max_x = (work_area.x + work_area.width - hud_rect.width - edge).max(min_x);
-    let min_y = work_area.y + edge;
-    let max_y = (work_area.y + work_area.height - hud_rect.height - edge).max(min_y);
-    let center_x = (work_area.x + (work_area.width - hud_rect.width) / 2.0).clamp(min_x, max_x);
-
-    let candidates = [
-        (center_x, max_y), // bottom-center
-        (center_x, min_y), // top-center
-        (max_x, max_y),    // bottom-right
-        (min_x, max_y),    // bottom-left
-        (max_x, min_y),    // top-right
-        (min_x, min_y),    // top-left
-    ];
-
-    for (cx, cy) in candidates {
-        let candidate_rect = LogicalRect::new(cx, cy, hud_rect.width, hud_rect.height);
-        if !candidate_rect.contains_with_margin(target_x, target_y, margin) {
-            return Some((cx, cy));
-        }
-    }
-
-    // Tiny display fallback: choose the candidate maximizing distance from target.
-    candidates
-        .into_iter()
-        .max_by(|(ax, ay), (bx, by)| {
-            let da = (ax + hud_rect.width / 2.0 - target_x).powi(2)
-                + (ay + hud_rect.height / 2.0 - target_y).powi(2);
-            let db = (bx + hud_rect.width / 2.0 - target_x).powi(2)
-                + (by + hud_rect.height / 2.0 - target_y).powi(2);
-            da.total_cmp(&db)
-        })
 }
 
 /// Resolve a `ConfirmPillPayload` onto target monitor logical coordinates.
@@ -914,6 +1006,7 @@ pub fn resolve_confirm_pill_position(
 ) -> ResolvedConfirmPosition {
     let fallback_monitor = MonitorRect {
         display_id: "display-0".into(),
+        native_name: None,
         index: 0,
         bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
         work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
@@ -938,12 +1031,28 @@ pub fn resolve_confirm_pill_position(
         if raw_id.eq_ignore_ascii_case("primary") || raw_id.eq_ignore_ascii_case("display-main") {
             safe_primary
         } else {
+            // Pass 1: exact / case-insensitive `display_id`, preserved `native_name`, or
+            // stripped `"display-"` CG ID across ALL monitors so small CG IDs (e.g. `1`, `2`)
+            // never collide with 0-based monitor indices on an earlier monitor.
             monitors
                 .iter()
                 .position(|m| {
                     m.display_id == raw_id
-                        || format!("display-{}", m.index) == raw_id
-                        || m.index.to_string() == raw_id
+                        || m.display_id.eq_ignore_ascii_case(raw_id)
+                        || m.native_name.as_deref().is_some_and(|name| {
+                            name == raw_id || name.eq_ignore_ascii_case(raw_id)
+                        })
+                        || m.display_id
+                            .to_ascii_lowercase()
+                            .strip_prefix("display-")
+                            .is_some_and(|num| num.eq_ignore_ascii_case(raw_id))
+                })
+                // Pass 2: only fall back to 0-based `m.index` aliases if Pass 1 found nothing.
+                .or_else(|| {
+                    monitors.iter().position(|m| {
+                        format!("display-{}", m.index).eq_ignore_ascii_case(raw_id)
+                            || m.index.to_string() == raw_id
+                    })
                 })
                 .unwrap_or(safe_primary)
         }
@@ -1005,43 +1114,111 @@ pub fn resolve_confirm_pill_position(
     }
 }
 
-/// Enumerate all connected Tauri monitors as logical [`MonitorRect`]s plus the primary index.
-fn collect_monitors<R: Runtime>(app: &AppHandle<R>) -> (Vec<MonitorRect>, usize) {
+/// Map each Tauri [`MonitorRect`] onto its canonical CoreGraphics `"display-{cg_id}"`
+/// identifier (matching `MacCaptureDriver::list_displays()`) by matching logical display
+/// geometry, falling back to primary/index alignment when needed.
+pub fn canonicalize_macos_monitor_ids(
+    monitors: &mut [MonitorRect],
+    primary_idx: usize,
+    cg_displays: &[praisonai_computer_core::driver::DisplayInfo],
+) {
+    let mut assigned = vec![false; monitors.len()];
+    for (cg_idx, disp) in cg_displays.iter().enumerate() {
+        let matched_idx = monitors
+            .iter()
+            .enumerate()
+            .position(|(idx, m)| {
+                !assigned[idx]
+                    && (m.bounds.x - disp.origin_x).abs() <= 4.0
+                    && (m.bounds.y - disp.origin_y).abs() <= 4.0
+                    && (m.bounds.width - disp.width_pt).abs() <= 4.0
+                    && (m.bounds.height - disp.height_pt).abs() <= 4.0
+            })
+            .or_else(|| {
+                (disp.is_primary && primary_idx < monitors.len() && !assigned[primary_idx])
+                    .then_some(primary_idx)
+            })
+            .or_else(|| {
+                (cg_idx < monitors.len() && !assigned[cg_idx]).then_some(cg_idx)
+            });
+
+        if let Some(idx) = matched_idx {
+            assigned[idx] = true;
+            if monitors[idx].native_name.is_none()
+                && !monitors[idx].display_id.trim().is_empty()
+                && !monitors[idx]
+                    .display_id
+                    .to_ascii_lowercase()
+                    .starts_with("display-")
+            {
+                monitors[idx].native_name = Some(monitors[idx].display_id.clone());
+            }
+            monitors[idx].display_id = disp.id.clone();
+        }
+    }
+}
+
+/// Enumerate all connected Tauri monitors as logical [`MonitorRect`]s, primary index,
+/// and the raw `Vec<tauri::Monitor>` from a single `available_monitors()` query.
+fn collect_monitors_with_raw<R: Runtime>(
+    app: &AppHandle<R>,
+) -> (Vec<MonitorRect>, usize, Vec<tauri::Monitor>) {
     let primary = app.primary_monitor().ok().flatten();
     let available = app.available_monitors().unwrap_or_default();
 
-    if available.is_empty() {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let (mut out, primary_idx) = if available.is_empty() {
         if let Some(mon) = primary {
-            return (vec![monitor_to_rect(&mon, 0, true)], 0);
+            (vec![monitor_to_rect(&mon, 0, true)], 0)
+        } else {
+            (
+                vec![MonitorRect {
+                    display_id: "display-0".into(),
+                    native_name: None,
+                    index: 0,
+                    bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                    work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
+                    scale_factor: 1.0,
+                    is_primary: true,
+                }],
+                0,
+            )
         }
-        return (
-            vec![MonitorRect {
-                display_id: "display-0".into(),
-                index: 0,
-                bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
-                work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
-                scale_factor: 1.0,
-                is_primary: true,
-            }],
-            0,
-        );
+    } else {
+        let mut p_idx = 0usize;
+        let mut rects = Vec::with_capacity(available.len());
+        for (idx, mon) in available.iter().enumerate() {
+            let is_primary = primary.as_ref().is_some_and(|p| {
+                p.position() == mon.position() && p.size() == mon.size() && p.name() == mon.name()
+            });
+            if is_primary {
+                p_idx = idx;
+            }
+            rects.push(monitor_to_rect(mon, idx, is_primary));
+        }
+        if let Some(m) = rects.get_mut(p_idx) {
+            m.is_primary = true;
+        }
+        (rects, p_idx)
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        use praisonai_computer_core::driver::NativeCaptureDriver;
+        use praisonai_computer_core::macos::capture::MacCaptureDriver;
+
+        if let Ok(cg_displays) = MacCaptureDriver::default().list_displays() {
+            canonicalize_macos_monitor_ids(&mut out, primary_idx, &cg_displays);
+        }
     }
 
-    let mut primary_idx = 0usize;
-    let mut out = Vec::with_capacity(available.len());
-    for (idx, mon) in available.iter().enumerate() {
-        let is_primary = primary.as_ref().is_some_and(|p| {
-            p.position() == mon.position() && p.size() == mon.size() && p.name() == mon.name()
-        });
-        if is_primary {
-            primary_idx = idx;
-        }
-        out.push(monitor_to_rect(mon, idx, is_primary));
-    }
-    if let Some(m) = out.get_mut(primary_idx) {
-        m.is_primary = true;
-    }
-    (out, primary_idx)
+    (out, primary_idx, available)
+}
+
+/// Enumerate all connected Tauri monitors as logical [`MonitorRect`]s plus the primary index.
+fn collect_monitors<R: Runtime>(app: &AppHandle<R>) -> (Vec<MonitorRect>, usize) {
+    let (monitors, primary_idx, _) = collect_monitors_with_raw(app);
+    (monitors, primary_idx)
 }
 
 fn monitor_to_rect(mon: &tauri::Monitor, idx: usize, is_primary: bool) -> MonitorRect {
@@ -1050,14 +1227,18 @@ fn monitor_to_rect(mon: &tauri::Monitor, idx: usize, is_primary: bool) -> Monito
     let size = mon.size();
     let wa = mon.work_area();
 
-    let display_id = mon
+    let native_name = mon
         .name()
         .cloned()
-        .filter(|n| !n.trim().is_empty())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    let display_id = native_name
+        .clone()
         .unwrap_or_else(|| format!("display-{idx}"));
 
     MonitorRect {
         display_id,
+        native_name,
         index: idx,
         bounds: LogicalRect::new(
             f64::from(pos.x) / scale,
@@ -1076,13 +1257,14 @@ fn monitor_to_rect(mon: &tauri::Monitor, idx: usize, is_primary: bool) -> Monito
     }
 }
 
-/// Apply platform-native non-activating panel and capture-exclusion settings to an overlay window.
+/// Apply platform-native floating overlay and capture-exclusion settings to an overlay window.
 fn apply_native_panel_config<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &OverlayState,
     is_confirm: bool,
+    interactive: bool,
 ) {
-    let _ = configure_macos_overlay_panel(window, is_confirm);
+    let _ = configure_macos_overlay_window(window, is_confirm, interactive);
     let win32_excluded = configure_win32_overlay_window(window, is_confirm);
     #[cfg(windows)]
     {
@@ -1187,6 +1369,45 @@ pub fn rewrite_payload_display_id(
     }
 }
 
+/// Apply monitor bounds to a canvas window using logical points on macOS (to avoid
+/// mixed-DPI double-scaling) and physical bounds on other platforms when available.
+fn apply_canvas_geometry<R: Runtime>(
+    canvas: &tauri::WebviewWindow<R>,
+    mon_rect: &MonitorRect,
+    raw_mon: Option<&tauri::Monitor>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = raw_mon;
+        let _ = canvas.set_size(LogicalSize::new(
+            mon_rect.bounds.width,
+            mon_rect.bounds.height,
+        ));
+        let _ = canvas.set_position(LogicalPosition::new(
+            mon_rect.bounds.x,
+            mon_rect.bounds.y,
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(raw) = raw_mon {
+            let p = raw.position();
+            let s = raw.size();
+            let _ = canvas.set_size(PhysicalSize::new(s.width, s.height));
+            let _ = canvas.set_position(PhysicalPosition::new(p.x, p.y));
+        } else {
+            let _ = canvas.set_size(LogicalSize::new(
+                mon_rect.bounds.width,
+                mon_rect.bounds.height,
+            ));
+            let _ = canvas.set_position(LogicalPosition::new(
+                mon_rect.bounds.x,
+                mon_rect.bounds.y,
+            ));
+        }
+    }
+}
+
 /// Dynamically spawn the Multi-Monitor Overlay Split (`computer-canvas-{idx}` per display
 /// plus `computer-hud` on the primary display).
 pub fn open_overlay<R: Runtime>(
@@ -1194,8 +1415,7 @@ pub fn open_overlay<R: Runtime>(
     state: &OverlayState,
 ) -> Result<OverlayStatus, String> {
     let _gen = state.bump_generation_id();
-    let available = app.available_monitors().unwrap_or_default();
-    let (monitors, primary_idx) = collect_monitors(app);
+    let (monitors, primary_idx, available) = collect_monitors_with_raw(app);
     let current_trust = state.hud_state().state;
 
     let mut display_map: HashMap<String, String> = HashMap::new();
@@ -1207,8 +1427,24 @@ pub fn open_overlay<R: Runtime>(
             let label = canvas_label_for_index(idx);
             display_map.insert(mon_rect.display_id.clone(), label.clone());
             display_map.insert(mon_rect.display_id.to_ascii_lowercase(), label.clone());
-            display_map.insert(format!("display-{idx}"), label.clone());
-            display_map.insert(idx.to_string(), label.clone());
+            if let Some(cg_num) = mon_rect.display_id.strip_prefix("display-") {
+                display_map.insert(cg_num.to_string(), label.clone());
+            }
+            if let Some(raw_name) = available
+                .get(idx)
+                .and_then(|m| m.name())
+                .map(|n| n.trim())
+                .filter(|n| !n.is_empty())
+            {
+                display_map.insert(raw_name.to_string(), label.clone());
+                display_map.insert(raw_name.to_ascii_lowercase(), label.clone());
+            }
+            display_map
+                .entry(format!("display-{idx}"))
+                .or_insert_with(|| label.clone());
+            display_map
+                .entry(idx.to_string())
+                .or_insert_with(|| label.clone());
             canvas_id_map.insert(label.clone(), mon_rect.display_id.clone());
             if idx == primary_idx {
                 primary_canvas = label.clone();
@@ -1216,7 +1452,13 @@ pub fn open_overlay<R: Runtime>(
                 display_map.insert("display-main".into(), label.clone());
             }
 
-            if app.get_webview_window(&label).is_none() {
+            if let Some(existing_canvas) = app.get_webview_window(&label) {
+                let _ = existing_canvas.set_ignore_cursor_events(true);
+                let _ = existing_canvas.set_content_protected(true);
+                apply_native_panel_config(&existing_canvas, state, false, false);
+                apply_canvas_geometry(&existing_canvas, mon_rect, available.get(idx));
+                show_overlay_without_activating(&existing_canvas)?;
+            } else {
                 let canvas_url =
                     canvas_url_for_display_id_and_trust_state(&mon_rect.display_id, &current_trust);
                 let canvas = WebviewWindowBuilder::new(
@@ -1225,11 +1467,13 @@ pub fn open_overlay<R: Runtime>(
                     WebviewUrl::App(canvas_url.into()),
                 )
                 .title("PraisonAI Computer Canvas")
+                .visible(false)
                 .transparent(true)
                 .decorations(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .focused(false)
+                .focusable(false)
                 .shadow(false)
                 .resizable(false)
                 .content_protected(true)
@@ -1244,27 +1488,11 @@ pub fn open_overlay<R: Runtime>(
                     .map_err(|e| format!("failed to set click-through on {label}: {e}"))?;
                 let _ = canvas.set_content_protected(true);
 
-                // Configure native panel level (NSWindow level 1000 on macOS) BEFORE final
-                // position/size so AppKit constrainFrameRect:toScreen: does not clamp the
-                // fullscreen canvas down by the menu bar / notch height.
-                apply_native_panel_config(&canvas, state, false);
-
-                // Apply exact physical bounds when available for mixed-DPI multi-monitor accuracy.
-                if let Some(raw_mon) = available.get(idx) {
-                    let p = raw_mon.position();
-                    let s = raw_mon.size();
-                    let _ = canvas.set_position(PhysicalPosition::new(p.x, p.y));
-                    let _ = canvas.set_size(PhysicalSize::new(s.width, s.height));
-                } else {
-                    let _ = canvas.set_position(LogicalPosition::new(
-                        mon_rect.bounds.x,
-                        mon_rect.bounds.y,
-                    ));
-                    let _ = canvas.set_size(LogicalSize::new(
-                        mon_rect.bounds.width,
-                        mon_rect.bounds.height,
-                    ));
-                }
+                // Configure native floating level (1000) & sharingType while hidden BEFORE
+                // positioning and revealing via orderFrontRegardless.
+                apply_native_panel_config(&canvas, state, false, false);
+                apply_canvas_geometry(&canvas, mon_rect, available.get(idx));
+                show_overlay_without_activating(&canvas)?;
             }
             let _ = app.emit_to(
                 &label,
@@ -1302,6 +1530,7 @@ pub fn open_overlay<R: Runtime>(
 
     let primary_mon = monitors.get(primary_idx).cloned().unwrap_or(MonitorRect {
         display_id: "display-0".into(),
+        native_name: None,
         index: 0,
         bounds: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
         work_area: LogicalRect::new(0.0, 0.0, 1440.0, 900.0),
@@ -1316,17 +1545,31 @@ pub fn open_overlay<R: Runtime>(
         .primary_bounds
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(primary_mon.bounds);
+    *state
+        .primary_scale_factor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = primary_mon.scale_factor.max(1.0);
 
-    let notch_inset = macos_notch_top_inset_for_app(app);
+    let raw_notch_inset = macos_notch_top_inset_for_app(app);
+    let extra_notch_inset = effective_extra_notch_inset(
+        primary_mon.bounds,
+        primary_mon.work_area,
+        raw_notch_inset,
+    );
+    *state
+        .primary_notch_inset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = extra_notch_inset;
     let hud_rect =
-        hud_position_for_work_area(primary_mon.work_area, notch_inset, HUD_WIDTH, HUD_HEIGHT);
+        hud_position_for_work_area(primary_mon.work_area, extra_notch_inset, HUD_WIDTH, HUD_HEIGHT);
     *state.hud_rect.lock().unwrap_or_else(|e| e.into_inner()) = Some(hud_rect);
 
     if let Some(existing_hud) = app.get_webview_window(HUD_LABEL) {
-        let _ = existing_hud.set_position(LogicalPosition::new(hud_rect.x, hud_rect.y));
-        let _ = existing_hud.set_size(LogicalSize::new(hud_rect.width, hud_rect.height));
         let _ = existing_hud.set_content_protected(true);
-        apply_native_panel_config(&existing_hud, state, false);
+        apply_native_panel_config(&existing_hud, state, false, true);
+        let _ = existing_hud.set_size(LogicalSize::new(hud_rect.width, hud_rect.height));
+        let _ = existing_hud.set_position(LogicalPosition::new(hud_rect.x, hud_rect.y));
+        show_overlay_without_activating(&existing_hud)?;
     } else {
         let hud = WebviewWindowBuilder::new(
             app,
@@ -1334,11 +1577,13 @@ pub fn open_overlay<R: Runtime>(
             WebviewUrl::App("overlay-hud.html".into()),
         )
         .title("PraisonAI Computer HUD")
+        .visible(false)
         .transparent(true)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
+        .focusable(false)
         .accept_first_mouse(true)
         .shadow(false)
         .resizable(false)
@@ -1349,29 +1594,41 @@ pub fn open_overlay<R: Runtime>(
         .map_err(|e| format!("failed to spawn {HUD_LABEL}: {e}"))?;
 
         let _ = hud.set_content_protected(true);
-        apply_native_panel_config(&hud, state, false);
+        apply_native_panel_config(&hud, state, false, true);
+        let _ = hud.set_size(LogicalSize::new(hud_rect.width, hud_rect.height));
+        let _ = hud.set_position(LogicalPosition::new(hud_rect.x, hud_rect.y));
+        show_overlay_without_activating(&hud)?;
     }
 
     state.set_active(true);
     Ok(status(app, state))
 }
 
-/// Park `computer-hud` away if a synthetic target `(target_x, target_y)` in logical desktop
-/// coordinates falls within `HUD_PARK_MARGIN_PX` (48px) of the HUD (`Visibility.park`).
-pub fn park_hud_for_target<R: Runtime>(
+/// Park `computer-hud` away if ANY synthetic target coordinate in `targets` (logical desktop
+/// coordinates) falls within `HUD_PARK_MARGIN_PX` (48px) of the HUD (`Visibility.park`),
+/// choosing a safe position that avoids ALL provided targets simultaneously.
+pub fn park_hud_for_targets<R: Runtime>(
     app: &AppHandle<R>,
     state: &OverlayState,
-    target_x: f64,
-    target_y: f64,
+    targets: &[(f64, f64)],
 ) -> Option<(f64, f64)> {
     let hud_rect = (*state.hud_rect.lock().unwrap_or_else(|e| e.into_inner()))?;
     let work_area = (*state
         .primary_work_area
         .lock()
         .unwrap_or_else(|e| e.into_inner()))?;
+    let notch_inset = *state
+        .primary_notch_inset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
-    let (park_x, park_y) =
-        park_hud_if_occluding(hud_rect, target_x, target_y, work_area, HUD_PARK_MARGIN_PX)?;
+    let (park_x, park_y) = choose_hud_parking_position(
+        work_area,
+        notch_inset,
+        hud_rect,
+        targets,
+        HUD_PARK_MARGIN_PX,
+    )?;
 
     if let Some(hud) = app.get_webview_window(HUD_LABEL) {
         let _ = hud.set_position(LogicalPosition::new(park_x, park_y));
@@ -1383,6 +1640,17 @@ pub fn park_hud_for_target<R: Runtime>(
         hud_rect.height,
     ));
     Some((park_x, park_y))
+}
+
+/// Park `computer-hud` away if a synthetic target `(target_x, target_y)` in logical desktop
+/// coordinates falls within `HUD_PARK_MARGIN_PX` (48px) of the HUD (`Visibility.park`).
+pub fn park_hud_for_target<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &OverlayState,
+    target_x: f64,
+    target_y: f64,
+) -> Option<(f64, f64)> {
+    park_hud_for_targets(app, state, &[(target_x, target_y)])
 }
 
 /// Extract a `NORM1000` `(x, y)` coordinate pair from an annotation/cursor JSON payload, if any.
@@ -1566,22 +1834,28 @@ pub fn show_confirm_pill<R: Runtime>(
     let rx = state.begin_confirm_waiter(normalized.clone());
 
     if let Some(existing) = app.get_webview_window(CONFIRM_LABEL) {
-        let _ = existing.set_position(LogicalPosition::new(resolved.x, resolved.y));
         let _ = existing.set_content_protected(true);
-        apply_native_panel_config(&existing, state, true);
-        let _ = existing.show();
+        apply_native_panel_config(&existing, state, true, true);
+        let _ = existing.set_size(LogicalSize::new(CONFIRM_WIDTH, CONFIRM_HEIGHT));
+        let _ = existing.set_position(LogicalPosition::new(resolved.x, resolved.y));
+        if let Err(e) = show_overlay_without_activating(&existing) {
+            let _ = state.cancel_confirm_waiter_if_matches(&expected_action_id, "reveal_failed");
+            return Err(e);
+        }
     } else {
-        let confirm = WebviewWindowBuilder::new(
+        let confirm = match WebviewWindowBuilder::new(
             app,
             CONFIRM_LABEL,
             WebviewUrl::App("overlay-hud.html?mode=confirm".into()),
         )
         .title("PraisonAI Action Confirmation")
+        .visible(false)
         .transparent(true)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
+        .focusable(false)
         .accept_first_mouse(true)
         .shadow(false)
         .resizable(false)
@@ -1589,10 +1863,22 @@ pub fn show_confirm_pill<R: Runtime>(
         .position(resolved.x, resolved.y)
         .inner_size(CONFIRM_WIDTH, CONFIRM_HEIGHT)
         .build()
-        .map_err(|e| format!("failed to spawn {CONFIRM_LABEL}: {e}"))?;
+        {
+            Ok(win) => win,
+            Err(e) => {
+                let _ = state.cancel_confirm_waiter_if_matches(&expected_action_id, "spawn_failed");
+                return Err(format!("failed to spawn {CONFIRM_LABEL}: {e}"));
+            }
+        };
 
         let _ = confirm.set_content_protected(true);
-        apply_native_panel_config(&confirm, state, true);
+        apply_native_panel_config(&confirm, state, true, true);
+        let _ = confirm.set_size(LogicalSize::new(CONFIRM_WIDTH, CONFIRM_HEIGHT));
+        let _ = confirm.set_position(LogicalPosition::new(resolved.x, resolved.y));
+        if let Err(e) = show_overlay_without_activating(&confirm) {
+            let _ = state.cancel_confirm_waiter_if_matches(&expected_action_id, "reveal_failed");
+            return Err(e);
+        }
     }
 
     // Start ConfirmPill-scoped passive Escape monitor (active ONLY while confirm_pill_active).
@@ -1694,6 +1980,7 @@ pub fn respond_confirm<R: Runtime>(
     let decision = state.resolve_confirm_waiter(action_id, approved, reason)?;
     emit_confirm_reset_and_clear_hud_chip(app, state, &decision.reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
+        unregister_overlay_window(&win);
         let _ = win.hide();
     }
     let _ = app.emit_to("main", "computer-confirm-decision", &decision);
@@ -1710,6 +1997,7 @@ pub fn cancel_pending_confirm_if_matches<R: Runtime>(
     let decision = state.cancel_confirm_waiter_if_matches(expected_action_id, reason)?;
     emit_confirm_reset_and_clear_hud_chip(app, state, &decision.reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
+        unregister_overlay_window(&win);
         let _ = win.hide();
     }
     let _ = app.emit_to("main", "computer-confirm-decision", &decision);
@@ -1729,6 +2017,7 @@ pub fn cancel_pending_confirm<R: Runtime>(
         .unwrap_or(reason);
     emit_confirm_reset_and_clear_hud_chip(app, state, reset_reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
+        unregister_overlay_window(&win);
         let _ = win.hide();
     }
     if let Some(ref dec) = decision {
@@ -1750,6 +2039,7 @@ fn close_overlay_with_final_state<R: Runtime>(
         .filter(|(label, _)| label.starts_with(COMPUTER_WINDOW_PREFIX))
         .collect();
     for (_label, win) in to_close {
+        unregister_overlay_window(&win);
         let _ = win.close();
     }
 
@@ -1776,6 +2066,10 @@ fn close_overlay_with_final_state<R: Runtime>(
         .primary_bounds
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    *state
+        .primary_notch_inset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = 0.0;
 
     state.set_confirm_pill_active(false);
     state.set_active(false);
@@ -1829,6 +2123,7 @@ mod tests {
         vec![
             MonitorRect {
                 display_id: "Built-in Retina Display".into(),
+                native_name: Some("Built-in Retina Display".into()),
                 index: 0,
                 bounds: LogicalRect::new(0.0, 0.0, 1512.0, 982.0),
                 work_area: LogicalRect::new(0.0, 38.0, 1512.0, 900.0),
@@ -1837,6 +2132,7 @@ mod tests {
             },
             MonitorRect {
                 display_id: "Studio Display".into(),
+                native_name: Some("Studio Display".into()),
                 index: 1,
                 bounds: LogicalRect::new(1512.0, 0.0, 2560.0, 1440.0),
                 work_area: LogicalRect::new(1512.0, 25.0, 2560.0, 1375.0),
@@ -1913,6 +2209,78 @@ mod tests {
             HUD_PARK_MARGIN_PX
         ));
         assert!(parked.1 > hud.y + 400.0);
+    }
+
+    #[test]
+    fn choose_hud_parking_position_for_drag_avoids_both_start_and_end_targets() {
+        let wa = LogicalRect::new(0.0, 38.0, 1512.0, 900.0);
+        let hud = hud_position_for_work_area(wa, 0.0, HUD_WIDTH, HUD_HEIGHT);
+
+        let top_center = (wa.x + wa.width / 2.0, hud.y + hud.height / 2.0);
+        let bottom_center = (
+            wa.x + wa.width / 2.0,
+            wa.y + wa.height - HUD_TOP_MARGIN - HUD_HEIGHT / 2.0,
+        );
+
+        // Drag from top-center (under HUD) to bottom-center MUST NOT park at bottom-center;
+        // it must move to a safe corner avoiding BOTH start and end points.
+        let parked = choose_hud_parking_position(
+            wa,
+            0.0,
+            hud,
+            &[top_center, bottom_center],
+            HUD_PARK_MARGIN_PX,
+        )
+        .expect("HUD must park away from top-center to bottom-center drag");
+
+        let parked_rect = LogicalRect::new(parked.0, parked.1, hud.width, hud.height);
+        assert!(
+            !parked_rect.contains_with_margin(top_center.0, top_center.1, HUD_PARK_MARGIN_PX),
+            "parked HUD {parked_rect:?} must avoid drag start {top_center:?}"
+        );
+        assert!(
+            !parked_rect.contains_with_margin(
+                bottom_center.0,
+                bottom_center.1,
+                HUD_PARK_MARGIN_PX
+            ),
+            "parked HUD {parked_rect:?} must avoid drag destination {bottom_center:?}"
+        );
+        // Must have moved off center into a safe corner inside work_area.
+        assert!((parked.0 - hud.x).abs() > 100.0);
+        assert!(parked.0 >= wa.x + HUD_TOP_MARGIN);
+        assert!(parked.0 + hud.width <= wa.x + wa.width - HUD_TOP_MARGIN + 1e-6);
+
+        // Drag where neither endpoint hits HUD -> returns None (no move).
+        assert_eq!(
+            choose_hud_parking_position(
+                wa,
+                0.0,
+                hud,
+                &[(200.0, 400.0), (1200.0, 500.0)],
+                HUD_PARK_MARGIN_PX,
+            ),
+            None
+        );
+
+        // Fullscreen notch inset is respected when parking from bottom-center back to top row.
+        let full_wa = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let bottom_hud = LogicalRect::new(
+            (1512.0 - HUD_WIDTH) / 2.0,
+            982.0 - HUD_HEIGHT - HUD_TOP_MARGIN,
+            HUD_WIDTH,
+            HUD_HEIGHT,
+        );
+        let bottom_target = (756.0, bottom_hud.y + HUD_HEIGHT / 2.0);
+        let reparked = choose_hud_parking_position(
+            full_wa,
+            32.0,
+            bottom_hud,
+            &[bottom_target],
+            HUD_PARK_MARGIN_PX,
+        )
+        .expect("HUD should park to top-center below notch");
+        assert!((reparked.1 - (32.0 + HUD_TOP_MARGIN)).abs() < 1e-6);
     }
 
     #[test]
@@ -2331,5 +2699,233 @@ mod tests {
         assert!(!st.is_drive_mode_active());
         st.apply_hud_state_update(&serde_json::json!({ "state": "guide" }));
         assert!(!st.is_drive_mode_active());
+    }
+
+    #[test]
+    fn effective_extra_notch_inset_avoids_double_counting_work_area() {
+        // MacBook Pro where work_area.y (38pt) already excludes the 32pt notch + menu bar.
+        let bounds = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        let work_area = LogicalRect::new(0.0, 38.0, 1512.0, 900.0);
+        assert_eq!(effective_extra_notch_inset(bounds, work_area, 32.0), 0.0);
+
+        // Work area only excludes 25pt menu bar while notch is 38pt -> adds only 13pt.
+        let partial_wa = LogicalRect::new(0.0, 25.0, 1512.0, 920.0);
+        assert_eq!(effective_extra_notch_inset(bounds, partial_wa, 38.0), 13.0);
+
+        // Fullscreen / zero top work_area inset -> preserves full 32pt notch clearance.
+        let full_wa = LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
+        assert_eq!(effective_extra_notch_inset(bounds, full_wa, 32.0), 32.0);
+
+        // Non-finite inputs clamp cleanly to 0.
+        assert_eq!(
+            effective_extra_notch_inset(bounds, work_area, f64::NAN),
+            0.0
+        );
+    }
+
+    #[test]
+    fn canonicalize_macos_monitors_and_resolve_confirm_pill_across_mixed_dpi_displays() {
+        use praisonai_computer_core::driver::DisplayInfo;
+
+        let mut monitors = vec![
+            MonitorRect {
+                display_id: "VG2233".into(),
+                native_name: Some("VG2233".into()),
+                index: 0,
+                bounds: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
+                work_area: LogicalRect::new(0.0, 25.0, 1920.0, 1015.0),
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                display_id: "Studio Display".into(),
+                native_name: Some("Studio Display".into()),
+                index: 1,
+                bounds: LogicalRect::new(1920.0, 0.0, 3440.0, 1440.0),
+                work_area: LogicalRect::new(1920.0, 25.0, 3440.0, 1375.0),
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            MonitorRect {
+                display_id: "DeskPad".into(),
+                native_name: None,
+                index: 2,
+                bounds: LogicalRect::new(5360.0, 0.0, 1920.0, 1080.0),
+                work_area: LogicalRect::new(5360.0, 25.0, 1920.0, 1015.0),
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        let cg_displays = vec![
+            DisplayInfo {
+                id: "display-69733248".into(),
+                numeric_id: 69_733_248,
+                name: "Primary Display".into(),
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            DisplayInfo {
+                id: "display-459012".into(),
+                numeric_id: 459_012,
+                name: "Display 2".into(),
+                origin_x: 1920.0,
+                origin_y: 0.0,
+                width_pt: 3440.0,
+                height_pt: 1440.0,
+                pixel_width: 3440,
+                pixel_height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            DisplayInfo {
+                id: "display-778899".into(),
+                numeric_id: 778_899,
+                name: "Display 3".into(),
+                origin_x: 5360.0,
+                origin_y: 0.0,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                pixel_width: 3840,
+                pixel_height: 2160,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        canonicalize_macos_monitor_ids(&mut monitors, 0, &cg_displays);
+        assert_eq!(monitors[0].display_id, "display-69733248");
+        assert_eq!(monitors[1].display_id, "display-459012");
+        assert_eq!(monitors[2].display_id, "display-778899");
+
+        // ConfirmPill targeting tertiary 2x display via canonical CG ID lands on Display 3
+        // in logical Cocoa points (NOT doubled by scale_factor).
+        let payload = ConfirmPillPayload {
+            request_id: "req-4k".into(),
+            reason: "Click Deploy".into(),
+            app_name: "Chrome".into(),
+            anchor_norm: Some(NormAnchor { x: 500.0, y: 200.0 }),
+            timeout_s: 30.0,
+            display_id: Some("display-778899".into()),
+            action_id: String::new(),
+            summary: String::new(),
+            target_app: String::new(),
+            x: 0.0,
+            y: 0.0,
+            grace_ms: 300,
+            locale: None,
+            session_sigil: "4K2X".into(),
+        }
+        .normalized();
+        let resolved = resolve_confirm_pill_position(&payload, &monitors, 0);
+        assert_eq!(resolved.monitor_index, 2);
+        assert_eq!(resolved.display_id, "display-778899");
+        assert_eq!(resolved.off_primary_display, Some(3));
+        assert!((resolved.x - (5360.0 + 960.0 - CONFIRM_WIDTH / 2.0)).abs() < 1e-6);
+
+        // Bare numeric CG ID ("459012") also matches Display 2.
+        let mut payload2 = payload.clone();
+        payload2.display_id = Some("459012".into());
+        let resolved2 = resolve_confirm_pill_position(&payload2, &monitors, 0);
+        assert_eq!(resolved2.monitor_index, 1);
+        assert_eq!(resolved2.display_id, "display-459012");
+        assert_eq!(resolved2.off_primary_display, Some(2));
+
+        // Preserved Tauri native monitor names ("Studio Display" and backfilled "DeskPad")
+        // STILL match in Pass 1 even after canonicalize_macos_monitor_ids replaced `display_id`.
+        let mut payload_native = payload.clone();
+        payload_native.display_id = Some("Studio Display".into());
+        let resolved_native = resolve_confirm_pill_position(&payload_native, &monitors, 0);
+        assert_eq!(resolved_native.monitor_index, 1);
+        assert_eq!(resolved_native.display_id, "display-459012");
+        assert_eq!(resolved_native.off_primary_display, Some(2));
+
+        let mut payload_backfilled = payload;
+        payload_backfilled.display_id = Some("deskpad".into());
+        let resolved_backfilled = resolve_confirm_pill_position(&payload_backfilled, &monitors, 0);
+        assert_eq!(resolved_backfilled.monitor_index, 2);
+        assert_eq!(resolved_backfilled.display_id, "display-778899");
+        assert_eq!(resolved_backfilled.off_primary_display, Some(3));
+    }
+
+    #[test]
+    fn resolve_confirm_pill_position_prefers_exact_small_cg_id_over_earlier_monitor_index() {
+        let monitors = vec![
+            MonitorRect {
+                display_id: "display-2".into(),
+                native_name: None,
+                index: 0,
+                bounds: LogicalRect::new(0.0, 0.0, 1920.0, 1080.0),
+                work_area: LogicalRect::new(0.0, 25.0, 1920.0, 1015.0),
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorRect {
+                display_id: "display-3".into(),
+                native_name: None,
+                index: 1,
+                bounds: LogicalRect::new(1920.0, 0.0, 1920.0, 1080.0),
+                work_area: LogicalRect::new(1920.0, 25.0, 1920.0, 1015.0),
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            MonitorRect {
+                display_id: "display-1".into(),
+                native_name: None,
+                index: 2,
+                bounds: LogicalRect::new(3840.0, 0.0, 1920.0, 1080.0),
+                work_area: LogicalRect::new(3840.0, 25.0, 1920.0, 1015.0),
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        let base = ConfirmPillPayload {
+            request_id: "req-cg".into(),
+            reason: "Confirm".into(),
+            app_name: "Safari".into(),
+            anchor_norm: Some(NormAnchor { x: 500.0, y: 200.0 }),
+            timeout_s: 30.0,
+            display_id: None,
+            action_id: String::new(),
+            summary: String::new(),
+            target_app: String::new(),
+            x: 0.0,
+            y: 0.0,
+            grace_ms: 300,
+            locale: None,
+            session_sigil: "CG".into(),
+        };
+
+        // Both "display-1" and "1" MUST resolve to monitor 2 (`display-1`), NOT monitor 1 (index 1).
+        for wanted in ["display-1", "1", "DISPLAY-1"] {
+            let mut p = base.clone();
+            p.display_id = Some(wanted.into());
+            let resolved = resolve_confirm_pill_position(&p.normalized(), &monitors, 0);
+            assert_eq!(resolved.monitor_index, 2, "wanted={wanted}");
+            assert_eq!(resolved.display_id, "display-1", "wanted={wanted}");
+        }
+
+        // "0" / "display-0" do not match any CG ID in Pass 1 -> fall back to monitor 0 in Pass 2.
+        for wanted in ["0", "display-0"] {
+            let mut p = base.clone();
+            p.display_id = Some(wanted.into());
+            let resolved = resolve_confirm_pill_position(&p.normalized(), &monitors, 0);
+            assert_eq!(resolved.monitor_index, 0, "wanted={wanted}");
+            assert_eq!(resolved.display_id, "display-2", "wanted={wanted}");
+        }
+
+        // Physical-to-logical HiDPI scaling helper for Windows HUD parking parity.
+        let (lx, ly) = scale_physical_target_to_logical(1920.0, 216.0, 1.5);
+        assert!((lx - 1280.0).abs() < 1e-6);
+        assert!((ly - 144.0).abs() < 1e-6);
+        assert_eq!(scale_physical_target_to_logical(756.0, 98.2, 1.0), (756.0, 98.2));
+        assert_eq!(scale_physical_target_to_logical(756.0, 98.2, f64::NAN), (756.0, 98.2));
     }
 }

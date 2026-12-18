@@ -14,6 +14,7 @@ import ctypes
 import datetime
 import ipaddress
 import json
+import logging
 import math
 import os
 import pathlib
@@ -46,6 +47,15 @@ VALID_VOICE_MODES = ("hands-free", "ptt")
 DEFAULT_TASK_MAX_STEPS = 12
 MAX_TASK_STEPS = 30
 VALID_PERMISSION_PANES = frozenset({"screen_recording", "accessibility", "microphone"})
+VALID_PERMISSION_REQUEST_KINDS = frozenset({"screen_recording", "accessibility"})
+VALID_PERMISSION_RESET_KINDS = frozenset({"screen_recording", "accessibility", "microphone", "all"})
+_MACOS_BUNDLE_ID = "ai.praison.desktop"
+_MACOS_TCC_SERVICES: Dict[str, str] = {
+    "screen_recording": "ScreenCapture",
+    "accessibility": "Accessibility",
+    "microphone": "Microphone",
+    "all": "All",
+}
 VALID_TEST_PROVIDERS = frozenset(
     {"ollama", "openai", "anthropic", "google", "gemini", "openrouter", "custom"}
 )
@@ -104,6 +114,116 @@ _LOCAL_OLLAMA_MODEL_PREFIXES = (
     "llama3.2-vision",
     "bakllava",
 )
+
+_CONFIRM_DENY_PHRASES = frozenset(
+    {
+        "no",
+        "nope",
+        "cancel",
+        "deny",
+        "reject",
+        "stop",
+        "don't",
+        "dont",
+        "do not",
+        "abort",
+        "never mind",
+        "nevermind",
+        "no thanks",
+        "no thank you",
+        "cancel it",
+        "cancel that",
+        "stop it",
+        "stop that",
+    }
+)
+_CONFIRM_APPROVE_PHRASES = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "ok",
+        "okay",
+        "allow",
+        "approve",
+        "confirm",
+        "sure",
+        "go ahead",
+        "do it",
+        "proceed",
+        "yes please",
+        "yes allow",
+        "yes proceed",
+        "yes do it",
+        "ok go ahead",
+        "okay go ahead",
+    }
+)
+_CORRECTION_UTTERANCE_RE = re.compile(
+    r"^\s*Previous request:.*;\s*correction:\s*(.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CONFIRM_PUNCT_STRIP_RE = re.compile(r"^[\s.,!?;:'\"()\[\]]+|[\s.,!?;:'\"()\[\]]+$")
+
+_VERB_SETTLE_DELAYS: Dict[str, float] = {
+    "launch": 0.20,
+    "open_app": 0.20,
+    "click": 0.25,
+    "double_click": 0.25,
+    "triple_click": 0.25,
+    "right_click": 0.25,
+    "middle_click": 0.25,
+    "type": 0.25,
+    "press": 0.25,
+    "hotkey": 0.25,
+    "scroll": 0.25,
+    "drag": 0.25,
+}
+
+
+def _extract_confirm_utterance(text: str) -> str:
+    """Extract the user's raw utterance even if wrapped in a mid-flight correction string."""
+    raw = str(text or "").strip()
+    m = _CORRECTION_UTTERANCE_RE.match(raw)
+    if m:
+        return m.group(1).strip()
+    return raw
+
+
+def _classify_confirm_utterance(text: str) -> Optional[str]:
+    """Return ``'deny'``, ``'approve'``, or ``None`` for an utterance spoken during ConfirmPill."""
+    candidate = _extract_confirm_utterance(text)
+    norm = re.sub(r"\s+", " ", _CONFIRM_PUNCT_STRIP_RE.sub("", candidate.lower())).strip()
+    if not norm:
+        return None
+    if norm in _CONFIRM_DENY_PHRASES:
+        return "deny"
+    if norm in _CONFIRM_APPROVE_PHRASES:
+        return "approve"
+    return None
+
+
+def _settle_delay_for_verb(verb: str) -> float:
+    return float(_VERB_SETTLE_DELAYS.get(str(verb or "").strip().lower(), 0.0))
+
+
+def _should_apply_settle_delay(driver: Any) -> bool:
+    """Return True when post-action UI settle delay should run for *driver*."""
+    if os.environ.get("PRAISONAI_SKIP_SETTLE_DELAY") == "1":
+        return False
+    if driver is None:
+        return False
+    if getattr(driver, "is_mock", False) is True:
+        return False
+    cls = type(driver)
+    name_low = cls.__name__.lower()
+    if any(tok in name_low for tok in ("mock", "fake", "stub")):
+        return False
+    if os.environ.get("PRAISONAI_FORCE_SETTLE_DELAY") == "1":
+        return True
+    mod_name = getattr(cls, "__module__", "") or ""
+    return mod_name.startswith("praisonai.computer.drivers.")
+
 
 _RETENTION_SECONDS: Dict[str, int] = {
     "24h": 86400,
@@ -371,6 +491,7 @@ _SECRET_ENV_TOKENS = (
 _STATE_LOCK = threading.RLock()
 _BRIDGE_ENV_LOCK = threading.RLock()
 _MANAGERS: Dict[str, "ComputerManager"] = {}
+logger = logging.getLogger(__name__)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -863,12 +984,15 @@ def _count_redactions_in_obj(obj: Any) -> Tuple[int, int]:
     elif isinstance(obj, Mapping):
         if obj.get("secure") is True or obj.get("password_masked") is True:
             pw_count += 1
-        if isinstance(obj.get("password_fields_masked"), int):
-            pw_count += max(0, obj["password_fields_masked"])
-        if isinstance(obj.get("secure_rects_masked"), int):
-            pw_count += max(0, obj["secure_rects_masked"])
-        if isinstance(obj.get("redacted_count"), int):
-            secret_count += max(0, obj["redacted_count"])
+        pw_masked = obj.get("password_fields_masked")
+        if isinstance(pw_masked, int) and not isinstance(pw_masked, bool):
+            pw_count += max(0, pw_masked)
+        rects_masked = obj.get("secure_rects_masked")
+        if isinstance(rects_masked, int) and not isinstance(rects_masked, bool):
+            pw_count += max(0, rects_masked)
+        redacted = obj.get("redacted_count")
+        if isinstance(redacted, int) and not isinstance(redacted, bool):
+            secret_count += max(0, redacted)
         for k, v in obj.items():
             if k in ("password_fields_masked", "secure_rects_masked", "redacted_count"):
                 continue
@@ -1110,11 +1234,48 @@ class _StdlibRunJournal:
 
     def _write_meta(self) -> None:
         raw = json.dumps(scrub_recursive(self._meta), indent=2, sort_keys=True).encode("utf-8")
-        fd = os.open(str(self.run_meta_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp_path = self.run_dir / (
+            f".run.json.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp_path), flags, 0o600)
         try:
-            os.write(fd, raw)
-        finally:
-            os.close(fd)
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(raw)
+                fh.flush()
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            for attempt in range(15):
+                try:
+                    os.replace(tmp_path, self.run_meta_path)
+                    break
+                except PermissionError:
+                    # Windows NTFS raises sharing-violation PermissionError when a
+                    # concurrent reader holds run.json open during MoveFileExW.
+                    if os.name != "nt" or attempt >= 14:
+                        raise
+                    time.sleep(min(0.025, 0.002 * (attempt + 1)))
+        except BaseException:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
 
     def record_event(self, kind: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         self._seq += 1
@@ -1240,11 +1401,263 @@ def _update_journal_metadata(journal: Any, updates: Mapping[str, Any]) -> None:
             pass
 
 
+def _record_journal_event(journal: Any, kind: str, payload: Mapping[str, Any]) -> None:
+    """Best-effort scrubbed event write to an active RunJournal."""
+    if journal is None:
+        return
+    rec_fn = getattr(journal, "record_event", None)
+    if not callable(rec_fn):
+        return
+    try:
+        rec_fn(str(kind), scrub_recursive(dict(payload)))
+    except Exception as exc:
+        logger.debug("Failed to record journal event %s: %s", kind, scrub_text(str(exc)))
+
+
+# Compatibility fallback for older praisonai venvs that predate the unified
+# InstantCommandGrammar._is_known_or_installed_app table in latency.py.
+_TIER0_COMPAT_COMPOUND_RE = re.compile(
+    r"(?:;|\b(?:and|then|to)\b|\b(?:click|type)\s+)",
+    re.IGNORECASE,
+)
+_TIER0_COMPAT_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|kindly)[,\s]+|(?:can|could|would|will)\s+you(?:\s+please)?[,\s]+)+",
+    re.IGNORECASE,
+)
+_TIER0_COMPAT_POLITE_SUFFIX_RE = re.compile(r"(?:[,\s]+please)+$", re.IGNORECASE)
+_TIER0_COMPAT_OPEN_RE = re.compile(r"^(?:open|launch)\s+(.+)$", re.IGNORECASE)
+_TIER0_COMPAT_DETERMINER_RE = re.compile(r"^(?:the|my|a|an|this|our|up)\s+", re.IGNORECASE)
+_TIER0_COMPAT_APP_SUFFIX_RE = re.compile(r"\s+(?:app|application)$", re.IGNORECASE)
+_TIER0_COMPAT_SAFE_APP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+&-]{0,59}$")
+_TIER0_COMPAT_NON_APP_TARGETS = frozenset(
+    {
+        "downloads",
+        "desktop",
+        "documents",
+        "pictures",
+        "movies",
+        "home",
+        "trash",
+        "email",
+        "inbox",
+        "folder",
+        "file",
+        "window",
+        "tab",
+        "new tab",
+        "new window",
+        "link",
+        "page",
+        "menu",
+        "document",
+        "it",
+        "this",
+        "that",
+        "up",
+    }
+)
+_TIER0_COMPAT_APP_ALIASES: Dict[str, str] = {
+    "terminal": "Terminal",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "safari": "Safari",
+    "finder": "Finder",
+    "notes": "Notes",
+    "slack": "Slack",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    "code": "Visual Studio Code",
+    "calculator": "Calculator",
+    "calendar": "Calendar",
+    "messages": "Messages",
+    "mail": "Mail",
+    "spotify": "Spotify",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
+    "firefox": "Firefox",
+    "brave": "Brave Browser",
+    "brave browser": "Brave Browser",
+    "arc": "Arc",
+    "xcode": "Xcode",
+    "notion": "Notion",
+    "figma": "Figma",
+    "discord": "Discord",
+    "music": "Music",
+    "photos": "Photos",
+    "preview": "Preview",
+    "textedit": "TextEdit",
+    "text edit": "TextEdit",
+    "activity monitor": "Activity Monitor",
+}
+
+
+def _is_known_or_installed_app(
+    target: str,
+    platform_name: Optional[str] = None,
+) -> Optional[str]:
+    """Compat mirror of ``latency._is_known_or_installed_app`` for older venvs."""
+    cleaned = str(target or "").strip().strip("\"'")
+    if not cleaned:
+        return None
+    cleaned = _TIER0_COMPAT_APP_SUFFIX_RE.sub("", cleaned).strip()
+    if cleaned.lower().endswith(".app"):
+        cleaned = cleaned[:-4].strip()
+    if not cleaned or len(cleaned) > 60 or len(cleaned.split()) > 4:
+        return None
+    if any(ch in cleaned for ch in ("/", "\\", "~")):
+        return None
+    low = re.sub(r"\s+", " ", cleaned).lower()
+    if low in _TIER0_COMPAT_NON_APP_TARGETS:
+        return None
+
+    plat = str(platform_name or platform.system()).strip().lower()
+    is_darwin = plat.startswith("darwin") or plat == "macos"
+    if low in ("settings", "system settings", "system preferences"):
+        return "System Settings" if is_darwin else "Settings"
+    if low == "zoom":
+        return "zoom.us" if is_darwin else "Zoom"
+    if low in _TIER0_COMPAT_APP_ALIASES:
+        return _TIER0_COMPAT_APP_ALIASES[low]
+
+    if is_darwin and _TIER0_COMPAT_SAFE_APP_RE.match(cleaned):
+        for app_dir in (
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            os.path.expanduser("~/Applications"),
+        ):
+            if os.path.isdir(os.path.join(app_dir, f"{cleaned}.app")):
+                return cleaned
+            try:
+                with os.scandir(app_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.lower().endswith(".app") and name[:-4].lower() == low:
+                            if entry.is_dir():
+                                return name[:-4]
+            except OSError:
+                continue
+    return None
+
+
+def _try_instant_tier0_action(goal: str) -> Optional[Any]:
+    """Resolve simple screen-independent ``open <app>`` goals in ~1 ms without VLM/screenshot.
+
+    Delegates to ``InstantCommandGrammar(platform_name=platform.system()).parse(goal)``
+    as the single source of truth, with a strict compatibility fallback restricted to
+    canonical aliases and verified local ``.app`` bundles when running against an older
+    ``praisonai`` venv that predates ``_is_known_or_installed_app``.
+    """
+    raw = str(goal or "").strip()
+    if not raw or ";" in raw:
+        return None
+
+    plat_name = platform.system()
+    try:
+        import praisonai.computer.engine.latency as _latency_mod
+
+        grammar_cls = getattr(_latency_mod, "InstantCommandGrammar", None)
+        has_verified_filter = callable(
+            getattr(_latency_mod, "_is_known_or_installed_app", None)
+        )
+    except Exception as exc:
+        logger.debug("Tier-0 grammar import unavailable; using compat fallback: %s", exc)
+        grammar_cls = None
+        has_verified_filter = False
+
+    if callable(grammar_cls) and has_verified_filter:
+        try:
+            parsed = grammar_cls(platform_name=plat_name).parse(raw)
+        except Exception as exc:
+            logger.debug("InstantCommandGrammar.parse failed: %s", exc)
+            return None
+        if parsed is None:
+            return None
+        verb = str(getattr(parsed, "verb", "") or "").strip().lower()
+        pmeta = getattr(parsed, "metadata", None)
+        is_url = bool(isinstance(pmeta, Mapping) and pmeta.get("is_url"))
+        app_name = str(getattr(parsed, "app_name", "") or "").strip()
+        if verb != "launch" or is_url or not app_name:
+            return None
+        if isinstance(parsed.metadata, dict):
+            parsed.metadata.setdefault("label", f"Open {app_name}")
+            parsed.metadata.setdefault(
+                "thought",
+                f"Opening {app_name} directly via Tier-0 instant command.",
+            )
+        return parsed
+
+    # Compatibility fallback for older praisonai installations without the unified grammar.
+    trimmed = re.sub(r"[.!?]+$", "", raw).strip()
+    trimmed = _TIER0_COMPAT_POLITE_PREFIX_RE.sub("", trimmed).strip()
+    trimmed = _TIER0_COMPAT_POLITE_SUFFIX_RE.sub("", trimmed).strip()
+    if not trimmed or _TIER0_COMPAT_COMPOUND_RE.search(trimmed):
+        return None
+    m_open = _TIER0_COMPAT_OPEN_RE.match(trimmed)
+    if not m_open:
+        return None
+    raw_target = m_open.group(1).strip()
+    while True:
+        updated = _TIER0_COMPAT_DETERMINER_RE.sub("", raw_target).strip()
+        if updated == raw_target:
+            break
+        raw_target = updated
+    norm_app = _is_known_or_installed_app(raw_target, platform_name=plat_name)
+    if not norm_app:
+        return None
+
+    try:
+        from praisonaiagents.computer.protocols import ComputerAction
+
+        return ComputerAction(
+            verb="launch",
+            app_name=norm_app,
+            text=norm_app,
+            metadata={
+                "tier": "T0",
+                "target": norm_app,
+                "is_url": False,
+                "label": f"Open {norm_app}",
+                "thought": f"Opening {norm_app} directly via Tier-0 instant command.",
+            },
+        )
+    except Exception as exc:
+        logger.debug("ComputerAction unavailable for Tier-0 compat fallback: %s", exc)
+        return None
+
+
 def _node_field(obj: Any, key: str, default: Any = None) -> Any:
     """Read an attribute or mapping key uniformly from dataclass or dict A11y nodes."""
     if isinstance(obj, Mapping):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+
+def _secure_frame_diagnostics(
+    frame: Any,
+    a11y_tree: Any,
+    *,
+    app_name: str = "",
+    display_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build scrubbed diagnostics for a held ``unmaskable_secure_frame``."""
+    fmeta = getattr(frame, "metadata", None)
+    if not isinstance(fmeta, Mapping):
+        fmeta = {}
+    reported_count = fmeta.get("secure_rects_count")
+    resolved_app = str(_node_field(a11y_tree, "app_name", "") or "") or str(app_name or "")
+    resolved_display = str(getattr(frame, "display_id", None) or display_id or "")
+    return {
+        "app_name": scrub_text(resolved_app),
+        "display_id": scrub_text(resolved_display),
+        "secure_rects_truncated": fmeta.get("secure_rects_truncated") is True,
+        "secure_rects_masked": fmeta.get("secure_rects_masked") is True,
+        "secure_rects_count": reported_count
+        if type(reported_count) is int and reported_count >= 0
+        else None,
+        "tree_truncated": bool(_node_field(a11y_tree, "truncated", False)),
+    }
 
 
 def _capture_a11y_context(max_nodes: int = 50, pid: Optional[int] = None) -> Dict[str, Any]:
@@ -1733,6 +2146,7 @@ class _ComputerSessionManager:
         self._pre_stop_hooks: List[Callable[[str], None]] = []
         self._preempt_hooks: List[Callable[[str], None]] = []
         self._pause_hooks: List[Callable[[], None]] = []
+        self._voice_toggle_hooks: List[Callable[[Dict[str, Any]], None]] = []
 
     def add_pre_stop_hook(self, fn: Callable[[str], None]) -> None:
         with self._lock:
@@ -1748,6 +2162,11 @@ class _ComputerSessionManager:
         with self._lock:
             if fn not in self._pause_hooks:
                 self._pause_hooks.append(fn)
+
+    def add_voice_toggle_hook(self, fn: Callable[[Dict[str, Any]], None]) -> None:
+        with self._lock:
+            if fn not in self._voice_toggle_hooks:
+                self._voice_toggle_hooks.append(fn)
 
     def _is_driver_usable_locked(self, drv: Any) -> bool:
         if drv is None:
@@ -1767,10 +2186,28 @@ class _ComputerSessionManager:
             reason = scrub_text(str((params or {}).get("reason") or "user_input"))
             self.handle_preempt(reason=reason)
 
+        def _on_voice_toggle(params: Dict[str, Any]) -> None:
+            self.handle_voice_toggle(dict(params) if isinstance(params, Mapping) else {})
+
         try:
             reg_fn("preempt", _on_preempt)
         except Exception as exc:
             self.last_error = scrub_text(str(exc))
+        try:
+            reg_fn("computer.voice_toggle", _on_voice_toggle)
+        except Exception as exc:
+            self.last_error = scrub_text(str(exc))
+
+    def handle_voice_toggle(self, params: Mapping[str, Any]) -> None:
+        """Handle a bridge ``computer.voice_toggle`` notification cleanly."""
+        with self._lock:
+            hooks = list(self._voice_toggle_hooks)
+        payload = dict(params) if isinstance(params, Mapping) else {}
+        for hook in hooks:
+            try:
+                hook(payload)
+            except Exception as exc:
+                logger.debug("voice_toggle hook failed: %s", scrub_text(str(exc)))
 
     def handle_preempt(self, reason: str = "user_input") -> None:
         """Handle an unsolicited bridge ``preempt`` notification cleanly."""
@@ -2143,7 +2580,9 @@ class _ComputerSessionManager:
             _apply_retention_env(recording_retention)
             prune_expired_runs(recording_retention, runs_dir=target_runs)
 
-            sid = f"sess-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+            # Separate the timestamp from the suffix so the journal scrubber
+            # cannot read both numeric parts as one card number.
+            sid = f"sess-{int(time.time())}.{uuid.uuid4().hex[:8]}"
             self.state = "running"
             self.session_id = sid
             self.mode = mode
@@ -2570,6 +3009,207 @@ class _ComputerSessionManager:
             }
 
 
+class _ConfirmTrackingOverlay:
+    """Lightweight delegating wrapper that tracks ConfirmPill state without mutating the shared overlay."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        mgr: "ComputerManager",
+        task_id: str,
+        step: int,
+        label: str,
+        verb: str,
+        cancel_ev: threading.Event,
+        journal: Any,
+        emit: Callable[[str, Dict[str, Any]], None],
+        mode_source: Any = None,
+    ) -> None:
+        self._inner = inner
+        self._mgr = mgr
+        self._task_id = task_id
+        self._step = step
+        self._label = label
+        self._verb = verb
+        self._cancel_ev = cancel_ev
+        self._journal = journal
+        self._emit = emit
+        self._mode_source = mode_source
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def request_confirmation(self, req: Any, *args: Any, **kwargs: Any) -> Any:
+        req_id = str(getattr(req, "request_id", "") or f"confirm-{self._task_id}-{self._step}")
+        req_app = scrub_text(str(getattr(req, "app_name", "") or ""))
+        req_reason = scrub_text(str(getattr(req, "reason", "") or ""))
+        req_summary = scrub_text(self._label or self._verb or req_reason or "Action")
+        initial_mode = getattr(self._mode_source, "mode", None)
+        pending_info: Dict[str, Any] = {
+            "request_id": req_id,
+            "action_id": req_id,
+            "task_id": self._task_id,
+            "summary": req_summary,
+            "app_name": req_app,
+            "reason": req_reason,
+            "cancel_event": self._cancel_ev,
+        }
+        with self._mgr._task_lock:
+            self._mgr._pending_confirm = pending_info
+        confirm_payload = {
+            "task_id": self._task_id,
+            "step": self._step,
+            "request_id": req_id,
+            "summary": req_summary,
+            "app_name": req_app,
+            "reason": req_reason,
+            "status": "pending",
+        }
+        _record_journal_event(self._journal, "confirm", confirm_payload)
+        self._emit("confirm", confirm_payload)
+        cue = (
+            f"Please confirm: {req_summary} in {req_app}"
+            if req_app and req_app.lower() not in req_summary.lower()
+            else f"Please confirm: {req_summary}"
+        )
+        self._mgr._voice.speak_cue(cue)
+        try:
+            resp = self._inner.request_confirmation(req, *args, **kwargs)
+            live_mode = getattr(self._mode_source, "mode", None)
+            mode_drifted = (
+                self._mode_source is not None
+                and initial_mode is not None
+                and live_mode != initial_mode
+            )
+            if mode_drifted or self._cancel_ev.is_set():
+                deny_reason = "mode_changed" if mode_drifted else "cancelled"
+                try:
+                    from praisonaiagents.computer.protocols import ConfirmPillResult
+
+                    return ConfirmPillResult(
+                        request_id=req_id,
+                        approved=False,
+                        reason=deny_reason,
+                    )
+                except Exception as exc:
+                    logger.debug("ConfirmPillResult fallback on %s: %s", deny_reason, exc)
+                    return type(resp)(
+                        request_id=getattr(resp, "request_id", req_id),
+                        approved=False,
+                        reason=deny_reason,
+                    )
+            return resp
+        finally:
+            with self._mgr._task_lock:
+                if self._mgr._pending_confirm is pending_info:
+                    self._mgr._pending_confirm = None
+
+
+_LIVE_MODE_STEP_ENGINE_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_live_mode_step_engine_cls(base_cls: type) -> type:
+    """Return a cached ``LatencyEngine`` subclass whose ``.mode`` delegates live to the shared engine."""
+    cached = _LIVE_MODE_STEP_ENGINE_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _LiveModeStepLatencyEngine(base_cls):  # type: ignore[valid-type, misc]
+        @property
+        def mode(self) -> Any:
+            src = self.__dict__.get("_live_mode_source")
+            if src is not None:
+                return src.mode
+            return self.__dict__.get("_fallback_mode")
+
+        @mode.setter
+        def mode(self, value: Any) -> None:
+            src = self.__dict__.get("_live_mode_source")
+            if src is not None:
+                src.mode = value
+            else:
+                self.__dict__["_fallback_mode"] = value
+
+    _LIVE_MODE_STEP_ENGINE_CLS_CACHE[base_cls] = _LiveModeStepLatencyEngine
+    return _LiveModeStepLatencyEngine
+
+
+def _build_step_engine_with_overlay(engine_obj: Any, overlay: Any) -> Any:
+    """Return a shallow ``LatencyEngine`` bound to *overlay* and live-connected to *engine_obj.mode*."""
+    try:
+        from praisonai.computer.engine.latency import LatencyEngine
+    except Exception as exc:
+        logger.debug("LatencyEngine import unavailable for overlay wrapper: %s", exc)
+        return engine_obj
+    if not isinstance(engine_obj, LatencyEngine):
+        return engine_obj
+    try:
+        step_cls = _get_live_mode_step_engine_cls(type(engine_obj))
+        step_engine = step_cls(
+            mode=engine_obj.mode,
+            driver=engine_obj.driver,
+            overlay=overlay,
+            grammar=engine_obj.grammar,
+            motor=engine_obj.motor,
+            decider=engine_obj.decider,
+            planner_fn=engine_obj.planner_fn,
+            safety=engine_obj.safety,
+            frame_fence=engine_obj.frame_fence,
+            idempotency_lock=engine_obj.idempotency_lock,
+            telemetry=engine_obj.telemetry,
+            app_scope=engine_obj.app_scope,
+            actionability_gate=engine_obj.actionability_gate,
+            preemption=engine_obj.preemption,
+            verifier=engine_obj.verifier,
+            verify_post_action=engine_obj.verify_post_action,
+            progress_tracker=engine_obj.progress_tracker,
+            journal=engine_obj.journal,
+            clock=getattr(engine_obj, "_clock", time.monotonic),
+        )
+        step_engine.__dict__["_live_mode_source"] = engine_obj
+        step_engine._last_resolved_node = getattr(engine_obj, "_last_resolved_node", None)
+        step_engine._last_screen_changed = getattr(engine_obj, "_last_screen_changed", False)
+        return step_engine
+    except Exception as exc:
+        logger.debug("Failed to construct per-step LatencyEngine with tracking overlay: %s", exc)
+        return engine_obj
+
+
+_CONFIRM_AWARE_DUPLEX_CLS_CACHE: Dict[type, type] = {}
+
+
+def _get_confirm_aware_duplex_cls(base_cls: type) -> type:
+    """Return a cached ``_ConfirmAwareDuplexSession`` subclass of *base_cls*."""
+    cached = _CONFIRM_AWARE_DUPLEX_CLS_CACHE.get(base_cls)
+    if cached is not None:
+        return cached
+
+    class _ConfirmAwareDuplexSession(base_cls):  # type: ignore[valid-type, misc]
+        """``LocalDuplexSession`` subclass that intercepts ConfirmPill voice utterances cleanly."""
+
+        def __init__(
+            self,
+            *args: Any,
+            confirm_handler: Optional[Callable[[str, Any], Any]] = None,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self._confirm_handler = confirm_handler
+
+        async def process_transcript(self, raw_transcript: str) -> Any:
+            if self._confirm_handler is not None:
+                handled = self._confirm_handler(raw_transcript, self)
+                if asyncio.iscoroutine(handled):
+                    handled = await handled
+                if handled:
+                    return None
+            return await super().process_transcript(raw_transcript)
+
+    _CONFIRM_AWARE_DUPLEX_CLS_CACHE[base_cls] = _ConfirmAwareDuplexSession
+    return _ConfirmAwareDuplexSession
+
+
 class _ComputerVoiceController:
     """Full-duplex desktop voice controller wired to DesktopBridge audio + LocalDuplexSession."""
 
@@ -2593,6 +3233,7 @@ class _ComputerVoiceController:
         self._duplex: Optional[Any] = None
         self._driver: Optional[Any] = None
         self._tts_gen: int = 1
+        self._request_gen: int = 0
         self._ptt_active: bool = False
         self._ptt_buffer = bytearray()
 
@@ -2658,6 +3299,42 @@ class _ComputerVoiceController:
             caption="",
         )
 
+    def speak_cue(self, text: str) -> None:
+        """Best-effort non-blocking TTS cue when voice is active."""
+        cleaned = scrub_text(str(text or "").strip())
+        if not cleaned or self._stop_event.is_set():
+            return
+        with self._lock:
+            if not self.active:
+                return
+            loop = self._loop
+            duplex = self._duplex
+        if loop is None or duplex is None or loop.is_closed():
+            return
+        speak_fn = getattr(duplex, "speak", None)
+        if not callable(speak_fn):
+            return
+
+        async def _do_speak() -> None:
+            try:
+                self._set_state("speaking", caption=cleaned)
+                await speak_fn(cleaned)
+            except Exception as exc:
+                logger.debug("speak_cue TTS playback failed: %s", scrub_text(str(exc)))
+            finally:
+                if not self._stop_event.is_set():
+                    with self._lock:
+                        still_active = self.active
+                        cur_vm = self.voice_mode
+                    if still_active:
+                        next_st = "listening" if cur_vm == "hands-free" else "ready"
+                        self._set_state(next_st, caption="")
+
+        try:
+            asyncio.run_coroutine_threadsafe(_do_speak(), loop)
+        except Exception as exc:
+            logger.debug("speak_cue scheduling failed: %s", scrub_text(str(exc)))
+
     def start(
         self,
         *,
@@ -2665,6 +3342,8 @@ class _ComputerVoiceController:
         mode: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         norm_vm = str(voice_mode or "hands-free").strip().lower().replace("_", "-")
+        if norm_vm == "push-to-talk":
+            norm_vm = "ptt"
         if norm_vm not in VALID_VOICE_MODES:
             return 400, {
                 "ok": False,
@@ -2688,7 +3367,7 @@ class _ComputerVoiceController:
             self.stop()
 
         # 1. Check microphone permission via desktop bridge if available.
-        bridge_perms = self._mgr._query_bridge_permissions(timeout_s=0.4)
+        bridge_perms = self._mgr._query_bridge_permissions(timeout_s=2.5)
         if isinstance(bridge_perms, Mapping) and "microphone" in bridge_perms:
             mic_state = _normalize_permission_state(bridge_perms.get("microphone"))
             if mic_state == "prompt":
@@ -2696,7 +3375,7 @@ class _ComputerVoiceController:
                 if isinstance(req_body, Mapping) and "microphone" in req_body:
                     mic_state = _normalize_permission_state(req_body.get("microphone"))
                 if mic_state in ("prompt", "unknown"):
-                    refreshed = self._mgr._query_bridge_permissions(timeout_s=0.4)
+                    refreshed = self._mgr._query_bridge_permissions(timeout_s=2.5)
                     if isinstance(refreshed, Mapping) and "microphone" in refreshed:
                         mic_state = _normalize_permission_state(refreshed.get("microphone"))
                 if mic_state in ("prompt", "unknown"):
@@ -2778,14 +3457,31 @@ class _ComputerVoiceController:
 
         # 3. Acquire persistent bridge driver & start audio capture/playback pipeline.
         if norm_mode is not None:
-            with self._mgr._lock:
-                self._mgr._session["mode"] = norm_mode
-                self._mgr._save_config()
-            if self._mgr._session_mgr.state == "running":
-                self._mgr._session_mgr.set_mode(norm_mode)
-            else:
-                with self._mgr._session_mgr._lock:
-                    self._mgr._session_mgr.mode = norm_mode
+            mode_status, mode_body = self._mgr.set_mode({"mode": norm_mode})
+            if mode_status != 200:
+                err_msg = scrub_text(
+                    str(
+                        (mode_body.get("error") if isinstance(mode_body, Mapping) else "")
+                        or f"Failed to set computer mode '{norm_mode}'."
+                    )
+                )
+                logger.warning(
+                    "start_voice set_mode(%r) failed with status %s: %s",
+                    norm_mode,
+                    mode_status,
+                    err_msg,
+                )
+                with self._lock:
+                    self.active = False
+                    self.voice_state = "error"
+                    self.last_error = err_msg
+                self._revert_hud_voice_off()
+                return (
+                    mode_status,
+                    dict(mode_body)
+                    if isinstance(mode_body, Mapping)
+                    else {"ok": False, "error": err_msg},
+                )
         drv = self._mgr._session_mgr.ensure_bridge_driver(timeout_s=5.0)
         if drv is None:
             err_msg = "Desktop bridge is not connected for voice audio."
@@ -2885,6 +3581,7 @@ class _ComputerVoiceController:
             self.last_error = None
             self._driver = drv
             self._tts_gen = init_gen
+            self._request_gen += 1
             self._ptt_active = False
             self._ptt_buffer = bytearray()
 
@@ -2901,7 +3598,12 @@ class _ComputerVoiceController:
 
         def _on_stop(reason: str) -> None:
             live_drv = self._mgr._session_mgr.active_driver or drv
-            self._mgr.cancel_task()
+            pending_confirm = self._mgr.get_pending_confirm()
+            # When a ConfirmPill is open and the user barges in over the confirmation TTS cue,
+            # halt playback without cancelling the ConfirmPill so the transcribed utterance
+            # ("Yes" vs "No" vs a new command) decides cleanly.
+            if not (reason == "barge_in" and pending_confirm is not None):
+                self._mgr.cancel_task()
             rust_gen = 0
             barge_fn = getattr(live_drv, "barge_in_audio", None)
             if callable(barge_fn):
@@ -2913,14 +3615,114 @@ class _ComputerVoiceController:
                     pass
             with self._lock:
                 self._tts_gen = max(self._tts_gen + 1, rust_gen)
-            next_st = "listening" if self.voice_mode == "hands-free" else "ready"
-            self._set_state(next_st, caption=f"Stopped ({reason})")
+            if not self._stop_event.is_set():
+                next_st = "listening" if self.voice_mode == "hands-free" else "ready"
+                self._set_state(next_st, caption=f"Stopped ({reason})")
+
+        async def _handle_pending_confirm_utterance(
+            raw_transcript: str,
+            duplex_obj: Optional[Any],
+        ) -> bool:
+            pending = self._mgr.get_pending_confirm()
+            if pending is None:
+                return False
+            candidate = scrub_text(_extract_confirm_utterance(raw_transcript))
+            intent = _classify_confirm_utterance(candidate)
+            if intent is None:
+                return False
+
+            if intent == "deny":
+                with self._lock:
+                    self._request_gen += 1
+                    my_gen = self._request_gen
+                    self.last_transcript = candidate
+                self._broadcast(
+                    "transcript",
+                    {"text": candidate, "speaker": "user", "final": True},
+                )
+                if duplex_obj is not None:
+                    try:
+                        duplex_obj.complete_request()
+                    except Exception as exc:
+                        logger.debug(
+                            "duplex.complete_request failed on voice deny: %s",
+                            scrub_text(str(exc)),
+                        )
+                self._mgr.cancel_pending_confirm(reason="voice_denied")
+                cancel_msg = "Cancelled."
+                self._broadcast(
+                    "done",
+                    {
+                        "task_id": pending.get("task_id"),
+                        "cancelled": True,
+                        "summary": cancel_msg,
+                    },
+                )
+                if duplex_obj is not None and not self._stop_event.is_set():
+                    self._set_state("speaking", caption=cancel_msg)
+                    try:
+                        await duplex_obj.speak(cancel_msg)
+                    except Exception as exc:
+                        logger.debug(
+                            "TTS speak failed for cancel confirmation: %s",
+                            scrub_text(str(exc)),
+                        )
+                    try:
+                        duplex_obj.complete_request()
+                    except Exception as exc:
+                        logger.debug(
+                            "duplex.complete_request failed after cancel TTS: %s",
+                            scrub_text(str(exc)),
+                        )
+                with self._lock:
+                    still_cur = self._request_gen == my_gen
+                if still_cur and not self._stop_event.is_set():
+                    next_st = "listening" if self.voice_mode == "hands-free" else "ready"
+                    self._set_state(next_st, caption="")
+                return True
+
+            # Affirmative ("yes", "allow", "ok", ...): keep ConfirmPill alive and instruct physical click.
+            with self._lock:
+                self.last_transcript = candidate
+            self._broadcast(
+                "transcript",
+                {"text": candidate, "speaker": "user", "final": True},
+            )
+            hint = "Please click Allow on the confirmation pill to proceed."
+            self._broadcast(
+                "confirm",
+                {
+                    "task_id": pending.get("task_id"),
+                    "request_id": pending.get("request_id"),
+                    "summary": hint,
+                    "app_name": pending.get("app_name") or "",
+                    "status": "pending",
+                    "voice_hint": True,
+                },
+            )
+            if duplex_obj is not None and not self._stop_event.is_set():
+                self._set_state("speaking", caption=hint)
+                try:
+                    await duplex_obj.speak(hint)
+                except Exception as exc:
+                    logger.debug(
+                        "TTS speak failed for confirm hint: %s",
+                        scrub_text(str(exc)),
+                    )
+            if not self._stop_event.is_set():
+                next_st = "listening" if self.voice_mode == "hands-free" else "ready"
+                self._set_state(next_st, caption="")
+            return True
 
         async def _on_request(transcript: str) -> None:
             cleaned = scrub_text(str(transcript or "").strip())
             if not cleaned:
                 return
+            if await _handle_pending_confirm_utterance(cleaned, self._duplex):
+                return
             with self._lock:
+                self._request_gen += 1
+                my_gen = self._request_gen
                 self.last_transcript = cleaned
             self._broadcast(
                 "transcript",
@@ -2929,8 +3731,24 @@ class _ComputerVoiceController:
             self._set_state("thinking", caption=cleaned)
             self._mgr.cancel_task()
 
+            def _is_current() -> bool:
+                with self._lock:
+                    return self._request_gen == my_gen
+
             def _forward_event(ev_type: str, ev_data: Dict[str, Any]) -> None:
-                if ev_type in ("step", "annotation", "action", "error"):
+                if not _is_current():
+                    return
+                if ev_type in (
+                    "task_start",
+                    "task_done",
+                    "step",
+                    "annotation",
+                    "action",
+                    "confirm",
+                    "info",
+                    "error",
+                    "done",
+                ):
                     self._broadcast(ev_type, ev_data)
                 if ev_type == "step":
                     cap = str(ev_data.get("label") or ev_data.get("thought") or "")
@@ -2943,38 +3761,55 @@ class _ComputerVoiceController:
 
             with self._mgr._lock:
                 live_mode = self._mgr._session.get("mode") or self._mgr._session_mgr.mode
-            try:
-                task_res = await asyncio.to_thread(
-                    self._mgr.run_task_loop,
-                    cleaned,
-                    mode=live_mode,
-                    emit_fn=_forward_event,
-                )
-            except Exception as exc:
-                self._broadcast("error", {"error": scrub_text(str(exc))})
-                task_res = {"ok": False, "summary": ""}
-
-            if self._stop_event.is_set():
-                return
-
-            summary = scrub_text(
-                str(task_res.get("summary") or task_res.get("error") or "").strip()
+            self._broadcast(
+                "task_start",
+                {"goal": cleaned, "mode": live_mode},
             )
-            duplex = self._duplex
-            if summary and duplex is not None and not self._stop_event.is_set():
-                self._set_state("speaking", caption=summary)
+            try:
                 try:
-                    await duplex.speak(summary)
+                    task_res = await asyncio.to_thread(
+                        self._mgr.run_task_loop,
+                        cleaned,
+                        mode=live_mode,
+                        emit_fn=_forward_event,
+                    )
                 except Exception as exc:
-                    self._broadcast("error", {"error": scrub_text(f"TTS error: {exc}")})
-            if duplex is not None:
-                try:
-                    duplex.complete_request()
-                except Exception:
-                    pass
-            if not self._stop_event.is_set():
-                next_st = "listening" if self.voice_mode == "hands-free" else "ready"
-                self._set_state(next_st, caption="")
+                    if _is_current():
+                        self._broadcast("error", {"error": scrub_text(str(exc))})
+                    task_res = {"ok": False, "summary": ""}
+
+                if not _is_current() or self._stop_event.is_set():
+                    return
+
+                is_cancelled = bool(isinstance(task_res, Mapping) and task_res.get("cancelled"))
+                summary = scrub_text(
+                    str(task_res.get("summary") or task_res.get("error") or "").strip()
+                )
+                duplex = self._duplex
+                if (
+                    summary
+                    and duplex is not None
+                    and not self._stop_event.is_set()
+                    and _is_current()
+                    and not is_cancelled
+                ):
+                    self._set_state("speaking", caption=summary)
+                    try:
+                        await duplex.speak(summary)
+                    except Exception as exc:
+                        if _is_current():
+                            self._broadcast("error", {"error": scrub_text(f"TTS error: {exc}")})
+            finally:
+                if _is_current():
+                    duplex = self._duplex
+                    if duplex is not None:
+                        try:
+                            duplex.complete_request()
+                        except Exception:
+                            pass
+                    if not self._stop_event.is_set():
+                        next_st = "listening" if self.voice_mode == "hands-free" else "ready"
+                        self._set_state(next_st, caption="")
 
         def _worker() -> None:
             loop: Optional[asyncio.AbstractEventLoop] = None
@@ -2986,13 +3821,15 @@ class _ComputerVoiceController:
                     duplex_cfg = DuplexConfig(async_dispatch=True)
                 except TypeError:
                     duplex_cfg = DuplexConfig()
-                duplex = LocalDuplexSession(
+                duplex_cls = _get_confirm_aware_duplex_cls(LocalDuplexSession)
+                duplex = duplex_cls(
                     duplex_cfg,
                     stt_fn=stt_fn,
                     tts_fn=tts_fn,
                     play_fn=_play_fn,
                     on_request=_on_request,
                     on_stop=_on_stop,
+                    confirm_handler=_handle_pending_confirm_utterance,
                 )
                 with self._lock:
                     self._loop = loop
@@ -3190,6 +4027,7 @@ class _ComputerVoiceController:
     def stop(self) -> Tuple[int, Dict[str, Any]]:
         self._stop_event.set()
         with self._lock:
+            self._request_gen += 1
             duplex = self._duplex
             drv = self._driver
             thread = self._thread
@@ -3280,8 +4118,10 @@ class ComputerManager:
         self._settings_fn = settings_fn
         self._lock = threading.RLock()
         self._task_lock = threading.RLock()
+        self._voice_toggle_lock = threading.Lock()
         self._active_task_id: Optional[str] = None
         self._active_task_cancel: Optional[threading.Event] = None
+        self._pending_confirm: Optional[Dict[str, Any]] = None
         self._config_path = self.data_dir / "computer_config.json"
         self._retention = "7d"
         self._session = _default_session_state()
@@ -3290,7 +4130,11 @@ class ComputerManager:
         self._session_mgr.add_pre_stop_hook(self._on_session_pre_stop)
         self._session_mgr.add_preempt_hook(self._on_session_preempt)
         self._session_mgr.add_pause_hook(self._on_session_pause)
+        self._session_mgr.add_voice_toggle_hook(self._on_bridge_voice_toggle)
         self._initial_macos_sr_granted: Optional[bool] = None
+        self._last_granted_cdhash: Optional[str] = None
+        self._last_granted_cdhashes: Dict[str, str] = {}
+        self._signing_config_dirty: bool = False
         self._load_config()
         self._session_mgr.mode = self._session["mode"]
         self._session["state"] = self._session_mgr.state
@@ -3316,6 +4160,63 @@ class ComputerManager:
         with self._lock:
             if self._session.get("state") == "running":
                 self._session["state"] = "paused"
+
+    def _on_bridge_voice_toggle(self, params: Mapping[str, Any]) -> None:
+        """Toggle voice capture in response to a ``computer.voice_toggle`` bridge notification."""
+        desired_raw = params.get("active") if isinstance(params, Mapping) else None
+        raw_vm = str(params.get("voice_mode") or "").strip() if isinstance(params, Mapping) else ""
+
+        def _apply() -> None:
+            with self._voice_toggle_lock:
+                currently_active = self._voice.active
+                desired = desired_raw if isinstance(desired_raw, bool) else (not currently_active)
+                if desired:
+                    if currently_active:
+                        return
+                    vm = (
+                        raw_vm
+                        if raw_vm in VALID_VOICE_MODES
+                        else (
+                            self._voice.voice_mode
+                            if self._voice.voice_mode in VALID_VOICE_MODES
+                            else "hands-free"
+                        )
+                    )
+                    with self._lock:
+                        live_mode = self._session.get("mode") or self._session_mgr.mode
+                    try:
+                        self._voice.start(voice_mode=vm, mode=live_mode)
+                    except Exception as exc:
+                        self._log(f"bridge voice_toggle start failed: {scrub_text(str(exc))}")
+                else:
+                    if not currently_active:
+                        return
+                    try:
+                        self._voice.stop()
+                    except Exception as exc:
+                        self._log(f"bridge voice_toggle stop failed: {scrub_text(str(exc))}")
+
+        t = threading.Thread(target=_apply, name="computer-voice-toggle", daemon=True)
+        t.start()
+
+    def get_pending_confirm(self) -> Optional[Dict[str, Any]]:
+        """Return a shallow copy of active ConfirmPill metadata if waiting on user confirmation."""
+        with self._task_lock:
+            return dict(self._pending_confirm) if self._pending_confirm is not None else None
+
+    def cancel_pending_confirm(self, reason: str = "cancelled") -> bool:
+        """Dismiss any pending ConfirmPill and cancel its waiting task cleanly."""
+        with self._task_lock:
+            pending = self._pending_confirm
+            self._pending_confirm = None
+        self._dismiss_confirm_best_effort(reason)
+        if pending is not None:
+            cancel_ev = pending.get("cancel_event")
+            if isinstance(cancel_ev, threading.Event):
+                cancel_ev.set()
+            self.cancel_task(task_id=pending.get("task_id"))
+            return True
+        return False
 
     def is_local_only(self) -> bool:
         with self._lock:
@@ -3387,7 +4288,7 @@ class ComputerManager:
                 )
         return None, self._session.get("mode", "guide"), None
 
-    def _query_bridge_permissions(self, timeout_s: float = 0.4) -> Optional[Dict[str, Any]]:
+    def _query_bridge_permissions(self, timeout_s: float = 2.5) -> Optional[Dict[str, Any]]:
         """Query OS permissions from the desktop bridge with a bounded timeout."""
         socket_path, computer_token = _get_bridge_env_pair()
         if not socket_path:
@@ -3402,7 +4303,7 @@ class ComputerManager:
                 drv = _create_bridge_driver(
                     endpoint=socket_path,
                     token=computer_token,
-                    timeout_s=min(float(timeout_s), 1.0),
+                    timeout_s=min(float(timeout_s), 3.0),
                     session_id=self._session_mgr.session_id or "",
                 )
                 transient = True
@@ -3419,7 +4320,7 @@ class ComputerManager:
                 if not callable(call_rpc):
                     return None
                 try:
-                    res = call_rpc("get_permissions", {}, timeout_s=min(float(timeout_s), 1.0))
+                    res = call_rpc("get_permissions", {}, timeout_s=min(float(timeout_s), 3.0))
                 except TypeError:
                     res = call_rpc("get_permissions", {})
             if isinstance(res, Mapping) and any(
@@ -3473,13 +4374,26 @@ class ComputerManager:
                         self._session["smart_route_stats"][str(k)] = v
             if isinstance(sess.get("redaction_count"), int) and sess["redaction_count"] >= 0:
                 self._session["redaction_count"] = sess["redaction_count"]
+        last_cdhash = data.get("last_granted_cdhash")
+        if isinstance(last_cdhash, str) and last_cdhash.strip():
+            self._last_granted_cdhash = last_cdhash.strip()
+        raw_cdhashes = data.get("last_granted_cdhashes")
+        if isinstance(raw_cdhashes, dict):
+            for perm in ("screen_recording", "accessibility"):
+                val = raw_cdhashes.get(perm)
+                if isinstance(val, str) and val.strip():
+                    self._last_granted_cdhashes[perm] = val.strip()
 
     def _save_config(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: Dict[str, Any] = {
             "retention": self._retention,
             "session": self._session,
         }
+        if self._last_granted_cdhash:
+            payload["last_granted_cdhash"] = self._last_granted_cdhash
+        if self._last_granted_cdhashes:
+            payload["last_granted_cdhashes"] = dict(self._last_granted_cdhashes)
         tmp = self._config_path.with_name(
             f".{self._config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         )
@@ -3514,6 +4428,161 @@ class ComputerManager:
             except OSError:
                 pass
             raise
+        self._signing_config_dirty = False
+
+    def _enrich_signing_diagnostics(
+        self,
+        raw_signing: Any,
+        *,
+        screen_recording: str,
+        accessibility: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Track ``last_granted_cdhash`` and compute ``stale_tcc_likely``."""
+        if not isinstance(raw_signing, Mapping):
+            return None
+        signing: Dict[str, Any] = dict(raw_signing)
+        raw_cdhash = signing.get("cdhash")
+        cdhash = raw_cdhash.strip() if isinstance(raw_cdhash, str) and raw_cdhash.strip() else None
+        is_adhoc = bool(signing.get("is_adhoc", False))
+        raw_dups = signing.get("duplicate_bundles")
+        duplicate_bundles: List[str] = (
+            [str(p).strip() for p in raw_dups if isinstance(p, str) and p.strip()]
+            if isinstance(raw_dups, list)
+            else []
+        )
+        if isinstance(raw_dups, list):
+            signing["duplicate_bundles"] = duplicate_bundles
+
+        perm_states = {
+            "screen_recording": screen_recording,
+            "accessibility": accessibility,
+        }
+        any_granted = any(st == "granted" for st in perm_states.values())
+        both_granted = all(st == "granted" for st in perm_states.values())
+        missing_perm = not both_granted
+
+        with self._lock:
+            cdhash_changed = False
+            drifted_baseline: Optional[str] = None
+            for perm, perm_state in perm_states.items():
+                if perm_state != "granted":
+                    baseline = self._last_granted_cdhashes.get(perm) or self._last_granted_cdhash
+                    if baseline and cdhash and baseline != cdhash:
+                        cdhash_changed = True
+                        if drifted_baseline is None:
+                            drifted_baseline = baseline
+
+            prev_display_cdhash: Optional[str] = (
+                drifted_baseline
+                if cdhash_changed
+                else (
+                    self._last_granted_cdhash
+                    or next(iter(self._last_granted_cdhashes.values()), None)
+                )
+            )
+
+            if cdhash:
+                for perm, perm_state in perm_states.items():
+                    if perm_state == "granted" and self._last_granted_cdhashes.get(perm) != cdhash:
+                        self._last_granted_cdhashes[perm] = cdhash
+                        self._signing_config_dirty = True
+                if (
+                    both_granted
+                    or (self._last_granted_cdhash is None and any_granted and not cdhash_changed)
+                ):
+                    if self._last_granted_cdhash != cdhash:
+                        self._last_granted_cdhash = cdhash
+                        self._signing_config_dirty = True
+            if self._signing_config_dirty:
+                try:
+                    self._save_config()
+                    self._signing_config_dirty = False
+                except OSError:
+                    pass
+
+            last_granted = (
+                prev_display_cdhash
+                if cdhash_changed
+                else (
+                    self._last_granted_cdhash
+                    or next(iter(self._last_granted_cdhashes.values()), None)
+                    or prev_display_cdhash
+                )
+            )
+
+        has_duplicates = len(duplicate_bundles) > 0
+        stale_tcc_likely = bool(is_adhoc and missing_perm and (cdhash_changed or has_duplicates))
+
+        signing["last_granted_cdhash"] = last_granted
+        signing["stale_tcc_likely"] = stale_tcc_likely
+        return signing
+
+    class _BridgePermissionRpcError(RuntimeError):
+        """Raised when a connected desktop bridge RPC fails/times out mid-flight."""
+
+    def _call_bridge_permission_rpc(
+        self,
+        method: str,
+        kind: str,
+        *,
+        timeout_s: float = 15.0,
+        raise_on_rpc_error: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Invoke a permission action RPC on the live desktop bridge if connected."""
+        socket_path, computer_token = _get_bridge_env_pair()
+        drv: Optional[Any] = None
+        transient = False
+        with self._session_mgr._lock:
+            if self._session_mgr.active_driver is not None and self._session_mgr._is_bridge_driver:
+                drv = self._session_mgr.active_driver
+        if drv is None and socket_path:
+            try:
+                drv = _create_bridge_driver(
+                    endpoint=socket_path,
+                    token=computer_token,
+                    timeout_s=float(timeout_s),
+                    session_id=self._session_mgr.session_id or "",
+                )
+                transient = True
+            except Exception:
+                drv = None
+        if drv is None:
+            return None
+        try:
+            rpc_fn = getattr(drv, method, None)
+            call_rpc = getattr(drv, "call_rpc", None)
+            if callable(rpc_fn):
+                res = rpc_fn(kind)
+            elif callable(call_rpc):
+                try:
+                    res = call_rpc(method, {"kind": kind}, timeout_s=float(timeout_s))
+                except TypeError:
+                    res = call_rpc(method, {"kind": kind})
+            else:
+                return None
+            if isinstance(res, Mapping):
+                return dict(res)
+            if raise_on_rpc_error:
+                raise self._BridgePermissionRpcError(
+                    f"Desktop bridge returned an invalid response for {method}."
+                )
+            return None
+        except self._BridgePermissionRpcError:
+            raise
+        except Exception as exc:
+            if raise_on_rpc_error:
+                raise self._BridgePermissionRpcError(
+                    scrub_text(f"Desktop bridge {method} RPC failed after connecting: {exc}")
+                ) from exc
+            return None
+        finally:
+            if transient:
+                close_fn = getattr(drv, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     # --- Route implementations -----------------------------------------
 
@@ -3553,7 +4622,7 @@ class ComputerManager:
         ollama = _probe_ollama(timeout=0.6, local_only=local_only)
         sandboxes = _probe_sandboxes(timeout=0.5)
 
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "available": available,
             "os": sys_name,
@@ -3566,6 +4635,88 @@ class ComputerManager:
             "sandboxes": sandboxes,
             "doctor": doctor_report,
         }
+
+        # Overlay live desktop bridge permissions & signing diagnostics so doctor
+        # and GET /computer/permissions always agree.
+        bridge_perms = self._query_bridge_permissions(timeout_s=2.5)
+        if isinstance(bridge_perms, Mapping):
+            existing_perms = doctor_report.get("permissions")
+            merged_perms: Dict[str, Any] = (
+                dict(existing_perms) if isinstance(existing_perms, Mapping) else {}
+            )
+            sr = _normalize_permission_state(bridge_perms.get("screen_recording")) if "screen_recording" in bridge_perms else _normalize_permission_state(merged_perms.get("screen_recording"))
+            ax = _normalize_permission_state(bridge_perms.get("accessibility")) if "accessibility" in bridge_perms else _normalize_permission_state(merged_perms.get("accessibility"))
+            if "screen_recording" in bridge_perms:
+                merged_perms["screen_recording"] = sr
+            if "accessibility" in bridge_perms:
+                merged_perms["accessibility"] = ax
+            if "microphone" in bridge_perms:
+                merged_perms["microphone"] = _normalize_permission_state(bridge_perms.get("microphone"))
+            needs_restart = bool(
+                bridge_perms.get("needs_restart") is True
+                or sr in ("granted_needs_restart", "revoked_but_cached")
+            )
+            merged_perms["needs_restart"] = needs_restart
+            doctor_report["permissions"] = merged_perms
+            doctor_report["needs_restart"] = needs_restart
+            out["permissions"] = dict(merged_perms)
+            out["needs_restart"] = needs_restart
+
+            raw_checks = doctor_report.get("checks")
+            if isinstance(raw_checks, list):
+                reconciled_checks: List[Any] = []
+                for item in raw_checks:
+                    if not isinstance(item, Mapping):
+                        reconciled_checks.append(item)
+                        continue
+                    chk = dict(item)
+                    cname = chk.get("name")
+                    if cname == "macos_screen_recording" and "screen_recording" in bridge_perms:
+                        chk["ok"] = sr == "granted"
+                        chk["detail"] = f"bridge_state={sr}"
+                        if sr == "granted":
+                            chk["fix"] = ""
+                        elif sr == "granted_needs_restart":
+                            chk["fix"] = (
+                                "Screen Recording permission changed; relaunch PraisonAI Desktop to apply."
+                            )
+                        elif sr == "revoked_but_cached":
+                            chk["fix"] = (
+                                "Screen Recording permission was revoked in System Settings; "
+                                "reset and re-grant PraisonAI Desktop, then relaunch."
+                            )
+                        else:
+                            chk["fix"] = (
+                                "Grant Screen Recording in System Settings -> Privacy & Security -> "
+                                "Screen Recording, then relaunch PraisonAI Desktop."
+                            )
+                    elif cname == "macos_accessibility" and "accessibility" in bridge_perms:
+                        chk["ok"] = ax == "granted"
+                        chk["detail"] = f"bridge_state={ax}"
+                        chk["fix"] = (
+                            ""
+                            if ax == "granted"
+                            else "Grant Accessibility in System Settings -> Privacy & Security -> Accessibility"
+                        )
+                    reconciled_checks.append(chk)
+                doctor_report["checks"] = reconciled_checks
+
+            signing = self._enrich_signing_diagnostics(
+                bridge_perms.get("signing"),
+                screen_recording=sr,
+                accessibility=ax,
+            )
+            if signing is not None:
+                doctor_report["signing"] = signing
+                out["signing"] = dict(signing)
+
+            raw_plat = bridge_perms.get("platform")
+            if isinstance(raw_plat, str) and raw_plat.strip():
+                plat_str = raw_plat.strip()
+                doctor_report["platform"] = plat_str
+                out["platform"] = plat_str
+
+        return out
 
     def permissions(self) -> Dict[str, Any]:
         sys_name = platform.system()
@@ -3587,9 +4738,11 @@ class ComputerManager:
         wayland_tier = "n/a"
         needs_restart = False
         notes: List[str] = []
+        signing: Optional[Dict[str, Any]] = None
+        bridge_platform: Optional[str] = None
 
         # Prefer live desktop bridge permissions first (4-state SkyLight + AVCaptureDevice mic).
-        bridge_perms = self._query_bridge_permissions(timeout_s=0.4)
+        bridge_perms = self._query_bridge_permissions(timeout_s=2.5)
         if isinstance(bridge_perms, Mapping):
             if "screen_recording" in bridge_perms:
                 screen_recording = _normalize_permission_state(bridge_perms.get("screen_recording"))
@@ -3601,6 +4754,14 @@ class ComputerManager:
                 bridge_perms.get("needs_restart") is True
                 or screen_recording in ("granted_needs_restart", "revoked_but_cached")
             )
+            signing = self._enrich_signing_diagnostics(
+                bridge_perms.get("signing"),
+                screen_recording=screen_recording,
+                accessibility=accessibility,
+            )
+            raw_plat = bridge_perms.get("platform")
+            if isinstance(raw_plat, str) and raw_plat.strip():
+                bridge_platform = raw_plat.strip()
             if sys_name == "Linux":
                 session_type = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
                 wayland_disp = os.environ.get("WAYLAND_DISPLAY", "").strip()
@@ -3611,7 +4772,12 @@ class ComputerManager:
                         if ("gnome" in desktop or os.environ.get("GNOME_DESKTOP_SESSION_ID"))
                         else "tier1"
                     )
-            if screen_recording in ("granted_needs_restart", "revoked_but_cached"):
+            if screen_recording == "revoked_but_cached":
+                notes.append(
+                    "Screen Recording permission was revoked in System Settings; "
+                    "relaunch or reset and re-grant PraisonAI Desktop to resync."
+                )
+            elif screen_recording == "granted_needs_restart":
                 notes.append(
                     "Screen Recording permission changed; relaunch PraisonAI Desktop to apply."
                 )
@@ -3627,6 +4793,11 @@ class ComputerManager:
             if microphone in ("denied", "restricted"):
                 notes.append(
                     "Grant Microphone access in System Settings -> Privacy & Security -> Microphone."
+                )
+            if isinstance(signing, Mapping) and signing.get("stale_tcc_likely"):
+                notes.append(
+                    "Stale macOS TCC signature detected (ad-hoc build or duplicate app copies). "
+                    "Run `praisonai-desktop computer permissions --reset all` or click Reset & Re-grant."
                 )
         elif sys_name == "Darwin":
             tcc = _probe_macos_tcc_nonprompting()
@@ -3693,7 +4864,7 @@ class ComputerManager:
                 "windows (elevated/admin windows remain isolated by UIPI)."
             )
 
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "available": available,
             "os": sys_name,
@@ -3704,6 +4875,154 @@ class ComputerManager:
             "needs_restart": needs_restart,
             "notes": notes,
             "report": report,
+        }
+        if bridge_platform is not None:
+            out["platform"] = bridge_platform
+        if signing is not None:
+            out["signing"] = signing
+        return out
+
+    def request_permission(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Trigger native OS permission request via bridge, with safe OS settings fallback."""
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON object payload required."}
+        raw_kind = payload.get("kind") if "kind" in payload else payload.get("permission")
+        kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+        if kind not in VALID_PERMISSION_REQUEST_KINDS:
+            return 400, {
+                "ok": False,
+                "error": (
+                    f"kind must be one of: {', '.join(sorted(VALID_PERMISSION_REQUEST_KINDS))}"
+                ),
+            }
+
+        bridge_res = self._call_bridge_permission_rpc("request_permission", kind, timeout_s=15.0)
+        if isinstance(bridge_res, Mapping):
+            out = dict(bridge_res)
+            out.setdefault("ok", True)
+            out["kind"] = kind
+            if "state" in out:
+                out["state"] = _normalize_permission_state(out["state"])
+            elif isinstance(out.get("permissions"), Mapping) and kind in out["permissions"]:
+                out["state"] = _normalize_permission_state(out["permissions"][kind])
+            opened_val = bool(out.get("opened", out.get("opened_settings", False)))
+            if not opened_val and out.get("ok") is not False:
+                fb_opened, fb_err = _open_os_permission_pane(kind)
+                opened_val = bool(fb_opened)
+                if not opened_val:
+                    out["ok"] = False
+                    if not out.get("error"):
+                        out["error"] = fb_err or "Unable to open OS privacy settings."
+            out["opened"] = opened_val
+            out["opened_settings"] = opened_val
+            return 200, out
+
+        opened, err = _open_os_permission_pane(kind)
+        if not opened:
+            return 500, {
+                "ok": False,
+                "kind": kind,
+                "opened": False,
+                "opened_settings": False,
+                "fallback": True,
+                "error": err or f"Could not open system settings for {kind}.",
+            }
+        return 200, {
+            "ok": True,
+            "kind": kind,
+            "opened": True,
+            "opened_settings": True,
+            "fallback": True,
+            "message": f"Opened system settings for {kind}. Grant access and return to PraisonAI.",
+        }
+
+    def reset_permission(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Reset macOS TCC permission entry via bridge, with safe ``tccutil`` fallback."""
+        if not isinstance(payload, Mapping):
+            return 400, {"ok": False, "error": "JSON object payload required."}
+        raw_kind = payload.get("kind") if "kind" in payload else payload.get("permission")
+        kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+        if kind not in VALID_PERMISSION_RESET_KINDS:
+            return 400, {
+                "ok": False,
+                "error": (
+                    f"kind must be one of: {', '.join(sorted(VALID_PERMISSION_RESET_KINDS))}"
+                ),
+            }
+
+        try:
+            bridge_res = self._call_bridge_permission_rpc(
+                "reset_permission",
+                kind,
+                timeout_s=15.0,
+                raise_on_rpc_error=True,
+            )
+        except self._BridgePermissionRpcError as exc:
+            return 502, {
+                "ok": False,
+                "kind": kind,
+                "error": (
+                    f"{exc} Refusing to run local tccutil reset fallback because the "
+                    "bridge may have already executed the reset."
+                ),
+            }
+        if isinstance(bridge_res, Mapping):
+            out = dict(bridge_res)
+            out.setdefault("ok", True)
+            out["kind"] = kind
+            return 200, out
+
+        if platform.system() != "Darwin":
+            return 200, {
+                "ok": False,
+                "kind": kind,
+                "fallback": True,
+                "error": "TCC permission reset is only supported on macOS.",
+            }
+
+        service = _MACOS_TCC_SERVICES[kind]
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/tccutil", "reset", service, _MACOS_BUNDLE_ID],
+                timeout=10,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 500, {
+                "ok": False,
+                "kind": kind,
+                "reset_service": service,
+                "bundle_id": _MACOS_BUNDLE_ID,
+                "fallback": True,
+                "error": scrub_text(f"Failed to run tccutil reset: {exc}"),
+            }
+
+        pane_target = "screen_recording" if kind == "all" else kind
+        opened, _open_err = _open_os_permission_pane(pane_target)
+        if proc.returncode != 0:
+            err_detail = (proc.stderr or proc.stdout or f"tccutil exited with code {proc.returncode}").strip()
+            return 500, {
+                "ok": False,
+                "kind": kind,
+                "reset_service": service,
+                "bundle_id": _MACOS_BUNDLE_ID,
+                "opened_settings": opened,
+                "fallback": True,
+                "error": scrub_text(err_detail),
+            }
+        return 200, {
+            "ok": True,
+            "kind": kind,
+            "reset_service": service,
+            "bundle_id": _MACOS_BUNDLE_ID,
+            "opened_settings": opened,
+            "fallback": True,
+            "message": (
+                f"Reset macOS {service} permission for {_MACOS_BUNDLE_ID}. "
+                "Re-enable PraisonAI in System Settings."
+            ),
         }
 
     def request_microphone_permission(self) -> Tuple[int, Dict[str, Any]]:
@@ -4093,10 +5412,13 @@ class ComputerManager:
         sess = self.get_session()
         with self._lock:
             retention = self._retention
+        with self._task_lock:
+            active_task_id = self._active_task_id
         return {
             **sess,
             "retention": retention,
             "available": _computer_sdk_available(),
+            "active_task_id": active_task_id,
         }
 
     def _invalidate_cloud_tools_locked(self) -> None:
@@ -4317,6 +5639,13 @@ class ComputerManager:
             self._session = updated
             self._save_config()
 
+        # Cancel any open ConfirmPill and in-flight task when mode changes so an
+        # approved confirmation from a previous mode (e.g., review) can never execute
+        # after switching to guide or dry-run.
+        if mode_changed and self.get_pending_confirm() is not None:
+            self.cancel_pending_confirm(reason="mode_changed")
+            self.cancel_task()
+
         # Immediately terminate cloud-bound tasks and cloud voice sessions when
         # Local-Only Privacy Lock transitions from False -> True.
         if local_only_enabled:
@@ -4362,6 +5691,12 @@ class ComputerManager:
                 if extra_key in lifecycle_res:
                     resp[extra_key] = lifecycle_res[extra_key]
         return 200, resp
+
+    def set_mode(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        """Lightweight mode update (syncs idle preferred mode or active live session without starting one)."""
+        if not isinstance(payload, Mapping) or "mode" not in payload:
+            return 400, {"ok": False, "error": "mode is required."}
+        return self.update_session({"mode": payload.get("mode")})
 
     def test_provider(self, payload: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         """Test connectivity for Ollama (loopback) or cloud BYOK providers."""
@@ -5221,10 +6556,16 @@ class ComputerManager:
         model: Optional[str] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
+        task_id: Optional[str] = None,
+        display_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a bounded observe -> plan -> execute loop for *goal*."""
         emit = emit_fn or (lambda _ev, _data: None)
-        task_id = f"task-{uuid.uuid4().hex[:10]}"
+        raw_tid = str(task_id or "").strip()
+        if raw_tid and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_tid):
+            task_id = raw_tid
+        else:
+            task_id = f"task-{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
         with self._task_lock:
             if self._active_task_cancel is not None:
@@ -5245,6 +6586,11 @@ class ComputerManager:
                     msg = (
                         "Local-Only Privacy Lock is enabled on the active session and cannot be "
                         "disabled per task. Disable Local-Only in Privacy Shield settings first."
+                    )
+                    _record_journal_event(
+                        self._session_mgr.active_journal,
+                        "task_error",
+                        {"task_id": task_id, "step": 0, "code": "local_only_locked", "error": msg},
                     )
                     emit(
                         "error",
@@ -5277,6 +6623,11 @@ class ComputerManager:
                     "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
                     "model or disable Local-Only."
                 )
+                _record_journal_event(
+                    self._session_mgr.active_journal,
+                    "task_error",
+                    {"task_id": task_id, "step": 0, "code": "local_only_blocked", "error": msg},
+                )
                 emit(
                     "error",
                     {
@@ -5298,6 +6649,11 @@ class ComputerManager:
                     f"Execution target changed from '{live_target}' to '{effective_target}' — "
                     "stop and restart the session before running tasks on the new target."
                 )
+                _record_journal_event(
+                    self._session_mgr.active_journal,
+                    "task_error",
+                    {"task_id": task_id, "step": 0, "code": "execution_target_changed", "error": msg},
+                )
                 emit(
                     "error",
                     {
@@ -5316,8 +6672,15 @@ class ComputerManager:
                     "error": msg,
                 }
 
-            if not resolved_model:
+            tier0_launch_action = _try_instant_tier0_action(goal)
+
+            if not resolved_model and tier0_launch_action is None:
                 msg = "No vision model is configured. Select a model in Settings."
+                _record_journal_event(
+                    self._session_mgr.active_journal,
+                    "task_error",
+                    {"task_id": task_id, "step": 0, "code": "no_vision_model", "error": msg},
+                )
                 emit("error", {"task_id": task_id, "error": msg, "message": msg})
                 return {"ok": False, "task_id": task_id, "error": msg}
 
@@ -5386,6 +6749,7 @@ class ComputerManager:
                 )
 
             # Pre-flight OS permission checks on real non-mock host before calling VLM.
+            deferred_sr_denied_state: Optional[str] = None
             if effective_target == "host" and effective_mode != "dry-run":
                 pf_tools = self._session_mgr.active_tools
                 pf_driver = (
@@ -5402,6 +6766,11 @@ class ComputerManager:
                             "macOS Accessibility permission is required for Drive/Review mode. "
                             "Grant Accessibility in System Settings → Privacy & Security → Accessibility, then try again."
                         )
+                        _record_journal_event(
+                            self._session_mgr.active_journal,
+                            "task_error",
+                            {"task_id": task_id, "step": 0, "code": "accessibility_denied", "error": msg},
+                        )
                         emit(
                             "error",
                             {
@@ -5417,76 +6786,137 @@ class ComputerManager:
                             "code": "accessibility_denied",
                             "error": msg,
                         }
-                    if perms.get("screen_recording") == "denied":
-                        msg = (
-                            "Screen Recording permission is required. "
-                            "Grant Screen Recording in System Settings and relaunch PraisonAI."
-                        )
-                        emit(
-                            "error",
-                            {
+                    sr_state = perms.get("screen_recording")
+                    # Screen Recording is only needed before capturing a screenshot for the VLM
+                    # planner. Skip this denial upfront when a screen-independent Tier-0 app
+                    # launch executes on step 1 without capturing a frame; if that launch fails
+                    # and falls through to the VLM planner on step 2, deferred_sr_denied_state
+                    # triggers the exact same denial before capture_frame() is called.
+                    if sr_state in ("denied", "revoked_but_cached"):
+                        if tier0_launch_action is None:
+                            if sr_state == "revoked_but_cached":
+                                msg = (
+                                    "Screen Recording permission was revoked in System Settings. "
+                                    "Re-grant Screen Recording in System Settings and relaunch PraisonAI."
+                                )
+                            else:
+                                msg = (
+                                    "Screen Recording permission is required. "
+                                    "Grant Screen Recording in System Settings and relaunch PraisonAI."
+                                )
+                            _record_journal_event(
+                                self._session_mgr.active_journal,
+                                "task_error",
+                                {"task_id": task_id, "step": 0, "code": "screen_recording_denied", "error": msg},
+                            )
+                            emit(
+                                "error",
+                                {
+                                    "task_id": task_id,
+                                    "code": "screen_recording_denied",
+                                    "error": msg,
+                                    "message": msg,
+                                },
+                            )
+                            return {
+                                "ok": False,
                                 "task_id": task_id,
                                 "code": "screen_recording_denied",
                                 "error": msg,
-                                "message": msg,
-                            },
-                        )
-                        return {
-                            "ok": False,
-                            "task_id": task_id,
-                            "code": "screen_recording_denied",
-                            "error": msg,
-                        }
+                            }
+                        deferred_sr_denied_state = sr_state
 
-            try:
-                planner_fn = _build_vlm_planner(
-                    model=resolved_model,
-                    api_key=resolved_api_key or None,
-                    base_url=resolved_base_url or None,
-                    local_only=effective_local_only,
-                )
-            except PermissionError:
-                msg = (
-                    "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
-                    "model or disable Local-Only."
-                )
-                emit(
-                    "error",
-                    {
-                        "task_id": task_id,
-                        "code": "local_only_blocked",
-                        "error": msg,
-                        "message": msg,
-                    },
-                )
-                return {"ok": False, "task_id": task_id, "error": msg}
-            except ModuleNotFoundError:
-                msg = (
-                    "Computer Use planner requires praisonai>=4.9.4 — "
-                    "click Repair Engine or upgrade praisonai."
-                )
-                emit(
-                    "error",
-                    {
-                        "task_id": task_id,
-                        "code": "planner_upgrade_required",
-                        "error": msg,
-                        "message": msg,
-                    },
-                )
-                return {"ok": False, "task_id": task_id, "error": msg}
-            except Exception as exc:
-                msg = scrub_text(f"Could not initialize vision planner: {exc}")
-                emit("error", {"task_id": task_id, "error": msg, "message": msg})
-                return {"ok": False, "task_id": task_id, "error": msg}
+            planner_fn: Optional[Callable[..., Any]] = None
+
+            def _init_planner_or_error(step_num: int) -> Optional[Dict[str, Any]]:
+                nonlocal planner_fn
+                if planner_fn is not None:
+                    return None
+                if not resolved_model:
+                    msg = "No vision model is configured. Select a model in Settings."
+                    _record_journal_event(
+                        self._session_mgr.active_journal,
+                        "task_error",
+                        {"task_id": task_id, "step": step_num, "code": "no_vision_model", "error": msg},
+                    )
+                    emit("error", {"task_id": task_id, "error": msg, "message": msg})
+                    return {"ok": False, "task_id": task_id, "error": msg}
+                try:
+                    planner_fn = _build_vlm_planner(
+                        model=resolved_model,
+                        api_key=resolved_api_key or None,
+                        base_url=resolved_base_url or None,
+                        local_only=effective_local_only,
+                    )
+                    return None
+                except PermissionError:
+                    msg = (
+                        "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
+                        "model or disable Local-Only."
+                    )
+                    _record_journal_event(
+                        self._session_mgr.active_journal,
+                        "task_error",
+                        {"task_id": task_id, "step": step_num, "code": "local_only_blocked", "error": msg},
+                    )
+                    emit(
+                        "error",
+                        {
+                            "task_id": task_id,
+                            "code": "local_only_blocked",
+                            "error": msg,
+                            "message": msg,
+                        },
+                    )
+                    return {"ok": False, "task_id": task_id, "error": msg}
+                except ModuleNotFoundError:
+                    msg = (
+                        "Computer Use planner requires praisonai>=4.9.4 — "
+                        "click Repair Engine or upgrade praisonai."
+                    )
+                    _record_journal_event(
+                        self._session_mgr.active_journal,
+                        "task_error",
+                        {"task_id": task_id, "step": step_num, "code": "planner_upgrade_required", "error": msg},
+                    )
+                    emit(
+                        "error",
+                        {
+                            "task_id": task_id,
+                            "code": "planner_upgrade_required",
+                            "error": msg,
+                            "message": msg,
+                        },
+                    )
+                    return {"ok": False, "task_id": task_id, "error": msg}
+                except Exception as exc:
+                    msg = scrub_text(f"Could not initialize vision planner: {exc}")
+                    _record_journal_event(
+                        self._session_mgr.active_journal,
+                        "task_error",
+                        {"task_id": task_id, "step": step_num, "code": "planner_init_failed", "error": msg},
+                    )
+                    emit("error", {"task_id": task_id, "error": msg, "message": msg})
+                    return {"ok": False, "task_id": task_id, "error": msg}
+
+            if tier0_launch_action is None:
+                init_err = _init_planner_or_error(0)
+                if init_err is not None:
+                    return init_err
 
             steps_cap = max(1, min(int(max_steps or DEFAULT_TASK_MAX_STEPS), MAX_TASK_STEPS))
             history: List[str] = []
             final_summary = ""
 
             for step in range(1, steps_cap + 1):
+                journal = self._session_mgr.active_journal
                 if cancel_ev.is_set():
                     final_summary = "Task cancelled."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step - 1, "status": "cancelled", "summary": final_summary},
+                    )
                     emit(
                         "done",
                         {"task_id": task_id, "cancelled": True, "summary": final_summary},
@@ -5502,6 +6932,11 @@ class ComputerManager:
                 cur_state = self._session_mgr.state
                 if cur_state != "running":
                     final_summary = f"Session {cur_state}; task stopped."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step - 1, "status": cur_state, "summary": final_summary},
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,
@@ -5514,15 +6949,24 @@ class ComputerManager:
                 if tools is not None:
                     if getattr(tools, "stopped", False):
                         final_summary = "Session stopped."
+                        _record_journal_event(
+                            journal,
+                            "task_end",
+                            {"task_id": task_id, "step": step - 1, "status": "stopped", "summary": final_summary},
+                        )
                         emit("done", {"task_id": task_id, "summary": final_summary})
                         return {"ok": True, "task_id": task_id, "summary": final_summary}
                     preempt = getattr(tools, "preemption", None)
                     if preempt is not None and getattr(preempt, "is_preempted", False):
                         final_summary = "Session preempted by user."
+                        _record_journal_event(
+                            journal,
+                            "task_end",
+                            {"task_id": task_id, "step": step - 1, "status": "preempted", "summary": final_summary},
+                        )
                         emit("done", {"task_id": task_id, "summary": final_summary})
                         return {"ok": True, "task_id": task_id, "summary": final_summary}
 
-                # 1. Observe screen + A11y tree.
                 driver = getattr(tools, "driver", None) if tools is not None else None
                 if driver is None:
                     driver = self._session_mgr.active_driver
@@ -5532,270 +6976,439 @@ class ComputerManager:
 
                 frame: Optional[Any] = None
                 a11y_tree: Optional[Any] = None
-                if driver is not None:
-                    cap_fn = getattr(driver, "capture_frame", None)
-                    if callable(cap_fn):
-                        try:
-                            try:
-                                frame = cap_fn(app_scope=effective_scope or None)
-                            except TypeError:
-                                frame = cap_fn()
-                        except Exception as exc:
-                            scrubbed_err = scrub_text(str(exc))
-                            self._log(f"capture_frame failed: {scrubbed_err}")
-                            msg = (
-                                f"Screen capture failed: {scrubbed_err}. "
-                                "Check Screen Recording permission in System Settings and relaunch PraisonAI."
-                            )
-                            emit(
-                                "error",
-                                {
-                                    "task_id": task_id,
-                                    "step": step,
-                                    "code": "capture_frame_failed",
-                                    "error": msg,
-                                    "message": msg,
-                                },
-                            )
-                            return {
-                                "ok": False,
-                                "task_id": task_id,
-                                "code": "capture_frame_failed",
-                                "error": msg,
-                            }
-                    a11y_fn = getattr(driver, "snapshot_a11y", None)
-                    if callable(a11y_fn):
-                        cap_display_id = getattr(frame, "display_id", None) if frame is not None else None
-                        try:
-                            if cap_display_id:
-                                try:
-                                    a11y_tree = a11y_fn(redact_secrets=True, display_id=cap_display_id)
-                                except TypeError:
-                                    a11y_tree = a11y_fn(redact_secrets=True)
-                            else:
-                                a11y_tree = a11y_fn(redact_secrets=True)
-                        except TypeError:
-                            a11y_tree = a11y_fn()
-                        except Exception as exc:
-                            self._log(f"snapshot_a11y failed: {scrub_text(str(exc))}")
+                used_tier0 = step == 1 and tier0_launch_action is not None
 
-                # Enforce PrivacyGuard before persisting frame or sending to VLM.
-                privacy_guard = getattr(tools, "privacy", None) if tools is not None else None
-                should_pause_fn = (
-                    getattr(privacy_guard, "should_pause_capture", None)
-                    if privacy_guard is not None
-                    else None
-                )
-                app_name = ""
-                bundle_id = ""
-                window_title = ""
-                secure_input = False
-                if driver is not None:
-                    fm_fn = getattr(driver, "frontmost_app", None)
-                    if callable(fm_fn):
-                        try:
-                            fm = fm_fn()
-                            if isinstance(fm, tuple) and len(fm) >= 2:
-                                app_name = str(fm[1] or "")
-                                if len(fm) >= 3 and fm[2]:
-                                    bundle_id = str(fm[2])
-                            elif isinstance(fm, Mapping):
-                                app_name = str(fm.get("app_name") or fm.get("name") or "")
-                                bundle_id = str(fm.get("bundle_id") or "")
-                                window_title = str(fm.get("window_title") or fm.get("title") or "")
-                            elif isinstance(fm, str):
-                                app_name = fm
-                        except Exception:
-                            pass
-                    sec_fn = getattr(driver, "is_secure_input_active", None)
-                    if callable(sec_fn):
-                        try:
-                            secure_input = bool(sec_fn())
-                        except Exception:
-                            pass
-                if a11y_tree is not None:
-                    if not app_name:
-                        app_name = str(_node_field(a11y_tree, "app_name", "") or "")
-                    if not bundle_id:
-                        bundle_id = str(_node_field(a11y_tree, "bundle_id", "") or "")
-                    if not window_title:
-                        window_title = str(_node_field(a11y_tree, "window_title", "") or "")
-                if frame is not None:
-                    fmeta = getattr(frame, "metadata", None)
-                    if isinstance(fmeta, Mapping):
-                        if not app_name:
-                            app_name = str(fmeta.get("app_name") or "")
-                        if not bundle_id:
-                            bundle_id = str(fmeta.get("bundle_id") or "")
-                        if not window_title:
-                            window_title = str(fmeta.get("window_title") or fmeta.get("title") or "")
-                        if not secure_input and fmeta.get("secure_input_active"):
-                            secure_input = True
-
-                privacy_paused = False
-                privacy_reason = ""
-                if callable(should_pause_fn):
-                    try:
-                        privacy_paused, privacy_reason = should_pause_fn(
-                            app_name=app_name,
-                            bundle_id=bundle_id,
-                            window_title=window_title,
-                            secure_input_active=secure_input,
-                        )
-                    except TypeError:
-                        privacy_paused, privacy_reason = should_pause_fn(app_name)
-                    except Exception:
-                        privacy_paused, privacy_reason = False, ""
+                if used_tier0:
+                    action = tier0_launch_action
                 else:
-                    if secure_input:
-                        privacy_paused, privacy_reason = True, "secure_input_active"
-                    elif app_name and any(s in app_name.lower() for s in _SENSITIVE_APPS_FALLBACK):
-                        privacy_paused, privacy_reason = True, f"sensitive_app:{app_name}"
-
-                if privacy_paused:
-                    msg = "Capture paused: sensitive app or secure password input is active."
-                    emit(
-                        "error",
-                        {
-                            "task_id": task_id,
-                            "step": step,
-                            "code": "privacy_paused",
-                            "reason": scrub_text(str(privacy_reason or "")),
-                            "error": msg,
-                            "message": msg,
-                        },
-                    )
-                    return {
-                        "ok": False,
-                        "task_id": task_id,
-                        "code": "privacy_paused",
-                        "reason": scrub_text(str(privacy_reason or "")),
-                        "error": msg,
-                    }
-
-                # Mask secure/password field pixels before recording or sending to model.
-                safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
-                if not safe_to_emit:
-                    msg = (
-                        "Screenshot contains unmasked password/secure fields — "
-                        "refusing to record or send to model."
-                    )
-                    emit(
-                        "error",
-                        {
-                            "task_id": task_id,
-                            "step": step,
-                            "code": "unmaskable_secure_frame",
-                            "error": msg,
-                            "message": msg,
-                        },
-                    )
-                    return {
-                        "ok": False,
-                        "task_id": task_id,
-                        "code": "unmaskable_secure_frame",
-                        "error": msg,
-                    }
-
-                if tools is not None:
-                    if frame is not None:
-                        tools._last_frame = frame
-                    if a11y_tree is not None:
-                        tools._last_a11y = a11y_tree
-
-                # Count masked/redacted elements in observed A11y tree + masked screenshot rects.
-                redactions = self._count_a11y_redactions(a11y_tree) + masked_rects
-                if redactions > 0:
-                    with self._lock:
-                        self._session["redaction_count"] = (
-                            int(self._session.get("redaction_count", 0)) + redactions
-                        )
-
-                # Record captured frame in active journal when recording is enabled.
-                journal = self._session_mgr.active_journal
-                if journal is not None and frame is not None:
-                    try:
-                        record_frame_fn = getattr(journal, "record_frame", None)
-                        if callable(record_frame_fn):
-                            try:
-                                record_frame_fn(
-                                    frame,
-                                    extra={"task_id": task_id, "step": step},
-                                )
-                            except TypeError:
-                                record_frame_fn(frame)
+                    if deferred_sr_denied_state in ("denied", "revoked_but_cached"):
+                        if deferred_sr_denied_state == "revoked_but_cached":
+                            msg = (
+                                "Screen Recording permission was revoked in System Settings. "
+                                "Re-grant Screen Recording in System Settings and relaunch PraisonAI."
+                            )
                         else:
-                            rec_fn = getattr(journal, "record_event", None)
-                            if callable(rec_fn):
-                                rec_fn(
-                                    "frame",
+                            msg = (
+                                "Screen Recording permission is required. "
+                                "Grant Screen Recording in System Settings and relaunch PraisonAI."
+                            )
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {"task_id": task_id, "step": step, "code": "screen_recording_denied", "error": msg},
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "screen_recording_denied",
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {
+                            "ok": False,
+                            "task_id": task_id,
+                            "code": "screen_recording_denied",
+                            "error": msg,
+                        }
+                    if planner_fn is None:
+                        init_err = _init_planner_or_error(step)
+                        if init_err is not None:
+                            return init_err
+                    # 1. Observe screen + A11y tree.
+                    if driver is not None:
+                        cap_fn = getattr(driver, "capture_frame", None)
+                        if callable(cap_fn):
+                            try:
+                                if display_id:
+                                    try:
+                                        frame = cap_fn(
+                                            app_scope=effective_scope or None,
+                                            display_id=display_id,
+                                        )
+                                    except TypeError:
+                                        try:
+                                            frame = cap_fn(display_id=display_id)
+                                        except TypeError:
+                                            try:
+                                                frame = cap_fn(app_scope=effective_scope or None)
+                                            except TypeError:
+                                                frame = cap_fn()
+                                else:
+                                    try:
+                                        frame = cap_fn(app_scope=effective_scope or None)
+                                    except TypeError:
+                                        frame = cap_fn()
+                            except Exception as exc:
+                                scrubbed_err = scrub_text(str(exc))
+                                self._log(f"capture_frame failed: {scrubbed_err}")
+                                msg = (
+                                    f"Screen capture failed: {scrubbed_err}. "
+                                    "Check Screen Recording permission in System Settings and relaunch PraisonAI."
+                                )
+                                _record_journal_event(
+                                    journal,
+                                    "task_error",
                                     {
                                         "task_id": task_id,
                                         "step": step,
-                                        "width": getattr(frame, "width", 0),
-                                        "height": getattr(frame, "height", 0),
+                                        "code": "capture_frame_failed",
+                                        "error": msg,
                                     },
                                 )
-                    except Exception:
-                        pass
+                                emit(
+                                    "error",
+                                    {
+                                        "task_id": task_id,
+                                        "step": step,
+                                        "code": "capture_frame_failed",
+                                        "error": msg,
+                                        "message": msg,
+                                    },
+                                )
+                                return {
+                                    "ok": False,
+                                    "task_id": task_id,
+                                    "code": "capture_frame_failed",
+                                    "error": msg,
+                                }
+                        a11y_fn = getattr(driver, "snapshot_a11y", None)
+                        if callable(a11y_fn):
+                            cap_display_id = (
+                                getattr(frame, "display_id", None) if frame is not None else None
+                            ) or display_id
+                            try:
+                                if cap_display_id:
+                                    try:
+                                        a11y_tree = a11y_fn(redact_secrets=True, display_id=cap_display_id)
+                                    except TypeError:
+                                        a11y_tree = a11y_fn(redact_secrets=True)
+                                else:
+                                    a11y_tree = a11y_fn(redact_secrets=True)
+                            except TypeError:
+                                a11y_tree = a11y_fn()
+                            except Exception as exc:
+                                self._log(f"snapshot_a11y failed: {scrub_text(str(exc))}")
 
-                # 2. Plan next action via VLM planner.
-                if self.is_local_only() and not is_local_model_and_endpoint(
-                    resolved_model, resolved_base_url
-                ):
-                    msg = (
-                        "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
-                        "model or disable Local-Only."
+                    # Enforce PrivacyGuard before persisting frame or sending to VLM.
+                    privacy_guard = getattr(tools, "privacy", None) if tools is not None else None
+                    should_pause_fn = (
+                        getattr(privacy_guard, "should_pause_capture", None)
+                        if privacy_guard is not None
+                        else None
                     )
-                    emit(
-                        "error",
-                        {
+                    app_name = ""
+                    bundle_id = ""
+                    window_title = ""
+                    secure_input = False
+                    if driver is not None:
+                        fm_fn = getattr(driver, "frontmost_app", None)
+                        if callable(fm_fn):
+                            try:
+                                fm = fm_fn()
+                                if isinstance(fm, tuple) and len(fm) >= 2:
+                                    app_name = str(fm[1] or "")
+                                    if len(fm) >= 3 and fm[2]:
+                                        bundle_id = str(fm[2])
+                                elif isinstance(fm, Mapping):
+                                    app_name = str(fm.get("app_name") or fm.get("name") or "")
+                                    bundle_id = str(fm.get("bundle_id") or "")
+                                    window_title = str(fm.get("window_title") or fm.get("title") or "")
+                                elif isinstance(fm, str):
+                                    app_name = fm
+                            except Exception:
+                                pass
+                        sec_fn = getattr(driver, "is_secure_input_active", None)
+                        if callable(sec_fn):
+                            try:
+                                secure_input = bool(sec_fn())
+                            except Exception:
+                                pass
+                    if a11y_tree is not None:
+                        if not app_name:
+                            app_name = str(_node_field(a11y_tree, "app_name", "") or "")
+                        if not bundle_id:
+                            bundle_id = str(_node_field(a11y_tree, "bundle_id", "") or "")
+                        if not window_title:
+                            window_title = str(_node_field(a11y_tree, "window_title", "") or "")
+                    if frame is not None:
+                        fmeta = getattr(frame, "metadata", None)
+                        if isinstance(fmeta, Mapping):
+                            if not app_name:
+                                app_name = str(fmeta.get("app_name") or "")
+                            if not bundle_id:
+                                bundle_id = str(fmeta.get("bundle_id") or "")
+                            if not window_title:
+                                window_title = str(fmeta.get("window_title") or fmeta.get("title") or "")
+                            if not secure_input and fmeta.get("secure_input_active"):
+                                secure_input = True
+
+                    privacy_paused = False
+                    privacy_reason = ""
+                    if callable(should_pause_fn):
+                        try:
+                            privacy_paused, privacy_reason = should_pause_fn(
+                                app_name=app_name,
+                                bundle_id=bundle_id,
+                                window_title=window_title,
+                                secure_input_active=secure_input,
+                            )
+                        except TypeError:
+                            privacy_paused, privacy_reason = should_pause_fn(app_name)
+                        except Exception:
+                            privacy_paused, privacy_reason = False, ""
+                    else:
+                        if secure_input:
+                            privacy_paused, privacy_reason = True, "secure_input_active"
+                        elif app_name and any(s in app_name.lower() for s in _SENSITIVE_APPS_FALLBACK):
+                            privacy_paused, privacy_reason = True, f"sensitive_app:{app_name}"
+
+                    if privacy_paused:
+                        msg = "Capture paused: sensitive app or secure password input is active."
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "privacy_paused",
+                                "reason": scrub_text(str(privacy_reason or "")),
+                                "error": msg,
+                            },
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "privacy_paused",
+                                "reason": scrub_text(str(privacy_reason or "")),
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {
+                            "ok": False,
                             "task_id": task_id,
-                            "step": step,
-                            "code": "local_only_blocked",
+                            "code": "privacy_paused",
+                            "reason": scrub_text(str(privacy_reason or "")),
                             "error": msg,
-                            "message": msg,
-                        },
-                    )
-                    return {
-                        "ok": False,
-                        "task_id": task_id,
-                        "code": "local_only_blocked",
-                        "error": msg,
-                    }
-                try:
-                    try:
-                        action = planner_fn(
-                            goal,
+                        }
+
+                    # Mask secure/password field pixels before recording or sending to model.
+                    safe_to_emit, masked_rects = self._mask_secure_frame(tools, frame, a11y_tree)
+                    if not safe_to_emit:
+                        diag = _secure_frame_diagnostics(
                             frame,
                             a11y_tree,
-                            mode=effective_mode,
-                            previous_steps=history,
+                            app_name=app_name,
+                            display_id=display_id,
                         )
-                    except TypeError:
-                        action = planner_fn(goal, frame, a11y_tree)
-                except PermissionError:
-                    msg = (
-                        "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
-                        "model or disable Local-Only."
-                    )
-                    emit(
-                        "error",
-                        {
+                        self._log(
+                            "unmaskable_secure_frame held: "
+                            f"app={diag['app_name']!r} display={diag['display_id']!r} "
+                            f"scan_truncated={diag['secure_rects_truncated']} "
+                            f"scan_masked={diag['secure_rects_masked']} "
+                            f"scan_count={diag['secure_rects_count']} "
+                            f"tree_truncated={diag['tree_truncated']}"
+                        )
+                        msg = (
+                            "Screenshot contains unmasked password/secure fields — "
+                            "refusing to record or send to model."
+                        )
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "unmaskable_secure_frame",
+                                "error": msg,
+                                "diagnostics": diag,
+                            },
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "unmaskable_secure_frame",
+                                "error": msg,
+                                "message": msg,
+                                "diagnostics": diag,
+                            },
+                        )
+                        return {
+                            "ok": False,
+                            "task_id": task_id,
+                            "code": "unmaskable_secure_frame",
+                            "error": msg,
+                            "diagnostics": diag,
+                        }
+
+                    if tools is not None:
+                        if frame is not None:
+                            tools._last_frame = frame
+                        if a11y_tree is not None:
+                            tools._last_a11y = a11y_tree
+
+                    # Count masked/redacted elements in observed A11y tree + masked screenshot rects.
+                    redactions = self._count_a11y_redactions(a11y_tree) + masked_rects
+                    if redactions > 0:
+                        with self._lock:
+                            self._session["redaction_count"] = (
+                                int(self._session.get("redaction_count", 0)) + redactions
+                            )
+
+                    # Record captured frame in active journal when recording is enabled.
+                    if journal is not None and frame is not None:
+                        try:
+                            record_frame_fn = getattr(journal, "record_frame", None)
+                            if callable(record_frame_fn):
+                                try:
+                                    record_frame_fn(
+                                        frame,
+                                        extra={"task_id": task_id, "step": step},
+                                    )
+                                except TypeError:
+                                    record_frame_fn(frame)
+                            else:
+                                rec_fn = getattr(journal, "record_event", None)
+                                if callable(rec_fn):
+                                    rec_fn(
+                                        "frame",
+                                        {
+                                            "task_id": task_id,
+                                            "step": step,
+                                            "width": getattr(frame, "width", 0),
+                                            "height": getattr(frame, "height", 0),
+                                        },
+                                    )
+                        except Exception:
+                            pass
+
+                    # 2. Plan next action via VLM planner.
+                    if self.is_local_only() and not is_local_model_and_endpoint(
+                        resolved_model, resolved_base_url
+                    ):
+                        msg = (
+                            "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
+                            "model or disable Local-Only."
+                        )
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "local_only_blocked",
+                                "error": msg,
+                            },
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "local_only_blocked",
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {
+                            "ok": False,
                             "task_id": task_id,
                             "code": "local_only_blocked",
                             "error": msg,
-                            "message": msg,
-                        },
-                    )
-                    return {"ok": False, "task_id": task_id, "error": msg}
-                except Exception as exc:
-                    msg = scrub_text(f"Planner error on step {step}: {exc}")
-                    emit("error", {"task_id": task_id, "step": step, "error": msg, "message": msg})
-                    return {"ok": False, "task_id": task_id, "error": msg}
+                        }
+                    if planner_fn is None:
+                        msg = "Vision planner is unavailable."
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "planner_unavailable",
+                                "error": msg,
+                            },
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "planner_unavailable",
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {
+                            "ok": False,
+                            "task_id": task_id,
+                            "code": "planner_unavailable",
+                            "error": msg,
+                        }
+                    try:
+                        try:
+                            action = planner_fn(
+                                goal,
+                                frame,
+                                a11y_tree,
+                                mode=effective_mode,
+                                previous_steps=history,
+                            )
+                        except TypeError:
+                            action = planner_fn(goal, frame, a11y_tree)
+                    except PermissionError:
+                        msg = (
+                            "Local-Only Privacy Lock is enabled. Select a local Ollama vision "
+                            "model or disable Local-Only."
+                        )
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "local_only_blocked",
+                                "error": msg,
+                            },
+                        )
+                        emit(
+                            "error",
+                            {
+                                "task_id": task_id,
+                                "code": "local_only_blocked",
+                                "error": msg,
+                                "message": msg,
+                            },
+                        )
+                        return {"ok": False, "task_id": task_id, "error": msg}
+                    except Exception as exc:
+                        msg = scrub_text(f"Planner error on step {step}: {exc}")
+                        _record_journal_event(
+                            journal,
+                            "task_error",
+                            {
+                                "task_id": task_id,
+                                "step": step,
+                                "code": "planner_error",
+                                "error": msg,
+                            },
+                        )
+                        emit("error", {"task_id": task_id, "step": step, "error": msg, "message": msg})
+                        return {"ok": False, "task_id": task_id, "error": msg}
 
                 if cancel_ev.is_set():
                     final_summary = "Task cancelled."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step, "status": "cancelled", "summary": final_summary},
+                    )
                     emit(
                         "done",
                         {"task_id": task_id, "cancelled": True, "summary": final_summary},
@@ -5811,6 +7424,11 @@ class ComputerManager:
                 cur_state_post_plan = self._session_mgr.state
                 if cur_state_post_plan != "running":
                     final_summary = f"Session {cur_state_post_plan}; task stopped."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step, "status": cur_state_post_plan, "summary": final_summary},
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,
@@ -5821,6 +7439,11 @@ class ComputerManager:
 
                 if action is None:
                     final_summary = "No further actions needed."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step, "status": "no_action", "summary": final_summary},
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {"ok": True, "task_id": task_id, "summary": final_summary, "steps": step}
 
@@ -5880,6 +7503,11 @@ class ComputerManager:
                 # 3. Execute action respecting mode — re-check cancel/pause right before dispatch.
                 if cancel_ev.is_set():
                     final_summary = "Task cancelled."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step, "status": "cancelled", "summary": final_summary},
+                    )
                     emit(
                         "done",
                         {"task_id": task_id, "cancelled": True, "summary": final_summary},
@@ -5895,6 +7523,11 @@ class ComputerManager:
                 cur_state_pre_exec = self._session_mgr.state
                 if cur_state_pre_exec != "running":
                     final_summary = f"Session {cur_state_pre_exec}; task stopped."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step, "status": cur_state_pre_exec, "summary": final_summary},
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,
@@ -5906,6 +7539,9 @@ class ComputerManager:
                 if effective_mode == "guide":
                     pt = getattr(action, "point", None)
                     end_pt = getattr(action, "end_point", None)
+                    ann_display_id = (
+                        getattr(frame, "display_id", None) if frame is not None else None
+                    ) or display_id
                     rendered = False
                     if overlay is not None:
                         try:
@@ -5921,10 +7557,22 @@ class ComputerManager:
                             )
                             show_anns = getattr(overlay, "show_annotations", None)
                             if callable(show_anns):
-                                show_anns([ann])
+                                if ann_display_id:
+                                    try:
+                                        show_anns([ann], display_id=ann_display_id)
+                                    except TypeError:
+                                        show_anns([ann])
+                                else:
+                                    show_anns([ann])
                                 rendered = True
                             elif callable(getattr(overlay, "show_annotation", None)):
-                                overlay.show_annotation(ann)
+                                if ann_display_id:
+                                    try:
+                                        overlay.show_annotation(ann, display_id=ann_display_id)
+                                    except TypeError:
+                                        overlay.show_annotation(ann)
+                                else:
+                                    overlay.show_annotation(ann)
                                 rendered = True
                         except Exception as exc:
                             self._log(f"guide overlay failed: {scrub_text(str(exc))}")
@@ -5932,10 +7580,22 @@ class ComputerManager:
                         hl_fn = getattr(tools, "guide_highlight", None)
                         if callable(hl_fn):
                             try:
-                                hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
+                                if ann_display_id:
+                                    try:
+                                        hl_fn(
+                                            x=pt.x,
+                                            y=pt.y,
+                                            label=label,
+                                            kind="pulse",
+                                            display_id=ann_display_id,
+                                        )
+                                    except TypeError:
+                                        hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
+                                else:
+                                    hl_fn(x=pt.x, y=pt.y, label=label, kind="pulse")
                                 rendered = True
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.debug("guide_highlight failed: %s", scrub_text(str(exc)))
                     point_dict = (
                         {"x": float(pt.x), "y": float(pt.y)} if pt is not None else None
                     )
@@ -5949,6 +7609,7 @@ class ComputerManager:
                                     "label": label,
                                     "thought": thought,
                                     "point": point_dict,
+                                    "display_id": ann_display_id,
                                     "rendered": rendered,
                                 },
                             )
@@ -5963,12 +7624,18 @@ class ComputerManager:
                             "detail": thought or label,
                             "thought": thought,
                             "point": point_dict,
+                            "display_id": ann_display_id,
                             "rendered": rendered,
                             "status": "ok",
                         },
                     )
                     history.append(f"Step {step}: highlighted {label}")
-                    final_summary = label or thought or "Guidance displayed on screen."
+                    raw_guide_summary = (label or thought or "Guidance displayed on screen.").strip()
+                    clean_guide_summary = raw_guide_summary.rstrip(".")
+                    final_summary = (
+                        f"Guide mode (highlight only): {clean_guide_summary}. "
+                        "Switch to Drive mode for hands-free control."
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,
@@ -6007,28 +7674,68 @@ class ComputerManager:
                         },
                     )
                     history.append(f"Step {step}: dry-run {verb} ({label})")
+                    if used_tier0:
+                        final_summary = f"Dry-run: {label}"
+                        _record_journal_event(
+                            journal,
+                            "task_done",
+                            {"task_id": task_id, "step": step, "summary": final_summary, "tier": "T0"},
+                        )
+                        emit("done", {"task_id": task_id, "summary": final_summary})
+                        return {
+                            "ok": True,
+                            "task_id": task_id,
+                            "summary": final_summary,
+                            "steps": step,
+                        }
                     continue
 
                 # review / drive: execute through active_tools LatencyEngine.
+                exec_success = False
                 exec_status = "ok"
                 exec_summary = label
                 route_tier = "desktop_gui"
                 blocked_reason = ""
+                requires_confirmation = False
                 engine_recorded_action = False
                 if tools is not None and getattr(tools, "engine", None) is not None:
                     engine_obj = tools.engine
                     engine_journal = getattr(engine_obj, "journal", None)
                     seq_before = getattr(journal, "_seq", None) if journal is not None else None
+                    engine_overlay = getattr(engine_obj, "overlay", None)
+                    step_engine = engine_obj
+                    if engine_overlay is not None and callable(
+                        getattr(engine_overlay, "request_confirmation", None)
+                    ):
+                        tracking_overlay = _ConfirmTrackingOverlay(
+                            engine_overlay,
+                            mgr=self,
+                            task_id=task_id,
+                            step=step,
+                            label=label,
+                            verb=verb,
+                            cancel_ev=cancel_ev,
+                            journal=journal,
+                            emit=emit,
+                            mode_source=engine_obj,
+                        )
+                        step_engine = _build_step_engine_with_overlay(engine_obj, tracking_overlay)
                     try:
-                        res = engine_obj.execute_action(
+                        res = step_engine.execute_action(
                             action,
                             frame=frame,
                             a11y_tree=a11y_tree,
-                            tier="T3",
+                            tier="T0" if used_tier0 else "T3",
                             label=label,
                         )
+                        if step_engine is not engine_obj:
+                            engine_obj._last_screen_changed = step_engine._last_screen_changed
+                        exec_success = bool(getattr(res, "success", False))
                         exec_summary = scrub_text(str(getattr(res, "message", "") or label))
                         blocked_reason = str(getattr(res, "blocked_reason", "") or "")
+                        requires_confirmation = bool(
+                            (getattr(res, "metadata", None) or {}).get("requires_confirmation")
+                        )
                         delivered = str(getattr(res, "delivered_via", "") or "")
                         route_tier = (
                             delivered
@@ -6037,7 +7744,7 @@ class ComputerManager:
                         )
                         exec_status = (
                             "ok"
-                            if getattr(res, "success", False)
+                            if exec_success
                             else (blocked_reason or "blocked")
                         )
                         if journal is not None and engine_journal is journal:
@@ -6068,6 +7775,7 @@ class ComputerManager:
                                 "thought": thought,
                                 "status": exec_status,
                                 "blocked_reason": blocked_reason,
+                                "requires_confirmation": requires_confirmation,
                                 "route_target": route_tier,
                             },
                         )
@@ -6083,13 +7791,41 @@ class ComputerManager:
                         "thought": thought,
                         "status": exec_status,
                         "blocked_reason": blocked_reason,
+                        "requires_confirmation": requires_confirmation,
                         "route_tier": route_tier,
                     },
                 )
-                history.append(f"Step {step}: {verb} -> {exec_status} ({exec_summary})")
+                act_pt = getattr(action, "point", None)
+                coord_part = (
+                    f" @({int(round(float(act_pt.x)))},{int(round(float(act_pt.y)))})"
+                    if (
+                        act_pt is not None
+                        and getattr(act_pt, "x", None) is not None
+                        and getattr(act_pt, "y", None) is not None
+                    )
+                    else ""
+                )
+                history.append(f"Step {step}: {verb}{coord_part} -> {exec_status} ({exec_summary})")
                 low_blocked = blocked_reason.lower()
-                if any(tok in low_blocked for tok in ("preempt", "denied", "stopped", "timeout")):
-                    final_summary = f"Stopped after step {step} ({blocked_reason})."
+                no_overlay = getattr(tools, "overlay", None) is None and self._session_mgr.active_overlay is None
+                if any(
+                    tok in low_blocked
+                    for tok in ("preempt", "denied", "stopped", "timeout", "timed_out", "tools_unavailable")
+                ) or (
+                    no_overlay
+                    and (
+                        requires_confirmation
+                        or "confirmation" in low_blocked
+                        or "review_mode_mutation" in low_blocked
+                    )
+                ):
+                    stop_reason = blocked_reason or ("confirmation_required" if requires_confirmation else exec_status)
+                    final_summary = f"Stopped after step {step} ({stop_reason})."
+                    _record_journal_event(
+                        journal,
+                        "task_end",
+                        {"task_id": task_id, "step": step, "status": stop_reason, "summary": final_summary},
+                    )
                     emit("done", {"task_id": task_id, "summary": final_summary})
                     return {
                         "ok": True,
@@ -6098,12 +7834,42 @@ class ComputerManager:
                         "steps": step,
                     }
 
+                if used_tier0 and exec_success:
+                    final_summary = exec_summary or label or "Task completed."
+                    _record_journal_event(
+                        journal,
+                        "task_done",
+                        {"task_id": task_id, "step": step, "summary": final_summary, "tier": "T0"},
+                    )
+                    emit("done", {"task_id": task_id, "summary": final_summary})
+                    return {
+                        "ok": True,
+                        "task_id": task_id,
+                        "summary": final_summary,
+                        "steps": step,
+                    }
+                # If used_tier0 ran on step 1 and failed (e.g. app not installed or OS
+                # launch failed), do NOT exit done — fall through cleanly to the VLM
+                # planner on step 2 with the failed launch recorded in history.
+
+                # Interruptible post-action settle delay so OS UI/app transitions finish
+                # before the next step captures a fresh screenshot.
+                if step < steps_cap and exec_success and _should_apply_settle_delay(driver):
+                    settle_s = _settle_delay_for_verb(verb)
+                    if settle_s > 0.0:
+                        cancel_ev.wait(timeout=settle_s)
+
             final_summary = f"Completed {steps_cap} step(s)."
+            _record_journal_event(
+                self._session_mgr.active_journal,
+                "task_end",
+                {"task_id": task_id, "step": steps_cap, "status": "completed", "summary": final_summary},
+            )
             emit("done", {"task_id": task_id, "summary": final_summary})
             return {"ok": True, "task_id": task_id, "summary": final_summary, "steps": steps_cap}
         finally:
             with self._task_lock:
-                if self._active_task_id == task_id:
+                if self._active_task_cancel is cancel_ev:
                     self._active_task_id = None
                     self._active_task_cancel = None
 
@@ -6182,6 +7948,10 @@ class ComputerManager:
         max_steps = max(1, min(max_steps, MAX_TASK_STEPS))
 
         req_model = str(payload.get("model") or "").strip() or None
+        raw_did = payload.get("display_id")
+        req_display_id = str(raw_did).strip() if isinstance(raw_did, str) and raw_did.strip() else None
+        raw_req_tid = str(payload.get("task_id") or "").strip()
+        req_task_id = raw_req_tid if raw_req_tid and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_req_tid) else f"task-{uuid.uuid4().hex[:10]}"
 
         handler.send_response(200)
         handler._cors()
@@ -6206,9 +7976,11 @@ class ComputerManager:
                 max_steps=max_steps,
                 emit_fn=_emit_sse,
                 model=req_model,
+                task_id=req_task_id,
+                display_id=req_display_id,
             )
         except (BrokenPipeError, ConnectionResetError, OSError):
-            self.cancel_task()
+            self.cancel_task(task_id=req_task_id)
         except Exception as exc:
             try:
                 _emit_sse("error", {"error": scrub_text(str(exc)), "message": scrub_text(str(exc))})
@@ -6393,6 +8165,14 @@ def dispatch(
             status, body = mgr.request_microphone_permission()
             handler._json(body, status)
             return True
+        if clean_route == "/computer/permissions/request":
+            status, body = mgr.request_permission(payload)
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/permissions/reset":
+            status, body = mgr.reset_permission(payload)
+            handler._json(body, status)
+            return True
         if clean_route == "/computer/retention":
             status, body = mgr.set_retention(payload.get("retention"))
             handler._json(body, status)
@@ -6402,6 +8182,10 @@ def dispatch(
             return True
         if clean_route == "/computer/session":
             status, body = mgr.update_session(payload)
+            handler._json(body, status)
+            return True
+        if clean_route == "/computer/mode":
+            status, body = mgr.set_mode(payload)
             handler._json(body, status)
             return True
         if clean_route == "/computer/provider/test":

@@ -353,6 +353,9 @@ class ComputerTools:
                 local_only=self.local_only,
             )
 
+        self._on_bridge_stop: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._on_bridge_preempt: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._bridge_notif_handlers: List[Tuple[str, Callable[[Dict[str, Any]], None]]] = []
         register_notif = getattr(self.driver, "register_notification_handler", None)
         if callable(register_notif):
             def _on_bridge_stop(params: Dict[str, Any]) -> None:
@@ -372,12 +375,22 @@ class ComputerTools:
                 except Exception as exc:
                     logger.warning("bridge preempt handler failed: %s", exc)
 
-            try:
-                register_notif("stop", _on_bridge_stop)
-                register_notif("preempt", _on_bridge_preempt)
-                register_notif("computer.emergency_stop", _on_bridge_stop)
-            except Exception as exc:
-                logger.debug("bridge notification registration skipped: %s", exc)
+            self._on_bridge_stop = _on_bridge_stop
+            self._on_bridge_preempt = _on_bridge_preempt
+            for method, handler in (
+                ("stop", _on_bridge_stop),
+                ("preempt", _on_bridge_preempt),
+                ("computer.emergency_stop", _on_bridge_stop),
+            ):
+                try:
+                    register_notif(method, handler)
+                    self._bridge_notif_handlers.append((method, handler))
+                except Exception as exc:
+                    logger.debug(
+                        "bridge notification registration skipped for %s: %s",
+                        method,
+                        exc,
+                    )
 
         self.engine = latency_engine or LatencyEngine(
             mode=self.mode,
@@ -1852,6 +1865,19 @@ class ComputerTools:
         t0 = time.perf_counter()
         self.stopped = True
         self._stop_preemption_monitor()
+        unregister_notif = getattr(self.driver, "unregister_notification_handler", None)
+        if callable(unregister_notif) and self._bridge_notif_handlers:
+            handlers_to_remove = list(self._bridge_notif_handlers)
+            self._bridge_notif_handlers.clear()
+            for method, handler in handlers_to_remove:
+                try:
+                    unregister_notif(method, handler)
+                except Exception as exc:
+                    logger.debug(
+                        "unregister_notification_handler(%s) failed on stop: %s",
+                        method,
+                        exc,
+                    )
         released_via_preemption = False
         if self.preemption is not None:
             preempt_fn = getattr(self.preemption, "preempt", None)

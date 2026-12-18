@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import re
 import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence
 
@@ -82,6 +83,49 @@ def serialize_annotation(annotation: OverlayAnnotation) -> Dict[str, Any]:
     return data
 
 
+_INTERNAL_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*(?::.*)?$")
+
+
+def _humanize_confirm_summary(request: ConfirmPillRequest, raw_reason: str, fallback: str) -> str:
+    """Return a user-friendly summary for ConfirmPill without exposing raw machine reason codes."""
+    reason_str = raw_reason.strip()
+    if reason_str and not _INTERNAL_REASON_CODE_RE.match(reason_str):
+        return reason_str
+
+    action = request.action
+    meta = action.metadata if isinstance(action.metadata, Mapping) else {}
+    explicit_label = str(meta.get("label") or meta.get("target_label") or "").strip()
+    if explicit_label:
+        return explicit_label
+
+    if not reason_str:
+        return fallback
+
+    verb = (action.verb or "").strip().lower()
+    if verb == "launch":
+        target = (action.app_name or action.text or request.app_name or "").strip()
+        return f"Open {target}" if target else "Open application"
+    if verb == "spotlight":
+        query = (action.text or "").strip()
+        return f"Open Spotlight ({query})" if query else "Open Spotlight"
+    if verb in ("type", "paste"):
+        preview = " ".join((action.text or "").split()).strip()
+        if len(preview) > 40:
+            preview = preview[:37] + "..."
+        return f'Type "{preview}"' if preview else "Type text"
+    if verb == "hotkey":
+        chord = "+".join(action.keys) if action.keys else (action.key or "")
+        return f"Press {chord}" if chord else "Press shortcut"
+    if verb == "press":
+        key_str = action.key or ("+".join(action.keys) if action.keys else "")
+        return f"Press {key_str}" if key_str else "Press key"
+    if verb in ("click", "double_click", "right_click"):
+        verb_title = verb.replace("_", " ").capitalize()
+        target = (action.target_ref or request.app_name or action.app_name or "").strip()
+        return f"{verb_title} in {target}" if target else verb_title
+    return fallback or reason_str
+
+
 def build_confirm_pill_payload(
     request: ConfirmPillRequest,
     *,
@@ -109,7 +153,7 @@ def build_confirm_pill_payload(
         f"{request.action.text or request.action.key or request.action.target_ref or ''}"
     ).strip()
     reason = raw_reason or fallback_summary
-    summary = reason
+    summary = _humanize_confirm_summary(request, raw_reason, fallback_summary)
     app_name = str(request.app_name or request.action.app_name or "")
     sigil = str(request.session_sigil or session_sigil or "")
     effective_display_id = (
