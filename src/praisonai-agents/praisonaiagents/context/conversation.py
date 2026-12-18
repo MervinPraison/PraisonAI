@@ -535,7 +535,10 @@ class IntelligentConversationCompactor:
                 while split < len(other_msgs) and other_msgs[split].get("role") == "tool":
                     split += 1
         recent_msgs = other_msgs[split:]
-        recent_tokens = estimate_messages_tokens(recent_msgs)
+        # Dropping detached results must not cause a request that previously
+        # needed emergency truncation to start summarizing tool content.
+        budgeted_recent = other_msgs[legacy_split:] if split > legacy_split else recent_msgs
+        recent_tokens = estimate_messages_tokens(budgeted_recent)
         
         # Available space for summary
         available_tokens = target_tokens - system_tokens - recent_tokens

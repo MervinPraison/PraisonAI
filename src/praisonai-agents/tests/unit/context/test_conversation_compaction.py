@@ -295,6 +295,26 @@ class TestConversationCompactor:
         if not include_older_user:
             assert result == recent[-1:]
 
+    def test_dropping_detached_result_does_not_bypass_legacy_emergency_budget(self):
+        compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
+        latest = {"role": "user", "content": "What comes next?"}
+        messages = [
+            {"role": "user", "content": "Review the project notes. " * 200},
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "inventory", "function": {"name": "inspect"}}],
+            },
+            {"role": "tool", "tool_call_id": "inventory", "content": "Inventory reference"},
+            {"role": "assistant", "content": "Inventory recorded."},
+            {"role": "tool", "content": "Detached report details " * 200},
+            latest,
+        ]
+
+        result, context = compactor.compact_conversation(messages, target_tokens=200, preserve_recent=2)
+
+        assert result == [latest]
+        assert not context.tool_results_summary
+
     def test_emergency_truncation_does_not_orphan_tool_results(self):
         """The emergency path must not keep a tool result without its call either."""
         compactor = IntelligentConversationCompactor(HybridConversationAnalyzer())
