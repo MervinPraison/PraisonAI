@@ -354,7 +354,8 @@ class PruneToolsOptimizer(BaseOptimizer):
                     continue
                 
                 # Get per-tool limit or use default
-                limit = self.tool_limits.get(tool_name, self.max_output_chars)
+                # Normalize before comparing so an already empty result stays untouched.
+                limit = max(0, self.tool_limits.get(tool_name, self.max_output_chars))
                 
                 # Truncate if too long (use smart format)
                 if isinstance(content, str) and len(content) > limit:
@@ -362,7 +363,7 @@ class PruneToolsOptimizer(BaseOptimizer):
                     marker = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
                     remaining = limit - len(marker)
                     if remaining < 5:
-                        pruned_msg["content"] = content[:max(0, limit)]
+                        pruned_msg["content"] = content[:limit]
                     else:
                         tail_size = min(remaining // 5, 500)
                         head = content[:remaining - tail_size]

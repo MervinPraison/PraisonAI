@@ -34,3 +34,19 @@ def test_zero_recent_window_still_respects_protected_tools():
 
     assert result[0]["content"] == "abcd"
     assert result[1] == messages[1]
+
+
+def test_negative_limits_are_stable_across_repeated_pruning():
+    optimizer = PruneToolsOptimizer(
+        preserve_recent=0, max_output_chars=-1, tool_limits={"lookup": -2}
+    )
+    messages = [
+        {"role": "tool", "name": name, "content": "answer"}
+        for name in ("read", "lookup")
+    ]
+    result, _ = optimizer.optimize(messages, target_tokens=100)
+    again, stats = optimizer.optimize(result, target_tokens=100)
+
+    assert [msg["content"] for msg in result] == ["", ""]
+    assert [msg["_original_length"] for msg in again] == [6, 6]
+    assert stats.tool_outputs_pruned == 0
