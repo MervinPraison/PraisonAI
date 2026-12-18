@@ -579,6 +579,20 @@ class CheckpointService:
             return CheckpointResult.fail("No checkpoint id or step provided")
         
         async with self._get_op_lock():
+            # The pre-restore snapshot cannot capture oversized files, and
+            # `reset --hard` would overwrite or delete any whose path is in
+            # HEAD or the target. Reject before touching the worktree rather
+            # than silently discarding content no checkpoint holds.
+            try:
+                conflicts = await self._oversized_restore_conflicts(checkpoint_id)
+            except RuntimeError as e:
+                return CheckpointResult.fail(str(e))
+            if conflicts:
+                return CheckpointResult.fail(
+                    "Restore would discard oversized file(s) that no "
+                    f"checkpoint captured: {', '.join(conflicts)}. "
+                    "Move, shrink, or delete them first."
+                )
             # Snapshot uncommitted work first so the restore itself can be
             # undone via restore(<pre-restore id>). Abort rather than destroy
             # work if the snapshot fails for any reason other than "no changes".
@@ -596,6 +610,46 @@ class CheckpointService:
                     logger.debug(f"Could not pin pre-restore checkpoint: {e}")
                 logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
             return await self._restore_unlocked(checkpoint_id)
+
+    async def _oversized_restore_conflicts(self, checkpoint_id: str) -> List[str]:
+        """Oversized live files `reset --hard checkpoint_id` would destroy.
+
+        A path is at risk only when HEAD or the target tracks it (untracked
+        oversized files survive the reset) and its live content matches
+        neither blob, so no checkpoint holds a recoverable copy.
+        """
+        max_size = self.config.max_file_size
+        if not max_size or max_size <= 0:
+            return []
+
+        async def tree_blobs(ref: str) -> Dict[str, str]:
+            blobs = {}
+            for entry in (await self._run_git("ls-tree", "-r", "-z", ref)).split("\0"):
+                if not entry:
+                    continue
+                meta, path = entry.split("\t", 1)
+                parts = meta.split()
+                if len(parts) == 3 and parts[1] == "blob":
+                    blobs[path] = parts[2]
+            return blobs
+
+        target = await tree_blobs(checkpoint_id)
+        try:
+            head = await tree_blobs("HEAD")
+        except RuntimeError:
+            head = {}
+
+        conflicts = []
+        for path in sorted(set(target) | set(head)):
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            if os.path.islink(abs_path) or not os.path.isfile(abs_path):
+                continue
+            if os.lstat(abs_path).st_size <= max_size:
+                continue
+            live = await self._run_git("hash-object", "--", path)
+            if live not in (target.get(path), head.get(path)):
+                conflicts.append(path)
+        return conflicts
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""

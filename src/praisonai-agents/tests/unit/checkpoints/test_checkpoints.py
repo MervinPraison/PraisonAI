@@ -395,13 +395,53 @@ class TestCheckpointService:
         diff = await service.diff(small.checkpoint.id, grown.checkpoint.id)
         assert [f.path for f in diff.files] == ["other.txt"]
 
-        # Restoring the "grown" checkpoint must not delete the file; the
-        # oversized content is skipped, so the last checkpointed version
-        # is what the checkpoint holds.
-        assert (await service.restore(small.checkpoint.id)).success
+        # Restoring now would discard the oversized live content, which no
+        # checkpoint captured, so it is rejected with the file left intact.
+        rejected = await service.restore(small.checkpoint.id)
+        assert not rejected.success
+        assert "data.txt" in rejected.error
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+        # Once the oversized content is gone, restoring the "grown"
+        # checkpoint brings back the last checkpointed version instead of
+        # deleting the file.
+        os.remove(data)
         assert (await service.restore(grown.checkpoint.id)).success
         with open(data) as f:
             assert f.read() == "small"
+
+    @pytest.mark.asyncio
+    async def test_service_restore_rejects_discarding_oversized_tracked_file(
+        self, temp_workspace, temp_storage
+    ):
+        """Restore to a checkpoint lacking an oversized tracked file must
+        not delete it: the pre-restore snapshot cannot capture oversized
+        content, so the reset would destroy the only copy."""
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base without data")
+        assert base.success
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        assert (await service.save("small data")).success
+
+        with open(data, "w") as f:
+            f.write("x" * 100)
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert "data.txt" in rejected.error
+        with open(data) as f:
+            assert f.read() == "x" * 100
 
     @pytest.mark.asyncio
     async def test_service_list_checkpoints(self, temp_workspace, temp_storage):
