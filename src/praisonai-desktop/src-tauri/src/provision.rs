@@ -559,10 +559,10 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
 // Computer-use live voice, multimodal tool results, VLM planner, and image
-// processing ship in praisonaiagents>=1.9.7, praisonai>=4.9.7, and pillow>=10.0.0.
+// processing ship in praisonaiagents>=1.9.8, praisonai>=4.9.8, and pillow>=10.0.0.
 pub const ENGINE_PACKAGES: &[&str] = &[
-    "praisonaiagents>=1.9.7",
-    "praisonai>=4.9.7",
+    "praisonaiagents>=1.9.8",
+    "praisonai>=4.9.8",
     "pillow>=10.0.0",
 ];
 
@@ -862,6 +862,16 @@ mod tests {
     }
 
     #[test]
+    fn previous_release_engine_stamp_triggers_upgrade() {
+        let old = stamp_contents(&[
+            "praisonaiagents>=1.9.7",
+            "praisonai>=4.9.7",
+            "pillow>=10.0.0",
+        ]);
+        assert!(needs_reprovision(Some(&old), ENGINE_PACKAGES));
+    }
+
+    #[test]
     fn deps_step_passes_upgrade_and_includes_pillow_and_current_floors() {
         let step = deps_step(Path::new("/uv"), Path::new("/data"), ENGINE_PACKAGES, Platform::Mac);
         assert!(
@@ -869,8 +879,8 @@ mod tests {
             "deps_step must pass --upgrade so existing venvs pull newer releases: {:?}",
             step.args
         );
-        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.7"));
-        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.7"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.8"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.8"));
         assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
     }
 }
