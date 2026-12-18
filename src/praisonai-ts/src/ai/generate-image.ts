@@ -115,7 +115,9 @@ export async function generateImage(options: GenerateImageOptions): Promise<Gene
     const result = await pixelRouter(undefined, options.abortSignal).generate({
       type: 'image', model, prompt: options.prompt, aspect_ratio: options.aspectRatio ?? '1:1',
     });
-    const { buffer, mimeType } = await downloadMedia(result.url, 'image', options.abortSignal);
+    const { buffer, mimeType } = await downloadMedia(result.url, 'image', options.abortSignal).catch(() => {
+      throw new Error(`Download failed. Check Pixel Router job ${result.id} before retrying.`);
+    });
     return { images: [{ uint8Array: buffer, base64: buffer.toString('base64'), mimeType }], warnings: [] };
   }
 

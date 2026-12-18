@@ -1,4 +1,26 @@
 // https://pixelrouter.ai/docs — text prompts only. Never retry a generation POST.
+import { randomUUID } from "node:crypto";
+
+// Older Node 18 versions do not have AbortSignal.any. Keep the deadline
+// active while reading the response body and release the listener on exit.
+async function withDeadline<T>(
+  signal: AbortSignal | undefined,
+  ms: number,
+  run: (requestSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, ms);
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
 type Kind = "image";
 type Input = {
   type: Kind;
@@ -37,28 +59,25 @@ export function pixelRouter(
     throw new Error(
       "Set PIXELROUTER_MAX_USD to a positive per-output cap before live use",
     );
-  const timeout = (ms: number) =>
-    signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
-      : AbortSignal.timeout(ms);
-
   async function api(path: string, data?: Row, token?: string): Promise<Row> {
-    const response = await fetch("https://pixelrouter.ai/v1/" + path, {
-      method: data ? "POST" : "GET",
-      redirect: "error",
-      signal: timeout(30000),
-      headers: {
-        Authorization: "Bearer " + key,
-        "Content-Type": "application/json",
-        ...(token && { "Idempotency-Key": token }),
-      },
-      body: data && JSON.stringify(data),
+    return withDeadline(signal, 30000, async (requestSignal) => {
+      const response = await fetch("https://pixelrouter.ai/v1/" + path, {
+        method: data ? "POST" : "GET",
+        redirect: "error",
+        signal: requestSignal,
+        headers: {
+          Authorization: "Bearer " + key,
+          "Content-Type": "application/json",
+          ...(token && { "Idempotency-Key": token }),
+        },
+        body: data && JSON.stringify(data),
+      });
+      if (!response.ok) throw new Error("Pixel Router HTTP " + response.status);
+      const result = (await response.json()) as Row;
+      if (result.sandbox !== sandbox)
+        throw new Error("Unexpected Pixel Router account mode");
+      return result;
     });
-    if (!response.ok) throw new Error("Pixel Router HTTP " + response.status);
-    const result = (await response.json()) as Row;
-    if (result.sandbox !== sandbox)
-      throw new Error("Unexpected Pixel Router account mode");
-    return result;
   }
 
   function verify(data: Row, type: Kind, model: string, limit: number) {
@@ -91,7 +110,7 @@ export function pixelRouter(
       body.max_cost = quote.limit;
     }
     try {
-      const job = await api("generations", body, crypto.randomUUID());
+      const job = await api("generations", body, randomUUID());
       const id = job.id;
       if (
         typeof id !== "string" ||
@@ -172,43 +191,44 @@ export async function downloadMedia(
   type: Kind,
   signal?: AbortSignal,
 ) {
-  const budget = AbortSignal.timeout(60000);
-  const response = await fetch(url, {
-    redirect: "error",
-    signal: signal ? AbortSignal.any([budget, signal]) : budget,
-  });
-  const limit = 24 * 1024 * 1024;
-  if (
-    !response.ok ||
-    !response.body ||
-    Number(response.headers.get("content-length")) > limit
-  )
-    throw new Error("Media download failed or too large");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > limit) {
-      await reader.cancel();
-      throw new Error("Media download too large");
-    }
-    chunks.push(value);
-  }
-  const buffer = Buffer.concat(chunks);
-
-  if (type === "image") {
-    if (buffer.toString("hex", 0, 8) === "89504e470d0a1a0a")
-      return { buffer, mimeType: "image/png", ext: "png" };
-    if (buffer.toString("hex", 0, 3) === "ffd8ff")
-      return { buffer, mimeType: "image/jpeg", ext: "jpg" };
+  return withDeadline(signal, 60000, async (requestSignal) => {
+    const response = await fetch(url, {
+      redirect: "error",
+      signal: requestSignal,
+    });
+    const limit = 24 * 1024 * 1024;
     if (
-      buffer.toString("ascii", 0, 4) === "RIFF" &&
-      buffer.toString("ascii", 8, 12) === "WEBP"
+      !response.ok ||
+      !response.body ||
+      Number(response.headers.get("content-length")) > limit
     )
-      return { buffer, mimeType: "image/webp", ext: "webp" };
-  }
-  throw new Error("Unexpected media format");
+      throw new Error("Media download failed or too large");
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error("Media download too large");
+      }
+      chunks.push(value);
+    }
+    const buffer = Buffer.concat(chunks);
+
+    if (type === "image") {
+      if (buffer.toString("hex", 0, 8) === "89504e470d0a1a0a")
+        return { buffer, mimeType: "image/png", ext: "png" };
+      if (buffer.toString("hex", 0, 3) === "ffd8ff")
+        return { buffer, mimeType: "image/jpeg", ext: "jpg" };
+      if (
+        buffer.toString("ascii", 0, 4) === "RIFF" &&
+        buffer.toString("ascii", 8, 12) === "WEBP"
+      )
+        return { buffer, mimeType: "image/webp", ext: "webp" };
+    }
+    throw new Error("Unexpected media format");
+  });
 }

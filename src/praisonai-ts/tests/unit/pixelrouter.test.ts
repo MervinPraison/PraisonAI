@@ -77,3 +77,70 @@ test("Pixel Router verifies the receipt and never repeats an uncertain POST", as
     else process.env.PIXELROUTER_MAX_USD = oldMax;
   }
 });
+
+test("Auto checks the selected quote, polls the job and preserves the receipt on download failure", async () => {
+  const original = globalThis.fetch;
+  const oldKey = process.env.PIXELROUTER_API_KEY;
+  const oldCap = process.env.PIXELROUTER_MAX_USD;
+  process.env.PIXELROUTER_API_KEY = key;
+  process.env.PIXELROUTER_MAX_USD = "0.25";
+  const id = "gen_00000000-0000-0000-0000-000000000002";
+  const quote = {
+    sandbox: true,
+    type: "image",
+    model: "fixture/image",
+    cost_usd: 0.04,
+  };
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.ok(init?.signal);
+    calls.push(url.pathname);
+    if (url.pathname === "/v1/quotes") {
+      const data = JSON.parse(String(init?.body));
+      assert.equal(data.model, calls.length === 1 ? "auto" : quote.model);
+      assert.equal(data.max_cost, calls.length === 1 ? 0.25 : quote.cost_usd);
+      return Response.json(quote);
+    }
+    if (url.pathname === "/v1/generations") {
+      assert.ok(new Headers(init?.headers).has("Idempotency-Key"));
+      return Response.json({ sandbox: true, id, status: "pending" });
+    }
+    if (url.pathname === "/v1/generations/" + id) {
+      assert.equal(init?.method, "GET");
+      return Response.json({
+        ...quote,
+        id,
+        status: "completed",
+        output: "/media/receipt.png?signature=private",
+      });
+    }
+    throw new Error(url.href);
+  };
+  try {
+    await assert.rejects(
+      generateImage({
+        model: "pixelrouter/auto",
+        prompt: "lake",
+        abortSignal: new AbortController().signal,
+      }),
+      {
+        message:
+          "Download failed. Check Pixel Router job " + id + " before retrying.",
+      },
+    );
+    assert.deepEqual(calls, [
+      "/v1/quotes",
+      "/v1/quotes",
+      "/v1/generations",
+      "/v1/generations/" + id,
+      "/media/receipt.png",
+    ]);
+  } finally {
+    globalThis.fetch = original;
+    if (oldKey === undefined) delete process.env.PIXELROUTER_API_KEY;
+    else process.env.PIXELROUTER_API_KEY = oldKey;
+    if (oldCap === undefined) delete process.env.PIXELROUTER_MAX_USD;
+    else process.env.PIXELROUTER_MAX_USD = oldCap;
+  }
+});
