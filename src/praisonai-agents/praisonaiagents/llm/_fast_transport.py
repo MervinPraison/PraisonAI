@@ -191,6 +191,7 @@ class FastTransport:
         self._idle = {}  # pool key -> [(connection, idle since)]
         self._pid = os.getpid()
         self._ssl = {}  # (SSL_CERT_FILE, SSL_CERT_DIR) -> context
+        self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
         self._sessions = {}  # event loop -> (aiohttp session, closing generator)
 
@@ -201,13 +202,14 @@ class FastTransport:
     def _ssl_context(self):
         key = (os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
         key += tuple(_mtime(p) for p in key)  # a CA file replaced in place gets a fresh context
-        ctx = self._ssl.get(key)
-        if ctx is None:
-            ctx = _new_ssl_context(*key[:2])
-            for old in [k for k in self._ssl if k[:2] == key[:2]]:
-                del self._ssl[old]  # a replaced CA file's old context is not kept forever
-            self._ssl[key] = ctx
-        return ctx
+        with self._ssl_lock:  # shared by every thread that uses this transport
+            ctx = self._ssl.get(key)
+            if ctx is None:
+                ctx = _new_ssl_context(*key[:2])
+                for old in [k for k in self._ssl if k[:2] == key[:2]]:
+                    del self._ssl[old]  # a replaced CA file's old context is not kept forever
+                self._ssl[key] = ctx
+            return ctx
 
     def env_reason(self, url):
         """Why this request's proxy/CA environment can't be honoured here, or ``None``."""

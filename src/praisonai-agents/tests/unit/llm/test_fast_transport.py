@@ -482,3 +482,37 @@ def test_ca_file_replaced_in_place_gets_a_fresh_context(tmp_path, monkeypatch):
     os.utime(ca, ns=(1, 1))
     assert t._ssl_context() is not first
     assert len(t._ssl) == 1  # the replaced file's old context is dropped
+
+
+def test_ssl_context_cache_is_safe_across_threads(tmp_path, monkeypatch):
+    import os
+    import threading
+    import time as _time
+    ca = tmp_path / "ca.pem"
+    ca.write_text("")
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    t = FastTransport()
+
+    def slow_ctx(f, d):
+        _time.sleep(0.001)  # widen the window between lookup and insert
+        return object()
+
+    monkeypatch.setattr(_fast_transport, "_new_ssl_context", slow_ctx)
+    errors = []
+
+    def worker(i):
+        try:
+            for j in range(20):
+                if i == 0:
+                    os.utime(ca, ns=(j + 1, j + 1))
+                t._ssl_context()
+        except Exception as e:  # noqa: BLE001 - collected for the assert
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == []
+    assert len(t._ssl) == 1
