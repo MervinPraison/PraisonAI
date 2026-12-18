@@ -403,6 +403,141 @@ class TestSessionDeduplicationCache:
         is_dup = cache.check_and_add("hash1", "agent3", 100)
         assert is_dup is False
 
+    def test_session_cache_same_agent_not_duplicate(self):
+        """An agent's own previously registered history must not be treated as a duplicate."""
+        from praisonaiagents.context import SessionDeduplicationCache
+
+        cache = SessionDeduplicationCache()
+        assert cache.check_and_add("hash1", "agent1", 500) is False
+        assert cache.check_and_add("hash1", "agent1", 500) is False
+        assert cache.get_stats()["duplicates_prevented"] == 0
+        assert cache.get_stats()["tokens_saved"] == 0
+
+        # A different agent with the same hash is still detected as cross-agent duplicate.
+        assert cache.check_and_add("hash1", "agent2", 500) is True
+        assert cache.get_stats()["duplicates_prevented"] == 1
+        assert cache.get_stats()["tokens_saved"] == 500
+
+    def test_shared_cache_still_compacts_on_second_call_and_keeps_own_history(self):
+        """Regression for #7777 Gap 2: shared session cache must not drop an agent's own
+        earlier turns or bypass auto-compaction on the second LLM request."""
+        from praisonaiagents.context.manager import (
+            ContextManager,
+            SessionDeduplicationCache,
+        )
+        from praisonaiagents.context.tokens import estimate_messages_tokens
+
+        def blob(tag: str, n: int) -> str:
+            return f"{tag}: " + " ".join(f"{tag}-fact-{i}" for i in range(n))
+
+        # Part A: plain over-budget chat history must still compact on call 2.
+        hist = []
+        for i in range(6):
+            hist.append({"role": "user", "content": blob(f"Q{i}", 4000)})
+            hist.append({"role": "assistant", "content": blob(f"A{i}", 4000)})
+
+        cm_a = ContextManager(
+            model="gpt-4o-mini",
+            agent_name="worker_a",
+            session_cache=SessionDeduplicationCache(),
+        )
+        r1 = cm_a.process(
+            messages=hist + [{"role": "user", "content": "follow-up 1"}],
+            system_prompt="sys",
+            tools=[],
+        )
+        r2 = cm_a.process(
+            messages=hist + [{"role": "user", "content": "follow-up 2"}],
+            system_prompt="sys",
+            tools=[],
+        )
+        assert r1["optimized"] is True
+        assert r2["optimized"] is True
+        assert estimate_messages_tokens(r2["messages"]) <= cm_a._budget.history_budget
+
+        # Part B: tool-heavy history must keep the agent's own TASK-SPEC and PLAN turns.
+        tool_hist = [
+            {"role": "user", "content": blob("TASK-SPEC", 300)},
+            {"role": "assistant", "content": blob("PLAN", 300)},
+        ]
+        for i in range(30):
+            tool_hist.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"c{i}",
+                            "type": "function",
+                            "function": {"name": "fetch", "arguments": "{}"},
+                        }
+                    ],
+                }
+            )
+            tool_hist.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": f"c{i}",
+                    "name": "fetch",
+                    "content": blob(f"page{i}", 900),
+                }
+            )
+
+        cm_b = ContextManager(
+            model="gpt-4o-mini",
+            agent_name="worker_b",
+            session_cache=SessionDeduplicationCache(),
+        )
+        cm_b.process(
+            messages=tool_hist + [{"role": "user", "content": "follow-up 1"}],
+            system_prompt="sys",
+            tools=[],
+        )
+        out2 = cm_b.process(
+            messages=tool_hist + [{"role": "user", "content": "follow-up 2"}],
+            system_prompt="sys",
+            tools=[],
+        )["messages"]
+        assert any(
+            isinstance(m.get("content"), str) and m["content"].startswith("TASK-SPEC")
+            for m in out2
+        )
+        assert any(
+            isinstance(m.get("content"), str) and m["content"].startswith("PLAN")
+            for m in out2
+        )
+
+    def test_fitting_history_preserves_turns_and_distinct_session_owners(self):
+        from praisonaiagents.context.manager import ContextManager, SessionDeduplicationCache
+
+        cache = SessionDeduplicationCache()
+        first = ContextManager(agent_name="worker", session_cache=cache)
+        second = ContextManager(agent_name="worker", session_cache=cache)
+        paragraph = "Repeated paragraph " + ("details " * 40)
+        history = [
+            {"role": "user", "content": paragraph},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": paragraph},
+            {"role": "user", "content": "latest question"},
+        ]
+
+        first.process(history)
+        prior_hits = cache.get_stats()["duplicates_prevented"]
+        same = first.process(history, system_prompt="Instructions")
+        assert same["messages"] == history
+        assert same["tokens_after"] == same["tokens_before"]
+        assert cache.get_stats()["duplicates_prevented"] == prior_hits
+
+        assert second.process(history)["messages"] == history
+        assert cache.get_stats()["duplicates_prevented"] == prior_hits
+        second.config.auto_compact = True
+        second.config.compact_threshold = 0.00001
+        optimized = second.process(history, system_prompt="Instructions")
+        assert optimized["optimized"] is True
+        assert optimized["messages"][-1] == history[-1]
+        assert optimized["tokens_saved"] == optimized["tokens_before"] - optimized["tokens_after"]
+        assert cache.get_stats()["duplicates_prevented"] > prior_hits
+
 
 class TestOverflowRecovery:
     """Tests for overflow error recovery."""

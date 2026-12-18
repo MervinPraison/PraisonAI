@@ -321,3 +321,38 @@ class TestComputerTools:
         assert live_tools.preemption.is_preempted is True
         live_tools.close()
         assert live_tools._preempt_monitor_thread is None
+
+    def test_stop_computer_session_unregisters_bridge_notification_handlers_across_restarts(
+        self,
+    ) -> None:
+        class _TrackingBridgeDriver(MockComputerDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.handlers: dict[str, list] = {}
+
+            def register_notification_handler(self, method: str, callback) -> None:
+                self.handlers.setdefault(method, []).append(callback)
+
+            def unregister_notification_handler(self, method: str, callback) -> None:
+                callbacks = self.handlers.get(method)
+                if callbacks and callback in callbacks:
+                    callbacks.remove(callback)
+
+        driver = _TrackingBridgeDriver()
+
+        for _ in range(3):
+            tools = ComputerTools(mode="guide", driver=driver)
+            assert len(driver.handlers["stop"]) == 1
+            assert len(driver.handlers["preempt"]) == 1
+            assert len(driver.handlers["computer.emergency_stop"]) == 1
+
+            res = tools.stop_computer_session()
+            assert res["stopped"] is True
+            assert driver.handlers["stop"] == []
+            assert driver.handlers["preempt"] == []
+            assert driver.handlers["computer.emergency_stop"] == []
+
+            # Second stop is idempotent and does not raise
+            res2 = tools.stop_computer_session()
+            assert res2["stopped"] is True
+            assert driver.handlers["stop"] == []

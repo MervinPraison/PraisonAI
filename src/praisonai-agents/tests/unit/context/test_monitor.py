@@ -1,6 +1,8 @@
 """Tests for context monitor module."""
 
 import tempfile
+
+import pytest
 import os
 from pathlib import Path
 
@@ -88,6 +90,57 @@ class TestContextMonitor:
             content = Path(path).read_text()
             assert "PRAISONAI CONTEXT SNAPSHOT" in content
     
+    def test_snapshot_overwrites_existing_file_with_windows_rename(self, monkeypatch):
+        """Later snapshots must replace the file even where rename() refuses to overwrite."""
+        from praisonaiagents.context.monitor import ContextMonitor
+        from praisonaiagents.context.models import ContextLedger, BudgetAllocation
+
+        original_rename = Path.rename
+
+        def windows_rename(self, target):
+            # Windows semantics: rename fails when the destination exists.
+            if Path(target).exists():
+                raise FileExistsError(f"Cannot create a file when that file already exists: {target}")
+            return original_rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", windows_rename)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "context.txt")
+            monitor = ContextMonitor(enabled=True, path=path)
+            budget = BudgetAllocation()
+
+            for history in (1000, 2000):
+                monitor.snapshot(
+                    ledger=ContextLedger(history=history),
+                    budget=budget,
+                    messages=[{"role": "user", "content": "Hello"}],
+                    trigger="manual",
+                )
+
+            assert "2,000" in Path(path).read_text()
+            assert not os.path.exists(path + ".tmp")
+
+    def test_first_windows_write_preserves_an_existing_destination(self, tmp_path, monkeypatch):
+        from praisonaiagents.context.monitor import ContextMonitor
+
+        path = tmp_path / "context.txt"
+        path.write_text("existing context", encoding="utf-8")
+        sibling = tmp_path / "context.txt.tmp"
+        sibling.write_text("other writer", encoding="utf-8")
+
+        def windows_rename(self, target):
+            raise FileExistsError(target)
+
+        monkeypatch.setattr(Path, "rename", windows_rename)
+        monitor = ContextMonitor(enabled=True, path=str(path))
+
+        with pytest.raises(FileExistsError):
+            monitor._atomic_write(path, "new snapshot")
+        assert path.read_text(encoding="utf-8") == "existing context"
+        assert sibling.read_text(encoding="utf-8") == "other writer"
+        assert sorted(tmp_path.iterdir()) == [path, sibling]
+
     def test_snapshot_json_format(self):
         """Test snapshot with JSON format."""
         from praisonaiagents.context.monitor import ContextMonitor
@@ -282,3 +335,53 @@ class TestMultiAgentMonitor:
         
         assert "agent1" in ids
         assert "agent2" in ids
+
+
+def test_snapshot_with_max_length_basename(tmp_path):
+    from praisonaiagents.context.monitor import ContextMonitor
+    from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+
+    destination = tmp_path / ("m" * 251 + ".txt")
+    monitor = ContextMonitor(enabled=True, path=destination)
+    monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+    assert destination.exists()
+
+
+def test_snapshot_serializes_ownership_update_with_publication(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from praisonaiagents.context.monitor import ContextMonitor
+    from praisonaiagents.context.models import BudgetAllocation, ContextLedger
+
+    destination = tmp_path / "context.txt"
+    monitor = ContextMonitor(enabled=True, path=destination)
+    monitor.snapshot(ContextLedger(), BudgetAllocation(), [], trigger="manual")
+    replaced = Event()
+    release = Event()
+    second_replaced = Event()
+    replace = os.replace
+
+    def observe_replace(source, target):
+        replace(source, target)
+        if not replaced.is_set():
+            replaced.set()
+            assert release.wait(3)
+        else:
+            second_replaced.set()
+
+    monkeypatch.setattr(os, "replace", observe_replace)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(monitor.snapshot, ContextLedger(), BudgetAllocation(), [], trigger="manual")
+        assert replaced.wait(3)
+        second = workers.submit(monitor.snapshot, ContextLedger(), BudgetAllocation(), [], trigger="manual")
+        try:
+            assert not second_replaced.wait(0.15)
+        finally:
+            release.set()
+        assert first.result(timeout=3) is not None
+        assert second.result(timeout=3) is not None
+    assert second_replaced.is_set()
+    published = destination.stat()
+    assert monitor._snapshot_files[destination] == (published.st_dev, published.st_ino)

@@ -65,11 +65,14 @@ DEFAULT_OLLAMA_VISION_SYSTEM_PROMPT: str = (
     "You are a desktop computer-use controller. "
     "Use normalized NORM1000 coordinates in [0, 1000] where (0, 0) is top-left "
     "and (1000, 1000) is bottom-right. "
+    "When the Accessibility Tree includes @(x,y) coordinates for a matching control, "
+    "prefer those exact coordinates over visual estimation. "
     "Output ONLY one compact action line per step (no markdown fences, no commentary) "
     "using one of: "
     "click X Y | double_click X Y | right_click X Y | drag X1 Y1 X2 Y2 | move X Y | "
     'scroll down|up|left|right [AMOUNT] | type "TEXT" | press KEY | hotkey MOD+KEY | '
-    'wait MS | confirm "REASON" | stop. '
+    'launch "APP_NAME" | wait MS | confirm "REASON" | stop. '
+    'Use `launch "APP_NAME"` to open or switch to an application. '
     "Emit `stop` when the goal is complete."
 )
 
@@ -472,8 +475,77 @@ def compact_ollama_messages(
     return work, compacted_count
 
 
+_A11Y_CONTAINER_ROLES = frozenset(
+    {
+        "axgroup",
+        "axsplitgroup",
+        "axscrollarea",
+        "axlayoutarea",
+        "axtoolbar",
+        "axunknown",
+        "axgeneric",
+        "group",
+        "generic",
+        "pane",
+    }
+)
+_A11Y_INTERACTIVE_ROLES = frozenset(
+    {
+        "axbutton",
+        "axlink",
+        "axtextfield",
+        "axtextarea",
+        "axsearchfield",
+        "axmenuitem",
+        "axmenubaritem",
+        "axcheckbox",
+        "axradiobutton",
+        "axpopupbutton",
+        "axcombobox",
+        "axtab",
+        "axstatictext",
+        "button",
+        "link",
+        "textfield",
+        "text_field",
+        "textbox",
+        "textarea",
+        "searchfield",
+        "searchbox",
+        "menuitem",
+        "menu_item",
+        "menubaritem",
+        "checkbox",
+        "radiobutton",
+        "radio",
+        "popupbutton",
+        "combobox",
+        "tab",
+        "statictext",
+        "text",
+        "edit",
+    }
+)
+_A11Y_SECURE_ROLES = frozenset(
+    {"axsecuretextfield", "securetextfield", "password", "passwordfield"}
+)
+
+
+def _is_secret_a11y_node(node: A11yNode) -> bool:
+    role_low = (node.role or "").strip().lower()
+    subrole_low = (node.subrole or "").strip().lower()
+    return (
+        bool(node.secure)
+        or role_low in _A11Y_SECURE_ROLES
+        or "password" in role_low
+        or "secure" in role_low
+        or "password" in subrole_low
+        or "secure" in subrole_low
+    )
+
+
 def _format_a11y_summary(a11y_tree: Optional[A11yTree], *, max_nodes: int = 50) -> str:
-    """Format a compact, secret-redacted A11y tree prefixed with ``PRIVACY_UNTRUSTED_HEADER``."""
+    """Format a compact, secret-redacted, interactive-first A11y tree with ``PRIVACY_UNTRUSTED_HEADER``."""
     if a11y_tree is None:
         return ""
     safe_tree = redact_a11y_tree(a11y_tree)
@@ -481,21 +553,62 @@ def _format_a11y_summary(a11y_tree: Optional[A11yTree], *, max_nodes: int = 50) 
     if safe_tree.app_name:
         lines.append(f"App: {safe_tree.app_name}")
 
-    flat: List[A11yNode] = []
+    visible_interactive: List[A11yNode] = []
+    other_interactive: List[A11yNode] = []
+    other_nodes: List[A11yNode] = []
+
+    walk_limit = max(200, int(max_nodes) * 20)
+    visited = 0
     stack = list(reversed(safe_tree.nodes))
-    while stack and len(flat) < max_nodes:
+    while stack and visited < walk_limit:
         node = stack.pop()
-        flat.append(node)
+        visited += 1
         if node.children:
             stack.extend(reversed(node.children))
 
-    for node in flat:
+        role_low = (node.role or "").strip().lower()
+        name_clean = (node.name or "").strip()
+        is_secret = _is_secret_a11y_node(node)
+        val_clean = "" if is_secret else " ".join(str(node.value or "").split())
+
+        if (
+            role_low in _A11Y_CONTAINER_ROLES
+            and not name_clean
+            and not val_clean
+            and not node.focused
+        ):
+            continue
+
+        is_interactive = role_low in _A11Y_INTERACTIVE_ROLES or bool(node.focused)
+        has_visible_bounds = (
+            node.bounds is not None
+            and node.bounds.width > 0.0
+            and node.bounds.height > 0.0
+        )
+        if is_interactive and has_visible_bounds:
+            visible_interactive.append(node)
+        elif is_interactive:
+            other_interactive.append(node)
+        else:
+            other_nodes.append(node)
+
+    selected = (visible_interactive + other_interactive + other_nodes)[:max_nodes]
+
+    for node in selected:
         parts = [f"[{node.ref_id}]", node.role]
         if node.name:
             parts.append(f'"{node.name}"')
+        if node.value and not _is_secret_a11y_node(node):
+            val_clean = " ".join(str(node.value).split())
+            if val_clean and val_clean != (node.name or "").strip():
+                if len(val_clean) > 40:
+                    val_clean = val_clean[:37] + "..."
+                parts.append(f'val="{val_clean}"')
         if node.bounds is not None:
             center = node.bounds.center()
             parts.append(f"@({int(round(center.x))},{int(round(center.y))})")
+        if node.focused:
+            parts.append("[focused]")
         if not node.enabled:
             parts.append("(disabled)")
         lines.append(" ".join(parts))
@@ -969,12 +1082,20 @@ class OllamaVisionClient:
         elif isinstance(data.get("response"), str):
             content = data["response"]
 
+        frame_disp = (
+            (frame.display_id or (frame.geometry.display_id if frame.geometry is not None else None))
+            if frame is not None
+            else None
+        )
+
         cleaned = _strip_code_fences(content)
         # Try whole-block parse first (handles multi-line Qwen3-VL JSON / <tool_call>).
         whole_action = parse_action_line(cleaned)
         if whole_action is not None:
             if frame is not None and whole_action.generation_id is None:
                 whole_action.generation_id = frame.generation_id
+            if frame_disp and not getattr(whole_action, "display_id", None):
+                whole_action.display_id = frame_disp
             whole_action.metadata.setdefault("source", "ollama")
             whole_action.metadata.setdefault("model", self.model)
             return whole_action
@@ -984,6 +1105,8 @@ class OllamaVisionClient:
             if action is not None:
                 if frame is not None and action.generation_id is None:
                     action.generation_id = frame.generation_id
+                if frame_disp and not getattr(action, "display_id", None):
+                    action.display_id = frame_disp
                 action.metadata.setdefault("source", "ollama")
                 action.metadata.setdefault("model", self.model)
                 return action

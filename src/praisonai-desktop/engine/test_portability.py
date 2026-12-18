@@ -248,6 +248,11 @@ class HealthReportsWhereItLives(unittest.TestCase):
                              "health does not report the directory actually in use")
             self.assertEqual(health.get("shell_version"), "4.7.3")
             self.assertIn("agents_version", health)
+            self.assertIn("praisonai_version", health)
+            self.assertEqual(
+                health["venv_status"],
+                server._venv_status(health["praisonai_version"], health["agents_version"]),
+            )
         finally:
             proc.terminate()
             try:
@@ -255,6 +260,20 @@ class HealthReportsWhereItLives(unittest.TestCase):
             except Exception:  # noqa: BLE001
                 proc.kill()
             shutil.rmtree(home, ignore_errors=True)
+
+
+class EngineVersionStatus(unittest.TestCase):
+    def test_both_installed_wheels_are_checked_against_the_provisioner_floors(self):
+        from unittest.mock import patch
+
+        with patch("client.load_required_floors", return_value={
+            "praisonai": "4.9.8", "praisonaiagents": "1.9.8",
+        }):
+            self.assertEqual(server._venv_status("4.9.8", "1.9.8"), "aligned")
+            self.assertEqual(server._venv_status("4.10.0", "1.10.0"), "aligned")
+            self.assertEqual(server._venv_status("4.9.7", "1.9.8"), "skew")
+            self.assertEqual(server._venv_status("4.9.8", "1.9.7"), "skew")
+            self.assertEqual(server._venv_status("4.9.8", "1.9.8rc1"), "unknown")
 
 
 class LeafStoreDeletion(unittest.TestCase):

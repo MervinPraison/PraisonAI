@@ -26,7 +26,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Auto Generation | 16 | 3 | 618 |
 | ✅ Autonomy | 5 | 1 | 218 |
 | ✅ Bots | 14 | 1 | 184 |
-| ✅ Budget | 2 | 1 | 240 |
+| ✅ Budget | 2 | 1 | 348 |
 | ✅ CLI | 14 | 1 | 148 |
 | ✅ Caching | 2 | 1 | 249 |
 | ✅ Callbacks | 3 | 1 | 211 |

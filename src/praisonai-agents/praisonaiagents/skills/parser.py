@@ -42,6 +42,9 @@ def parse_frontmatter(content: str) -> Tuple[dict, str]:
     Raises:
         ParseError: If frontmatter is missing or invalid
     """
+    # Editors on Windows often save UTF-8 with a byte order mark, which
+    # ``read_text(encoding="utf-8")`` keeps as a leading U+FEFF.
+    content = content.removeprefix("\ufeff")
     if not content.startswith("---"):
         raise ParseError("SKILL.md must start with YAML frontmatter (---)")
 

@@ -170,13 +170,7 @@ class CheckpointService:
             self._op_lock_loop = loop
         return self._op_lock
 
-    async def initialize(self) -> bool:
-        """
-        Initialize the shadow git repository.
-        
-        Returns:
-            True if initialization succeeded
-        """
+    def _validate_workspace(self) -> bool:
         if not self.config.enabled:
             return False
         
@@ -191,7 +185,18 @@ class CheckpointService:
         if not os.path.isdir(self.config.workspace_dir):
             logger.error(f"Workspace does not exist: {self.config.workspace_dir}")
             return False
+        return True
+
+    async def initialize(self) -> bool:
+        """
+        Initialize the shadow git repository.
         
+        Returns:
+            True if initialization succeeded
+        """
+        if not self._validate_workspace():
+            return False
+
         # Create checkpoint directory
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         
@@ -594,7 +599,7 @@ class CheckpointService:
             # capture (e.g. over ``max_file_size``). Deleting them would lose
             # work with no recoverable copy; ``reset --hard`` removes the rest.
             await self._run_git("reset", "--hard", checkpoint_id)
-            
+
             # Get checkpoint info
             message = await self._run_git("log", "-1", "--format=%s", checkpoint_id)
             timestamp = await self._run_git("log", "-1", "--format=%aI", checkpoint_id)
@@ -714,18 +719,18 @@ class CheckpointService:
     def _parse_diff_output(self, output: str) -> List[FileDiff]:
         """Parse git diff --numstat output."""
         files = []
-        
+
         for line in output.strip().split("\n"):
             if not line or "\t" not in line:
                 continue
-            
+
             parts = line.split("\t")
             if len(parts) >= 3:
                 try:
                     additions = int(parts[0]) if parts[0] != "-" else 0
                     deletions = int(parts[1]) if parts[1] != "-" else 0
                     path = parts[2]
-                    
+
                     # Determine status
                     if additions > 0 and deletions == 0:
                         status = "added"
@@ -733,7 +738,7 @@ class CheckpointService:
                         status = "deleted"
                     else:
                         status = "modified"
-                    
+
                     files.append(FileDiff(
                         path=path,
                         absolute_path=os.path.join(self.config.workspace_dir, path),
@@ -743,46 +748,60 @@ class CheckpointService:
                     ))
                 except ValueError:
                     continue
-        
+
         return files
     
-    async def list_checkpoints(self, limit: int = 50) -> List[Checkpoint]:
+    async def list_checkpoints(self, limit: int = 50, *, strict: bool = False) -> List[Checkpoint]:
         """
         List all checkpoints.
         
         Args:
             limit: Maximum number of checkpoints to return
+            strict: Inspect existing history without initialization and raise on failure
             
         Returns:
             List of checkpoints, newest first
         """
         if not self._initialized:
-            return []
-        
+            if not strict:
+                return []
+            if not self._validate_workspace():
+                raise RuntimeError("Checkpoint history is unavailable for this workspace")
+            try:
+                os.stat(self.checkpoint_dir)
+            except FileNotFoundError:
+                return []
+
         try:
             # Get commit log
             log_output = await self._run_git(
-                "log", f"-{limit}", "--format=%H|%s|%aI"
+                "log", f"-{limit}", "--format=%H|%aI|%s"
             )
             
             checkpoints = []
             for line in log_output.strip().split("\n"):
-                if not line or "|" not in line:
+                if not line:
                     continue
-                
+
                 parts = line.split("|", 2)
-                if len(parts) >= 3:
-                    checkpoints.append(Checkpoint(
-                        id=parts[0],
-                        short_id=parts[0][:8],
-                        message=parts[1],
-                        timestamp=_parse_iso_timestamp(parts[2]),
-                        step=_extract_step(parts[1])
-                    ))
+                if len(parts) < 3:
+                    if strict:
+                        raise ValueError("Invalid checkpoint history record")
+                    continue
+                commit_id, timestamp, message = parts
+                checkpoints.append(Checkpoint(
+                    id=commit_id,
+                    short_id=commit_id[:8],
+                    message=message,
+                    timestamp=_parse_iso_timestamp(timestamp),
+                    step=_extract_step(message),
+                ))
             
             return checkpoints
             
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Failed to list checkpoints: {e}") from e
             logger.error(f"Failed to list checkpoints: {e}")
             return []
     

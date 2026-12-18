@@ -1077,7 +1077,7 @@ class ExecutionConfig:
         LiteLLM tool loops count calls across model responses, not just calls
         in one parallel batch. Their counter starts fresh on durable resume,
         so an interrupted and resumed turn may exceed the configured budget
-        in total. The native OpenAI tool loop does not enforce this budget.
+        in total. The native OpenAI tool loop enforces the same budget.
         ``max_steps`` separately bounds loop iterations rather than tool calls,
         since one model response can request multiple tools.
         """

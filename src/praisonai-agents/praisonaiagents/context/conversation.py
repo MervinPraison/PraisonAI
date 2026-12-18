@@ -37,7 +37,7 @@ def _extract_tool_summaries(messages: List[Dict[str, Any]]) -> List[str]:
     for msg in messages:
         if msg.get("role") == "tool":
             tool_name = msg.get("name", "Unknown tool")
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
 
             if content:
                 # Create brief summary
@@ -94,7 +94,7 @@ class HybridConversationAnalyzer:
         ]
         
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             if not content or msg.get("role") not in ("user", "assistant"):
                 continue
             
@@ -135,7 +135,7 @@ class HybridConversationAnalyzer:
         # frequency counting and case-insensitive action/focus patterns.
         original_content = []
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             if content and msg.get("role") in ("user", "assistant"):
                 original_content.append(content)
         
@@ -208,7 +208,7 @@ class HybridConversationAnalyzer:
         # Fallback: Look at first user message
         for msg in messages:
             if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 if content:
                     # Extract first sentence or first 100 chars
                     first_sentence = content.split('.')[0].strip()
@@ -231,7 +231,7 @@ class HybridConversationAnalyzer:
         ]
         
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             role = msg.get("role", "")
             
             if not content or role not in ("user", "assistant"):
@@ -349,7 +349,7 @@ class HybridConversationAnalyzer:
         text_parts = []
         for msg in messages:
             role = msg.get("role", "")
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             
             if content and role in ("user", "assistant"):
                 # Truncate very long content
@@ -370,7 +370,7 @@ class HybridConversationAnalyzer:
         
         for msg in messages:
             if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 for pattern in preference_patterns:
                     matches = re.finditer(pattern, content)
                     for match in matches:
@@ -391,7 +391,7 @@ class HybridConversationAnalyzer:
         
         for msg in messages:
             if msg.get("role") == "assistant":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 for pattern in fact_patterns:
                     matches = re.finditer(pattern, content)
                     for match in matches:
@@ -411,7 +411,7 @@ class HybridConversationAnalyzer:
         ]
         
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             for pattern in action_patterns:
                 matches = re.finditer(pattern, content)
                 for match in matches:
@@ -432,7 +432,7 @@ class HybridConversationAnalyzer:
         # Look for goals in recent user messages first
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 for pattern in goal_patterns:
                     match = re.search(pattern, content)
                     if match:
@@ -449,7 +449,7 @@ class HybridConversationAnalyzer:
         formal_count = 0
         
         for msg in messages:
-            content = str(msg.get("content", "")).lower()
+            content = _message_text(msg).lower()
             
             # Informal indicators
             informal_patterns = ["yeah", "ok", "cool", "awesome", "thanks", "lol", "btw"]
@@ -625,7 +625,7 @@ class IntelligentConversationCompactor:
         current_start = 0
         
         for i, msg in enumerate(messages):
-            content = str(msg.get("content", "")).lower()
+            content = _message_text(msg).lower()
             
             # Boundary indicators
             if any(indicator in content for indicator in [
@@ -641,6 +641,29 @@ class IntelligentConversationCompactor:
             boundaries.append((current_start, len(messages) - 1))
         
         return boundaries
+
+
+def _message_text(msg: Dict[str, Any]) -> str:
+    """Return a message's text content.
+
+    ``content`` is ``None`` on assistant tool-call turns and a list of parts on
+    multimodal turns; ``str()`` on those would inject ``"None"`` or a Python
+    list repr into the analysis and the LLM prompt.
+    """
+    content = msg.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return " ".join(p for p in parts if p)
+    return str(content)
 
 
 # Factory functions for lazy loading (following AGENTS.md protocol-driven design)

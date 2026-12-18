@@ -11,8 +11,8 @@
 //! - Prioritized outbound writer (`tokio::select! { biased; }`):
 //!   `ctrl_rx > audio_rx > video_watch` with latest-wins non-blocking `watch` video
 //!   backpressure so `stop`/`preempt` never stall behind video bursts.
-//! - Inline `< 100 us` `stop` fast-path on the reader task while regular RPCs run
-//!   off the reader loop, plus 4 MiB cap on incoming JPEG video frames.
+//! - Off-loop non-blocking `stop` dispatch (`spawn_blocking`) and regular RPC workers
+//!   so blocking teardown never stalls the Tokio reader loop, plus 4 MiB cap on incoming JPEG video frames.
 
 use std::collections::HashMap;
 use std::io;
@@ -40,8 +40,26 @@ pub trait BridgeHandler: Send + Sync + 'static {
     /// Handle a regular (non-`stop`) JSON-RPC 2.0 request.
     fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse;
 
-    /// Handle an inline asynchronous `stop` cancellation notification (`< 100 us` fast path).
+    /// Ultra-low-latency synchronous hook invoked inline on the reader loop the instant
+    /// a `"stop"` frame is decoded — before reading any subsequent frame or spawning
+    /// blocking teardown in [`Self::on_stop_with_token`].
+    ///
+    /// Implementations MUST NOT block (e.g. only latch an `AtomicBool` and bump a
+    /// monotonic session epoch). Returning a non-zero stop token allows
+    /// [`Self::on_stop_with_token`] to detect whether a newer session took ownership
+    /// before the blocking teardown worker acquired the lifecycle lock.
+    fn on_stop_immediate(&self, _session_id: &str, _reason: &str) -> u64 {
+        0
+    }
+
+    /// Handle an asynchronous `stop` cancellation teardown on the blocking thread pool.
     fn on_stop(&self, session_id: &str, reason: &str);
+
+    /// Handle an asynchronous `stop` cancellation teardown carrying the `stop_token`
+    /// returned synchronously by [`Self::on_stop_immediate`].
+    fn on_stop_with_token(&self, session_id: &str, reason: &str, _stop_token: u64) {
+        self.on_stop(session_id, reason);
+    }
 
     /// Handle an incoming binary [`MediaFrame`].
     fn on_media(&self, frame: MediaFrame);
@@ -461,27 +479,39 @@ where
                     };
 
                     if req.is_stop() {
-                        // Inline fast-path (< 100 us): never waits on heavy RPC workers.
+                        // Latch stop state synchronously inline BEFORE reading the next frame or
+                        // spawning blocking teardown so any pipelined `execute_action` frame
+                        // observes the stop immediately (< 100 us) with zero race window, while
+                        // blocking teardown runs on the blocking thread pool and never stalls
+                        // the Tokio reader loop.
                         let session_id = req
                             .params
                             .get("session_id")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                            .unwrap_or("")
+                            .to_string();
                         let reason = req
                             .params
                             .get("reason")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("user");
-                        state.handler.on_stop(session_id, reason);
-                        if req.id.is_some() {
-                            let resp = JsonRpcResponse::ok(
-                                req.id,
-                                serde_json::json!({ "stopped": true }),
-                            );
-                            if let Ok(wire) = WireFrame::rpc_response(&resp) {
-                                let _ = ctrl_tx.try_send(wire);
+                            .unwrap_or("user")
+                            .to_string();
+                        let stop_token = state.handler.on_stop_immediate(&session_id, &reason);
+                        let handler = Arc::clone(&state.handler);
+                        let tx = ctrl_tx.clone();
+                        let req_id = req.id;
+                        tokio::task::spawn_blocking(move || {
+                            handler.on_stop_with_token(&session_id, &reason, stop_token);
+                            if req_id.is_some() {
+                                let resp = JsonRpcResponse::ok(
+                                    req_id,
+                                    serde_json::json!({ "stopped": true }),
+                                );
+                                if let Ok(wire) = WireFrame::rpc_response(&resp) {
+                                    let _ = tx.try_send(wire);
+                                }
                             }
-                        }
+                        });
                     } else {
                         let handler = Arc::clone(&state.handler);
                         let tx = ctrl_tx.clone();
@@ -1119,5 +1149,344 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn confirm_request_does_not_head_of_line_block_dismiss_confirm_or_stop() {
+        struct ConfirmTestHandler {
+            pending: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+        }
+
+        impl BridgeHandler for ConfirmTestHandler {
+            fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+                match req.method.as_str() {
+                    "confirm_request" => {
+                        let (tx, rx) = std::sync::mpsc::channel::<String>();
+                        *self.pending.lock().unwrap() = Some(tx);
+                        let reason = rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap_or_else(|_| "timeout".to_string());
+                        JsonRpcResponse::ok(
+                            req.id,
+                            serde_json::json!({ "approved": false, "reason": reason }),
+                        )
+                    }
+                    "dismiss_confirm" => {
+                        if let Some(tx) = self.pending.lock().unwrap().take() {
+                            let _ = tx.send("dismissed".to_string());
+                        }
+                        JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true, "dismissed": true }))
+                    }
+                    _ => JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true })),
+                }
+            }
+
+            fn on_stop(&self, _session_id: &str, reason: &str) {
+                if let Some(tx) = self.pending.lock().unwrap().take() {
+                    let _ = tx.send(reason.to_string());
+                }
+            }
+
+            fn on_media(&self, _frame: MediaFrame) {}
+        }
+
+        let sock = temp_sock_path("confirm-hol");
+        let dir = sock.parent().unwrap().to_path_buf();
+        let token = generate_token();
+        let handler = Arc::new(ConfirmTestHandler {
+            pending: Mutex::new(None),
+        });
+        let handle = BridgeServer::start(
+            BridgeServerConfig::new(IpcEndpoint::UnixSocket(sock.clone()), token.clone()),
+            handler,
+        )
+        .expect("start bridge server");
+
+        let mut client = UnixStream::connect(&sock).await.expect("connect");
+        let auth = WireFrame::rpc_request(&JsonRpcRequest::auth(serde_json::json!(1), &token))
+            .unwrap();
+        write_wire_frame(&mut client, &auth).await.unwrap();
+        let _auth_resp = read_wire_frame(&mut client).await.unwrap();
+
+        // Send blocking confirm_request, then immediately send dismiss_confirm on the same socket.
+        let confirm_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(2)),
+            "confirm_request",
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &confirm_req).await.unwrap();
+
+        // Brief yield so confirm_request enters spawn_blocking, then send dismiss_confirm.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let dismiss_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(3)),
+            "dismiss_confirm",
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &dismiss_req).await.unwrap();
+
+        // Both responses must arrive promptly (< 1s, proving zero head-of-line blocking).
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let f = tokio::time::timeout(Duration::from_secs(1), read_wire_frame(&mut client))
+                .await
+                .expect("confirm_request must not block dismiss_confirm")
+                .unwrap();
+            let text = std::str::from_utf8(&f.body).unwrap();
+            responses.push(JsonRpcResponse::decode_ndjson(text).unwrap());
+        }
+
+        let confirm_resp = responses
+            .iter()
+            .find(|r| r.id == Some(serde_json::json!(2)))
+            .expect("confirm_request response");
+        assert_eq!(confirm_resp.result.as_ref().unwrap()["reason"], "dismissed");
+
+        let dismiss_resp = responses
+            .iter()
+            .find(|r| r.id == Some(serde_json::json!(3)))
+            .expect("dismiss_confirm response");
+        assert_eq!(dismiss_resp.result.as_ref().unwrap()["dismissed"], true);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_on_stop_does_not_stall_reader_loop_for_subsequent_rpcs() {
+        struct SlowStopHandler {
+            stop_delay: Duration,
+            stop_done: Notify,
+        }
+
+        impl BridgeHandler for SlowStopHandler {
+            fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+                JsonRpcResponse::ok(req.id, serde_json::json!({ "echo": req.method }))
+            }
+
+            fn on_stop(&self, _session_id: &str, _reason: &str) {
+                std::thread::sleep(self.stop_delay);
+                self.stop_done.notify_waiters();
+            }
+
+            fn on_media(&self, _frame: MediaFrame) {}
+        }
+
+        let sock = temp_sock_path("slow-stop");
+        let dir = sock.parent().unwrap().to_path_buf();
+        let token = generate_token();
+        let handler = Arc::new(SlowStopHandler {
+            stop_delay: Duration::from_millis(200),
+            stop_done: Notify::new(),
+        });
+        let handle = BridgeServer::start(
+            BridgeServerConfig::new(IpcEndpoint::UnixSocket(sock.clone()), token.clone()),
+            Arc::clone(&handler) as Arc<dyn BridgeHandler>,
+        )
+        .expect("start bridge server");
+
+        let mut client = UnixStream::connect(&sock).await.expect("connect");
+        let auth = WireFrame::rpc_request(&JsonRpcRequest::auth(serde_json::json!(1), &token))
+            .unwrap();
+        write_wire_frame(&mut client, &auth).await.unwrap();
+        let _auth_resp = read_wire_frame(&mut client).await.unwrap();
+
+        // Send a stop request (with id) that sleeps 200ms in `on_stop`, followed immediately
+        // by a fast `ping` RPC on the same connection.
+        let stop_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(2)),
+            "stop",
+            serde_json::json!({ "session_id": "s1", "reason": "user" }),
+        ))
+        .unwrap();
+        let ping_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(3)),
+            "ping",
+            serde_json::json!({}),
+        ))
+        .unwrap();
+
+        let t0 = Instant::now();
+        write_wire_frame(&mut client, &stop_req).await.unwrap();
+        write_wire_frame(&mut client, &ping_req).await.unwrap();
+
+        // `ping` must return well before the 200ms `on_stop` completes.
+        let first = tokio::time::timeout(Duration::from_millis(120), read_wire_frame(&mut client))
+            .await
+            .expect("ping must not be blocked by slow on_stop")
+            .expect("read ping frame");
+        let first_resp =
+            JsonRpcResponse::decode_ndjson(std::str::from_utf8(&first.body).unwrap()).unwrap();
+        assert_eq!(first_resp.id, Some(serde_json::json!(3)));
+        assert_eq!(first_resp.result, Some(serde_json::json!({ "echo": "ping" })));
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "ping took {:?}, expected it to bypass 200ms blocking on_stop",
+            t0.elapsed()
+        );
+
+        // And the `stop` response itself still arrives once `on_stop` finishes.
+        let second = tokio::time::timeout(Duration::from_secs(1), read_wire_frame(&mut client))
+            .await
+            .expect("stop response must arrive after on_stop finishes")
+            .expect("read stop frame");
+        let second_resp =
+            JsonRpcResponse::decode_ndjson(std::str::from_utf8(&second.body).unwrap()).unwrap();
+        assert_eq!(second_resp.id, Some(serde_json::json!(2)));
+        assert_eq!(second_resp.result, Some(serde_json::json!({ "stopped": true })));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_stop_immediate_latches_synchronously_before_pipelined_rpc() {
+        struct LatchStopHandler {
+            latched: AtomicBool,
+            stop_delay: Duration,
+        }
+
+        impl BridgeHandler for LatchStopHandler {
+            fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+                let is_latched = self.latched.load(Ordering::SeqCst);
+                JsonRpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "method": req.method, "latched": is_latched }),
+                )
+            }
+
+            fn on_stop_immediate(&self, _session_id: &str, reason: &str) -> u64 {
+                if reason == "emergency_stop" {
+                    self.latched.store(true, Ordering::SeqCst);
+                }
+                1
+            }
+
+            fn on_stop(&self, _session_id: &str, _reason: &str) {
+                std::thread::sleep(self.stop_delay);
+            }
+
+            fn on_media(&self, _frame: MediaFrame) {}
+        }
+
+        let sock = temp_sock_path("immediate-latch");
+        let dir = sock.parent().unwrap().to_path_buf();
+        let token = generate_token();
+        let handler = Arc::new(LatchStopHandler {
+            latched: AtomicBool::new(false),
+            stop_delay: Duration::from_millis(200),
+        });
+        let handle = BridgeServer::start(
+            BridgeServerConfig::new(IpcEndpoint::UnixSocket(sock.clone()), token.clone()),
+            Arc::clone(&handler) as Arc<dyn BridgeHandler>,
+        )
+        .expect("start bridge server");
+
+        let mut client = UnixStream::connect(&sock).await.expect("connect");
+        let auth = WireFrame::rpc_request(&JsonRpcRequest::auth(serde_json::json!(1), &token))
+            .unwrap();
+        write_wire_frame(&mut client, &auth).await.unwrap();
+        let _auth_resp = read_wire_frame(&mut client).await.unwrap();
+
+        // Pipeline an emergency stop immediately followed by an action RPC without waiting.
+        let stop_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(2)),
+            "stop",
+            serde_json::json!({ "session_id": "s1", "reason": "emergency_stop" }),
+        ))
+        .unwrap();
+        let action_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(3)),
+            "execute_action",
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &stop_req).await.unwrap();
+        write_wire_frame(&mut client, &action_req).await.unwrap();
+
+        let first = tokio::time::timeout(Duration::from_millis(120), read_wire_frame(&mut client))
+            .await
+            .expect("pipelined execute_action must not wait on 200ms on_stop")
+            .expect("read execute_action frame");
+        let first_resp =
+            JsonRpcResponse::decode_ndjson(std::str::from_utf8(&first.body).unwrap()).unwrap();
+        assert_eq!(first_resp.id, Some(serde_json::json!(3)));
+        assert_eq!(
+            first_resp.result,
+            Some(serde_json::json!({ "method": "execute_action", "latched": true })),
+            "on_stop_immediate must latch synchronously BEFORE pipelined execute_action runs"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_token_from_on_stop_immediate_is_forwarded_to_on_stop_with_token() {
+        struct TokenStopHandler {
+            epoch: AtomicU64,
+            seen_tokens: Mutex<Vec<u64>>,
+            stop_done: Notify,
+        }
+
+        impl BridgeHandler for TokenStopHandler {
+            fn on_rpc(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+                JsonRpcResponse::ok(req.id, serde_json::json!({ "ok": true }))
+            }
+
+            fn on_stop_immediate(&self, _session_id: &str, _reason: &str) -> u64 {
+                self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+            }
+
+            fn on_stop(&self, _session_id: &str, _reason: &str) {
+                panic!("on_stop_with_token should be called directly");
+            }
+
+            fn on_stop_with_token(&self, _session_id: &str, _reason: &str, stop_token: u64) {
+                self.seen_tokens.lock().unwrap().push(stop_token);
+                self.stop_done.notify_waiters();
+            }
+
+            fn on_media(&self, _frame: MediaFrame) {}
+        }
+
+        let sock = temp_sock_path("stop-token");
+        let dir = sock.parent().unwrap().to_path_buf();
+        let token = generate_token();
+        let handler = Arc::new(TokenStopHandler {
+            epoch: AtomicU64::new(41),
+            seen_tokens: Mutex::new(Vec::new()),
+            stop_done: Notify::new(),
+        });
+        let handle = BridgeServer::start(
+            BridgeServerConfig::new(IpcEndpoint::UnixSocket(sock.clone()), token.clone()),
+            Arc::clone(&handler) as Arc<dyn BridgeHandler>,
+        )
+        .expect("start bridge server");
+
+        let mut client = UnixStream::connect(&sock).await.expect("connect");
+        let auth = WireFrame::rpc_request(&JsonRpcRequest::auth(serde_json::json!(1), &token))
+            .unwrap();
+        write_wire_frame(&mut client, &auth).await.unwrap();
+        let _auth_resp = read_wire_frame(&mut client).await.unwrap();
+
+        let notified = handler.stop_done.notified();
+        let stop_req = WireFrame::rpc_request(&JsonRpcRequest::new(
+            Some(serde_json::json!(2)),
+            "stop",
+            serde_json::json!({ "session_id": "s1", "reason": "user" }),
+        ))
+        .unwrap();
+        write_wire_frame(&mut client, &stop_req).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("on_stop_with_token must run");
+
+        assert_eq!(handler.seen_tokens.lock().unwrap().as_slice(), &[42]);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

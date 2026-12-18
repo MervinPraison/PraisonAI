@@ -56,7 +56,7 @@ from typing import (
 if TYPE_CHECKING:
     from praisonaiagents.scheduler import ScheduleRunner, ScheduleJob
     from praisonaiagents.scheduler.models import DeliveryTarget
-    from praisonaiagents.scheduler.protocols import JobConditionProtocol
+    from praisonaiagents.scheduler.protocols import JobConditionProtocol, SessionActivityProtocol
 
     RunPolicy = Any  # optional wrapper ``praisonai.scheduler.run_policy.RunPolicy``
 
@@ -173,9 +173,11 @@ class ScheduledAgentExecutor:
         owner_id: Optional[str] = None,
         lease_seconds: float = 300.0,
         session_activity: Any = None,
+        _delivery_activity: Optional[Callable[["DeliveryTarget"], "SessionActivityProtocol"]] = None,
     ) -> None:
         self._runner = runner
         self._session_activity = session_activity
+        self._delivery_activity = _delivery_activity
         self._resolve = agent_resolver
         self._deliver = delivery_handler
         self._on_success = on_success
@@ -445,7 +447,11 @@ class ScheduledAgentExecutor:
             )
             return not bound
         try:
-            return is_session_idle(job, self._session_activity)
+            probe = self._session_activity
+            delivery = getattr(job, "delivery", None)
+            if not bound and self._delivery_activity and getattr(delivery, "session_id", None):
+                probe = self._delivery_activity(delivery)
+            return is_session_idle(job, probe)
         except Exception as e:
             logger.warning(
                 "Session activity probe failed for job '%s': %s",

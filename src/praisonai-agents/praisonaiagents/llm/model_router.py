@@ -61,7 +61,7 @@ class ModelRouter:
             name="gpt-4o-mini",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.00075,  # Average of $0.00015 input, $0.0006 output
+            cost_per_1k_tokens=0.000375,  # Average of $0.00015 input, $0.0006 output
             strengths=["speed", "cost-effective", "basic-reasoning"],
             capabilities=["text", "function-calling"],
             context_window=128000
@@ -87,10 +87,10 @@ class ModelRouter:
         
         # Mid-tier models for moderate complexity
         ModelProfile(
-            name="gpt-4o-mini",
+            name="gpt-4o",
             provider="openai",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
-            cost_per_1k_tokens=0.0075,  # Average of $0.0025 input, $0.01 output
+            cost_per_1k_tokens=0.00625,  # Average of $0.0025 input, $0.01 output
             strengths=["reasoning", "code-generation", "general-purpose"],
             capabilities=["text", "vision", "function-calling"],
             context_window=128000

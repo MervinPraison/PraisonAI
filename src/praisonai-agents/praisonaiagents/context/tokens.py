@@ -339,14 +339,20 @@ def estimate_message_tokens(message: Dict[str, Any], use_accurate: bool = False)
                 total += estimate_fn(str(part))
     
     # Tool calls
-    if "tool_calls" in message:
-        for tool_call in message.get("tool_calls", []):
-            if isinstance(tool_call, dict):
-                # Function name and arguments
-                func = tool_call.get("function", {})
-                total += estimate_fn(func.get("name", ""))
-                total += estimate_fn(func.get("arguments", ""))
-                total += 10  # Overhead for tool call structure
+    # ``tool_calls`` may be present but None (e.g. OpenAI SDK ``model_dump()``),
+    # and some providers return ``arguments`` as a dict rather than a JSON string.
+    for tool_call in message.get("tool_calls") or []:
+        if isinstance(tool_call, dict):
+            # Function name and arguments
+            func = tool_call.get("function") or {}
+            total += estimate_fn(str(func.get("name") or ""))
+            arguments = func.get("arguments")
+            if arguments is None:
+                arguments = ""
+            elif not isinstance(arguments, str):
+                arguments = json.dumps(arguments, default=str)
+            total += estimate_fn(arguments)
+            total += 10  # Overhead for tool call structure
     
     # Tool call ID (for tool responses)
     if "tool_call_id" in message:
@@ -461,7 +467,8 @@ def get_estimator(use_accurate: bool = False, model: str = "gpt-4") -> TokenEsti
     """Get or create a token estimator."""
     global _default_estimator
     
-    if _default_estimator is None or _default_estimator.use_accurate != use_accurate:
-        _default_estimator = TokenEstimatorImpl(use_accurate, model)
-    
-    return _default_estimator
+    estimator = _default_estimator
+    if estimator is None or estimator.use_accurate != use_accurate or estimator.model != model:
+        estimator = TokenEstimatorImpl(use_accurate, model)
+        _default_estimator = estimator
+    return estimator

@@ -62,6 +62,12 @@ from praisonai.computer.privacy import redact_a11y_tree
 
 logger = logging.getLogger(__name__)
 
+CLICK_PRE_MOVE_SETTLE_S: float = 0.018
+CLICK_HOLD_DWELL_S: float = 0.014
+DOUBLE_CLICK_GAP_S: float = 0.030
+LAUNCH_ACTIVATE_TIMEOUT_S: float = 1.0
+LAUNCH_ACTIVATE_POLL_S: float = 0.08
+
 # Unconditional 8 macOS modifier virtual keycodes:
 # Right Cmd (54), Left Cmd (55), Left Shift (56), Left Option (58),
 # Left Ctrl (59), Right Shift (60), Right Option (61), Right Ctrl (62).
@@ -355,6 +361,11 @@ class MacOSComputerDriver(BaseComputerDriver):
         paste_guard: Optional[UUIDPasteGuard] = None,
         manual_ax_ledger: Optional[ManualAccessibilityLedger] = None,
         app_history: Optional[ActiveApplicationHistory] = None,
+        click_pre_move_settle_s: float = CLICK_PRE_MOVE_SETTLE_S,
+        click_hold_dwell_s: float = CLICK_HOLD_DWELL_S,
+        double_click_gap_s: float = DOUBLE_CLICK_GAP_S,
+        launch_activate_timeout_s: float = LAUNCH_ACTIVATE_TIMEOUT_S,
+        launch_activate_poll_s: float = LAUNCH_ACTIVATE_POLL_S,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -364,6 +375,11 @@ class MacOSComputerDriver(BaseComputerDriver):
         self.app_history = app_history or ActiveApplicationHistory()
         self._manual_ax_ledger = manual_ax_ledger or ManualAccessibilityLedger()
         self._paste_guard = paste_guard
+        self._click_pre_move_settle_s: float = max(0.0, float(click_pre_move_settle_s))
+        self._click_hold_dwell_s: float = max(0.0, float(click_hold_dwell_s))
+        self._double_click_gap_s: float = max(0.0, float(double_click_gap_s))
+        self._launch_activate_timeout_s: float = max(0.0, float(launch_activate_timeout_s))
+        self._launch_activate_poll_s: float = max(0.005, float(launch_activate_poll_s))
         self._ax_ref_cache: Dict[str, Any] = {}
         self._ax_ref_identity: Dict[str, Dict[str, Any]] = {}
         self._ax_snapshot_counter: int = 0
@@ -1073,6 +1089,35 @@ class MacOSComputerDriver(BaseComputerDriver):
 
         return True, "+".join(tokens)
 
+    def _verify_app_activated(self, target_app: str) -> Tuple[bool, str]:
+        """Briefly poll ``frontmost_app()`` until ``target_app`` activates (skips if unprobeable)."""
+        if sys.platform != "darwin" or self._launch_activate_timeout_s <= 0.0:
+            return False, ""
+        from praisonai.computer.safety import matches_app_name
+
+        deadline = time.monotonic() + self._launch_activate_timeout_s
+        last_app = ""
+        first_probe = True
+        while True:
+            try:
+                _, fm_name = self.frontmost_app(exclude_self=False)
+            except Exception as exc:
+                logger.debug("launch activation probe failed: %s", exc)
+                return False, last_app
+            fm_clean = str(fm_name or "").strip()
+            if fm_clean:
+                last_app = fm_clean
+                if matches_app_name(fm_clean, target_app):
+                    return True, fm_clean
+            elif first_probe:
+                # Frontmost app unavailable (e.g. mocked subprocess with empty stdout); do not stall.
+                return False, ""
+            first_probe = False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False, last_app
+            time.sleep(min(self._launch_activate_poll_s, remaining))
+
     def _rung_hid_tagged(
         self,
         action: ComputerAction,
@@ -1099,26 +1144,54 @@ class MacOSComputerDriver(BaseComputerDriver):
             target_app = (action.app_name or action.text or "").strip()
             if not target_app:
                 return ActionResult(success=False, message="missing_app_name")
-            appkit = _try_appkit()
-            if appkit is not None:
-                ok = bool(appkit.NSWorkspace.sharedWorkspace().launchApplication_(target_app))
+            from ..safety import is_path_or_url_launch_target
+
+            if bool(action.metadata.get("is_url")) or (
+                is_path_or_url_launch_target(target_app)
+                and (":" in target_app and not target_app.startswith("/"))
+            ):
                 return ActionResult(
-                    success=ok,
-                    delivered_via="cg_hid_tagged" if ok else "",
-                    message=f"launch:{target_app}",
-                    metadata={"attempted": True},
+                    success=False,
+                    blocked_reason="url_launch_unsupported",
+                    message=f"url_launch_unsupported:{target_app}",
+                    metadata={"attempted": False},
                 )
-            proc = subprocess.run(
-                ["open", "-a", target_app],
-                capture_output=True,
-                timeout=5.0,
-            )
-            ok = proc.returncode == 0
+            ok = False
+            returncode: Optional[int] = None
+            method = "open"
+            try:
+                proc = subprocess.run(
+                    ["open", "-a", target_app],
+                    capture_output=True,
+                    timeout=5.0,
+                )
+                returncode = proc.returncode
+                ok = proc.returncode == 0
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug("open command failed for %r: %s", target_app, exc)
+                ok = False
+
+            if not ok:
+                appkit = _try_appkit()
+                if appkit is not None:
+                    method = "launch"
+                    ok = bool(
+                        appkit.NSWorkspace.sharedWorkspace().launchApplication_(target_app)
+                    )
+
+            meta: Dict[str, Any] = {"attempted": True}
+            if returncode is not None:
+                meta["returncode"] = returncode
+            if ok:
+                activated, active_app = self._verify_app_activated(target_app)
+                meta["activated"] = activated
+                if active_app:
+                    meta["frontmost_app"] = active_app
             return ActionResult(
                 success=ok,
                 delivered_via="cg_hid_tagged" if ok else "",
-                message=f"open:{target_app}",
-                metadata={"attempted": True, "returncode": proc.returncode},
+                message=f"{method}:{target_app}",
+                metadata=meta,
             )
 
         self._require_darwin()
@@ -1154,8 +1227,18 @@ class MacOSComputerDriver(BaseComputerDriver):
                     if verb == "right_click"
                     else quartz.kCGMouseButtonLeft
                 )
+                # Pre-move pointer to target so hover states & hit-targets settle before mousedown.
+                mv_ev = quartz.CGEventCreateMouseEvent(
+                    src, quartz.kCGEventMouseMoved, (gx, gy), quartz.kCGMouseButtonLeft
+                )
+                quartz.CGEventPost(quartz.kCGHIDEventTap, mv_ev)
+                if self._click_pre_move_settle_s > 0.0:
+                    time.sleep(self._click_pre_move_settle_s)
+
                 clicks = 2 if verb == "double_click" else 1
                 for n in range(1, clicks + 1):
+                    if n > 1 and self._double_click_gap_s > 0.0:
+                        time.sleep(self._double_click_gap_s)
                     d_ev = quartz.CGEventCreateMouseEvent(src, down_t, (gx, gy), btn)
                     u_ev = quartz.CGEventCreateMouseEvent(src, up_t, (gx, gy), btn)
                     quartz.CGEventSetIntegerValueField(
@@ -1165,6 +1248,8 @@ class MacOSComputerDriver(BaseComputerDriver):
                         u_ev, quartz.kCGMouseEventClickState, n
                     )
                     quartz.CGEventPost(quartz.kCGHIDEventTap, d_ev)
+                    if self._click_hold_dwell_s > 0.0:
+                        time.sleep(self._click_hold_dwell_s)
                     quartz.CGEventPost(quartz.kCGHIDEventTap, u_ev)
             return ActionResult(
                 success=True,
