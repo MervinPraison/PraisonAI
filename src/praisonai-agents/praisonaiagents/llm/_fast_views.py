@@ -68,62 +68,91 @@ def parse_completion(data):
 
 
 class _Tree:
-    """The JSON root shared by a completion's views, and its SDK object once built."""
+    """What a completion's views (and their shallow copies) share: an edit counter and handed-out lists."""
 
-    __slots__ = ("raw", "sdk", "lists")
+    __slots__ = ("version", "lists")
 
-    def __init__(self, raw):
-        self.raw, self.sdk, self.lists = raw, None, []  # lists: (JSON parent, name, list handed out)
+    def __init__(self):
+        self.version, self.lists = 0, []  # lists: (JSON parent, name, list handed out)
 
     def flush(self):
-        """Write in-place edits of handed-out lists back to the JSON; drop a stale SDK object."""
+        """Write in-place edits of handed-out lists back to the JSON."""
         for parent, name, items in self.lists:
             old = parent.get(name)
             if not isinstance(old, list) or len(old) != len(items) \
                     or any(a is not (b._raw if isinstance(b, FastView) else b) for a, b in zip(old, items)):
                 parent[name] = [v._raw if isinstance(v, FastView) else v for v in items]
-                self.sdk = None
+                self.version += 1
 
-    def __reduce__(self):  # copies and pickles carry the JSON, not the cached SDK object
-        self.flush()
-        return _Tree, (self.raw,)
+    def forget(self, parent, name):
+        """``parent[name]`` was assigned: the list handed out for it no longer counts."""
+        self.lists = [e for e in self.lists if not (e[0] is parent and e[1] == name)]
+
+    def __reduce__(self):  # copies and pickles start a fresh tree (FastView.__reduce__ flushed it)
+        return _Tree, ()
 
 
-def build_sdk_object(data):
-    """The object the openai SDK builds from a chat completion's JSON."""
-    from openai.types.chat import ChatCompletion
+def _child_class(parent_cls, name):
+    """The SDK model class of ``parent_cls.<name>`` (for a union, the function tool call)."""
+    key = (parent_cls, name)
+    cls = _CLASSES.get(key)
+    if cls is None:
+        import typing
+        import pydantic
+
+        def models(annotation):
+            if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
+                return [annotation]
+            return [m for arg in typing.get_args(annotation) for m in models(arg)]
+        found = models(parent_cls.model_fields[name].annotation)
+        cls = _CLASSES[key] = next((m for m in found if "function" in m.model_fields), found[0])
+    return cls
+
+
+_CLASSES = {}
+
+
+def build_sdk_object(data, cls=None):
+    """The object the openai SDK builds from this JSON (a ChatCompletion unless ``cls`` says otherwise)."""
+    if cls is None:
+        from openai.types.chat import ChatCompletion
+        cls = ChatCompletion
     try:
         from openai._models import construct_type
     except ImportError:  # a later SDK moved it: build the model through pydantic's public API
         try:
-            return ChatCompletion.model_validate(data)
+            return cls.model_validate(data)
         except ValueError:  # construct_type never validates; keep a response it would have accepted
-            return ChatCompletion.model_construct(**data)
-    return construct_type(type_=ChatCompletion, value=data)
+            return cls.model_construct(**data)
+    return construct_type(type_=cls, value=data)
 
 
 class FastView:
-    """One node of a chat completion; not a dict, like the SDK's objects."""
+    """One node of a chat completion; not a dict, like the SDK's objects.
 
-    __slots__ = ("_raw", "_kind", "_tree", "_path", "_kids")
+    Each view builds its own SDK object from its own JSON when one is needed
+    (``str``, ``model_dump``, ...), so edits anywhere in the tree, list edits
+    included, show up wherever the SDK object would show them.
+    """
+
+    __slots__ = ("_raw", "_kind", "_tree", "_origin", "_kids", "_cache")
 
     __hash__ = None  # unhashable, like the SDK's models
 
-    def __init__(self, raw, kind="ChatCompletion", tree=None, path=()):
-        for name, value in (("_raw", raw), ("_kind", kind), ("_tree", tree or _Tree(raw)),
-                            ("_path", path), ("_kids", {})):
+    def __init__(self, raw, kind="ChatCompletion", tree=None, origin=None):
+        for name, value in (("_raw", raw), ("_kind", kind), ("_tree", tree or _Tree()),
+                            ("_origin", origin), ("_kids", {}), ("_cache", (-1, None))):
             object.__setattr__(self, name, value)
 
     def _wrap(self, name, value):
         kind = _CHILD.get((self._kind, name))
         if kind is None:
             return value  # extras and non-model fields stay plain JSON, as on the SDK object
-        path = self._path + (name,)
+        origin = (self, name)
         if isinstance(value, dict):
-            return FastView(value, kind, self._tree, path)
+            return FastView(value, kind, self._tree, origin)
         if isinstance(value, list):
-            items = [FastView(v, kind, self._tree, path + (i,)) if isinstance(v, dict) else v
-                     for i, v in enumerate(value)]
+            items = [FastView(v, kind, self._tree, origin) if isinstance(v, dict) else v for v in value]
             self._tree.lists.append((self._raw, name, items))  # in-place edits reach model_dump()
             return items
         return value
@@ -148,25 +177,23 @@ class FastView:
     def __setattr__(self, name, value):
         if name.startswith("_"):
             raise AttributeError(name)
+        self._tree.forget(self._raw, name)
         self._raw[name] = value
         self._kids[name] = value  # read back as assigned, as on the SDK object
-        self._tree.sdk = None  # rebuild the SDK object on the next str()/model_dump()
+        self._tree.version += 1  # every SDK object built from this tree is stale
 
     def __reduce__(self):
-        return FastView, (self._raw, self._kind, self._tree, self._path)
+        self._tree.flush()
+        return FastView, (self._raw, self._kind, self._tree, self._origin)
 
     def __copy__(self):
         """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
         self._tree.flush()
-        root = _copy_path(self._tree.raw, self._path)  # only the dicts on the way down are new
-        node = root
-        for step in self._path:
-            node = node[step]
-        new = FastView(node, self._kind, _Tree(root), self._path)
+        new = FastView(dict(self._raw), self._kind, self._tree, self._origin)  # same tree: shared edits count
         object.__setattr__(new, "_kids", dict(self._kids))
         for name, value in new._kids.items():
             if isinstance(value, list) and _CHILD.get((self._kind, name)):
-                new._tree.lists.append((node, name, value))
+                self._tree.lists.append((new._raw, name, value))
         return new
 
     def __eq__(self, other):
@@ -178,29 +205,30 @@ class FastView:
             return self._sdk_object() == other
         return NotImplemented
 
+    def _sdk_class(self):
+        if self._origin is None:
+            return None  # ChatCompletion
+        parent, name = self._origin
+        parent_cls = parent._sdk_class()
+        if parent_cls is None:
+            from openai.types.chat import ChatCompletion
+            parent_cls = ChatCompletion
+        return _child_class(parent_cls, name)
+
     def _sdk_object(self):
         tree = self._tree
         tree.flush()
-        if tree.sdk is None:
-            tree.sdk = build_sdk_object(tree.raw)
-        node = tree.sdk
-        for step in self._path:
-            node = node[step] if isinstance(step, int) else getattr(node, step)
-        return node
+        version, obj = self._cache
+        if version != tree.version or obj is None:
+            obj = build_sdk_object(to_sdk(self._raw), self._sdk_class())  # assigned views become SDK objects
+            object.__setattr__(self, "_cache", (tree.version, obj))
+        return obj
 
     def __repr__(self):
         return repr(self._sdk_object())
 
     def __str__(self):
         return str(self._sdk_object())
-
-
-def _copy_path(node, path):
-    """``node`` copied one level, and each container along ``path`` below it."""
-    new = dict(node) if isinstance(node, dict) else list(node)
-    if path:
-        new[path[0]] = _copy_path(node[path[0]], path[1:])
-    return new
 
 
 def to_sdk(value):

@@ -840,3 +840,24 @@ def test_close_during_backoff_stops_the_next_attempt(monkeypatch, transport):
         assert len(server.requests) == 1
     finally:
         server.close()
+
+
+def test_list_edits_reassignments_and_shared_copies_match_the_sdk(monkeypatch, transport):
+    import copy
+    second = {**TOOL_CALL, "id": "call_2"}
+    script = [(200, {}, completion(None, [TOOL_CALL, second]))]
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, script, _plain_create)
+    results = []
+    for response in (fast, sdk):
+        message = response.choices[0].message
+        message.tool_calls  # handed out, then replaced
+        message.tool_calls = message.tool_calls[1:]
+        kept = message.tool_calls[0]
+        shallow = copy.copy(message)
+        shallow.model_dump()  # cached, then a shared child changes
+        kept.function.name = "renamed"
+        results.append((response.model_dump(), kept.model_dump(), shallow.model_dump(), str(kept)))
+        message.tool_calls.reverse()
+        message.tool_calls.clear()
+        results.append(response.model_dump())
+    assert results[:2] == results[2:]
