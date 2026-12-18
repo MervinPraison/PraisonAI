@@ -200,7 +200,9 @@ def _parse_verdict(response_text: str) -> str:
     """
     text = (response_text or "").translate(_APOSTROPHE_TRANSLATION).upper()
     tokens = _VERDICT_TOKEN_RE.findall(text)
-    token_set = set(tokens)
+    # Base-word set so a possessive verdict ("DENY'S my answer") still
+    # counts as a competing verdict, like "NO'S" counts as a negation.
+    token_set = {token.split("'", 1)[0] for token in tokens}
     has_approve = "APPROVE" in token_set
     has_deny = "DENY" in token_set
     has_escalate = "ESCALATE" in token_set

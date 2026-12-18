@@ -281,6 +281,9 @@ class TestVerdictParser:
         assert _parse_verdict("I won`t approve this") == "DENY"
         # Possessive-style negation still counts.
         assert _parse_verdict("APPROVE? No's my answer.") == "DENY"
+        # Possessive-style competing verdict still counts (any apostrophe).
+        assert _parse_verdict("APPROVE? DENY\u2018s my answer.") == "DENY"
+        assert _parse_verdict("APPROVE? DENY's my answer.") == "DENY"
         # Apostrophe-free contractions are negations too.
         assert _parse_verdict("I wont approve this") == "DENY"
         assert _parse_verdict("Approve? Havent decided.") == "DENY"
