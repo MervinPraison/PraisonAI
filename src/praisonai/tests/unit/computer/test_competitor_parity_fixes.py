@@ -643,5 +643,8 @@ def test_tier0_grammar_handles_window_suffix_and_duplex_correction_wrapper() -> 
     assert a_corr.verb == "launch"
     assert a_corr.app_name == "Terminal"
 
+    # Unknown window/app phrases still return None (no mangling or false launch)
+    assert g.parse("Open unknown window.") is None
+
     # Regular semicolon compound commands still escalate to VLM planner
     assert g.parse("Open terminal; run ls") is None

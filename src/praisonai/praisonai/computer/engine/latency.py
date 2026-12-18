@@ -255,13 +255,18 @@ def _normalize_launch_target(
             break
         target = updated
     target = re.sub(r"[.!?]+$", "", target).strip().strip("\"'")
-    target = re.sub(r"\s+(?:app|application|window)$", "", target, flags=re.IGNORECASE).strip()
     if not target or target.lower() in _BARE_LAUNCH_DETERMINERS:
         return None
     is_url = bool(_URL_HINT_RE.match(target))
     if is_url:
         return target, True
     canonical = _is_known_or_installed_app(target, platform_name=platform_name)
+    if canonical is None:
+        stripped = re.sub(
+            r"\s+(?:app|application|window)$", "", target, flags=re.IGNORECASE
+        ).strip()
+        if stripped and stripped != target and stripped.lower() not in _BARE_LAUNCH_DETERMINERS:
+            canonical = _is_known_or_installed_app(stripped, platform_name=platform_name)
     if canonical is None:
         return None
     return canonical, False

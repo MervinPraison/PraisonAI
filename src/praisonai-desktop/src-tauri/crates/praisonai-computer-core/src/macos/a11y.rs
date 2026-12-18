@@ -20,9 +20,8 @@ pub const MAX_SECURE_RECT_SCAN_NODES: usize = 16384;
 
 /// Wall-clock safety deadline (ms) for [`scan_secure_rects_macos_for_display`] so a hung
 /// remote Accessibility server can never stall screen capture while real WebKit/Electron
-/// windows (e.g. 783+ nodes in PraisonAI Desktop) finish scanning cleanly without false
-/// fail-closed truncation.
-pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 750;
+/// windows (e.g. 783+ nodes in PraisonAI Desktop, ~107 ms batched) finish scanning cleanly.
+pub const SECURE_RECT_SCAN_DEADLINE_MS: u64 = 400;
 
 /// Per-call Mach IPC messaging timeout (seconds) applied to `AXUIElement`s during
 /// [`scan_secure_rects_macos_for_display`] so a hung remote app cannot stall past the budget.
@@ -745,12 +744,10 @@ impl MacAxSecureScanSource {
         let s_role = objc2_foundation::NSString::from_str("AXRole");
         let s_subrole = objc2_foundation::NSString::from_str("AXSubrole");
         let s_vis = objc2_foundation::NSString::from_str("AXVisibleChildren");
-        let s_children = objc2_foundation::NSString::from_str("AXChildren");
-        let ptrs: [*const std::ffi::c_void; 4] = [
+        let ptrs: [*const std::ffi::c_void; 3] = [
             std::ptr::from_ref(&*s_role).cast::<std::ffi::c_void>(),
             std::ptr::from_ref(&*s_subrole).cast::<std::ffi::c_void>(),
             std::ptr::from_ref(&*s_vis).cast::<std::ffi::c_void>(),
-            std::ptr::from_ref(&*s_children).cast::<std::ffi::c_void>(),
         ];
         let scan_attrs_array = unsafe {
             let arr = ax_ffi::CFArrayCreate(
@@ -766,6 +763,25 @@ impl MacAxSecureScanSource {
             scan_attrs_array,
             read_failed: std::cell::Cell::new(false),
         }
+    }
+
+    fn read_node_scan_attrs_fallback(
+        &self,
+        node: &OwnedCf,
+    ) -> (String, Option<String>, Option<Vec<OwnedCf>>) {
+        let role = self.role(node);
+        let subrole = self.subrole(node);
+        if self.had_read_failure()
+            || is_secure_a11y_node(&role, subrole.as_deref())
+            || should_prune_secure_scan_role(&role)
+        {
+            return (role, subrole, None);
+        }
+        let children = self
+            .visible_children(node)
+            .filter(|v| !v.is_empty())
+            .or_else(|| self.children(node).filter(|v| !v.is_empty()));
+        (role, subrole, children)
     }
 
     fn inspect_multi_slot_error(&self, val_ptr: *const std::ffi::c_void) -> bool {
@@ -941,21 +957,12 @@ impl SecureScanSource for MacAxSecureScanSource {
         node: &Self::Node,
     ) -> (String, Option<String>, Option<Vec<Self::Node>>) {
         let Some(attrs_arr) = self.scan_attrs_array.as_ref() else {
-            let role = self.role(node);
-            let subrole = self.subrole(node);
-            if self.had_read_failure()
-                || is_secure_a11y_node(&role, subrole.as_deref())
-                || should_prune_secure_scan_role(&role)
-            {
-                return (role, subrole, None);
-            }
-            let children = self
-                .visible_children(node)
-                .filter(|v| !v.is_empty())
-                .or_else(|| self.children(node).filter(|v| !v.is_empty()));
-            return (role, subrole, children);
+            return self.read_node_scan_attrs_fallback(node);
         };
 
+        // Batch [AXRole, AXSubrole, AXVisibleChildren] in one Mach IPC; only fetch
+        // AXChildren lazily when AXVisibleChildren is absent/empty so huge AXTables
+        // never pay for off-screen rows or false-fail when visible children succeeded.
         let mut out_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let err = unsafe {
             ax_ffi::AXUIElementCopyMultipleAttributeValues(
@@ -968,22 +975,24 @@ impl SecureScanSource for MacAxSecureScanSource {
         if err != ax_ffi::AX_ERROR_SUCCESS {
             if is_incomplete_ax_error(err) {
                 self.read_failed.set(true);
+                return (String::new(), None, None);
             }
-            return (String::new(), None, None);
+            // Non-timeout error (e.g. kAXErrorNotImplemented / kAXErrorAttributeUnsupported):
+            // fall back to individual attribute reads so subtrees are never silently skipped.
+            return self.read_node_scan_attrs_fallback(node);
         }
         let Some(vals) = (unsafe { OwnedCf::from_owned(out_ptr) }) else {
-            return (String::new(), None, None);
+            return self.read_node_scan_attrs_fallback(node);
         };
         unsafe {
             if ax_ffi::CFGetTypeID(vals.as_ptr()) != ax_ffi::CFArrayGetTypeID()
-                || ax_ffi::CFArrayGetCount(vals.as_ptr()) < 4
+                || ax_ffi::CFArrayGetCount(vals.as_ptr()) < 3
             {
-                return (String::new(), None, None);
+                return self.read_node_scan_attrs_fallback(node);
             }
             let p_role = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 0);
             let p_subrole = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 1);
             let p_vis = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 2);
-            let p_children = ax_ffi::CFArrayGetValueAtIndex(vals.as_ptr(), 3);
 
             let _ = self.inspect_multi_slot_error(p_role);
             let _ = self.inspect_multi_slot_error(p_subrole);
@@ -1015,31 +1024,33 @@ impl SecureScanSource for MacAxSecureScanSource {
             }
 
             let _ = self.inspect_multi_slot_error(p_vis);
-            let _ = self.inspect_multi_slot_error(p_children);
             if self.had_read_failure() {
                 return (role, subrole, None);
             }
 
-            let extract_children = |arr_ptr: *const std::ffi::c_void| -> Option<Vec<OwnedCf>> {
-                if arr_ptr.is_null() || ax_ffi::CFGetTypeID(arr_ptr) != ax_ffi::CFArrayGetTypeID() {
-                    return None;
-                }
-                let count = ax_ffi::CFArrayGetCount(arr_ptr);
-                if count <= 0 {
-                    return None;
-                }
-                let mut out = Vec::with_capacity(count as usize);
-                for idx in 0..count {
-                    let child_ptr = ax_ffi::CFArrayGetValueAtIndex(arr_ptr, idx);
-                    if let Some(child) = OwnedCf::from_borrowed(child_ptr) {
-                        ax_set_messaging_timeout(&child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
-                        out.push(child);
+            let vis_children = if !p_vis.is_null()
+                && ax_ffi::CFGetTypeID(p_vis) == ax_ffi::CFArrayGetTypeID()
+            {
+                let count = ax_ffi::CFArrayGetCount(p_vis);
+                if count > 0 {
+                    let mut out = Vec::with_capacity(count as usize);
+                    for idx in 0..count {
+                        let child_ptr = ax_ffi::CFArrayGetValueAtIndex(p_vis, idx);
+                        if let Some(child) = OwnedCf::from_borrowed(child_ptr) {
+                            ax_set_messaging_timeout(&child, SECURE_RECT_SCAN_AX_TIMEOUT_SECS);
+                            out.push(child);
+                        }
                     }
+                    if out.is_empty() { None } else { Some(out) }
+                } else {
+                    None
                 }
-                if out.is_empty() { None } else { Some(out) }
+            } else {
+                None
             };
 
-            let children = extract_children(p_vis).or_else(|| extract_children(p_children));
+            let children = vis_children
+                .or_else(|| self.children(node).filter(|v| !v.is_empty()));
             (role, subrole, children)
         }
     }
@@ -2122,5 +2133,63 @@ mod tests {
                 "interactive/content role `{interactive}` should always be emitted"
             );
         }
+    }
+
+    #[test]
+    fn batched_read_node_scan_attrs_propagates_read_failure_fail_closed() {
+        struct BatchedFailSource {
+            failed: std::cell::Cell<bool>,
+        }
+        impl SecureScanSource for BatchedFailSource {
+            type Node = usize;
+            fn nodes_equal(&self, a: &usize, b: &usize) -> bool {
+                a == b
+            }
+            fn focused_element(&self) -> Option<usize> {
+                None
+            }
+            fn focused_window(&self) -> Option<usize> {
+                Some(1)
+            }
+            fn main_window(&self) -> Option<usize> {
+                None
+            }
+            fn all_windows(&self) -> Option<Vec<usize>> {
+                Some(vec![1])
+            }
+            fn role(&self, _node: &usize) -> String {
+                "AXWindow".to_string()
+            }
+            fn subrole(&self, _node: &usize) -> Option<String> {
+                None
+            }
+            fn logical_bounds(&self, _node: &usize) -> Option<(f64, f64, f64, f64)> {
+                Some((0.0, 0.0, 100.0, 30.0))
+            }
+            fn visible_children(&self, _node: &usize) -> Option<Vec<usize>> {
+                None
+            }
+            fn children(&self, _node: &usize) -> Option<Vec<usize>> {
+                None
+            }
+            fn had_read_failure(&self) -> bool {
+                self.failed.get()
+            }
+            fn read_node_scan_attrs(
+                &self,
+                node: &usize,
+            ) -> (String, Option<String>, Option<Vec<usize>>) {
+                if *node == 1 {
+                    return ("AXWindow".to_string(), None, Some(vec![2]));
+                }
+                self.failed.set(true);
+                (String::new(), None, None)
+            }
+        }
+        let src = BatchedFailSource {
+            failed: std::cell::Cell::new(false),
+        };
+        let res = scan_secure_rects_bfs(&src, (0.0, 0.0, 1440.0, 900.0), 100, || false);
+        assert!(res.truncated, "batched scan read failure must fail closed");
     }
 }
