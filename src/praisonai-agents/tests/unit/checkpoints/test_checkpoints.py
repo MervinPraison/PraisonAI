@@ -495,6 +495,76 @@ class TestCheckpointService:
             assert f.read() == b"small"
 
     @pytest.mark.asyncio
+    async def test_service_restore_rejects_oversized_file_inside_obstructing_dir(
+        self, temp_workspace, temp_storage
+    ):
+        """Target has file ``data``; live ``data/big`` is oversized.
+
+        Regression: the guard only checked tracked paths themselves, saw a
+        directory at ``data``, and skipped it — then ``reset --hard``
+        deleted the oversized file inside to place the target file.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data")
+        with open(data, "w") as f:
+            f.write("small")
+        base = await service.save("file data")
+        assert base.success
+
+        os.remove(data)
+        os.mkdir(data)
+        big = os.path.join(data, "big")
+        with open(big, "w") as f:
+            f.write("x" * 100)
+
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert os.path.join("data", "big") in rejected.error
+        with open(big) as f:
+            assert f.read() == "x" * 100
+
+    @pytest.mark.asyncio
+    async def test_service_restore_rejects_oversized_file_obstructing_dir(
+        self, temp_workspace, temp_storage
+    ):
+        """Target has ``data/old``; live ``data`` is an oversized file.
+
+        Regression: the guard checked ``data/old`` (not a live file) and
+        skipped it — then ``reset --hard`` deleted the oversized ``data``
+        file to recreate the target directory.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data")
+        os.mkdir(data)
+        with open(os.path.join(data, "old"), "w") as f:
+            f.write("old")
+        base = await service.save("dir data")
+        assert base.success
+
+        os.remove(os.path.join(data, "old"))
+        os.rmdir(data)
+        with open(data, "w") as f:
+            f.write("y" * 100)
+
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert "data" in rejected.error
+        with open(data) as f:
+            assert f.read() == "y" * 100
+
+    @pytest.mark.asyncio
     async def test_service_list_checkpoints(self, temp_workspace, temp_storage):
         """Test listing checkpoints."""
         service = CheckpointService(

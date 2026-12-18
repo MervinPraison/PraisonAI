@@ -618,9 +618,12 @@ class CheckpointService:
     async def _oversized_restore_conflicts(self, checkpoint_id: str) -> List[str]:
         """Oversized live files `reset --hard checkpoint_id` would destroy.
 
-        A path is at risk only when HEAD or the target tracks it (untracked
+        A path is at risk when HEAD or the target tracks it (untracked
         oversized files survive the reset) and its live content matches
-        neither blob, so no checkpoint holds a recoverable copy.
+        neither blob, so no checkpoint holds a recoverable copy. File/dir
+        type changes obstruct too: an oversized file where the target needs
+        a directory, or oversized files inside a directory where the target
+        needs a file, are deleted by the reset just the same.
         """
         max_size = self.config.max_file_size
         if not max_size or max_size <= 0:
@@ -643,8 +646,29 @@ class CheckpointService:
         except RuntimeError:
             head = {}
 
+        # Candidates: tracked paths themselves, plus obstruction around
+        # target paths only — a live file where the target needs a
+        # directory, or live files inside a directory where the target
+        # needs a file. HEAD-only obstructions survive the reset.
+        candidates = set(target) | set(head)
+        for path in target:
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                candidates.add("/".join(parts[:i]))
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+                for root, dirs, files in os.walk(abs_path):
+                    dirs[:] = [
+                        d for d in dirs
+                        if not os.path.islink(os.path.join(root, d))
+                    ]
+                    for name in files:
+                        candidates.add(os.path.relpath(
+                            os.path.join(root, name), self.config.workspace_dir
+                        ))
+
         conflicts = []
-        for path in sorted(set(target) | set(head)):
+        for path in sorted(candidates):
             abs_path = os.path.join(self.config.workspace_dir, path)
             if os.path.islink(abs_path) or not os.path.isfile(abs_path):
                 continue
