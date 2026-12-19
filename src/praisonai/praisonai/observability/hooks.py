@@ -32,6 +32,8 @@ class ObservabilityRun:
     prev_emitter: Any = None
     own_emitter: Any = None
     _emitter_swapped: bool = False
+    # Run-scoped context-emitter activation (Langfuse owner), restored at finalize.
+    context_emitter_activation: Any = None
     agentops_session: Any = None
     # Which AgentOps teardown this run owns:
     #   "session" -> end THIS run's ``agentops_session`` handle only;
@@ -240,8 +242,17 @@ def init_observability(
 
     _push_run(run)
 
+    # Wire Langfuse context observability through its single owner. No-op unless
+    # PRAISONAI_OBSERVE=langfuse; telemetry failures must never break the run.
+    # Preserve any already-active context emitter (e.g. the replay recorder)
+    # through fanout and remember the activation for teardown.
+    try:
+        from .langfuse import activate_context_emitter
+        run.context_emitter_activation = activate_context_emitter()
+    except Exception:  # noqa: BLE001 -- telemetry must not crash the caller
+        logger.debug("Langfuse observability setup failed", exc_info=True)
+
     # Future: Add other observability providers here
-    # _init_langfuse(framework_tag, tags)
     # _init_wandb(framework_tag, tags)
     return run
 
@@ -330,12 +341,19 @@ def finalize_observability(
                 except ValueError:
                     pass
 
+    activation = getattr(run, "context_emitter_activation", None)
+    if activation is not None:
+        try:
+            activation.restore()
+        except Exception:  # noqa: BLE001 -- telemetry teardown must not crash
+            logger.debug("failed to restore context emitter", exc_info=True)
+        run.context_emitter_activation = None
+
     run.sinks = []
     run.own_emitter = None
     run._emitter_swapped = False
 
     # Future: Add other observability providers here
-    # _end_langfuse(status)
     # _end_wandb(status)
 
 

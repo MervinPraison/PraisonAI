@@ -23,31 +23,36 @@ from praisonai_code.llm.env import DEFAULT_FALLBACK_MODEL as _DEFAULT_MODEL
 
 
 def _setup_langfuse_observability(*, verbose: bool = False) -> None:
-    """Set up Langfuse observability by wiring TraceSink to action emitter."""
+    """Set up Langfuse observability through the shared observability owner.
+
+    Action-level tracing keeps its own TraceEmitter over the owner's cached
+    sink, while context-level tracing installs the owner's emitter instead of
+    creating a second Langfuse sink/bridge beside it.
+    """
     try:
         from praisonai_code._wrapper_bridge import import_wrapper_module
+        import atexit
+
         langfuse = import_wrapper_module("praisonai.observability.langfuse")
         if langfuse is None:
             return
-        LangfuseSink = langfuse.LangfuseSink
+        sink = langfuse.get_sink(force=True)
+        if sink is None:
+            return
+
         from praisonaiagents.trace.protocol import TraceEmitter, set_default_emitter
-        from praisonaiagents.trace.context_events import ContextTraceEmitter, set_context_emitter
-        import atexit
-        
-        # Create LangfuseSink (auto-reads env vars)
-        sink = LangfuseSink()
-        
+
         # Set up action-level trace emitter (covers RouterAgent / PlanningAgent)
         emitter = TraceEmitter(sink=sink, enabled=True)
         set_default_emitter(emitter)
-        
+
         # Set up context-level trace emitter (captures Agent.start() lifecycle)
-        context_emitter = ContextTraceEmitter(sink=sink.context_sink(), enabled=True)
-        set_context_emitter(context_emitter)
-        
-        # Register atexit close for the sink
+        # via the observability owner so later observability sessions reuse it.
+        langfuse.install_context_emitter(force=True)
+
+        # Register atexit close for the owner's cached sink
         atexit.register(sink.close)
-        
+
     except ImportError:
         # Gracefully degrade if Langfuse not installed
         pass

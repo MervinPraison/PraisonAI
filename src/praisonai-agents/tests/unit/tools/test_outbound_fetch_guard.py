@@ -156,7 +156,7 @@ OPERATOR = frozenset({
     "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._make_request::urlopen",
     "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._stream_request::urlopen",
     "praisonai/praisonai/cli/features/tools.py::ToolsHandler.action_add::urlopen",
-    "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient.__init__::requests.Session",
+    "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient._get_session::requests.Session",
     # `praisonai.computer` realtime & vision: operator-configured endpoint/base_url (default vendor/local).
     "praisonai/praisonai/computer/realtime/gemini_live.py::GeminiLiveSession._open_websocket::aiohttp.ClientSession",
     "praisonai/praisonai/computer/realtime/ollama_vision.py::_http_post_json::urlopen",

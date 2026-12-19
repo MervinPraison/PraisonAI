@@ -17,12 +17,19 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from praisonaiagents.trace.protocol import ActionEvent, ActionEventType, TraceSinkProtocol
+from praisonai.observability import langfuse as langfuse_obs
 from praisonai.observability.langfuse import LangfuseSink, LangfuseSinkConfig, _ContextToActionBridge
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _reset_langfuse_owner():
+    langfuse_obs.reset_langfuse_observability_for_tests()
+    yield
+    langfuse_obs.reset_langfuse_observability_for_tests()
 
 def _make_event(event_type, agent_name="agent1", **kwargs):
     """Create an ActionEvent for testing."""
@@ -348,8 +355,8 @@ class TestContextToActionBridge:
         bridge = sink.context_sink()
         
         # First create agent span
-        sink._spans["test-agent-test-agent"] = MagicMock()
-        sink._traces["test-agent-test-agent"] = MagicMock()
+        sink._spans["test-session:test-agent-test-agent"] = MagicMock()
+        sink._traces["test-session:test-agent-test-agent"] = MagicMock()
         
         context_event = ContextEvent(
             event_type=ContextEventType.AGENT_END,
@@ -362,7 +369,7 @@ class TestContextToActionBridge:
         bridge.emit(context_event)
         
         # Should end the agent span
-        mock_span = sink._spans.get("test-agent-test-agent")
+        mock_span = sink._spans.get("test-session:test-agent-test-agent")
         if mock_span:
             mock_span.end.assert_called_once()
     
@@ -375,7 +382,7 @@ class TestContextToActionBridge:
         
         # Create parent agent span
         mock_parent_span = MagicMock()
-        sink._spans["test-agent-test-agent"] = mock_parent_span
+        sink._spans["test-session:test-agent-test-agent"] = mock_parent_span
         
         context_event = ContextEvent(
             event_type=ContextEventType.TOOL_CALL_START,
@@ -401,7 +408,7 @@ class TestContextToActionBridge:
         
         # Create tool span that should be ended
         mock_tool_span = MagicMock()
-        sink._tool_stacks[("test-agent-test-agent", "search")] = [mock_tool_span]
+        sink._tool_stacks[("test-session:test-agent-test-agent", "search")] = [mock_tool_span]
         
         context_event = ContextEvent(
             event_type=ContextEventType.TOOL_CALL_END,
@@ -424,7 +431,7 @@ class TestContextToActionBridge:
         
         # Create parent agent span
         mock_parent_span = MagicMock()
-        sink._spans["test-agent-test-agent"] = mock_parent_span
+        sink._spans["test-session:test-agent-test-agent"] = mock_parent_span
         
         context_event = ContextEvent(
             event_type=ContextEventType.LLM_REQUEST,
@@ -493,3 +500,180 @@ class TestContextToActionBridge:
         sink._client.flush.reset_mock()
         bridge.close()
         sink._client.flush.assert_not_called()
+
+
+    def test_bridge_scopes_overlapping_runs_by_activation_key(self):
+        """Two overlapping runs with the same agent name keep separate spans."""
+        from praisonai.observability import langfuse as langfuse_obs
+        from praisonaiagents.trace.context_events import ContextEvent, ContextEventType
+
+        sink = _make_sink_with_mock_client()
+        bridge = sink.context_sink()
+        span_a, span_b = MagicMock(), MagicMock()
+        sink._client.start_observation.side_effect = [span_a, span_b]
+
+        token_a = langfuse_obs._active_run_key_var.set("run-a")
+        try:
+            bridge.emit(ContextEvent(
+                event_type=ContextEventType.AGENT_START,
+                timestamp=time.time(),
+                session_id="shared-session",
+                agent_name="Researcher",
+                data={"input": "A"},
+            ))
+        finally:
+            langfuse_obs._active_run_key_var.reset(token_a)
+
+        token_b = langfuse_obs._active_run_key_var.set("run-b")
+        try:
+            bridge.emit(ContextEvent(
+                event_type=ContextEventType.AGENT_START,
+                timestamp=time.time(),
+                session_id="shared-session",
+                agent_name="Researcher",
+                data={"input": "B"},
+            ))
+        finally:
+            langfuse_obs._active_run_key_var.reset(token_b)
+
+        assert len(sink._spans) == 2
+        assert any("run-a" in key for key in sink._spans)
+        assert any("run-b" in key for key in sink._spans)
+
+        token_a = langfuse_obs._active_run_key_var.set("run-a")
+        try:
+            bridge.emit(ContextEvent(
+                event_type=ContextEventType.AGENT_END,
+                timestamp=time.time(),
+                session_id="shared-session",
+                agent_name="Researcher",
+                data={"output": "A done"},
+            ))
+        finally:
+            langfuse_obs._active_run_key_var.reset(token_a)
+
+        span_a.end.assert_called_once()
+        span_b.end.assert_not_called()
+        assert len(sink._spans) == 1
+
+
+# ---------------------------------------------------------------------------
+# Process-wide owner tests
+# ---------------------------------------------------------------------------
+
+class TestLangfuseOwner:
+    def test_get_sink_noop_when_observe_not_langfuse(self, monkeypatch):
+        monkeypatch.delenv("PRAISONAI_OBSERVE", raising=False)
+        monkeypatch.setattr(
+            langfuse_obs,
+            "LangfuseSink",
+            lambda *a, **k: pytest.fail("LangfuseSink must not be constructed"),
+        )
+        assert langfuse_obs.get_sink() is None
+        assert langfuse_obs.install_context_emitter() is None
+        assert langfuse_obs.get_context_emitter() is None
+
+    def test_get_sink_caches_single_instance(self, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+        instances = []
+
+        class FakeSink:
+            def __init__(self):
+                instances.append(self)
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+
+        first = langfuse_obs.get_sink()
+        second = langfuse_obs.get_sink()
+
+        assert first is second
+        assert len(instances) == 1
+
+    def test_install_context_emitter_caches_single_emitter(self, monkeypatch):
+        import sys
+        import types
+
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+        sink_instances = []
+        bridge_instances = []
+        emitter_instances = []
+        set_calls = []
+        state = {"current": None}
+
+        class FakeBridge:
+            pass
+
+        class FakeSink:
+            def __init__(self):
+                self.bridge = FakeBridge()
+                bridge_instances.append(self.bridge)
+                sink_instances.append(self)
+
+            def context_sink(self):
+                return self.bridge
+
+        class FakeEmitter:
+            def __init__(self, sink, enabled):
+                self.sink = sink
+                self.enabled = enabled
+                emitter_instances.append(self)
+
+        def _set_emitter(emitter):
+            set_calls.append(emitter)
+            state["current"] = emitter
+            return object()
+
+        def _reset_emitter(token):
+            state["current"] = None
+
+        fake_context_events = types.ModuleType("praisonaiagents.trace.context_events")
+        fake_context_events.ContextTraceEmitter = FakeEmitter
+        fake_context_events.set_context_emitter = _set_emitter
+        fake_context_events.get_context_emitter = lambda: state["current"]
+        fake_context_events.reset_context_emitter = _reset_emitter
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+        monkeypatch.setitem(sys.modules, "praisonaiagents.trace.context_events", fake_context_events)
+
+        first = langfuse_obs.install_context_emitter()
+        second = langfuse_obs.install_context_emitter()
+
+        assert first is second
+        assert len(sink_instances) == 1
+        assert len(bridge_instances) == 1
+        assert len(emitter_instances) == 1
+        # ContextEvents must be delivered through the bridge, not the raw sink.
+        assert first.sink is bridge_instances[0]
+        assert first.sink is not sink_instances[0]
+        assert set_calls == [first]
+        assert langfuse_obs.get_context_emitter() is first
+
+    def test_get_sink_degrades_when_langfuse_package_missing(self, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+
+        def _missing():
+            raise ImportError("Langfuse is not installed")
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", _missing)
+
+        assert langfuse_obs.get_sink() is None
+        assert langfuse_obs.install_context_emitter() is None
+        # A failed construction must not be cached; retrying is allowed.
+        assert langfuse_obs.get_sink() is None
+
+    def test_reset_clears_cached_sink_and_emitter(self, monkeypatch):
+        monkeypatch.setenv("PRAISONAI_OBSERVE", "langfuse")
+        instances = []
+
+        class FakeSink:
+            def __init__(self):
+                instances.append(self)
+
+        monkeypatch.setattr(langfuse_obs, "LangfuseSink", FakeSink)
+
+        first = langfuse_obs.get_sink()
+        langfuse_obs.reset_langfuse_observability_for_tests()
+        second = langfuse_obs.get_sink()
+
+        assert first is not second
+        assert len(instances) == 2

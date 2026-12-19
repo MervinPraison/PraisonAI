@@ -82,6 +82,35 @@ class TestRunStackIsolation(unittest.TestCase):
 
         self.assertEqual(asyncio.run(_main()), [True, True])
 
+    def test_init_observability_wires_langfuse_owner(self):
+        from unittest.mock import patch
+
+        from praisonai.observability import langfuse as langfuse_obs
+
+        calls = []
+
+        class FakeActivation:
+            def restore(self):
+                calls.append("restore")
+
+        with patch.object(
+            langfuse_obs,
+            "activate_context_emitter",
+            lambda: calls.append("activate") or FakeActivation(),
+        ), patch.object(hooks, "discover_observability_sinks", return_value=[]), patch.object(
+            hooks, "_init_agentops", lambda *args, **kwargs: None
+        ), patch.object(
+            hooks, "_end_agentops", lambda *args, **kwargs: None
+        ):
+            run = hooks.init_observability("test-framework")
+            try:
+                self.assertEqual(calls, ["activate"])
+                self.assertEqual(hooks._get_run_stack(), [run])
+            finally:
+                hooks.finalize_observability("test-framework", run=run)
+        self.assertEqual(calls, ["activate", "restore"])
+        self.assertEqual(hooks._get_run_stack(), [])
+
     def test_remove_run_is_copy_on_write(self):
         run_a = hooks.ObservabilityRun()
         run_b = hooks.ObservabilityRun()

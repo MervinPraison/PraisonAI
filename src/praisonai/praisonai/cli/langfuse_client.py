@@ -31,8 +31,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import requests
-from requests.auth import HTTPBasicAuth
 from praisonai._errors import _WrapperError
 
 
@@ -83,13 +81,25 @@ class LangfuseClient:
         self.public_key = public_key
         self.secret_key = secret_key
         self.host = host.rstrip("/")  # Remove trailing slash
-        self._auth = HTTPBasicAuth(public_key, secret_key)
-        # Reuse a single Session so keep-alive connections and the auth handler
-        # persist across the many trace/session/observation lookups made by the
-        # interactive ``praisonai langfuse`` browser.
-        self._session = requests.Session()
-        self._session.auth = self._auth
-    
+        self._auth: Optional[Any] = None
+        # Session/auth are created lazily on the first HTTP call so importing
+        # this module (or constructing a client) never imports the optional
+        # ``requests`` dependency. The single Session still reuses keep-alive
+        # connections across lookups made by ``praisonai langfuse``.
+        self._session: Optional[Any] = None
+
+    def _get_session(self) -> Any:
+        """Return the lazily created requests Session for API calls."""
+        if self._session is None:
+            import requests
+            from requests.auth import HTTPBasicAuth
+
+            self._auth = HTTPBasicAuth(self.public_key, self.secret_key)
+            session = requests.Session()
+            session.auth = self._auth
+            self._session = session
+        return self._session
+
     def close(self) -> None:
         """Close the underlying HTTP session and release its connection pool."""
         session = getattr(self, "_session", None)
@@ -164,10 +174,12 @@ class LangfuseClient:
         Raises:
             LangfuseAPIError: If API request fails
         """
+        import requests
+
         url = f"{self.host}{endpoint}"
         
         try:
-            response = self._session.get(url, params=params, timeout=30)
+            response = self._get_session().get(url, params=params, timeout=30)
             response.raise_for_status()
             return response.json()
         except requests.exceptions.HTTPError as e:
