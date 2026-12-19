@@ -1323,7 +1323,7 @@ def _load_cli_project_context(self, budget: int = 8000) -> str:
     context = ""
     try:
         from praisonai_code._wrapper_bridge import import_wrapper_module
-        _mod = import_wrapper_module('praisonai.integration.context_files')
+        _mod = import_wrapper_module('praisonai.ui_host.context_files')
         load_context_files = getattr(_mod, 'load_context_files')
         context = load_context_files(walk_up=True) or ""
     except ImportError:

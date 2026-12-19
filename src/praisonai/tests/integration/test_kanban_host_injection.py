@@ -26,7 +26,7 @@ def test_kanban_bridge_registration():
         'praisonaiui': mock_praisonaiui,
         'praisonaiui.backends': mock_backends,
     }):
-        from praisonai.integration.bridges.kanban_bridge import register_kanban_backends
+        from praisonai.ui_host.bridges.kanban_bridge import register_kanban_backends
 
         result = register_kanban_backends()
 
@@ -39,7 +39,7 @@ def test_kanban_bridge_registration():
 
 def test_kanban_store_factory():
     """Test kanban store factory creation."""
-    from praisonai.integration.bridges.kanban_bridge import get_kanban_store_factory
+    from praisonai.ui_host.bridges.kanban_bridge import get_kanban_store_factory
     
     # get_kanban_store_factory must be called inside the patch so the closure
     # captures the mock (the 'from ... import' inside it reads the patched attr)
@@ -66,7 +66,7 @@ def test_setup_bridges_includes_kanban(temp_kanban_dir):
         'praisonaiui.backends': mock_backends
     }), patch('praisonai.kanban.paths.get_kanban_db_path', mock_get_path):
         
-        from praisonai.integration.host_app import setup_bridges
+        from praisonai.ui_host.host_app import setup_bridges
         
         # This should not raise and should call kanban registration
         setup_bridges()
@@ -90,7 +90,7 @@ def test_kanban_store_environment_variable_support(temp_kanban_dir):
         with patch('praisonai.kanban.sqlite_store.get_kanban_db_path') as mock_path:
             mock_path.return_value = expected_db
 
-            from praisonai.integration.bridges.kanban_bridge import get_kanban_store_factory
+            from praisonai.ui_host.bridges.kanban_bridge import get_kanban_store_factory
 
             factory = get_kanban_store_factory()
             store = factory()
@@ -106,7 +106,7 @@ def test_missing_dependencies_graceful_degradation():
     """Test that missing dependencies don't break setup."""
     # Simulate missing praisonaiui by patching just those modules to None
     with patch.dict('sys.modules', {'praisonaiui': None, 'praisonaiui.backends': None}):
-        from praisonai.integration.bridges.kanban_bridge import register_kanban_backends
+        from praisonai.ui_host.bridges.kanban_bridge import register_kanban_backends
         
         # Should not raise, just return False
         result = register_kanban_backends()
@@ -121,7 +121,7 @@ def test_jobs_store_bridge():
     # tier is absent. Guarding here keeps the graceful-skip behaviour intact.
     bridge = pytest.importorskip("praisonai_bot._wrapper_bridge")
 
-    from praisonai.integration.bridges.kanban_bridge import get_jobs_store, get_jobs_executor
+    from praisonai.ui_host.bridges.kanban_bridge import get_jobs_store, get_jobs_executor
 
     jobs_store = get_jobs_store()
     jobs_executor = get_jobs_executor()

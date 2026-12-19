@@ -26,7 +26,7 @@ class _SessionProvider:
 def isolated_client(monkeypatch):
     monkeypatch.delenv("PRAISONAI_HOST_LEGACY", raising=False)
     import praisonaiui.server as srv
-    from praisonai.integration import host_app
+    from praisonai.ui_host import host_app
 
     host_app.reset_configuration()
     provider = _SessionProvider()

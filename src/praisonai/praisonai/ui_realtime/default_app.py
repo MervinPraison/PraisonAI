@@ -9,7 +9,7 @@ Requires: pip install "praisonai[ui]"
 """
 
 import os
-from praisonai.integration.host_app import UIPreset, build_ui_app
+from praisonai.ui_host.host_app import UIPreset, build_ui_app
 
 # The realtime manager turns on the chat composer's microphone (aiui >= 0.3.172):
 # speech is transcribed into the message box. It was imported from

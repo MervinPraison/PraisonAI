@@ -396,9 +396,12 @@ class InteractiveCore:
         try:
             from praisonai_code._wrapper_bridge import import_wrapper_module
 
-            load_context_files = import_wrapper_module(
-                "praisonai.integration.context_files"
-            ).load_context_files
+            try:
+                _context_files = import_wrapper_module("praisonai.ui_host.context_files")
+            except ImportError:
+                # Older wrapper releases predate the integration -> ui_host rename.
+                _context_files = import_wrapper_module("praisonai.integration.context_files")
+            load_context_files = _context_files.load_context_files
             context = load_context_files(
                 cwd=Path(self.config.workspace), walk_up=True
             )
@@ -433,9 +436,11 @@ class InteractiveCore:
         try:
             from praisonai_code._wrapper_bridge import import_wrapper_module
 
-            _context_files = import_wrapper_module(
-                "praisonai.integration.context_files"
-            )
+            try:
+                _context_files = import_wrapper_module("praisonai.ui_host.context_files")
+            except ImportError:
+                # Older wrapper releases predate the integration -> ui_host rename.
+                _context_files = import_wrapper_module("praisonai.integration.context_files")
             build_subtree_context_hook = _context_files.build_subtree_context_hook
             file_tool_matcher = _context_files.file_tool_matcher
             from praisonaiagents.hooks import HookEvent, HookRegistry

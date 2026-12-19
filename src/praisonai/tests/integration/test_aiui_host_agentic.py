@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_run_creates_session():
-    from praisonai.integration.host_app import build_host_app
+    from praisonai.ui_host.host_app import build_host_app
 
     client = TestClient(build_host_app(pages=["chat"]))
     session_id = "agentic-ac3-test"

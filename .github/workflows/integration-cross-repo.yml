@@ -5,6 +5,7 @@ on:
     branches: [ main ]
     paths:
       - 'src/praisonai/praisonai/integration/**'
+      - 'src/praisonai/praisonai/ui_host/**'
       - 'src/praisonai/tests/integration/test_aiui_*'
       - 'src/praisonai/pyproject.toml'
       - 'src/praisonai-code/**'
@@ -14,6 +15,7 @@ on:
     branches: [ main ]
     paths:
       - 'src/praisonai/praisonai/integration/**'
+      - 'src/praisonai/praisonai/ui_host/**'
       - 'src/praisonai/tests/integration/test_aiui_*'
       - 'src/praisonai/pyproject.toml'
       - 'src/praisonai-code/**'
@@ -102,7 +104,7 @@ jobs:
         python -c "
         import sys
         sys.path.insert(0, '.')
-        from praisonai.integration.host_app import configure_host
+        from praisonai.ui_host.host_app import configure_host
         from praisonai import run_integrated_gateway
         print('✓ Integration imports successful')
         

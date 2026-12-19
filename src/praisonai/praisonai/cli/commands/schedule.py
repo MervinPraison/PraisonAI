@@ -274,7 +274,7 @@ def schedule_run(
     output = get_output_controller()
     try:
         from praisonaiagents.scheduler import get_default_store, ScheduleLoop
-        from praisonai.integration.bridges.schedules_runner import _build_executor
+        from praisonai.ui_host.bridges.schedules_runner import _build_executor
     except ImportError as e:
         output.print_error(f"Scheduler module not available: {e}")
         raise typer.Exit(4)

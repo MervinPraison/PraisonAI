@@ -11,7 +11,7 @@ Run:
 """
 
 import os
-from praisonai.integration.host_app import DASHBOARD_PAGES, UIPreset, build_ui_app
+from praisonai.ui_host.host_app import DASHBOARD_PAGES, UIPreset, build_ui_app
 
 # Custom agent factory for chat with external tools
 def create_chat_agent(settings):

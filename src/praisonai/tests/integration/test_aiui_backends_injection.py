@@ -9,7 +9,7 @@ pytest.importorskip("praisonaiui")
 
 @pytest.fixture
 def host_app(monkeypatch):
-    from praisonai.integration import host_app
+    from praisonai.ui_host import host_app
 
     monkeypatch.delenv("PRAISONAI_HOST_LEGACY", raising=False)
     host_app.reset_configuration()

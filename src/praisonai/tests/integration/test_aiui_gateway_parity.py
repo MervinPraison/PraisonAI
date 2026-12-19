@@ -11,7 +11,7 @@ def test_gateway_start_wires_datastore(monkeypatch):
     monkeypatch.delenv("PRAISONAI_HOST_LEGACY", raising=False)
     import praisonaiui.backends as backends
     import praisonaiui.server as srv
-    from praisonai.integration import host_app
+    from praisonai.ui_host import host_app
 
     host_app.reset_configuration()
     backends.clear_backends()

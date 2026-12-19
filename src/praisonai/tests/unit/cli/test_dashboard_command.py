@@ -28,7 +28,7 @@ def test_run_aiui_dashboard_returns_false_on_subprocess_failure():
     console = Console()
     mock_app = MagicMock()
     with patch("uvicorn.run", side_effect=RuntimeError("host failed")):
-        with patch("praisonai.integration.host_app.build_host_app", return_value=mock_app):
+        with patch("praisonai.ui_host.host_app.build_host_app", return_value=mock_app):
             assert _run_aiui_dashboard(3000, "127.0.0.1", console) is False
 
 

@@ -12,7 +12,7 @@ Run:
     praisonai replay view agents.yaml --live
 """
 
-from praisonai.integration.host_app import UIPreset, build_ui_app
+from praisonai.ui_host.host_app import UIPreset, build_ui_app
 
 app = build_ui_app(UIPreset(
     title="PraisonAI Replay",
