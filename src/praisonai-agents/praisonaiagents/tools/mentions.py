@@ -342,7 +342,7 @@ class MentionsParser:
         if not rules:
             return f"# Rule: {rule_name}\n[RulesManager not available]"
         
-        rule = rules.get_rule(rule_name)
+        rule = rules.get_rule_by_name(rule_name)
         if rule:
             return f"# Rule: {rule.name}\n{rule.content}"
         else:
