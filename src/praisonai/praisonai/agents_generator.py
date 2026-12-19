@@ -943,6 +943,10 @@ class AgentsGenerator:
         for key in agent_level_fields:
             if key not in cli_config:
                 continue
+            # Workflow validation reads the CLI value separately. Copying the
+            # parser default into each agent fabricates a YAML timeout.
+            if key == 'tool_timeout' and self._is_workflow_yaml(config):
+                continue
             # The legacy parser fills in a default when the user did not pass
             # --max-tokens. Do not let that default overwrite a per-agent or
             # nested YAML budget; only a value the parser marked as explicitly
@@ -1401,8 +1405,9 @@ class AgentsGenerator:
         argparse default into ``cli_config`` (see direct_prompt.py), so a plain
         ``_resolve_effective_tool_timeout`` would flag every ordinary workflow
         run. Here a per-agent/role YAML timeout always counts as explicit; a CLI
-        value only counts when the user actually changed it away from the bare
-        argparse default. The per-agent/role resolution is delegated to
+        value counts when explicitly supplied, including --tool-timeout 60.
+        Older callers without the marker retain the value-based check.
+        The per-agent/role resolution is delegated to
         ``_resolve_effective_tool_timeout`` so both paths share one source of
         truth and its override warnings still fire.
         """
@@ -1410,12 +1415,15 @@ class AgentsGenerator:
         # from config alone (ignoring the always-injected CLI default) via the
         # shared effective resolver, so the tightest-value warning still fires.
         cli_timeout = (self.cli_config or {}).get("tool_timeout")
-        cli_changed = (
+        cli_explicit = (
             isinstance(cli_timeout, (int, float))
             and not isinstance(cli_timeout, bool)
-            and float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+            and (
+                self.cli_config.get("_tool_timeout_explicit")
+                or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+            )
         )
-        if cli_changed:
+        if cli_explicit:
             return float(cli_timeout)
 
         # No user-changed CLI value: fall back to a YAML-declared timeout, if any.
@@ -1988,8 +1996,8 @@ class AgentsGenerator:
         # its --tool-timeout argparse default (60) into cli_config, so treating
         # that implicit value as a user request would break every ordinary
         # workflow YAML run. We therefore ignore the bare CLI default and only
-        # fail on a per-agent/role YAML tool_timeout or a CLI value the user
-        # actually changed. The per-agent/role resolution is delegated to
+        # fail on a per-agent/role YAML tool_timeout or an explicit CLI value.
+        # The per-agent/role resolution is delegated to
         # _resolve_effective_tool_timeout so the sequential/hierarchical and
         # workflow paths share one source of truth.
         explicit_timeout = self._resolve_explicit_workflow_tool_timeout(config)

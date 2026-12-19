@@ -1151,3 +1151,42 @@ def test_run_sync_or_offload_cancels_submitted_work_when_worker_never_joins(monk
     asyncio.run(_caller())
     assert len(submitted) == 1
     assert submitted[0].cancelled()
+
+
+@pytest.mark.parametrize("argv, yaml_timeout, expected", [
+    ([], None, None),
+    ([], 7, 7),
+    ([], 60, 60),
+    (["--tool-timeout", "60"], None, 60),
+    (["--tool-timeout", "30"], 7, 30),
+])
+def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_timeout, expected):
+    import sys
+    import yaml
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.cli.legacy.dispatch.argparse_builder import build_argument_parser
+    from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
+    cli = object.__new__(PraisonAI)
+    cli.args, _, _ = build_argument_parser(in_test_env=False)
+    writer = {"instructions": "Write a paragraph", "llm": "gpt-4o-mini"}
+    if yaml_timeout is not None:
+        writer["tool_timeout"] = yaml_timeout
+    generator = AgentsGenerator(
+        agent_file="workflow.yaml", framework="praisonai", config_list=[],
+        cli_config=cli._extract_cli_config_for_yaml(),
+        agent_yaml=yaml.safe_dump({
+            "process": "workflow", "agents": {"writer": writer},
+            "steps": [{"agent": "writer", "action": "Write"}],
+        }),
+    )
+    config = generator._load_config()
+    if expected is None:
+        workflow, _ = generator._build_yaml_workflow(config)
+        assert len(workflow.steps) == 1
+    else:
+        with pytest.raises(ValueError, match=rf"tool_timeout={expected}\.0 is not supported"):
+            generator._build_yaml_workflow(config)
