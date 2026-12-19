@@ -1473,4 +1473,10 @@ Set PIXELROUTER_API_KEY. Call generateImage({model:"pixelrouter/auto", prompt:"A
 
 Sandbox keys return saved samples. Live calls send the prompt to Pixel Router and its selected provider. Set `PIXELROUTER_MAX_USD` to a positive USD limit per output before using a live key. Check job activity before retrying an interrupted request.
 
-For a retry, pass the same UUID as `pixelRouterRequestId` with identical inputs and the same API key. An uncertain submission error includes that UUID. A fresh UUID can create another charge. Delivery uses approved Pixel Router and supplier hosts only. If the download fails, use the job ID to check activity.
+The TypeScript CLI saves a private image file in the current directory. With `--json`, read its name from `data.path`.
+
+```sh
+praisonai-ts image generate "A quiet lake" --model pixelrouter/auto --aspect-ratio 16:9 --json
+```
+
+For a retryable request, supply a fresh UUID as `--request-id` or `pixelRouterRequestId` from the first call. Reuse it with identical inputs, key and cost cap. Pixel Router checks the cap at submission. Without a supplied UUID, the client pins a quote first. If submission is uncertain, use the UUID, model and cap from the error for any retry. A fresh UUID can create another charge. Delivery uses approved Pixel Router and supplier hosts only. If the download fails, use the job ID to check activity.

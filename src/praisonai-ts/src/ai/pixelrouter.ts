@@ -100,22 +100,27 @@ export function pixelRouter(
 
   async function submit(
     input: Input,
-    requestId: string = randomUUID(),
+    callerId?: string,
   ): Promise<Ticket> {
+    const requestId = callerId ?? randomUUID();
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))
       throw new Error("Use a UUID for the Pixel Router request ID");
     if (!input.prompt.trim()) throw new Error("A text prompt is required");
     const body = { ...input, max_cost: cap };
 
-    for (let i = 0; i < (input.model === "auto" ? 2 : 1); i++) {
-      const quote = verify(
-        await api("quotes", body),
-        input.type,
-        body.model,
-        body.max_cost,
-      );
-      body.model = quote.model;
-      body.max_cost = quote.limit;
+    // A caller-supplied UUID must replay byte-for-byte, even if Auto
+    // selects a different model or the current price has changed.
+    if (callerId === undefined) {
+      for (let i = 0; i < (input.model === "auto" ? 2 : 1); i++) {
+        const quote = verify(
+          await api("quotes", body),
+          input.type,
+          body.model,
+          body.max_cost,
+        );
+        body.model = quote.model;
+        body.max_cost = quote.limit;
+      }
     }
     try {
       const job = await api("generations", body, requestId);
@@ -137,7 +142,8 @@ export function pixelRouter(
       throw new Error(
         "Submission uncertain. Check Pixel Router activity before retrying. Reuse request ID " +
           requestId +
-          " for the same request.",
+          " with pixelrouter/" + body.model +
+          " and PIXELROUTER_MAX_USD=" + body.max_cost + ".",
       );
     }
   }
@@ -153,7 +159,7 @@ export function pixelRouter(
       !job.output
     )
       throw new Error("Generation failed");
-    verify(job, ticket.type, ticket.model, ticket.limit);
+    const receipt = verify(job, ticket.type, ticket.model, ticket.limit);
     const url = new URL(
       job.output,
       sandbox ? "https://pixelrouter.ai" : undefined,
@@ -167,7 +173,7 @@ export function pixelRouter(
       throw new Error("Invalid output URL");
     return {
       url: url.href,
-      model: ticket.model,
+      model: receipt.model,
       id: ticket.id,
       costUsd: sandbox ? 0 : amount(job.cost_usd),
     };

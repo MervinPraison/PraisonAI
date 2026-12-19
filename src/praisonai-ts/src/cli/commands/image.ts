@@ -2,7 +2,8 @@
  * Image command - Image generation and analysis
  */
 
-import { createImageAgent } from '../../agent/image';
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -17,6 +18,8 @@ export interface ImageOptions {
   size?: string;
   quality?: string;
   style?: string;
+  'aspect-ratio'?: string;
+  'request-id'?: string;
 }
 
 export async function execute(args: string[], options: ImageOptions): Promise<void> {
@@ -56,10 +59,35 @@ async function generateImage(args: string[], options: ImageOptions, config: any,
 
   const startTime = Date.now();
 
+  if (config.model.startsWith('pixelrouter/')) {
+    if (options.size || options.quality || options.style) {
+      throw new Error('Use --aspect-ratio for Pixel Router. Size, quality and style are unsupported.');
+    }
+    const ratio = options['aspect-ratio'] ?? '1:1';
+    if (!/^[1-9]\d*:[1-9]\d*$/.test(ratio)) throw new Error('Use an aspect ratio such as 16:9');
+    const { generateImage: generate } = await import('../../ai/generate-image');
+    const { images: [image] } = await generate({
+      model: config.model, prompt, aspectRatio: ratio as `${number}:${number}`,
+      pixelRouterRequestId: options['request-id']
+    });
+    const ext = image.mimeType === 'image/png' ? 'png' : image.mimeType === 'image/jpeg' ? 'jpg' : 'webp';
+    const path = `pixelrouter-${randomUUID()}.${ext}`;
+    await writeFile(path, image.uint8Array, { flag: 'wx', mode: 0o600 }).catch(() => {
+      throw new Error('Could not save the generated image. Check Pixel Router activity before retrying.');
+    });
+    if (outputFormat === 'json') {
+      outputJson(formatSuccess({ path }, { model: config.model, duration_ms: Date.now() - startTime }));
+    } else {
+      await pretty.plain(`Saved image to ${path}`);
+    }
+    return;
+  }
+
   if (outputFormat !== 'json') {
     await pretty.info(`Generating image: "${prompt}"`);
   }
 
+  const { createImageAgent } = await import('../../agent/image');
   const agent = createImageAgent({
     llm: config.model,
     verbose: options.verbose
@@ -112,6 +140,7 @@ async function analyzeImage(args: string[], options: ImageOptions, config: any, 
     await pretty.info(`Analyzing image: ${imageUrl}`);
   }
 
+  const { createImageAgent } = await import('../../agent/image');
   const agent = createImageAgent({
     llm: config.model,
     verbose: options.verbose
@@ -150,6 +179,8 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'help', description: 'Show this help' }
     ],
     flags: [
+      { name: '--aspect-ratio', description: 'Pixel Router image ratio (default 1:1)' },
+      { name: '--request-id', description: 'Pixel Router UUID to reuse for an identical retry' },
       { name: '--size', description: 'Image size (1024x1024, 1792x1024, 1024x1792)' },
       { name: '--quality', description: 'Image quality (standard, hd)' },
       { name: '--style', description: 'Image style (vivid, natural)' }

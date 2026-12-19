@@ -211,6 +211,8 @@ export const COMMANDS: Record<string, Command> = {
       analyze: { description: 'Analyze an image', args: [{ name: 'url', type: 'string', required: true, position: 0 }] }
     },
     flags: [
+      { name: 'aspect-ratio', type: 'string', description: 'Pixel Router aspect ratio (default 1:1)' },
+      { name: 'request-id', type: 'string', description: 'Pixel Router request UUID for identical retries' },
       { name: 'size', type: 'string', description: 'Image size' },
       { name: 'quality', type: 'string', description: 'Image quality' },
       { name: 'style', type: 'string', description: 'Image style' }

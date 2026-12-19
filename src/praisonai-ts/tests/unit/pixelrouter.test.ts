@@ -236,3 +236,53 @@ test("approved origins still reject embedded user information and nonstandard po
     await assert.rejects(downloadMedia(url, "image"), /Unapproved/);
   }
 });
+
+test("image CLI sends a stable Auto request and writes the verified bytes", async () => {
+  const { parseArgs, executeCommand } = await import("../../src/cli/index");
+  const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const id = "00000000-0000-4000-8000-000000000004";
+  const args = parseArgs(["image", "generate", "lake", "--model", "pixelrouter/auto",
+    "--aspect-ratio", "16:9", "--request-id", id, "--json"]);
+  const original = globalThis.fetch;
+  const log = console.log;
+  const oldKey = process.env.PIXELROUTER_API_KEY;
+  const oldMax = process.env.PIXELROUTER_MAX_USD;
+  const cwd = process.cwd();
+  const dir = await mkdtemp(join(tmpdir(), "pixelrouter-"));
+  const bytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  let output = "";
+  const bodies: string[] = [];
+  try {
+    process.chdir(dir);
+    process.env.PIXELROUTER_API_KEY = key;
+    process.env.PIXELROUTER_MAX_USD = "0.25";
+    console.log = (line) => { output = String(line); };
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith("/media/sample.png")) return new Response(bytes);
+      assert.equal(String(url), "https://pixelrouter.ai/v1/generations");
+      assert.equal(new Headers(init?.headers).get("Idempotency-Key"), id);
+      bodies.push(String(init?.body));
+      return Response.json({id: "gen_" + id, type: "image", model: "fixture/image",
+        sandbox: true, status: "completed", cost_usd: 0.1, output: "/media/sample.png"});
+    };
+    await executeCommand(args);
+    const { data } = JSON.parse(output);
+    assert.match(data.path, /^pixelrouter-[\da-f-]+\.png$/);
+    assert.deepEqual(await readFile(data.path), Buffer.from(bytes));
+    await executeCommand(args);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0], bodies[1]);
+    assert.deepEqual(JSON.parse(bodies[0]), {model: "auto", prompt: "lake", type: "image", aspect_ratio: "16:9", max_cost: 0.25});
+  } finally {
+    console.log = log;
+    globalThis.fetch = original;
+    process.chdir(cwd);
+    if (oldKey === undefined) delete process.env.PIXELROUTER_API_KEY;
+    else process.env.PIXELROUTER_API_KEY = oldKey;
+    if (oldMax === undefined) delete process.env.PIXELROUTER_MAX_USD;
+    else process.env.PIXELROUTER_MAX_USD = oldMax;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
