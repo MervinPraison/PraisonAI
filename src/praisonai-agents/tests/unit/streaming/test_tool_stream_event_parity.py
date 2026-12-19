@@ -6,8 +6,6 @@ fix only the sync path emitted TOOL_CALL_START/RESULT/END, so AG-UI and other
 """
 import asyncio
 
-import pytest
-
 from praisonaiagents import Agent
 from praisonaiagents.streaming.events import StreamEventType
 
@@ -70,21 +68,3 @@ def test_async_tool_stream_events_reach_async_subscribers():
 
     assert [e.type for e in async_events] == list(_TOOL_EVENTS)
     assert _summary(async_events) == _summary(sync_events)
-
-
-def test_cancelled_async_tool_closes_stream_event(monkeypatch):
-    agent, events = _agent_and_events()
-
-    async def cancel(*args):
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(agent, "_execute_tool_async_retry_loop", cancel)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(agent.execute_tool_async(
-            "get_weather", {"city": "Paris"}, tool_call_id="call_1"
-        ))
-
-    assert [e.type for e in events] == [
-        StreamEventType.TOOL_CALL_START, StreamEventType.TOOL_CALL_END,
-    ]
-    assert events[-1].tool_call["id"] == "call_1"

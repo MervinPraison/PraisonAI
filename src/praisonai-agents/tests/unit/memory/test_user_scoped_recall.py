@@ -37,3 +37,28 @@ def test_user_scoped_recall_excludes_other_users(store):
 
     hits = store.search_user_memory("bob", "likes tea")
     assert [h["metadata"]["user_id"] for h in hits] == ["bob"]
+
+
+class LegacySearch:
+    def search_long_term(self, query, limit=5):
+        return [
+            {"text": "Bob likes coffee", "metadata": {"user_id": "bob"}},
+            {"text": "Alice likes tea", "metadata": {"user_id": "alice"}},
+        ][:limit]
+
+
+def test_user_scoped_recall_keeps_legacy_memory_override(tmp_path):
+    class LegacyMemory(LegacySearch, Memory):
+        pass
+
+    memory = LegacyMemory(config={"provider": "sqlite", "db_path": str(tmp_path / "legacy.db")})
+    assert [hit["text"] for hit in memory.search_user_memory("alice", "likes", limit=1)] == [
+        "Alice likes tea",
+    ]
+
+
+def test_user_scoped_recall_keeps_legacy_adapter_signature(store):
+    store.memory_adapter = LegacySearch()
+    assert [hit["text"] for hit in store.search_user_memory("alice", "likes", limit=1)] == [
+        "Alice likes tea",
+    ]

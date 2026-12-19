@@ -1360,12 +1360,10 @@ class Memory(MemoryCoreMixin):
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
                 adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
-                if user_id is not None:
-                    # Native adapters can scope before ranking and limiting.
-                    # Keep the metadata check for adapters that ignore the hint.
+                search = self.memory_adapter.search_long_term
+                if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
                     kwargs["user_id"] = user_id
-                    adapter_limit = max(20, adapter_limit)
-                adapter_results = self.memory_adapter.search_long_term(query, limit=adapter_limit, **kwargs)
+                adapter_results = search(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
                     adapter_results = [
@@ -1871,10 +1869,18 @@ class Memory(MemoryCoreMixin):
                 self._log_verbose(f"Error searching MongoDB user memory: {e}", logging.ERROR)
                 return []
         else:
-            # Scope inside the search (over-fetch + filter) rather than
-            # post-filtering a fixed global top-N, which drops this user's
-            # facts once other users' entries fill the window.
-            return self.search_long_term(query, limit=limit, user_id=user_id)
+            search = self.search_long_term
+            adapter_search = getattr(getattr(self, "memory_adapter", None), "search_long_term", None)
+            if (
+                getattr(search, "__func__", None) is Memory.search_long_term
+                and getattr(adapter_search, "__func__", None) is SqliteMemoryAdapter.search_long_term
+            ):
+                # SQLite can scope before ranking and limiting.
+                return search(query, limit=limit, user_id=user_id)
+            # Preserve the call signature of legacy overrides and adapters.
+            return self._apply_metadata_filter(
+                search(query, limit=max(20, limit)), {"user_id": user_id},
+            )[:limit]
 
     def search(self, query: str, user_id: Optional[str] = None, agent_id: Optional[str] = None, 
                run_id: Optional[str] = None, limit: int = 5, rerank: bool = False, **kwargs) -> List[Dict[str, Any]]:

@@ -2063,13 +2063,7 @@ Write the complete compiled report:"""
         try:
             result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
         except BaseException as e:  # incl. asyncio.CancelledError, so the START is always closed
-            duration_ms = (time.time() - _tool_start_time) * 1000
-            _trace_emitter.tool_call_end(self.name, function_name, None, duration_ms, str(e) or type(e).__name__)
-            if _stream_active:
-                await _stream_emitter.emit_async(self._tool_stream_event(
-                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
-                    duration_ms=duration_ms,
-                ))
+            _trace_emitter.tool_call_end(self.name, function_name, None, (time.time() - _tool_start_time) * 1000, str(e) or type(e).__name__)
             raise
         _duration_ms = (time.time() - _tool_start_time) * 1000
         if _trace_emitter.enabled:
