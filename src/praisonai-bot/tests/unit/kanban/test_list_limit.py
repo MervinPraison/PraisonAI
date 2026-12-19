@@ -23,14 +23,30 @@ def _invoke(*args):
     return CliRunner().invoke(kanban.app, ["list", *args])
 
 
-def test_limit_equal_to_matches_is_not_limited(two_task_store):
-    result = _invoke("--limit", "2", "--json")
+def test_zero_limit_with_no_matching_tasks_is_not_limited(two_task_store):
+    args = ("--status", "done", "--limit", "0")
+    result = _invoke(*args, "--json")
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
-    assert data["count"] == 2
+    assert data["tasks"] == []
+    assert data["count"] == 0
     assert data["limited"] is False
 
-    text = _invoke("--limit", "2")
+    text = _invoke(*args)
+    assert text.exit_code == 0, text.output
+    assert "No tasks found" in text.output
+    assert "(limited)" not in text.output
+
+
+@pytest.mark.parametrize("limit", ["2", "3"])
+def test_limit_at_or_above_matches_is_not_limited(two_task_store, limit):
+    result = _invoke("--limit", limit, "--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert data["count"] == len(data["tasks"]) == 2
+    assert data["limited"] is False
+
+    text = _invoke("--limit", limit)
     assert text.exit_code == 0, text.output
     assert "(limited)" not in text.output
 

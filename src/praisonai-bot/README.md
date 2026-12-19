@@ -111,3 +111,7 @@ Use `praisonai-bot kanban list --claimable --json` to find ready tasks without
 a claim lock. Add `--board` or `--assignee` to narrow the results.
 Another worker may claim a listed task before you do. Use the store's
 `claim_task` operation to acquire it atomically.
+
+`kanban list --limit N` accepts non-negative values. In JSON output,
+`limited` is true only when matching tasks were omitted. With `--limit 0`,
+the task list is empty and `limited` indicates whether any task matched.
