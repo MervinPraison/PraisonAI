@@ -104,7 +104,12 @@ test("Auto checks the selected quote, polls the job and preserves the receipt on
     }
     if (url.pathname === "/v1/generations") {
       assert.ok(new Headers(init?.headers).has("Idempotency-Key"));
-      return Response.json({ sandbox: true, id, status: "pending" });
+      return Response.json({
+        sandbox: true,
+        id,
+        status: "pending",
+        retry_after_seconds: 0.01,
+      });
     }
     if (url.pathname === "/v1/generations/" + id) {
       assert.equal(init?.method, "GET");
@@ -243,8 +248,18 @@ test("image CLI sends a stable Auto request and writes the verified bytes", asyn
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const id = "00000000-0000-4000-8000-000000000004";
-  const args = parseArgs(["image", "generate", "lake", "--model", "pixelrouter/auto",
-    "--aspect-ratio", "16:9", "--request-id", id, "--json"]);
+  const args = parseArgs([
+    "image",
+    "generate",
+    "lake",
+    "--model",
+    "pixelrouter/auto",
+    "--aspect-ratio",
+    "16:9",
+    "--request-id",
+    id,
+    "--json",
+  ]);
   const original = globalThis.fetch;
   const log = console.log;
   const oldKey = process.env.PIXELROUTER_API_KEY;
@@ -258,14 +273,23 @@ test("image CLI sends a stable Auto request and writes the verified bytes", asyn
     process.chdir(dir);
     process.env.PIXELROUTER_API_KEY = key;
     process.env.PIXELROUTER_MAX_USD = "0.25";
-    console.log = (line) => { output = String(line); };
+    console.log = (line) => {
+      output = String(line);
+    };
     globalThis.fetch = async (url, init) => {
       if (String(url).endsWith("/media/sample.png")) return new Response(bytes);
       assert.equal(String(url), "https://pixelrouter.ai/v1/generations");
       assert.equal(new Headers(init?.headers).get("Idempotency-Key"), id);
       bodies.push(String(init?.body));
-      return Response.json({id: "gen_" + id, type: "image", model: "fixture/image",
-        sandbox: true, status: "completed", cost_usd: 0.1, output: "/media/sample.png"});
+      return Response.json({
+        id: "gen_" + id,
+        type: "image",
+        model: "fixture/image",
+        sandbox: true,
+        status: "completed",
+        cost_usd: 0.1,
+        output: "/media/sample.png",
+      });
     };
     await executeCommand(args);
     const { data } = JSON.parse(output);
@@ -274,7 +298,13 @@ test("image CLI sends a stable Auto request and writes the verified bytes", asyn
     await executeCommand(args);
     assert.equal(bodies.length, 2);
     assert.equal(bodies[0], bodies[1]);
-    assert.deepEqual(JSON.parse(bodies[0]), {model: "auto", prompt: "lake", type: "image", aspect_ratio: "16:9", max_cost: 0.25});
+    assert.deepEqual(JSON.parse(bodies[0]), {
+      model: "auto",
+      prompt: "lake",
+      type: "image",
+      aspect_ratio: "16:9",
+      max_cost: 0.25,
+    });
   } finally {
     console.log = log;
     globalThis.fetch = original;
@@ -284,5 +314,53 @@ test("image CLI sends a stable Auto request and writes the verified bytes", asyn
     if (oldMax === undefined) delete process.env.PIXELROUTER_MAX_USD;
     else process.env.PIXELROUTER_MAX_USD = oldMax;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pending receipt polls respect server delays and allow cancellation", async () => {
+  const { pixelRouter } = await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  const client = pixelRouter(key, controller.signal);
+  const id = "gen_00000000-0000-4000-8000-000000000006";
+  const input = {
+    type: "image" as const,
+    prompt: "lake",
+    model: "auto",
+    aspect_ratio: "1:1",
+  };
+  const pending = { id, sandbox: true, status: "pending" };
+  let calls = 0;
+  globalThis.fetch = async () => {
+    switch (++calls) {
+      case 1:
+        return Response.json({ ...pending, retry_after_seconds: 7 });
+      case 2:
+        return Response.json(pending, { headers: { "Retry-After": "8" } });
+      case 3:
+        return Response.json(pending);
+      case 4:
+        setTimeout(() => controller.abort(), 20);
+        return Response.json({ ...pending, retry_after_seconds: 90 });
+      default:
+        throw new Error("unexpected poll");
+    }
+  };
+  try {
+    const uuid = "00000000-0000-4000-8000-000000000005";
+    const ticket = await client.submit(input, uuid);
+    for (const ms of [7000, 8000, 5000]) {
+      assert.equal(await client.check(ticket), null);
+      assert.equal(ticket.retryAfterMs, ms);
+    }
+    const start = Date.now();
+    await assert.rejects(
+      client.generate(input, "00000000-0000-4000-8000-000000000007"),
+      new RegExp(id),
+    );
+    assert.ok(Date.now() - start < 1500);
+    assert.equal(calls, 4);
+  } finally {
+    globalThis.fetch = original;
   }
 });

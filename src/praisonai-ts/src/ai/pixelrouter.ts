@@ -1,4 +1,5 @@
 // https://pixelrouter.ai/docs — text prompts only. Never retry a generation POST.
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 
 // Older Node 18 versions do not have AbortSignal.any. Keep the deadline
@@ -37,6 +38,7 @@ type Ticket = {
   model: string;
   limit: number;
   initial?: Row;
+  retryAfterMs?: number;
 };
 
 function amount(value: unknown): number {
@@ -79,6 +81,9 @@ export function pixelRouter(
       const result = (await response.json()) as Row;
       if (result.sandbox !== sandbox)
         throw new Error("Unexpected Pixel Router account mode");
+      const seconds = Number(response.headers.get("Retry-After"));
+      if (Number.isFinite(seconds) && seconds > 0)
+        result.retry_after_seconds = seconds;
       return result;
     });
   }
@@ -98,10 +103,7 @@ export function pixelRouter(
     };
   }
 
-  async function submit(
-    input: Input,
-    callerId?: string,
-  ): Promise<Ticket> {
+  async function submit(input: Input, callerId?: string): Promise<Ticket> {
     const requestId = callerId ?? randomUUID();
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))
       throw new Error("Use a UUID for the Pixel Router request ID");
@@ -142,8 +144,11 @@ export function pixelRouter(
       throw new Error(
         "Submission uncertain. Check Pixel Router activity before retrying. Reuse request ID " +
           requestId +
-          " with pixelrouter/" + body.model +
-          " and PIXELROUTER_MAX_USD=" + body.max_cost + ".",
+          " with pixelrouter/" +
+          body.model +
+          " and PIXELROUTER_MAX_USD=" +
+          body.max_cost +
+          ".",
       );
     }
   }
@@ -152,7 +157,14 @@ export function pixelRouter(
     const job = ticket.initial ?? (await api("generations/" + ticket.id));
     delete ticket.initial;
     if (job.id !== ticket.id) throw new Error("Receipt changed");
-    if (job.status === "pending" || job.status === "unknown") return null;
+    if (job.status === "pending" || job.status === "unknown") {
+      const seconds = job.retry_after_seconds;
+      ticket.retryAfterMs =
+        typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+          ? Math.ceil(seconds * 1000)
+          : 5000;
+      return null;
+    }
     if (
       job.status !== "completed" ||
       typeof job.output !== "string" ||
@@ -187,7 +199,13 @@ export function pixelRouter(
         signal?.throwIfAborted();
         const result = await check(ticket);
         if (result) return result;
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await delay(
+          Math.min(ticket.retryAfterMs ?? 5000, remaining),
+          undefined,
+          { signal },
+        );
       }
     } catch {
       /* Report only the receipt. Signed URLs and prompts must stay private. */
