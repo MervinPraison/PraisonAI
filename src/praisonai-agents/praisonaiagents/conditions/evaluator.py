@@ -193,6 +193,10 @@ def evaluate_condition(
         if _NUMBER.fullmatch(left) and _NUMBER.fullmatch(right):
             return _COMPARISONS[op](float(left), float(right))
         if op in ('==', '!='):
+            # A Python bool renders as "True"/"False", while conditions are
+            # written with JSON's "true"/"false"; compare booleans by value.
+            if left.lower() in _BOOLEANS and right.lower() in _BOOLEANS:
+                left, right = left.lower(), right.lower()
             return _COMPARISONS[op](left, right)
 
         # Numeric comparisons cannot have prose as an operand. Warn when
@@ -225,6 +229,7 @@ _COMPARISONS = {
     '<': operator.lt,
 }
 _COMPOUND = re.compile(r'\s(?:and|or)\s', re.IGNORECASE)
+_BOOLEANS = frozenset({'true', 'false'})
 
 
 def _resolve_operand(
