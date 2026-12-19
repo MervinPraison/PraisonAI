@@ -174,6 +174,14 @@ class SessionSource:
     message_id: Optional[str] = None
 
 
+@dataclass(kw_only=True)
+class _HandoffSource(SessionSource):
+    """Route through the configured account but honor the requested recipient."""
+
+    notification_platform: str
+    send_started: bool = False
+
+
 class ChannelDirectory:
     """
     Directory of reachable channels with friendly aliases.
@@ -859,8 +867,11 @@ class DeliveryRouter:
             # recipient's detail level. Checked before the idempotency reserve
             # so a suppressed send never claims a durable key.
             if category is not None and self._notification_gate is not None:
+                recipient = platform
+                if target == "origin" and isinstance(origin, _HandoffSource):
+                    recipient = origin.notification_platform
                 decision = self._notification_gate.admit(
-                    f"{platform}:{channel_id}", category, text, identity=identity
+                    f"{recipient}:{channel_id}", category, text, identity=identity
                 )
                 if not decision.send:
                     logger.info(
@@ -947,6 +958,8 @@ class DeliveryRouter:
                 from ._provenance import delivery_sender
 
                 send = delivery_sender(bot, _delivery_source)
+                if isinstance(origin, _HandoffSource):
+                    origin.send_started = True
                 if _outbox_progress is not None:
                     send = partial(self._send_outbox, bot, send, limiter, _outbox_progress)
                 # Thread the resolved thread_id through so a target that names a

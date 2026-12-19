@@ -649,6 +649,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 pass
             await self.stop()
 
+    def _web_session_id(self, recipient: str) -> str:
+        """Use the same WhatsApp identity as an inbound reply."""
+        from ._whatsapp_web_adapter import WhatsAppWebAdapter
+
+        jid = WhatsAppWebAdapter._normalize_jid(recipient)
+        return self._identity_canonicalizer.canonicalize("whatsapp", jid)
+
     async def _web_send(self, to: Any, text: str) -> None:
         """Send message via Web mode adapter.
 
@@ -962,17 +969,30 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
     ) -> BotMessage:
-        """Send a text message via WhatsApp Cloud API."""
+        """Send through the configured WhatsApp transport."""
+        text = content if isinstance(content, str) else json.dumps(content)
+        max_len = self.config.max_message_length
+        chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
+
+        if getattr(self, "_mode", "cloud") == "web":
+            if not self._web_adapter or not self._web_adapter.is_connected:
+                raise RuntimeError("WhatsApp Web is disconnected")
+            if not chunks:
+                raise ValueError("WhatsApp Web requires non-empty text")
+            for chunk in chunks:
+                await self._rate_limiter.acquire(to)
+                msg_id = await self._web_adapter.send_message(to, chunk)
+                if not msg_id:
+                    raise RuntimeError("WhatsApp Web delivery failed")
+            return BotMessage(
+                message_id=msg_id, content=text, message_type=MessageType.TEXT,
+                sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),
+            )
+
         try:
             import aiohttp
         except ImportError:
             raise ImportError("aiohttp is required for WhatsApp bot")
-
-        text = content if isinstance(content, str) else json.dumps(content)
-
-        # Split long messages (WhatsApp limit: 4096 chars)
-        max_len = self.config.max_message_length
-        chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
 
         sent_msg = None
         for chunk in chunks:
