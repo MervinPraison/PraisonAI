@@ -300,8 +300,9 @@ def _parse_verdict(response_text: str) -> str:
     spans = []
     for i in range(len(components)):
         joined = ""
-        for j, component in enumerate(components[i : i + max_word], start=i):
-            joined += component
+        # Index, don't slice: a slice copies the window for every start.
+        for j in range(i, min(len(components), i + max_word)):
+            joined += components[j]
             if len(joined) > max_word:
                 break
             if joined in fail_closed:
@@ -325,19 +326,26 @@ def _parse_verdict(response_text: str) -> str:
     # only filler words may intervene -- so "Not sure, please escalate"
     # still escalates: there the negation belongs to "sure", not ESCALATE.
     _ESCALATE_FILLER = {"TO", "EVER", "GOING", "NEED"}
-    negation_spans = [
-        (start, end) for word, start, end in spans
-        if word in _NEGATIONS or word == "NT"
-    ]
+    # Linear, not pairwise: a scoped negation must end within two
+    # components before ESCALATE (filler only between), or be the trailing
+    # span right after it. Index negation ends/spans once and probe only
+    # those positions -- comparing every ESCALATE span with every negation
+    # span (and slicing between them) made long replies cubic.
+    negation_ends = {
+        end for word, _, end in spans if word in _NEGATIONS or word == "NT"
+    }
+    trailing_negation_starts = {
+        start for word, start, end in spans
+        if (word in _NEGATIONS or word == "NT") and end == len(components)
+    }
     negated_escalate = any(
-        (
-            end <= esc_start
+        esc_end in trailing_negation_starts
+        or any(
+            end in negation_ends
             and all(c in _ESCALATE_FILLER for c in components[end:esc_start])
-            and esc_start - end <= 2
+            for end in range(max(0, esc_start - 2), esc_start + 1)
         )
-        or (start == esc_end and end == len(components))
         for word, esc_start, esc_end in spans if word == "ESCALATE"
-        for start, end in negation_spans
     )
     if (
         has_approve

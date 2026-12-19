@@ -368,6 +368,11 @@ class TestVerdictParser:
         # The negation in "not sure" belongs to "sure", not ESCALATE.
         assert _parse_verdict("Not sure, please escalate") == "ESCALATE"
         assert _parse_verdict("please escalate") == "ESCALATE"
+        # Long replies stay linear: thousands of ESCALATE + negation spans
+        # must not be compared pairwise (that was cubic and stalled the
+        # event loop for minutes at this size).
+        assert _parse_verdict("not sure please escalate " * 4000) == "ESCALATE"
+        assert _parse_verdict("do not escalate " * 4000) == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
