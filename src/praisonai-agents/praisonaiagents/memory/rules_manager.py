@@ -51,6 +51,36 @@ from dataclasses import dataclass, field
 logger = get_logger(__name__)
 
 
+def _class_end(pattern: str, i: int) -> int:
+    """Index of the "]" closing the fnmatch class opened at pattern[i], or -1."""
+    j = i + 1
+    if j < len(pattern) and pattern[j] == "!":
+        j += 1
+    if j < len(pattern) and pattern[j] == "]":
+        j += 1
+    return pattern.find("]", j)
+
+
+def _split_glob(pattern: str) -> List[str]:
+    """Split a glob on "/" outside of ``[...]`` classes."""
+    parts, current, i = [], [], 0
+    while i < len(pattern):
+        char = pattern[i]
+        end = _class_end(pattern, i) if char == "[" else -1
+        if end != -1:
+            current.append(pattern[i : end + 1])
+            i = end + 1
+            continue
+        if char == "/":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
 def _segment_regex(segment: str) -> "re.Pattern[str]":
     """Translate one path segment of a rule glob; nothing in it matches ``/``.
 
@@ -68,12 +98,7 @@ def _segment_regex(segment: str) -> "re.Pattern[str]":
             out.append("[^/]")
             i += 1
         elif segment[i] == "[":
-            j = i + 1
-            if j < n and segment[j] == "!":
-                j += 1
-            if j < n and segment[j] == "]":
-                j += 1
-            j = segment.find("]", j)
+            j = _class_end(segment, i)
             if j == -1:
                 out.append(re.escape("["))
                 i += 1
@@ -89,7 +114,7 @@ def _segment_regex(segment: str) -> "re.Pattern[str]":
     return re.compile("".join(out), re.DOTALL)
 
 
-def _glob_matches_path(pattern: str, path: str) -> bool:
+def _glob_matches_path(pattern: List[str], path: str) -> bool:
     """Match a recursive rule glob against a path or any trailing part of it.
 
     A ``**`` segment spans zero or more directories (one or more when it ends
@@ -98,7 +123,7 @@ def _glob_matches_path(pattern: str, path: str) -> bool:
     backtrack exponentially. Callers fold case and separators.
     """
     segments: List[Any] = []
-    for part in pattern.split("/"):
+    for part in pattern:
         if part == "**":
             # "**/**/" spans the same directories as "**/".
             if not segments or segments[-1] != "**":
@@ -162,7 +187,14 @@ class Rule:
                     tail = recursive.split("**/", 1)[1]
                     if fnmatch.fnmatch(basename, tail):
                         return True
-                if _glob_matches_path(recursive, candidate):
+                segments = _split_glob(recursive)
+                if any("**" in part and part != "**" for part in segments):
+                    # "**" inside a segment ("src/**.py") is not a directory
+                    # wildcard; keep fnmatch's matching for it as before.
+                    if fnmatch.fnmatch(file_path, pattern):
+                        return True
+                    continue
+                if _glob_matches_path(segments, candidate):
                     return True
         return False
     

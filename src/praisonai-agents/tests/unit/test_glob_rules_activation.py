@@ -87,6 +87,22 @@ class TestMatchesFile:
         assert rule.matches_file("src/pkg/\n.py")
         assert not rule.matches_file("src/pkg//.py")
 
+    def test_recursive_glob_keeps_slashes_inside_classes(self):
+        rule = Rule(name="cls", content="x", activation="glob", globs=["src/**/[!/]foo.py"])
+        assert rule.matches_file("src/afoo.py")
+        assert rule.matches_file("src/pkg/afoo.py")
+        assert not rule.matches_file("tests/afoo.py")
+        other = Rule(name="cls", content="x", activation="glob", globs=["src/**/[a/b].py"])
+        assert other.matches_file("src/pkg/a.py")
+        assert not other.matches_file("src/pkg/c.py")
+
+    def test_double_star_inside_a_segment_keeps_fnmatch_matching(self):
+        rule = Rule(name="py", content="x", activation="glob", globs=["src/**.py"])
+        assert rule.matches_file("src/pkg/main.py")
+        assert not rule.matches_file("tests/main.py")
+        affix = Rule(name="affix", content="x", activation="glob", globs=["src/prefix**suffix.py"])
+        assert affix.matches_file("src/prefix/a/suffix.py")
+
     def test_repeated_recursive_segments_stay_linear(self):
         deep = "/".join(["d"] * 40) + "/other.py"
         for pattern in ("**/" * 8 + "missing.py", "**/a/" * 8 + "missing.py"):
