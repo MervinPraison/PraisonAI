@@ -5687,7 +5687,7 @@ Summary:"""
             return "", None
         
         # Use RAG pipeline for token-aware context building (DRY - single path)
-        scope = self._knowledge_scope()
+        scope = Agent._knowledge_scope(self)
         if use_rag and self.rag:
             try:
                 context_pack = self.rag.retrieve(query, **scope)
@@ -5787,7 +5787,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        for _k, _v in self._knowledge_scope().items():
+        for _k, _v in Agent._knowledge_scope(self).items():
             kwargs.setdefault(_k, _v)
         
         return self.rag.retrieve(query, **kwargs)
@@ -5823,7 +5823,7 @@ Summary:"""
         if not self.rag:
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
-        for _k, _v in self._knowledge_scope().items():
+        for _k, _v in Agent._knowledge_scope(self).items():
             kwargs.setdefault(_k, _v)
         
         return self.rag.query(question, **kwargs)
@@ -5859,7 +5859,7 @@ Summary:"""
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
         
         # Pass agent context
-        for _k, _v in self._knowledge_scope().items():
+        for _k, _v in Agent._knowledge_scope(self).items():
             kwargs.setdefault(_k, _v)
         
         return self.rag.query(question, **kwargs)
@@ -5986,7 +5986,7 @@ Answer:"""
     def _process_knowledge(self, knowledge_item):
         """Process and store knowledge from a file path, URL, or string."""
         try:
-            scope = self._knowledge_scope()
+            scope = Agent._knowledge_scope(self)
             if os.path.exists(knowledge_item):
                 # It's a file path
                 source_hash = self._knowledge_source_hash(knowledge_item)
