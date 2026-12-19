@@ -29,6 +29,95 @@ class TestMatchesFile:
         assert rule.matches_file("src/main.py")
         assert rule.matches_file("a/b/c.py")
 
+    def test_directory_scoped_glob_ignores_other_directories(self):
+        rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
+        assert not rule.matches_file("tests/test_x.py")
+        assert not rule.matches_file("docs/conf.py")
+        assert not rule.matches_file("lib/src_utils.py")
+
+    def test_directory_scoped_glob_matches_its_directory(self):
+        rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
+        assert rule.matches_file("src/main.py")
+        assert rule.matches_file("src/a/b/c.py")
+        assert rule.matches_file("/repo/src/main.py")
+        assert rule.matches_file("src\\pkg\\mod.py")
+        # Path-less references keep activating recursive globs.
+        assert rule.matches_file("main.py")
+
+    def test_recursive_glob_keeps_character_classes(self):
+        rule = Rule(name="ab", content="x", activation="glob", globs=["src/**/[ab].py"])
+        assert rule.matches_file("src/a.py")
+        assert rule.matches_file("src/x/b.py")
+        assert not rule.matches_file("src/c.py")
+        assert not rule.matches_file("tests/a.py")
+        neg = Rule(name="not-ab", content="x", activation="glob", globs=["src/**/[!ab].py"])
+        assert neg.matches_file("src/c.py")
+        assert not neg.matches_file("src/a.py")
+
+    def test_recursive_glob_with_reversed_range_does_not_raise(self):
+        empty = Rule(name="empty", content="x", activation="glob", globs=["src/**/[z-a].py"])
+        assert not empty.matches_file("src/a.py")
+        assert not empty.matches_file("tests/a.py")
+        anything = Rule(name="any", content="x", activation="glob", globs=["src/**/[!z-a].py"])
+        assert anything.matches_file("src/a.py")
+        assert not anything.matches_file("tests/a.py")
+
+    def test_recursive_glob_star_stays_within_a_segment(self):
+        rule = Rule(name="tests", content="x", activation="glob", globs=["src/**/test_*.py"])
+        assert rule.matches_file("src/a/test_x.py")
+        assert not rule.matches_file("src/a/test_x/y.py")
+
+    def test_recursive_glob_folds_case_where_fnmatch_does(self, monkeypatch):
+        import praisonaiagents.memory.rules_manager as rules_manager
+
+        # Windows' normcase folds case, so fnmatch matches case-insensitively.
+        monkeypatch.setattr(rules_manager.os.path, "normcase", lambda p: p.lower())
+        rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
+        assert rule.matches_file("C:/repo/SRC/main.PY")
+        assert not rule.matches_file("C:/repo/TESTS/main.PY")
+
+    def test_recursive_glob_with_windows_separators(self):
+        rule = Rule(name="src", content="x", activation="glob", globs=[r"src\**\*.py"])
+        assert rule.matches_file(r"src\pkg\mod.py")
+        assert rule.matches_file("src/pkg/mod.py")
+        assert not rule.matches_file(r"tests\mod.py")
+
+    def test_recursive_glob_classes_match_any_character_but_slash(self):
+        rule = Rule(name="any", content="x", activation="glob", globs=["src/**/[!z-a].py"])
+        assert rule.matches_file("src/pkg/\n.py")
+        assert not rule.matches_file("src/pkg//.py")
+
+    def test_recursive_glob_keeps_slashes_inside_classes(self):
+        rule = Rule(name="cls", content="x", activation="glob", globs=["src/**/[!/]foo.py"])
+        assert rule.matches_file("src/afoo.py")
+        assert rule.matches_file("src/pkg/afoo.py")
+        assert not rule.matches_file("tests/afoo.py")
+        other = Rule(name="cls", content="x", activation="glob", globs=["src/**/[a/b].py"])
+        assert other.matches_file("src/pkg/a.py")
+        assert not other.matches_file("src/pkg/c.py")
+
+    def test_double_star_inside_a_segment_keeps_fnmatch_matching(self):
+        rule = Rule(name="py", content="x", activation="glob", globs=["src/**.py"])
+        assert rule.matches_file("src/pkg/main.py")
+        assert not rule.matches_file("tests/main.py")
+        affix = Rule(name="affix", content="x", activation="glob", globs=["src/prefix**suffix.py"])
+        assert affix.matches_file("src/prefix/a/suffix.py")
+        mixed = Rule(name="mixed", content="x", activation="glob", globs=["src/**/test_**.py"])
+        assert mixed.matches_file("src/test_a.py")
+        assert mixed.matches_file("/repo/src/pkg/test_a.py")
+        assert not mixed.matches_file("tests/test_a.py")
+
+    def test_repeated_recursive_segments_stay_linear(self):
+        deep = "/".join(["d"] * 40) + "/other.py"
+        for pattern in ("**/" * 8 + "missing.py", "**/a/" * 8 + "missing.py"):
+            rule = Rule(name="deep", content="x", activation="glob", globs=[pattern])
+            assert not rule.matches_file(deep)
+            assert not rule.matches_file("a/" * 40 + "other.py")
+        rule = Rule(name="deep", content="x", activation="glob", globs=["**/a/" * 3 + "x.py"])
+        assert rule.matches_file("a/a/a/x.py")
+        assert rule.matches_file("q/a/r/a/a/x.py")
+        assert not rule.matches_file("a/a/x.py")
+
     def test_non_matching_extension(self):
         rule = Rule(name="python", content="x", activation="glob", globs=["**/*.py"])
         assert not rule.matches_file("foo.js")

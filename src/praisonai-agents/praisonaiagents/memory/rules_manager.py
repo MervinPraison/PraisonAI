@@ -50,6 +50,104 @@ from dataclasses import dataclass, field
 
 logger = get_logger(__name__)
 
+
+def _class_end(pattern: str, i: int) -> int:
+    """Index of the "]" closing the fnmatch class opened at pattern[i], or -1."""
+    j = i + 1
+    if j < len(pattern) and pattern[j] == "!":
+        j += 1
+    if j < len(pattern) and pattern[j] == "]":
+        j += 1
+    return pattern.find("]", j)
+
+
+def _split_glob(pattern: str) -> List[str]:
+    """Split a glob on "/" outside of ``[...]`` classes."""
+    parts, current, i = [], [], 0
+    while i < len(pattern):
+        char = pattern[i]
+        end = _class_end(pattern, i) if char == "[" else -1
+        if end != -1:
+            current.append(pattern[i : end + 1])
+            i = end + 1
+            continue
+        if char == "/":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+def _segment_regex(segment: str) -> "re.Pattern[str]":
+    """Translate one path segment of a rule glob; nothing in it matches ``/``.
+
+    ``[...]`` classes are translated by ``fnmatch`` itself so ``!`` and
+    reversed ranges behave as they do there.
+    """
+    out = []
+    i, n = 0, len(segment)
+    while i < n:
+        if segment[i] == "*":
+            out.append("[^/]*")
+            while i < n and segment[i] == "*":
+                i += 1
+        elif segment[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif segment[i] == "[":
+            j = _class_end(segment, i)
+            if j == -1:
+                out.append(re.escape("["))
+                i += 1
+                continue
+            translated = re.fullmatch(
+                r"\(\?s:(.*)\)\\[Zz]", fnmatch.translate(segment[i : j + 1]), re.S
+            )
+            out.append("(?!/)" + (translated.group(1) if translated else "(?!)"))
+            i = j + 1
+        else:
+            out.append(re.escape(segment[i]))
+            i += 1
+    return re.compile("".join(out), re.DOTALL)
+
+
+def _glob_matches_path(pattern: List[str], path: str) -> bool:
+    """Match a recursive rule glob against a path or any trailing part of it.
+
+    A ``**`` segment spans zero or more directories (one or more when it ends
+    the pattern); every other segment matches exactly one path segment. The
+    table below is filled once per path, so repeated ``**`` segments cannot
+    backtrack exponentially. Callers fold case and separators.
+    """
+    segments: List[Any] = []
+    for part in pattern:
+        if part == "**":
+            # "**/**/" spans the same directories as "**/".
+            if not segments or segments[-1] != "**":
+                segments.append("**")
+        else:
+            segments.append(_segment_regex(part))
+    parts = path.split("/")
+    k, m = len(segments), len(parts)
+    # tail[j]: segments[i:] match parts[j:]; filled for i from k down to 0.
+    tail = [j == m for j in range(m + 1)]
+    for i in range(k - 1, -1, -1):
+        segment = segments[i]
+        row = [False] * (m + 1)
+        for j in range(m, -1, -1):
+            if segment == "**":
+                skip = tail[j] and i + 1 < k
+                row[j] = skip or (j < m and (row[j + 1] or tail[j + 1]))
+            else:
+                row[j] = j < m and tail[j + 1] and bool(segment.fullmatch(parts[j]))
+        tail = row
+    # Try every suffix that starts at a path segment, so absolute or prefixed
+    # references ("/repo/src/main.py") still match "src/**/*.py".
+    return any(tail)
+
 @dataclass
 class Rule:
     """A single rule with metadata and content."""
@@ -68,23 +166,36 @@ class Rule:
         if self.activation == "manual":
             return False  # Only activated via @mention
         if self.activation == "glob" and self.globs:
-            basename = os.path.basename(file_path)
+            normalized = file_path.replace("\\", "/")
+            basename = os.path.basename(normalized)
             for pattern in self.globs:
-                if fnmatch.fnmatch(file_path, pattern):
-                    return True
+                if "**" not in pattern:
+                    if fnmatch.fnmatch(file_path, pattern):
+                        return True
+                    continue
+                # Fold separators and case the way fnmatch's normcase does,
+                # so Windows-style rules keep matching Windows paths.
+                recursive = pattern.replace("\\", "/")
+                candidate = normalized
+                if os.path.normcase("A") == "a":
+                    recursive, candidate = recursive.lower(), candidate.lower()
                 # A recursive pattern like "**/*.py" should also match a bare
                 # filename ("foo.py"); match the basename against the pattern
-                # tail so path-less references still activate the rule.
-                if "**/" in pattern:
-                    tail = pattern.split("**/", 1)[1]
+                # tail so path-less references still activate the rule. A path
+                # with directories must match the directories in the pattern.
+                if "**/" in recursive and "/" not in candidate:
+                    tail = recursive.split("**/", 1)[1]
                     if fnmatch.fnmatch(basename, tail):
                         return True
-                # Also try with ** expansion
-                if "**" in pattern:
-                    # Convert ** to regex for recursive matching
-                    regex_pattern = pattern.replace("**", ".*").replace("*", "[^/]*")
-                    if re.match(regex_pattern, file_path):
+                segments = _split_glob(recursive)
+                # "**" inside a segment ("src/**.py") is not a directory
+                # wildcard; keep fnmatch's matching for it as before, and
+                # still match any standalone "**" segments below.
+                if any("**" in part and part != "**" for part in segments):
+                    if fnmatch.fnmatch(file_path, pattern):
                         return True
+                if _glob_matches_path(segments, candidate):
+                    return True
         return False
     
     def to_dict(self) -> Dict[str, Any]:
