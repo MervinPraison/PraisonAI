@@ -42,7 +42,9 @@ _auto_memory_init_lock = threading.Lock()
 
 def _memory_write_metadata(config, metadata):
     """Fill missing identity fields for the same scope used by memory recall."""
-    user_id = getattr(config, "user_id", None)
+    from ..memory.scope import get_memory_user_id
+
+    user_id = get_memory_user_id(config)
     session_id = getattr(config, "session_id", None)
     if not user_id and not session_id:
         return metadata
