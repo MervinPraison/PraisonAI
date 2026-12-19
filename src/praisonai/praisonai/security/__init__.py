@@ -22,7 +22,8 @@ Usage (selective):
     enable_audit_log()
 """
 
-from typing import TYPE_CHECKING, Dict, Optional, List
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
     from .injection import InjectionDefense, ScanResult, ThreatLevel
@@ -30,8 +31,78 @@ if TYPE_CHECKING:
     from .protected import is_protected, get_protection_reason, PROTECTED_PATHS
     from praisonaiagents.hooks import HookRegistry
 
+_THRESHOLD_NAMES = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+@dataclass
+class SecurityConfig:
+    """Scoped security policy for wrapper hosts such as ``AgentOS``.
+
+    Applied to a private :class:`~praisonaiagents.hooks.HookRegistry` per host
+    instance rather than the process-global registry, so independent hosts or
+    tenants cannot leak ``extra_patterns`` or audit sinks into one another.
+    """
+
+    injection_defense: bool = False
+    block_threshold: Union[int, str] = "high"
+    extra_patterns: List[str] = field(default_factory=list)
+    trusted_sources: Optional[List[str]] = None
+    audit_enabled: bool = False
+    audit_log_path: Optional[str] = None
+    include_output_in_audit: bool = False
+
+    def __post_init__(self) -> None:
+        self._resolved_threshold()
+
+    def _resolved_threshold(self) -> int:
+        val = self.block_threshold
+        if isinstance(val, bool):
+            raise ValueError(
+                f"Invalid block_threshold {val!r}; expected one of "
+                f"{sorted(_THRESHOLD_NAMES)} or an int in 0..3."
+            )
+        if isinstance(val, int):
+            if 0 <= val <= 3:
+                return int(val)
+            raise ValueError(
+                f"Invalid block_threshold {val!r}; expected an int in 0..3."
+            )
+        if isinstance(val, str):
+            key = val.strip().lower()
+            if key in _THRESHOLD_NAMES:
+                return _THRESHOLD_NAMES[key]
+        raise ValueError(
+            f"Invalid block_threshold {val!r}; expected one of "
+            f"{sorted(_THRESHOLD_NAMES)} or an int in 0..3."
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.injection_defense or self.audit_enabled)
+
+
+def resolve_security_config(
+    security: Union[bool, SecurityConfig, Dict[str, Any], None],
+) -> Optional[SecurityConfig]:
+    """Normalize ``bool | SecurityConfig | dict | None`` into a ``SecurityConfig``."""
+    if security is None or security is False:
+        return None
+    if security is True:
+        return SecurityConfig(injection_defense=True, audit_enabled=True)
+    if isinstance(security, SecurityConfig):
+        return security if security.enabled else None
+    if isinstance(security, dict):
+        cfg = SecurityConfig(**security)
+        return cfg if cfg.enabled else None
+    raise TypeError(
+        "security must be a bool, SecurityConfig, dict, or None; "
+        f"got {type(security).__name__}"
+    )
+
+
 __all__ = [
     # Classes
+    "SecurityConfig",
     "InjectionDefense",
     "AuditLogHook",
     # Functions — injection

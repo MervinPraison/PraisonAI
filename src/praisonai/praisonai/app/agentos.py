@@ -72,6 +72,7 @@ class AgentOS:
         # Backward compatibility aliases
         managers: Optional[List[Any]] = None,  # Deprecated: use teams
         workflows: Optional[List[Any]] = None,  # Deprecated: use flows
+        security: Optional[Any] = None,
         **kwargs: Any
     ):
         """
@@ -83,6 +84,9 @@ class AgentOS:
             teams: List of AgentTeam instances to serve (alias: managers)
             flows: List of AgentFlow instances to serve (alias: workflows)
             config: AgentOSConfig for server configuration
+            security: Optional security policy (``bool``, ``SecurityConfig``,
+                or dict). Scoped to this ``AgentOS`` instance via a private
+                ``HookRegistry``; never mutates the process-global registry.
             **kwargs: Additional configuration passed to AgentOSConfig
         """
         self.name = name
@@ -95,10 +99,91 @@ class AgentOS:
         if config is None:
             config = AgentOSConfig(name=name, **kwargs)
         self.config = config
+
+        # Scoped per-instance security (zero overhead when omitted/False)
+        self.security = None
+        self._security_registry = None
+        self._injection_defense = None
+        if security is not None and security is not False:
+            self._init_security(security)
         
         # FastAPI app instance (lazy initialized)
         self._app = None
         self._app_token = None
+
+    def _init_security(self, security: Any) -> None:
+        """Build a private HookRegistry and scanner scoped to this AgentOS."""
+        from ..security import (
+            InjectionDefense,
+            ThreatLevel,
+            enable_audit_log,
+            enable_injection_defense,
+            resolve_security_config,
+        )
+
+        cfg = resolve_security_config(security)
+        if cfg is None:
+            return
+        self.security = cfg
+
+        from praisonaiagents.hooks import HookRegistry
+
+        registry = HookRegistry()
+        if cfg.injection_defense:
+            threshold = ThreatLevel(cfg._resolved_threshold())
+            patterns = cfg.extra_patterns or None
+            enable_injection_defense(
+                extra_patterns=patterns,
+                block_threshold=threshold,
+                trusted_sources=cfg.trusted_sources,
+                registry=registry,
+            )
+            self._injection_defense = InjectionDefense(
+                extra_patterns=patterns,
+                block_threshold=threshold,
+                trusted_sources=cfg.trusted_sources,
+            )
+        if cfg.audit_enabled:
+            enable_audit_log(
+                log_path=cfg.audit_log_path,
+                include_output=cfg.include_output_in_audit,
+                registry=registry,
+            )
+        self._security_registry = registry
+
+    def _check_input_security(self, message: str) -> Optional[str]:
+        """Return a rejection reason if ``message`` violates injection defense."""
+        if self._injection_defense is None or not message:
+            return None
+        result = self._injection_defense.scan(message, source="external")
+        if result.blocked:
+            return (
+                "Message blocked by security policy: "
+                f"{', '.join(result.checks_triggered)} [{result.threat_level.name}]"
+            )
+        return None
+
+    def _attach_security(self, agent: Any) -> Any:
+        """Attach this AgentOS's scoped HookRegistry to an isolated agent clone."""
+        if self._security_registry is None:
+            return agent
+        from copy import copy
+        from praisonaiagents.hooks import HookEvent, HookRegistry
+
+        existing = getattr(agent, "_hooks_registry_param", None)
+        if isinstance(existing, HookRegistry) and existing is not self._security_registry:
+            merged = HookRegistry()
+            for event in HookEvent:
+                for hook in existing.get_hooks(event):
+                    merged.register(copy(hook))
+                for hook in self._security_registry.get_hooks(event):
+                    merged.register(copy(hook))
+            target_registry = merged
+        else:
+            target_registry = self._security_registry
+        agent._hooks_registry_param = target_registry
+        agent._Agent__hook_runner = None
+        return agent
     
     def _create_app(self) -> Any:
         """Create the FastAPI application."""
@@ -215,7 +300,7 @@ class AgentOS:
             )
             if _supports_session_isolation(template):
                 agent = _clone_agent(template)
-                return bind_session(agent, session_id)
+                return self._attach_security(bind_session(agent, session_id))
             return template
         
         @app.get("/")
@@ -394,6 +479,9 @@ class AgentOS:
 
         @app.post(f"{self.config.api_prefix}/chat", response_model=ChatResponse)
         async def chat(request: ChatRequest):
+            blocked = self._check_input_security(request.message)
+            if blocked:
+                raise HTTPException(status_code=400, detail=blocked)
             agent = _resolve_chat_agent(request)
 
             # Call the agent without blocking the event loop: prefer the async
@@ -418,6 +506,9 @@ class AgentOS:
 
         @app.post(f"{self.config.api_prefix}/teams/{{team_name}}/run")
         async def run_team(team_name: str, request: RunRequest):
+            blocked = self._check_input_security(request.message)
+            if blocked:
+                raise HTTPException(status_code=400, detail=blocked)
             team = next(
                 (t for t in self.teams if getattr(t, "name", None) == team_name),
                 None,
@@ -434,6 +525,9 @@ class AgentOS:
 
         @app.post(f"{self.config.api_prefix}/flows/{{flow_name}}/run")
         async def run_flow(flow_name: str, request: RunRequest):
+            blocked = self._check_input_security(request.message)
+            if blocked:
+                raise HTTPException(status_code=400, detail=blocked)
             flow = next(
                 (f for f in self.flows if getattr(f, "name", None) == flow_name),
                 None,
@@ -577,6 +671,9 @@ class AgentOS:
             # Server-Sent Events twin of the WebSocket route below, for HTTP-only
             # clients (curl, serverless, mobile). Same frames; same API-key
             # middleware and session isolation as POST /chat.
+            blocked = self._check_input_security(request.message)
+            if blocked:
+                raise HTTPException(status_code=400, detail=blocked)
             agent = _resolve_chat_agent(request)
 
             async def sse():
@@ -610,6 +707,10 @@ class AgentOS:
                     message = payload.get("message")
                     if not message:
                         await ws.send_json({"error": "message is required"})
+                        continue
+                    blocked = self._check_input_security(message)
+                    if blocked:
+                        await ws.send_json({"error": blocked})
                         continue
                     agent_name = payload.get("agent_name")
                     session_id = payload.get("session_id")
