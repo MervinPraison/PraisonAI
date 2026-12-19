@@ -8,6 +8,7 @@ into a single async-first protocol-driven architecture.
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional, Union, Iterator, AsyncIterator, Callable, TYPE_CHECKING
+from ._helpers import _rebind_tool_turns
 from .model_providers import DEFAULT_MODEL
 from .protocols import UnifiedLLMProtocol
 
@@ -156,7 +157,7 @@ class LiteLLMAdapter:
     def _convert_response_to_standard_format(self, response: Any) -> Dict[str, Any]:
         """Convert LLM response to standard OpenAI-like format."""
         if isinstance(response, str):
-            return {
+            converted = {
                 "choices": [{
                     "message": {
                         "role": "assistant",
@@ -165,6 +166,8 @@ class LiteLLMAdapter:
                     "finish_reason": "stop"
                 }]
             }
+            _rebind_tool_turns(response, converted)
+            return converted
         return response
     
     def _convert_chunk_to_standard_format(self, chunk: Any) -> Dict[str, Any]:
