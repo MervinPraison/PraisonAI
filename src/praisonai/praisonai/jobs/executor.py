@@ -10,7 +10,7 @@ import os
 from typing import Optional, Callable, Any, Dict
 
 from .models import Job, JobStatus
-from .store import JobStore
+from .store import InMemoryJobStore, JobStore, SqliteJobStore
 from praisonai._errors import _WrapperError
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,7 @@ class JobExecutor:
         self.max_queued = max_queued if max_queued is not None else max_concurrent * 10
         
         self._semaphore: Optional[asyncio.Semaphore] = None
+        self._legacy_store_lock: Optional[asyncio.Lock] = None
         self._running_tasks: Dict[str, asyncio.Task] = {}
         self._cleanup_task: Optional[asyncio.Task] = None
         self._shutdown = False
@@ -186,16 +187,37 @@ class JobExecutor:
             return False
         
         # Mark as cancelled
+        job = job.model_copy()
         job.cancel()
-        await self.store.save(job)
+        if not await self._save_from(job, JobStatus.QUEUED, JobStatus.RUNNING):
+            return False
         
         # Cancel the task if running
         task = self._running_tasks.get(job_id)
         if task and not task.done():
             task.cancel()
-        
+
+        await self._notify_progress(job)
         logger.info(f"Job cancelled: {job_id}")
         return True
+
+    async def _save_from(self, job: Job, *states: JobStatus, create: bool = False) -> bool:
+        # Only native stores own the conditional write. Existing custom stores
+        # (including native subclasses overriding save) keep their get/save API.
+        if type(self.store) in (InMemoryJobStore, SqliteJobStore):
+            return await self.store._save_from(job, *states, create=create)
+        if self._legacy_store_lock is None:
+            self._legacy_store_lock = asyncio.Lock()
+        async with self._legacy_store_lock:
+            current = await self.store.get(job.id)
+            if not (create if current is None else current.status in states):
+                return False
+            await self.store.save(job.model_copy())
+            return True
+
+    async def _publish_progress(self, job: Job) -> None:
+        if await self._save_from(job, JobStatus.RUNNING):
+            await self._notify_progress(job)
     
     def register_progress_callback(self, job_id: str, callback: Callable):
         """Register a callback for job progress updates.
@@ -231,18 +253,20 @@ class JobExecutor:
         # Persist the QUEUED job before waiting on the concurrency semaphore so
         # the store reflects it immediately (submit() reserved the admission slot
         # synchronously and no longer saves, keeping the ceiling check atomic).
-        await self.store.save(job)
+        if not await self._save_from(job, JobStatus.QUEUED, create=True):
+            return
         async with self._get_semaphore():
+            timeout = job.timeout or self.default_timeout
             try:
                 # Mark as running
                 job.start()
-                await self.store.save(job)
+                if not await self._save_from(job, JobStatus.QUEUED):
+                    return
                 await self._notify_progress(job)
                 
                 logger.info(f"Job started: {job.id}")
                 
                 # Execute with timeout
-                timeout = job.timeout or self.default_timeout
                 result = await asyncio.wait_for(
                     self._run_agent(job),
                     timeout=timeout
@@ -250,39 +274,37 @@ class JobExecutor:
                 
                 # Mark as succeeded
                 job.succeed(result)
-                await self.store.save(job)
+                if not await self._save_from(job, JobStatus.RUNNING):
+                    return
                 await self._notify_progress(job)
                 
                 logger.info(f"Job succeeded: {job.id}")
-                
-                # Send webhook if configured
-                if job.webhook_url:
-                    await self._send_webhook(job)
-                
+
             except asyncio.TimeoutError:
-                job.fail(f"Job timed out after {job.timeout}s")
-                await self.store.save(job)
+                job.fail(f"Job timed out after {timeout}s")
+                if not await self._save_from(job, JobStatus.RUNNING):
+                    return
                 await self._notify_progress(job)
                 logger.warning(f"Job timed out: {job.id}")
                 
             except asyncio.CancelledError:
-                if job.status != JobStatus.CANCELLED:
-                    job.cancel()
-                    await self.store.save(job)
-                await self._notify_progress(job)
-                logger.info(f"Job cancelled: {job.id}")
+                cancelled = job.model_copy()
+                cancelled.cancel()
+                if await self._save_from(cancelled, JobStatus.QUEUED, JobStatus.RUNNING):
+                    await self._notify_progress(cancelled)
+                    logger.info(f"Job cancelled: {job.id}")
                 raise
                 
             except Exception as e:
                 job.fail(str(e))
-                await self.store.save(job)
+                if not await self._save_from(job, JobStatus.RUNNING):
+                    return
                 await self._notify_progress(job)
                 logger.error(f"Job failed: {job.id} - {e}")
-                
-                # Send webhook for failures too
-                if job.webhook_url:
-                    await self._send_webhook(job)
-    
+
+        if job.webhook_url:
+            await self._send_webhook(job)
+
     async def _run_agent(self, job: Job) -> Any:
         """
         Run the agent for a job.
@@ -319,8 +341,7 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=10.0, step="Initializing agent")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         try:
             # Prefer the native praisonaiagents path when the framework's adapter
@@ -368,8 +389,7 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=10.0, step=f"Resolving recipe: {job.recipe_name}")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         # Resolve the recipe
         resolved = resolve(
@@ -386,16 +406,14 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=20.0, step=f"Executing recipe: {resolved.name}")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         # Execute the recipe
         result = await asyncio.to_thread(_without_exit, execute_resolved_recipe, resolved)
         
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         return result
     
@@ -413,15 +431,13 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=20.0, step="Preparing agent workflow")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         job.agent_id = job.agent_id or f"yaml:{os.path.basename(agent_file)}"
         
         # Update progress
         job.update_progress(percentage=30.0, step="Running agent workflow")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         # Run the native workflow, honouring the caller-supplied YAML / config.
         # Thread the required ``job.prompt`` through as the workflow input/topic
@@ -443,8 +459,7 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         return result
     
@@ -457,8 +472,7 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=20.0, step="Creating PraisonAI instance")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         # Create PraisonAI instance
         praisonai = PraisonAI(
@@ -468,16 +482,14 @@ class JobExecutor:
         
         # Update progress
         job.update_progress(percentage=30.0, step="Running agents")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         # Run in executor (blocking call)
         result = await asyncio.to_thread(_without_exit, praisonai.run)
         
         # Update progress
         job.update_progress(percentage=90.0, step="Finalizing")
-        await self.store.save(job)
-        await self._notify_progress(job)
+        await self._publish_progress(job)
         
         return result
     
@@ -514,26 +526,28 @@ class JobExecutor:
             # Resolved, screened and pinned at delivery time (submit-time
             # validation can be stale: DNS rebinding); a POST never follows
             # a redirect.
-            from praisonaiagents.tools.url_safety import UnsafeURLError, safe_fetch
-            try:
-                response = await asyncio.to_thread(
-                    safe_fetch, job.webhook_url, method="POST", json=payload,
+            from praisonaiagents.tools.url_safety import UnsafeURLError, safe_stream
+
+            def send() -> tuple[int, bool]:
+                with safe_stream(
+                    job.webhook_url, method="POST", json=payload,
                     headers={"Content-Type": "application/json"}, timeout=30.0,
                     allow_local=False,
-                )
+                ) as response:
+                    return response.status_code, response.is_redirect
+
+            try:
+                status_code, is_redirect = await asyncio.to_thread(send)
             except UnsafeURLError as exc:
                 logger.warning(f"Webhook target rejected for {job.id}: {exc}")
                 return
 
-            if response.status_code >= 400:
-                logger.warning(f"Webhook failed for {job.id}: {response.status_code}")
-            elif response.is_redirect:
-                # Redirects are deliberately not followed (SSRF guard). Surface
-                # this so an undelivered notification is not silently logged as
-                # a success.
+            if status_code >= 400:
+                logger.warning(f"Webhook failed for {job.id}: {status_code}")
+            elif is_redirect:
                 logger.warning(
                     f"Webhook for {job.id} returned redirect "
-                    f"{response.status_code}; not followed, result not delivered"
+                    f"{status_code}; not followed, result not delivered"
                 )
             else:
                 logger.info(f"Webhook sent for {job.id}")
