@@ -25,6 +25,7 @@ _CASES = [
     for name in sorted(names)
     if name in cli_app._LAZY_COMMANDS or name in cli_app._DEPLOY_RESIDENT_COMMANDS
 ]
+_CASES.extend((name, "praisonai") for name in ("standardise", "standardize"))
 
 
 def test_every_resident_command_is_listed(nothing_installed):
@@ -51,3 +52,10 @@ def test_help_output_shows_install_hints(nothing_installed):
     assert result.exit_code == 0, result.output
     assert "pip install praisonai-bot" in result.output
     assert "pip install praisonai-deploy" in result.output
+
+def test_standalone_app_keeps_its_existing_fallback(nothing_installed, monkeypatch):
+    fallback = object()
+    monkeypatch.setattr(cli_app.LazyCommandGroup, "_get_app_command", lambda self: fallback)
+    group = get_command(cli_app.app)
+    assert "app" not in group.list_commands(None)
+    assert group._resolve_command(None, "app") is fallback

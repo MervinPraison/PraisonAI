@@ -368,13 +368,12 @@ def _install_hint_command(name: str, package: str, description: str = "") -> cli
         raise SystemExit(1)
 
     hint = f"(needs: pip install {package})"
-    help_text = f"{description}  {hint}" if description else f"Requires {package} {hint}"
+    help_text = f"{description}  {hint}" if description else hint
     return click.Command(
         name,
         callback=_hint,
         help=help_text,
         short_help=help_text,  # keep the hint in plain-click help, which truncates
-
         add_help_option=False,
         context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
     )

@@ -163,7 +163,7 @@ flowchart LR
   CodePath --> HotPath["run / chat / code"]
   CodePath --> Bridge{"wrapper_available?"}
   Bridge -->|yes| WrapperCmds["bot, gateway, pairing, …"]
-  Bridge -->|no| Hidden["Wrapper commands hidden"]
+  Bridge -->|no| Hints["Install hints for unavailable commands"]
 ```
 
 ### Import gates (CI enforced)
