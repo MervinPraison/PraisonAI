@@ -52,11 +52,17 @@ class HookAction:
     """Allowed hook actions (string constants, kept dependency-free)."""
 
     AGENT = "agent"  # Run an agent turn on the templated message.
-    WAKE = "wake"  # Nudge an existing session without a new user message.
+    # Activity-only: refresh an existing session's last activity. Never runs a
+    # model turn and reports success whether or not the session exists.
+    WAKE = "wake"
+    # Run one turn on an existing, active, idle session through its own agent.
+    # Declines unknown/closed/foreign sessions; reports a busy session as
+    # retryable instead of injecting input into active work.
+    RESUME = "resume"
 
     @classmethod
     def all(cls) -> "list[str]":
-        return [cls.AGENT, cls.WAKE]
+        return [cls.AGENT, cls.WAKE, cls.RESUME]
 
 
 # Matches both ``{{ payload.a.b }}`` (Jinja-ish) and ``{a.b}`` (str.format-ish)
@@ -371,7 +377,11 @@ class HookConfig:
         path: URL path segment, e.g. ``"gmail"`` exposes ``POST /hooks/gmail``.
         agent: Agent id to run (``action="agent"``). Defaults to the gateway's
             first registered agent when omitted.
-        action: ``"agent"`` runs a turn, ``"wake"`` nudges a session.
+        action: ``"agent"`` runs a turn; ``"wake"`` only refreshes an existing
+            session's activity (no model call, success even when absent);
+            ``"resume"`` runs one turn on an existing idle session through its
+            own agent and reports ``status`` (``completed``/``busy``/
+            ``declined``/``rejected``/``failed``).
         auth: Optional bearer token / shared secret required on the request.
             When omitted the gateway's own ``auth_token`` is used.
         session_key: Template for the session id, so related events share

@@ -1117,7 +1117,7 @@ class HookSchema(BaseModel):
     @field_validator("action")
     @classmethod
     def validate_action(cls, v: str) -> str:
-        allowed = {"agent", "wake"}
+        allowed = {"agent", "wake", "resume"}
         if v not in allowed:
             raise ValueError(
                 f"Invalid hook action '{v}'. Must be one of: {', '.join(sorted(allowed))}"

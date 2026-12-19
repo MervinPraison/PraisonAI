@@ -2970,6 +2970,15 @@ class WebSocketGateway:
                 self._hook_record(idem)
             else:
                 self._hook_release(idem)
+            # ``resume`` outcomes: a busy/over-capacity session is retryable
+            # (503); a declined target is final (409) so senders stop retrying.
+            outcome = result.get("status")
+            if outcome in ("busy", "rejected"):
+                return JSONResponse(
+                    result, status_code=503, headers={"Retry-After": "30"}
+                )
+            if outcome == "declined":
+                return JSONResponse(result, status_code=409)
             status = 200 if ok else 500
             return JSONResponse(result, status_code=status)
 
@@ -6916,7 +6925,9 @@ class WebSocketGateway:
                 the keyword form.
             path: URL segment, e.g. ``"gmail"`` -> ``POST /hooks/gmail``.
             agent: Agent id to run (defaults to the first registered agent).
-            action: ``"agent"`` runs a turn, ``"wake"`` nudges a session.
+            action: ``"agent"`` runs a turn; ``"wake"`` only refreshes an
+                existing session's activity (no model call); ``"resume"`` runs
+                one turn on an existing idle session through its own agent.
             auth: Bearer token required on the request (defaults to the
                 gateway ``auth_token``).
             session_key: Template for the session id.
@@ -7303,6 +7314,9 @@ class WebSocketGateway:
                 session._last_activity = time.time()
             return {"ok": True, "action": "wake", "session": session_key}
 
+        if hook.action == "resume":
+            return await self._resume_hook_session(hook, payload, session_key)
+
         # action == "agent": resolve agent, run a turn on the templated message.
         agent_id = hook.agent
         if agent_id:
@@ -7380,6 +7394,83 @@ class WebSocketGateway:
             "session": session_key,
             "delivered": delivered,
         }
+
+    async def _resume_hook_session(
+        self, hook: Any, payload: Dict[str, Any], session_key: Optional[str]
+    ) -> Dict[str, Any]:
+        """Run one turn on an existing idle session (``action="resume"``).
+
+        Unlike ``wake`` (activity only) this runs a model turn, but only through
+        the session's own agent: an unknown, closed or foreign-agent session is
+        declined with one indistinguishable result and never falls back to a
+        default agent. A busy session is reported as retryable rather than
+        having input injected into active work. ``status`` separates the request
+        outcome from reply delivery (``delivered``).
+        """
+        base = {"action": "resume", "session": session_key}
+        session = self._sessions.get(session_key) if session_key else None
+        agent_id = getattr(session, "agent_id", None) if session is not None else None
+        agent = self._agents.get(agent_id) if agent_id else None
+        if (
+            session is None
+            or not session.is_active
+            or agent is None
+            or (hook.agent and hook.agent != agent_id)
+        ):
+            return {**base, "ok": False, "status": "declined",
+                    "error": "session not available for resume"}
+
+        if (
+            session._is_executing
+            or session._queue_running
+            or session._inflight_unstarted
+            or not session._inbox.empty()
+        ):
+            return {**base, "ok": False, "status": "busy", "retryable": True,
+                    "error": "session is busy"}
+
+        message = hook.resolve_message(payload) or ""
+        # Claim the session synchronously (before any await) so a concurrent
+        # resume or client message queues instead of running alongside us.
+        session.mark_executing(True)
+        started_runner = False
+        try:
+            gate = getattr(self, "_admission_gate", None)
+            if gate is not None and getattr(gate, "enabled", False):
+                from ..bots._admission import AdmissionRejected
+                try:
+                    async with gate.admit(session_id=session_key):
+                        reply = await self._dispatch_agent_turn(agent, message)
+                except AdmissionRejected as rej:
+                    return {**base, "ok": False, "status": "rejected",
+                            "retryable": True, "agent": agent_id,
+                            "error": rej.message}
+            else:
+                reply = await self._dispatch_agent_turn(agent, message)
+        except Exception as e:  # noqa: BLE001 - report run failure to caller
+            logger.error("Hook '%s' resume run failed: %s", hook.path, e)
+            return {**base, "ok": False, "status": "failed", "agent": agent_id,
+                    "error": str(e)}
+        finally:
+            # Hand any message queued during our turn to the normal runner.
+            if not session._inbox.empty() and not session._queue_running:
+                session._queue_running = True
+                started_runner = True
+                asyncio.create_task(
+                    self._run_session_queue(session, agent, session._client_id)
+                )
+            if not started_runner:
+                session.mark_executing(False)
+            session._last_activity = time.time()
+
+        reply_text = reply if isinstance(reply, str) else str(reply)
+        delivered = None
+        if hook.deliver_to and reply_text:
+            delivered = await self._deliver_hook_reply(hook.deliver_to, reply_text)
+        # The turn completed; a failed delivery does not undo it, so the request
+        # is recorded (no duplicate turn on retry) and ``delivered`` says so.
+        return {**base, "ok": True, "status": "completed", "agent": agent_id,
+                "delivered": delivered}
 
     @property
     def delivery_router(self) -> Optional[Any]:
