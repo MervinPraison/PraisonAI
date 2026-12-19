@@ -280,25 +280,18 @@ def _parse_verdict(response_text: str) -> str:
     # concatenations of adjacent components against the fail-closed
     # vocabulary (never APPROVE, so fragments cannot manufacture approval).
     fail_closed = _REFUSALS | _NEGATIONS | {"ESCALATE"}
-    for width in (2, 3, 4):
-        for i in range(len(components) - width + 1):
-            joined = "".join(components[i : i + width])
+    # Reconstruction is bounded by the longest fail-closed word: no window
+    # of fragments can join to more than that, however finely it is split
+    # ("R E J E C T", "R E J EC T", "D I S A P P R O V E").
+    max_word = max(len(word) for word in fail_closed)
+    for i in range(len(components)):
+        joined = ""
+        for component in components[i : i + max_word]:
+            joined += component
+            if len(joined) > max_word:
+                break
             if joined in fail_closed:
                 component_set.add(joined)
-    # Spaced-out letters ("D E N Y", "D.E.N.Y.") still spell a verdict or
-    # negation; join each run of single-letter components and check it too.
-    run = ""
-    for component in components + [""]:
-        if len(component) == 1:
-            run += component
-            continue
-        if len(run) > 1:
-            component_set.update(
-                word
-                for word in ("DENY", "ESCALATE", "NEVER", "NOT", "NO")
-                if word in run
-            )
-        run = ""
     has_approve = "APPROVE" in component_set
     has_refusal = bool(component_set & _REFUSALS)
     has_escalate = "ESCALATE" in component_set

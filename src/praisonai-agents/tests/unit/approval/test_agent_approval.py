@@ -331,6 +331,13 @@ class TestVerdictParser:
             assert _parse_verdict(f"D{invisible}ENY approve") == "DENY"
             assert _parse_verdict(f"approve N{invisible}OT") == "DENY"
         assert _parse_verdict("DONOT APPROVE") == "DENY"
+        # Refusals fragmented past four components still fail closed:
+        # reconstruction is bounded by the longest fail-closed word.
+        for fragmented in ("APPROVE R E J E C T", "APPROVE R E J EC T",
+                           "APPROVE D I S A P P R O V E",
+                           "APPROVE R\u200bE\u200bJ\u200bE\u200bC\u200bT",
+                           "APPROVE R\u200bE\u200bJ\u200bEC\u200bT"):
+            assert _parse_verdict(fragmented) == "DENY", fragmented
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
