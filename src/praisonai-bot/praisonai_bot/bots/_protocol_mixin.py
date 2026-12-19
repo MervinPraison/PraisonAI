@@ -290,6 +290,14 @@ class MessageHookMixin:
                 )
         return template.format(native) if native else unified_user_id
 
+    _session_bridge = None
+
+    def _configure_session_bridge(self, kwargs: Dict[str, Any]) -> None:
+        """Install an optional route without importing bridge storage for ordinary bots."""
+        if "session_bridge" in kwargs:
+            from ..bridge.sources import from_config
+            self._session_bridge = from_config(self.platform, kwargs.pop("session_bridge"))
+
     def _get_hook_runner(self) -> Any:
         """Resolve the HookRunner from the agent, if available."""
         agent = getattr(self, '_agent', None)

@@ -102,11 +102,12 @@ class CodexBackend:
             args = list(self.config.args)
             insert_at = args.index("exec") + 1 if "exec" in args else 0
             args[insert_at:insert_at] = ["resume", session.session_id]
-            cmd = [self.config.command, *args]
+            # resume has no -C option. Use the global working directory flag.
+            cmd = [self.config.command, "-C", kwargs.get("cwd") or os.getcwd(), *args]
         else:
             cmd = [self.config.command, *self.config.args]
 
-        cmd.extend(["-C", kwargs.get("cwd") or os.getcwd()])
+            cmd.extend(["-C", kwargs.get("cwd") or os.getcwd()])
 
         model = kwargs.get("model")
         if model:

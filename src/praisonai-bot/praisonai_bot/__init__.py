@@ -5,6 +5,7 @@ from __future__ import annotations
 from praisonai_bot._version import __version__
 
 _LAZY_EXPORTS = {
+    "SessionBridge": ("praisonai_bot.bridge", "SessionBridge"),
     "Bot": ("praisonai_bot.bots.bot", "Bot"),
     "BotOS": ("praisonai_bot.bots.botos", "BotOS"),
     "WebSocketGateway": ("praisonai_bot.gateway.server", "WebSocketGateway"),
@@ -29,6 +30,7 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "SessionBridge",
     "Bot",
     "BotOS",
     "WebSocketGateway",

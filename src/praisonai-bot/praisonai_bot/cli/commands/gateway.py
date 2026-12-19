@@ -9,10 +9,14 @@ from typing import List, Optional
 
 import typer
 
+from .bridge import app as bridge_app
+
 app = typer.Typer(
     help="Manage the PraisonAI Gateway server",
     no_args_is_help=True,
 )
+
+app.add_typer(bridge_app, name="bridge")
 
 
 def _resolve_gateway_config_path(explicit: Optional[str]) -> Optional[str]:
