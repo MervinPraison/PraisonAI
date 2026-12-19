@@ -62,6 +62,25 @@ class PolicyEngine:
         """
         self.config = config or PolicyConfig()
         self._policies: Dict[str, Policy] = {}
+        self._add_config_rules()
+    
+    def _add_config_rules(self):
+        """Enforce ``config.rules`` and, with ``learn=True``, the rules file."""
+        entries = list(self.config.rules or [])
+        if self.config.learn:
+            entries.extend(self.config.load_learned_rules())
+        if not entries:
+            return
+        
+        # PolicyRule objects are kept as they are so ``condition`` survives.
+        rules = [
+            entry if isinstance(entry, PolicyRule)
+            else Policy.from_dict({"name": "config_rules", "rules": [entry]}).rules[0]
+            for entry in entries
+        ]
+        # Stable sort: at equal priority inline rules stay ahead of learned ones.
+        rules.sort(key=lambda r: r.priority, reverse=True)
+        self.add_policy(Policy(name="config_rules", rules=rules))
     
     @property
     def policies(self) -> List[Policy]:
