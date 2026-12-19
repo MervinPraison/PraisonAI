@@ -1334,6 +1334,10 @@ def _try_attach_runtime(
     output = get_output_controller()
     try:
         client = RuntimeClient(descriptor)
+        # Check before dispatch: retrying after a legacy daemon has run the
+        # prompt could repeat tool actions or append a second session turn.
+        if json_stdout and not client.supports_stop_reason():
+            return False
         result = client.run(
             prompt, model=model, session_id=session_id, event_id=event_id
         )
@@ -2682,16 +2686,18 @@ def _run_prompt(
             if continue_session:
                 # Find last session for this project
                 session_id = find_last_session()
-                if session_id:
-                    output.print_info(f"Continuing session: {session_id}")
-                else:
-                    output.print_warning("No previous sessions found. Starting new session.")
+                if not _json_stdout:
+                    if session_id:
+                        output.print_info(f"Continuing session: {session_id}")
+                    else:
+                        output.print_warning("No previous sessions found. Starting new session.")
                     
             elif session:
                 # Use specific session
                 if session_exists_anywhere(session):
                     session_id = session
-                    output.print_info(f"Resuming session: {session_id}")
+                    if not _json_stdout:
+                        output.print_info(f"Resuming session: {session_id}")
                 else:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
@@ -2705,7 +2711,8 @@ def _run_prompt(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-                    output.print_info(f"Forked session {session} -> {forked_session_id}")
+                    if not _json_stdout:
+                        output.print_info(f"Forked session {session} -> {forked_session_id}")
 
         # Enable auto-save if not disabled (for all runs, not just session continuity)
         if not no_save:
@@ -2755,6 +2762,7 @@ def _run_prompt(
             and max_tokens == DEFAULT_MAX_TOKENS
             and not isolated
             and not append_system_prompt
+            and not _rules_disabled(no_rules)
             and not image
             # The run journal is opened by the in-process Agent; the warm
             # runtime would silently run the turn without it.
@@ -3413,6 +3421,14 @@ def _wire_subagent_delegation(
     agent_config["tools"] = existing_tools + [FunctionTool(spawn_subagent), FunctionTool(subagent_result)]
 
 
+def _rules_disabled(no_rules: bool) -> bool:
+    import os
+
+    return no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
+        "1", "true", "yes",
+    )
+
+
 def _wire_subtree_context_hook(
     agent_config: Dict[str, Any],
     *,
@@ -3447,11 +3463,7 @@ def _wire_subtree_context_hook(
     """
     import os
 
-    if no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    ):
+    if _rules_disabled(no_rules):
         return
 
     try:

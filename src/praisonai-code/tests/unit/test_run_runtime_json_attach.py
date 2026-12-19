@@ -9,11 +9,14 @@ Streaming structured modes still stay in-process.
 import json
 import sys
 import types
+from http.server import ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 import typer
 
 from praisonai_code.cli.commands import run as run_cmd
+from praisonai_code.cli.output.console import OutputController
 from praisonai_code.runtime import client as client_mod
 from praisonai_code.runtime import server as server_mod
 from praisonai_code.runtime.client import RuntimeClient, RuntimeResult
@@ -43,11 +46,14 @@ class _Output:
 @pytest.fixture
 def fake_runtime(monkeypatch):
     calls = []
-    reply = {"value": RuntimeResult("answer")}
+    reply = {"value": RuntimeResult("answer"), "supports_stop_reason": True}
 
     class _Client:
         def __init__(self, descriptor):
             pass
+
+        def supports_stop_reason(self):
+            return reply["supports_stop_reason"]
 
         def run(self, prompt, model=None, session_id=None, event_id=None):
             calls.append({"prompt": prompt, "session_id": session_id})
@@ -152,3 +158,61 @@ def test_server_reads_stop_reason():
     assert server_mod._stop_reason(_Agent()) == "refused"
     assert server_mod._stop_reason(_Raising()) is None
     assert server_mod._stop_reason(object()) is None
+
+
+def test_old_runtime_falls_back_before_running(fake_runtime, capsys):
+    calls, reply = fake_runtime
+    reply["supports_stop_reason"] = False
+    assert _attach() is False
+    assert calls == []
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("flag,env", [(True, ""), (False, "yes")])
+def test_no_rules_keeps_json_run_in_process(fake_runtime, monkeypatch, capsys, flag, env):
+    import praisonaiagents
+
+    class ColdAgent:
+        def __init__(self, **config):
+            pass
+
+        def start(self, prompt):
+            return "cold answer"
+
+    monkeypatch.setattr(praisonaiagents, "Agent", ColdAgent)
+    monkeypatch.setenv("PRAISON_NO_RULES", env)
+    monkeypatch.setattr(run_cmd, "get_output_controller", OutputController)
+
+    run_cmd._run_prompt("hi", output_mode="json", no_save=True, no_rules=flag)
+
+    calls, _ = fake_runtime
+    assert not calls
+    assert json.loads(capsys.readouterr().out) == {"result": "cold answer", "status": "ok"}
+
+
+@pytest.mark.parametrize("session_id", [None, "s1"])
+def test_stop_reason_crosses_runtime_http_boundary(monkeypatch, session_id, capsys):
+    import praisonai_code.runtime as runtime_mod
+    from praisonai_code.cli.state import project_sessions
+
+    monkeypatch.setattr(project_sessions, "session_exists_anywhere", lambda value: value == session_id)
+
+    class FakeRuntime:
+        def run(self, prompt, **kwargs):
+            assert kwargs["session_id"] == session_id
+            return RuntimeResult("partial", "max_steps")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), server_mod._make_handler("test", FakeRuntime())) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            descriptor = RuntimeDescriptor(host="127.0.0.1", port=server.server_port, token="test", pid=1)
+            monkeypatch.setattr(runtime_mod, "get_runtime_descriptor", lambda **kwargs: descriptor)
+            monkeypatch.setattr(run_cmd, "get_output_controller", OutputController)
+            with pytest.raises(typer.Exit) as exc:
+                run_cmd._run_prompt("hi", output_mode="json", no_save=True, session=session_id)
+            assert exc.value.exit_code == 2
+            assert json.loads(capsys.readouterr().out) == {"result": "partial", "status": "truncated"}
+        finally:
+            server.shutdown()
+            thread.join()

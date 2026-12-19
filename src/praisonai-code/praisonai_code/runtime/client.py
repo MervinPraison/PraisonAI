@@ -80,6 +80,10 @@ class RuntimeClient:
             return False
         return bool(result.get("ok"))
 
+    def supports_stop_reason(self) -> bool:
+        """Check that a warm runtime can preserve structured outcomes."""
+        return self._post("/healthz", {}).get("run_stop_reason") is True
+
     def run(
         self,
         prompt: str,

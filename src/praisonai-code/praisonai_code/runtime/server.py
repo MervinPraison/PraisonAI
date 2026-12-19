@@ -515,7 +515,11 @@ def _make_handler(token: str, runtime: WarmRuntime):
                 # Advertise the runtime version so clients can run the
                 # version-compat handshake over the wire as well as via the
                 # lockfile descriptor.
-                self._send_json(200, {"ok": True, "version": get_runtime_version()})
+                self._send_json(200, {
+                    "ok": True,
+                    "version": get_runtime_version(),
+                    "run_stop_reason": True,
+                })
                 return
 
             if self.path == "/run":
