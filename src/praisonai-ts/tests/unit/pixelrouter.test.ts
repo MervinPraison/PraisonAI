@@ -144,3 +144,39 @@ test("Auto checks the selected quote, polls the job and preserves the receipt on
     else process.env.PIXELROUTER_MAX_USD = oldCap;
   }
 });
+
+test("rejected HTTP and oversized media responses release the stream", async () => {
+  const { downloadMedia, pixelRouter } =
+    await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  let cancelled = 0;
+  globalThis.fetch = async (url) =>
+    new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      }),
+      String(url).endsWith("/quotes")
+        ? { status: 503 }
+        : { headers: { "content-length": "30000000" } },
+    );
+  try {
+    await assert.rejects(
+      pixelRouter(key).generate({
+        type: "image",
+        model: "auto",
+        prompt: "lake",
+        aspect_ratio: "1:1",
+      }),
+      /HTTP 503/,
+    );
+    await assert.rejects(
+      downloadMedia("https://example.com/media", "image"),
+      /too large/,
+    );
+    assert.equal(cancelled, 2);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

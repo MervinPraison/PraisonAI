@@ -72,7 +72,10 @@ export function pixelRouter(
         },
         body: data && JSON.stringify(data),
       });
-      if (!response.ok) throw new Error("Pixel Router HTTP " + response.status);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error("Pixel Router HTTP " + response.status);
+      }
       const result = (await response.json()) as Row;
       if (result.sandbox !== sandbox)
         throw new Error("Unexpected Pixel Router account mode");
@@ -201,8 +204,10 @@ export async function downloadMedia(
       !response.ok ||
       !response.body ||
       Number(response.headers.get("content-length")) > limit
-    )
+    ) {
+      await response.body?.cancel().catch(() => {});
       throw new Error("Media download failed or too large");
+    }
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let size = 0;
