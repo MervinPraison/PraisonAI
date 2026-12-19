@@ -192,11 +192,18 @@ class ScheduleLoop:
             due = self._runner.claim_due_jobs(self._owner_id, lease_seconds=300)
             for job in due:
                 try:
+                    claimed_at = job.last_run_at
                     self._on_trigger(job)
-                    # Update last_run_at so the job won't re-fire
-                    # until the next interval elapses.
-                    job.last_run_at = time.time()
-                    self._store.update(job)
+                    finish_claim = getattr(self._store, "finish_claim", None)
+                    if self._atomic_claim and callable(finish_claim):
+                        # mark_run consumes this flag. Never write the snapshot
+                        # a second time after the executor handled completion.
+                        if job._run_counted:
+                            job.last_run_at = time.time()
+                            finish_claim(job, claimed_at, failed=False)
+                    else:
+                        job.last_run_at = time.time()
+                        self._store.update(job)
                     self._emit_hook(job)
                 except Exception:
                     logger.exception(

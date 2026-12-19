@@ -76,6 +76,50 @@ def next_fire_time(
     return croniter(cron_expr, base_datetime).get_next(datetime).timestamp()
 
 
+def preview_fire_times(job: Any, now: float, count: int = 5, default_timezone: str | None = None) -> list[float]:
+    """Estimate firing instants if each occurrence is claimed on time.
+
+    Paused jobs are projected as if resumed. Execution gates, downtime,
+    retries and the duration of a run can change the actual times.
+    """
+    from copy import copy
+
+    if count < 1:
+        raise ValueError("count must be positive")
+    projected = copy(job)
+    result = []
+    cursor = now
+    while len(result) < count:
+        if projected.delete_after_run and projected.run_count:
+            break
+        if projected.max_runs is not None and projected.run_count >= projected.max_runs:
+            break
+        sched = projected.schedule
+        if sched.kind == "every":
+            if not sched.every_seconds or sched.every_seconds < 0:
+                raise ValueError("interval must be positive")
+            candidate = cursor if projected.last_run_at is None else max(cursor, projected.last_run_at + sched.every_seconds)
+        elif sched.kind == "at":
+            if projected.last_run_at is not None:
+                break
+            candidate = max(cursor, localize_wall_clock(datetime.fromisoformat(sched.at), sched.tz or default_timezone).timestamp())
+        elif sched.kind == "cron":
+            candidate = max(cursor, next_fire_time(sched.cron_expr, projected.last_run_at or projected.created_at, sched.tz or default_timezone))
+        else:
+            raise ValueError(f"Unknown schedule kind: {sched.kind}")
+        if projected.hold_until is not None:
+            candidate = max(candidate, projected.hold_until)
+        if past_until(projected, candidate, default_timezone):
+            break
+        result.append(candidate)
+        projected.last_run_at = candidate
+        projected.run_count += 1
+        if sched.kind == "at" or projected.delete_after_run:
+            break
+        cursor = candidate
+    return result
+
+
 def scheduled_instant(
     job: Any,
     now: float,

@@ -108,6 +108,49 @@ def _make(store=None, after=1, deliver=True, send_result=True):
     return executor, agent, deliveries
 
 
+def test_late_cursor_and_notice_cannot_change_replacement(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.models import Schedule, ScheduleJob
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    schedule = Schedule(kind="every", every_seconds=60)
+    store.add(ScheduleJob(id="report", name="report", schedule=schedule, last_run_at=100,
+                          until="1970-01-01T00:03:00+00:00"))
+    claimed, = store.claim_due(160, "old", lease_seconds=10)
+    executor, _, _ = _make(store)
+    other = ConfigYamlScheduleStore(path)
+    assert other.claim_due(200, "new") == []
+    executor._persist_job_state(claimed, {}, {"cursor": 123})
+    assert ConfigYamlScheduleStore(path).get_state("report") == {}
+    other.add(ScheduleJob(id="report", name="replacement", schedule=schedule))
+    other.set_state("report", {"consecutive": 3})
+    executor._commit_incident(claimed, {"consecutive": 1})
+    assert ConfigYamlScheduleStore(path).get_state("report") == {"consecutive": 3}
+
+
+def test_final_success_observes_incident_without_recreating_state(tmp_path):
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+    from praisonaiagents.scheduler.models import Schedule, ScheduleJob
+    from praisonaiagents.scheduler.runner import ScheduleRunner
+
+    path = str(tmp_path / "config.yaml")
+    store = ConfigYamlScheduleStore(path)
+    executor, agent, deliveries = _make(store)
+    job = ScheduleJob(id="job1", name="report", schedule=Schedule(kind="every", every_seconds=60),
+                      last_run_at=100, max_runs=1, message="do the thing")
+    store.add(job)
+    _run_failure(executor, agent, FakeJob(), "unavailable")
+    assert len(_alerts(deliveries)) == 1
+    claimed, = store.claim_due(160, "worker")
+    claimed.delivery = FakeDelivery()
+    executor._runner = ScheduleRunner(store)
+    result = _run_success(executor, claimed)
+    assert result.status == "succeeded", result
+    assert len(_recoveries(deliveries)) == 1
+    assert ConfigYamlScheduleStore(path).get_state(job.id) == {}
+
+
 def _run_success(executor, job):
     return asyncio.run(executor._execute_one(job))
 
