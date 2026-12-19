@@ -6789,6 +6789,37 @@ class RelayTransport(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class PublicEndpoint:
+    """A reachable address published for a loopback-bound gateway (Issue #7292).
+
+    Attributes:
+        url: The public URL clients use to reach the gateway.
+        expires_at: Unix time the URL stops working, or ``None`` if stable.
+    """
+
+    url: str
+    expires_at: Optional[float] = None
+
+
+@runtime_checkable
+class PublicEndpointProviderProtocol(Protocol):
+    """Publishes a loopback-bound gateway at a remotely reachable URL.
+
+    The gateway stays bound to loopback; a provider (tunnel, mesh VPN, …)
+    forwards traffic to ``host:port``. Exposure never lowers auth: callers
+    must require a strong gateway auth token before calling :meth:`open`.
+    """
+
+    async def open(self, *, host: str, port: int) -> PublicEndpoint:
+        """Start forwarding to ``host:port`` and return the public endpoint."""
+        ...
+
+    async def close(self) -> None:
+        """Stop forwarding. Must be safe to call more than once."""
+        ...
+
+
 # ---------------------------------------------------------------------------
 # Gateway pipeline span-tracing seam (Issue #2716)
 #
