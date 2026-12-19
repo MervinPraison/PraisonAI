@@ -333,7 +333,10 @@ class BotHandler:
         
         streaming = channel.streaming
         if capabilities.stream and streaming and (
-            streaming.show_todos or streaming.stream_min_initial_chars or streaming.stream_min_preview_dwell_ms
+            platform in ("telegram", "discord", "slack")
+            or streaming.show_todos
+            or streaming.stream_min_initial_chars
+            or streaming.stream_min_preview_dwell_ms
         ):
             capabilities.streaming_config = StreamingConfig.from_dict(streaming.model_dump())
 
@@ -503,6 +506,14 @@ class BotHandler:
             agent_file, capabilities, agent_config_dict=agent_config_dict
         )
         try:
+            streaming = getattr(channel, "streaming", None)
+            if streaming is not None and "streaming" not in kwargs:
+                from praisonai_bot.bots._registry import resolve_adapter
+
+                # Bot applies these options through adapters' streaming method.
+                adapter = resolve_adapter(platform)
+                if callable(getattr(adapter, "configure_streaming", None)):
+                    kwargs["streaming"] = streaming.model_dump()
             bot = Bot(platform, agent=agent, token=token or None, **kwargs)
         except Exception as e:
             _fail(f"Error: Could not build the '{platform}' channel. {e}")
