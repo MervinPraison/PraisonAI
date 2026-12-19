@@ -1,11 +1,13 @@
 """Prefixed @file:/@doc:/@rule: mentions ignore trailing sentence punctuation."""
 
+from types import SimpleNamespace
+
 from praisonaiagents.tools.mentions import MentionsParser
 
 
 def test_file_mention_followed_by_punctuation_inlines_the_file(tmp_path):
     (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
-    parser = MentionsParser(workspace_path=str(tmp_path))
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
 
     for prompt in (
         "Explain @file:app.py.",
@@ -20,7 +22,7 @@ def test_file_mention_followed_by_punctuation_inlines_the_file(tmp_path):
 
 def test_file_mention_keeps_the_punctuation_in_the_prompt(tmp_path):
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
-    parser = MentionsParser(workspace_path=str(tmp_path))
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
 
     _, cleaned = parser.process("Compare @file:app.py, and summarise.")
     assert cleaned == "Compare , and summarise."
@@ -28,7 +30,7 @@ def test_file_mention_keeps_the_punctuation_in_the_prompt(tmp_path):
 
 def test_file_mention_without_punctuation_is_unchanged(tmp_path):
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
-    parser = MentionsParser(workspace_path=str(tmp_path))
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
 
     context, cleaned = parser.process("Explain @file:app.py please")
     assert "# File: app.py" in context
@@ -36,40 +38,45 @@ def test_file_mention_without_punctuation_is_unchanged(tmp_path):
 
 
 def test_punctuation_only_file_mention_is_not_resolved(tmp_path):
-    parser = MentionsParser(workspace_path=str(tmp_path))
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
 
     context, cleaned = parser.process("Done @file:.")
     assert context == ""
     assert cleaned == "Done ."
 
 
-class _Named:
-    def __init__(self, name):
-        self.name = name
-        self.content = f"{name} content"
-
-
-class _Lookup:
-    """Stands in for DocsManager / RulesManager and records the names asked for."""
+class _Docs:
+    """Stands in for DocsManager and records the names asked for."""
 
     def __init__(self):
         self.asked = []
 
-    def _get(self, name):
+    def get_doc(self, name):
         self.asked.append(name)
-        return _Named(name)
-
-    get_doc = get_rule = get_rule_by_name = _get
+        return SimpleNamespace(name=name, content=f"{name} content")
 
 
 def test_doc_and_rule_mentions_drop_trailing_punctuation(tmp_path):
-    parser = MentionsParser(workspace_path=str(tmp_path))
-    docs, rules = _Lookup(), _Lookup()
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+    docs = _Docs()
     parser._docs_manager = docs
-    parser._rules_manager = rules
+    # Only the name handed to the rule lookup is under test here.
+    rule_names = []
+    parser._process_rule_mention = lambda name: (
+        rule_names.append(name) or f"# Rule: {name}"
+    )
 
     context, cleaned = parser.process("Follow @rule:style, and see @doc:guide.")
     assert docs.asked == ["guide"]
-    assert rules.asked == ["style"]
-    assert "guide content" in context and "style content" in context
+    assert rule_names == ["style"]
+    assert "guide content" in context and "# Rule: style" in context
     assert cleaned == "Follow , and see ."
+
+
+def test_file_punctuation_survives_a_following_web_mention(tmp_path, monkeypatch):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+    monkeypatch.setattr(parser, "_process_web_mention", lambda q: f"# Web: {q}")
+
+    _, cleaned = parser.process("Search @web:python @file:a.py.")
+    assert cleaned == "Search ."

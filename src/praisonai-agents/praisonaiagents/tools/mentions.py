@@ -160,8 +160,12 @@ class MentionsParser:
                     )
                 else:
                     context = self._process_mention(mention_type, match)
-                    # Remove the mention from the prompt
-                    cleaned_prompt = pattern.sub('', cleaned_prompt, count=1)
+                    # Remove exactly this mention. Re-matching the pattern on
+                    # the edited prompt could swallow text left behind by an
+                    # earlier removal (``@web:`` spans following words).
+                    cleaned_prompt = cleaned_prompt.replace(
+                        f"@{mention_type}:{match}", "", 1
+                    )
                 if context:
                     context_parts.append(context)
         
