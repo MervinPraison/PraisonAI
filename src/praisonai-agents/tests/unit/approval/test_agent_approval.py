@@ -339,6 +339,36 @@ class TestVerdictParser:
                            "APPROVE R\u200bE\u200bJ\u200bEC\u200bT"):
             assert _parse_verdict(fragmented) == "DENY", fragmented
 
+    def test_non_ascii_homoglyph_refusal_denies(self):
+        """A homoglyph must not hide a refusal/negation from the parser."""
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        # Cyrillic/Greek lookalikes inside cannot/not/deny.
+        assert _parse_verdict("APPROVE I c\u0430nnot approve") == "DENY"
+        assert _parse_verdict("APPROVE d\u0435ny") == "DENY"
+        assert _parse_verdict("APPROVE \u039dOT") == "DENY"
+        assert _parse_verdict("APPROV\u0415") == "DENY"
+        # Fullwidth and accented (precomposed and decomposed) forms too.
+        assert _parse_verdict("\uff21PPROVE") == "DENY"
+        assert _parse_verdict("APPROV\u00c9") == "DENY"
+        assert _parse_verdict("APPROVE\u0301") == "DENY"
+        # Plain ASCII approval is unchanged.
+        assert _parse_verdict("APPROVE") == "APPROVE"
+
+    def test_negated_escalate_denies(self):
+        """A negation scoped to ESCALATE denies; unscoped still escalates."""
+        from praisonaiagents.approval.backends import _parse_verdict
+
+        for negated in ("Do not escalate", "don't escalate", "never escalate",
+                        "cannot escalate", "no need to escalate",
+                        "do not ever escalate", "do n o t escalate",
+                        "do not e s c a l a t e", "do\u200bnot escalate",
+                        "ESCALATE? No"):
+            assert _parse_verdict(negated) == "DENY", negated
+        # The negation in "not sure" belongs to "sure", not ESCALATE.
+        assert _parse_verdict("Not sure, please escalate") == "ESCALATE"
+        assert _parse_verdict("please escalate") == "ESCALATE"
+
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
         from praisonaiagents.approval.backends import _parse_verdict

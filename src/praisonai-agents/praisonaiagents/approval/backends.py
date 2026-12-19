@@ -275,6 +275,17 @@ def _parse_verdict(response_text: str) -> str:
     text = text.translate(_APOSTROPHE_TRANSLATION).upper()
     components = _COMPONENT_RE.findall(text)
     component_set = set(components)
+    # A non-ASCII letter can be a homoglyph hiding a refusal/negation from
+    # the ASCII component match ("c\u0430nnot" with a Cyrillic \u0430). The
+    # reviewer is told to reply with one English word, so any non-ASCII
+    # alphabetic character blocks approval (escalation to a human is still
+    # fail-closed and keeps its existing precedence).
+    # Combining marks count too, so decomposed accents ("APPROVE\u0301")
+    # are treated the same as precomposed ones ("\u00c9").
+    has_non_ascii_alpha = any(
+        (ch.isalpha() and ord(ch) > 127) or unicodedata.combining(ch)
+        for ch in (response_text or "")
+    )
     # A verdict/negation split into fragments by invisible characters or
     # punctuation ("D\u200bENY", "DE NY", "N\u200bOT") still counts: check
     # concatenations of adjacent components against the fail-closed
@@ -284,24 +295,59 @@ def _parse_verdict(response_text: str) -> str:
     # of fragments can join to more than that, however finely it is split
     # ("R E J E C T", "R E J EC T", "D I S A P P R O V E").
     max_word = max(len(word) for word in fail_closed)
+    # Spans (word, start, end) of every fail-closed word, however fragmented,
+    # so negation can be scoped to the verdict it actually negates.
+    spans = []
     for i in range(len(components)):
         joined = ""
-        for component in components[i : i + max_word]:
+        for j, component in enumerate(components[i : i + max_word], start=i):
             joined += component
             if len(joined) > max_word:
                 break
             if joined in fail_closed:
                 component_set.add(joined)
+                spans.append((joined, i, j + 1))
+    # Contraction stems + lone T ("don't", "don t") are negation spans too.
+    spans.extend(
+        ("NT", i, i + 2)
+        for i, (stem, following) in enumerate(zip(components, components[1:]))
+        if stem in _NEGATION_STEMS and following == "T"
+    )
     has_approve = "APPROVE" in component_set
     has_refusal = bool(component_set & _REFUSALS)
     has_escalate = "ESCALATE" in component_set
     has_negation = bool(component_set & _NEGATIONS) or any(
-        stem in _NEGATION_STEMS and following == "T"
-        for stem, following in zip(components, components[1:])
+        word == "NT" for word, _, _ in spans
     )
-    if has_approve and not has_refusal and not has_escalate and not has_negation:
+    # A negation scoped to ESCALATE ("do not escalate", "don't ever
+    # escalate", "no need to escalate", fragmented/invisible variants via
+    # the spans above) denies instead of escalating. Scope is narrow --
+    # only filler words may intervene -- so "Not sure, please escalate"
+    # still escalates: there the negation belongs to "sure", not ESCALATE.
+    _ESCALATE_FILLER = {"TO", "EVER", "GOING", "NEED"}
+    negation_spans = [
+        (start, end) for word, start, end in spans
+        if word in _NEGATIONS or word == "NT"
+    ]
+    negated_escalate = any(
+        (
+            end <= esc_start
+            and all(c in _ESCALATE_FILLER for c in components[end:esc_start])
+            and esc_start - end <= 2
+        )
+        or (start == esc_end and end == len(components))
+        for word, esc_start, esc_end in spans if word == "ESCALATE"
+        for start, end in negation_spans
+    )
+    if (
+        has_approve
+        and not has_refusal
+        and not has_escalate
+        and not has_negation
+        and not has_non_ascii_alpha
+    ):
         return "APPROVE"
-    if has_escalate and not has_refusal and not has_approve:
+    if has_escalate and not has_refusal and not has_approve and not negated_escalate:
         return "ESCALATE"
     return "DENY"
 
