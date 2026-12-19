@@ -87,18 +87,16 @@ class TestMatchesFile:
         assert rule.matches_file("src/pkg/\n.py")
         assert not rule.matches_file("src/pkg//.py")
 
-    def test_repeated_recursive_segments_collapse(self):
-        from praisonaiagents.memory.rules_manager import _glob_to_regex
-
-        assert (
-            _glob_to_regex("**/**/**/missing.py").pattern
-            == _glob_to_regex("**/missing.py").pattern
-        )
-        rule = Rule(
-            name="deep", content="x", activation="glob", globs=["**/" * 8 + "missing.py"]
-        )
-        assert not rule.matches_file("/".join(["d"] * 40) + "/other.py")
-        assert rule.matches_file("a/b/missing.py")
+    def test_repeated_recursive_segments_stay_linear(self):
+        deep = "/".join(["d"] * 40) + "/other.py"
+        for pattern in ("**/" * 8 + "missing.py", "**/a/" * 8 + "missing.py"):
+            rule = Rule(name="deep", content="x", activation="glob", globs=[pattern])
+            assert not rule.matches_file(deep)
+            assert not rule.matches_file("a/" * 40 + "other.py")
+        rule = Rule(name="deep", content="x", activation="glob", globs=["**/a/" * 3 + "x.py"])
+        assert rule.matches_file("a/a/a/x.py")
+        assert rule.matches_file("q/a/r/a/a/x.py")
+        assert not rule.matches_file("a/a/x.py")
 
     def test_non_matching_extension(self):
         rule = Rule(name="python", content="x", activation="glob", globs=["**/*.py"])

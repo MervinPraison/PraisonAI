@@ -51,52 +51,77 @@ from dataclasses import dataclass, field
 logger = get_logger(__name__)
 
 
-def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
-    """Translate a rule glob where ``**`` spans directories and ``*`` does not.
+def _segment_regex(segment: str) -> "re.Pattern[str]":
+    """Translate one path segment of a rule glob; nothing in it matches ``/``.
 
-    ``[...]`` classes follow ``fnmatch`` and never match ``/``. Callers fold
-    case and separators (see ``Rule.matches_file``).
+    ``[...]`` classes are translated by ``fnmatch`` itself so ``!`` and
+    reversed ranges behave as they do there.
     """
     out = []
-    i, n = 0, len(pattern)
+    i, n = 0, len(segment)
     while i < n:
-        if pattern.startswith("**/", i):
-            out.append("(?:[^/]*/)*")
-            i += 3
-            # "**/**/" spans the same directories as "**/".
-            while pattern.startswith("**/", i):
-                i += 3
-        elif pattern.startswith("**", i):
-            out.append(".*")
-            i += 2
-        elif pattern[i] == "*":
+        if segment[i] == "*":
             out.append("[^/]*")
-            i += 1
-        elif pattern[i] == "?":
+            while i < n and segment[i] == "*":
+                i += 1
+        elif segment[i] == "?":
             out.append("[^/]")
             i += 1
-        elif pattern[i] == "[":
+        elif segment[i] == "[":
             j = i + 1
-            if j < n and pattern[j] == "!":
+            if j < n and segment[j] == "!":
                 j += 1
-            if j < n and pattern[j] == "]":
+            if j < n and segment[j] == "]":
                 j += 1
-            j = pattern.find("]", j)
+            j = segment.find("]", j)
             if j == -1:
                 out.append(re.escape("["))
                 i += 1
                 continue
-            # Let fnmatch translate the class so its handling of "!",
-            # escapes and reversed (empty) ranges is kept exactly.
             translated = re.fullmatch(
-                r"\(\?s:(.*)\)\\[Zz]", fnmatch.translate(pattern[i : j + 1]), re.S
+                r"\(\?s:(.*)\)\\[Zz]", fnmatch.translate(segment[i : j + 1]), re.S
             )
             out.append("(?!/)" + (translated.group(1) if translated else "(?!)"))
             i = j + 1
         else:
-            out.append(re.escape(pattern[i]))
+            out.append(re.escape(segment[i]))
             i += 1
     return re.compile("".join(out), re.DOTALL)
+
+
+def _glob_matches_path(pattern: str, path: str) -> bool:
+    """Match a recursive rule glob against a path or any trailing part of it.
+
+    A ``**`` segment spans zero or more directories (one or more when it ends
+    the pattern); every other segment matches exactly one path segment. The
+    table below is filled once per path, so repeated ``**`` segments cannot
+    backtrack exponentially. Callers fold case and separators.
+    """
+    segments: List[Any] = []
+    for part in pattern.split("/"):
+        if part == "**":
+            # "**/**/" spans the same directories as "**/".
+            if not segments or segments[-1] != "**":
+                segments.append("**")
+        else:
+            segments.append(_segment_regex(part))
+    parts = path.split("/")
+    k, m = len(segments), len(parts)
+    # tail[j]: segments[i:] match parts[j:]; filled for i from k down to 0.
+    tail = [j == m for j in range(m + 1)]
+    for i in range(k - 1, -1, -1):
+        segment = segments[i]
+        row = [False] * (m + 1)
+        for j in range(m, -1, -1):
+            if segment == "**":
+                skip = tail[j] and i + 1 < k
+                row[j] = skip or (j < m and (row[j + 1] or tail[j + 1]))
+            else:
+                row[j] = j < m and tail[j + 1] and bool(segment.fullmatch(parts[j]))
+        tail = row
+    # Try every suffix that starts at a path segment, so absolute or prefixed
+    # references ("/repo/src/main.py") still match "src/**/*.py".
+    return any(tail)
 
 @dataclass
 class Rule:
@@ -137,14 +162,8 @@ class Rule:
                     tail = recursive.split("**/", 1)[1]
                     if fnmatch.fnmatch(basename, tail):
                         return True
-                # "**/" spans zero or more directories. Try every suffix that
-                # starts at a path segment so absolute or prefixed references
-                # ("/repo/src/main.py") still match "src/**/*.py".
-                regex = _glob_to_regex(recursive)
-                parts = candidate.split("/")
-                for start in range(len(parts)):
-                    if regex.fullmatch("/".join(parts[start:])):
-                        return True
+                if _glob_matches_path(recursive, candidate):
+                    return True
         return False
     
     def to_dict(self) -> Dict[str, Any]:
