@@ -1,0 +1,53 @@
+"""Sync and async tool execution must emit the same TOOL_CALL_* stream events.
+
+``achat()``/``astart()`` run tools through ``execute_tool_async``; before the
+fix only the sync path emitted TOOL_CALL_START/RESULT/END, so AG-UI and other
+``stream_emitter`` consumers never saw async tool calls complete.
+"""
+import asyncio
+
+from praisonaiagents import Agent
+from praisonaiagents.streaming.events import StreamEventType
+
+_TOOL_EVENTS = (
+    StreamEventType.TOOL_CALL_START,
+    StreamEventType.TOOL_CALL_RESULT,
+    StreamEventType.TOOL_CALL_END,
+)
+
+
+def get_weather(city: str) -> str:
+    """Get weather."""
+    return f"sunny in {city}"
+
+
+def _agent_and_events():
+    agent = Agent(name="a", instructions="x", tools=[get_weather], output="silent")
+    events = []
+    agent.stream_emitter.add_callback(
+        lambda ev: events.append(ev) if ev.type in _TOOL_EVENTS else None
+    )
+    return agent, events
+
+
+def _summary(events):
+    return [(e.type, e.tool_call["name"], e.tool_call["id"], e.tool_call.get("result"))
+            for e in events]
+
+
+def test_async_tool_execution_emits_same_stream_events_as_sync():
+    sync_agent, sync_events = _agent_and_events()
+    sync_agent.execute_tool("get_weather", {"city": "Paris"}, tool_call_id="call_1")
+
+    async_agent, async_events = _agent_and_events()
+    asyncio.run(async_agent.execute_tool_async(
+        "get_weather", {"city": "Paris"}, tool_call_id="call_1"
+    ))
+
+    assert [e.type for e in async_events] == list(_TOOL_EVENTS)
+    assert _summary(async_events) == _summary(sync_events)
+    start, result, end = async_events
+    assert start.tool_call["arguments"] == {"city": "Paris"}
+    assert "sunny in Paris" in result.tool_call["result"]
+    assert result.agent_id == "a"
+    assert "duration_ms" in end.metadata

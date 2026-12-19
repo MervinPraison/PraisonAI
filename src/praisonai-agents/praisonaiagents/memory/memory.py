@@ -1758,13 +1758,15 @@ class Memory(MemoryCoreMixin):
         """
         if (memory_id is None) == (query is None):
             raise ValueError("forget() requires exactly one of 'memory_id' or 'query'")
+        # Scope deletion to long-term memory to mirror remember()/recall(),
+        # which operate on long-term storage only. Short-term and long-term ids
+        # come from separate sequences, so an unscoped id delete would also
+        # remove an unrelated short-term row that happens to share the id.
+        kwargs.setdefault("memory_type", "long_term")
         if memory_id is not None:
             return 1 if self.delete_memory(memory_id, **kwargs) else 0
         if not query.strip():
             raise ValueError("forget() query must be a non-empty string")
-        # Scope query-based deletion to long-term memory to mirror
-        # remember()/recall(), which operate on long-term storage only.
-        kwargs.setdefault("memory_type", "long_term")
         return self.delete_memories_matching(query, **kwargs)
 
     # -------------------------------------------------------------------------
@@ -1863,13 +1865,10 @@ class Memory(MemoryCoreMixin):
                 self._log_verbose(f"Error searching MongoDB user memory: {e}", logging.ERROR)
                 return []
         else:
-            hits = self.search_long_term(query, limit=20)
-            filtered = []
-            for h in hits:
-                meta = h.get("metadata", {})
-                if meta.get("user_id") == user_id:
-                    filtered.append(h)
-            return filtered[:limit]
+            # Scope inside the search (over-fetch + filter) rather than
+            # post-filtering a fixed global top-N, which drops this user's
+            # facts once other users' entries fill the window.
+            return self.search_long_term(query, limit=limit, user_id=user_id)
 
     def search(self, query: str, user_id: Optional[str] = None, agent_id: Optional[str] = None, 
                run_id: Optional[str] = None, limit: int = 5, rerank: bool = False, **kwargs) -> List[Dict[str, Any]]:

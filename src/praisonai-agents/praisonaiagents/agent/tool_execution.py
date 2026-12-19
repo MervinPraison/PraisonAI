@@ -686,6 +686,27 @@ class ToolExecutionMixin:
                     return emitter
         return None
 
+    def _emit_tool_stream(self, emitter, event_type, function_name, arguments,
+                          tool_call_id, result=None, duration_ms=None):
+        """Emit one ``TOOL_CALL_*`` stream event (AIUI/AG-UI consumers).
+
+        Shared by the sync and async tool paths so both emit the same
+        lifecycle. Zero overhead when no callbacks are registered.
+        """
+        if emitter is None or not emitter.has_callbacks:
+            return
+        from ..streaming.events import StreamEvent, StreamEventType
+        tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
+        if event_type is not StreamEventType.TOOL_CALL_START:
+            # Truncate result for stream event (keep it reasonable for UI display)
+            tool_call["result"] = str(result)[:500] if result else None
+        emitter.emit(StreamEvent(
+            type=event_type,
+            tool_call=tool_call,
+            agent_id=self.name,
+            metadata={"duration_ms": duration_ms} if duration_ms is not None else None,
+        ))
+
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
         from ..tools.resolver import resolve_tool_names
@@ -1609,7 +1630,7 @@ class ToolExecutionMixin:
         """
         from ..tools.injected import with_injection_context
         from ..trace.context_events import get_context_emitter
-        from ..streaming.events import StreamEvent, StreamEventType, tool_progress_channel
+        from ..streaming.events import StreamEventType, tool_progress_channel
         import time as _time
         
         # Record the tool name for this turn so the self-improve review policy
@@ -1622,22 +1643,12 @@ class ToolExecutionMixin:
         _trace_emitter = get_context_emitter()
         _trace_emitter.tool_call_start(self.name, function_name, arguments)
         _tool_start_time = _time.time()
-        _tool_start_perf = _time.perf_counter()
-        
+
         # Emit TOOL_CALL_START to stream_emitter (for AIUI/AG-UI consumers)
         # Zero overhead when no callbacks registered
         _stream_emitter = self._get_existing_stream_emitter()
-        if _stream_emitter is not None and _stream_emitter.has_callbacks:
-            _stream_emitter.emit(StreamEvent(
-                type=StreamEventType.TOOL_CALL_START,
-                timestamp=_tool_start_perf,
-                tool_call={
-                    "name": function_name,
-                    "arguments": arguments,  # PARSED DICT, not JSON string
-                    "id": tool_call_id,  # Now properly threaded through
-                },
-                agent_id=self.name,
-            ))
+        self._emit_tool_stream(_stream_emitter, StreamEventType.TOOL_CALL_START,
+                               function_name, arguments, tool_call_id)
 
         # Build a progress sink so tools can stream incremental output while they
         # run (e.g. line-buffered stdout from a long shell command). The sink
@@ -2114,33 +2125,9 @@ class ToolExecutionMixin:
             
             # Emit TOOL_CALL_RESULT to stream_emitter (for AIUI/AG-UI consumers)
             # Zero overhead when no callbacks registered
-            if _stream_emitter is not None and _stream_emitter.has_callbacks:
-                # Truncate result for stream event (keep it reasonable for UI display)
-                result_summary = str(result)[:500] if result else None
-                _stream_emitter.emit(StreamEvent(
-                    type=StreamEventType.TOOL_CALL_RESULT,
-                    timestamp=_time.perf_counter(),
-                    tool_call={
-                        "name": function_name,
-                        "arguments": arguments,
-                        "result": result_summary,
-                        "id": tool_call_id,  # Now properly threaded through
-                    },
-                    agent_id=self.name,
-                    metadata={"duration_ms": _duration_ms},
-                ))
-                _stream_emitter.emit(StreamEvent(
-                    type=StreamEventType.TOOL_CALL_END,
-                    timestamp=_time.perf_counter(),
-                    tool_call={
-                        "name": function_name,
-                        "arguments": arguments,
-                        "result": result_summary,
-                        "id": tool_call_id,
-                    },
-                    agent_id=self.name,
-                    metadata={"duration_ms": _duration_ms},
-                ))
+            for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                self._emit_tool_stream(_stream_emitter, _event_type, function_name,
+                                       arguments, tool_call_id, result, _duration_ms)
             
             # Trigger AFTER_TOOL hook
             from ..hooks import HookEvent, AfterToolInput

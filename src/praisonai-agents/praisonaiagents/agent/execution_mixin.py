@@ -2048,16 +2048,26 @@ Write the complete compiled report:"""
         disabled NoOp, so this costs nothing unless tracing is on.
         """
         from ..trace.context_events import get_context_emitter
+        from ..streaming.events import StreamEventType
         _trace_emitter = get_context_emitter()
         _trace_emitter.tool_call_start(self.name, function_name, arguments)
+        # Same TOOL_CALL_* stream lifecycle as the sync path (AG-UI/AIUI consumers).
+        _emit_stream = getattr(self, "_emit_tool_stream", None)
+        _stream_emitter = self._get_existing_stream_emitter() if _emit_stream else None
+        if _emit_stream:
+            _emit_stream(_stream_emitter, StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id)
         _tool_start_time = time.time()
         try:
             result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
         except BaseException as e:  # incl. asyncio.CancelledError, so the START is always closed
             _trace_emitter.tool_call_end(self.name, function_name, None, (time.time() - _tool_start_time) * 1000, str(e) or type(e).__name__)
             raise
+        _duration_ms = (time.time() - _tool_start_time) * 1000
         if _trace_emitter.enabled:
-            _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, (time.time() - _tool_start_time) * 1000)
+            _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, _duration_ms)
+        if _emit_stream:
+            for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                _emit_stream(_stream_emitter, _event_type, function_name, arguments, tool_call_id, result, _duration_ms)
         return result
 
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
