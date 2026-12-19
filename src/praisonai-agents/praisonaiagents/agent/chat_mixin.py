@@ -18,7 +18,7 @@ import threading
 import logging
 import warnings
 from praisonaiagents._logging import get_logger
-from ..errors import BudgetExceededError, ToolExecutionError
+from ..errors import BudgetExceededError, GuardedStreamError, ToolExecutionError
 from ..llm._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _rebind_tool_turns,
     _tool_turns_for_response,
@@ -306,8 +306,11 @@ class ChatMixin:
         return {'temperature': temperature}
 
     def _none_after_failed_turn(self, exc):
-        if not self._remember_failed_turn(exc):
-            return None
+        if self._remember_failed_turn(exc):
+            self._notify_failed_turn(exc)
+        return None
+
+    def _notify_failed_turn(self, exc):
         try:
             data = self._on_error_input(exc)
             if data is not None:
@@ -317,8 +320,11 @@ class ChatMixin:
         return None
 
     async def _anone_after_failed_turn(self, exc):
-        if not self._remember_failed_turn(exc):
-            return None
+        if self._remember_failed_turn(exc):
+            await self._anotify_failed_turn(exc)
+        return None
+
+    async def _anotify_failed_turn(self, exc):
         try:
             data = self._on_error_input(exc)
             if data is not None:
@@ -3600,7 +3606,7 @@ class ChatMixin:
                             stream_callback, emit_events, cancel_token=cancel_token,
                             _sync_rate_limit=_sync_rate_limit,
                         )
-                    except InterruptedError:
+                    except (InterruptedError, GuardedStreamError):
                         raise
                     except Exception as retry_error:
                         return await self._handle_async_llm_error(
@@ -3611,7 +3617,7 @@ class ChatMixin:
                             _sync_rate_limit=_sync_rate_limit,
                             _tool_runs_at_start=_tool_runs_at_start,
                         )
-            except InterruptedError:
+            except (InterruptedError, GuardedStreamError):
                 raise
             except Exception as compression_error:
                 logger.error(f"[{self.name}] Context compression failed: {compression_error}")
@@ -3665,7 +3671,7 @@ class ChatMixin:
                         cancel_token=cancel_token,
                         _sync_rate_limit=_sync_rate_limit,
                     )
-                except InterruptedError:
+                except (InterruptedError, GuardedStreamError):
                     raise
                 except Exception as retry_error:
                     return await self._handle_async_llm_error(
@@ -3791,6 +3797,7 @@ class ChatMixin:
                     stream_callback = getattr(self.stream_emitter, 'emit', None)
                 final_response = self._unified_dispatcher.chat_completion(
                     **self._loop_usage_kwargs(),
+                    **self._stream_guard_kwargs(self._unified_dispatcher, stream),
                     cancel_token=cancel_token,
                     messages=messages,
                     tools=tools,
@@ -3831,7 +3838,7 @@ class ChatMixin:
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except InterruptedError:
+            except (InterruptedError, GuardedStreamError):
                 raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
@@ -4008,6 +4015,7 @@ class ChatMixin:
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             final_response = await dispatcher.achat_completion(
                 **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit),
+                **self._stream_guard_kwargs(dispatcher, stream),
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
@@ -4075,9 +4083,8 @@ class ChatMixin:
 
         except (BudgetExceededError, InterruptedError):
             raise
-        except ToolExecutionError:
-            # Sync parity: a tool failure is not an LLM error — do not relabel
-            # it or re-drive the model without the tool result.
+        except (ToolExecutionError, GuardedStreamError):
+            # Replaying a tool failure or a rejected stream could repeat side effects.
             raise
         except Exception as e:
             from ..errors import LLMError
@@ -4557,7 +4564,7 @@ class ChatMixin:
                 durable_context.finalize(outcome)
                 self.execution.resume_run_id = None
             return result
-        except ToolExecutionError as exc:
+        except (ToolExecutionError, GuardedStreamError) as exc:
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
                 self.execution.resume_run_id = None
@@ -5183,7 +5190,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             reflection_count += 1
                             continue  # Continue the loop for more reflections
 
-                        except BudgetExceededError:
+                        except (BudgetExceededError, GuardedStreamError):
                             self._rollback_chat_history_to(chat_history_length)
                             raise
                         except Exception as e:
@@ -5213,6 +5220,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         raise
             except InterruptedError:
                 self._rollback_chat_history_to(chat_history_length)
+                raise
+            except GuardedStreamError as exc:
+                self._rollback_chat_history_to(chat_history_length)
+                self._guard_failed(exc)
                 raise
             except (ToolExecutionError, BudgetExceededError):
                 # Parity with the custom-LLM and async paths: a budget stop must
@@ -5375,7 +5386,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 await durable_context.afinalize(outcome)
                 self.execution.resume_run_id = None
             return result
-        except ToolExecutionError as exc:
+        except (ToolExecutionError, GuardedStreamError) as exc:
             if durable_context is not None and not exc.is_retryable:
                 await durable_context.afinalize("failed")
                 self.execution.resume_run_id = None
@@ -6074,7 +6085,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     
                                     reflection_count += 1
                                     
-                                except BudgetExceededError:
+                                except (BudgetExceededError, GuardedStreamError):
                                     raise
                                 except Exception as e:
                                     if self.verbose:
@@ -6240,7 +6251,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     response_text = new_response.choices[0].message.content
                                     reflection_count += 1
                                     
-                                except BudgetExceededError:
+                                except (BudgetExceededError, GuardedStreamError):
                                     raise
                                 except Exception as e:
                                     if self.verbose:
@@ -6266,7 +6277,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Rollback chat history on guardrail failure
                             self._rollback_chat_history_to(chat_history_length)
                             return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, InterruptedError):
+                except (ToolExecutionError, InterruptedError, GuardedStreamError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -6281,6 +6292,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _is_fatal_model_error(e):
                         raise
                     return await self._anone_after_failed_turn(e)
+        except GuardedStreamError as exc:
+            if chat_history_length is not None:
+                self._rollback_chat_history_to(chat_history_length)
+            self._last_stop_reason = "error"
+            self._last_error = exc
+            await self._anotify_failed_turn(exc)
+            raise
         except (InterruptedError, _RequestLimitCancelled):
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
@@ -6465,6 +6483,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _get_display_functions()['display_error'](f"Error in _achat_completion: {e}")
             return None
 
+    def _guard_failed(self, exc):
+        self._last_stop_reason = "error"
+        self._last_error = exc
+        self._notify_failed_turn(exc)
+
+    def _stream_guard_kwargs(self, dispatcher, stream):
+        if stream and (guard := self._new_output_guard()):
+            from ..llm.unified_adapters import OpenAIAdapter
+            if isinstance(getattr(dispatcher, "adapter", None), OpenAIAdapter):
+                return {"_output_guard": guard}
+        return {}
+
+    def _new_output_guard(self):
+        config = getattr(getattr(self, "execution", None), "output_guard", False)
+        if config and config.enabled:
+            from .output_guard import OutputGuard
+            return OutputGuard(config, agent_id=self.name)
+        return None
+
     def iter_stream(self, prompt: str, **kwargs):
         """Stream agent response as an iterator of chunks.
         
@@ -6593,7 +6630,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
             return status
-        except ToolExecutionError as exc:
+        except (ToolExecutionError, GuardedStreamError) as exc:
+            if isinstance(exc, GuardedStreamError):
+                self._guard_failed(exc)
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
                 self.execution.resume_run_id = None
@@ -6639,6 +6678,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
             raise InterruptedError(f"Agent stream cancelled: {reason}")
         # Once the caller sees text or a local tool starts, replay is unsafe.
+        guard = self._new_output_guard()
         _yielded_text = False
         _tools_ran = False
         _no_replay = False
@@ -6828,7 +6868,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
                     with self._llm_usage_sink(self.llm_instance, _custom_llm_tally):
-                        for chunk in self.llm_instance.get_response_stream(**stream_llm_kwargs):
+                        stream = self.llm_instance.get_response_stream(**stream_llm_kwargs)
+                        for chunk in guard.checked(stream) if guard else stream:
                             response_content += chunk
                             # Flush the growing partial turn so an interrupt mid
                             # stream retains it in the store (Issue #5407, debounced).
@@ -6856,7 +6897,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # was produced so --continue can recover it (Issue #5407).
                     self._persist_assistant_delta(response_content, force=True)
                     raise
-                except (ToolExecutionError, InterruptedError):
+                except (ToolExecutionError, InterruptedError, GuardedStreamError):
                     # A cancel is not a streaming failure: no error log.
                     self._rollback_chat_history_to(chat_history_length)
                     raise
@@ -7050,6 +7091,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Ignore empty opening deltas when tracking emitted text.
                         if delta.content:
                             chunk_content = delta.content
+                            if guard:
+                                guard.feed(chunk_content)
                             response_text += chunk_content
                             last_content_time = time_module.perf_counter()
                             
@@ -7402,6 +7445,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
                                 if piece:
+                                    if guard:
+                                        guard.feed(piece)
                                     event_type = (
                                         StreamEventType.FIRST_TOKEN
                                         if followup_last_content_time is None
@@ -7504,7 +7549,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         active_stream["text"], force=True
                     )
                     raise
-                except (ToolExecutionError, InterruptedError, BudgetExceededError):
+                except (ToolExecutionError, InterruptedError, BudgetExceededError, GuardedStreamError):
                     # A cancel or a budget stop is not a streaming failure: no fallback request.
                     self._rollback_chat_history_to(chat_history_length)
                     raise
@@ -7542,7 +7587,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception:
                             logger.debug("Failed to close native provider stream", exc_info=True)
             
-        except (ToolExecutionError, InterruptedError, BudgetExceededError):
+        except (ToolExecutionError, InterruptedError, BudgetExceededError, GuardedStreamError):
             raise
         except Exception as e:
             self.verbose = original_verbose

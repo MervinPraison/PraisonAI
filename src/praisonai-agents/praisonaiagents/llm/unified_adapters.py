@@ -251,8 +251,9 @@ class OpenAIAdapter:
         """
         from ..utils.async_bridge import run_coroutine_on_thread_loop
 
-        # For streaming, explicitly disallow as it violates sync protocol contract
-        if kwargs.get('stream', False):
+        # A guarded stream is consumed inside the async client. The sync
+        # caller still receives a single completion, never an async iterator.
+        if kwargs.get('stream', False) and kwargs.get('_output_guard') is None:
             raise ValueError(
                 "Streaming is not supported in sync OpenAIAdapter. "
                 "Use achat_completion() for streaming support."

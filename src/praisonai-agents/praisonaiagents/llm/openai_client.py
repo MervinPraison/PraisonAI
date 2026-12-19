@@ -26,7 +26,7 @@ from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
 
-from ..errors import ToolExecutionError
+from ..errors import GuardedStreamError, PraisonAIError, ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
 from ..tools.call_executor import _durable_iteration_kwargs
@@ -1969,6 +1969,8 @@ class OpenAIClient:
         Returns:
             ChatCompletion object or None if error
         """
+        guard = kwargs.pop("_output_guard", None)
+        response_stream = None
         before_request = kwargs.pop("_before_request", None)
         wrap_create = kwargs.pop("_wrap_create", lambda create: create)
         raw = None
@@ -2109,6 +2111,8 @@ class OpenAIClient:
                     auto_refresh=True
                 ) as live:
                     async for chunk in response_stream:
+                        if guard and chunk.choices and chunk.choices[0].delta.content:
+                            guard.feed(chunk.choices[0].delta.content)
                         chunks.append(chunk)
                         
                         if chunk.choices and chunk.choices[0].delta.content:
@@ -2167,6 +2171,8 @@ class OpenAIClient:
             else:
                 # Just collect chunks without display
                 async for chunk in response_stream:
+                    if guard and chunk.choices and chunk.choices[0].delta.content:
+                        guard.feed(chunk.choices[0].delta.content)
                     chunks.append(chunk)
 
                     rc = _delta_reasoning(chunk) if _emit else None
@@ -2223,11 +2229,31 @@ class OpenAIClient:
                 ))
             
             final_response = process_stream_chunks(chunks)
+            if guard and final_response is None:
+                raise GuardedStreamError(
+                    "empty model stream", agent_id=guard.agent_id, error_category="empty_response"
+                )
             return final_response
-            
+
         except InterruptedError:
             raise
         except Exception as e:
+            if guard:
+                # Returning None lets the sync caller replay the entire turn,
+                # including tools already run before a failed follow-up.
+                close = getattr(response_stream, "aclose", None) or getattr(response_stream, "close", None)
+                if close:
+                    try:
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        self.logger.debug("Failed to close provider stream", exc_info=True)
+                if isinstance(e, PraisonAIError):
+                    raise
+                raise GuardedStreamError(
+                    f"model stream failed ({type(e).__name__})", agent_id=guard.agent_id
+                ) from e
             status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
             from .error_classifier import _is_fatal_model_error
             if status == "failed" or _is_fatal_model_error(e):

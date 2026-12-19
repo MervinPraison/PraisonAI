@@ -217,6 +217,14 @@ class LLMError(PraisonAIError):
         self.model_name = model_name
 
 
+class GuardedStreamError(LLMError):
+    """A guarded stream failed and cannot safely be replayed."""
+
+
+class OutputDegenerateError(GuardedStreamError):
+    """A model stream exceeded an output limit. Replaying it can repeat tool calls."""
+
+
 class BudgetExceededError(PraisonAIError):
     """
     Budget limits exceeded (tokens, time, etc).

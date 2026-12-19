@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     # Type-only: the eager import pulled agent.autonomy and escalation.types onto
     # every `from praisonaiagents import Agent` path (see resolve_autonomy).
     from ..agent.autonomy import AutonomyConfig
+    from ..agent.output_guard import OutputGuardConfig
 
 # Default tool output limit (16000 chars ≈ 4000 tokens)
 # Single source of truth shared by OutputConfig.tool_output_limit and
@@ -988,9 +989,18 @@ class ExecutionConfig:
     durable: bool = False
     journal_path: Optional[str] = None
     resume_run_id: Optional[str] = None
+    output_guard: Union[bool, "OutputGuardConfig"] = False
 
     def __post_init__(self) -> None:
         """Post-initialization processing with deprecation warnings and validation."""
+        if self.output_guard is not False:
+            from ..agent.output_guard import OutputGuardConfig
+            if self.output_guard is True:
+                self.output_guard = OutputGuardConfig()
+            elif isinstance(self.output_guard, dict):
+                self.output_guard = OutputGuardConfig(**self.output_guard)
+            elif not isinstance(self.output_guard, OutputGuardConfig):
+                raise TypeError("output_guard must be a boolean, mapping or OutputGuardConfig")
         # parallel_tool_calls uses None as an internal "not set" sentinel so the
         # Agent can distinguish an explicit False from an omitted default. Record
         # explicitness, then normalise to a plain bool for every downstream reader.
@@ -1114,6 +1124,7 @@ class ExecutionConfig:
             "max_budget": self.max_budget,
             "parallel_tool_calls": self.parallel_tool_calls,
             "output_continuation": self.output_continuation,
+            "output_guard": vars(self.output_guard).copy() if self.output_guard else False,
             "durable": self.durable,
             "journal_path": self.journal_path,
             "resume_run_id": self.resume_run_id,
@@ -1160,6 +1171,7 @@ class ExecutionConfig:
             max_budget=data.get("max_budget", None),
             parallel_tool_calls=data.get("parallel_tool_calls", None),
             output_continuation=data.get("output_continuation", True),
+            output_guard=data.get("output_guard", False),
             durable=data.get("durable", False),
             journal_path=data.get("journal_path", None),
             resume_run_id=data.get("resume_run_id", None),

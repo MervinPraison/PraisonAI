@@ -89,10 +89,10 @@ class _FakeOpenAIClient:
         return messages, str(prompt)
 
 
-def _agent(tmp_path, monkeypatch, responses, tools=None):
+def _agent(tmp_path, monkeypatch, responses, tools=None, execution=None):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    agent = Agent(name="s", instructions="x", llm="gpt-4o-mini", tools=tools)
+    agent = Agent(name="s", instructions="x", llm="gpt-4o-mini", tools=tools, execution=execution)
     agent._using_custom_llm = False
     client = _FakeOpenAIClient(responses)
     agent._Agent__openai_client = client
@@ -447,3 +447,69 @@ def test_custom_stream_budgets_and_sends_the_hook_accepted_prompt(tmp_path, monk
     assert observed == [["accepted prompt"]]
     assert sent[0]["prompt"] == "short accepted prompt"
     assert sent[0]["chat_history"] == []
+
+
+@pytest.mark.parametrize("source", ["native", "custom", "followup"])
+def test_guard_stops_before_the_bad_delta_and_fires_on_error_once(tmp_path, monkeypatch, source):
+    from praisonaiagents.agent.run_outcome import RunOutcome
+    from praisonaiagents.errors import LLMError
+
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    reads, closed, errors = [], [], []
+
+    def stream():
+        try:
+            for part in ("ok", " \t", "\n ", "unread"):
+                reads.append(part)
+                yield part if source == "custom" else _Chunk(part)
+        finally:
+            closed.append(True)
+
+    responses = [stream()]
+    if source == "followup":
+        responses.insert(0, [_ToolChunk("call_1", "add", '{"a": 2, "b": 3}')])
+    agent, client = _agent(
+        tmp_path, monkeypatch, responses, tools=[add] if source == "followup" else None,
+        execution={"output_guard": {"max_whitespace_run": 3}},
+    )
+    if source == "custom":
+        agent._using_custom_llm = True
+        agent.llm_instance = types.SimpleNamespace(model="fake/model", get_response_stream=lambda **kw: responses[0])
+
+    handle = _record(agent, HookEvent.ON_ERROR, errors)
+    try:
+        chunks = agent.iter_stream("hi")
+        assert next(chunks) == "ok"
+        assert next(chunks) == " \t"
+        with pytest.raises(LLMError, match="whitespace") as exc:
+            next(chunks)
+        assert reads == ["ok", " \t", "\n "]
+        assert closed == [True]
+        assert agent.last_stop_reason == "error"
+        assert agent._last_error is exc.value
+        assert RunOutcome.from_exception(exc.value).reason == "failed"
+        assert [event.error_type for event in errors] == ["OutputDegenerateError"]
+        assert not exc.value.is_retryable
+    finally:
+        agent._hook_runner.registry.unregister(handle)
+
+
+def test_first_delta_repetition_does_not_fall_back_or_poison_next_turn(tmp_path, monkeypatch):
+    from praisonaiagents.errors import LLMError
+
+    agent, client = _agent(
+        tmp_path, monkeypatch, [_text_response("prefix abcabcabc suffix"), _text_response("abcabc")],
+        execution={"output_guard": {"repeat_threshold": 3, "repeat_window_chars": 9}},
+    )
+    with pytest.raises(LLMError, match="repet"):
+        next(agent.start("first", stream=True))
+    assert len(client.completions.calls) == 1
+    assert "".join(agent.iter_stream("second")) == "abcabc"
+    assert agent.last_stop_reason == "completed"
+
+
+def test_stream_guard_is_opt_in(tmp_path, monkeypatch):
+    agent, _ = _agent(tmp_path, monkeypatch, [_text_response(" " * 2000, "abc" * 50)])
+    assert "".join(agent.iter_stream("hi")) == " " * 2000 + "abc" * 50
