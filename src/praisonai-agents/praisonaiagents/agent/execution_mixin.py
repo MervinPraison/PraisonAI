@@ -2078,7 +2078,7 @@ Write the complete compiled report:"""
                     ))
                 except asyncio.CancelledError:
                     # A second cancellation during notification must not replace the original.
-                    pass
+                    logger.debug("Tool stream end delivery was cancelled")
             raise
         if _trace_emitter.enabled:
             _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, _duration_ms)

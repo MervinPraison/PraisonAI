@@ -23,6 +23,12 @@ def get_weather(city: str) -> str:
     return f"sunny in {city}"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+
 def _agent_and_events():
     agent = Agent(name="a", instructions="x", tools=[get_weather], output="silent")
     events = []

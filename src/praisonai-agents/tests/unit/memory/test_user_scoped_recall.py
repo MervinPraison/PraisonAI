@@ -47,7 +47,9 @@ class LegacySearch:
         ][:limit]
 
 
-def test_user_scoped_recall_keeps_legacy_memory_override(tmp_path):
+def test_user_scoped_recall_keeps_legacy_memory_override(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     class LegacyMemory(LegacySearch, Memory):
         pass
 
@@ -62,3 +64,15 @@ def test_user_scoped_recall_keeps_legacy_adapter_signature(store):
     assert [hit["text"] for hit in store.search_user_memory("alice", "likes", limit=1)] == [
         "Alice likes tea",
     ]
+
+
+def test_in_memory_user_recall_keeps_the_oversampled_window(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    memory = Memory(config={"provider": "in_memory"})
+    for i in range(25):
+        memory.store_user_memory("bob", f"bob likes tea {i}")
+    memory.store_user_memory("alice", "alice likes tea")
+
+    hits = memory.search_user_memory("alice", "likes tea")
+    assert [hit["text"] for hit in hits] == ["alice likes tea"]

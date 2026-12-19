@@ -1878,8 +1878,9 @@ class Memory(MemoryCoreMixin):
                 # SQLite can scope before ranking and limiting.
                 return search(query, limit=limit, user_id=user_id)
             # Preserve the call signature of legacy overrides and adapters.
+            # Fetch a wider candidate set before applying the user filter.
             return self._apply_metadata_filter(
-                search(query, limit=max(20, limit)), {"user_id": user_id},
+                search(query, limit=max(20, limit * 10)), {"user_id": user_id},
             )[:limit]
 
     def search(self, query: str, user_id: Optional[str] = None, agent_id: Optional[str] = None, 
