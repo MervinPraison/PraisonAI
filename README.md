@@ -1472,3 +1472,5 @@ See [MCP docs](https://praison.ai/docs/mcp/transports) for all transport options
 Set PIXELROUTER_API_KEY. Call generateImage({model:"pixelrouter/auto", prompt:"A quiet lake", aspectRatio:"16:9"}). A fully qualified model uses pixelrouter/vendor/model. Unsupported multi-output or retry options fail before the API call.
 
 Sandbox keys return saved samples. Live calls send the prompt to Pixel Router and its selected provider. Set `PIXELROUTER_MAX_USD` to a positive USD limit per output before using a live key. Check job activity before retrying an interrupted request.
+
+For a retry, pass the same UUID as `pixelRouterRequestId` with identical inputs and the same API key. An uncertain submission error includes that UUID. A fresh UUID can create another charge. Delivery uses approved Pixel Router and supplier hosts only. If the download fails, use the job ID to check activity.

@@ -98,7 +98,12 @@ export function pixelRouter(
     };
   }
 
-  async function submit(input: Input): Promise<Ticket> {
+  async function submit(
+    input: Input,
+    requestId: string = randomUUID(),
+  ): Promise<Ticket> {
+    if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))
+      throw new Error("Use a UUID for the Pixel Router request ID");
     if (!input.prompt.trim()) throw new Error("A text prompt is required");
     const body = { ...input, max_cost: cap };
 
@@ -113,7 +118,7 @@ export function pixelRouter(
       body.max_cost = quote.limit;
     }
     try {
-      const job = await api("generations", body, randomUUID());
+      const job = await api("generations", body, requestId);
       const id = job.id;
       if (
         typeof id !== "string" ||
@@ -130,7 +135,9 @@ export function pixelRouter(
       };
     } catch {
       throw new Error(
-        "Submission uncertain. Check Pixel Router activity before retrying.",
+        "Submission uncertain. Check Pixel Router activity before retrying. Reuse request ID " +
+          requestId +
+          " for the same request.",
       );
     }
   }
@@ -152,10 +159,7 @@ export function pixelRouter(
       sandbox ? "https://pixelrouter.ai" : undefined,
     );
     if (
-      url.protocol !== "https:" ||
-      url.username ||
-      url.password ||
-      url.port ||
+      !allowedMedia(url) ||
       (sandbox &&
         (url.origin !== "https://pixelrouter.ai" ||
           !url.pathname.startsWith("/media/")))
@@ -169,8 +173,8 @@ export function pixelRouter(
     };
   }
 
-  async function generate(input: Input) {
-    const ticket = await submit(input);
+  async function generate(input: Input, requestId?: string) {
+    const ticket = await submit(input, requestId);
     const deadline = Date.now() + 300000;
     try {
       while (Date.now() < deadline) {
@@ -189,11 +193,45 @@ export function pixelRouter(
   return { submit, check, generate };
 }
 
+// Only fetch from known delivery origins. Keep this check at the final
+// network boundary, including when called outside the generation helper.
+const imageHosts = new Set([
+  "ark-content-generation-v2-ap-southeast-1.tos-ap-southeast-1.volces.com",
+  "ark-acg-ap-southeast-1.tos-ap-southeast-1.volces.com",
+  "ark-acg-ap-southeast-1.tos-ap-southeast-1.bytepluses.com",
+  "ark-content.tos-ap-southeast-1.bytepluses.com",
+  "im.runware.ai",
+  "api.pruna.ai",
+  "cdn.wavespeed.ai",
+  "cdn.miorouter.com",
+  "files.miorouter.com",
+  "cdn.mulerouter.ai",
+  "mulerouter.muleusercontent.com",
+]);
+function allowedMedia(url: URL) {
+  // Receipt validation and the final download must enforce the same origin policy.
+  if (url.username || url.password) return false;
+  if (url.protocol !== "https:" || url.port) return false;
+  const { hostname, pathname } = url;
+  return (
+    imageHosts.has(hostname) ||
+    (hostname === "pixelrouter.ai" && pathname.startsWith("/media/")) ||
+    (hostname === "temp.pixeldojo.ai" &&
+      pathname.startsWith("/pixeldojotemp/api-outputs/")) ||
+    (hostname === "d2h7xmz5gqybh9.cloudfront.net" &&
+      pathname.startsWith("/output/")) ||
+    /^delivery(?:[.-][a-z0-9-]+)?\.bfl\.ai$/.test(hostname) ||
+    /^dashscope(?:-[a-z0-9-]+)?\.oss-[a-z0-9-]+\.aliyuncs\.com$/.test(hostname)
+  );
+}
+
 export async function downloadMedia(
   url: string,
   type: Kind,
   signal?: AbortSignal,
 ) {
+  if (!allowedMedia(new URL(url)))
+    throw new Error("Unapproved Pixel Router delivery origin");
   return withDeadline(signal, 60000, async (requestSignal) => {
     const response = await fetch(url, {
       redirect: "error",

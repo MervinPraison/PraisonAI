@@ -172,11 +172,67 @@ test("rejected HTTP and oversized media responses release the stream", async () 
       /HTTP 503/,
     );
     await assert.rejects(
-      downloadMedia("https://example.com/media", "image"),
+      downloadMedia("https://pixelrouter.ai/media/large.png", "image"),
       /too large/,
     );
     assert.equal(cancelled, 2);
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+test("reuses caller intent after a lost response and rejects unapproved delivery origins", async () => {
+  const { downloadMedia } = await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  const oldKey = process.env.PIXELROUTER_API_KEY;
+  process.env.PIXELROUTER_API_KEY = key;
+  const id = "00000000-0000-4000-8000-000000000003";
+  const request = {
+    model: "pixelrouter/fixture/image",
+    prompt: "lake",
+    pixelRouterRequestId: id,
+  };
+  const tokens: (string | null)[] = [];
+  let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls++;
+    if (String(url).endsWith("/quotes"))
+      return Response.json({
+        sandbox: true,
+        model: "fixture/image",
+        type: "image",
+        cost_usd: 0,
+      });
+    tokens.push(new Headers(init?.headers).get("Idempotency-Key"));
+    throw new Error("lost response");
+  };
+  try {
+    await assert.rejects(
+      downloadMedia("https://unapproved.example/image.png", "image"),
+      /Unapproved/,
+    );
+    await assert.rejects(
+      downloadMedia("https://cdn.wavespeed.ai.example/image.png", "image"),
+      /Unapproved/,
+    );
+    assert.equal(calls, 0);
+    for (let i = 0; i < 2; i++)
+      await assert.rejects(generateImage(request), new RegExp(id));
+    assert.deepEqual(tokens, [id, id]);
+  } finally {
+    globalThis.fetch = original;
+    if (oldKey === undefined) delete process.env.PIXELROUTER_API_KEY;
+    else process.env.PIXELROUTER_API_KEY = oldKey;
+  }
+});
+
+test("approved origins still reject embedded user information and nonstandard ports", async () => {
+  const { downloadMedia } = await import("../../src/ai/pixelrouter");
+  for (const url of [
+    "https://user@im.runware.ai/file",
+    "https://im.runware.ai:8443/file",
+    "http://im.runware.ai/file",
+  ]) {
+    await assert.rejects(downloadMedia(url, "image"), /Unapproved/);
   }
 });

@@ -19,6 +19,8 @@ export interface GenerateImageOptions {
   aspectRatio?: `${number}:${number}`;
   /** Seed for reproducibility */
   seed?: number;
+  /** Reuse this UUID only for the same interrupted Pixel Router request. */
+  pixelRouterRequestId?: string;
   /** Maximum retries */
   maxRetries?: number;
   /** Abort signal */
@@ -114,7 +116,7 @@ export async function generateImage(options: GenerateImageOptions): Promise<Gene
     if (!model) throw new Error('Use pixelrouter/auto or pixelrouter/vendor/model');
     const result = await pixelRouter(undefined, options.abortSignal).generate({
       type: 'image', model, prompt: options.prompt, aspect_ratio: options.aspectRatio ?? '1:1',
-    });
+    }, options.pixelRouterRequestId);
     const { buffer, mimeType } = await downloadMedia(result.url, 'image', options.abortSignal).catch(() => {
       throw new Error(`Download failed. Check Pixel Router job ${result.id} before retrying.`);
     });
