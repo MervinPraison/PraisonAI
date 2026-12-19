@@ -2055,24 +2055,37 @@ Write the complete compiled report:"""
         _get_stream_emitter = getattr(self, "_get_existing_stream_emitter", None)
         _stream_emitter = _get_stream_emitter() if _get_stream_emitter else None
         _stream_active = _stream_emitter is not None and _stream_emitter.has_callbacks
-        if _stream_active:
-            await _stream_emitter.emit_async(self._tool_stream_event(
-                StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
-            ))
         _tool_start_time = time.time()
         try:
+            if _stream_active:
+                await _stream_emitter.emit_async(self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
+                ))
             result = await self._execute_tool_async_retry_loop(function_name, arguments, tool_call_id, tools_override)
-        except BaseException as e:  # incl. asyncio.CancelledError, so the START is always closed
-            _trace_emitter.tool_call_end(self.name, function_name, None, (time.time() - _tool_start_time) * 1000, str(e) or type(e).__name__)
+            _duration_ms = (time.time() - _tool_start_time) * 1000
+            if _stream_active:
+                await _stream_emitter.emit_async(self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, result, _duration_ms,
+                ))
+        except BaseException as e:  # cancellation and other escapes still close the trace
+            _duration_ms = (time.time() - _tool_start_time) * 1000
+            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
+            if _stream_active and isinstance(e, asyncio.CancelledError):
+                try:
+                    await _stream_emitter.emit_async(self._tool_stream_event(
+                        StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
+                        duration_ms=_duration_ms,
+                    ))
+                except asyncio.CancelledError:
+                    # A second cancellation during notification must not replace the original.
+                    pass
             raise
-        _duration_ms = (time.time() - _tool_start_time) * 1000
         if _trace_emitter.enabled:
             _trace_emitter.tool_call_end(self.name, function_name, str(result) if result else None, _duration_ms)
         if _stream_active:
-            for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
-                await _stream_emitter.emit_async(self._tool_stream_event(
-                    _event_type, function_name, arguments, tool_call_id, result, _duration_ms,
-                ))
+            await _stream_emitter.emit_async(self._tool_stream_event(
+                StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
+            ))
         return result
 
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
