@@ -101,6 +101,7 @@ class TestDefaultAppsLoad:
             "praisonai.ui_bot.default_app",
             "praisonai.ui_agents.default_app",
             "praisonai.ui_realtime.default_app",
+            "praisonai.ui_replay.default_app",
         ],
     )
     def test_default_app_exports_app(self, module_path, monkeypatch):
