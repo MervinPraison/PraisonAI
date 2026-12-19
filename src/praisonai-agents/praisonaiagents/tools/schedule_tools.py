@@ -217,6 +217,13 @@ def schedule_add(
                 session_id=session_id or None,
                 continuable=continuable,
             )
+        elif session_id:
+            # Retain an explicit session_id even when no delivery channel is set
+            # so callers can inspect/persist it consistently instead of dropping it.
+            delivery = DeliveryTarget(
+                session_id=session_id,
+                continuable=continuable,
+            )
 
         owner = _caller_principal(principal)
 
