@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import { generateImage } from "../../src/ai/generate-image";
+const key = "pr_test_" + "a".repeat(48);
+
+async function exercise() {
+  const result = await generateImage({
+    model: "pixelrouter/fixture/image",
+    prompt: "lake",
+  });
+  assert.equal(result.images[0].mimeType, "image/png");
+  assert.equal(
+    result.images[0].base64,
+    Buffer.from(result.images[0].uint8Array).toString("base64"),
+  );
+}
+
+test("Pixel Router verifies the receipt and never repeats an uncertain POST", async () => {
+  const original = globalThis.fetch;
+  const oldKey = process.env.PIXELROUTER_API_KEY;
+  const oldMax = process.env.PIXELROUTER_MAX_USD;
+  process.env.PIXELROUTER_API_KEY = key;
+  process.env.PIXELROUTER_MAX_USD = "0.25";
+  let count = 0;
+  let price = 0.05;
+  let lost = false;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    assert.equal(init?.redirect, "error");
+    if (url.startsWith("https://pixelrouter.ai/media/")) {
+      assert.ok(!headers.has("Authorization"));
+      return new Response(
+        Uint8Array.from(
+          url.endsWith(".png")
+            ? [137, 80, 78, 71, 13, 10, 26, 10]
+            : [0, 0, 0, 24, 102, 116, 121, 112],
+        ),
+      );
+    }
+    assert.equal(headers.get("authorization"), "Bearer " + key);
+    const { model, type, max_cost } = JSON.parse(String(init?.body));
+    const quote = {
+      sandbox: true,
+      type,
+      model: "fixture/" + type,
+      cost_usd: price,
+    };
+    if (url === "https://pixelrouter.ai/v1/quotes") return Response.json(quote);
+    assert.equal(url, "https://pixelrouter.ai/v1/generations");
+    assert.ok(headers.get("idempotency-key"));
+    assert.equal(model, quote.model);
+    assert.equal(max_cost, price);
+    count++;
+    if (lost) throw new Error("connection lost");
+    return Response.json({
+      ...quote,
+      status: "completed",
+      id: "gen_00000000-0000-0000-0000-000000000001",
+      output: type === "image" ? "/media/art.png" : "/media/art.mp4",
+    });
+  };
+  try {
+    await exercise();
+    assert.equal(count, 1);
+    price = 1;
+    await assert.rejects(exercise, /over-budget/);
+    assert.equal(count, 1);
+    price = 0.05;
+    lost = true;
+    await assert.rejects(exercise, /uncertain/);
+    assert.equal(count, 1 + 1);
+  } finally {
+    globalThis.fetch = original;
+    if (oldKey === undefined) delete process.env.PIXELROUTER_API_KEY;
+    else process.env.PIXELROUTER_API_KEY = oldKey;
+    if (oldMax === undefined) delete process.env.PIXELROUTER_MAX_USD;
+    else process.env.PIXELROUTER_MAX_USD = oldMax;
+  }
+});
+
+test("Auto checks the selected quote, polls the job and preserves the receipt on download failure", async () => {
+  const original = globalThis.fetch;
+  const oldKey = process.env.PIXELROUTER_API_KEY;
+  const oldCap = process.env.PIXELROUTER_MAX_USD;
+  process.env.PIXELROUTER_API_KEY = key;
+  process.env.PIXELROUTER_MAX_USD = "0.25";
+  const id = "gen_00000000-0000-0000-0000-000000000002";
+  const quote = {
+    sandbox: true,
+    type: "image",
+    model: "fixture/image",
+    cost_usd: 0.04,
+  };
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.ok(init?.signal);
+    calls.push(url.pathname);
+    if (url.pathname === "/v1/quotes") {
+      const data = JSON.parse(String(init?.body));
+      assert.equal(data.model, calls.length === 1 ? "auto" : quote.model);
+      assert.equal(data.max_cost, calls.length === 1 ? 0.25 : quote.cost_usd);
+      return Response.json(quote);
+    }
+    if (url.pathname === "/v1/generations") {
+      assert.ok(new Headers(init?.headers).has("Idempotency-Key"));
+      return Response.json({ sandbox: true, id, status: "pending" });
+    }
+    if (url.pathname === "/v1/generations/" + id) {
+      assert.equal(init?.method, "GET");
+      return Response.json({
+        ...quote,
+        id,
+        status: "completed",
+        output: "/media/receipt.png?signature=private",
+      });
+    }
+    throw new Error(url.href);
+  };
+  try {
+    await assert.rejects(
+      generateImage({
+        model: "pixelrouter/auto",
+        prompt: "lake",
+        abortSignal: new AbortController().signal,
+      }),
+      {
+        message:
+          "Download failed. Check Pixel Router job " + id + " before retrying.",
+      },
+    );
+    assert.deepEqual(calls, [
+      "/v1/quotes",
+      "/v1/quotes",
+      "/v1/generations",
+      "/v1/generations/" + id,
+      "/media/receipt.png",
+    ]);
+  } finally {
+    globalThis.fetch = original;
+    if (oldKey === undefined) delete process.env.PIXELROUTER_API_KEY;
+    else process.env.PIXELROUTER_API_KEY = oldKey;
+    if (oldCap === undefined) delete process.env.PIXELROUTER_MAX_USD;
+    else process.env.PIXELROUTER_MAX_USD = oldCap;
+  }
+});
+
+test("rejected HTTP and oversized media responses release the stream", async () => {
+  const { downloadMedia, pixelRouter } =
+    await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  let cancelled = 0;
+  globalThis.fetch = async (url) =>
+    new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled++;
+        },
+      }),
+      String(url).endsWith("/quotes")
+        ? { status: 503 }
+        : { headers: { "content-length": "30000000" } },
+    );
+  try {
+    await assert.rejects(
+      pixelRouter(key).generate({
+        type: "image",
+        model: "auto",
+        prompt: "lake",
+        aspect_ratio: "1:1",
+      }),
+      /HTTP 503/,
+    );
+    await assert.rejects(
+      downloadMedia("https://pixelrouter.ai/media/large.png", "image"),
+      /too large/,
+    );
+    assert.equal(cancelled, 2);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("reuses caller intent after a lost response and rejects unapproved delivery origins", async () => {
+  const { downloadMedia } = await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  const oldKey = process.env.PIXELROUTER_API_KEY;
+  process.env.PIXELROUTER_API_KEY = key;
+  const id = "00000000-0000-4000-8000-000000000003";
+  const request = {
+    model: "pixelrouter/fixture/image",
+    prompt: "lake",
+    pixelRouterRequestId: id,
+  };
+  const tokens: (string | null)[] = [];
+  let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls++;
+    if (String(url).endsWith("/quotes"))
+      return Response.json({
+        sandbox: true,
+        model: "fixture/image",
+        type: "image",
+        cost_usd: 0,
+      });
+    tokens.push(new Headers(init?.headers).get("Idempotency-Key"));
+    throw new Error("lost response");
+  };
+  try {
+    await assert.rejects(
+      downloadMedia("https://unapproved.example/image.png", "image"),
+      /Unapproved/,
+    );
+    await assert.rejects(
+      downloadMedia("https://cdn.wavespeed.ai.example/image.png", "image"),
+      /Unapproved/,
+    );
+    assert.equal(calls, 0);
+    for (let i = 0; i < 2; i++)
+      await assert.rejects(generateImage(request), new RegExp(id));
+    assert.deepEqual(tokens, [id, id]);
+  } finally {
+    globalThis.fetch = original;
+    if (oldKey === undefined) delete process.env.PIXELROUTER_API_KEY;
+    else process.env.PIXELROUTER_API_KEY = oldKey;
+  }
+});
+
+test("approved origins still reject embedded user information and nonstandard ports", async () => {
+  const { downloadMedia } = await import("../../src/ai/pixelrouter");
+  for (const url of [
+    "https://user@im.runware.ai/file",
+    "https://im.runware.ai:8443/file",
+    "http://im.runware.ai/file",
+  ]) {
+    await assert.rejects(downloadMedia(url, "image"), /Unapproved/);
+  }
+});
