@@ -293,6 +293,7 @@ test("image CLI sends a stable Auto request and writes the verified bytes", asyn
     };
     await executeCommand(args);
     const { data } = JSON.parse(output);
+    assert.equal(data.jobId, "gen_" + id);
     assert.match(data.path, /^pixelrouter-[\da-f-]+\.png$/);
     assert.deepEqual(await readFile(data.path), Buffer.from(bytes));
     await executeCommand(args);
@@ -360,6 +361,35 @@ test("pending receipt polls respect server delays and allow cancellation", async
     );
     assert.ok(Date.now() - start < 1500);
     assert.equal(calls, 4);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a late receipt GET can only use the remaining time", async () => {
+  const { pixelRouter } = await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  const id = "gen_00000000-0000-4000-8000-000000000008";
+  const ticket = { id, model: "auto", type: "image" as const, limit: 0.25 };
+  let requests = 0;
+  globalThis.fetch = async (_, init) => {
+    requests++;
+    return new Promise<Response>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("missed deadline")), 500);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new Error("receipt deadline"));
+      });
+    });
+  };
+  try {
+    const client = pixelRouter(key);
+    await assert.rejects(
+      client.check(ticket, Date.now() + 30),
+      /receipt deadline/,
+    );
+    await assert.rejects(client.check(ticket, Date.now() - 1), /deadline/);
+    assert.equal(requests, 1);
   } finally {
     globalThis.fetch = original;
   }

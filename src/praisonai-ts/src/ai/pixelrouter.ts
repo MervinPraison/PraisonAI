@@ -61,8 +61,15 @@ export function pixelRouter(
     throw new Error(
       "Set PIXELROUTER_MAX_USD to a positive per-output cap before live use",
     );
-  async function api(path: string, data?: Row, token?: string): Promise<Row> {
-    return withDeadline(signal, 30000, async (requestSignal) => {
+  async function api(
+    path: string,
+    data?: Row,
+    token?: string,
+    deadline = Infinity,
+  ): Promise<Row> {
+    const timeout = Math.min(30000, deadline - Date.now());
+    if (timeout <= 0) throw new Error("Receipt deadline exceeded");
+    return withDeadline(signal, timeout, async (requestSignal) => {
       const response = await fetch("https://pixelrouter.ai/v1/" + path, {
         method: data ? "POST" : "GET",
         redirect: "error",
@@ -153,8 +160,10 @@ export function pixelRouter(
     }
   }
 
-  async function check(ticket: Ticket) {
-    const job = ticket.initial ?? (await api("generations/" + ticket.id));
+  async function check(ticket: Ticket, deadline = Infinity) {
+    const job =
+      ticket.initial ??
+      (await api("generations/" + ticket.id, undefined, undefined, deadline));
     delete ticket.initial;
     if (job.id !== ticket.id) throw new Error("Receipt changed");
     if (job.status === "pending" || job.status === "unknown") {
@@ -197,7 +206,8 @@ export function pixelRouter(
     try {
       while (Date.now() < deadline) {
         signal?.throwIfAborted();
-        const result = await check(ticket);
+        const result = await check(ticket, deadline);
+        if (Date.now() >= deadline) break;
         if (result) return result;
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;

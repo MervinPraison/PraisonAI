@@ -1473,7 +1473,7 @@ Set PIXELROUTER_API_KEY. Call generateImage({model:"pixelrouter/auto", prompt:"A
 
 Sandbox keys return saved samples. Live calls send the prompt to Pixel Router and its selected provider. Set `PIXELROUTER_MAX_USD` to a positive USD limit per output before using a live key. Check job activity before retrying an interrupted request.
 
-The TypeScript CLI saves a private image file in the current directory. With `--json`, read its name from `data.path`.
+The TypeScript CLI saves the image in the current directory. Use a directory only you can access. Files request mode `0600` on POSIX systems. Windows uses inherited directory permissions. With `--json`, read the filename from `data.path` and the receipt ID from `data.jobId`. If saving fails, check the job ID in the error before submitting again.
 
 ```sh
 praisonai-ts image generate "A quiet lake" --model pixelrouter/auto --aspect-ratio 16:9 --json
