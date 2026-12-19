@@ -162,6 +162,19 @@ def detect_chat_type(platform: str, chat_id: str) -> str:
     return "unknown"
 
 
+def _split_platform_account(spec: str) -> Tuple[str, Optional[str]]:
+    """Split ``'telegram/work-bot'`` into ``('telegram', 'work-bot')``."""
+    if "/" in spec:
+        plat, acct = spec.split("/", 1)
+        return plat.strip().lower(), (acct.strip() or None)
+    return spec.strip().lower(), None
+
+
+def _format_route_key(platform: str, account: Optional[str]) -> str:
+    """Canonical ``platform`` or ``platform/account`` key for scoping."""
+    return f"{platform}/{account}" if account else platform
+
+
 @dataclass
 class SessionSource:
     """Source information for a message/session."""
@@ -172,6 +185,10 @@ class SessionSource:
     # The inbound message being handled, so ``react("origin", ...)`` can target
     # it without the agent having to know a platform message id (Issue #3917).
     message_id: Optional[str] = None
+    # Receiving channel/account name (Issue #7863), so ``origin`` replies and
+    # proactive deliveries route through the exact account when multiple
+    # accounts share one platform.
+    account: Optional[str] = None
 
 
 class ChannelDirectory:
@@ -551,20 +568,56 @@ class DeliveryRouter:
             gate = NotificationGate(notifications)
         self._notification_gate = gate
 
-    def _rate_limiter_for(self, platform: str) -> Optional[Any]:
-        """Return a rate limiter for ``platform``, reusing the adapter's own.
+    def _lookup_bot(
+        self, platform: str, account: Optional[str] = None
+    ) -> Optional[Any]:
+        """Resolve the live bot for ``(platform, account)`` (Issue #7863).
+
+        When ``account`` is specified, resolves that exact account and fails
+        closed (returns ``None``) rather than falling back to a sibling account
+        on the same platform. When ``account`` is ``None``, preserves single-
+        account platform lookup.
+        """
+        if account:
+            # Prefer registries whose get_bot accepts ``account=`` (BotOS, _ChannelBotOS).
+            try:
+                return self._botos.get_bot(platform, account=account)
+            except TypeError:
+                pass
+            bot = self._botos.get_bot(f"{platform}/{account}")
+            if bot is not None:
+                return bot
+            bot = self._botos.get_bot(account)
+            if bot is not None:
+                bot_plat = getattr(bot, "platform", None)
+                if not bot_plat or str(bot_plat).lower() == platform.lower():
+                    return bot
+            return None
+        return self._botos.get_bot(platform)
+
+    def adapter_for(self, source: SessionSource) -> Optional[Any]:
+        """Return the exact bot/adapter that received ``source`` (Issue #7863)."""
+        platform, parsed_account = _split_platform_account(source.platform)
+        account = getattr(source, "account", None) or parsed_account
+        return self._lookup_bot(platform, account)
+
+    def _rate_limiter_for(
+        self, platform: str, account: Optional[str] = None
+    ) -> Optional[Any]:
+        """Return a rate limiter for ``platform`` (scoped by ``account`` when set).
 
         Prefers the live adapter's ``_rate_limiter`` (so proactive and reply
         sends share one bucket) and otherwise lazily builds a platform-default
         limiter. Returns None only if the rate-limit helper cannot be imported,
         in which case delivery proceeds unthrottled exactly as before.
         """
-        bot = self._botos.get_bot(platform)
+        bot = self._lookup_bot(platform, account)
         adapter = getattr(bot, "adapter", None) or bot
         existing = getattr(adapter, "_rate_limiter", None)
         if existing is not None:
             return existing
-        limiter = self._rate_limiters.get(platform)
+        cache_key = _format_route_key(platform, account)
+        limiter = self._rate_limiters.get(cache_key)
         if limiter is not None:
             return limiter
         try:
@@ -573,11 +626,11 @@ class DeliveryRouter:
             limiter = RateLimiter.for_platform(platform)
         except Exception:  # pragma: no cover - defensive
             logger.debug(
-                "DeliveryRouter: rate limiter unavailable for %s", platform,
+                "DeliveryRouter: rate limiter unavailable for %s", cache_key,
                 exc_info=True,
             )
             return None
-        self._rate_limiters[platform] = limiter
+        self._rate_limiters[cache_key] = limiter
         return limiter
 
     def _is_duplicate(self, idempotency_key: Optional[str]) -> bool:
@@ -692,67 +745,85 @@ class DeliveryRouter:
                 adapters[platform] = bot
         self.directory.refresh_from_adapters(adapters)
     
+    def _resolve_target(
+        self, target: str, origin: Optional[SessionSource] = None
+    ) -> Tuple[str, Optional[str], str, Optional[str]]:
+        """Resolve ``target`` to ``(platform, account, channel_id, thread_id)``."""
+        # Handle "origin" target (preserving receiving account provenance, #7863)
+        if target == "origin":
+            if not origin:
+                raise ValueError("Cannot resolve 'origin' without source context")
+            platform_key, parsed_acct = _split_platform_account(origin.platform)
+            account = getattr(origin, "account", None) or parsed_acct
+            return (
+                platform_key,
+                account,
+                origin.channel_id,
+                getattr(origin, "thread_id", None),
+            )
+
+        # Handle "platform[/account]:channel_id[:thread_id]" format.
+        if ":" in target:
+            parts = [p.strip() for p in target.split(":")]
+            raw_head, channel_id = parts[0], parts[1] if len(parts) > 1 else ""
+            thread_id = parts[2] if len(parts) > 2 and parts[2] else None
+            if not raw_head or not channel_id:
+                raise ValueError(
+                    "Invalid target format. Expected '<platform>:<channel_id>'"
+                )
+
+            platform_key, account = _split_platform_account(raw_head)
+            if not platform_key:
+                raise ValueError(
+                    "Invalid target format. Expected '<platform>:<channel_id>'"
+                )
+            if not self._lookup_bot(platform_key, account):
+                if account:
+                    raise ValueError(
+                        f"Account '{account}' on platform '{platform_key}' not configured"
+                    )
+                raise ValueError(f"Platform '{raw_head}' not configured")
+
+            return (platform_key, account, channel_id, thread_id)
+
+        # Check if it's a platform[/account] name (use home channel) - BEFORE aliases
+        platform_key, account = _split_platform_account(target)
+        if platform_key and self._lookup_bot(platform_key, account):
+            home_channel = None
+            if account:
+                home_channel = (
+                    self.directory.get_home_channel(f"{platform_key}/{account}")
+                    or self.directory.get_home_channel(account)
+                )
+            if not home_channel:
+                home_channel = self.directory.get_home_channel(platform_key)
+            if home_channel:
+                return (platform_key, account, home_channel, None)
+            raise ValueError(f"Platform '{target}' has no home channel configured")
+
+        # Check if it's an alias
+        alias_result = self.directory.resolve_alias(target)
+        if alias_result:
+            raw_plat, channel_id = alias_result
+            platform_key, account = _split_platform_account(raw_plat)
+            return (platform_key, account, channel_id, None)
+
+        raise ValueError(
+            f"Cannot resolve target '{target}': not a platform, alias, or platform:channel format"
+        )
+
     def resolve(
         self, target: str, origin: Optional[SessionSource] = None
     ) -> Tuple[str, str, Optional[str]]:
         """
         Resolve a target string to (platform, channel_id, thread_id).
 
-        Args:
-            target: Target specification
-                (origin|platform|platform:channel|platform:channel:thread|alias)
-            origin: Optional source of the original request
-
-        Returns:
-            Tuple of (platform, channel_id, thread_id). ``thread_id`` is ``None``
-            when the target names no thread; adapters that do not support threads
-            ignore it, so delivery is unchanged for them.
-
-        Raises:
-            ValueError: If target cannot be resolved
+        When an account is named (``platform/account:channel``) or carried on
+        ``origin.account``, the first element is ``platform/account``; single-
+        account targets continue to return bare ``platform``.
         """
-        # Handle "origin" target
-        if target == "origin":
-            if not origin:
-                raise ValueError("Cannot resolve 'origin' without source context")
-            return (origin.platform, origin.channel_id, getattr(origin, "thread_id", None))
-        
-        # Handle "platform:channel_id[:thread_id]" format. A third segment names
-        # a thread (Slack thread_ts, Telegram forum topic, Discord thread) and is
-        # preserved end-to-end so proactive/scheduled sends land in the thread
-        # rather than the parent channel.
-        if ":" in target:
-            parts = [p.strip() for p in target.split(":")]
-            platform, channel_id = parts[0], parts[1] if len(parts) > 1 else ""
-            thread_id = parts[2] if len(parts) > 2 and parts[2] else None
-            if not platform or not channel_id:
-                raise ValueError(
-                    "Invalid target format. Expected '<platform>:<channel_id>'"
-                )
-            
-            # Validate platform exists (normalize to lowercase)
-            platform_key = platform.lower()
-            if not self._botos.get_bot(platform_key):
-                raise ValueError(f"Platform '{platform}' not configured")
-            
-            return (platform_key, channel_id, thread_id)
-        
-        # Check if it's a platform name (use home channel) - check this BEFORE aliases
-        platform_key = target.lower()
-        if self._botos.get_bot(platform_key):
-            home_channel = self.directory.get_home_channel(platform_key)
-            if home_channel:
-                return (platform_key, home_channel, None)
-            raise ValueError(f"Platform '{target}' has no home channel configured")
-        
-        # Check if it's an alias
-        alias_result = self.directory.resolve_alias(target)
-        if alias_result:
-            platform_key, channel_id = alias_result
-            return (platform_key, channel_id, None)
-        
-        # If nothing matches, it might be an undefined alias
-        raise ValueError(f"Cannot resolve target '{target}': not a platform, alias, or platform:channel format")
+        platform, account, channel_id, thread_id = self._resolve_target(target, origin)
+        return (_format_route_key(platform, account), channel_id, thread_id)
     
     async def _outbox_chunks(self, bot, text, payload, checkpoint):
         from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
@@ -837,11 +908,12 @@ class DeliveryRouter:
             recipient's notification policy), False otherwise
         """
         try:
-            platform, channel_id, thread_id = self.resolve(target, origin)
-            bot = self._botos.get_bot(platform)
+            platform, account, channel_id, thread_id = self._resolve_target(target, origin)
+            route_key = _format_route_key(platform, account)
+            bot = self._lookup_bot(platform, account)
             
             if not bot:
-                logger.warning(f"DeliveryRouter: platform '{platform}' not available")
+                logger.warning(f"DeliveryRouter: platform '{route_key}' not available")
                 return False
 
             # Outbound secret redaction (Issue #5055): the proactive/scheduled
@@ -860,13 +932,13 @@ class DeliveryRouter:
             # so a suppressed send never claims a durable key.
             if category is not None and self._notification_gate is not None:
                 decision = self._notification_gate.admit(
-                    f"{platform}:{channel_id}", category, text, identity=identity
+                    f"{route_key}:{channel_id}", category, text, identity=identity
                 )
                 if not decision.send:
                     logger.info(
                         "DeliveryRouter: notification suppressed for %s:%s "
                         "(category=%s, reason=%s)",
-                        platform,
+                        route_key,
                         channel_id,
                         category,
                         decision.reason,
@@ -882,7 +954,7 @@ class DeliveryRouter:
                     "DeliveryRouter: suppressing duplicate proactive send "
                     "(idempotency_key=%s) to %s:%s",
                     idempotency_key,
-                    platform,
+                    route_key,
                     channel_id,
                 )
                 return True
@@ -894,20 +966,20 @@ class DeliveryRouter:
             # send through so a recovered target (bot re-added, group restored)
             # can clear itself far sooner than the long TTL would allow.
             if self._dead_targets is not None and self._dead_targets.is_dead(
-                platform, channel_id
+                route_key, channel_id
             ):
-                if self._dead_targets.should_reprobe(platform, channel_id):
+                if self._dead_targets.should_reprobe(route_key, channel_id):
                     logger.info(
                         "DeliveryRouter: re-probing dead target %s:%s "
                         "(target_reprobe_attempt)",
-                        platform,
+                        route_key,
                         channel_id,
                     )
                 else:
                     logger.info(
                         "DeliveryRouter: suppressing send to dead target %s:%s "
                         "(target_unreachable_suppressed)",
-                        platform,
+                        route_key,
                         channel_id,
                     )
                     # Release the durable reservation (#4541): the key was
@@ -924,7 +996,11 @@ class DeliveryRouter:
             # token-bucket the reply/streaming path uses so it cannot trip
             # platform 429s. Best-effort — if no limiter is available delivery
             # proceeds unthrottled exactly as before.
-            limiter = self._rate_limiter_for(platform)
+            limiter = (
+                self._rate_limiter_for(platform, account)
+                if account is not None
+                else self._rate_limiter_for(platform)
+            )
             if limiter is not None:
                 try:
                     await limiter.acquire(channel_id)
@@ -1028,7 +1104,7 @@ class DeliveryRouter:
                     )
                     try:
                         self._dead_targets.mark_dead(
-                            platform, channel_id, reason=reason
+                            route_key, channel_id, reason=reason
                         )
                     except Exception:
                         logger.debug(
@@ -1041,7 +1117,7 @@ class DeliveryRouter:
                 # MESSAGE_UNDELIVERED hook so operators can route the failure.
                 if permanent and self._notify_on_undelivered:
                     await self._notify_undelivered(
-                        platform, channel_id, text, send_err
+                        platform, channel_id, text, send_err, account=account
                     )
                 # Release the durable reservation (#4541) so a failed send stays
                 # retryable: with a durable store the key was claimed ``inflight``
@@ -1055,7 +1131,7 @@ class DeliveryRouter:
             # target (user re-added the bot, group restored) resumes delivery.
             if self._dead_targets is not None:
                 try:
-                    self._dead_targets.clear(platform, channel_id)
+                    self._dead_targets.clear(route_key, channel_id)
                 except Exception:
                     logger.debug(
                         "DeliveryRouter: dead-target clear failed", exc_info=True
@@ -1068,12 +1144,12 @@ class DeliveryRouter:
             if _on_delivered is not None and origin is not None and target == "origin":
                 try:
                     _on_delivered(
-                        bot, replace(origin, platform=platform, channel_id=channel_id, thread_id=thread_id), text,
+                        bot, replace(origin, platform=platform, channel_id=channel_id, thread_id=thread_id, account=account), text,
                     )
                 except Exception:
                     logger.warning("Delivery follow-up failed", exc_info=True)
 
-            logger.info(f"DeliveryRouter: delivered to {platform}:{channel_id}")
+            logger.info(f"DeliveryRouter: delivered to {route_key}:{channel_id}")
             return True
             
         except ValueError as e:
@@ -1089,6 +1165,8 @@ class DeliveryRouter:
         channel_id: str,
         original_text: str,
         error: BaseException,
+        *,
+        account: Optional[str] = None,
     ) -> None:
         """Close the loop on a permanently-undeliverable reply (issue #3297).
 
@@ -1103,7 +1181,7 @@ class DeliveryRouter:
         template = self._undelivered_template
         if template:
             try:
-                bot = self._botos.get_bot(platform)
+                bot = self._lookup_bot(platform, account)
                 if bot is not None:
                     result = await bot.send_message(channel_id, template)
                     notice_delivered = result is not False
@@ -1169,11 +1247,12 @@ class DeliveryRouter:
             True if the adapter attached the file, False otherwise.
         """
         try:
-            platform, channel_id, thread_id = self.resolve(target, origin)
-            bot = self._botos.get_bot(platform)
+            platform, account, channel_id, thread_id = self._resolve_target(target, origin)
+            route_key = _format_route_key(platform, account)
+            bot = self._lookup_bot(platform, account)
             if not bot:
                 logger.warning(
-                    "DeliveryRouter: platform '%s' not available for media", platform
+                    "DeliveryRouter: platform '%s' not available for media", route_key
                 )
                 return False
 
@@ -1257,14 +1336,14 @@ class DeliveryRouter:
         channel that cannot react degrades gracefully (Issue #3917).
         """
         try:
-            platform, channel_id, _thread_id = self.resolve(target, origin)
+            platform, account, channel_id, _thread_id = self._resolve_target(target, origin)
         except ValueError as e:
             logger.debug("DeliveryRouter.react: cannot resolve '%s': %s", target, e)
             return ("no_route", target)
 
-        resolved = f"{platform}:{channel_id}"
+        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
 
-        bot = self._botos.get_bot(platform)
+        bot = self._lookup_bot(platform, account)
         if not bot:
             return ("no_route", resolved)
 
@@ -1312,16 +1391,16 @@ class DeliveryRouter:
         channel that cannot thread degrades gracefully (Issue #3987).
         """
         try:
-            platform, channel_id, _thread_id = self.resolve(target, origin)
+            platform, account, channel_id, _thread_id = self._resolve_target(target, origin)
         except ValueError as e:
             logger.debug(
                 "DeliveryRouter.create_thread: cannot resolve '%s': %s", target, e
             )
             return ("no_route", target, "")
 
-        resolved = f"{platform}:{channel_id}"
+        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
 
-        bot = self._botos.get_bot(platform)
+        bot = self._lookup_bot(platform, account)
         if not bot:
             return ("no_route", resolved, "")
 
@@ -1452,7 +1531,7 @@ class DeliveryRouter:
         preamble ``react``/``create_thread`` already use.
         """
         try:
-            platform, channel_id, _thread_id = self.resolve(target, origin)
+            platform, account, channel_id, _thread_id = self._resolve_target(target, origin)
         except ValueError as e:
             logger.debug(
                 "DeliveryRouter._resolve_adapter: cannot resolve '%s': %s",
@@ -1461,8 +1540,8 @@ class DeliveryRouter:
             )
             return (None, "", target, "no_route")
 
-        resolved = f"{platform}:{channel_id}"
-        bot = self._botos.get_bot(platform)
+        resolved = f"{_format_route_key(platform, account)}:{channel_id}"
+        bot = self._lookup_bot(platform, account)
         if not bot:
             return (None, channel_id, resolved, "no_route")
 

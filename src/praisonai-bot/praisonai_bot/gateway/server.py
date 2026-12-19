@@ -256,15 +256,57 @@ class _ChannelBotOS:
     def list_bots(self) -> List[str]:
         return list(self._channel_bots.keys())
 
-    def get_bot(self, platform: str) -> Optional[Any]:
+    def get_bot(
+        self, platform: str, *, account: Optional[str] = None
+    ) -> Optional[Any]:
+        if "/" in platform and account is None:
+            plat, acct = platform.split("/", 1)
+            return self.get_bot(plat.strip(), account=acct.strip() or None)
+
+        if account:
+            acct_low = account.strip().lower()
+            plat_low = platform.strip().lower()
+            bot = self._channel_bots.get(account)
+            if bot is None:
+                for name, candidate in self._channel_bots.items():
+                    if name.lower() == acct_low:
+                        bot = candidate
+                        break
+            if bot is None:
+                return None
+            bot_plat = getattr(bot, "platform", None)
+            if bot_plat and str(bot_plat).lower() != plat_low:
+                return None
+            return bot
+
         bot = self._channel_bots.get(platform)
         if bot is not None:
             return bot
-        # Case-insensitive fallback mirrors the gateway's prior lookup so a
-        # configured "Telegram" resolves a "telegram" target and vice versa.
+        plat_low = platform.lower()
+        # Case-insensitive channel-name lookup mirrors the gateway's prior lookup
+        # so a configured "Telegram" resolves a "telegram" target and vice versa.
         for name, candidate in self._channel_bots.items():
-            if name.lower() == platform.lower():
+            if name.lower() == plat_low:
                 return candidate
+        # Platform-type fallback for single-account named channels (e.g.
+        # ``tg_only`` with ``bot.platform == "telegram"``). Fail closed when
+        # multiple channels share the same platform so an ambiguous bare
+        # platform name never silently misdelivers through the wrong account (#7863).
+        plat_matches = [
+            (name, candidate)
+            for name, candidate in self._channel_bots.items()
+            if str(getattr(candidate, "platform", "") or "").lower() == plat_low
+        ]
+        if len(plat_matches) == 1:
+            return plat_matches[0][1]
+        if len(plat_matches) > 1:
+            names = ", ".join(name for name, _ in plat_matches)
+            logger.warning(
+                "Ambiguous platform target '%s': multiple channels configured "
+                "(%s); specify '<platform>/<channel_name>' or the channel name",
+                platform,
+                names,
+            )
         return None
 
 
@@ -6862,18 +6904,10 @@ class WebSocketGateway:
         return self._channel_bots.get(name)
 
     def _resolve_channel_bot(self, name: str) -> Optional[Any]:
-        """Resolve a channel bot with the gateway's case-insensitive fallback.
-
-        Mirrors the lookup the ``_deliver_*`` fallbacks use so a configured
-        "Telegram" resolves a "telegram" target and vice versa.
+        """Resolve a channel bot (supporting ``platform/account``, channel name,
+        and single-account platform fallback via :class:`_ChannelBotOS`, #7863).
         """
-        bot = self._channel_bots.get(name)
-        if bot is not None:
-            return bot
-        for candidate_name, candidate in self._channel_bots.items():
-            if candidate_name.lower() == name.lower():
-                return candidate
-        return None
+        return _ChannelBotOS(self._channel_bots).get_bot(name)
 
     def has_channel_bot(self, name: str) -> bool:
         """Check if a channel bot is registered.
@@ -8803,6 +8837,9 @@ class WebSocketGateway:
         from praisonai_bot.bots._provenance import delivery_sender
 
         channel = getattr(delivery, "channel", "") or ""
+        account = getattr(delivery, "account", None) or ""
+        if account and channel and "/" not in channel:
+            channel = f"{channel}/{account}"
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
         session_id = getattr(delivery, "session_id", None)
@@ -8918,15 +8955,13 @@ class WebSocketGateway:
         if not getattr(delivery, "continuable", True):
             return
         channel = getattr(delivery, "channel", "") or ""
+        account = getattr(delivery, "account", None) or ""
+        if account and channel and "/" not in channel:
+            channel = f"{channel}/{account}"
         channel_id = getattr(delivery, "channel_id", "") or ""
         if not channel or not channel_id:
             return
-        bot = self.get_channel_bot(channel)
-        if bot is None:
-            for name, b in self._channel_bots.items():
-                if name.lower() == channel.lower():
-                    bot = b
-                    break
+        bot = self._resolve_channel_bot(channel)
         if bot is None:
             return
         # Locate the bot's BotSessionManager across the adapter variants
@@ -10637,6 +10672,7 @@ class WebSocketGateway:
                 # but its crash-recovery (``InboundJournal.replay()``) had no caller,
                 # so polling/socket transports silently lost in-flight messages.
                 self._replay_inbound_journal(bot)
+                self._stamp_channel_account(bot, channel_name)
                 self._channel_bots[channel_name] = bot
                 # Issue #5146: mount webhook-bearing channels that run in
                 # shared-listener mode (no explicit ``webhook_port``) onto the
@@ -11021,6 +11057,23 @@ class WebSocketGateway:
         store = identity_cfg.get("store") or identity_cfg.get("path")
         store = os.path.expanduser(str(store)) if store else None
         return (True, store)
+
+    def _stamp_channel_account(self, bot: Any, channel_name: str) -> None:
+        """Stamp the receiving channel name onto ``bot`` and its session manager
+        so inbound ``SessionSource`` preserves account provenance (#7863)."""
+        try:
+            bot._channel_name = channel_name
+        except Exception:  # pragma: no cover - defensive
+            pass
+        sess = (
+            getattr(bot, "_session", None)
+            or getattr(bot, "_session_mgr", None)
+        )
+        if sess is not None:
+            try:
+                sess._account = channel_name
+            except Exception:  # pragma: no cover - defensive
+                pass
 
     def _stamp_identity_resolver(self, bot: Any, channel_name: Optional[str] = None) -> None:
         """Share the gateway's identity resolver with a channel bot (Issue #3020).
@@ -12590,6 +12643,7 @@ class WebSocketGateway:
             # the hot-reloaded channel too, so recovery isn't limited to full
             # gateway boot.
             self._replay_inbound_journal(bot)
+            self._stamp_channel_account(bot, channel_name)
             self._channel_bots[channel_name] = bot
             # Issue #5146: a hot-reloaded/restarted webhook channel must be
             # re-mounted on the gateway's shared listener too, otherwise the

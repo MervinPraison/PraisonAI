@@ -256,6 +256,9 @@ class BotSessionManager:
         self._max_history = max_history
         self._store = store
         self._platform = platform
+        # Receiving channel/account name stamped by the gateway or BotOS so
+        # per-turn ``SessionSource`` preserves account provenance (#7863).
+        self._account: Optional[str] = None
         self._last_active: Dict[str, float] = {}
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -1535,6 +1538,7 @@ class BotSessionManager:
                         user_id=user_id,
                         thread_id=thread_id,
                         message_id=message_id or None,
+                        account=self._account,
                     )
                 # Issue #6160: bind outbound effects to this turn's liveness.
                 # The run-control InterruptController is created fresh per run
