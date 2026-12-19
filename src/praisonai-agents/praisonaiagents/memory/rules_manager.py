@@ -86,12 +86,12 @@ def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
                 out.append(re.escape("["))
                 i += 1
                 continue
-            body = pattern[i + 1 : j].replace("\\", "\\\\")
-            if body.startswith("!"):
-                body = "^" + body[1:]
-            elif body.startswith(("^", "[")):
-                body = "\\" + body
-            out.append("(?!/)[" + body + "]")
+            # Let fnmatch translate the class so its handling of "!",
+            # escapes and reversed (empty) ranges is kept exactly.
+            translated = re.fullmatch(
+                r"\(\?s:(.*)\)\\[Zz]", fnmatch.translate(pattern[i : j + 1]), re.S
+            )
+            out.append("(?!/)" + (translated.group(1) if translated else "(?!)"))
             i = j + 1
         else:
             out.append(re.escape(pattern[i]))
@@ -120,9 +120,9 @@ class Rule:
             normalized = file_path.replace("\\", "/")
             basename = os.path.basename(normalized)
             for pattern in self.globs:
-                if fnmatch.fnmatch(file_path, pattern):
-                    return True
                 if "**" not in pattern:
+                    if fnmatch.fnmatch(file_path, pattern):
+                        return True
                     continue
                 # A recursive pattern like "**/*.py" should also match a bare
                 # filename ("foo.py"); match the basename against the pattern

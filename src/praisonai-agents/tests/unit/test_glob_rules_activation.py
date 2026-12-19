@@ -54,6 +54,19 @@ class TestMatchesFile:
         assert neg.matches_file("src/c.py")
         assert not neg.matches_file("src/a.py")
 
+    def test_recursive_glob_with_reversed_range_does_not_raise(self):
+        empty = Rule(name="empty", content="x", activation="glob", globs=["src/**/[z-a].py"])
+        assert not empty.matches_file("src/a.py")
+        assert not empty.matches_file("tests/a.py")
+        anything = Rule(name="any", content="x", activation="glob", globs=["src/**/[!z-a].py"])
+        assert anything.matches_file("src/a.py")
+        assert not anything.matches_file("tests/a.py")
+
+    def test_recursive_glob_star_stays_within_a_segment(self):
+        rule = Rule(name="tests", content="x", activation="glob", globs=["src/**/test_*.py"])
+        assert rule.matches_file("src/a/test_x.py")
+        assert not rule.matches_file("src/a/test_x/y.py")
+
     def test_recursive_glob_folds_case_where_fnmatch_does(self, monkeypatch):
         import praisonaiagents.memory.rules_manager as rules_manager
 
