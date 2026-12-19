@@ -149,8 +149,12 @@ class MentionsParser:
                     # ``@file:app.py,`` names ``app.py``: trailing sentence
                     # punctuation is not part of the name (same as bare @path)
                     # and stays in the prompt.
-                    name = match.rstrip(self._TRAILING_PUNCT) or match
-                    context = self._process_mention(mention_type, name)
+                    name = match.rstrip(self._TRAILING_PUNCT)
+                    # ``@file:.`` names nothing; do not resolve it as the
+                    # workspace itself.
+                    context = (
+                        self._process_mention(mention_type, name) if name else None
+                    )
                     cleaned_prompt = pattern.sub(
                         lambda m: m.group(1)[len(name):], cleaned_prompt, count=1
                     )
