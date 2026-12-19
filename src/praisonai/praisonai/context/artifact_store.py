@@ -16,6 +16,7 @@ import logging
 from pathlib import Path
 from typing import Any, List, Optional
 
+from praisonaiagents.context import artifacts as _core_artifacts
 from praisonaiagents.context.artifacts import (
     ArtifactRef,
     ArtifactMetadata,
@@ -26,6 +27,10 @@ from praisonaiagents.context.artifacts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _warn_invalid_artifact_pattern(pattern: str) -> None:
+    logger.warning("Invalid regex pattern: %s", pattern)
 
 
 class FileSystemArtifactStore:
@@ -138,13 +143,21 @@ class FileSystemArtifactStore:
         if not self.config.redact_secrets:
             return content
         
+        redact = getattr(_core_artifacts, "_redact_artifact_text", None)
+        if redact is not None:
+            return redact(
+                content, self.config.secret_patterns, flags=re.IGNORECASE,
+                on_invalid_pattern=_warn_invalid_artifact_pattern,
+            )
+
+        # Core 1.9.3 is still supported and does not provide the shared helper.
         redacted = content
         for pattern in self.config.secret_patterns:
             try:
                 redacted = re.sub(pattern, "[REDACTED]", redacted, flags=re.IGNORECASE)
             except re.error:
-                logger.warning(f"Invalid regex pattern: {pattern}")
-        
+                _warn_invalid_artifact_pattern(pattern)
+
         return redacted
     
     def store(

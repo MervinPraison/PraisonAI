@@ -2,10 +2,10 @@
 Artifact Types and Protocols for Dynamic Context Discovery.
 
 This module provides lightweight types and protocols for artifact-based
-context management. Implementations live in the wrapper (praisonai).
+context management. Core and Wrapper filesystem stores share redaction primitives.
 
 Zero Performance Impact:
-- Pure dataclasses and protocols
+- Lightweight dataclasses, protocols, and shared helpers
 - No heavy imports
 - No I/O at import time
 
@@ -26,10 +26,46 @@ Usage:
         def load(self, ref): ...
 """
 
+import re
 import time
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Union, runtime_checkable
+
+
+_ARTIFACT_ASSIGNMENT_PATTERNS = (
+    r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
+    r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
+)
+_ARTIFACT_AUTH_PATTERN = r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+'
+_ARTIFACT_TOKEN_PATTERNS = (
+    r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
+    r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
+)
+_ADDITIONAL_ARTIFACT_TOKEN_PATTERNS = (
+    r'gho_[a-zA-Z0-9]{36}',  # GitHub OAuth
+    r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
+)
+_CORE_ARTIFACT_PATTERNS = (*_ARTIFACT_ASSIGNMENT_PATTERNS, *_ARTIFACT_TOKEN_PATTERNS)
+
+
+def _redact_artifact_text(
+    content: str,
+    patterns: Iterable[str],
+    *,
+    flags: int = 0,
+    on_invalid_pattern: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Apply ordered substitutions using the caller's matching and error policy."""
+    for pattern in patterns:
+        try:
+            content = re.sub(pattern, "[REDACTED]", content, flags=flags)
+        except re.error:
+            if on_invalid_pattern is None:
+                raise
+            on_invalid_pattern(pattern)
+    return content
 
 
 @dataclass
@@ -494,14 +530,10 @@ class QueueConfig:
     
     # Secret patterns to redact (regex)
     secret_patterns: List[str] = field(default_factory=lambda: [
-        r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'(?i)(auth|authorization)["\']?\s*[:=]\s*["\']?[\w\-]+',
-        r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-        r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
-        r'gho_[a-zA-Z0-9]{36}',  # GitHub OAuth
-        r'xox[baprs]-[a-zA-Z0-9\-]+',  # Slack tokens
+        *_ARTIFACT_ASSIGNMENT_PATTERNS,
+        _ARTIFACT_AUTH_PATTERN,
+        *_ARTIFACT_TOKEN_PATTERNS,
+        *_ADDITIONAL_ARTIFACT_TOKEN_PATTERNS,
     ])
     
     def to_dict(self) -> Dict[str, Any]:

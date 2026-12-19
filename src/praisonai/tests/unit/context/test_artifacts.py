@@ -291,6 +291,21 @@ class TestFileSystemArtifactStore:
         assert "[REDACTED]" in loaded
 
 
+    def test_custom_redaction_preserves_document_substitutions_and_order(self, tmp_path):
+        from praisonai.context.artifact_store import FileSystemArtifactStore
+        from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
+
+        store = FileSystemArtifactStore(
+            str(tmp_path), QueueConfig(secret_patterns=[r"(", r"draft", "REDACTED"]),
+        )
+        ref = store.store(
+            {"label": ["DRAFT", "café"]},
+            ArtifactMetadata(agent_id="demo", run_id="demo"),
+        )
+
+        assert store.load(ref) == {"label": ["[[REDACTED]]", "café"]}
+
+
 class TestOutputQueue:
     """Tests for OutputQueue."""
     

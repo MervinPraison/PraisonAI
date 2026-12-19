@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from .artifacts import (
+    _CORE_ARTIFACT_PATTERNS,
+    _redact_artifact_text,
     ArtifactRef,
     ArtifactMetadata,
     ArtifactStoreProtocol,
@@ -63,13 +65,7 @@ class FileSystemArtifactStore:
         
         self.retention_days = retention_days
         self.redact_secrets = redact_secrets
-        self._secret_patterns = [
-            r'(?i)(api[_-]?key|apikey)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'(?i)(secret|password|passwd|pwd)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'(?i)(token|bearer)["\']?\s*[:=]\s*["\']?[\w\-]+',
-            r'sk-[a-zA-Z0-9]{20,}',  # OpenAI keys
-            r'ghp_[a-zA-Z0-9]{36}',  # GitHub tokens
-        ]
+        self._secret_patterns = list(_CORE_ARTIFACT_PATTERNS)
         
         # Ensure base directory exists
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -100,10 +96,8 @@ class FileSystemArtifactStore:
             content_bytes = content_str.encode("utf-8")
             mime_type = "application/json"
         
-        # Redact secrets if enabled (for text and JSON content)
         if self.redact_secrets and content_str:
-            for pattern in self._secret_patterns:
-                content_str = re.sub(pattern, "[REDACTED]", content_str)
+            content_str = _redact_artifact_text(content_str, self._secret_patterns)
             content_bytes = content_str.encode("utf-8")
         
         # Compute checksum
