@@ -53,6 +53,7 @@ def test_help_output_shows_install_hints(nothing_installed):
     assert "pip install praisonai-bot" in result.output
     assert "pip install praisonai-deploy" in result.output
 
+
 def test_standalone_app_keeps_its_existing_fallback(nothing_installed, monkeypatch):
     fallback = object()
     monkeypatch.setattr(cli_app.LazyCommandGroup, "_get_app_command", lambda self: fallback)
