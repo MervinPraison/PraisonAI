@@ -188,12 +188,12 @@ class Rule:
                     if fnmatch.fnmatch(basename, tail):
                         return True
                 segments = _split_glob(recursive)
+                # "**" inside a segment ("src/**.py") is not a directory
+                # wildcard; keep fnmatch's matching for it as before, and
+                # still match any standalone "**" segments below.
                 if any("**" in part and part != "**" for part in segments):
-                    # "**" inside a segment ("src/**.py") is not a directory
-                    # wildcard; keep fnmatch's matching for it as before.
                     if fnmatch.fnmatch(file_path, pattern):
                         return True
-                    continue
                 if _glob_matches_path(segments, candidate):
                     return True
         return False

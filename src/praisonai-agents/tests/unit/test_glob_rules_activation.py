@@ -102,6 +102,10 @@ class TestMatchesFile:
         assert not rule.matches_file("tests/main.py")
         affix = Rule(name="affix", content="x", activation="glob", globs=["src/prefix**suffix.py"])
         assert affix.matches_file("src/prefix/a/suffix.py")
+        mixed = Rule(name="mixed", content="x", activation="glob", globs=["src/**/test_**.py"])
+        assert mixed.matches_file("src/test_a.py")
+        assert mixed.matches_file("/repo/src/pkg/test_a.py")
+        assert not mixed.matches_file("tests/test_a.py")
 
     def test_repeated_recursive_segments_stay_linear(self):
         deep = "/".join(["d"] * 40) + "/other.py"
