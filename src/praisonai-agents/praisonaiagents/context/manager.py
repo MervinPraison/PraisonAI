@@ -1123,21 +1123,18 @@ class MultiAgentContextManager:
             non_system = [m for m in messages if m.get("role") != "system"]
             
             if policy.preserve_recent_turns > 0:
-                result.extend(non_system[-policy.preserve_recent_turns * 2:])
-            else:
-                result.extend(non_system)
-        
-        # Apply token limit
-        if policy.max_tokens > 0:
-            total_tokens = estimate_messages_tokens(result)
-            while total_tokens > policy.max_tokens and len(result) > 1:
-                # Remove oldest non-system message
-                for i, msg in enumerate(result):
-                    if msg.get("role") != "system":
-                        result.pop(i)
+                non_system = non_system[-policy.preserve_recent_turns * 2:]
+
+            # Both the turn window and budget eviction can split a parallel
+            # tool exchange. Keep the protected system prefix out of the cut.
+            non_system = _skip_leading_tool_messages(non_system)
+            if policy.max_tokens > 0:
+                while non_system and len(result) + len(non_system) > 1:
+                    if estimate_messages_tokens(result + non_system) <= policy.max_tokens:
                         break
-                total_tokens = estimate_messages_tokens(result)
-        
+                    non_system = _skip_leading_tool_messages(non_system[1:])
+            result.extend(non_system)
+
         return result
     
     def get_combined_stats(self) -> Dict[str, Any]:
