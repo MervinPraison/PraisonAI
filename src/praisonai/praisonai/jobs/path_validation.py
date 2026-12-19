@@ -16,12 +16,17 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
     if not agent_file:
         return agent_file
 
-    root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
+    from praisonaiagents.tools.path_safety import resolve_inside
 
-    resolved = os.path.realpath(os.path.abspath(agent_file))
+    root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
     root_resolved = os.path.realpath(os.path.abspath(root))
-    if resolved != root_resolved and not resolved.startswith(root_resolved.rstrip(os.sep) + os.sep):
+
+    # The executor opens agent_file literally, relative to the cwd (not the
+    # root), so resolve that exact path before the shared containment check.
+    try:
+        resolve_inside(root_resolved, os.path.realpath(os.path.abspath(agent_file)))
+    except ValueError:
         raise ValueError(
             f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
-        )
+        ) from None
     return agent_file
