@@ -5248,7 +5248,11 @@ class WebSocketGateway:
 
     @staticmethod
     async def _dispatch_agent_turn(
-        agent: Any, content: str, interrupt: Any = None, on_complete: Any = None
+        agent: Any,
+        content: str,
+        interrupt: Any = None,
+        on_complete: Any = None,
+        session_id: Optional[str] = None,
     ) -> Any:
         """Execute a single agent turn.
 
@@ -5292,23 +5296,31 @@ class WebSocketGateway:
         def _kwargs_for(fn: Any) -> Dict[str, Any]:
             # Issue #5884: decide the calling convention *before* invoking, so
             # an application ``TypeError`` raised inside the entry point is
-            # never mistaken for a missing ``cancel_token`` and replayed.
-            if not _kw:
-                return _kw
+            # never mistaken for a missing ``cancel_token`` / ``session_id`` and replayed.
+            kwargs: Dict[str, Any] = {}
+            if interrupt is None and session_id is None:
+                return kwargs
             try:
-                params = inspect.signature(fn).parameters.values()
+                params = list(inspect.signature(fn).parameters.values())
             except (TypeError, ValueError):
-                return _kw
-            if any(
-                p.name == "cancel_token" or p.kind is inspect.Parameter.VAR_KEYWORD
-                for p in params
-            ):
-                return _kw
-            # Entry point predates cancel_token: fall back to the shared
-            # attribute for this turn (best-effort, non-isolated).
-            if hasattr(agent, "interrupt_controller"):
-                agent.interrupt_controller = interrupt
-            return {}
+                if interrupt is not None:
+                    kwargs["cancel_token"] = interrupt
+                return kwargs
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+            param_names = {p.name for p in params}
+
+            if interrupt is not None:
+                if "cancel_token" in param_names or has_var_kw:
+                    kwargs["cancel_token"] = interrupt
+                elif hasattr(agent, "interrupt_controller"):
+                    # Entry point predates cancel_token: fall back to the shared
+                    # attribute for this turn (best-effort, non-isolated).
+                    agent.interrupt_controller = interrupt
+
+            if session_id is not None and ("session_id" in param_names or has_var_kw):
+                kwargs["session_id"] = session_id
+
+            return kwargs
 
         async def _call_async(fn: Any) -> Any:
             result = await fn(content, **_kwargs_for(fn))
@@ -7330,28 +7342,51 @@ class WebSocketGateway:
                 f"{message}"
             )
 
+        # Serialize hook turns targeting the same resolved session_key while allowing
+        # different sessions to run concurrently (#7692).
+        session_locks = getattr(self, "_hook_session_locks", None)
+        if session_locks is None:
+            session_locks = {}
+            self._hook_session_locks = session_locks
+        session_lock = session_locks.setdefault(session_key, asyncio.Lock())
+
+        async def _invoke_hook_turn() -> Any:
+            dispatch = self._dispatch_agent_turn
+            try:
+                d_params = inspect.signature(dispatch).parameters.values()
+                accepts_sid = any(
+                    p.name == "session_id" or p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in d_params
+                )
+            except (TypeError, ValueError):
+                accepts_sid = False
+            if accepts_sid:
+                return await dispatch(agent, message, session_id=session_key)
+            return await dispatch(agent, message)
+
         try:
-            gate = getattr(self, "_admission_gate", None)
-            if gate is not None and getattr(gate, "enabled", False):
-                # Gateway-wide inbound admission ceiling (#2454). Hook-triggered
-                # runs are a distinct inbound surface; route them through the
-                # shared gate so a burst of POST /hooks/<path> requests cannot
-                # exceed max_concurrent_runs and recreate the overload it guards.
-                from ..bots._admission import AdmissionRejected
-                try:
-                    async with gate.admit(session_id=session_key):
-                        reply = await self._dispatch_agent_turn(agent, message)
-                except AdmissionRejected as rej:
-                    return {
-                        "ok": False,
-                        "error": rej.message,
-                        "action": "agent",
-                        "agent": agent_id,
-                        "session": session_key,
-                        "rejected": True,
-                    }
-            else:
-                reply = await self._dispatch_agent_turn(agent, message)
+            async with session_lock:
+                gate = getattr(self, "_admission_gate", None)
+                if gate is not None and getattr(gate, "enabled", False):
+                    # Gateway-wide inbound admission ceiling (#2454). Hook-triggered
+                    # runs are a distinct inbound surface; route them through the
+                    # shared gate so a burst of POST /hooks/<path> requests cannot
+                    # exceed max_concurrent_runs and recreate the overload it guards.
+                    from ..bots._admission import AdmissionRejected
+                    try:
+                        async with gate.admit(session_id=session_key):
+                            reply = await _invoke_hook_turn()
+                    except AdmissionRejected as rej:
+                        return {
+                            "ok": False,
+                            "error": rej.message,
+                            "action": "agent",
+                            "agent": agent_id,
+                            "session": session_key,
+                            "rejected": True,
+                        }
+                else:
+                    reply = await _invoke_hook_turn()
         except Exception as e:  # noqa: BLE001 - report run failure to caller
             logger.error("Hook '%s' agent run failed: %s", hook.path, e)
             return {"ok": False, "error": str(e), "session": session_key}
