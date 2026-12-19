@@ -1,0 +1,44 @@
+{
+  "name": "praisonai",
+  "version": "1.0.0",
+  "description": "Build single agents, multi-agent teams and workflows with PraisonAI in Python or YAML, and connect agents to MCP servers or expose them through the PraisonAI MCP server.",
+  "author": {
+    "name": "MervinPraison",
+    "url": "https://github.com/MervinPraison"
+  },
+  "homepage": "https://praison.ai",
+  "repository": "https://github.com/MervinPraison/PraisonAI",
+  "license": "MIT",
+  "keywords": [
+    "praisonai",
+    "ai-agents",
+    "multi-agent",
+    "agent-teams",
+    "workflows",
+    "mcp",
+    "yaml",
+    "python",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "PraisonAI",
+    "shortDescription": "Build PraisonAI agents, teams, workflows and MCP integrations",
+    "longDescription": "PraisonAI is an open-source Python framework for building AI agents and agent teams, with a CLI, a YAML agent format, a JavaScript/TypeScript SDK and an MCP server that exposes agents and tools to MCP clients. This plugin gives coding agents accurate guidance taken from the code and docs in this repository: defining agents with Agent, tools with @tool, teams with Agents/AgentTeam, deterministic pipelines with AgentFlow, describing agents in agents.yaml for the praisonai CLI, using MCP servers as agent tools, and running the PraisonAI MCP server.",
+    "developerName": "MervinPraison",
+    "category": "Coding",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://praison.ai",
+    "supportURL": "https://github.com/MervinPraison/PraisonAI/issues",
+    "logo": "./.claude-plugin/icon.png",
+    "defaultPrompt": [
+      "Create a PraisonAI agent with a custom tool and a spending cap.",
+      "Write an agents.yaml that routes requests between three PraisonAI agents.",
+      "Connect my PraisonAI agent to a stdio MCP server and serve it with praisonai-mcp."
+    ]
+  }
+}
