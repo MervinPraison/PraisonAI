@@ -777,6 +777,43 @@ class AttachmentStoreProtocol(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class DownloadGrant:
+    """A short-lived download grant for one stored attachment (Issue #7363).
+
+    ``ticket`` is an opaque, unguessable token (never a host path) that only
+    ``reader_key`` (the connection/session it was minted for) may present.
+    """
+
+    ticket: str
+    ref_id: str
+    reader_key: str
+    expires_at: float
+
+
+@runtime_checkable
+class AttachmentDownloadGrantProtocol(Protocol):
+    """Download authorisation for a gateway attachment store (Issue #7363).
+
+    Expiry or revocation closes admission (no new reads) but never interrupts
+    a stream already opened; the grant is released when its last reader
+    closes. ``AttachmentStoreProtocol.open`` stays available for in-process
+    callers.
+    """
+
+    def mint_grant(self, ref_id: str, reader_key: str, ttl: float = 300.0) -> DownloadGrant:
+        """Mint a grant letting ``reader_key`` read ``ref_id`` for ``ttl`` seconds."""
+        ...
+
+    def open_with_grant(self, ticket: str, reader_key: str) -> "BinaryIO":
+        """Re-check the grant is live and bound to ``reader_key``, then open it."""
+        ...
+
+    def revoke_for_connection(self, reader_key: str) -> None:
+        """Close admission for every grant held by ``reader_key``."""
+        ...
+
+
 @dataclass
 class MessageParams:
     """Validated ``message`` frame — a client turn sent to the agent.
