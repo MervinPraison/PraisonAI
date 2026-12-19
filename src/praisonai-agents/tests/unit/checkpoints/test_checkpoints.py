@@ -363,6 +363,390 @@ class TestCheckpointService:
             assert f.read() == "x" * 100
 
     @pytest.mark.asyncio
+    async def test_service_oversized_tracked_file_not_recorded_as_deleted(
+        self, temp_workspace, temp_storage
+    ):
+        """A tracked file growing past max_file_size is skipped, not deleted.
+
+        Regression: unstaging via ``git rm --cached`` staged a deletion for
+        already-tracked files, so the next checkpoint recorded the file as
+        deleted and restoring that checkpoint removed it from disk.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        small = await service.save("small version")
+        assert small.success
+
+        with open(data, "w") as f:
+            f.write("x" * 100)
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        grown = await service.save("grown version")
+        assert grown.success
+
+        diff = await service.diff(small.checkpoint.id, grown.checkpoint.id)
+        assert [f.path for f in diff.files] == ["other.txt"]
+
+        # Restoring now would discard the oversized live content, which no
+        # checkpoint captured, so it is rejected with the file left intact.
+        rejected = await service.restore(small.checkpoint.id)
+        assert not rejected.success
+        assert "data.txt" in rejected.error
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+        # Once the oversized content is gone, restoring the "grown"
+        # checkpoint brings back the last checkpointed version instead of
+        # deleting the file.
+        os.remove(data)
+        assert (await service.restore(grown.checkpoint.id)).success
+        with open(data) as f:
+            assert f.read() == "small"
+
+    @pytest.mark.asyncio
+    async def test_service_restore_rejects_discarding_oversized_tracked_file(
+        self, temp_workspace, temp_storage
+    ):
+        """Restore to a checkpoint lacking an oversized tracked file must
+        not delete it: the pre-restore snapshot cannot capture oversized
+        content, so the reset would destroy the only copy."""
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base without data")
+        assert base.success
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        assert (await service.save("small data")).success
+
+        with open(data, "w") as f:
+            f.write("x" * 100)
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert "data.txt" in rejected.error
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="filenames are not raw bytes on Windows")
+    async def test_service_restore_with_non_utf8_filename(
+        self, temp_workspace, temp_storage
+    ):
+        """A tracked file whose name is not valid UTF-8 must not break restore.
+
+        Regression: the oversized-restore guard decoded ``ls-tree -z``
+        output as strict UTF-8 and only caught RuntimeError, so restore()
+        raised UnicodeDecodeError instead of returning a CheckpointResult,
+        even for a small unchanged file.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base")
+        assert base.success
+
+        name = b"bad-\xff\xfe.txt"
+        path = os.path.join(os.fsencode(temp_workspace), name)
+        try:
+            with open(path, "wb") as f:
+                f.write(b"small")
+        except OSError:
+            pytest.skip("filesystem rejects non-UTF-8 filenames")
+        small = await service.save("non-utf8 name")
+        assert small.success
+
+        # Grown past the cap, the guard must still see the file (its name
+        # round-trips through git) and reject discarding it.
+        with open(path, "wb") as f:
+            f.write(b"x" * 100)
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert os.fsdecode(name) in rejected.error
+        with open(path, "rb") as f:
+            assert f.read() == b"x" * 100
+
+        # With the oversized content gone, restoring works and brings the
+        # checkpointed version back under its exact byte name.
+        os.remove(path)
+        assert (await service.restore(small.checkpoint.id)).success
+        with open(path, "rb") as f:
+            assert f.read() == b"small"
+
+    @pytest.mark.asyncio
+    async def test_service_restore_rejects_oversized_file_inside_obstructing_dir(
+        self, temp_workspace, temp_storage
+    ):
+        """Target has file ``data``; live ``data/big`` is oversized.
+
+        Regression: the guard only checked tracked paths themselves, saw a
+        directory at ``data``, and skipped it — then ``reset --hard``
+        deleted the oversized file inside to place the target file.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data")
+        with open(data, "w") as f:
+            f.write("small")
+        base = await service.save("file data")
+        assert base.success
+
+        os.remove(data)
+        os.mkdir(data)
+        big = os.path.join(data, "big")
+        with open(big, "w") as f:
+            f.write("x" * 100)
+
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert os.path.join("data", "big") in rejected.error
+        with open(big) as f:
+            assert f.read() == "x" * 100
+
+    @pytest.mark.asyncio
+    async def test_service_restore_rejects_oversized_file_obstructing_dir(
+        self, temp_workspace, temp_storage
+    ):
+        """Target has ``data/old``; live ``data`` is an oversized file.
+
+        Regression: the guard checked ``data/old`` (not a live file) and
+        skipped it — then ``reset --hard`` deleted the oversized ``data``
+        file to recreate the target directory.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data")
+        os.mkdir(data)
+        with open(os.path.join(data, "old"), "w") as f:
+            f.write("old")
+        base = await service.save("dir data")
+        assert base.success
+
+        os.remove(os.path.join(data, "old"))
+        os.rmdir(data)
+        with open(data, "w") as f:
+            f.write("y" * 100)
+
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert "data" in rejected.error
+        with open(data) as f:
+            assert f.read() == "y" * 100
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="* is not a valid filename on Windows")
+    async def test_service_oversized_pattern_filename_keeps_siblings_staged(
+        self, temp_workspace, temp_storage
+    ):
+        """Oversized ``*.txt`` must not unstage small siblings via glob.
+
+        Regression: ``git reset HEAD -- *.txt`` treated the decoded
+        filename as a pathspec pattern and unstaged every match, so the
+        checkpoint lost the small sibling edits too.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "*.txt"), "w") as f:
+            f.write("x" * 100)
+        with open(os.path.join(temp_workspace, "small.txt"), "w") as f:
+            f.write("hi")
+
+        saved = await service.save("pattern name")
+        assert saved.success
+        tree = await service._run_git("ls-tree", "-r", "--name-only", "HEAD")
+        assert "small.txt" in tree.splitlines()
+        assert "*.txt" not in tree.splitlines()
+
+    @pytest.mark.asyncio
+    async def test_service_restore_fails_when_head_tree_unreadable(
+        self, temp_workspace, temp_storage
+    ):
+        """A failed HEAD listing must fail restore, not assume empty.
+
+        Regression: the guard caught RuntimeError from the HEAD
+        ``ls-tree`` and used ``{}``, omitting HEAD-only oversized files
+        from preflight; the reset then deleted their only copy.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base without data")
+        assert base.success
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        assert (await service.save("small data")).success
+        with open(data, "w") as f:
+            f.write("x" * 100)
+
+        original = service._run_git
+
+        async def flaky(*args):
+            if args[:3] == ("ls-tree", "-r", "-z") and args[3] == "HEAD":
+                raise RuntimeError("simulated HEAD ls-tree timeout")
+            return await original(*args)
+
+        service._run_git = flaky
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="symlink semantics differ on Windows")
+    async def test_service_restore_ignores_oversized_behind_symlinked_dir(
+        self, temp_workspace, temp_storage
+    ):
+        """External oversized file behind a symlinked dir must not block.
+
+        Regression: the guard followed a symlinked parent directory and
+        hashed the external child, refusing a restore that would only
+        remove the workspace link, not the external file.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        os.mkdir(os.path.join(temp_workspace, "dir"))
+        with open(os.path.join(temp_workspace, "dir", "file.txt"), "w") as f:
+            f.write("small")
+        base = await service.save("base")
+        assert base.success
+
+        os.remove(os.path.join(temp_workspace, "dir", "file.txt"))
+        os.rmdir(os.path.join(temp_workspace, "dir"))
+        external = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(external, "file.txt"), "w") as f:
+                f.write("x" * 100)
+            os.symlink(external, os.path.join(temp_workspace, "dir"))
+
+            assert (await service.restore(base.checkpoint.id)).success
+            with open(os.path.join(external, "file.txt")) as f:
+                assert f.read() == "x" * 100
+            with open(os.path.join(temp_workspace, "dir", "file.txt")) as f:
+                assert f.read() == "small"
+        finally:
+            shutil.rmtree(external, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(os.name == "nt", reason="leading-space names are awkward on Windows")
+    async def test_service_oversized_whitespace_filename_not_committed(
+        self, temp_workspace, temp_storage
+    ):
+        """Oversized `` lead.txt`` must be skipped, not committed.
+
+        Regression: ``_run_git`` stripped its whole output, corrupting
+        the NUL-delimited staged list's first entry (`` lead.txt`` ->
+        ``lead.txt``); the unstage reset then missed the real path and
+        the oversized file was committed past the size cap.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, " lead.txt"), "w") as f:
+            f.write("x" * 100)
+        with open(os.path.join(temp_workspace, "small.txt"), "w") as f:
+            f.write("hi")
+
+        saved = await service.save("whitespace name")
+        assert saved.success
+        tree = await service._run_git("ls-tree", "-r", "--name-only", "-z", "HEAD")
+        assert tree.split("\0") == ["small.txt", ""]
+
+    @pytest.mark.asyncio
+    async def test_service_restore_rechecks_oversized_after_snapshot(
+        self, temp_workspace, temp_storage
+    ):
+        """Skipped content appearing during the snapshot stops the reset.
+
+        The guard runs before the pre-restore snapshot, which moves HEAD;
+        content that becomes oversized/tracked in between must be
+        re-checked before ``reset --hard`` discards it.
+        """
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        with open(os.path.join(temp_workspace, "other.txt"), "w") as f:
+            f.write("hi")
+        base = await service.save("base without data")
+        assert base.success
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        assert (await service.save("small data")).success
+
+        original_save = service._save_unlocked
+
+        async def growing_save(message, allow_empty):
+            result = await original_save(message, allow_empty)
+            with open(data, "w") as f:
+                f.write("x" * 100)
+            return result
+
+        service._save_unlocked = growing_save
+        rejected = await service.restore(base.checkpoint.id)
+        assert not rejected.success
+        assert "data.txt" in rejected.error
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+    @pytest.mark.asyncio
     async def test_service_list_checkpoints(self, temp_workspace, temp_storage):
         """Test listing checkpoints."""
         service = CheckpointService(

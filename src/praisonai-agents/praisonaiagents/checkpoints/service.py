@@ -365,11 +365,19 @@ class CheckpointService:
             process.kill()
             raise RuntimeError(f"Git command timed out after 30 seconds: {' '.join(args)}")
         
+        # surrogateescape: git echoes raw filename bytes, which need not be
+        # valid UTF-8. Decoding strictly raised UnicodeDecodeError out of
+        # restore() for such files; surrogates round-trip back to the exact
+        # bytes through os.* calls and subprocess arguments.
         if process.returncode != 0:
-            error_msg = stderr.decode().strip()
+            error_msg = stderr.decode("utf-8", "surrogateescape").strip()
             raise RuntimeError(f"Git command failed: {' '.join(args)}\n{error_msg}")
-        
-        return stdout.decode().strip()
+
+        # Only the trailing newline git appends is stripped: NUL-delimited
+        # name lists (``-z``) must keep leading/trailing whitespace that is
+        # part of a filename, or unstaging/guard checks miss the real path
+        # (an oversized `` lead.txt`` was committed past the size cap).
+        return stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
     
     def _get_sanitized_env(self) -> Dict[str, str]:
         """Get environment with git variables sanitized."""
@@ -408,8 +416,18 @@ class CheckpointService:
                     if os.path.islink(abs_path) or not os.path.isfile(abs_path):
                         continue
                     if os.lstat(abs_path).st_size > max_size:
-                        # Keep the file on disk; only drop it from the index.
-                        await self._run_git("rm", "--cached", "--quiet", "--", path)
+                        # Keep the file on disk and skip staging it. Reset
+                        # the index entry to HEAD rather than `rm --cached`:
+                        # for an already-tracked file, `rm --cached` stages
+                        # a deletion, so the checkpoint would record the
+                        # file as deleted and restoring it would remove the
+                        # file. Reset also unstages a brand-new oversized
+                        # file, which has no HEAD entry to restore.
+                        # Literal pathspec: a filename like ``*.txt`` must
+                        # not act as a glob and unstage sibling files.
+                        await self._run_git(
+                            "reset", "--quiet", "HEAD", "--", f":(literal){path}"
+                        )
                         logger.debug(f"Skipped oversized file from checkpoint: {path}")
                 except Exception as e:
                     logger.debug(f"Could not evaluate size of {path}: {e}")
@@ -573,6 +591,26 @@ class CheckpointService:
             return CheckpointResult.fail("No checkpoint id or step provided")
         
         async with self._get_op_lock():
+            # The pre-restore snapshot cannot capture oversized files, and
+            # `reset --hard` would overwrite or delete any whose path is in
+            # HEAD or the target. Reject before touching the worktree rather
+            # than silently discarding content no checkpoint holds.
+            async def oversized_conflict() -> Optional[CheckpointResult]:
+                try:
+                    conflicts = await self._oversized_restore_conflicts(checkpoint_id)
+                except RuntimeError as e:
+                    return CheckpointResult.fail(str(e))
+                if conflicts:
+                    return CheckpointResult.fail(
+                        "Restore would discard oversized file(s) that no "
+                        f"checkpoint captured: {', '.join(conflicts)}. "
+                        "Move, shrink, or delete them first."
+                    )
+                return None
+
+            rejected = await oversized_conflict()
+            if rejected is not None:
+                return rejected
             # Snapshot uncommitted work first so the restore itself can be
             # undone via restore(<pre-restore id>). Abort rather than destroy
             # work if the snapshot fails for any reason other than "no changes".
@@ -589,7 +627,89 @@ class CheckpointService:
                 except Exception as e:
                     logger.debug(f"Could not pin pre-restore checkpoint: {e}")
                 logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
+            # Re-check after the snapshot: it moves HEAD (and time passes),
+            # so skipped oversized content that appeared or became tracked
+            # since the first check must still stop the reset.
+            rejected = await oversized_conflict()
+            if rejected is not None:
+                return rejected
             return await self._restore_unlocked(checkpoint_id)
+
+    async def _oversized_restore_conflicts(self, checkpoint_id: str) -> List[str]:
+        """Oversized live files `reset --hard checkpoint_id` would destroy.
+
+        A path is at risk when HEAD or the target tracks it (untracked
+        oversized files survive the reset) and its live content matches
+        neither blob, so no checkpoint holds a recoverable copy. File/dir
+        type changes obstruct too: an oversized file where the target needs
+        a directory, or oversized files inside a directory where the target
+        needs a file, are deleted by the reset just the same.
+        """
+        max_size = self.config.max_file_size
+        if not max_size or max_size <= 0:
+            return []
+
+        async def tree_blobs(ref: str) -> Dict[str, str]:
+            blobs = {}
+            for entry in (await self._run_git("ls-tree", "-r", "-z", ref)).split("\0"):
+                if not entry:
+                    continue
+                meta, path = entry.split("\t", 1)
+                parts = meta.split()
+                if len(parts) == 3 and parts[1] == "blob":
+                    blobs[path] = parts[2]
+            return blobs
+
+        target = await tree_blobs(checkpoint_id)
+        # A failed HEAD read must fail the restore (caller turns
+        # RuntimeError into a failed result): treating it as an empty
+        # tree would omit HEAD-only oversized files from preflight and
+        # let the reset delete their only copy.
+        head = await tree_blobs("HEAD")
+
+        # Candidates: tracked paths themselves, plus obstruction around
+        # target paths only — a live file where the target needs a
+        # directory, or live files inside a directory where the target
+        # needs a file. HEAD-only obstructions survive the reset.
+        candidates = set(target) | set(head)
+        for path in target:
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                candidates.add("/".join(parts[:i]))
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+                for root, dirs, files in os.walk(abs_path):
+                    dirs[:] = [
+                        d for d in dirs
+                        if not os.path.islink(os.path.join(root, d))
+                    ]
+                    for name in files:
+                        candidates.add(os.path.relpath(
+                            os.path.join(root, name), self.config.workspace_dir
+                        ))
+
+        conflicts = []
+        for path in sorted(candidates):
+            # Never follow a symlinked ancestor out of the worktree: the
+            # reset only removes/replaces the link itself, so an external
+            # file behind it is not at risk and must not block restore.
+            parts = path.split("/")
+            if any(
+                os.path.islink(os.path.join(
+                    self.config.workspace_dir, "/".join(parts[:i])
+                ))
+                for i in range(1, len(parts))
+            ):
+                continue
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            if os.path.islink(abs_path) or not os.path.isfile(abs_path):
+                continue
+            if os.lstat(abs_path).st_size <= max_size:
+                continue
+            live = await self._run_git("hash-object", "--", path)
+            if live not in (target.get(path), head.get(path)):
+                conflicts.append(path)
+        return conflicts
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""
