@@ -48,17 +48,20 @@ def test_punctuation_only_file_mention_is_not_resolved(tmp_path):
 class _Docs:
     """Stands in for DocsManager and records the names asked for."""
 
-    def __init__(self):
+    def __init__(self, names):
+        self.names = set(names)
         self.asked = []
 
     def get_doc(self, name):
         self.asked.append(name)
+        if name not in self.names:
+            return None
         return SimpleNamespace(name=name, content=f"{name} content")
 
 
 def test_doc_and_rule_mentions_drop_trailing_punctuation(tmp_path):
     parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
-    docs = _Docs()
+    docs = _Docs({"guide"})
     parser._docs_manager = docs
     # Only the name handed to the rule lookup is under test here.
     rule_names = []
@@ -67,7 +70,7 @@ def test_doc_and_rule_mentions_drop_trailing_punctuation(tmp_path):
     )
 
     context, cleaned = parser.process("Follow @rule:style, and see @doc:guide.")
-    assert docs.asked == ["guide"]
+    assert docs.asked[-1] == "guide"
     assert rule_names == ["style"]
     assert "guide content" in context and "# Rule: style" in context
     assert cleaned == "Follow , and see ."
@@ -98,3 +101,22 @@ def test_file_mention_inside_a_url_mention_is_removed_with_it(tmp_path, monkeypa
     _, cleaned = parser.process("Read @url:https://example.com/@file:a.py")
     assert "@url:" not in cleaned and "@file:" not in cleaned
     assert cleaned == "Read"
+
+
+def test_doc_named_with_trailing_punctuation_is_still_found(tmp_path):
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+    parser._docs_manager = _Docs({"report)"})
+
+    context, cleaned = parser.process("Summarise @doc:report)")
+    assert "report) content" in context
+    assert cleaned == "Summarise"
+
+
+def test_symlink_loop_does_not_stop_the_other_mentions(tmp_path):
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+
+    context, cleaned = parser.process("Check @file:loop/app.py. and @file:a.py")
+    assert "x = 1" in context
+    assert cleaned == "Check . and"

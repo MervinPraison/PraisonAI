@@ -200,16 +200,21 @@ class MentionsParser:
         """The name a ``@file:``/``@doc:``/``@rule:`` mention refers to.
 
         Trailing sentence punctuation is dropped, except when a workspace file
-        is named exactly as written (``@file:report)`` for a file ``report)``).
+        or a doc is named exactly as written (``@file:report)`` for a file
+        ``report)``).
         """
         trimmed = value.rstrip(self._TRAILING_PUNCT)
-        if (
-            trimmed != value
-            and mention_type == "file"
-            and self._is_workspace_file(value)
-        ):
-            return value
+        if trimmed != value:
+            if mention_type == "file" and self._is_workspace_file(value):
+                return value
+            if mention_type == "doc" and self._doc_exists(value):
+                return value
         return trimmed
+
+    def _doc_exists(self, name: str) -> bool:
+        """True if a doc is stored under exactly ``name``."""
+        docs = self._get_docs_manager()
+        return bool(docs and docs.get_doc(name))
 
     @staticmethod
     def _remove_spans(text: str, spans: List[Tuple[int, int]]) -> str:
@@ -282,11 +287,12 @@ class MentionsParser:
         try:
             full_path = (self.workspace_path / file_path).resolve()
             workspace_root = self.workspace_path.resolve()
-        except (OSError, ValueError):
+            if not str(full_path).startswith(str(workspace_root) + os.sep):
+                return False
+            return full_path.is_file()
+        except (OSError, ValueError, RuntimeError):
+            # RuntimeError: symlink loop on Python < 3.13.
             return False
-        if not str(full_path).startswith(str(workspace_root) + os.sep):
-            return False
-        return full_path.is_file()
 
     def _process_file_mention(self, file_path: str) -> Optional[str]:
         """Process @file:path mention."""
