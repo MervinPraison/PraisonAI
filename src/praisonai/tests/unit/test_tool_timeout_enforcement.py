@@ -1153,14 +1153,17 @@ def test_run_sync_or_offload_cancels_submitted_work_when_worker_never_joins(monk
     assert submitted[0].cancelled()
 
 
-@pytest.mark.parametrize("argv, yaml_timeout, expected", [
-    ([], None, None),
-    ([], 7, 7),
-    ([], 60, 60),
-    (["--tool-timeout", "60"], None, 60),
-    (["--tool-timeout", "30"], 7, 30),
+@pytest.mark.parametrize("argv, yaml_timeouts, expected", [
+    ([], [None], None),
+    ([], [7], 7),
+    ([], [60], 60),
+    ([], [0, 7], 7),
+    ([], [0, None], None),
+    (["--tool-timeout", "60"], [None], 60),
+    (["--tool-timeout", "30"], [7], 30),
+    (["--tool-timeout", "0"], [7], None),
 ])
-def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_timeout, expected):
+def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_timeouts, expected):
     import sys
     import yaml
     from praisonai.agents_generator import AgentsGenerator
@@ -1172,21 +1175,24 @@ def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_time
     monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
     cli = object.__new__(PraisonAI)
     cli.args, _, _ = build_argument_parser(in_test_env=False)
-    writer = {"instructions": "Write a paragraph", "llm": "gpt-4o-mini"}
-    if yaml_timeout is not None:
-        writer["tool_timeout"] = yaml_timeout
+    agents = {}
+    for i, timeout in enumerate(yaml_timeouts):
+        agent = {"instructions": "Write a paragraph", "llm": "gpt-4o-mini"}
+        if timeout is not None:
+            agent["tool_timeout"] = timeout
+        agents[f"writer{i}"] = agent
     generator = AgentsGenerator(
         agent_file="workflow.yaml", framework="praisonai", config_list=[],
         cli_config=cli._extract_cli_config_for_yaml(),
         agent_yaml=yaml.safe_dump({
-            "process": "workflow", "agents": {"writer": writer},
-            "steps": [{"agent": "writer", "action": "Write"}],
+            "process": "workflow", "agents": agents,
+            "steps": [{"agent": name, "action": "Write"} for name in agents],
         }),
     )
     config = generator._load_config()
     if expected is None:
         workflow, _ = generator._build_yaml_workflow(config)
-        assert len(workflow.steps) == 1
+        assert len(workflow.steps) == len(agents)
     else:
         with pytest.raises(ValueError, match=rf"tool_timeout={expected}\.0 is not supported"):
             generator._build_yaml_workflow(config)

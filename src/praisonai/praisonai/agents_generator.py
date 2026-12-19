@@ -1281,7 +1281,7 @@ class AgentsGenerator:
         """Resolve the effective per-tool timeout in seconds.
 
         Precedence: an explicit CLI ``tool_timeout`` wins; otherwise the tightest
-        (smallest) ``tool_timeout`` declared on any role/agent is applied to the
+        positive ``tool_timeout`` declared on any role/agent is applied to the
         shared tool dict. The tightest value is the safe-by-default choice for a
         multi-agent run: an agent that asked to bail out quickly is never forced
         to wait for another agent's larger budget. Any agent whose declared value
@@ -1295,10 +1295,9 @@ class AgentsGenerator:
         entities = {**(config.get("roles") or {}), **(config.get("agents") or {})}
 
         def _declared(entity):
-            v = entity.get("tool_timeout") if isinstance(entity, dict) else None
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return v
-            return None
+            # Zero disables the limit for this agent only.
+            value = self._declared_agent_timeout(entity)
+            return value if value is not None and value > 0 else None
 
         timeouts = [v for v in (_declared(e) for e in entities.values()) if v is not None]
         if not timeouts:
@@ -1317,7 +1316,7 @@ class AgentsGenerator:
 
     @staticmethod
     def _declared_agent_timeout(entity):
-        """Return a positive numeric ``tool_timeout`` declared on an entity, else None."""
+        """Return a numeric ``tool_timeout``, including an explicit zero."""
         v = entity.get("tool_timeout") if isinstance(entity, dict) else None
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
