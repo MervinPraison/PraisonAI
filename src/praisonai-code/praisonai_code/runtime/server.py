@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlsplit
 
+from .client import RuntimeResult
 from .descriptor import RuntimeDescriptor, get_runtime_version
 
 
@@ -409,8 +410,9 @@ class WarmRuntime:
                         })
                     raise
                 # History is intentionally retained here (stateful session).
+                stop_reason = _stop_reason(agent)
             self.last_activity = time.time()
-            text = str(result) if result is not None else ""
+            text = RuntimeResult(str(result) if result is not None else "", stop_reason)
             if stream_id:
                 self.hub.publish(stream_id, {
                     "type": "run.result",
@@ -434,6 +436,7 @@ class WarmRuntime:
                         "error": str(e),
                     })
                 raise
+            stop_reason = _stop_reason(agent)
             # Each /run call must be isolated: clear in-memory history so prior
             # prompts cannot leak into the next invocation (the warm agent is
             # reused only for client/MCP cold-start savings, not conversation state).
@@ -442,7 +445,7 @@ class WarmRuntime:
             elif hasattr(agent, "chat_history"):
                 agent.chat_history = []
         self.last_activity = time.time()
-        text = str(result) if result is not None else ""
+        text = RuntimeResult(str(result) if result is not None else "", stop_reason)
         if stream_id:
             self.hub.publish(stream_id, {
                 "type": "run.result",
@@ -451,6 +454,15 @@ class WarmRuntime:
                 "result": text,
             })
         return text
+
+
+def _stop_reason(agent: Any) -> Optional[str]:
+    """Best-effort ``agent.last_stop_reason`` so clients keep the outcome contract."""
+    try:
+        reason = getattr(agent, "last_stop_reason", None)
+    except Exception:  # noqa: BLE001 - a raising accessor means "not reported"
+        return None
+    return reason if isinstance(reason, str) else None
 
 
 def _reset_live_control(agent: Any) -> None:
@@ -519,7 +531,11 @@ def _make_handler(token: str, runtime: WarmRuntime):
                         session_id=payload.get("session_id"),
                         event_id=payload.get("event_id"),
                     )
-                    self._send_json(200, {"ok": True, "result": result})
+                    self._send_json(200, {
+                        "ok": True,
+                        "result": str(result),
+                        "stop_reason": getattr(result, "stop_reason", None),
+                    })
                 except Exception as e:  # noqa: BLE001 - surface to client as error
                     self._send_json(200, {"ok": False, "error": str(e)})
                 return

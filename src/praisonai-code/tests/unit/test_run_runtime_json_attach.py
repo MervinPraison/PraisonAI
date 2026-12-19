@@ -1,0 +1,154 @@
+"""`run --output json` attaches to a warm runtime with an unchanged envelope.
+
+The runtime reports the agent's ``last_stop_reason`` alongside the result text,
+so the attached path emits the same single-line ``{result, status}`` envelope
+and exit code as the in-process path (ok / failed / truncated / blocked).
+Streaming structured modes still stay in-process.
+"""
+
+import json
+import sys
+import types
+
+import pytest
+import typer
+
+from praisonai_code.cli.commands import run as run_cmd
+from praisonai_code.runtime import client as client_mod
+from praisonai_code.runtime import server as server_mod
+from praisonai_code.runtime.client import RuntimeClient, RuntimeResult
+from praisonai_code.runtime.descriptor import RuntimeDescriptor
+
+
+class _Output:
+    is_json_mode = False
+    is_quiet = False
+
+    def __init__(self):
+        self.results = []
+
+    def emit_result(self, message=None, data=None):
+        self.results.append((message, data))
+
+    def emit_error(self, message=None, data=None):
+        pass
+
+    def print_error(self, *a, **k):
+        pass
+
+    def print_warning(self, *a, **k):
+        pass
+
+
+@pytest.fixture
+def fake_runtime(monkeypatch):
+    calls = []
+    reply = {"value": RuntimeResult("answer")}
+
+    class _Client:
+        def __init__(self, descriptor):
+            pass
+
+        def run(self, prompt, model=None, session_id=None, event_id=None):
+            calls.append({"prompt": prompt, "session_id": session_id})
+            return reply["value"]
+
+    class _Unavailable(Exception):
+        pass
+
+    mod = types.ModuleType("praisonai_code.runtime")
+    mod.get_runtime_descriptor = lambda require_compatible=True: object()
+    mod.RuntimeClient = _Client
+    mod.RuntimeUnavailable = _Unavailable
+    monkeypatch.setitem(sys.modules, "praisonai_code.runtime", mod)
+    monkeypatch.setattr(run_cmd, "get_output_controller", lambda: _Output())
+    return calls, reply
+
+
+def _attach(mode="json", json_stdout=True, session_id=None):
+    return run_cmd._try_attach_runtime(
+        "hi", model=None, output_mode=mode, session_id=session_id,
+        json_stdout=json_stdout,
+    )
+
+
+def test_json_envelope_attaches_with_session(fake_runtime, capsys):
+    calls, _ = fake_runtime
+    assert _attach(session_id="s1") is True
+    assert calls == [{"prompt": "hi", "session_id": "s1"}]
+    out = capsys.readouterr().out.strip().splitlines()
+    assert [json.loads(line) for line in out] == [{"result": "answer", "status": "ok"}]
+
+
+def test_json_truncated_keeps_status_and_exit_2(fake_runtime, capsys):
+    _, reply = fake_runtime
+    reply["value"] = RuntimeResult("partial", "max_steps")
+    with pytest.raises(typer.Exit) as exc:
+        _attach()
+    assert exc.value.exit_code == 2
+    assert json.loads(capsys.readouterr().out) == {"result": "partial", "status": "truncated"}
+
+
+def test_json_blocked_keeps_reason(fake_runtime, capsys):
+    _, reply = fake_runtime
+    reply["value"] = RuntimeResult("", "content_filtered")
+    with pytest.raises(typer.Exit) as exc:
+        _attach()
+    assert exc.value.exit_code == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "content_filtered"
+
+
+def test_json_empty_result_fails(fake_runtime, capsys):
+    _, reply = fake_runtime
+    reply["value"] = RuntimeResult("")
+    with pytest.raises(typer.Exit) as exc:
+        _attach()
+    assert exc.value.exit_code == 1
+    assert json.loads(capsys.readouterr().out) == {"result": None, "status": "failed"}
+
+
+def test_text_attach_ignores_stop_reason(fake_runtime, capsys):
+    _, reply = fake_runtime
+    reply["value"] = RuntimeResult("partial", "max_steps")
+    assert _attach(mode=None, json_stdout=False) is True
+    assert capsys.readouterr().out.strip() == "partial"
+
+
+@pytest.mark.parametrize(
+    "mode,json_stdout",
+    [("json", False), ("actions", False), ("stream", True), ("stream-json", False)],
+)
+def test_streaming_structured_modes_stay_in_process(fake_runtime, mode, json_stdout):
+    calls, _ = fake_runtime
+    assert _attach(mode=mode, json_stdout=json_stdout) is False
+    assert calls == []
+
+
+def test_client_carries_stop_reason(monkeypatch):
+    descriptor = RuntimeDescriptor(host="127.0.0.1", port=1, token="t", pid=1)
+    client = RuntimeClient(descriptor)
+    monkeypatch.setattr(
+        client, "_post",
+        lambda path, payload: {"ok": True, "result": "x", "stop_reason": "max_steps"},
+    )
+    result = client.run("hi")
+    assert result == "x" and result.stop_reason == "max_steps"
+
+    # An older runtime that does not report it stays a plain completion.
+    monkeypatch.setattr(client, "_post", lambda path, payload: {"ok": True, "result": "y"})
+    assert client.run("hi").stop_reason is None
+    assert client_mod.RuntimeResult is RuntimeResult
+
+
+def test_server_reads_stop_reason():
+    class _Agent:
+        last_stop_reason = "refused"
+
+    class _Raising:
+        @property
+        def last_stop_reason(self):
+            raise RuntimeError("boom")
+
+    assert server_mod._stop_reason(_Agent()) == "refused"
+    assert server_mod._stop_reason(_Raising()) is None
+    assert server_mod._stop_reason(object()) is None

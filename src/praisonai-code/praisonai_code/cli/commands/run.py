@@ -1300,18 +1300,23 @@ def _try_attach_runtime(
     output_mode: Optional[str],
     session_id: Optional[str],
     event_id: Optional[str] = None,
+    json_stdout: bool = False,
 ) -> bool:
-    """Forward a plain prompt to a warm runtime when one is running.
+    """Forward a prompt to a warm runtime when one is running.
 
     Returns True when the request was handled by the warm runtime (so the caller
     should skip in-process execution), or False to fall back to the normal
     in-process path. Any runtime error is treated as a transparent fall-back.
 
-    Only the simple text path is attached: structured ``actions``/``json`` output
-    modes and session continuity stay in-process to preserve their behaviour.
+    Text modes and the ``--output json`` envelope (``json_stdout``) attach, as do
+    session-continuity runs (``session_id``). The outcome contract matches the
+    in-process path: the runtime reports the agent's stop reason, so blocked and
+    truncated runs keep their status and exit code 2. ``actions``/``stream``/
+    ``stream-json`` need per-step in-process event bridging and stay in-process.
     """
-    # Structured output modes have richer in-process event bridging; don't attach.
-    if output_mode in ("actions", "json", "stream", "stream-json"):
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
         return False
 
     try:
@@ -1336,16 +1341,29 @@ def _try_attach_runtime(
         # Runtime went away mid-flight; fall back to in-process execution.
         return False
 
-    # The warm runtime handled the request; apply the same failure contract as
-    # the in-process paths so an empty result exits non-zero instead of silently
-    # reporting success.
+    # The warm runtime handled the request; apply the same outcome contract as
+    # the in-process path so an empty result exits non-zero. For the json
+    # envelope also mirror its blocked > failed > truncated > ok ordering so
+    # scripts see an identical status/exit code whether or not a runtime served
+    # the run. Text attach keeps its existing empty-result-only contract.
+    stop_reason = getattr(result, "stop_reason", None) if json_stdout else None
+    block_reason = stop_reason if stop_reason in _BLOCK_REASON_MESSAGES else None
+    if block_reason:
+        _emit_json_outcome(json_stdout, block_reason, result)
+        _report_run_blocked(output, result, block_reason, suppress_human=True)
     if not _run_succeeded(result):
-        _report_run_failure(output)
+        _emit_json_outcome(json_stdout, "failed", result)
+        _report_run_failure(output, suppress_human=json_stdout)
+    if stop_reason == "max_steps":
+        _emit_json_outcome(json_stdout, "truncated", result)
+        _report_run_truncated(output, result, suppress_human=json_stdout)
     output.emit_result(
         message="Prompt completed",
         data={"result": str(result) if result else None},
     )
-    if result and not output.is_json_mode:
+    if json_stdout:
+        _emit_json_outcome(json_stdout, "ok", result)
+    elif result and not output.is_json_mode:
         print(result)
     return True
 
@@ -2703,7 +2721,8 @@ def _run_prompt(
 
         # Detect-and-attach: if a warm runtime is running, forward the plain
         # prompt to it (skipping per-invocation cold-start) and fall back to
-        # in-process execution otherwise. Only the simple text path attaches;
+        # in-process execution otherwise. Text modes and the `--output json`
+        # envelope attach; streaming structured modes and
         # per-invocation tool/approval/memory overrides stay in-process so their
         # behaviour is preserved exactly.
         # Session continuity now attaches to a warm, per-session agent in the
@@ -2761,6 +2780,9 @@ def _run_prompt(
             output_mode=output_mode,
             session_id=session_id,
             event_id=runtime_event_id,
+            # `--output json` attaches too: the runtime reports the stop reason,
+            # so the `{result, status}` envelope and exit code are unchanged.
+            json_stdout=_json_stdout,
         ):
             return
         if runtime_eligible:
