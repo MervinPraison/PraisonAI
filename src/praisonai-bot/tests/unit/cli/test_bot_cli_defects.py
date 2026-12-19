@@ -600,6 +600,106 @@ class TestGenericForwardsAdapterConfig:
         assert fwd.get("bridge_url") == "http://localhost:9090"
 
 
+@pytest.mark.parametrize(
+    "options, supports_streaming, expected",
+    [
+        ({"mode": "off"}, True, "off"),
+        ({"mode": "progress"}, True, "progress"),
+        ({"mode": "progress", "show_tool_progress": False}, True, "progress"),
+        ({"show_tool_progress": True}, True, "draft"),
+        ({"min_interval": 2.5}, True, "draft"),
+        (None, True, "draft"),
+        ({"mode": "off"}, False, None),
+        ({"mode": "progress", "show_todos": True}, False, None),
+    ],
+)
+def test_plugin_bot_start_preserves_streaming_overrides(clean_env, tmp_path, options, supports_streaming, expected):
+    from types import SimpleNamespace
+
+    import yaml
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.cli.features import bots_cli
+
+    class Adapter:
+        streaming_config = None
+
+        def __init__(self, token):
+            self.token = token
+
+    class StreamingAdapter(Adapter):
+        def configure_streaming(self, config):
+            self.streaming_config = config
+
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_entry_points", lambda self: None)
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_files", lambda self: None)
+    registry = _registry.BotPlatformRegistry()
+    clean_env.setattr(_registry, "_default_registry", registry)
+    clean_env.setattr(_registry, "_bot_registry", registry)
+    _registry.register_platform(
+        "streaming_plugin",
+        StreamingAdapter if supports_streaming else Adapter,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="edit"),
+    )
+
+    adapters = []
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+
+    channel = {"token": "test-token"}
+    if options is not None:
+        channel["streaming"] = options
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(yaml.safe_dump({
+        "auto_enable_from_env": False,
+        "agent": {"name": "assistant", "instructions": "Be helpful."},
+        "channels": {"streaming_plugin": channel},
+    }), encoding="utf-8")
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    config = adapters[0].streaming_config
+    if expected is None:
+        assert config is None
+    else:
+        assert config.mode.value == expected
+        if options and "min_interval" in options:
+            assert config.min_interval == options["min_interval"]
+        if options and "show_tool_progress" in options:
+            assert config.show_tool_progress is options["show_tool_progress"]
+
+
+def test_constructor_only_plugin_keeps_capabilities_streaming_config(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.bots._streaming import StreamingConfig
+    from praisonai_bot.cli.features import bots_cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    legacy_streaming = StreamingConfig.from_dict({"mode": "progress"})
+    adapters = []
+
+    class Adapter:
+        def __init__(self, token, **options):
+            self.options = options
+
+    monkeypatch.setattr(_registry, "list_platforms", lambda: ["local-fixture"])
+    monkeypatch.setattr(_registry, "resolve_adapter", lambda platform: Adapter)
+    monkeypatch.setattr(_registry, "get_platform_descriptor", lambda platform: None)
+    monkeypatch.setattr(bots_cli.BotHandler, "_load_dotenv", lambda self: None)
+    monkeypatch.setattr(bots_cli.BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+
+    caps = bots_cli.BotCapabilities(streaming_config=legacy_streaming)
+    channel = SimpleNamespace(streaming=SimpleNamespace(mode="progress"))
+    bots_cli.BotHandler().start_generic(
+        "local-fixture", token="test-token", capabilities=caps, channel=channel,
+    )
+    assert adapters[0].options.get("streaming") is legacy_streaming
+
+
 class TestSecurityBannerMatchesPolicy:
     """The startup security banner must match the resolved unknown_user_policy.
 

@@ -240,6 +240,7 @@ class StreamingConfigSchema(BaseModel):
     progress_style: str = "line"
     progress_max_lines: int = 8  # Max trailing lines shown in feed style
     progress_max_line_chars: int = 120  # Per-line char cap in feed style
+    show_tool_progress: bool = True  # Show tool activity in progress mode.
     # Flood-control / resilience for progressive edits
     disable_progressive_edits_after: int = 3  # Consecutive edit failures before giving up
     flood_backoff_factor: float = 2.0  # Multiply interval on each flood/429

@@ -9846,6 +9846,28 @@ class WebSocketGateway:
                             merged[name][key] = val
                 else:
                     merged[name] = validated_fields
+            display = raw.get("display")
+            if isinstance(display, dict) and display:
+                from praisonai_bot.bots._registry import resolve_adapter
+                from praisonai_bot.bots._streaming import channel_streaming_defaults
+
+                # Materialize defaults on each affected channel so a display
+                # edit is picked up by the normal per-channel reload diff.
+                for name, channel in merged.items():
+                    platform = channel.get("platform") or name
+                    try:
+                        defaults = channel_streaming_defaults(
+                            platform, channel.get("streaming"), display={"display": display},
+                        )
+                        if defaults is None:
+                            continue
+                        adapter = resolve_adapter(platform)
+                    except (ValueError, ImportError):
+                        # Adapter startup reports resolution failures per channel.
+                        logger.debug("Display policy skipped for unresolved channel %r", platform)
+                        continue
+                    if callable(getattr(adapter, "configure_streaming", None)):
+                        channel["streaming"] = defaults
             raw["channels"] = merged
 
         return raw
@@ -11461,15 +11483,14 @@ class WebSocketGateway:
                 continue
             init_kwargs[key] = value
 
-        streaming = None
-        if callable(getattr(adapter_cls, "configure_streaming", None)):
-            streaming = init_kwargs.pop("streaming", None)
+        supports_streaming = callable(getattr(adapter_cls, "configure_streaming", None))
+        streaming = init_kwargs.pop("streaming", None) if supports_streaming else None
         try:
             adapter = adapter_cls(**init_kwargs)
-            if streaming is not None:
-                from praisonai_bot.bots._streaming import StreamingConfig
-                config = StreamingConfig.from_dict(streaming) if isinstance(streaming, dict) else streaming
-                adapter.configure_streaming(config)
+            if supports_streaming:
+                from praisonai_bot.bots._streaming import configure_channel_streaming
+
+                configure_channel_streaming(adapter, channel_type, streaming, config)
             # Enforce the capability contract on the gateway construction path
             # too (parity with ``Bot._build_adapter``): a declared-but-unbacked
             # ``supports_*`` flag must fail here — recorded as a degraded
