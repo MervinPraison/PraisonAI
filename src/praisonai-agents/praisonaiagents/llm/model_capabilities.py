@@ -637,22 +637,3 @@ def max_output_tokens(model_name: str):
         logger.debug("max_output_tokens(%r): litellm lookup failed", model_name, exc_info=True)
 
     return None
-
-
-def is_gemini_internal_tool(tool) -> bool:
-    """
-    Check if a tool is a Gemini internal tool and should be included in formatted tools.
-    
-    Gemini internal tools are single-key dictionaries with specific tool names.
-    Examples: {"googleSearch": {}}, {"urlContext": {}}, {"codeExecution": {}}
-    
-    Args:
-        tool: The tool to check
-        
-    Returns:
-        bool: True if the tool is a recognized Gemini internal tool, False otherwise
-    """
-    if isinstance(tool, dict) and len(tool) == 1:
-        tool_name = next(iter(tool.keys()))
-        return tool_name in GEMINI_INTERNAL_TOOLS
-    return False

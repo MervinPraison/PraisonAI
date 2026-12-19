@@ -410,12 +410,6 @@ def get_hook_type(func: Callable) -> Optional[str]:
     return getattr(func, '_hook_type', None)
 
 
-def is_middleware(func: Callable) -> bool:
-    """Check if a function is a middleware (wrap_* type)."""
-    hook_type = get_hook_type(func)
-    return hook_type in ('wrap_model_call', 'wrap_tool_call')
-
-
 def categorize_hooks(hooks: List[Callable]) -> Dict[str, List[Callable]]:
     """Categorize hooks by their type.
     
