@@ -43,6 +43,9 @@ export interface GeneratedImage {
 export interface GenerateImageResult {
   /** Receipt for recovering a completed Pixel Router job if local saving fails. */
   pixelRouterJobId?: string;
+  pixelRouterRequestId?: string;
+  /** Replay instructions include the actual submitted model and cost ceiling. */
+  pixelRouterRecovery?: string;
   /** Generated images */
   images: GeneratedImage[];
   /** Warnings */
@@ -120,9 +123,14 @@ export async function generateImage(options: GenerateImageOptions): Promise<Gene
       type: 'image', model, prompt: options.prompt, aspect_ratio: options.aspectRatio ?? '1:1',
     }, options.pixelRouterRequestId);
     const { buffer, mimeType } = await downloadMedia(result.url, 'image', options.abortSignal).catch(() => {
-      throw new Error(`Download failed. Check Pixel Router job ${result.id} before retrying.`);
+      throw new Error(`Download failed. ${result.recovery}`);
     });
-    return { pixelRouterJobId: result.id, images: [{ uint8Array: buffer, base64: buffer.toString('base64'), mimeType }], warnings: [] };
+    return {
+      pixelRouterJobId: result.id,
+      pixelRouterRequestId: result.requestId,
+      pixelRouterRecovery: result.recovery,
+      images: [{ uint8Array: buffer, base64: buffer.toString('base64'), mimeType }], warnings: [],
+    };
   }
 
   const sdk = await requireAISDK('aiGenerateImage');

@@ -33,6 +33,7 @@ type Input = {
 };
 type Row = Record<string, unknown>;
 type Ticket = {
+  requestId: string;
   id: string;
   type: Kind;
   model: string;
@@ -110,6 +111,18 @@ export function pixelRouter(
     };
   }
 
+  function replay(requestId: string, model: string, limit: number) {
+    return (
+      "Reuse request ID " +
+      requestId +
+      " with pixelrouter/" +
+      model +
+      " and PIXELROUTER_MAX_USD=" +
+      limit +
+      "."
+    );
+  }
+
   async function submit(input: Input, callerId?: string): Promise<Ticket> {
     const requestId = callerId ?? randomUUID();
     if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId))
@@ -142,6 +155,7 @@ export function pixelRouter(
         throw new Error();
       return {
         id,
+        requestId,
         model: body.model,
         type: body.type,
         limit: body.max_cost,
@@ -149,13 +163,8 @@ export function pixelRouter(
       };
     } catch {
       throw new Error(
-        "Submission uncertain. Check Pixel Router activity before retrying. Reuse request ID " +
-          requestId +
-          " with pixelrouter/" +
-          body.model +
-          " and PIXELROUTER_MAX_USD=" +
-          body.max_cost +
-          ".",
+        "Submission uncertain. Check Pixel Router activity before retrying. " +
+          replay(requestId, body.model, body.max_cost),
       );
     }
   }
@@ -196,8 +205,19 @@ export function pixelRouter(
       url: url.href,
       model: receipt.model,
       id: ticket.id,
+      requestId: ticket.requestId,
+      recovery: recovery(ticket),
       costUsd: sandbox ? 0 : amount(job.cost_usd),
     };
+  }
+
+  function recovery(ticket: Ticket) {
+    return (
+      "Check Pixel Router job " +
+      ticket.id +
+      " before retrying. " +
+      replay(ticket.requestId, ticket.model, ticket.limit)
+    );
   }
 
   async function generate(input: Input, requestId?: string) {
@@ -207,7 +227,6 @@ export function pixelRouter(
       while (Date.now() < deadline) {
         signal?.throwIfAborted();
         const result = await check(ticket, deadline);
-        if (Date.now() >= deadline) break;
         if (result) return result;
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
@@ -220,9 +239,7 @@ export function pixelRouter(
     } catch {
       /* Report only the receipt. Signed URLs and prompts must stay private. */
     }
-    throw new Error(
-      "Check Pixel Router job " + ticket.id + " before retrying.",
-    );
+    throw new Error(recovery(ticket));
   }
   return { submit, check, generate };
 }

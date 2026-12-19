@@ -91,6 +91,7 @@ test("Auto checks the selected quote, polls the job and preserves the receipt on
     model: "fixture/image",
     cost_usd: 0.04,
   };
+  let uuid: string | null = null;
   const calls: string[] = [];
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -103,7 +104,8 @@ test("Auto checks the selected quote, polls the job and preserves the receipt on
       return Response.json(quote);
     }
     if (url.pathname === "/v1/generations") {
-      assert.ok(new Headers(init?.headers).has("Idempotency-Key"));
+      uuid = new Headers(init?.headers).get("Idempotency-Key");
+      assert.ok(uuid);
       return Response.json({
         sandbox: true,
         id,
@@ -129,9 +131,17 @@ test("Auto checks the selected quote, polls the job and preserves the receipt on
         prompt: "lake",
         abortSignal: new AbortController().signal,
       }),
-      {
-        message:
-          "Download failed. Check Pixel Router job " + id + " before retrying.",
+      (error: Error) => {
+        assert.ok(uuid);
+        assert.equal(
+          error.message,
+          "Download failed. Check Pixel Router job " +
+            id +
+            " before retrying. Reuse request ID " +
+            uuid +
+            " with pixelrouter/fixture/image and PIXELROUTER_MAX_USD=0.04.",
+        );
+        return true;
       },
     );
     assert.deepEqual(calls, [
@@ -294,6 +304,7 @@ test("image CLI sends a stable Auto request and writes the verified bytes", asyn
     await executeCommand(args);
     const { data } = JSON.parse(output);
     assert.equal(data.jobId, "gen_" + id);
+    assert.equal(data.requestId, id);
     assert.match(data.path, /^pixelrouter-[\da-f-]+\.png$/);
     assert.deepEqual(await readFile(data.path), Buffer.from(bytes));
     await executeCommand(args);
@@ -370,7 +381,13 @@ test("a late receipt GET can only use the remaining time", async () => {
   const { pixelRouter } = await import("../../src/ai/pixelrouter");
   const original = globalThis.fetch;
   const id = "gen_00000000-0000-4000-8000-000000000008";
-  const ticket = { id, model: "auto", type: "image" as const, limit: 0.25 };
+  const ticket = {
+    id,
+    requestId: id.slice(4),
+    model: "auto",
+    type: "image" as const,
+    limit: 0.25,
+  };
   let requests = 0;
   globalThis.fetch = async (_, init) => {
     requests++;
@@ -391,6 +408,46 @@ test("a late receipt GET can only use the remaining time", async () => {
     await assert.rejects(client.check(ticket, Date.now() - 1), /deadline/);
     assert.equal(requests, 1);
   } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a verified receipt arriving at the deadline still completes", async () => {
+  const { pixelRouter } = await import("../../src/ai/pixelrouter");
+  const original = globalThis.fetch;
+  const now = Date.now;
+  const start = now();
+  const uuid = "00000000-0000-4000-8000-000000000009";
+  const row = { id: "gen_" + uuid, sandbox: true };
+  let calls = 0;
+  Date.now = () => start;
+  globalThis.fetch = async () => {
+    if (++calls === 1)
+      return Response.json({
+        ...row,
+        status: "pending",
+        retry_after_seconds: 0.001,
+      });
+    Date.now = () => start + 300000;
+    return Response.json({
+      ...row,
+      status: "completed",
+      output: "/media/art.png",
+      model: "fixture/image",
+      type: "image",
+      cost_usd: 0,
+    });
+  };
+  try {
+    const receipt = await pixelRouter(key).generate(
+      { type: "image", model: "auto", prompt: "lake", aspect_ratio: "1:1" },
+      uuid,
+    );
+    assert.equal(receipt.id, row.id);
+    assert.equal(receipt.requestId, uuid);
+    assert.equal(calls, 2);
+  } finally {
+    Date.now = now;
     globalThis.fetch = original;
   }
 });

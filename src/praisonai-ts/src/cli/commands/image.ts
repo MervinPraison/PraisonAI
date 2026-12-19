@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { open, unlink } from 'node:fs/promises';
 import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
@@ -66,17 +66,32 @@ async function generateImage(args: string[], options: ImageOptions, config: any,
     const ratio = options['aspect-ratio'] ?? '1:1';
     if (!/^[1-9]\d*:[1-9]\d*$/.test(ratio)) throw new Error('Use an aspect ratio such as 16:9');
     const { generateImage: generate } = await import('../../ai/generate-image');
-    const { images: [image], pixelRouterJobId: jobId } = await generate({
+    const {
+      images: [image], pixelRouterJobId: jobId,
+      pixelRouterRequestId: requestId, pixelRouterRecovery: recovery,
+    } = await generate({
       model: config.model, prompt, aspectRatio: ratio as `${number}:${number}`,
       pixelRouterRequestId: options['request-id']
     });
     const ext = image.mimeType === 'image/png' ? 'png' : image.mimeType === 'image/jpeg' ? 'jpg' : 'webp';
     const path = `pixelrouter-${randomUUID()}.${ext}`;
-    await writeFile(path, image.uint8Array, { flag: 'wx', mode: 0o600 }).catch(() => {
-      throw new Error(`Could not save the generated image. Check Pixel Router job ${jobId} before retrying.`);
-    });
+    const failure = `Could not save the generated image. ${recovery}`;
+    // Only clean up files we created. A failed exclusive open may be a collision.
+    const file = await open(path, 'wx', 0o600).catch(() => { throw new Error(failure); });
+    try {
+      try {
+        await file.writeFile(image.uint8Array);
+      } finally {
+        await file.close();
+      }
+    } catch {
+      await unlink(path).catch(() => {
+        throw new Error(`${failure} Check for a partial file at ${path}.`);
+      });
+      throw new Error(failure);
+    }
     if (outputFormat === 'json') {
-      outputJson(formatSuccess({ path, jobId }, { model: config.model, duration_ms: Date.now() - startTime }));
+      outputJson(formatSuccess({ path, jobId, requestId }, { model: config.model, duration_ms: Date.now() - startTime }));
     } else {
       await pretty.plain(`Saved image to ${path}`);
     }
