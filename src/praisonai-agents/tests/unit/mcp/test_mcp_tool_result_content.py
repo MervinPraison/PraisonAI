@@ -1,6 +1,7 @@
 """Every content block of an MCP tool result reaches the agent, and isError is a failure on every transport."""
 import asyncio
 import importlib
+import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -75,7 +76,9 @@ def test_stdio_runner_returns_every_block_and_structured_is_error(monkeypatch):
     with patch.object(MCPToolRunner, "start", lambda self: None):
         runner = MCPToolRunner(server_params=Mock(), timeout=5)
     runner.initialized.set()
+    hits = {"hits": [{"chunk_id": "c1", "score": 0.91}]}
     replies = {
+        "retrieve": SimpleNamespace(isError=False, content=[], structuredContent=hits),
         "read_files": SimpleNamespace(isError=False, content=[_text("a.txt: alpha"), _text("b.txt: beta")]),
         "fail": SimpleNamespace(isError=True, content=[_text("bad input"), _text("field: city")]),
     }
@@ -86,6 +89,7 @@ def test_stdio_runner_returns_every_block_and_structured_is_error(monkeypatch):
             item[0].put((True, replies[item[2]]))
 
     threading.Thread(target=worker, daemon=True).start()
+    assert json.loads(runner.call_tool("retrieve", {})) == hits
     assert runner.call_tool("read_files", {}) == "a.txt: alpha\nb.txt: beta"
     assert runner.call_tool("fail", {}) == {"error": "bad input\nfield: city", "mcp_error": True}
 
@@ -123,3 +127,24 @@ def test_remote_tool_returns_every_block(module_name, class_name, loop):
 def test_remote_tool_is_error_is_structured(module_name, class_name, loop):
     result = SimpleNamespace(isError=True, content=[_text("tool reported failure")])
     assert _make_tool(module_name, class_name, loop, result)() == {"error": "tool reported failure", "mcp_error": True}
+
+
+@pytest.mark.parametrize("module_name, class_name", REMOTE_TOOLS)
+def test_remote_success_keeps_structured_hits_alongside_image(module_name, class_name, loop):
+    pytest.importorskip("mcp")
+    from mcp.types import CallToolResult, ImageContent
+
+    hits = {"hits": [{"chunk_id": "c1", "score": 0.91}]}
+    result = CallToolResult(
+        content=[ImageContent(type="image", data="AAAA", mimeType="image/png")],
+        structuredContent=hits,
+    )
+    output = _make_tool(module_name, class_name, loop, result)()
+    assert output == "[image: image/png]\n" + json.dumps(hits)
+
+
+def test_success_uses_structured_content_only_when_no_text_is_available():
+    result = SimpleNamespace(isError=False, content=[_text("  ")], structuredContent={})
+    assert tool_result_output("lookup", result) == "{}"
+    result.content = [_text("already rendered")]
+    assert tool_result_output("lookup", result) == "already rendered"
