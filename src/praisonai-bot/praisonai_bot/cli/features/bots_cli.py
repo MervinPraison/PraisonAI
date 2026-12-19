@@ -467,7 +467,8 @@ class BotHandler:
             _fail(f"Error: Bot adapter import failed. {e}")
 
         kwargs: Dict[str, Any] = dict(extra)
-        if capabilities and capabilities.streaming_config is not None:
+        streaming = getattr(channel, "streaming", None)
+        if streaming is None and capabilities and capabilities.streaming_config is not None:
             kwargs.setdefault("streaming", capabilities.streaming_config)
         if channel is not None:
             # Forward the validated channel's adapter-specific configuration so
@@ -503,6 +504,13 @@ class BotHandler:
             agent_file, capabilities, agent_config_dict=agent_config_dict
         )
         try:
+            if streaming is not None and "streaming" not in kwargs:
+                from praisonai_bot.bots._registry import resolve_adapter
+
+                adapter = resolve_adapter(platform)
+                if callable(getattr(adapter, "configure_streaming", None)):
+                    # Pass only supplied fields so an omitted mode still inherits its tier.
+                    kwargs["streaming"] = streaming.model_dump(exclude_unset=True)
             bot = Bot(platform, agent=agent, token=token or None, **kwargs)
         except Exception as e:
             _fail(f"Error: Could not build the '{platform}' channel. {e}")
