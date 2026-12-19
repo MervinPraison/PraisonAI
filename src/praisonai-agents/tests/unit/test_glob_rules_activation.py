@@ -29,6 +29,21 @@ class TestMatchesFile:
         assert rule.matches_file("src/main.py")
         assert rule.matches_file("a/b/c.py")
 
+    def test_directory_scoped_glob_ignores_other_directories(self):
+        rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
+        assert not rule.matches_file("tests/test_x.py")
+        assert not rule.matches_file("docs/conf.py")
+        assert not rule.matches_file("lib/src_utils.py")
+
+    def test_directory_scoped_glob_matches_its_directory(self):
+        rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
+        assert rule.matches_file("src/main.py")
+        assert rule.matches_file("src/a/b/c.py")
+        assert rule.matches_file("/repo/src/main.py")
+        assert rule.matches_file("src\\pkg\\mod.py")
+        # Path-less references keep activating recursive globs.
+        assert rule.matches_file("main.py")
+
     def test_non_matching_extension(self):
         rule = Rule(name="python", content="x", activation="glob", globs=["**/*.py"])
         assert not rule.matches_file("foo.js")

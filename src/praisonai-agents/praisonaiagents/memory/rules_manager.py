@@ -50,6 +50,29 @@ from dataclasses import dataclass, field
 
 logger = get_logger(__name__)
 
+
+def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
+    """Translate a rule glob where ``**`` spans directories and ``*`` does not."""
+    out = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:[^/]*/)*")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out))
+
 @dataclass
 class Rule:
     """A single rule with metadata and content."""
@@ -68,22 +91,28 @@ class Rule:
         if self.activation == "manual":
             return False  # Only activated via @mention
         if self.activation == "glob" and self.globs:
-            basename = os.path.basename(file_path)
+            normalized = file_path.replace("\\", "/")
+            basename = os.path.basename(normalized)
             for pattern in self.globs:
                 if fnmatch.fnmatch(file_path, pattern):
                     return True
+                if "**" not in pattern:
+                    continue
                 # A recursive pattern like "**/*.py" should also match a bare
                 # filename ("foo.py"); match the basename against the pattern
-                # tail so path-less references still activate the rule.
-                if "**/" in pattern:
+                # tail so path-less references still activate the rule. A path
+                # with directories must match the directories in the pattern.
+                if "**/" in pattern and "/" not in normalized:
                     tail = pattern.split("**/", 1)[1]
                     if fnmatch.fnmatch(basename, tail):
                         return True
-                # Also try with ** expansion
-                if "**" in pattern:
-                    # Convert ** to regex for recursive matching
-                    regex_pattern = pattern.replace("**", ".*").replace("*", "[^/]*")
-                    if re.match(regex_pattern, file_path):
+                # "**/" spans zero or more directories. Try every suffix that
+                # starts at a path segment so absolute or prefixed references
+                # ("/repo/src/main.py") still match "src/**/*.py".
+                regex = _glob_to_regex(pattern)
+                parts = normalized.split("/")
+                for start in range(len(parts)):
+                    if regex.fullmatch("/".join(parts[start:])):
                         return True
         return False
     
