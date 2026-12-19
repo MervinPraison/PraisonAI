@@ -392,7 +392,7 @@ def build_argument_parser(in_test_env: bool):
     else:
         args, unknown_args = parser.parse_known_args()
     _normalize_max_tokens(args)
-    args._tool_timeout_explicit = args.tool_timeout is not None
+    args._tool_timeout_explicit = getattr(args, "tool_timeout", None) is not None
     if not args._tool_timeout_explicit:
         args.tool_timeout = 60
     return args, unknown_args, special_commands
