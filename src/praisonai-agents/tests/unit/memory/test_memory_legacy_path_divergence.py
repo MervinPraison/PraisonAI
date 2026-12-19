@@ -75,14 +75,27 @@ def test_delete_by_id_erases_the_long_term_record(store):
         f"expected an id collision across tiers, got {short_id!r} / {long_id!r}"
     )
 
-    store.forget(memory_id=long_id)
+    assert store.forget(memory_id=long_id) == 1
 
     assert _tier(store, "long_term") == [], (
         "the record the caller asked to erase is still present"
     )
-    assert _tier(store, "short_term") == [], (
-        "the colliding short-term record was left behind"
+    # forget() is long-term scoped like remember()/recall(): the colliding
+    # short-term row belongs to an unrelated conversation and must survive.
+    assert len(_tier(store, "short_term")) == 1, (
+        "forget(memory_id=...) also deleted an unrelated short-term record"
     )
+
+
+def test_delete_memory_without_tier_still_clears_both(store):
+    """delete_memory(id) with no tier keeps its delete-from-both behaviour."""
+    short_id = store.store_short_term("turn 1: hello there")
+    long_id = store.store_long_term("LTM fact")
+    assert short_id == long_id
+
+    assert store.delete_memory(long_id) is True
+    assert _tier(store, "long_term") == []
+    assert _tier(store, "short_term") == []
 
 
 def test_delete_without_collision_still_works(store):
