@@ -61,6 +61,10 @@ class MentionsParser:
     # Sentence punctuation that commonly trails an inline reference and must not
     # be treated as part of the filename (``@app.py,`` / ``@app.py.`` / ``@a)``).
     _TRAILING_PUNCT = ".,;:!?)]}\"'"
+
+    # Prefixed mentions whose value is a name (path, doc or rule), not free
+    # text or a URL, get the same trailing-punctuation trim.
+    _NAME_MENTIONS = ("file", "doc", "rule")
     
     # Default max file chars: 500K (~125K tokens) - fits GPT-4o (128K), Claude 3.5 (200K)
     DEFAULT_MAX_FILE_CHARS = 500000
@@ -141,11 +145,21 @@ class MentionsParser:
         for mention_type, pattern in self.PATTERNS.items():
             matches = pattern.findall(prompt)
             for match in matches:
-                context = self._process_mention(mention_type, match)
+                if mention_type in self._NAME_MENTIONS:
+                    # ``@file:app.py,`` names ``app.py``: trailing sentence
+                    # punctuation is not part of the name (same as bare @path)
+                    # and stays in the prompt.
+                    name = match.rstrip(self._TRAILING_PUNCT) or match
+                    context = self._process_mention(mention_type, name)
+                    cleaned_prompt = pattern.sub(
+                        lambda m: m.group(1)[len(name):], cleaned_prompt, count=1
+                    )
+                else:
+                    context = self._process_mention(mention_type, match)
+                    # Remove the mention from the prompt
+                    cleaned_prompt = pattern.sub('', cleaned_prompt, count=1)
                 if context:
                     context_parts.append(context)
-                # Remove the mention from the prompt
-                cleaned_prompt = pattern.sub('', cleaned_prompt, count=1)
         
         # Bare ``@path`` form, applied after the prefixed patterns so their
         # already-consumed tokens are gone. Only tokens that resolve to a real
