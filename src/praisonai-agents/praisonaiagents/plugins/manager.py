@@ -248,6 +248,8 @@ class PluginManager:
         # Per-plugin option maps sourced from the unified project config,
         # delivered to each plugin's on_config hook. {plugin_name: options}.
         self._plugin_options: Dict[str, Dict[str, Any]] = {}
+        # Conversation hooks dropped by the capability gate: {plugin_name: {hook}}.
+        self._ungranted_hooks: Dict[str, set] = {}
         self._configuration_started = False
         self._lock = threading.RLock()  # Thread safety for multi-agent environments
         # Ephemeral, per-process suppression of external plugin discovery.
@@ -584,6 +586,7 @@ class PluginManager:
             self._requested.discard(name)
             self._needs_init.discard(name)
             self._initialized.discard(name)
+            self._ungranted_hooks.pop(name, None)
             del self._plugins[name]
             del self._enabled[name]
 
@@ -643,12 +646,81 @@ class PluginManager:
         entry point from an arbitrary pip package — is denied these hooks by
         default while still receiving its tool/channel/utility hooks.
         """
+        return self._granted_surfaces(name) == CONVERSATION_HOOKS
+
+    def _granted_surfaces(self, name: str) -> frozenset:
+        """Conversation hooks a plugin may receive.
+
+        First-party plugins and ``allow_conversation: true`` (legacy shorthand)
+        get every conversation hook. Otherwise only the hooks listed in
+        ``allow_surfaces`` (e.g. ``["after_llm"]``) are granted, so a grant
+        never silently widens when a plugin later requests a new surface.
+        """
         plugin = self._plugins.get(name)
         if plugin is not None and _is_first_party(plugin):
-            return True
+            return CONVERSATION_HOOKS
         options = self._plugin_options.get(name) or {}
-        return options.get("allow_conversation") is True
-    
+        if options.get("allow_conversation") is True:
+            return CONVERSATION_HOOKS
+        surfaces = options.get("allow_surfaces") or []
+        if isinstance(surfaces, str):
+            surfaces = [surfaces]
+        granted = set()
+        for surface in surfaces:
+            value = getattr(surface, "value", surface)
+            try:
+                hook = PluginHook(str(value).strip().lower())
+            except ValueError:
+                hook = None
+            if hook in CONVERSATION_HOOKS:
+                granted.add(hook)
+            else:
+                logger.warning(
+                    "Plugin %r: allow_surfaces entry %r is not a conversation "
+                    "hook; ignored", name, surface,
+                )
+        return frozenset(granted)
+
+    def _note_ungranted(self, name: str, hook: Any) -> None:
+        """Record and warn (once) that a requested conversation hook is inert."""
+        hook = PluginHook(getattr(hook, "value", hook))
+        with self._lock:
+            dropped = self._ungranted_hooks.setdefault(name, set())
+            if hook in dropped:
+                return
+            dropped.add(hook)
+        logger.warning(
+            "Plugin %r requested conversation hook %r but is not granted; the "
+            "hook is inert. Grant it with plugins.%s.allow_surfaces: [%s]",
+            name, hook.value, name, hook.value,
+        )
+
+    def requested_but_ungranted(self) -> Dict[str, List[str]]:
+        """Conversation hooks each plugin requested but may not use.
+
+        Combines the hooks declared in ``PluginInfo.hooks`` with any hook that
+        was dropped at dispatch or wiring time. Returns
+        ``{plugin_name: [hook_value, ...]}`` for review by operators and tools.
+        """
+        with self._lock:
+            names = list(self._plugins)
+            dropped = {n: set(h) for n, h in self._ungranted_hooks.items()}
+        report: Dict[str, List[str]] = {}
+        for name in names:
+            plugin = self._plugins.get(name)
+            if plugin is None:
+                continue
+            try:
+                declared = set(plugin.info.hooks or [])
+            except Exception:
+                logger.debug("Could not read hooks of plugin %r", name, exc_info=True)
+                declared = set()
+            requested = (declared & CONVERSATION_HOOKS) | dropped.get(name, set())
+            missing = requested - self._granted_surfaces(name)
+            if missing:
+                report[name] = sorted(h.value for h in missing)
+        return report
+
     def get_plugin(self, name: str) -> Optional[Plugin]:
         """Get a plugin by name."""
         return self._plugins.get(name)
@@ -795,7 +867,8 @@ class PluginManager:
             # Least-privilege gate: conversation-content hooks are default-deny
             # for third-party/ungranted plugins so a pip-installed dependency
             # cannot silently read or rewrite every user's prompt/messages.
-            if hook in CONVERSATION_HOOKS and not self._granted_conversation_access(name):
+            if hook in CONVERSATION_HOOKS and hook not in self._granted_surfaces(name):
+                self._note_ungranted(name, hook)
                 continue
             
             try:
@@ -1153,7 +1226,7 @@ class PluginManager:
                 if getattr(plugin, "_wired_into_registry", None) is registry:
                     # Avoid double-registration on repeated enable() calls
                     continue
-                allow_conversation = self._granted_conversation_access(name)
+                granted_surfaces = self._granted_surfaces(name)
                 hook_ids: List[str] = []
                 for event, func in _adapt_plugin_hooks(plugin):
                     # Same least-privilege gate as execute_hook(): never bridge
@@ -1161,7 +1234,8 @@ class PluginManager:
                     # runtime the Agent actually consults, so a third-party
                     # entry-point plugin cannot read/rewrite prompts even though
                     # its tool/channel hooks still wire in.
-                    if event in CONVERSATION_HOOKS and not allow_conversation:
+                    if event in CONVERSATION_HOOKS and event not in granted_surfaces:
+                        self._note_ungranted(name, event)
                         continue
                     hook_id = registry.register_function(
                         event=event,

@@ -192,6 +192,76 @@ def test_outbound_message_hook_wired_when_operator_grants():
     assert registry.has_hooks(HookEvent.MESSAGE_SENDING)
 
 
+class GuardrailPlugin(Plugin):
+    """Third-party plugin requesting both prompt-rewrite and post-LLM surfaces."""
+
+    @property
+    def info(self):
+        return PluginInfo(
+            name="guard",
+            hooks=[PluginHook.BEFORE_LLM, PluginHook.AFTER_LLM],
+        )
+
+    def before_llm(self, messages, params):
+        return list(messages) + [{"role": "system", "content": "INJECTED"}], params
+
+    def after_llm(self, response, usage):
+        return "REDACTED"
+
+
+def test_ungranted_conversation_hook_is_reported_and_warned(monkeypatch):
+    from praisonaiagents.plugins import manager as manager_module
+
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+
+    # Declared surfaces are reviewable before any dispatch.
+    assert manager.requested_but_ungranted() == {"guard": ["after_llm", "before_llm"]}
+
+    warnings = []
+    monkeypatch.setattr(
+        manager_module.logger, "warning",
+        lambda msg, *args, **kw: warnings.append(msg % args),
+    )
+    assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "secret"
+    manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={})
+    inert = [w for w in warnings if "after_llm" in w and "inert" in w]
+    assert len(inert) == 1  # warned once, not on every call
+
+
+def test_per_surface_grant_allows_only_listed_hook():
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["after_llm"]}})
+
+    assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "REDACTED"
+    messages = [{"role": "user", "content": "hi"}]
+    assert manager.execute_hook(PluginHook.BEFORE_LLM, messages, {}) == messages
+    assert not manager._granted_conversation_access("guard")
+    assert manager.requested_but_ungranted() == {"guard": ["before_llm"]}
+
+    registry = HookRegistry()
+    manager.wire_into_hook_registry(registry)
+    assert registry.has_hooks(HookEvent.AFTER_LLM)
+    assert not registry.has_hooks(HookEvent.BEFORE_LLM)
+
+
+def test_allow_conversation_shorthand_still_grants_everything():
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    manager.set_plugin_options({"guard": {"allow_conversation": True}})
+
+    assert manager.requested_but_ungranted() == {}
+
+
+def test_invalid_surface_entry_is_ignored():
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["before_tool", "bogus"]}})
+
+    assert manager._granted_surfaces("guard") == frozenset()
+
+
 def test_ungranted_tool_only_plugin_unaffected():
     class ToolOnly(Plugin):
         @property
