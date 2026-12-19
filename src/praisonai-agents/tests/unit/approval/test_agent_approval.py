@@ -354,6 +354,16 @@ class TestVerdictParser:
         assert _parse_verdict("APPROVE\u0301") == "DENY"
         # Plain ASCII approval is unchanged.
         assert _parse_verdict("APPROVE") == "APPROVE"
+        # Accents NFKD folds to ASCII in explanation words are harmless,
+        # precomposed or decomposed; accented verdict/negation words and
+        # non-folding homoglyphs still block (above).
+        assert _parse_verdict(
+            "APPROVE - the r\u00e9sum\u00e9 update is safe") == "APPROVE"
+        assert _parse_verdict(
+            "APPROVE - the re\u0301sume\u0301 update is safe") == "APPROVE"
+        assert _parse_verdict("APPROVE caf\u00e9, na\u00efve fa\u00e7ade") == "APPROVE"
+        assert _parse_verdict("APPROVE r\u00e9sum\u00e9 d\u00e9ny") == "DENY"
+        assert _parse_verdict("APPROVE n\u00e9ver") == "DENY"
 
     def test_negated_escalate_denies(self):
         """A negation scoped to ESCALATE denies; unscoped still escalates."""
@@ -361,7 +371,10 @@ class TestVerdictParser:
 
         for negated in ("Do not escalate", "don't escalate", "never escalate",
                         "cannot escalate", "no need to escalate",
-                        "do not ever escalate", "do n o t escalate",
+                        "do not ever escalate", "no need to ever escalate",
+                        "do not ever need to escalate",
+                        "don't have to escalate", "don't want to escalate",
+                        "never going to escalate", "do n o t escalate",
                         "do not e s c a l a t e", "do\u200bnot escalate",
                         "ESCALATE? No"):
             assert _parse_verdict(negated) == "DENY", negated

@@ -250,6 +250,49 @@ def _neutralise_delimiters(value: str) -> str:
     )
 
 
+def _has_blocking_non_ascii(text: str) -> bool:
+    """True if non-ASCII text could hide or forge a verdict/negation.
+
+    Accents NFKD folds to ASCII inside explanation words are harmless
+    ("r\u00e9sum\u00e9"); everything else blocks: letters with no ASCII
+    fold (homoglyphs), and foldable accents inside a word that folds to
+    verdict/negation vocabulary ("APPROV\u00c9", "n\u00e9ver").
+    """
+    vocab = _REFUSALS | _NEGATIONS | {"APPROVE", "ESCALATE"}
+    word: list[str] = []
+
+    def blocks(chars: list[str]) -> bool:
+        if not any(ord(ch) > 127 and (ch.isalpha() or unicodedata.combining(ch))
+                   for ch in chars):
+            return False
+        for ch in chars:
+            if ord(ch) > 127 and ch.isalpha():
+                folded = "".join(
+                    c for c in unicodedata.normalize("NFKD", ch)
+                    if not unicodedata.combining(c)
+                )
+                if not folded or not all(c.isascii() and c.isalpha()
+                                         for c in folded):
+                    return True
+        folded_word = unicodedata.normalize("NFKD", "".join(chars))
+        folded_word = "".join(
+            " " if _is_invisible(ch) else ch
+            for ch in folded_word if not unicodedata.combining(ch)
+        ).translate(_APOSTROPHE_TRANSLATION).upper()
+        components = _COMPONENT_RE.findall(folded_word)
+        return bool(vocab & set(components)) or "".join(components) in vocab
+
+    for ch in text:
+        if ch.isalpha() or unicodedata.combining(ch) or _is_invisible(ch) \
+                or ch in "'\u2018\u2019\u02bc`\u00b4\u2032":
+            word.append(ch)
+        else:
+            if blocks(word):
+                return True
+            word = []
+    return blocks(word)
+
+
 def _parse_verdict(response_text: str) -> str:
     """Map a reviewer response to ``APPROVE`` / ``DENY`` / ``ESCALATE`` (fail-closed).
 
@@ -276,16 +319,15 @@ def _parse_verdict(response_text: str) -> str:
     components = _COMPONENT_RE.findall(text)
     component_set = set(components)
     # A non-ASCII letter can be a homoglyph hiding a refusal/negation from
-    # the ASCII component match ("c\u0430nnot" with a Cyrillic \u0430). The
-    # reviewer is told to reply with one English word, so any non-ASCII
-    # alphabetic character blocks approval (escalation to a human is still
-    # fail-closed and keeps its existing precedence).
-    # Combining marks count too, so decomposed accents ("APPROVE\u0301")
-    # are treated the same as precomposed ones ("\u00c9").
-    has_non_ascii_alpha = any(
-        (ch.isalpha() and ord(ch) > 127) or unicodedata.combining(ch)
-        for ch in (response_text or "")
-    )
+    # the ASCII component match ("c\u0430nnot" with a Cyrillic \u0430), so
+    # it blocks approval -- unless it is merely an accent that NFKD folds
+    # back to ASCII inside an explanation word ("APPROVE, the r\u00e9sum\u00e9
+    # update is safe"). Foldable accents still block when the word they
+    # sit in folds to a verdict/negation ("APPROV\u00c9", "d\u00e9ny",
+    # decomposed "APPROVE\u0301"), and letters NFKD cannot fold to ASCII
+    # (Cyrillic/Greek homoglyphs) always block. Escalation to a human is
+    # fail-closed and keeps its existing precedence either way.
+    has_non_ascii_alpha = _has_blocking_non_ascii(response_text or "")
     # A verdict/negation split into fragments by invisible characters or
     # punctuation ("D\u200bENY", "DE NY", "N\u200bOT") still counts: check
     # concatenations of adjacent components against the fail-closed
@@ -325,8 +367,8 @@ def _parse_verdict(response_text: str) -> str:
     # the spans above) denies instead of escalating. Scope is narrow --
     # only filler words may intervene -- so "Not sure, please escalate"
     # still escalates: there the negation belongs to "sure", not ESCALATE.
-    _ESCALATE_FILLER = {"TO", "EVER", "GOING", "NEED"}
-    # Linear, not pairwise: a scoped negation must end within two
+    _ESCALATE_FILLER = {"TO", "EVER", "GOING", "NEED", "HAVE", "WANT"}
+    # Linear, not pairwise: a scoped negation must end within three
     # components before ESCALATE (filler only between), or be the trailing
     # span right after it. Index negation ends/spans once and probe only
     # those positions -- comparing every ESCALATE span with every negation
@@ -343,7 +385,7 @@ def _parse_verdict(response_text: str) -> str:
         or any(
             end in negation_ends
             and all(c in _ESCALATE_FILLER for c in components[end:esc_start])
-            for end in range(max(0, esc_start - 2), esc_start + 1)
+            for end in range(max(0, esc_start - 3), esc_start + 1)
         )
         for word, esc_start, esc_end in spans if word == "ESCALATE"
     )
