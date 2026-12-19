@@ -2108,10 +2108,81 @@ def _active_computer_session_tools():
     return (None, "", None)
 
 
+_CHAT_GUIDE_COMPUTER_TOOLS = None
+_CHAT_GUIDE_COMPUTER_TOOLS_ERR = None
+
+
+def _chat_guide_computer_tools():
+    """Guide-mode Computer tools for Chat when no Computer session is running.
+
+    Mutating Drive actions stay blocked by the Computer mode ceiling; Chat can
+    still observe / guide / annotate without requiring the user to Start a
+    session first. When a live session exists, prefer ``active_tools`` instead.
+    """
+    global _CHAT_GUIDE_COMPUTER_TOOLS, _CHAT_GUIDE_COMPUTER_TOOLS_ERR
+    if _CHAT_GUIDE_COMPUTER_TOOLS is not None:
+        return _CHAT_GUIDE_COMPUTER_TOOLS
+    if _CHAT_GUIDE_COMPUTER_TOOLS_ERR is not None:
+        return None
+    try:
+        _computer = _import_computer_module()
+        create = getattr(_computer, "_create_computer_tools", None)
+        if not callable(create):
+            _CHAT_GUIDE_COMPUTER_TOOLS_ERR = "no_create"
+            return None
+        tools_obj = create(mode="guide")
+        if tools_obj is None:
+            _CHAT_GUIDE_COMPUTER_TOOLS_ERR = "unavailable"
+            return None
+        try:
+            tools_obj._praison_tools_rev = "chat-guide"
+        except Exception:
+            pass
+        _CHAT_GUIDE_COMPUTER_TOOLS = tools_obj
+        return tools_obj
+    except Exception as exc:  # noqa: BLE001
+        _CHAT_GUIDE_COMPUTER_TOOLS_ERR = f"{type(exc).__name__}"
+        return None
+
+
+def _extend_agent_tools_with_computer(agent_tools: list, comp_tools) -> None:
+    if comp_tools is None:
+        return
+    get_tools_fn = getattr(comp_tools, "get_tools", None)
+    if callable(get_tools_fn):
+        try:
+            agent_tools.extend(get_tools_fn(visual=True))
+        except TypeError:
+            agent_tools.extend(get_tools_fn())
+    elif callable(getattr(comp_tools, "as_tools", None)):
+        agent_tools.extend(comp_tools.as_tools())
+
+
+_COMPUTER_CHAT_INSTRUCTIONS = (
+    "You have Desktop Computer Use tools (observe / guide / annotate; actions "
+    "respect Guide/Review/Drive mode ceilings). Prefer computer_observe / "
+    "computer_guide / computer_annotate for on-screen help. Mutating clicks or "
+    "typing require an appropriate Computer session mode (Review/Drive) and "
+    "remain blocked in Guide. If a computer tool fails because no session is "
+    "running for Drive, tell the user to open the Computer tab, pick Drive, "
+    "and Start."
+)
+
+
 def _get_agent(session_id: str = "default", tools: bool = True):
     """One agent per session, built lazily: importing the engine costs more than
     binding a socket, and the window should be interactive before that is paid."""
     comp_sid, comp_mode, comp_tools = _active_computer_session_tools()
+    # When Chat tools are on but no Computer session is live, still attach
+    # Guide-safe computer tools so Chat↔Computer works without a Start click.
+    chat_guide_fallback = False
+    if tools and (comp_tools is None or not comp_sid):
+        fallback = _chat_guide_computer_tools()
+        if fallback is not None:
+            comp_tools = fallback
+            comp_mode = "guide"
+            comp_sid = comp_sid or "chat-guide"
+            chat_guide_fallback = True
     local_only = _computer_local_only_active()
     with _agent_lock:
         if not tools:
@@ -2121,6 +2192,7 @@ def _get_agent(session_id: str = "default", tools: bool = True):
             key = (
                 f"{session_id}\x00comp:{comp_sid}:{comp_mode}:{comp_rev}"
                 + ("\x00local_only" if local_only else "")
+                + ("\x00chat_guide" if chat_guide_fallback else "")
             )
         else:
             key = session_id + ("\x00local_only" if local_only else "")
@@ -2129,22 +2201,20 @@ def _get_agent(session_id: str = "default", tools: bool = True):
 
             cfg = load_settings()
             agent_tools = None
+            instructions = cfg["system_prompt"] or None
             if tools:
                 agent_tools = list(_builtin_tools())
                 if comp_tools is not None:
-                    get_tools_fn = getattr(comp_tools, "get_tools", None)
-                    if callable(get_tools_fn):
-                        try:
-                            agent_tools.extend(get_tools_fn(visual=True))
-                        except TypeError:
-                            agent_tools.extend(get_tools_fn())
-                    elif callable(getattr(comp_tools, "as_tools", None)):
-                        agent_tools.extend(comp_tools.as_tools())
+                    _extend_agent_tools_with_computer(agent_tools, comp_tools)
+                    if instructions:
+                        instructions = f"{instructions}\n\n{_COMPUTER_CHAT_INSTRUCTIONS}"
+                    else:
+                        instructions = _COMPUTER_CHAT_INSTRUCTIONS
             _agents[key] = Agent(
                 name="PraisonAI",
                 role="Assistant",
                 goal="Answer the user clearly and concisely.",
-                instructions=cfg["system_prompt"] or None,
+                instructions=instructions,
                 llm=cfg["model"],
                 tools=agent_tools,
             )
