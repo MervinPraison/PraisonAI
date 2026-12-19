@@ -4,6 +4,7 @@ Run command group for PraisonAI CLI.
 Provides agent execution commands.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, List
 
@@ -298,7 +299,6 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     are recognised as file targets. Shared by the stdin-ingestion gate and the
     downstream file/prompt routing so both decisions stay in lockstep.
     """
-    import os
     return bool(
         target
         and os.path.exists(target)
@@ -1072,7 +1072,6 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
         return
 
     import asyncio
-    import os
 
     output = get_output_controller()
     try:
@@ -1091,7 +1090,6 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
 def _durable_journal_path() -> str:
     """Scope replay to the original checkout and working directory."""
     import hashlib
-    import os
     from pathlib import Path
 
     from praisonaiagents.paths import get_runs_dir
@@ -1126,7 +1124,6 @@ def _resolve_resume_run(ref: str) -> tuple:
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
     """Restore the workspace to a checkpoint reference ('last' or an id)."""
     import asyncio
-    import os
 
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -1178,7 +1175,6 @@ def _revert_checkpoint(
     sync).
     """
     import asyncio
-    import os
 
     from praisonai_code.cli.features.checkpoints import CheckpointsHandler
 
@@ -1457,7 +1453,6 @@ def _worktree_isolation(enabled: bool, name: str, *, keep: bool = False):
         yield None
         return
 
-    import os
     import subprocess
     import uuid
 
@@ -1582,6 +1577,8 @@ def run_main(
     approve_all_tools: bool = typer.Option(False, "--approve-all-tools", help="Require approval for ALL tool calls, not just dangerous tools"),
     approval_timeout: Optional[str] = typer.Option(None, "--approval-timeout", help="Seconds to wait for approval. Use 'none' for indefinite wait"),
     no_rules: bool = typer.Option(False, "--no-rules", help="Disable auto-injection of project instruction files"),
+    workspace_instructions: bool = typer.Option(False, "--workspace-instructions", help="Opt-in: add workspace facts (date, working directory, platform) to the system prompt. Env fallback: PRAISON_WORKSPACE_INSTRUCTIONS"),
+    git_status: bool = typer.Option(False, "--git-status", help="Opt-in: include Git branch/dirty state in workspace instructions; implies --workspace-instructions. Env fallback: PRAISON_GIT_STATUS"),
     pure: bool = typer.Option(False, "--pure", "--no-plugins", help="Skip discovery/loading of external plugins for this run only (equivalent to PRAISONAI_NO_PLUGINS=1); persisted enable/disable state is unchanged"),
     instructions: Optional[List[str]] = typer.Option(None, "--instructions", help="Extra instruction/context source (file path, glob, or http(s):// URL) to load alongside AGENTS.md/CLAUDE.md. Repeatable; merges on top of config-declared 'instructions'."),
     # Permission flags for CI-safe declarative policies
@@ -1737,6 +1734,15 @@ def run_main(
     # every downstream agent-construction path appends it to the system prompt.
     from ..utils.append_prompt import apply_append_system_prompt
     resolved_append_prompt = apply_append_system_prompt(append_system_prompt)
+
+    from ...integration.context_files import scope_workspace_prompt
+
+    def workspace_prompt():
+        return scope_workspace_prompt(ctx, resolved_append_prompt, workspace_instructions, git_status)
+
+    # With isolation the effective directory is known only inside the worktree.
+    if not worktree:
+        resolved_append_prompt = workspace_prompt()
 
     # Merge config-declared instruction sources (layered global→project) with
     # repeatable ``--instructions`` flags so both the prompt and profiled run
@@ -2279,6 +2285,8 @@ def run_main(
     if is_file:
         def run_yaml(file_path, **kwargs):
             with _worktree_isolation(worktree, target, keep=keep):
+                if worktree:
+                    workspace_prompt()
                 file_permissions = _parse_permissions(allow, deny, permissions, permission_default)
                 _, _, file_permissions, _ = _apply_config_defaults(None, None, file_permissions)
                 return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
@@ -2307,6 +2315,8 @@ def run_main(
         return
 
     with _worktree_isolation(worktree, target, keep=keep):
+        if worktree:
+            resolved_append_prompt = workspace_prompt()
         # Run as prompt
         permissions_config = _parse_permissions(allow, deny, permissions, permission_default)
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
@@ -3461,7 +3471,6 @@ def _wire_subtree_context_hook(
     ``praisonai`` packages. Honours the existing ``PRAISON_CONTEXT_BUDGET``
     character budget shared with the interactive path.
     """
-    import os
 
     if _rules_disabled(no_rules):
         return
