@@ -484,6 +484,8 @@ def resolve_agent_knowledge(knowledge: Any, user_retrieval_config: Any
                 retrieval_config.setdefault('embedder_provider', _knowledge_config.embedder)
             if _knowledge_config.embedder_config:
                 retrieval_config.setdefault('embedder_config', _knowledge_config.embedder_config)
+            if _knowledge_config.agent_id:
+                retrieval_config['agent_id'] = _knowledge_config.agent_id
             # `config=` is an escape hatch for keys the dataclass does not
             # model. It now overrides the resolved values instead of
             # replacing the whole dict, which silently reset retrieval_k.
