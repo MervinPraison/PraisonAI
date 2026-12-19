@@ -2319,10 +2319,15 @@ Respond with ONLY a valid JSON tool call in this format:
     def _track_stream_usage(self, stream):
         """Yield the stream's chunks, then track the last usage seen (F-08)."""
         usage_chunk = None
-        for chunk in stream:
-            if getattr(chunk, "usage", None):
-                usage_chunk = chunk
-            yield chunk
+        try:
+            for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage_chunk = chunk
+                yield chunk
+        except BaseException:
+            # A read failure or GeneratorExit leaves the provider unconsumed.
+            self._close_sync_stream(stream)
+            raise
         if usage_chunk is not None:
             self._track_token_usage(usage_chunk, self._response_model_for_tracking(usage_chunk))
 
@@ -5615,6 +5620,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # For non-recoverable errors, re-raise immediately
                             logger.error(f"Non-recoverable stream iterator error: {iterator_error}")
                             raise iterator_error
+                    finally:
+                        self._close_sync_stream(stream_iterator)
                     
                     # Emit intermediate LLM narrative for display
                     # (parity with non-streaming path above)
@@ -8622,16 +8629,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return response_text, tool_calls if tool_calls else None, reasoning_content
 
     @staticmethod
-    def _close_responses_stream(stream) -> None:
+    def _close_sync_stream(stream) -> None:
         """Close a stream or its LiteLLM transport without masking its error."""
         try:
             close = getattr(stream, "close", None)
             if not callable(close):
                 close = getattr(getattr(stream, "response", None), "close", None)
+            if not callable(close):
+                close = getattr(getattr(stream, "completion_stream", None), "close", None)
             if callable(close):
                 close()
         except Exception:
-            logger.debug("Responses stream cleanup failed", exc_info=True)
+            logger.debug("Synchronous stream cleanup failed", exc_info=True)
 
     @staticmethod
     async def _aclose_responses_stream(stream) -> None:
@@ -8744,7 +8753,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
-            response_stream = request.stream(submit, self._close_responses_stream) if request is not None else submit(**params)
+            response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
             for event in response_stream:
                 # Access event type — handle both object and dict
                 if isinstance(event, dict):
@@ -8864,7 +8873,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return text, calls, resp
         finally:
             if response_stream is not None:
-                self._close_responses_stream(response_stream)
+                self._close_sync_stream(response_stream)
 
         # ── Build tool_calls list in output_index order ─────────────
         tool_calls: List[Dict[str, Any]] = []
