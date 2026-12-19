@@ -114,7 +114,9 @@ def _run_succeeded(result: Any) -> bool:
     if result is None:
         return False
     if isinstance(result, str):
-        return bool(result.strip())
+        # YAML failures carry a nonempty diagnostic. A successful agent
+        # may produce exactly the same text, so use the workflow status.
+        return getattr(result, "workflow_status", None) != "failed" and bool(result.strip())
     return True
 
 
