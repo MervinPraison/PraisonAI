@@ -183,12 +183,13 @@ class GoalState:
     Attributes:
         goal: The goal text (free text, or paired with ``criteria``).
         criteria: Optional structured acceptance criteria.
-        status: ``active`` | ``paused`` | ``done``.
+        status: ``active`` | ``paused`` | ``done`` | ``expired``.
         turns_used: Judged iterations consumed so far.
         max_turns: Budget of judged iterations before a recoverable pause.
         last_verdict: Most recent judge verdict (``done`` | ``continue``).
         last_reason: Most recent judge reason.
         consecutive_parse_failures: Consecutive unparseable judge responses.
+        deadline_utc: Explicit ISO 8601 UTC deadline (``...Z``) retained on resume.
     """
 
     goal: str
@@ -199,9 +200,10 @@ class GoalState:
     last_verdict: str = ""
     last_reason: str = ""
     consecutive_parse_failures: int = 0
+    deadline_utc: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        state = {
             "goal": self.goal,
             "criteria": self.criteria.to_dict() if self.criteria else None,
             "status": self.status,
@@ -211,6 +213,9 @@ class GoalState:
             "last_reason": self.last_reason,
             "consecutive_parse_failures": self.consecutive_parse_failures,
         }
+        if self.deadline_utc is not None:
+            state["deadline_utc"] = self.deadline_utc
+        return state
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "GoalState":
@@ -228,6 +233,7 @@ class GoalState:
             consecutive_parse_failures=int(
                 data.get("consecutive_parse_failures", 0)
             ),
+            deadline_utc=data.get("deadline_utc"),
         )
 
 
