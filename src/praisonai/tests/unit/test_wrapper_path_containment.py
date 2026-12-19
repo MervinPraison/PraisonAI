@@ -124,6 +124,28 @@ def test_jobs_agent_file_uses_shared_resolve_inside(box, monkeypatch):
         path_validation.validate_agent_file_path(str(box["dirs"]["sibling"]) + "/x.yaml")
 
 
+@pytest.mark.parametrize("name", ["$PAI_AGENT_NAME.yaml", "${PAI_AGENT_NAME}.yaml"])
+def test_jobs_agent_file_checks_the_literal_path_not_env_expanded(box, monkeypatch, name):
+    """The runner opens "$VAR.yaml" literally, so that literal symlink is what is checked."""
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    monkeypatch.setenv("PAI_AGENT_NAME", "inside")
+    os.symlink(box["outside"] / f"{MARKER}.py", box["ws"] / name)
+    with pytest.raises(ValueError, match="PRAISONAI_JOBS_AGENT_ROOT"):
+        validate_agent_file_path(name)
+    with pytest.raises(ValueError, match="PRAISONAI_JOBS_AGENT_ROOT"):
+        validate_agent_file_path(str(box["ws"] / name))
+
+
+def test_jobs_agent_file_with_unset_variable_name_inside_root_is_allowed(box, monkeypatch):
+    """A file literally named like a variable stays usable when nothing would expand."""
+    from praisonai.jobs.path_validation import validate_agent_file_path
+
+    monkeypatch.delenv("PAI_AGENT_NAME", raising=False)
+    (box["ws"] / "$PAI_AGENT_NAME.yaml").write_text("x: 1\n")
+    assert validate_agent_file_path("$PAI_AGENT_NAME.yaml") == "$PAI_AGENT_NAME.yaml"
+
+
 def test_jobs_agent_file_relative_path_is_checked_against_cwd(box, monkeypatch):
     """A relative agent_file is opened from the cwd, so it is checked from there."""
     from praisonai.jobs.path_validation import validate_agent_file_path

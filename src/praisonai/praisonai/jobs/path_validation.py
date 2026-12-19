@@ -21,12 +21,19 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
     root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
     root_resolved = os.path.realpath(os.path.abspath(root))
 
-    # The job runner opens agent_file relative to the cwd, not to the root,
-    # so a relative path is made absolute against the cwd before the check.
+    error = ValueError(
+        f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
+    )
+    # The job runner opens agent_file as written: relative to the cwd (not to
+    # the root) and without expanding ~ or $VARS, both of which
+    # resolve_inside does. Resolve that literal path first, following the
+    # same symlinks the runner will, and refuse one that resolve_inside would
+    # still rewrite, so the check never looks at a different file.
+    literal = os.path.realpath(os.path.abspath(agent_file))
+    if os.path.expanduser(os.path.expandvars(literal)) != literal:
+        raise error
     try:
-        resolve_inside(root_resolved, os.path.abspath(agent_file))
+        resolve_inside(root_resolved, literal)
     except ValueError:
-        raise ValueError(
-            f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
-        ) from None
+        raise error from None
     return agent_file
