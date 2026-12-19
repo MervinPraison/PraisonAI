@@ -76,6 +76,17 @@ class TestMatchesFile:
         assert rule.matches_file("C:/repo/SRC/main.PY")
         assert not rule.matches_file("C:/repo/TESTS/main.PY")
 
+    def test_recursive_glob_with_windows_separators(self):
+        rule = Rule(name="src", content="x", activation="glob", globs=[r"src\**\*.py"])
+        assert rule.matches_file(r"src\pkg\mod.py")
+        assert rule.matches_file("src/pkg/mod.py")
+        assert not rule.matches_file(r"tests\mod.py")
+
+    def test_recursive_glob_classes_match_any_character_but_slash(self):
+        rule = Rule(name="any", content="x", activation="glob", globs=["src/**/[!z-a].py"])
+        assert rule.matches_file("src/pkg/\n.py")
+        assert not rule.matches_file("src/pkg//.py")
+
     def test_repeated_recursive_segments_collapse(self):
         from praisonaiagents.memory.rules_manager import _glob_to_regex
 
