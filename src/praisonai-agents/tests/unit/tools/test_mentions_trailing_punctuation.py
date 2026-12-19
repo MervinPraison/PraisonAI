@@ -80,3 +80,21 @@ def test_file_punctuation_survives_a_following_web_mention(tmp_path, monkeypatch
 
     _, cleaned = parser.process("Search @web:python @file:a.py.")
     assert cleaned == "Search ."
+
+
+def test_file_named_with_trailing_punctuation_is_still_read(tmp_path):
+    (tmp_path / "report)").write_text("exact\n", encoding="utf-8")
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+
+    context, cleaned = parser.process("Summarise @file:report)")
+    assert "exact" in context
+    assert cleaned == "Summarise"
+
+
+def test_file_mention_inside_a_url_mention_is_removed_with_it(tmp_path, monkeypatch):
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+    monkeypatch.setattr(parser, "_process_url_mention", lambda u: f"# URL: {u}")
+
+    _, cleaned = parser.process("Read @url:https://example.com/@file:a.py")
+    assert "@url:" not in cleaned and "@file:" not in cleaned
+    assert cleaned == "Read"

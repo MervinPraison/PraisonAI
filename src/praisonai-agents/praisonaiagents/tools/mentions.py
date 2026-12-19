@@ -139,35 +139,33 @@ class MentionsParser:
             Tuple of (context_string, cleaned_prompt)
         """
         context_parts = []
-        cleaned_prompt = prompt
+        # Spans of the original prompt to remove. They are collected from the
+        # original text and removed together, so one removal cannot change
+        # what another pattern matches (``@web:`` spans following words, and
+        # a ``@file:`` can sit inside a ``@url:``).
+        spans = []
         
         # Process each mention type
         for mention_type, pattern in self.PATTERNS.items():
-            matches = pattern.findall(prompt)
-            for match in matches:
+            for found in pattern.finditer(prompt):
+                value = found.group(1)
                 if mention_type in self._NAME_MENTIONS:
                     # ``@file:app.py,`` names ``app.py``: trailing sentence
                     # punctuation is not part of the name (same as bare @path)
                     # and stays in the prompt.
-                    name = match.rstrip(self._TRAILING_PUNCT)
+                    name = self._mention_name(mention_type, value)
                     # ``@file:.`` names nothing; do not resolve it as the
                     # workspace itself.
                     context = (
                         self._process_mention(mention_type, name) if name else None
                     )
-                    cleaned_prompt = pattern.sub(
-                        lambda m: m.group(1)[len(name):], cleaned_prompt, count=1
-                    )
+                    spans.append((found.start(), found.start(1) + len(name)))
                 else:
-                    context = self._process_mention(mention_type, match)
-                    # Remove exactly this mention. Re-matching the pattern on
-                    # the edited prompt could swallow text left behind by an
-                    # earlier removal (``@web:`` spans following words).
-                    cleaned_prompt = cleaned_prompt.replace(
-                        f"@{mention_type}:{match}", "", 1
-                    )
+                    context = self._process_mention(mention_type, value)
+                    spans.append(found.span())
                 if context:
                     context_parts.append(context)
+        cleaned_prompt = self._remove_spans(prompt, spans)
         
         # Bare ``@path`` form, applied after the prefixed patterns so their
         # already-consumed tokens are gone. Only tokens that resolve to a real
@@ -198,6 +196,34 @@ class MentionsParser:
         
         return context_string, cleaned_prompt
     
+    def _mention_name(self, mention_type: str, value: str) -> str:
+        """The name a ``@file:``/``@doc:``/``@rule:`` mention refers to.
+
+        Trailing sentence punctuation is dropped, except when a workspace file
+        is named exactly as written (``@file:report)`` for a file ``report)``).
+        """
+        trimmed = value.rstrip(self._TRAILING_PUNCT)
+        if (
+            trimmed != value
+            and mention_type == "file"
+            and self._is_workspace_file(value)
+        ):
+            return value
+        return trimmed
+
+    @staticmethod
+    def _remove_spans(text: str, spans: List[Tuple[int, int]]) -> str:
+        """Remove the given ``(start, end)`` spans; overlapping spans merge."""
+        pieces = []
+        position = 0
+        for start, end in sorted(spans):
+            if end <= position:
+                continue
+            pieces.append(text[position:max(start, position)])
+            position = max(position, end)
+        pieces.append(text[position:])
+        return "".join(pieces)
+
     def _tidy_whitespace(self, text: str) -> str:
         """Collapse whitespace left behind by removed mentions while keeping the
         prompt's line structure intact.
