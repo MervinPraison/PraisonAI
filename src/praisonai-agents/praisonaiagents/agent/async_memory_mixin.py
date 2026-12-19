@@ -92,7 +92,9 @@ class AsyncMemoryMixin:
         # as harmless protocol kwargs.
         scoped_kwargs = dict(kwargs)
         config = getattr(self, "_memory_config", None)
-        user_id = getattr(config, "user_id", None)
+        from ..memory.scope import get_memory_user_id
+
+        user_id = get_memory_user_id(config)
         session_id = getattr(config, "session_id", None)
         if user_id:
             scoped_kwargs["user_id"] = user_id
