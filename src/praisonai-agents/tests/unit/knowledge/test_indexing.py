@@ -159,7 +159,104 @@ class TestIgnoreMatcher:
         
         assert matcher.should_ignore("debug.log") is True
         assert matcher.should_ignore("important.log") is False
-    
+
+    def test_double_star_patterns(self):
+        """** matches zero or more directories, anchored to the whole path."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        logs = IgnoreMatcher(patterns=["**/*.log"])
+        assert logs.should_ignore("a.log") is True
+        assert logs.should_ignore("x/a.log") is True
+        assert logs.should_ignore("x/a.log.bak") is False
+
+        docs = IgnoreMatcher(patterns=["docs/**"])
+        assert docs.should_ignore("docs/a.txt") is True
+        assert docs.should_ignore("mydocs/a.txt") is False
+
+        src = IgnoreMatcher(patterns=["src/**/*.py"])
+        assert src.should_ignore("src/a.py") is True
+        assert src.should_ignore("src/x/a.py") is True
+        assert src.should_ignore("xsrc/x/a.py") is False
+        assert src.should_ignore("src/a.py.bak") is False
+
+        modules = IgnoreMatcher(patterns=["**/node_modules/**"])
+        assert modules.should_ignore("node_modules/pkg/index.js") is True
+        assert modules.should_ignore("a/node_modules/pkg/index.js") is True
+        assert modules.should_ignore("a/node_modules2/pkg/index.js") is False
+
+        # Trailing slash = directory: everything under it is ignored.
+        cache = IgnoreMatcher(patterns=["**/cache/"])
+        assert cache.should_ignore("cache/data.json") is True
+        assert cache.should_ignore("a/cache/data.json") is True
+        assert cache.should_ignore("a/cache2/data.json") is False
+
+        # In a glob class ^ is literal and only ! negates; a ] right
+        # after [ or [! is a literal member, not the closing bracket.
+        caret = IgnoreMatcher(patterns=["**/[^a].txt"])
+        assert caret.should_ignore("a.txt") is True
+        assert caret.should_ignore("^.txt") is True
+        assert caret.should_ignore("b.txt") is False
+
+        bracket = IgnoreMatcher(patterns=["**/[!]].txt"])
+        assert bracket.should_ignore("a.txt") is True
+        assert bracket.should_ignore("].txt") is False
+
+        # Adjacent **/ components collapse instead of backtracking.
+        import time
+        start = time.monotonic()
+        deep = IgnoreMatcher(patterns=["**/" * 24 + "never"])
+        assert deep.should_ignore("a/" * 10 + "x") is False
+        assert time.monotonic() - start < 2
+
+        # A negated class never matches the path separator.
+        cls = IgnoreMatcher(patterns=["**/a[!x]b.txt"])
+        assert cls.should_ignore("a/b.txt") is False
+        assert cls.should_ignore("aab.txt") is True
+
+        # Neither does a positive class, even via a range over /.
+        rng = IgnoreMatcher(patterns=["**/a[.-0]b.txt"])
+        assert rng.should_ignore("a/b.txt") is False
+        assert rng.should_ignore("a.b.txt") is True
+        assert rng.should_ignore("a0b.txt") is True
+
+        # A leading - in a negated class is literal, not a range
+        # from the injected separator.
+        dash = IgnoreMatcher(patterns=["**/[!-a].txt"])
+        assert dash.should_ignore("Z.txt") is True
+        assert dash.should_ignore("7.txt") is True
+        assert dash.should_ignore("-.txt") is False
+        assert dash.should_ignore("a.txt") is False
+
+        # Directory-only patterns need a descendant: a regular file
+        # named cache is not skipped.
+        assert cache.should_ignore("cache") is False
+        assert cache.should_ignore("a/cache") is False
+
+        # A matched directory excludes everything under it, even
+        # without a trailing /**, at component boundaries only.
+        nm = IgnoreMatcher(patterns=["**/node_modules"])
+        assert nm.should_ignore("a/node_modules/pkg/index.js") is True
+        assert nm.should_ignore("node_modules/pkg/index.js") is True
+        assert nm.should_ignore("a/node_modules2/pkg/index.js") is False
+
+        # ** spans newlines in filenames; leading ./ is normalized.
+        assert docs.should_ignore("docs/a\nb.txt") is True
+        assert docs.should_ignore("./docs/a.txt") is True
+
+        # **/ is zero-directory only as a standalone component; after
+        # literal text the separator is required, so an exception
+        # cannot waive a root-level file outside its path.
+        exc = IgnoreMatcher(patterns=["*.txt", "!public**/report.txt"])
+        assert exc.should_ignore("publicreport.txt") is True
+        assert exc.should_ignore("public/report.txt") is False
+        assert exc.should_ignore("public/x/report.txt") is False
+
+        # Documented absolute paths: anchored rules match at a
+        # component boundary inside the absolute path.
+        priv = IgnoreMatcher(patterns=["private/**"])
+        assert priv.should_ignore("/workspace/private/report.txt") is True
+        assert priv.should_ignore("/workspace/privatex/report.txt") is False
+
     def test_from_file(self):
         """IgnoreMatcher should load patterns from .praisonignore file."""
         from praisonaiagents.knowledge.indexing import IgnoreMatcher
