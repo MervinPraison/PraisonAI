@@ -52,13 +52,20 @@ logger = get_logger(__name__)
 
 
 def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
-    """Translate a rule glob where ``**`` spans directories and ``*`` does not."""
+    """Translate a rule glob where ``**`` spans directories and ``*`` does not.
+
+    ``[...]`` classes follow ``fnmatch`` and never match ``/``. Matching is
+    case-insensitive where ``fnmatch`` is (``os.path.normcase`` folds case).
+    """
     out = []
-    i = 0
-    while i < len(pattern):
+    i, n = 0, len(pattern)
+    while i < n:
         if pattern.startswith("**/", i):
             out.append("(?:[^/]*/)*")
             i += 3
+            # "**/**/" spans the same directories as "**/".
+            while pattern.startswith("**/", i):
+                i += 3
         elif pattern.startswith("**", i):
             out.append(".*")
             i += 2
@@ -68,10 +75,29 @@ def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
         elif pattern[i] == "?":
             out.append("[^/]")
             i += 1
+        elif pattern[i] == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            j = pattern.find("]", j)
+            if j == -1:
+                out.append(re.escape("["))
+                i += 1
+                continue
+            body = pattern[i + 1 : j].replace("\\", "\\\\")
+            if body.startswith("!"):
+                body = "^" + body[1:]
+            elif body.startswith(("^", "[")):
+                body = "\\" + body
+            out.append("(?!/)[" + body + "]")
+            i = j + 1
         else:
             out.append(re.escape(pattern[i]))
             i += 1
-    return re.compile("".join(out))
+    flags = re.IGNORECASE if os.path.normcase("A") == "a" else 0
+    return re.compile("".join(out), flags)
 
 @dataclass
 class Rule:

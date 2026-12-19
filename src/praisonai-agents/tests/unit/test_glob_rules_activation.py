@@ -44,6 +44,38 @@ class TestMatchesFile:
         # Path-less references keep activating recursive globs.
         assert rule.matches_file("main.py")
 
+    def test_recursive_glob_keeps_character_classes(self):
+        rule = Rule(name="ab", content="x", activation="glob", globs=["src/**/[ab].py"])
+        assert rule.matches_file("src/a.py")
+        assert rule.matches_file("src/x/b.py")
+        assert not rule.matches_file("src/c.py")
+        assert not rule.matches_file("tests/a.py")
+        neg = Rule(name="not-ab", content="x", activation="glob", globs=["src/**/[!ab].py"])
+        assert neg.matches_file("src/c.py")
+        assert not neg.matches_file("src/a.py")
+
+    def test_recursive_glob_folds_case_where_fnmatch_does(self, monkeypatch):
+        import praisonaiagents.memory.rules_manager as rules_manager
+
+        # Windows' normcase folds case, so fnmatch matches case-insensitively.
+        monkeypatch.setattr(rules_manager.os.path, "normcase", lambda p: p.lower())
+        rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
+        assert rule.matches_file("C:/repo/SRC/main.PY")
+        assert not rule.matches_file("C:/repo/TESTS/main.PY")
+
+    def test_repeated_recursive_segments_collapse(self):
+        from praisonaiagents.memory.rules_manager import _glob_to_regex
+
+        assert (
+            _glob_to_regex("**/**/**/missing.py").pattern
+            == _glob_to_regex("**/missing.py").pattern
+        )
+        rule = Rule(
+            name="deep", content="x", activation="glob", globs=["**/" * 8 + "missing.py"]
+        )
+        assert not rule.matches_file("/".join(["d"] * 40) + "/other.py")
+        assert rule.matches_file("a/b/missing.py")
+
     def test_non_matching_extension(self):
         rule = Rule(name="python", content="x", activation="glob", globs=["**/*.py"])
         assert not rule.matches_file("foo.js")
