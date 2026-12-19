@@ -136,9 +136,19 @@ def _sanitise_arguments(arguments: dict) -> dict:
 # my answer") all reduce to the same component list, with no join step that
 # could fuse a verdict into the next word and hide a negation.
 _COMPONENT_RE = re.compile(r"[A-Z]+")
-# Zero-width / format characters carry no meaning but can split a refusal
-# ("D\u200bENY") into components that no longer match; drop them first.
-_FORMAT_CHARS_RE = re.compile(r"[\u00ad\u200b-\u200f\u2060\ufeff]")
+# Zero-width / format characters (Unicode category Cf: U+200B-200F,
+# U+202A-202E, U+2060-2064, U+2066-206F, U+FEFF, U+00AD, U+061C, tags, …)
+# plus variation selectors and U+180E. They are treated as word separators,
+# never deleted: deleting would fuse "DO\u200bNOT" into "DONOT" and hide the
+# negation, while separating keeps both words visible. A refusal split by
+# one ("D\u200bENY") is still caught by the joined-components check below.
+def _is_invisible(ch: str) -> bool:
+    return (
+        unicodedata.category(ch) == "Cf"
+        or ch == "\u180e"
+        or "\ufe00" <= ch <= "\ufe0f"
+        or "\U000e0100" <= ch <= "\U000e01ef"
+    )
 # Apostrophe variants an LLM may emit (left/right single quote, modifier
 # letter apostrophe, backtick, acute accent, prime) normalised to ASCII so
 # contractions such as "won\u2018t" split as WON + T like "won't" does.
@@ -172,6 +182,7 @@ _NEGATIONS = frozenset(
         "NEITHER",
         "NOR",
         "CANNOT",
+        "DONOT",
         # Apostrophe-free contractions ("wont", "havent", \u2026). WANT is
         # deliberately absent: "I want to approve" is not a negation.
         "DONT",
@@ -253,13 +264,27 @@ def _parse_verdict(response_text: str) -> str:
     empty, ambiguous, mixed, or negated \u2014 denies.
     """
     # NFKD + dropping combining marks folds accented letters ("d\u00e9ny")
-    # back to ASCII; format characters are removed so they cannot split a
-    # refusal into unmatched fragments.
+    # back to ASCII; invisible/format characters become separators so they
+    # can neither fuse words ("DO\u200bNOT") nor hide a negation.
     text = unicodedata.normalize("NFKD", response_text or "")
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = _FORMAT_CHARS_RE.sub("", text.translate(_APOSTROPHE_TRANSLATION)).upper()
+    text = "".join(
+        " " if _is_invisible(ch) else ch
+        for ch in text
+        if not unicodedata.combining(ch) or _is_invisible(ch)
+    )
+    text = text.translate(_APOSTROPHE_TRANSLATION).upper()
     components = _COMPONENT_RE.findall(text)
     component_set = set(components)
+    # A verdict/negation split into fragments by invisible characters or
+    # punctuation ("D\u200bENY", "DE NY", "N\u200bOT") still counts: check
+    # concatenations of adjacent components against the fail-closed
+    # vocabulary (never APPROVE, so fragments cannot manufacture approval).
+    fail_closed = _REFUSALS | _NEGATIONS | {"ESCALATE"}
+    for width in (2, 3, 4):
+        for i in range(len(components) - width + 1):
+            joined = "".join(components[i : i + width])
+            if joined in fail_closed:
+                component_set.add(joined)
     # Spaced-out letters ("D E N Y", "D.E.N.Y.") still spell a verdict or
     # negation; join each run of single-letter components and check it too.
     run = ""

@@ -323,6 +323,14 @@ class TestVerdictParser:
         assert _parse_verdict("approve n o") == "DENY"
         assert _parse_verdict("APPROVE D\u200bENY") == "DENY"
         assert _parse_verdict("approve d\u00e9ny") == "DENY"
+        # Invisible/format chars are separators, never deleted: deleting
+        # would fuse "DO\u200bNOT" into "DONOT" and hide the negation.
+        for invisible in ("\u200b", "\u200f", "\u202e", "\u2060", "\u2064",
+                          "\ufeff", "\u00ad", "\u180e", "\u061c", "\ufe0f"):
+            assert _parse_verdict(f"DO{invisible}NOT APPROVE") == "DENY"
+            assert _parse_verdict(f"D{invisible}ENY approve") == "DENY"
+            assert _parse_verdict(f"approve N{invisible}OT") == "DENY"
+        assert _parse_verdict("DONOT APPROVE") == "DENY"
 
     def test_approve_with_trailing_prose(self):
         """A clear APPROVE with explanation still approves (no negation)."""
