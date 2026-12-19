@@ -6,6 +6,8 @@ fix only the sync path emitted TOOL_CALL_START/RESULT/END, so AG-UI and other
 """
 import asyncio
 
+import pytest
+
 from praisonaiagents import Agent
 from praisonaiagents.streaming.events import StreamEventType
 
@@ -51,3 +53,38 @@ def test_async_tool_execution_emits_same_stream_events_as_sync():
     assert "sunny in Paris" in result.tool_call["result"]
     assert result.agent_id == "a"
     assert "duration_ms" in end.metadata
+
+
+def test_async_tool_stream_events_reach_async_subscribers():
+    agent, sync_events = _agent_and_events()
+    async_events = []
+
+    async def on_stream(event):
+        if event.type in _TOOL_EVENTS:
+            async_events.append(event)
+
+    agent.stream_emitter.add_async_callback(on_stream)
+    asyncio.run(agent.execute_tool_async(
+        "get_weather", {"city": "Paris"}, tool_call_id="call_1"
+    ))
+
+    assert [e.type for e in async_events] == list(_TOOL_EVENTS)
+    assert _summary(async_events) == _summary(sync_events)
+
+
+def test_cancelled_async_tool_closes_stream_event(monkeypatch):
+    agent, events = _agent_and_events()
+
+    async def cancel(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(agent, "_execute_tool_async_retry_loop", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(agent.execute_tool_async(
+            "get_weather", {"city": "Paris"}, tool_call_id="call_1"
+        ))
+
+    assert [e.type for e in events] == [
+        StreamEventType.TOOL_CALL_START, StreamEventType.TOOL_CALL_END,
+    ]
+    assert events[-1].tool_call["id"] == "call_1"

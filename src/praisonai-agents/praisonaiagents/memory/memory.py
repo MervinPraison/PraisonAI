@@ -1360,6 +1360,11 @@ class Memory(MemoryCoreMixin):
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
                 adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
+                if user_id is not None:
+                    # Native adapters can scope before ranking and limiting.
+                    # Keep the metadata check for adapters that ignore the hint.
+                    kwargs["user_id"] = user_id
+                    adapter_limit = max(20, adapter_limit)
                 adapter_results = self.memory_adapter.search_long_term(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
@@ -1754,7 +1759,8 @@ class Memory(MemoryCoreMixin):
 
         Convenience wrapper over :meth:`delete_memory` /
         :meth:`delete_memories_matching`. Provide exactly one of
-        ``memory_id`` or ``query``.
+        ``memory_id`` or ``query``. Defaults to long-term memory, like
+        ``remember()`` and ``recall()``. Use ``memory_type`` to select another tier.
         """
         if (memory_id is None) == (query is None):
             raise ValueError("forget() requires exactly one of 'memory_id' or 'query'")

@@ -20,10 +20,10 @@ def store(tmp_path, monkeypatch):
 def test_user_fact_found_despite_many_higher_ranked_other_users(store):
     # The other users' rows contain the exact phrase, so they rank above alice.
     store.store_user_memory("alice", "alice favourite green colour")
-    for i in range(25):
+    for i in range(60):
         store.store_user_memory(f"user{i}", f"user{i} favourite colour is blue")
 
-    hits = store.search_user_memory("alice", "favourite colour")
+    hits = store.search_user_memory("alice", "favourite colour", limit=1)
     assert [h["metadata"]["user_id"] for h in hits] == ["alice"]
     assert "green" in hits[0]["text"]
 

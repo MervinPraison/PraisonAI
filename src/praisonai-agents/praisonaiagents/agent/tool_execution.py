@@ -686,26 +686,20 @@ class ToolExecutionMixin:
                     return emitter
         return None
 
-    def _emit_tool_stream(self, emitter, event_type, function_name, arguments,
-                          tool_call_id, result=None, duration_ms=None):
-        """Emit one ``TOOL_CALL_*`` stream event (AIUI/AG-UI consumers).
-
-        Shared by the sync and async tool paths so both emit the same
-        lifecycle. Zero overhead when no callbacks are registered.
-        """
-        if emitter is None or not emitter.has_callbacks:
-            return
+    def _tool_stream_event(self, event_type, function_name, arguments,
+                           tool_call_id, result=None, duration_ms=None):
+        """Build the same tool lifecycle event for sync and async consumers."""
         from ..streaming.events import StreamEvent, StreamEventType
         tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
         if event_type is not StreamEventType.TOOL_CALL_START:
             # Truncate result for stream event (keep it reasonable for UI display)
             tool_call["result"] = str(result)[:500] if result else None
-        emitter.emit(StreamEvent(
+        return StreamEvent(
             type=event_type,
             tool_call=tool_call,
             agent_id=self.name,
             metadata={"duration_ms": duration_ms} if duration_ms is not None else None,
-        ))
+        )
 
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
@@ -1647,8 +1641,10 @@ class ToolExecutionMixin:
         # Emit TOOL_CALL_START to stream_emitter (for AIUI/AG-UI consumers)
         # Zero overhead when no callbacks registered
         _stream_emitter = self._get_existing_stream_emitter()
-        self._emit_tool_stream(_stream_emitter, StreamEventType.TOOL_CALL_START,
-                               function_name, arguments, tool_call_id)
+        if _stream_emitter is not None and _stream_emitter.has_callbacks:
+            _stream_emitter.emit(self._tool_stream_event(
+                StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
+            ))
 
         # Build a progress sink so tools can stream incremental output while they
         # run (e.g. line-buffered stdout from a long shell command). The sink
@@ -2125,9 +2121,11 @@ class ToolExecutionMixin:
             
             # Emit TOOL_CALL_RESULT to stream_emitter (for AIUI/AG-UI consumers)
             # Zero overhead when no callbacks registered
-            for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
-                self._emit_tool_stream(_stream_emitter, _event_type, function_name,
-                                       arguments, tool_call_id, result, _duration_ms)
+            if _stream_emitter is not None and _stream_emitter.has_callbacks:
+                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                    _stream_emitter.emit(self._tool_stream_event(
+                        _event_type, function_name, arguments, tool_call_id, result, _duration_ms,
+                    ))
             
             # Trigger AFTER_TOOL hook
             from ..hooks import HookEvent, AfterToolInput
