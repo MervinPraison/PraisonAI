@@ -14,6 +14,7 @@ per-process bearer token, and auto-shuts down after an idle timeout.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
@@ -25,6 +26,9 @@ from urllib.parse import unquote, urlsplit
 
 from .client import RuntimeResult
 from .descriptor import RuntimeDescriptor, get_runtime_version
+
+
+logger = logging.getLogger(__name__)
 
 
 class SessionEventHub:
@@ -461,6 +465,7 @@ def _stop_reason(agent: Any) -> Optional[str]:
     try:
         reason = getattr(agent, "last_stop_reason", None)
     except Exception:  # noqa: BLE001 - a raising accessor means "not reported"
+        logger.debug("Could not read the warm agent's stop reason", exc_info=True)
         return None
     return reason if isinstance(reason, str) else None
 

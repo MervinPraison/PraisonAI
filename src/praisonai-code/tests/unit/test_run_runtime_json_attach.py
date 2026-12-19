@@ -168,8 +168,15 @@ def test_old_runtime_falls_back_before_running(fake_runtime, capsys):
     assert capsys.readouterr().out == ""
 
 
+@pytest.fixture
+def isolated_project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PRAISON_NO_RULES", raising=False)
+
+
 @pytest.mark.parametrize("flag,env", [(True, ""), (False, "yes")])
-def test_no_rules_keeps_json_run_in_process(fake_runtime, monkeypatch, capsys, flag, env):
+def test_no_rules_keeps_json_run_in_process(isolated_project, fake_runtime, monkeypatch, capsys, flag, env):
     import praisonaiagents
 
     class ColdAgent:
@@ -191,18 +198,26 @@ def test_no_rules_keeps_json_run_in_process(fake_runtime, monkeypatch, capsys, f
 
 
 @pytest.mark.parametrize("session_id", [None, "s1"])
-def test_stop_reason_crosses_runtime_http_boundary(monkeypatch, session_id, capsys):
+def test_stop_reason_crosses_runtime_http_boundary(isolated_project, monkeypatch, session_id, capsys):
     import praisonai_code.runtime as runtime_mod
     from praisonai_code.cli.state import project_sessions
 
     monkeypatch.setattr(project_sessions, "session_exists_anywhere", lambda value: value == session_id)
 
-    class FakeRuntime:
-        def run(self, prompt, **kwargs):
-            assert kwargs["session_id"] == session_id
-            return RuntimeResult("partial", "max_steps")
+    class ReusedAgent:
+        def start(self, prompt):
+            self.last_stop_reason = "max_steps" if prompt == "truncated" else "completed"
+            return prompt
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), server_mod._make_handler("test", FakeRuntime())) as server:
+        def _replace_chat_history(self, history):
+            self.last_stop_reason = None
+
+    agent = ReusedAgent()
+    runtime = server_mod.WarmRuntime()
+    monkeypatch.setattr(runtime, "_get_agent", lambda key: agent)
+    monkeypatch.setattr(runtime, "_get_session_agent", lambda sid, model: agent)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), server_mod._make_handler("test", runtime)) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
@@ -210,9 +225,12 @@ def test_stop_reason_crosses_runtime_http_boundary(monkeypatch, session_id, caps
             monkeypatch.setattr(runtime_mod, "get_runtime_descriptor", lambda **kwargs: descriptor)
             monkeypatch.setattr(run_cmd, "get_output_controller", OutputController)
             with pytest.raises(typer.Exit) as exc:
-                run_cmd._run_prompt("hi", output_mode="json", no_save=True, session=session_id)
+                run_cmd._run_prompt("truncated", output_mode="json", no_save=True, session=session_id)
             assert exc.value.exit_code == 2
-            assert json.loads(capsys.readouterr().out) == {"result": "partial", "status": "truncated"}
+            assert json.loads(capsys.readouterr().out) == {"result": "truncated", "status": "truncated"}
+
+            run_cmd._run_prompt("answer", output_mode="json", no_save=True, session=session_id)
+            assert json.loads(capsys.readouterr().out) == {"result": "answer", "status": "ok"}
         finally:
             server.shutdown()
             thread.join()
