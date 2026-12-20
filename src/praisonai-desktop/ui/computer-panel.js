@@ -3493,7 +3493,9 @@
       storageFeedback.textContent = 'Exporting diagnostic bundle…';
       try {
         const host = getHost();
+        let tauriExportAttempted = false;
         if (typeof host.invokeTauri === 'function') {
+          tauriExportAttempted = true;
           try {
             const bundle = await host.invokeTauri('export_diagnostic_bundle');
             if (bundle) {
@@ -3512,25 +3514,49 @@
           storageFeedback.classList.add('is-error');
           return;
         }
-        const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = el('a', {
-          href: url,
-          download: 'praisonai-computer-diagnostics.json',
-          className: 'is-hidden',
-        });
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => {
-          try {
-            if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-              URL.revokeObjectURL(url);
+        const jsonText = JSON.stringify(res.data, null, 2);
+        const isTauriWebview = typeof window !== 'undefined' && Boolean(window.__TAURI__);
+        let downloadTriggered = false;
+        try {
+          if (typeof Blob !== 'undefined'
+              && typeof URL !== 'undefined'
+              && typeof URL.createObjectURL === 'function') {
+            const a = el('a', {
+              download: 'praisonai-computer-diagnostics.json',
+              className: 'is-hidden',
+            });
+            if ('download' in a) {
+              const blob = new Blob([jsonText], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              a.setAttribute('href', url);
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              downloadTriggered = true;
+              setTimeout(() => {
+                try {
+                  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+                    URL.revokeObjectURL(url);
+                  }
+                } catch {}
+              }, 1000);
             }
-          } catch {}
-        }, 1000);
-        storageFeedback.textContent = 'Diagnostic bundle downloaded (praisonai-computer-diagnostics.json).';
-        storageFeedback.classList.add('is-ok');
+          }
+        } catch {}
+
+        // Never silently write diagnostic JSON to the system clipboard (other apps
+        // can read clipboard contents). Report accurately whether a browser download
+        // succeeded or native export fell back to a best-effort webview download.
+        if (downloadTriggered && !isTauriWebview && !tauriExportAttempted) {
+          storageFeedback.textContent = 'Diagnostic bundle downloaded (praisonai-computer-diagnostics.json).';
+          storageFeedback.classList.add('is-ok');
+        } else if (downloadTriggered) {
+          storageFeedback.textContent = 'Native export unavailable; attempted browser download (praisonai-computer-diagnostics.json).';
+          storageFeedback.classList.add('is-ok');
+        } else {
+          storageFeedback.textContent = 'Could not save diagnostic bundle in this window.';
+          storageFeedback.classList.add('is-error');
+        }
       } finally {
         exportDiagBtn.disabled = false;
       }
