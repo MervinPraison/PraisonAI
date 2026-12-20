@@ -3223,6 +3223,19 @@ class ChatMixin:
             "tool_runs": self._turn_tool_count(),
         }
 
+    def _remember_recovery_usage(self, state, result):
+        """Keep the provider's usage before middleware rewrites the response.
+
+        A rewritten response is returned as text, so the outer frame cannot
+        recover token/cost data from it.  Preserve the first non-zero reading;
+        string/fake results report zeros and must not overwrite real usage.
+        """
+        if state is None:
+            return
+        usage = self._extract_llm_usage(result)
+        if usage != (0, 0, 0.0) or "provider_usage" not in state:
+            state["provider_usage"] = usage
+
     def _track_recovery_stream(self, stream_callback, state):
         """Wrap ``stream_callback`` to remember whether answer text escaped.
 
@@ -3668,7 +3681,13 @@ class ChatMixin:
 
             # Emit LLM response trace event with token usage
             _duration_ms = (time.time() - start_time) * 1000
-            _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(final_response)
+            _provider_usage = None
+            if not _skip_accounting and _recovery_state is not None:
+                _provider_usage = _recovery_state.pop("provider_usage", None)
+            if _provider_usage is not None:
+                _prompt_tokens, _completion_tokens, _cost_usd = _provider_usage
+            else:
+                _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(final_response)
 
             _trace_emitter.llm_response(
                 self.name,
@@ -8480,15 +8499,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ),
             )
             response = manager.execute_model_call(request, _model_fn)
+            raw_response = (getattr(response, "extra", None) or {}).get("raw", response)
+            self._remember_recovery_usage(_recovery_state, raw_response)
             return self._unwrap_model_response(response)
 
-        return self._chat_completion_with_retry_core(
+        result = self._chat_completion_with_retry_core(
             messages, temperature, tools, stream, reasoning_steps,
             task_name, task_description, task_id, response_format,
             stream_callback=stream_callback, emit_events=emit_events,
             cancel_token=cancel_token, _fallback_index=_fallback_index,
             _recovery_state=_recovery_state,
         )
+        self._remember_recovery_usage(_recovery_state, result)
+        return result
 
     def _chat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None):
         """Retry/backoff core for chat completion (middleware-agnostic)."""
