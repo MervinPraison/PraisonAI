@@ -4916,8 +4916,13 @@ CONCISE SUMMARY:"""
                         if verbose:
                             print(f"✅ Repeat condition met at iteration {iteration + 1}")
                         break
-                except Exception as e:
-                    logger.error(f"Repeat until condition failed: {e}")
+                except Exception as exc:
+                    # Same rule as Discussion(until=): a broken stop condition
+                    # must not silently mean "run every iteration".
+                    raise ValueError(
+                        f"Repeat until() raised {type(exc).__name__}: {exc}. A failing "
+                        f"condition would silently run all {repeat_step.max_iterations} iterations."
+                    ) from exc
         
         all_variables["repeat_iterations"] = iteration + 1 if repeat_step.max_iterations > 0 else 0
         return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped, "failed": repeat_failed}
