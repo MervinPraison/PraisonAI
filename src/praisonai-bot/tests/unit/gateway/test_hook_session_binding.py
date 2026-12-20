@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from praisonaiagents import Agent
 from praisonaiagents.gateway.hooks import HookConfig
+from praisonaiagents.model_harness import ScriptedModel
 from praisonai_bot.gateway.server import WebSocketGateway
 
 
@@ -87,6 +89,43 @@ async def test_hook_binds_resolved_session_key_across_a_b_a_turns():
     assert "fact-A2" in agent.calls[2][0]
     assert len(agent.history["case:A"]) == 2
     assert len(agent.history["case:B"]) == 1
+    # Completed sessions must reclaim their lock entries.
+    assert gw._hook_session_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_hook_real_agent_isolates_sessions_without_mutating_shared_agent(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
+    monkeypatch.chdir(tmp_path)
+
+    model = ScriptedModel(["ack-A1", "ack-B1", "ack-A2"])
+    shared_agent = Agent(
+        name="sandbox",
+        instructions="Remember session facts.",
+        llm=model,
+        output="silent",
+    )
+    gw = _make_gateway("sandbox", shared_agent)
+    hook = _make_hook()
+
+    r1 = await gw._run_hook(hook, {"item": "A", "text": "secret-alpha"})
+    r2 = await gw._run_hook(hook, {"item": "B", "text": "secret-beta"})
+    r3 = await gw._run_hook(hook, {"item": "A", "text": "followup-alpha"})
+
+    assert r1["ok"] is True
+    assert r2["ok"] is True
+    assert r3["ok"] is True
+    # Shared agent remains untouched.
+    assert shared_agent.chat_history == []
+    # Session A's second turn sees A's prior turn, while B stays isolated.
+    req_a2_text = str(model.requests[2])
+    req_b1_text = str(model.requests[1])
+    assert "secret-alpha" in req_a2_text
+    assert "secret-beta" not in req_a2_text
+    assert "secret-alpha" not in req_b1_text
+    assert gw._hook_session_locks == {}
 
 
 @pytest.mark.asyncio
@@ -110,6 +149,45 @@ async def test_hook_binds_session_key_with_admission_gate_enabled():
     assert admitted == ["case:A"]
     assert [sid for _, sid in agent.calls] == ["case:A"]
     assert "gated" in agent.calls[0][0]
+    assert gw._hook_session_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_hook_same_session_waiter_hits_admission_rejection_before_lock():
+    """With max_concurrent_runs=1, queue_depth=0, overflow_policy='reject', a second
+    same-session hook must be rejected by the admission gate rather than queuing
+    outside admission control on the per-session lock."""
+    from praisonaiagents.gateway import ConcurrencyLimitPolicy
+    from praisonai_bot.bots._admission import AdmissionGate
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingAgent:
+        async def arun(self, message: str, *, session_id: str | None = None) -> str:
+            started.set()
+            await release.wait()
+            return "done"
+
+    gate = AdmissionGate(
+        ConcurrencyLimitPolicy(
+            max_concurrent_runs=1, queue_depth=0, overflow_policy="reject"
+        )
+    )
+    gw = _make_gateway("sandbox", _BlockingAgent(), gate=gate)
+    hook = _make_hook()
+
+    first = asyncio.create_task(gw._run_hook(hook, {"item": "A", "text": "1"}))
+    await started.wait()
+
+    second = await gw._run_hook(hook, {"item": "A", "text": "2"})
+    assert second["ok"] is False
+    assert second["rejected"] is True
+
+    release.set()
+    res1 = await first
+    assert res1["ok"] is True
+    assert gw._hook_session_locks == {}
 
 
 @pytest.mark.asyncio
@@ -132,17 +210,25 @@ async def test_hook_binds_session_key_for_sync_agent_and_skips_unsupported_kwarg
 
 
 @pytest.mark.asyncio
-async def test_hook_serializes_same_session_and_allows_parallel_distinct_sessions():
+async def test_hook_serializes_same_session_and_overlaps_distinct_sessions():
     events: list[str] = []
+    a1_started = asyncio.Event()
+    b1_started = asyncio.Event()
 
-    class _SlowAgent:
+    class _CoordinatedAgent:
         async def arun(self, message: str, *, session_id: str | None = None) -> str:
-            events.append(f"start:{session_id}:{message}")
-            await asyncio.sleep(0.05)
-            events.append(f"end:{session_id}:{message}")
+            events.append(f"start:{session_id}")
+            if session_id == "case:A" and not a1_started.is_set():
+                a1_started.set()
+                # Wait until B actually starts concurrently before A1 finishes.
+                await asyncio.wait_for(b1_started.wait(), timeout=2.0)
+            elif session_id == "case:B":
+                await asyncio.wait_for(a1_started.wait(), timeout=2.0)
+                b1_started.set()
+            events.append(f"end:{session_id}")
             return "ok"
 
-    gw = _make_gateway("sandbox", _SlowAgent())
+    gw = _make_gateway("sandbox", _CoordinatedAgent())
     hook = _make_hook()
 
     await asyncio.gather(
@@ -152,8 +238,8 @@ async def test_hook_serializes_same_session_and_allows_parallel_distinct_session
     )
 
     # Same-session A turns must not overlap: first A ends before second A starts.
-    a_events = [e for e in events if ":case:A:" in e]
-    assert a_events[0].startswith("start:case:A:")
-    assert a_events[1].startswith("end:case:A:")
-    assert a_events[2].startswith("start:case:A:")
-    assert a_events[3].startswith("end:case:A:")
+    a_events = [e for e in events if e.endswith(":case:A")]
+    assert a_events == ["start:case:A", "end:case:A", "start:case:A", "end:case:A"]
+    # Distinct session B overlapped A1 (started before A1 ended).
+    assert events.index("start:case:B") < events.index("end:case:A")
+    assert gw._hook_session_locks == {}

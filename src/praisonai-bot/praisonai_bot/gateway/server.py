@@ -5317,7 +5317,7 @@ class WebSocketGateway:
                     # attribute for this turn (best-effort, non-isolated).
                     agent.interrupt_controller = interrupt
 
-            if session_id is not None and ("session_id" in param_names or has_var_kw):
+            if session_id is not None and "session_id" in param_names:
                 kwargs["session_id"] = session_id
 
             return kwargs
@@ -7342,15 +7342,80 @@ class WebSocketGateway:
                 f"{message}"
             )
 
-        # Serialize hook turns targeting the same resolved session_key while allowing
-        # different sessions to run concurrently (#7692).
-        session_locks = getattr(self, "_hook_session_locks", None)
-        if session_locks is None:
-            session_locks = {}
-            self._hook_session_locks = session_locks
-        session_lock = session_locks.setdefault(session_key, asyncio.Lock())
+        # Helper: ref-counted per-session lock so completed sessions release their
+        # lock entry instead of growing memory unboundedly over gateway lifetime.
+        from collections import OrderedDict
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _acquire_session_lock(key: str):
+            locks = getattr(self, "_hook_session_locks", None)
+            if locks is None:
+                locks = {}
+                self._hook_session_locks = locks
+            lock, refcount = locks.get(key, (None, 0))
+            if lock is None:
+                lock = asyncio.Lock()
+            locks[key] = (lock, refcount + 1)
+            try:
+                async with lock:
+                    yield
+            finally:
+                cur_lock, cur_ref = locks.get(key, (None, 0))
+                if cur_lock is lock:
+                    if cur_ref <= 1:
+                        locks.pop(key, None)
+                    else:
+                        locks[key] = (cur_lock, cur_ref - 1)
+
+        def _entry_accepts_session_id(target_agent: Any) -> bool:
+            for _name in ("arun", "achat", "chat"):
+                _fn = getattr(target_agent, _name, None)
+                if _fn is None:
+                    continue
+                if _name in ("arun", "achat") and not asyncio.iscoroutinefunction(_fn):
+                    continue
+                try:
+                    return "session_id" in inspect.signature(_fn).parameters
+                except (TypeError, ValueError):
+                    return False
+            return False
+
+        def _resolve_hook_agent(base_agent: Any) -> Any:
+            """Bind a real Agent (e.g. praisonaiagents.Agent) to session_key via a
+            bounded per-(agent_id, session_key) clone without mutating the shared agent."""
+            if _entry_accepts_session_id(base_agent):
+                return base_agent
+            clone_fn = getattr(base_agent, "clone_for_channel", None)
+            if not callable(clone_fn):
+                return base_agent
+            cache = getattr(self, "_hook_session_agents", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._hook_session_agents = cache
+            cache_key = (agent_id or "", session_key)
+            cloned = cache.get(cache_key)
+            if cloned is not None:
+                cache.move_to_end(cache_key)
+                return cloned
+            cloned = clone_fn()
+            # Preserve custom LLM subclasses (e.g. ScriptedModel / custom LLM wrappers)
+            # when clone_for_channel copies only the string model name.
+            base_llm = getattr(base_agent, "llm_instance", None)
+            if base_llm is not None and not isinstance(
+                getattr(cloned, "llm_instance", None), type(base_llm)
+            ):
+                cloned.llm_instance = base_llm
+            if hasattr(cloned, "_session_id"):
+                cloned._session_id = session_key
+            cache[cache_key] = cloned
+            max_cached = getattr(self, "_hook_session_agents_max", 256)
+            while len(cache) > max_cached:
+                cache.popitem(last=False)
+            return cloned
 
         async def _invoke_hook_turn() -> Any:
+            target_agent = _resolve_hook_agent(agent)
             dispatch = self._dispatch_agent_turn
             try:
                 d_params = inspect.signature(dispatch).parameters.values()
@@ -7361,31 +7426,32 @@ class WebSocketGateway:
             except (TypeError, ValueError):
                 accepts_sid = False
             if accepts_sid:
-                return await dispatch(agent, message, session_id=session_key)
-            return await dispatch(agent, message)
+                return await dispatch(target_agent, message, session_id=session_key)
+            return await dispatch(target_agent, message)
 
         try:
-            async with session_lock:
-                gate = getattr(self, "_admission_gate", None)
-                if gate is not None and getattr(gate, "enabled", False):
-                    # Gateway-wide inbound admission ceiling (#2454). Hook-triggered
-                    # runs are a distinct inbound surface; route them through the
-                    # shared gate so a burst of POST /hooks/<path> requests cannot
-                    # exceed max_concurrent_runs and recreate the overload it guards.
-                    from ..bots._admission import AdmissionRejected
-                    try:
-                        async with gate.admit(session_id=session_key):
+            gate = getattr(self, "_admission_gate", None)
+            if gate is not None and getattr(gate, "enabled", False):
+                # Gateway-wide inbound admission ceiling (#2454). Acquire admission
+                # BEFORE the per-session lock so excess same-session waiters are
+                # bounded by queue_depth / overflow_policy instead of queuing outside
+                # admission control (#7692).
+                from ..bots._admission import AdmissionRejected
+                try:
+                    async with gate.admit(session_id=session_key):
+                        async with _acquire_session_lock(session_key):
                             reply = await _invoke_hook_turn()
-                    except AdmissionRejected as rej:
-                        return {
-                            "ok": False,
-                            "error": rej.message,
-                            "action": "agent",
-                            "agent": agent_id,
-                            "session": session_key,
-                            "rejected": True,
-                        }
-                else:
+                except AdmissionRejected as rej:
+                    return {
+                        "ok": False,
+                        "error": rej.message,
+                        "action": "agent",
+                        "agent": agent_id,
+                        "session": session_key,
+                        "rejected": True,
+                    }
+            else:
+                async with _acquire_session_lock(session_key):
                     reply = await _invoke_hook_turn()
         except Exception as e:  # noqa: BLE001 - report run failure to caller
             logger.error("Hook '%s' agent run failed: %s", hook.path, e)
