@@ -3231,12 +3231,13 @@ class ChatMixin:
         """Keep the provider's usage before middleware rewrites the response.
 
         A rewritten response is returned as text, so the outer frame cannot
-        recover token/cost data from it.  Preserve the first non-zero reading;
-        string/fake results report zeros and must not overwrite real usage.
+        recover token/cost data from it.  Price the reading as the model that
+        actually answered: by the time this runs again after recovery,
+        ``self.llm`` may already be restored to the last fallback.
         """
         if state is None:
             return
-        usage = self._extract_llm_usage(result)
+        usage = self._extract_llm_usage(result, model=state.get("answering_model"))
         if usage != (0, 0, 0.0) or "provider_usage" not in state:
             state["provider_usage"] = usage
 

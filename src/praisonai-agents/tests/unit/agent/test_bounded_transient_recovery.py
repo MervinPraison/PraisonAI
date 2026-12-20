@@ -452,6 +452,49 @@ def test_recovery_records_usage_and_after_llm_once():
     assert len(after_llm) == 1
 
 
+def test_fallback_recovery_prices_usage_with_the_answering_model():
+    class Usage:
+        prompt_tokens = 120
+        completion_tokens = 80
+
+    class PricedResponse:
+        usage = Usage()
+
+        def __str__(self):
+            return "priced response"
+
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=2))
+    agent.llm = "openai/primary"
+    agent.fallback_models = ["openai/fallback"]
+    calls = []
+    usage_records = []
+    priced_models = []
+
+    def priced(prompt_tokens, completion_tokens, response=None, model=None):
+        priced_models.append(model)
+        prices = {"openai/primary": 0.5, "openai/fallback": 0.1}
+        return prices.get(model, 0.3) * (prompt_tokens + completion_tokens)
+
+    def flaky(*args, **kwargs):
+        calls.append(agent.llm)
+        if len(calls) <= 2:  # primary and its fallback are both down
+            raise _transient()
+        return PricedResponse()
+
+    agent._execute_unified_chat_completion = flaky
+    agent._calculate_llm_cost = priced
+    agent._record_llm_usage = lambda *args, **kwargs: usage_records.append(args)
+    agent._emit_after_llm_hook = lambda *args, **kwargs: None
+
+    result = agent._chat_completion([{"role": "user", "content": "hi"}], stream=False)
+
+    assert str(result) == "priced response"
+    assert calls == ["openai/primary", "openai/fallback", "openai/primary"]
+    # Recovery answered on the primary model: 120 + 80 tokens at its price,
+    # recorded exactly once and never repriced with the restored fallback.
+    assert usage_records == [(120, 80, 100.0)]
+
+
 def test_custom_llm_path_uses_bounded_recovery():
     llm = _FlakyCustomLLM()
     agent = Agent(
