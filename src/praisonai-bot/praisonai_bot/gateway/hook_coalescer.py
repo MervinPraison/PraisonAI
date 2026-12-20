@@ -57,27 +57,38 @@ async def _delivery_ready(gateway, deliver_to: str) -> bool:
 
 def _fits_render_budget(hook, payload: dict) -> bool:
     """Size substitutions with the SDK renderer before joining repeated fields."""
-    from praisonaiagents.gateway.hooks import _PLACEHOLDER, render_template
+    from praisonaiagents.gateway.hooks import render_template
     from praisonaiagents.tools.trust import request_payload_notice
 
     from ..bots._idempotency import _MAX_PENDING_BYTES
 
     def fits(template: str, remaining: int, fence: bool = False) -> bool:
-        end = notice = 0
+        prefix = (request_payload_notice() + "\n\n").encode() if fence else b""
+        end = notice_size = 0
         sizes = {}
-        for match in _PLACEHOLDER.finditer(template):
-            token = match[0]
+        while (start := template.find("{", end)) != -1:
+            # Neither {x} nor {{ x }} can span a closing brace. Keep a
+            # possible second brace and let the SDK interpret the fragment.
+            close = template.find("}", start)
+            if close == -1:
+                break
+            stop = close + 1
+            if template.startswith("}", stop):
+                stop += 1
+            token = template[start:stop]
             if token not in sizes:
-                sizes[token] = len(render_template(token, payload, fence_values=fence).encode())
-            remaining -= len(template[end:match.start()].encode()) + sizes[token]
-            if fence and sizes[token]:
-                # The full message includes one notice, not one per placeholder.
-                remaining += notice
-                notice = notice or len(request_payload_notice().encode()) + 2
-            if remaining < 0:
+                rendered = render_template(token, payload, fence_values=fence).encode()
+                sizes[token] = len(rendered)
+                # Literal text before "{" is measured separately, so only the
+                # SDK can prepend this notice. Charge it once per message.
+                if fence and rendered.startswith(prefix):
+                    notice_size = len(prefix)
+                    sizes[token] -= notice_size
+            remaining -= len(template[end:start].encode()) + sizes[token]
+            if remaining < notice_size:
                 return False
-            end = match.end()
-        return len(template[end:].encode()) <= remaining
+            end = stop
+        return len(template[end:].encode()) + notice_size <= remaining
 
     # Bound the raw expansion before resolving the key. Only the trimmed key
     # (or the SDK's default for an empty result) counts against stored bytes.

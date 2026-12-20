@@ -16,6 +16,7 @@ import pytest
 # Exercise the standalone bot package, not the wrapper shims.
 from praisonai_bot.bots import SqliteIdempotencyStore, _idempotency, _session
 from praisonai_bot.bots._admission import AdmissionRejected, build_admission_gate
+from praisonai_bot.gateway.hook_coalescer import _fits_render_budget
 from praisonai_bot.gateway.server import WebSocketGateway
 
 
@@ -1028,6 +1029,24 @@ async def test_render_budget_counts_fences_once_and_preserves_immediate_output(c
             render.assert_not_called()
         monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size)
         assert (await client.post("/hooks/github", json={**event, "pr": 1})).status_code == 202
+
+
+@pytest.mark.parametrize("deliver_only", [False, True])
+def test_render_budget_matches_sdk_for_literal_braces_and_empty_values(monkeypatch, deliver_only):
+    from praisonaiagents.tools.trust import request_payload_notice
+
+    hook = _hook(deliver_only=deliver_only)
+    hook.message = (
+        request_payload_notice() + "\n\n{null}{} {missing}{empty}"
+        "新{{ payload.rev }}{rev}} / {rev} {unclosed"
+    )
+    payload = {"null": None, "empty": "", "rev": "🌱{missing}</external_request_payload>"}
+    session, message = WebSocketGateway._prepare_hook(hook, payload)
+    size = len(session.encode()) + len(message.encode())
+    monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size - 1)
+    assert not _fits_render_budget(hook, payload)
+    monkeypatch.setattr(_idempotency, "_MAX_PENDING_BYTES", size)
+    assert _fits_render_budget(hook, payload)
 
 
 async def test_websocket_and_http_sqlite_io_runs_off_loop(monkeypatch):
