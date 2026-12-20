@@ -404,6 +404,29 @@ class _FlakyCustomLLM:
         return self._answer()
 
 
+def test_recovery_records_usage_and_after_llm_once():
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=1))
+    calls = {"n": 0}
+    usage_records = []
+    after_llm = []
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _transient()
+        return "ok"
+
+    agent._execute_unified_chat_completion = flaky
+    agent._record_llm_usage = lambda *args, **kwargs: usage_records.append(args)
+    agent._emit_after_llm_hook = lambda *args, **kwargs: after_llm.append(args)
+
+    result = agent._chat_completion([{"role": "user", "content": "hi"}], stream=False)
+
+    assert result == "ok"
+    assert len(usage_records) == 1
+    assert len(after_llm) == 1
+
+
 def test_custom_llm_path_uses_bounded_recovery():
     llm = _FlakyCustomLLM()
     agent = Agent(
@@ -423,12 +446,12 @@ def test_custom_llm_path_uses_bounded_recovery():
 def test_custom_llm_partial_stream_blocks_recovery():
     llm = _FlakyCustomLLM()
     calls = {"n": 0}
+    seen = {}
 
     def partial_then_fail(**kwargs):
         calls["n"] += 1
+        seen.update(kwargs)
         callback = kwargs.get("stream_callback")
-        assert callback is not None
-        assert kwargs.get("emit_events") is True
         callback(StreamEvent(type=StreamEventType.DELTA_TEXT, content="partial"))
         raise _transient()
 
@@ -445,6 +468,8 @@ def test_custom_llm_partial_stream_blocks_recovery():
 
     assert result is None
     assert calls["n"] == 1  # no replay after the partial answer reached the stream
+    assert seen.get("stream_callback") is not None
+    assert seen.get("emit_events") is True
 
 
 def test_async_custom_llm_path_uses_bounded_recovery():
@@ -462,12 +487,16 @@ def test_async_custom_llm_path_uses_bounded_recovery():
     assert result == "custom recovered"
     assert llm.calls == 2
 
+
 def test_litellm_chat_stream_emits_tracked_delta_events(monkeypatch):
     """The Chat Completions stream must expose answer deltas to the tracker."""
     from praisonaiagents.llm.llm import LLM
 
     fake_litellm = types.SimpleNamespace(set_verbose=False)
     monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    monkeypatch.setattr(LLM, "_litellm_module", fake_litellm)
+    monkeypatch.setattr(LLM, "_litellm_configured", True)
+    monkeypatch.setattr(LLM, "_logging_configured", True)
     llm = LLM(model="gpt-4o-mini")
     llm._supports_responses_api = lambda: False
 

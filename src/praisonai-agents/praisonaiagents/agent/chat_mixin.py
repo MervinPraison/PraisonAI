@@ -3457,8 +3457,14 @@ class ChatMixin:
     def _reenter_turn_after_outage(
         self, messages, temperature, tools, stream, reasoning_steps, task_name,
         task_description, task_id, response_format, cancel_token, recovery_state,
+        mark_result=False,
     ):
-        """Re-run the whole turn from its primary model after all fallbacks failed."""
+        """Re-run the whole turn from its primary model after all fallbacks failed.
+
+        ``mark_result`` tells the caller's ``_chat_completion`` that the nested
+        turn already recorded usage and fired AFTER_LLM, so the outer frame must
+        not account for the same response a second time.
+        """
         primary_model = recovery_state.get("primary_model", self.llm)
         with self._get_model_fallback_lock().sync():
             original_llm = self.llm
@@ -3466,7 +3472,7 @@ class ChatMixin:
             try:
                 self.llm = primary_model
                 self._unified_dispatcher = None
-                return self._chat_completion(
+                result = self._chat_completion(
                     messages, temperature, tools, stream, reasoning_steps,
                     task_name, task_description, task_id, response_format,
                     _retry_depth=0,
@@ -3474,6 +3480,9 @@ class ChatMixin:
                     cancel_token=cancel_token,
                     _recovery_state=recovery_state,
                 )
+                if mark_result and recovery_state is not None:
+                    recovery_state["recovered_result"] = result
+                return result
             finally:
                 self.llm = original_llm
                 self._unified_dispatcher = original_dispatcher
@@ -3658,6 +3667,9 @@ class ChatMixin:
                         )
                     else:
                         raise
+
+            if _recovery_state is not None and "recovered_result" in _recovery_state:
+                return _recovery_state.pop("recovered_result")
 
             # Emit LLM response trace event with token usage
             _duration_ms = (time.time() - start_time) * 1000
@@ -8522,7 +8534,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         retry_call=lambda: self._reenter_turn_after_outage(
                             messages, temperature, tools, stream, reasoning_steps,
                             task_name, task_description, task_id, response_format,
-                            cancel_token, _recovery_state,
+                            cancel_token, _recovery_state, mark_result=True,
                         ),
                         fallback_index=_fallback_index,
                         cancel_token=cancel_token,
