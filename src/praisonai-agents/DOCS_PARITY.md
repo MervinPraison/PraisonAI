@@ -27,7 +27,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Autonomy | 3 | 7 | 3080 |
 | ✅ Bots | 7 | 41 | 17787 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 125 | 40619 |
+| ✅ CLI | 5 | 126 | 40793 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5071 |
@@ -49,10 +49,10 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5413 |
 | ✅ Image | 1 | 12 | 1848 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7407 |
+| ✅ LLM | 3 | 19 | 7453 |
 | ✅ Loops | 4 | 5 | 1616 |
 | ✅ MCP | 1 | 70 | 18148 |
-| ✅ Memory | 6 | 17 | 6813 |
+| ✅ Memory | 6 | 17 | 6823 |
 | ✅ OCR | 2 | 1 | 237 |
 | ✅ Observability | 2 | 24 | 2938 |
 | ✅ Optimizer | 1 | 2 | 794 |
