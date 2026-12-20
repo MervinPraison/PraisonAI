@@ -339,3 +339,53 @@ def new_function():
             
             assert "def new_function():" in content
             assert 'return "new"' in content
+
+
+class TestLineEndingPreservation:
+    """apply_search_replace_diff keeps the file's newline layout."""
+
+    DIFF = """<<<<<<< SEARCH
+:start_line:2
+-------
+b = 2
+=======
+b = 3
+>>>>>>> REPLACE"""
+
+    def test_trailing_newline_is_kept(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+
+        result = apply_search_replace_diff("a = 1\nb = 2\nc = 3\n", self.DIFF)
+
+        assert result.success is True
+        assert result.content == "a = 1\nb = 3\nc = 3\n"
+
+    def test_no_trailing_newline_is_not_added(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+
+        result = apply_search_replace_diff("a = 1\nb = 2\nc = 3", self.DIFF)
+
+        assert result.success is True
+        assert result.content == "a = 1\nb = 3\nc = 3"
+
+    def test_crlf_content_matches_and_keeps_crlf(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+
+        result = apply_search_replace_diff("a = 1\r\nb = 2\r\nc = 3\r\n", self.DIFF)
+
+        assert result.success is True
+        assert result.content == "a = 1\r\nb = 3\r\nc = 3\r\n"
+
+    def test_apply_diff_tool_keeps_trailing_newline(self):
+        from praisonai.code.tools.apply_diff import apply_diff
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            file_path = os.path.join(temp_dir, "test.py")
+            with open(file_path, 'w') as f:
+                f.write("a = 1\nb = 2\nc = 3\n")
+
+            result = apply_diff(file_path, self.DIFF, workspace=temp_dir)
+
+            assert result['success'] is True
+            with open(file_path, 'r') as f:
+                assert f.read() == "a = 1\nb = 3\nc = 3\n"

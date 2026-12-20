@@ -249,11 +249,14 @@ def apply_search_replace_diff(
     
     # Detect line ending from original content
     line_ending = detect_line_ending(original_content)
-    result_lines = original_content.split('\n')
-    if original_content.endswith('\n'):
-        # Handle trailing newline
-        if result_lines and result_lines[-1] == '':
-            result_lines = result_lines[:-1]
+    # Match on '\n'-only text; a CRLF file would otherwise leave '\r' on
+    # every line and no SEARCH block could match exactly.
+    normalized_content = original_content.replace('\r\n', '\n')
+    has_trailing_newline = normalized_content.endswith('\n')
+    result_lines = normalized_content.split('\n')
+    if has_trailing_newline:
+        # Drop the empty element after the final newline; restored below.
+        result_lines = result_lines[:-1]
     
     delta = 0  # Track line number changes from previous replacements
     applied_count = 0
@@ -416,6 +419,8 @@ def apply_search_replace_diff(
     
     # Build final content
     final_content = line_ending.join(result_lines)
+    if has_trailing_newline and result_lines:
+        final_content += line_ending
     
     if applied_count == 0:
         return DiffResult(
