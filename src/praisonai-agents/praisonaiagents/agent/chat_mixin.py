@@ -2722,6 +2722,58 @@ class ChatMixin:
             await self._hook_runner.execute(HookEvent.AFTER_LLM, after)
         return response
 
+    def _custom_llm_get_response_with_recovery(self, llm_kwargs):
+        """Custom-LLM entry point with the bounded final recovery tier.
+
+        ``_custom_llm_dispatch`` already walks ``fallback_models``.  Once that
+        chain raises, this wrapper can park and re-enter the same custom-LLM
+        call a bounded number of times for a transient transport failure.  With
+        recovery off it is a direct passthrough.
+        """
+        state = self._new_recovery_state()
+        if state is None:
+            return self._custom_llm_get_response(llm_kwargs)
+        call_kwargs = dict(llm_kwargs)
+        call_kwargs["stream_callback"] = self._track_recovery_stream(
+            call_kwargs.get("stream_callback"), state
+        )
+        try:
+            return self._custom_llm_get_response(dict(call_kwargs))
+        except Exception as error:
+            recovered = self._bounded_transient_recovery(
+                error,
+                state,
+                retry_call=lambda: self._custom_llm_get_response(dict(call_kwargs)),
+                fallback_index=len(getattr(self, "fallback_models", None) or ()),
+                cancel_token=call_kwargs.get("cancel_token"),
+            )
+            if recovered is not _RECOVERY_NOT_APPLIED:
+                return recovered
+            raise
+
+    async def _custom_llm_get_response_with_recovery_async(self, llm_kwargs):
+        """Async twin of :meth:`_custom_llm_get_response_with_recovery`."""
+        state = self._new_recovery_state()
+        if state is None:
+            return await self._custom_llm_get_response_async(llm_kwargs)
+        call_kwargs = dict(llm_kwargs)
+        call_kwargs["stream_callback"] = self._track_recovery_stream(
+            call_kwargs.get("stream_callback"), state
+        )
+        try:
+            return await self._custom_llm_get_response_async(dict(call_kwargs))
+        except Exception as error:
+            recovered = await self._abounded_transient_recovery(
+                error,
+                state,
+                retry_call=lambda: self._custom_llm_get_response_async(dict(call_kwargs)),
+                fallback_index=len(getattr(self, "fallback_models", None) or ()),
+                cancel_token=call_kwargs.get("cancel_token"),
+            )
+            if recovered is not _RECOVERY_NOT_APPLIED:
+                return recovered
+            raise
+
     def _custom_llm_dispatch(self, llm_kwargs, tally=None):
         """Call ``llm_instance.get_response`` walking ``fallback_models`` on outage."""
         from ..llm.llm import _bind_agent_request_limiter
@@ -3242,7 +3294,13 @@ class ChatMixin:
         cfg = self._retry_config
         schedule = tuple(getattr(cfg, "recovery_backoff", ()) or (15.0,))
         base = schedule[min(cycle, len(schedule) - 1)]
-        retry_after = extract_retry_after(getattr(error, "__cause__", None) or error) or 0.0
+        # Retry-After is a provider floor here, so do not use the helper's
+        # 300s default cap: a longer reset window must be honoured before the
+        # next recovery cycle is attempted.
+        retry_after = extract_retry_after(
+            getattr(error, "__cause__", None) or error,
+            cap_seconds=float("inf"),
+        ) or 0.0
         delay = jittered_backoff(
             0,
             base_delay=base,
@@ -3323,7 +3381,11 @@ class ChatMixin:
                 raise
             except Exception as exc:
                 current = exc
-                if state["answer_streamed"] or not self._is_transient_transport_error(exc):
+                if (
+                    state["answer_streamed"]
+                    or state.get("tool_runs") != self._turn_tool_count()
+                    or not self._is_transient_transport_error(exc)
+                ):
                     raise
         raise current
 
@@ -3380,7 +3442,11 @@ class ChatMixin:
                 raise
             except Exception as exc:
                 current = exc
-                if state["answer_streamed"] or not self._is_transient_transport_error(exc):
+                if (
+                    state["answer_streamed"]
+                    or state.get("tool_runs") != self._turn_tool_count()
+                    or not self._is_transient_transport_error(exc)
+                ):
                     raise
         raise current
 
@@ -3788,6 +3854,14 @@ class ChatMixin:
                 raise
             except Exception as recovery_error:
                 e = recovery_error
+                classification = classify_llm_error(
+                    e,
+                    provider=provider,
+                    model=model_name,
+                    prompt_tokens=prompt_tokens,
+                    context_length=context_length,
+                    retry_depth=_retry_depth,
+                )
             else:
                 if recovered is not _RECOVERY_NOT_APPLIED:
                     return recovered
@@ -5166,7 +5240,7 @@ class ChatMixin:
                     if hasattr(self, '_drain_steering_messages') and getattr(self, '_message_steering', None) is not None:
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
 
-                    response_text = self._custom_llm_get_response(llm_kwargs)
+                    response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
 
                     # Log completion time if in debug mode
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -6026,7 +6100,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             history = history[:-1]
                         llm_kwargs["chat_history"] = history
 
-                    response_text = await self._custom_llm_get_response_async(llm_kwargs)
+                    response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
 
                     # Retain native session turns after a declined checkpoint so
                     # a later compaction can still summarize the whole prefix.

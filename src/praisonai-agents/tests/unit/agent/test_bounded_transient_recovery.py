@@ -204,6 +204,26 @@ def test_recovery_waits_for_fallback_chain_exhaustion():
     assert calls["n"] == 2
 
 
+def test_tool_run_during_recovery_stops_remaining_cycles():
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=2))
+    tool_count = {"n": 0}
+    calls = {"n": 0}
+    agent._turn_tool_count = lambda: tool_count["n"]
+
+    def tool_then_fail(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:  # first recovery attempt runs a tool, then 503s
+            tool_count["n"] = 1
+        raise _transient()
+
+    agent._execute_unified_chat_completion = tool_then_fail
+
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
+
+    assert calls["n"] == 2  # cycle 2 must not replay after the tool ran
+
+
 def test_chat_completion_recovers_raw_transient_provider_error():
     agent = _agent(_fast_config(max_retries=0, recovery_cycles=1))
     calls = {"n": 0}
@@ -222,12 +242,33 @@ def test_chat_completion_recovers_raw_transient_provider_error():
     assert calls["n"] == 2
 
 
-def test_recovery_delay_honours_retry_after():
+def test_recovery_failure_is_reclassified():
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=1))
+    calls = {"n": 0}
+
+    def outage_then_auth(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("503 Service Unavailable")
+        raise RuntimeError("401 Unauthorized")
+
+    agent._execute_unified_chat_completion = outage_then_auth
+
+    with pytest.raises(LLMError) as exc_info:
+        agent._chat_completion([{"role": "user", "content": "hi"}], stream=False)
+
+    assert exc_info.value.context["error_category"] == "auth"
+    assert exc_info.value.is_retryable is False
+    assert "401" in str(exc_info.value)
+
+
+def test_recovery_delay_honours_long_retry_after():
     agent = _agent()
     error = _transient()
-    error.retry_after = 2.0
+    error.retry_after = 600.0
 
-    assert agent._recovery_delay(0, error) >= 2.0
+    # The old default 300s cap would have retried too early.
+    assert agent._recovery_delay(0, error) >= 600.0
 
 
 def test_retry_dict_carries_recovery_fields():
@@ -338,3 +379,56 @@ def test_public_chat_rides_out_a_transient_provider_outage(monkeypatch):
 
     assert result == "recovered"
     assert len(hits) == 2  # first request fails, one recovery cycle succeeds
+
+class _FlakyCustomLLM:
+    """Minimal custom model backend: transient failures then an answer."""
+
+    model = "openai/gpt-4o-mini"
+
+    def __init__(self, failures=1):
+        self.failures = failures
+        self.calls = 0
+
+    def _answer(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise _transient()
+        return "custom recovered"
+
+    def get_response(self, **kwargs):
+        return self._answer()
+
+    async def get_response_async(self, **kwargs):
+        return self._answer()
+
+
+def test_custom_llm_path_uses_bounded_recovery():
+    llm = _FlakyCustomLLM()
+    agent = Agent(
+        name="custom-recovery",
+        instructions="Be helpful",
+        model=llm,
+        retry=_fast_config(max_retries=0, recovery_cycles=1),
+        output="silent",
+    )
+
+    result = agent.chat("hi", stream=False)
+
+    assert result == "custom recovered"
+    assert llm.calls == 2
+
+
+def test_async_custom_llm_path_uses_bounded_recovery():
+    llm = _FlakyCustomLLM()
+    agent = Agent(
+        name="custom-recovery-async",
+        instructions="Be helpful",
+        model=llm,
+        retry=_fast_config(max_retries=0, recovery_cycles=1),
+        output="silent",
+    )
+
+    result = asyncio.run(agent.achat("hi", stream=False))
+
+    assert result == "custom recovered"
+    assert llm.calls == 2
