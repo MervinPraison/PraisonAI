@@ -407,7 +407,7 @@ class ChatMixin:
 
     def _emit_after_llm_hook(self, messages, response, start_time,
                              prompt_tokens=0, completion_tokens=0,
-                             latency_ms=None):
+                             latency_ms=None, model=None):
         """Fire AFTER_LLM with the payload shape used by ``_chat_completion``."""
         from ..hooks import HookEvent, AfterLLMInput
         if not self._hook_runner.registry.has_hooks(HookEvent.AFTER_LLM):
@@ -420,7 +420,10 @@ class ChatMixin:
             agent_name=self.name,
             messages=messages,
             response=str(response),
-            model=self.llm if isinstance(self.llm, str) else str(self.llm),
+            model=(
+                model if model is not None
+                else (self.llm if isinstance(self.llm, str) else str(self.llm))
+            ),
             tokens_used=prompt_tokens + completion_tokens,
             latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
         )
@@ -3220,6 +3223,7 @@ class ChatMixin:
             "answer_streamed": False,
             "recovery_cycle": 0,
             "primary_model": self.llm,
+            "answering_model": self.llm,
             "tool_runs": self._turn_tool_count(),
         }
 
@@ -3484,6 +3488,8 @@ class ChatMixin:
             original_dispatcher = getattr(self, "_unified_dispatcher", None)
             try:
                 self.llm = primary_model
+                if recovery_state is not None:
+                    recovery_state["answering_model"] = primary_model
                 self._unified_dispatcher = None
                 return self._chat_completion(
                     messages, temperature, tools, stream, reasoning_steps,
@@ -3601,6 +3607,7 @@ class ChatMixin:
                     emit_events=True,
                     _fallback_index=_fallback_index,
                     _recovery_state=_recovery_state,
+                    _outer_accounting=True,
                 )
             except ValueError as e:
                 if "Streaming is not supported" in str(e):
@@ -3651,6 +3658,7 @@ class ChatMixin:
                         emit_events=True,
                         _fallback_index=_fallback_index,
                         _recovery_state=_recovery_state,
+                        _outer_accounting=True,
                     )
                 except ValueError as e:
                     # Explicit stream=True against a sync adapter that cannot
@@ -3675,6 +3683,7 @@ class ChatMixin:
                             emit_events=True,
                             _fallback_index=_fallback_index,
                             _recovery_state=_recovery_state,
+                            _outer_accounting=True,
                         )
                     else:
                         raise
@@ -3682,12 +3691,16 @@ class ChatMixin:
             # Emit LLM response trace event with token usage
             _duration_ms = (time.time() - start_time) * 1000
             _provider_usage = None
+            _answer_model = None
             if not _skip_accounting and _recovery_state is not None:
                 _provider_usage = _recovery_state.pop("provider_usage", None)
+                _answer_model = _recovery_state.get("answering_model")
             if _provider_usage is not None:
                 _prompt_tokens, _completion_tokens, _cost_usd = _provider_usage
             else:
-                _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(final_response)
+                _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
+                    final_response, model=_answer_model
+                )
 
             _trace_emitter.llm_response(
                 self.name,
@@ -3703,7 +3716,8 @@ class ChatMixin:
 
                 # Trigger AFTER_LLM hook (shared with the streaming path).
                 self._emit_after_llm_hook(
-                    messages, final_response, start_time, _prompt_tokens, _completion_tokens
+                    messages, final_response, start_time, _prompt_tokens, _completion_tokens,
+                    model=_answer_model,
                 )
             
             return final_response
@@ -3825,6 +3839,8 @@ class ChatMixin:
                         original_dispatcher = getattr(self, '_unified_dispatcher', None)
                         try:
                             self.llm = next_model
+                            if _recovery_state is not None:
+                                _recovery_state["answering_model"] = next_model
                             self._unified_dispatcher = None  # Force recreation with new model
                             return self._chat_completion(
                                 messages, temperature, tools, stream,
@@ -8449,7 +8465,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _rebind_tool_turns(raw, response.content)
         return response.content
 
-    def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None):
+    def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None, _outer_accounting=False):
         """
         Wrapper for _execute_unified_chat_completion that adds jittered exponential backoff retry logic.
         
@@ -8476,6 +8492,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     emit_events=emit_events, cancel_token=cancel_token,
                     _fallback_index=_fallback_index,
                     _recovery_state=_recovery_state,
+                    _outer_accounting=_outer_accounting,
                 )
                 extracted = result if isinstance(result, str) else (
                     self._extract_llm_response_content(result, record_stop_reason=False) or ""
@@ -8508,12 +8525,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             task_name, task_description, task_id, response_format,
             stream_callback=stream_callback, emit_events=emit_events,
             cancel_token=cancel_token, _fallback_index=_fallback_index,
-            _recovery_state=_recovery_state,
+            _recovery_state=_recovery_state, _outer_accounting=_outer_accounting,
         )
         self._remember_recovery_usage(_recovery_state, result)
         return result
 
-    def _chat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None):
+    def _chat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None, _outer_accounting=False):
         """Retry/backoff core for chat completion (middleware-agnostic)."""
         retry_config = getattr(self, '_retry_config', None)
         if _recovery_state is None:
@@ -8556,7 +8573,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         retry_call=lambda: self._reenter_turn_after_outage(
                             messages, temperature, tools, stream, reasoning_steps,
                             task_name, task_description, task_id, response_format,
-                            cancel_token, _recovery_state, skip_accounting=True,
+                            cancel_token, _recovery_state,
+                            skip_accounting=_outer_accounting,
                         ),
                         fallback_index=_fallback_index,
                         cancel_token=cancel_token,
