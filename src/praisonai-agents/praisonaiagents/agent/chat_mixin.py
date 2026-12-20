@@ -3457,13 +3457,13 @@ class ChatMixin:
     def _reenter_turn_after_outage(
         self, messages, temperature, tools, stream, reasoning_steps, task_name,
         task_description, task_id, response_format, cancel_token, recovery_state,
-        mark_result=False,
+        skip_accounting=False,
     ):
         """Re-run the whole turn from its primary model after all fallbacks failed.
 
-        ``mark_result`` tells the caller's ``_chat_completion`` that the nested
-        turn already recorded usage and fired AFTER_LLM, so the outer frame must
-        not account for the same response a second time.
+        ``skip_accounting`` leaves usage and AFTER_LLM to the outer frame so a
+        nested recovery attempt is counted once, with the outer (possibly
+        middleware-rewritten) response.
         """
         primary_model = recovery_state.get("primary_model", self.llm)
         with self._get_model_fallback_lock().sync():
@@ -3472,22 +3472,20 @@ class ChatMixin:
             try:
                 self.llm = primary_model
                 self._unified_dispatcher = None
-                result = self._chat_completion(
+                return self._chat_completion(
                     messages, temperature, tools, stream, reasoning_steps,
                     task_name, task_description, task_id, response_format,
                     _retry_depth=0,
                     _fallback_index=0,
                     cancel_token=cancel_token,
                     _recovery_state=recovery_state,
+                    _skip_accounting=skip_accounting,
                 )
-                if mark_result and recovery_state is not None:
-                    recovery_state["recovered_result"] = result
-                return result
             finally:
                 self.llm = original_llm
                 self._unified_dispatcher = original_dispatcher
 
-    def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None, _recovery_state=None):
+    def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None, _recovery_state=None, _skip_accounting=False):
         if _recovery_state is None:
             _recovery_state = self._new_recovery_state()
         start_time = time.time()
@@ -3668,12 +3666,6 @@ class ChatMixin:
                     else:
                         raise
 
-            if _recovery_state is not None and "recovered_result" in _recovery_state:
-                # The nested turn already recorded usage/AFTER_LLM. Keep the
-                # outer response so wrap_model_call/after_model rewrites survive.
-                _recovery_state.pop("recovered_result", None)
-                return final_response
-
             # Emit LLM response trace event with token usage
             _duration_ms = (time.time() - start_time) * 1000
             _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(final_response)
@@ -3687,12 +3679,13 @@ class ChatMixin:
                 cost_usd=_cost_usd,
             )
 
-            self._record_llm_usage(_prompt_tokens, _completion_tokens, _cost_usd)
+            if not _skip_accounting:
+                self._record_llm_usage(_prompt_tokens, _completion_tokens, _cost_usd)
 
-            # Trigger AFTER_LLM hook (shared with the streaming path).
-            self._emit_after_llm_hook(
-                messages, final_response, start_time, _prompt_tokens, _completion_tokens
-            )
+                # Trigger AFTER_LLM hook (shared with the streaming path).
+                self._emit_after_llm_hook(
+                    messages, final_response, start_time, _prompt_tokens, _completion_tokens
+                )
             
             return final_response
 
@@ -3762,6 +3755,7 @@ class ChatMixin:
                             _fallback_index=_fallback_index,
                             cancel_token=cancel_token,
                             _recovery_state=_recovery_state,
+                            _skip_accounting=_skip_accounting,
                         )
                 except InterruptedError:
                     raise
@@ -3820,6 +3814,7 @@ class ChatMixin:
                                 _fallback_index=_fallback_index + 1,
                                 cancel_token=cancel_token,
                                 _recovery_state=_recovery_state,
+                                _skip_accounting=_skip_accounting,
                             )
                         finally:
                             self.llm = original_llm
@@ -3849,6 +3844,7 @@ class ChatMixin:
                     _fallback_index=_fallback_index,
                     cancel_token=cancel_token,
                     _recovery_state=_recovery_state,
+                    _skip_accounting=_skip_accounting,
                 )
 
             # Final bounded tier: retries, fallbacks and ordinary backoff are all
@@ -8537,7 +8533,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         retry_call=lambda: self._reenter_turn_after_outage(
                             messages, temperature, tools, stream, reasoning_steps,
                             task_name, task_description, task_id, response_format,
-                            cancel_token, _recovery_state, mark_result=True,
+                            cancel_token, _recovery_state, skip_accounting=True,
                         ),
                         fallback_index=_fallback_index,
                         cancel_token=cancel_token,
