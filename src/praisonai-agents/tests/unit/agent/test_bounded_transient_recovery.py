@@ -9,7 +9,9 @@ behaviour.
 
 import asyncio
 import json
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -154,7 +156,7 @@ def test_partial_answer_blocks_recovery():
 
 
 def test_recovery_cycles_exhausted_raises_last_error():
-    agent = _agent(_fast_config(max_retries=1, recovery_cycles=2))
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=2))
     calls = {"n": 0}
     retry_events = []
 
@@ -168,7 +170,7 @@ def test_recovery_cycles_exhausted_raises_last_error():
     with pytest.raises(LLMError, match="503"):
         agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
 
-    assert calls["n"] == 4  # 2 ordinary attempts + 2 recovery cycles
+    assert calls["n"] == 3  # initial attempt + 2 recovery cycles
     recovery_events = [
         e for e in retry_events if e.metadata.get("reason") == "provider_outage"
     ]
@@ -426,6 +428,7 @@ def test_custom_llm_partial_stream_blocks_recovery():
         calls["n"] += 1
         callback = kwargs.get("stream_callback")
         assert callback is not None
+        assert kwargs.get("emit_events") is True
         callback(StreamEvent(type=StreamEventType.DELTA_TEXT, content="partial"))
         raise _transient()
 
@@ -458,3 +461,40 @@ def test_async_custom_llm_path_uses_bounded_recovery():
 
     assert result == "custom recovered"
     assert llm.calls == 2
+
+def test_litellm_chat_stream_emits_tracked_delta_events(monkeypatch):
+    """The Chat Completions stream must expose answer deltas to the tracker."""
+    from praisonaiagents.llm.llm import LLM
+
+    fake_litellm = types.SimpleNamespace(set_verbose=False)
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    llm = LLM(model="gpt-4o-mini")
+    llm._supports_responses_api = lambda: False
+
+    class Chunk:
+        def __init__(self, content):
+            self.choices = [types.SimpleNamespace(
+                delta=types.SimpleNamespace(
+                    content=content, tool_calls=None, reasoning_content=None,
+                ),
+                finish_reason=None,
+            )]
+            self.usage = None
+
+    llm._completion_with_retry = lambda **kwargs: iter(
+        [Chunk("hello"), Chunk(" world")]
+    )
+    events = []
+
+    result = llm.get_response(
+        prompt="hi", stream=True, verbose=False,
+        stream_callback=events.append, emit_events=True,
+    )
+
+    assert result == "hello world"
+    delta_events = [e for e in events if e.type == StreamEventType.DELTA_TEXT]
+    assert [e.content for e in delta_events] == [" world"]
+    assert any(
+        e.type == StreamEventType.FIRST_TOKEN and e.content == "hello"
+        for e in events
+    )

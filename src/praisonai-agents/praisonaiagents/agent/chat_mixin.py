@@ -8519,12 +8519,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     recovered = self._bounded_transient_recovery(
                         e,
                         _recovery_state,
-                        retry_call=lambda: self._execute_unified_chat_completion(
+                        retry_call=lambda: self._reenter_turn_after_outage(
                             messages, temperature, tools, stream, reasoning_steps,
                             task_name, task_description, task_id, response_format,
-                            stream_callback=stream_callback,
-                            emit_events=emit_events,
-                            cancel_token=cancel_token,
+                            cancel_token, _recovery_state,
                         ),
                         fallback_index=_fallback_index,
                         cancel_token=cancel_token,
