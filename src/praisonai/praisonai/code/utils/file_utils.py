@@ -309,7 +309,13 @@ def count_file_lines(file_path: str) -> int:
     return count
 
 
-def atomic_write(path: str, content: str, *, encoding: Optional[str] = "utf-8") -> None:
+def atomic_write(
+    path: str,
+    content: str,
+    *,
+    encoding: Optional[str] = "utf-8",
+    newline: Optional[str] = None,
+) -> None:
     """Write ``content`` to ``path`` atomically (temp file + fsync + os.replace).
 
     ``open(path, 'w')`` truncates the target immediately, so any interrupt
@@ -349,7 +355,7 @@ def atomic_write(path: str, content: str, *, encoding: Optional[str] = "utf-8") 
         except FileExistsError:
             continue
     try:
-        with os.fdopen(fd, "w", encoding=encoding) as f:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())  # durability before rename

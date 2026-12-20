@@ -11,7 +11,8 @@ import os
 from typing import Any, Dict, List, Optional
 
 from praisonai.code.utils.file_utils import atomic_write as _atomic_write
-from praisonai.code.utils.file_utils import is_path_within_directory
+from praisonai.code.utils.file_utils import detect_line_ending, is_path_within_directory
+from praisonai.code.utils.file_utils import normalize_line_endings
 
 
 
@@ -154,9 +155,12 @@ def _run_edits(
     result: Dict[str, Any],
 ) -> None:
     """Read, apply edits, and atomically write ``filepath`` (mutates ``result``)."""
-    # Read file
-    with open(filepath, 'r') as f:
-        original_content = f.read()
+    # Read file. newline='' keeps '\r\n' visible so the file's line ending can
+    # be restored on write; edits are matched against '\n'-normalized text.
+    with open(filepath, 'r', newline='') as f:
+        raw_content = f.read()
+    line_ending = detect_line_ending(raw_content)
+    original_content = normalize_line_endings(raw_content)
 
     content = original_content
     lines = content.split('\n')
@@ -211,7 +215,12 @@ def _run_edits(
 
     # Write file atomically if not dry run (crash-safe: no zero-byte truncation)
     if not dry_run and result["edits_applied"] > 0:
-        _atomic_write(filepath, content, encoding=None)  # match locale-default read above
+        _atomic_write(
+            filepath,
+            normalize_line_endings(content, line_ending),
+            encoding=None,  # match locale-default read above
+            newline='',  # line endings are already final
+        )
 
     result["success"] = result["edits_failed"] == 0
 

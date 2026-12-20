@@ -227,3 +227,32 @@ class TestMultieditValidation:
             assert result["success"] is False
         finally:
             os.unlink(filepath)
+
+
+class TestMultieditLineEndings:
+    """multiedit must not rewrite a file's line endings."""
+
+    def test_multiedit_keeps_crlf_line_endings(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "run.bat"
+        target.write_bytes(b"@echo off\r\necho one\r\necho keep\r\n")
+
+        result = multiedit("run.bat", [{"old": "echo one", "new": "echo two"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"@echo off\r\necho two\r\necho keep\r\n"
+
+    def test_multiedit_matches_multiline_old_text_in_crlf_file(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "a.py"
+        target.write_bytes(b"x = 1\r\ny = 2\r\nz = 3\r\n")
+
+        result = multiedit("a.py", [{"old": "x = 1\ny = 2", "new": "x = 10\ny = 20"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"x = 10\r\ny = 20\r\nz = 3\r\n"
+        assert "\r" not in result["diff"]
