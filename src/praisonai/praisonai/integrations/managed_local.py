@@ -311,7 +311,9 @@ class LocalManagedAgent(ManagedBackendBase):
     # ------------------------------------------------------------------
     def _resolve_model(self) -> str:
         """Resolve the model string from config, provider, or env."""
-        model = self._cfg.get("model", _sdk_default_model())
+        model = self._cfg.get("model")
+        if model is None:
+            model = _sdk_default_model()
 
         # Provider-specific prefixes for litellm routing
         if self.provider == "ollama" and "/" not in model:

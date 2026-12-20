@@ -19,6 +19,15 @@ def test_managed_local_default_and_explicit_model(monkeypatch):
     managed._ensure_agent()
     assert captured[-1]["llm"] == f"ollama/{DEFAULT_MODEL}"
 
+    for provider, expected in (
+        ("ollama", f"ollama/{DEFAULT_MODEL}"),
+        ("gemini", f"gemini/{DEFAULT_MODEL}"),
+        ("openai", DEFAULT_MODEL),
+    ):
+        unset = LocalManagedAgent(provider=provider, config={"model": None})
+        assert unset._resolve_model() == expected
+
+    assert LocalManagedAgent(config={"model": ""})._resolve_model() == ""
     explicit = LocalManagedAgent(config={"model": "custom-model"})
     assert explicit._resolve_model() == "custom-model"
 
