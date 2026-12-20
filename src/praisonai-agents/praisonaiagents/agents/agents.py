@@ -3271,6 +3271,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 "result": getattr(task, "result", None),
                 "retry_count": getattr(task, "retry_count", None),
                 "validation_feedback": getattr(task, "validation_feedback", None),
+                "non_fatal_errors": list(getattr(task, "non_fatal_errors", None) or []),
                 "variables": variables,
                 "propagated": variables is not None and propagated.get(task_id) is variables,
             }
@@ -3289,6 +3290,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             task.status = "not started"
             task.result = None
             task.validation_feedback = None
+            task.non_fatal_errors = []
             if hasattr(task, "retry_count"):
                 task.retry_count = 0
             task.variables = {}
@@ -3325,6 +3327,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task.status = "not started"
                 task.result = None
                 task.validation_feedback = None
+                task.non_fatal_errors = []
                 if hasattr(task, "retry_count"):
                     task.retry_count = 0
                 if task_id in propagated and getattr(task, "variables", None) is propagated[task_id]:
@@ -3350,6 +3353,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             task.status = state["status"]
             task.result = state["result"]
             task.validation_feedback = state["validation_feedback"]
+            task.non_fatal_errors = list(state.get("non_fatal_errors") or [])
             if state["retry_count"] is not None:
                 task.retry_count = state["retry_count"]
             task.variables = state["variables"]
