@@ -33,6 +33,7 @@ test('root viewport and shell flex containers lock scrolling inside internal pan
   assert.match(ruleBody('#chats'), /overscroll-behavior\s*:\s*contain/, '#chats must contain overscroll');
   assert.match(ruleBody('#main'), /overflow\s*:\s*hidden/, '#main must contain child overflow');
   assert.match(ruleBody('#body'), /overflow\s*:\s*hidden/, '#body must contain child overflow');
+  assert.match(ruleBody('#body'), /position\s*:\s*relative/, '#body must anchor narrow #ws drawer below .titlebar');
   assert.match(ruleBody('.turn'), /position\s*:\s*relative/, '.turn must establish containing block for .who');
 });
 
@@ -85,10 +86,11 @@ test('syntax highlighter preserves apostrophes and markdown renders GFM tables &
   assert.doesNotMatch(highlighted, /&#<span/, 'apostrophe entity must not be split by number highlighter');
 
   const rendered = md(
-    '| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n```python\nx = "it\'s 42"\n```'
+    '| Col A | Col B |\n| --- | --- |\n| 1 \\| 2 | ok |\n\n```python\nx = "it\'s 42"\n```'
   );
   assert.match(rendered, /<table>/, 'GFM table must render as <table>');
   assert.match(rendered, /<th>Col A<\/th>/, 'GFM table header must render <th>');
+  assert.match(rendered, /<td>1 \| 2<\/td>/, 'escaped pipe inside table cell must stay in one cell');
   assert.match(rendered, /<div class="codehd">/, 'fenced code block must include .codehd language header');
   assert.doesNotMatch(rendered, /&#<span/, 'code block must not corrupt apostrophes');
 });

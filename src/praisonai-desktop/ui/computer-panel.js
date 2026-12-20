@@ -3544,33 +3544,18 @@
           }
         } catch {}
 
-        // Tauri WKWebView often silently ignores <a download> on blob: URLs when native
-        // export_diagnostic_bundle fails; copy JSON to clipboard as a reliable fallback
-        // and report a truthful status instead of claiming a file download succeeded.
-        let copied = false;
-        if (isTauriWebview || tauriExportAttempted || !downloadTriggered) {
-          try {
-            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-              await navigator.clipboard.writeText(jsonText);
-              copied = true;
-            }
-          } catch {}
-        }
-
-        if (copied) {
-          storageFeedback.textContent = (isTauriWebview || tauriExportAttempted)
-            ? 'Native export unavailable — diagnostic JSON copied to clipboard.'
-            : 'Diagnostic JSON copied to clipboard (browser download unavailable).';
-          storageFeedback.classList.add('is-ok');
-          notifyToast('Diagnostic JSON copied to clipboard');
-        } else if (downloadTriggered && !isTauriWebview && !tauriExportAttempted) {
+        // Never silently write diagnostic JSON to the system clipboard (other apps
+        // can read clipboard contents). Only claim a file download succeeded in a
+        // standard browser context where <a download> is honored; in Tauri WKWebView,
+        // report truthfully that native export was unavailable.
+        if (downloadTriggered && !isTauriWebview && !tauriExportAttempted) {
           storageFeedback.textContent = 'Diagnostic bundle downloaded (praisonai-computer-diagnostics.json).';
           storageFeedback.classList.add('is-ok');
-        } else if (downloadTriggered) {
-          storageFeedback.textContent = 'Native export unavailable; attempted browser download (clipboard unavailable).';
-          storageFeedback.classList.add('is-ok');
+        } else if (isTauriWebview || tauriExportAttempted) {
+          storageFeedback.textContent = 'Native diagnostic export unavailable — retry or inspect Engine log.';
+          storageFeedback.classList.add('is-error');
         } else {
-          storageFeedback.textContent = 'Could not save or copy diagnostic bundle in this window.';
+          storageFeedback.textContent = 'Could not save diagnostic bundle in this window.';
           storageFeedback.classList.add('is-error');
         }
       } finally {

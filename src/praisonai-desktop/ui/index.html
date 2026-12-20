@@ -81,7 +81,7 @@ a:hover{opacity:.88}
   border:1px solid var(--rule);border-radius:.6rem;padding:.5rem .55rem .5rem .8rem;
   font-size:.78rem;box-shadow:var(--shadow-sm)}
 .updbar span{color:var(--soft)}
-#body{flex:1;display:flex;min-height:0;overflow:hidden}
+#body{position:relative;flex:1;display:flex;min-height:0;overflow:hidden}
 #side{width:15.5rem;flex:none;min-height:0;border-right:1px solid var(--rule);background:var(--panel);
       display:flex;flex-direction:column;overflow:hidden}
 .sideacts{flex:none;padding:.55rem .55rem .45rem;display:flex;flex-direction:column;gap:.2rem;border-bottom:1px solid var(--rule)}
@@ -1875,7 +1875,7 @@ function md(src){
     .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>')
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noreferrer">$1</a>');
-  const splitCells=r=>r.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>c.trim());
+  const splitCells=r=>r.trim().replace(/^\|/,'').replace(/(?<!\\)\|$/,'').split(/(?<!\\)\|/).map(c=>c.replace(/\\\|/g,'|').trim());
   const isSep=r=>/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(r);
   const out=[]; let list=null;
   const closeList=()=>{ if(list){ out.push(`</${list}>`); list=null; } };
@@ -2433,15 +2433,19 @@ async function maybeOnboarding(){
     const msg=w.querySelector('#obMsg');
     if(msg){ msg.className='meta'; msg.textContent=''; }
   };
-  const onKey=e=>{ if(e.key==='Escape'){ e.preventDefault(); finish(); } };
+  const dismiss=()=>{
+    document.removeEventListener('keydown',onKey);
+    back.remove(); syncEmpty();
+  };
+  const onKey=e=>{ if(e.key==='Escape'){ e.preventDefault(); dismiss(); } };
   const finish=async()=>{
     document.removeEventListener('keydown',onKey);
     try{ await engineFetch(`http://127.0.0.1:${PORT}/onboarding/complete`,{method:'POST'}); }catch{}
     back.remove(); syncEmpty();
   };
   document.addEventListener('keydown',onKey);
-  back.onclick=e=>{ if(e.target===back) finish(); };
-  w.querySelector('#obClose').onclick=finish;
+  back.onclick=e=>{ if(e.target===back) dismiss(); };
+  w.querySelector('#obClose').onclick=dismiss;
   w.querySelector('#obSkip').onclick=finish;
   w.querySelector('#obDone').onclick=finish;
   w.querySelector('#obTo2').onclick=()=>showStep(2);
@@ -3916,10 +3920,24 @@ async function refreshStudioAssets(){
     if(a.type==='video'||a.type==='image'){
       const url=`http://127.0.0.1:${PORT}/studio/projects/${encodeURIComponent(pid)}/file/${encodeURIComponent(a.id)}`;
       if(a.type==='video'){
-        const v=document.createElement('video');
-        v.controls=true;
-        div.appendChild(v);
-        loadStudioMedia(url,'video',v);
+        const btn=document.createElement('button');
+        btn.type='button';
+        btn.className='tbtn ghost';
+        btn.textContent='Load video preview';
+        btn.onclick=async()=>{
+          btn.disabled=true;
+          btn.textContent='Loading…';
+          const v=document.createElement('video');
+          v.controls=true;
+          await loadStudioMedia(url,'video',v);
+          if(v.src){
+            btn.replaceWith(v);
+          }else{
+            btn.disabled=false;
+            btn.textContent='Retry video preview';
+          }
+        };
+        div.appendChild(btn);
       }else{
         const img=document.createElement('img');
         img.alt=a.prompt||'Generated image';
