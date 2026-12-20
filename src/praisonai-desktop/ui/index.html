@@ -7,7 +7,7 @@
   --ground:#111214;--panel:#16181C;--elevated:#1E2026;
   --surface-hover:rgba(255,255,255,.055);--surface-active:rgba(255,255,255,.095);
   --rule:rgba(255,255,255,.085);--rule-strong:rgba(255,255,255,.16);
-  --ink:#ECEEF2;--soft:#9BA1AE;--mute:#6B7280;
+  --ink:#ECEEF2;--soft:#9BA1AE;--mute:#858D9B;
   --accent:#5EBF9F;--accent-soft:rgba(94,191,159,.14);
   --bad:#F27474;--warn:#F5B942;--info:#60A5FA;
   --user:#1E2430;--code:#0C0D10;
@@ -22,8 +22,8 @@ html{font-size:calc(16px * var(--ui-scale,1))}
   --ground:#FAF9F7;--panel:#F2F1ED;--elevated:#FFFFFF;
   --surface-hover:rgba(0,0,0,.045);--surface-active:rgba(0,0,0,.08);
   --rule:rgba(0,0,0,.09);--rule-strong:rgba(0,0,0,.17);
-  --ink:#18191C;--soft:#5A606D;--mute:#8B919E;
-  --accent:#0D8A67;--accent-soft:rgba(13,138,103,.11);
+  --ink:#18191C;--soft:#5A606D;--mute:#5F6673;
+  --accent:#0B7557;--accent-soft:rgba(11,117,87,.11);
   --bad:#C83A3A;--warn:#B45309;--info:#2563EB;
   --user:#EAECEF;--code:#F0EFEA;
   --shadow-sm:0 1px 3px rgba(0,0,0,.07);--shadow-md:0 10px 28px rgba(0,0,0,.11);
@@ -32,7 +32,7 @@ html{font-size:calc(16px * var(--ui-scale,1))}
   --ground:#111214;--panel:#16181C;--elevated:#1E2026;
   --surface-hover:rgba(255,255,255,.055);--surface-active:rgba(255,255,255,.095);
   --rule:rgba(255,255,255,.085);--rule-strong:rgba(255,255,255,.16);
-  --ink:#ECEEF2;--soft:#9BA1AE;--mute:#6B7280;
+  --ink:#ECEEF2;--soft:#9BA1AE;--mute:#858D9B;
   --accent:#5EBF9F;--accent-soft:rgba(94,191,159,.14);
   --bad:#F27474;--warn:#F5B942;--info:#60A5FA;
   --user:#1E2430;--code:#0C0D10;
@@ -42,8 +42,8 @@ html{font-size:calc(16px * var(--ui-scale,1))}
   --ground:#FAF9F7;--panel:#F2F1ED;--elevated:#FFFFFF;
   --surface-hover:rgba(0,0,0,.045);--surface-active:rgba(0,0,0,.08);
   --rule:rgba(0,0,0,.09);--rule-strong:rgba(0,0,0,.17);
-  --ink:#18191C;--soft:#5A606D;--mute:#8B919E;
-  --accent:#0D8A67;--accent-soft:rgba(13,138,103,.11);
+  --ink:#18191C;--soft:#5A606D;--mute:#5F6673;
+  --accent:#0B7557;--accent-soft:rgba(11,117,87,.11);
   --bad:#C83A3A;--warn:#B45309;--info:#2563EB;
   --user:#EAECEF;--code:#F0EFEA;
   --shadow-sm:0 1px 3px rgba(0,0,0,.07);--shadow-md:0 10px 28px rgba(0,0,0,.11);
@@ -1875,7 +1875,22 @@ function md(src){
     .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>')
     .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noreferrer">$1</a>');
-  const splitCells=r=>r.trim().replace(/^\|/,'').replace(/(?<!\\)\|$/,'').split(/(?<!\\)\|/).map(c=>c.replace(/\\\|/g,'|').trim());
+  const splitCells=r=>{
+    const cells=[]; let cur=''; const s=r.trim();
+    const start=s.startsWith('|')?1:0;
+    let end=s.length;
+    if(end>start && s[end-1]==='|'){
+      let bs=0; for(let k=end-2;k>=start && s[k]==='\\';k--) bs++;
+      if(bs%2===0) end-=1;
+    }
+    for(let i=start;i<end;i++){
+      if(s[i]==='\\' && i+1<end && s[i+1]==='|'){ cur+='|'; i+=1; continue; }
+      if(s[i]==='|'){ cells.push(cur.trim()); cur=''; continue; }
+      cur+=s[i];
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
   const isSep=r=>/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(r);
   const out=[]; let list=null;
   const closeList=()=>{ if(list){ out.push(`</${list}>`); list=null; } };
@@ -2398,7 +2413,7 @@ async function maybeOnboarding(){
   const envHints=ob.env_hints||{};
   const sampleDocsPath=OS==='win'?'C:\\Users\\you\\Documents\\docs':'~/Documents/docs';
   w.innerHTML='<div class="onboard-hd"><h3>Welcome to PraisonAI Desktop</h3>'
-    +'<button type="button" class="ghost" id="obClose" aria-label="Skip setup">Skip</button></div>'
+    +'<button type="button" class="ghost" id="obClose" aria-label="Close setup">Close</button></div>'
     +'<p class="obStepLbl">Step <span id="obStepNum">1</span> of 3</p>'
     +'<div id="obPane1">'
     +'<p>Connect the engine with an OpenAI key (or set '
@@ -2444,7 +2459,6 @@ async function maybeOnboarding(){
     back.remove(); syncEmpty();
   };
   document.addEventListener('keydown',onKey);
-  back.onclick=e=>{ if(e.target===back) dismiss(); };
   w.querySelector('#obClose').onclick=dismiss;
   w.querySelector('#obSkip').onclick=finish;
   w.querySelector('#obDone').onclick=finish;
@@ -3844,7 +3858,8 @@ async function loadStudioModels(){
         for(const [prov,info] of entries){
           const a=document.createElement('a');
           a.className='cred-pill'+(info.configured===true?' ok':'');
-          a.href=info.url||'https://praison.ai/docs/';
+          const rawUrl=String(info.url||'').trim();
+          a.href=/^https:\/\//i.test(rawUrl)?rawUrl:'https://praison.ai/docs/';
           a.target='_blank'; a.rel='noreferrer';
           const envList=(info.env||[]).join(' / ');
           a.title=envList?`${prov}: set ${envList}`:prov;
