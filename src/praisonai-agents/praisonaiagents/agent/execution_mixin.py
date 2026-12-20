@@ -1722,8 +1722,11 @@ Write the complete compiled report:"""
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
         key_token = _tool_retry_key.set(uuid4().hex)
+        from ..tools.url_safety import egress_policy_scope
         try:
-            result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
+            # Network egress rules of Agent(policy=...) apply to the tool body.
+            with egress_policy_scope(getattr(self, "_policy", None)):
+                result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
         finally:
             _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)

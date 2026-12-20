@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ipaddress
 import os
 import socket
@@ -91,6 +92,62 @@ def is_blocked_ip(ip, loopback_ok: bool = False) -> bool:
 _ip_blocked = is_blocked_ip  # private alias kept for existing callers and tests
 
 
+class EgressBlockedError(UnsafeURLError):
+    """An outbound host was refused by the active network egress policy."""
+
+
+_egress_policy: contextvars.ContextVar = contextvars.ContextVar("praisonai_egress_policy", default=None)
+
+
+def _governs_network(engine) -> bool:
+    """True when *engine* has an enabled ``net:`` rule, so policies written only
+    for tools (including ``strict_mode`` engines) never start blocking hosts."""
+    if not hasattr(engine, "check_network"):
+        return False
+    for policy in getattr(engine, "policies", None) or []:
+        if getattr(policy, "enabled", True) and any(
+            str(getattr(rule, "resource", None) or "").startswith("net:")
+            for rule in getattr(policy, "rules", None) or []
+        ):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def egress_policy_scope(engine):
+    """Enforce ``engine.check_network`` on every URL checked in this context.
+
+    The agent tool loop enters this with ``Agent(policy=...)``; build the
+    policy with ``create_network_policy(allow_hosts=[...], deny_hosts=[...])``.
+    Engines without ``net:`` rules leave egress unchanged.
+    """
+    if engine is None or not _governs_network(engine):
+        yield
+        return
+    token = _egress_policy.set(engine)
+    try:
+        yield
+    finally:
+        _egress_policy.reset(token)
+
+
+def check_egress_host(host: str, *, purpose: str = "http") -> None:
+    """Raise :class:`EgressBlockedError` if the active egress policy denies *host*."""
+    engine = _egress_policy.get()
+    if engine is None:
+        return
+    try:
+        verdict = engine.check_network(host, {"purpose": purpose})
+    except Exception as exc:  # fail closed: the operator opted into enforcement
+        raise EgressBlockedError(f"Egress to {host!r} blocked: policy check failed ({exc})") from None
+    if not getattr(verdict, "allowed", False):
+        reason = getattr(verdict, "reason", None) or "denied by egress policy"
+        raise EgressBlockedError(
+            f"Egress to {host!r} blocked: {reason}. To allow it, add the host to "
+            f"create_network_policy(allow_hosts=[...]) on the agent's policy."
+        )
+
+
 def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
     """Resolve *url* once, check every address, return ``(dial_url, authority, host)``.
     ``dial_url`` names the checked IP so the connection cannot be rebound."""
@@ -101,6 +158,10 @@ def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
         host, port = parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
         if parts.scheme not in ("http", "https") or not host or is_ambiguous_numeric_host(host):
             raise ValueError("only http(s) URLs with a plain host")
+    except (OSError, TypeError, ValueError) as exc:
+        raise UnsafeURLError(f"URL blocked: {url!r} ({exc})") from None
+    check_egress_host(host)  # operator policy first; ALLOW_LOCAL_CRAWL does not lift it
+    try:
         ips = [ipaddress.ip_address(i[4][0].split("%")[0])
                for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
     except (OSError, TypeError, ValueError) as exc:
