@@ -418,6 +418,32 @@ def test_custom_llm_path_uses_bounded_recovery():
     assert llm.calls == 2
 
 
+def test_custom_llm_partial_stream_blocks_recovery():
+    llm = _FlakyCustomLLM()
+    calls = {"n": 0}
+
+    def partial_then_fail(**kwargs):
+        calls["n"] += 1
+        callback = kwargs.get("stream_callback")
+        assert callback is not None
+        callback(StreamEvent(type=StreamEventType.DELTA_TEXT, content="partial"))
+        raise _transient()
+
+    llm.get_response = partial_then_fail
+    agent = Agent(
+        name="custom-partial",
+        instructions="Be helpful",
+        model=llm,
+        retry=_fast_config(max_retries=0, recovery_cycles=2),
+        output="silent",
+    )
+
+    result = agent.chat("hi", stream=False)
+
+    assert result is None
+    assert calls["n"] == 1  # no replay after the partial answer reached the stream
+
+
 def test_async_custom_llm_path_uses_bounded_recovery():
     llm = _FlakyCustomLLM()
     agent = Agent(

@@ -2737,6 +2737,9 @@ class ChatMixin:
         call_kwargs["stream_callback"] = self._track_recovery_stream(
             call_kwargs.get("stream_callback"), state
         )
+        # LLM.get_response only invokes the callback when emit_events is on;
+        # otherwise a visible LiteLLM stream would leave answer_streamed false.
+        call_kwargs["emit_events"] = True
         try:
             return self._custom_llm_get_response(dict(call_kwargs))
         except Exception as error:
@@ -2760,6 +2763,7 @@ class ChatMixin:
         call_kwargs["stream_callback"] = self._track_recovery_stream(
             call_kwargs.get("stream_callback"), state
         )
+        call_kwargs["emit_events"] = True
         try:
             return await self._custom_llm_get_response_async(dict(call_kwargs))
         except Exception as error:
