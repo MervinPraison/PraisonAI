@@ -33,6 +33,10 @@ from ._lazy_display import _get_console, _get_live, _get_display_functions
 
 logger = logging.getLogger(__name__)
 
+# Sentinel returned by the bounded recovery helper when its policy does not
+# apply, so callers can keep their existing error path unchanged.
+_RECOVERY_NOT_APPLIED = object()
+
 
 _turns_lock = threading.Lock()
 
@@ -3145,7 +3149,268 @@ class ChatMixin:
         finally:
             _usage_sink.reset(token)
 
-    def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None):
+    def _new_recovery_state(self):
+        """Per-turn state shared by the retry, fallback and recovery layers.
+
+        ``None`` when the final recovery tier is off, keeping the default path
+        allocation-free and unchanged.  The dict carries the primary model (so
+        recovery can re-walk the whole chain), a global cycle counter (so nested
+        retry layers share one budget) and the no-partial-output guard.
+        """
+        cfg = getattr(self, "_retry_config", None)
+        if cfg is None or getattr(cfg, "recovery_cycles", 0) <= 0:
+            return None
+        return {
+            "answer_streamed": False,
+            "recovery_cycle": 0,
+            "primary_model": self.llm,
+            "tool_runs": self._turn_tool_count(),
+        }
+
+    def _track_recovery_stream(self, stream_callback, state):
+        """Wrap ``stream_callback`` to remember whether answer text escaped.
+
+        Recovery must never replay a turn after a partial answer reached a
+        consumer.  ``FIRST_TOKEN``/``DELTA_TEXT`` without the reasoning flag are
+        the only events that count; status events (RETRY, MODEL_FALLBACK,
+        REQUEST_START) do not.
+        """
+        if state is None:
+            return stream_callback
+        from ..streaming.events import StreamEventType
+
+        base = stream_callback
+        if base is None and hasattr(self, "stream_emitter"):
+            base = getattr(self.stream_emitter, "emit", None)
+        if base is None:
+            return stream_callback
+
+        def _record(event):
+            try:
+                if (
+                    event.type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT)
+                    and not getattr(event, "is_reasoning", False)
+                    and event.content
+                ):
+                    state["answer_streamed"] = True
+            except Exception:  # observability must never break the stream
+                logger.debug("Failed to track streamed answer text", exc_info=True)
+
+        import inspect
+
+        if inspect.iscoroutinefunction(base):
+            async def tracked_async(event):
+                _record(event)
+                return await base(event)
+            return tracked_async
+
+        def tracked(event):
+            _record(event)
+            return base(event)
+
+        return tracked
+
+    @staticmethod
+    def _is_transient_transport_error(error):
+        """True for retryable provider transport/5xx failures only.
+
+        Rate limits, auth, validation, content-policy and budget errors are
+        deliberately excluded: parking a turn cannot fix them, and retrying a
+        client error can duplicate a paid request.
+        """
+        from ..errors import BudgetExceededError, LLMError, ToolExecutionError
+        from ..llm.error_classifier import ErrorCategory, classify_error
+
+        if isinstance(error, (BudgetExceededError, ToolExecutionError, InterruptedError, asyncio.CancelledError)):
+            return False
+        if isinstance(error, LLMError):
+            if not error.is_retryable:
+                return False
+            context_category = (getattr(error, "context", None) or {}).get("error_category")
+            if context_category in ("overloaded", "transient"):
+                return True
+            # Direct LLMErrors from custom providers/tests may not carry the
+            # structured category; classify their message/type as a fallback.
+            return classify_error(error) is ErrorCategory.TRANSIENT
+        return classify_error(error) is ErrorCategory.TRANSIENT
+
+    def _recovery_delay(self, cycle, error):
+        """Wait before recovery cycle ``cycle`` (0-based), honouring Retry-After."""
+        from ..llm.error_classifier import extract_retry_after
+        from .retry_utils import jittered_backoff
+
+        cfg = self._retry_config
+        schedule = tuple(getattr(cfg, "recovery_backoff", ()) or (15.0,))
+        base = schedule[min(cycle, len(schedule) - 1)]
+        retry_after = extract_retry_after(getattr(error, "__cause__", None) or error) or 0.0
+        delay = jittered_backoff(
+            0,
+            base_delay=base,
+            max_delay=cfg.recovery_max_wait,
+            jitter_ratio=cfg.jitter_ratio,
+        )
+        return max(delay, retry_after)
+
+    def _recovery_hook_input(self, error, cycle, delay):
+        """``ON_RETRY`` payload for one recovery park cycle."""
+        from ..hooks import HookEvent, OnRetryInput
+
+        cfg = self._retry_config
+        return OnRetryInput(
+            session_id=getattr(self, "_session_id", "default"),
+            cwd=os.getcwd(),
+            event_name=HookEvent.ON_RETRY,
+            timestamp=str(time.time()),
+            agent_name=self.name,
+            retry_count=cycle,
+            max_retries=cfg.recovery_cycles,
+            error_message=str(error),
+            operation="recovery",
+            delay_seconds=delay,
+            attempt=cycle - 1,
+        )
+
+    def _bounded_transient_recovery(
+        self, error, state, *, retry_call, fallback_index, cancel_token=None
+    ):
+        """Park and re-enter a transiently failed turn a bounded number of times.
+
+        Returns the successful result, ``_RECOVERY_NOT_APPLIED`` when the policy
+        does not apply, and raises the latest error once cycles are spent or a
+        non-transient/partial-output failure appears.  Nested retry layers share
+        ``state["recovery_cycle"]``, so the total number of parks is capped by
+        ``RetryBackoffConfig.recovery_cycles``.
+        """
+        cfg = getattr(self, "_retry_config", None)
+        cycles = getattr(cfg, "recovery_cycles", 0) if cfg is not None else 0
+        fallbacks = getattr(self, "fallback_models", None) or ()
+        if (
+            state is None
+            or cycles <= 0
+            or fallback_index < len(fallbacks)
+            or state["answer_streamed"]
+            or state.get("tool_runs") != self._turn_tool_count()
+            or not self._is_transient_transport_error(error)
+        ):
+            return _RECOVERY_NOT_APPLIED
+
+        current = error
+        while state["recovery_cycle"] < cycles:
+            cycle = state["recovery_cycle"] + 1
+            delay = self._recovery_delay(cycle - 1, current)
+            logger.info(
+                "[%s] Transient provider outage: recovery cycle %s/%s in %.1fs",
+                self.name, cycle, cycles, delay,
+            )
+            from ..hooks import HookEvent
+            self._hook_runner.execute_sync(
+                HookEvent.ON_RETRY, self._recovery_hook_input(current, cycle, delay)
+            )
+            self._emit_retry_stream_event(
+                attempt=cycle,
+                max_attempts=cycles,
+                delay=delay,
+                reason="provider_outage",
+            )
+            _sleep_unless_cancelled(
+                delay,
+                cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
+            )
+            state["recovery_cycle"] = cycle
+            try:
+                return retry_call()
+            except (InterruptedError, BudgetExceededError, ToolExecutionError):
+                raise
+            except Exception as exc:
+                current = exc
+                if state["answer_streamed"] or not self._is_transient_transport_error(exc):
+                    raise
+        raise current
+
+    async def _abounded_transient_recovery(
+        self, error, state, *, retry_call, fallback_index, cancel_token=None
+    ):
+        """Async twin of :meth:`_bounded_transient_recovery`."""
+        cfg = getattr(self, "_retry_config", None)
+        cycles = getattr(cfg, "recovery_cycles", 0) if cfg is not None else 0
+        fallbacks = getattr(self, "fallback_models", None) or ()
+        if (
+            state is None
+            or cycles <= 0
+            or fallback_index < len(fallbacks)
+            or state["answer_streamed"]
+            or state.get("tool_runs") != self._turn_tool_count()
+            or not self._is_transient_transport_error(error)
+        ):
+            return _RECOVERY_NOT_APPLIED
+
+        from .retry_utils import interruptible_sleep
+        from ..hooks import HookEvent
+
+        current = error
+        while state["recovery_cycle"] < cycles:
+            cycle = state["recovery_cycle"] + 1
+            delay = self._recovery_delay(cycle - 1, current)
+            logger.info(
+                "[%s] Transient provider outage: recovery cycle %s/%s in %.1fs",
+                self.name, cycle, cycles, delay,
+            )
+            await self._hook_runner.execute_async(
+                HookEvent.ON_RETRY, self._recovery_hook_input(current, cycle, delay)
+            )
+            await self._aemit_retry_stream_event(
+                attempt=cycle,
+                max_attempts=cycles,
+                delay=delay,
+                reason="provider_outage",
+            )
+            interrupt_fn = getattr(self, "_is_interrupted", lambda: False)
+            if not await interruptible_sleep(
+                delay,
+                interrupt_fn=lambda: interrupt_fn() or (
+                    cancel_token is not None
+                    and getattr(cancel_token, "is_set", lambda: False)()
+                ),
+            ):
+                raise InterruptedError("Agent interrupted during recovery backoff")
+            state["recovery_cycle"] = cycle
+            try:
+                return await retry_call()
+            except (InterruptedError, BudgetExceededError, ToolExecutionError):
+                raise
+            except Exception as exc:
+                current = exc
+                if state["answer_streamed"] or not self._is_transient_transport_error(exc):
+                    raise
+        raise current
+
+    def _reenter_turn_after_outage(
+        self, messages, temperature, tools, stream, reasoning_steps, task_name,
+        task_description, task_id, response_format, cancel_token, recovery_state,
+    ):
+        """Re-run the whole turn from its primary model after all fallbacks failed."""
+        primary_model = recovery_state.get("primary_model", self.llm)
+        with self._get_model_fallback_lock().sync():
+            original_llm = self.llm
+            original_dispatcher = getattr(self, "_unified_dispatcher", None)
+            try:
+                self.llm = primary_model
+                self._unified_dispatcher = None
+                return self._chat_completion(
+                    messages, temperature, tools, stream, reasoning_steps,
+                    task_name, task_description, task_id, response_format,
+                    _retry_depth=0,
+                    _fallback_index=0,
+                    cancel_token=cancel_token,
+                    _recovery_state=recovery_state,
+                )
+            finally:
+                self.llm = original_llm
+                self._unified_dispatcher = original_dispatcher
+
+    def _chat_completion(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, _retry_depth=0, _fallback_index=0, cancel_token=None, _recovery_state=None):
+        if _recovery_state is None:
+            _recovery_state = self._new_recovery_state()
         start_time = time.time()
         _tool_runs_at_start = self._turn_tool_count()
 
@@ -3243,7 +3508,9 @@ class ChatMixin:
                     task_id=task_id,
                     response_format=response_format,
                     stream_callback=stream_callback,
-                    emit_events=True
+                    emit_events=True,
+                    _fallback_index=_fallback_index,
+                    _recovery_state=_recovery_state,
                 )
             except ValueError as e:
                 if "Streaming is not supported" in str(e):
@@ -3292,6 +3559,8 @@ class ChatMixin:
                         response_format=response_format,
                         stream_callback=stream_callback,
                         emit_events=True,
+                        _fallback_index=_fallback_index,
+                        _recovery_state=_recovery_state,
                     )
                 except ValueError as e:
                     # Explicit stream=True against a sync adapter that cannot
@@ -3314,6 +3583,8 @@ class ChatMixin:
                             response_format=response_format,
                             stream_callback=stream_callback,
                             emit_events=True,
+                            _fallback_index=_fallback_index,
+                            _recovery_state=_recovery_state,
                         )
                     else:
                         raise
@@ -3404,7 +3675,8 @@ class ChatMixin:
                             reasoning_steps, task_name, task_description, task_id, response_format, 
                             _retry_depth=_retry_depth + 1,
                             _fallback_index=_fallback_index,
-                            cancel_token=cancel_token
+                            cancel_token=cancel_token,
+                            _recovery_state=_recovery_state,
                         )
                 except InterruptedError:
                     raise
@@ -3461,7 +3733,8 @@ class ChatMixin:
                                 reasoning_steps, task_name, task_description, task_id, response_format,
                                 _retry_depth=_retry_depth + 1,
                                 _fallback_index=_fallback_index + 1,
-                                cancel_token=cancel_token
+                                cancel_token=cancel_token,
+                                _recovery_state=_recovery_state,
                             )
                         finally:
                             self.llm = original_llm
@@ -3489,9 +3762,36 @@ class ChatMixin:
                     reasoning_steps, task_name, task_description, task_id, response_format, 
                     _retry_depth=_retry_depth + 1,
                     _fallback_index=_fallback_index,
-                    cancel_token=cancel_token
+                    cancel_token=cancel_token,
+                    _recovery_state=_recovery_state,
                 )
-            
+
+            # Final bounded tier: retries, fallbacks and ordinary backoff are all
+            # spent. Park the live turn through a transient provider outage and
+            # re-enter the whole chain a few times; a non-transient error, a
+            # partial answer or exhausted cycles keep the existing hard failure.
+            try:
+                recovered = self._bounded_transient_recovery(
+                    e,
+                    _recovery_state,
+                    retry_call=lambda: self._reenter_turn_after_outage(
+                        messages, temperature, tools, stream, reasoning_steps,
+                        task_name, task_description, task_id, response_format,
+                        cancel_token, _recovery_state,
+                    ),
+                    fallback_index=_fallback_index,
+                    cancel_token=cancel_token,
+                )
+            except InterruptedError:
+                raise
+            except (BudgetExceededError, ToolExecutionError):
+                raise
+            except Exception as recovery_error:
+                e = recovery_error
+            else:
+                if recovered is not _RECOVERY_NOT_APPLIED:
+                    return recovered
+
             # Include remediation hints for unimplemented recovery actions
             user_message = classification.user_message
             if classification.should_rotate_credential and not self._credential_failover_active():
@@ -8041,7 +8341,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _rebind_tool_turns(raw, response.content)
         return response.content
 
-    def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None):
+    def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None):
         """
         Wrapper for _execute_unified_chat_completion that adds jittered exponential backoff retry logic.
         
@@ -8066,6 +8366,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     reasoning_steps, task_name, task_description, task_id,
                     response_format, stream_callback=stream_callback,
                     emit_events=emit_events, cancel_token=cancel_token,
+                    _fallback_index=_fallback_index,
+                    _recovery_state=_recovery_state,
                 )
                 extracted = result if isinstance(result, str) else (
                     self._extract_llm_response_content(result, record_stop_reason=False) or ""
@@ -8095,18 +8397,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             messages, temperature, tools, stream, reasoning_steps,
             task_name, task_description, task_id, response_format,
             stream_callback=stream_callback, emit_events=emit_events,
-            cancel_token=cancel_token,
+            cancel_token=cancel_token, _fallback_index=_fallback_index,
+            _recovery_state=_recovery_state,
         )
 
-    def _chat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None):
+    def _chat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None):
         """Retry/backoff core for chat completion (middleware-agnostic)."""
         retry_config = getattr(self, '_retry_config', None)
+        if _recovery_state is None:
+            _recovery_state = self._new_recovery_state()
         if not retry_config:
             return self._execute_unified_chat_completion(messages, temperature, tools, stream, reasoning_steps, 
                                        task_name, task_description, task_id, response_format,
                                        stream_callback=stream_callback, emit_events=emit_events,
                                        cancel_token=cancel_token)
-        
+
+        stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
         from .retry_utils import jittered_backoff
         from ..hooks import HookEvent, OnRetryInput
         import time
@@ -8128,8 +8434,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if not isinstance(e, LLMError) or not e.is_retryable:
                     raise  # Re-raise non-retryable errors immediately
                 
-                # If this is the last attempt, re-raise the error
+                # If this is the last attempt, try the bounded final recovery
+                # tier (off unless RetryBackoffConfig.recovery_cycles > 0) before
+                # re-raising exactly as before.
                 if attempt >= max_attempts - 1:
+                    recovered = self._bounded_transient_recovery(
+                        e,
+                        _recovery_state,
+                        retry_call=lambda: self._execute_unified_chat_completion(
+                            messages, temperature, tools, stream, reasoning_steps,
+                            task_name, task_description, task_id, response_format,
+                            stream_callback=stream_callback,
+                            emit_events=emit_events,
+                            cancel_token=cancel_token,
+                        ),
+                        fallback_index=_fallback_index,
+                        cancel_token=cancel_token,
+                    )
+                    if recovered is not _RECOVERY_NOT_APPLIED:
+                        return recovered
                     raise
                 
                 # Calculate delay for this retry attempt
@@ -8182,7 +8505,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # This should never be reached, but just in case
         raise RuntimeError("Retry loop completed without returning or raising an exception")
 
-    async def _achat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None):
+    async def _achat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _recovery_state=None):
         """Async model call with retry, recorded as ``llm_request``/``llm_response`` like the sync path.
 
         ``Agent.astart``/``achat`` recorded no model calls before this, so a replay
@@ -8191,11 +8514,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         from ..trace.context_events import get_context_emitter
 
         _trace_emitter = get_context_emitter()
+        if _recovery_state is None:
+            _recovery_state = self._new_recovery_state()
         call = self._achat_completion_with_retry_dispatch(
             messages, temperature, tools, stream, reasoning_steps, task_name,
             task_description, task_id, response_format,
             stream_callback=stream_callback, emit_events=emit_events,
-            cancel_token=cancel_token,
+            cancel_token=cancel_token, _recovery_state=_recovery_state,
         )
         if not _trace_emitter._enabled:  # zero overhead when tracing is off
             return await call
@@ -8234,7 +8559,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         )
         return response
 
-    async def _achat_completion_with_retry_dispatch(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None):
+    async def _achat_completion_with_retry_dispatch(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _recovery_state=None):
         """
         Async wrapper for _execute_unified_achat_completion that adds jittered exponential backoff retry logic.
         
@@ -8262,6 +8587,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         reasoning_steps, task_name, task_description, task_id,
                         response_format, stream_callback=stream_callback,
                         emit_events=emit_events, cancel_token=cancel_token,
+                        _recovery_state=_recovery_state,
                     ),
                     loop,
                 )
@@ -8300,10 +8626,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             messages, temperature, tools, stream, reasoning_steps,
             task_name, task_description, task_id, response_format,
             stream_callback=stream_callback, emit_events=emit_events,
-            cancel_token=cancel_token,
+            cancel_token=cancel_token, _recovery_state=_recovery_state,
         )
 
-    async def _achat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None):
+    async def _achat_completion_with_retry_core(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _recovery_state=None):
         """Async retry/backoff core for chat completion (middleware-agnostic)."""
         # Reset the agent-level finish-reason classification at the start of each
         # async OpenAI-native turn, mirroring the sync ``_chat_completion`` reset,
@@ -8313,6 +8639,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._last_stop_reason = "completed"
 
         retry_config = getattr(self, '_retry_config', None)
+        if _recovery_state is None:
+            _recovery_state = self._new_recovery_state()
         if not retry_config:
             return await self._execute_unified_achat_completion(
                 messages, temperature, tools, stream, reasoning_steps, 
@@ -8320,7 +8648,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 stream_callback=stream_callback, emit_events=emit_events,
                 cancel_token=cancel_token,
             )
-        
+
+        stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
         from .retry_utils import jittered_backoff, interruptible_sleep
         from ..hooks import HookEvent, OnRetryInput
         import time
@@ -8345,8 +8674,26 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if not isinstance(e, LLMError) or not e.is_retryable:
                     raise  # Re-raise non-retryable errors immediately
                 
-                # If this is the last attempt, re-raise the error
+                # If this is the last attempt, try the bounded final recovery
+                # tier before re-raising exactly as before. Every async attempt
+                # re-walks fallback_models inside _execute_unified_achat_completion,
+                # so reaching here means retries and fallbacks are both spent.
                 if attempt >= max_attempts - 1:
+                    recovered = await self._abounded_transient_recovery(
+                        e,
+                        _recovery_state,
+                        retry_call=lambda: self._execute_unified_achat_completion(
+                            messages, temperature, tools, stream, reasoning_steps,
+                            task_name, task_description, task_id, response_format,
+                            stream_callback=stream_callback,
+                            emit_events=emit_events,
+                            cancel_token=cancel_token,
+                        ),
+                        fallback_index=len(getattr(self, "fallback_models", None) or ()),
+                        cancel_token=cancel_token,
+                    )
+                    if recovered is not _RECOVERY_NOT_APPLIED:
+                        return recovered
                     raise
                 
                 # Calculate delay for this retry attempt

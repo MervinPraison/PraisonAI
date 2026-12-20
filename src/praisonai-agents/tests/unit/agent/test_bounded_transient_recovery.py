@@ -1,0 +1,340 @@
+"""Bounded in-turn recovery after retries and fallbacks are exhausted.
+
+The final tier is opt-in through ``RetryBackoffConfig.recovery_cycles``.  It
+must only park a live turn for a retryable transport/5xx failure that happened
+before any answer text streamed, and only after the ordinary retry budget and
+the fallback chain are spent.  All other paths keep their existing error
+behaviour.
+"""
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.agent.retry_utils import RetryBackoffConfig
+from praisonaiagents.errors import LLMError
+from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
+def _fast_config(**overrides):
+    values = dict(
+        base_delay=0.001,
+        max_delay=0.002,
+        jitter_ratio=0.0,
+        max_retries=1,
+        recovery_cycles=2,
+        recovery_backoff=(0.001,),
+        recovery_max_wait=0.01,
+    )
+    values.update(overrides)
+    return RetryBackoffConfig(**values)
+
+
+def _agent(config=None, **kwargs):
+    return Agent(
+        name="recovery-test",
+        instructions="Be helpful",
+        retry=config if config is not None else _fast_config(),
+        output="silent",
+        **kwargs,
+    )
+
+
+def _transient(message="503 Service Unavailable"):
+    return LLMError(message, is_retryable=True)
+
+
+def test_transient_recovery_reenters_and_returns_answer():
+    agent = _agent()
+    calls = {"n": 0}
+    retry_events = []
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2:  # initial attempt + configured retry
+            raise _transient()
+        return "recovered answer"
+
+    agent._execute_unified_chat_completion = flaky
+    agent.stream_emitter.add_callback(retry_events.append)
+
+    result = agent._chat_completion_with_retry(
+        [{"role": "user", "content": "hi"}]
+    )
+
+    assert result == "recovered answer"
+    assert calls["n"] == 3
+    recovery_events = [
+        e for e in retry_events if e.metadata.get("reason") == "provider_outage"
+    ]
+    assert len(recovery_events) == 1
+    assert recovery_events[0].type == StreamEventType.RETRY
+    assert recovery_events[0].metadata["attempt"] == 1
+    assert recovery_events[0].metadata["max_attempts"] == 2
+
+
+def test_recovery_is_off_by_default():
+    agent = _agent(_fast_config(recovery_cycles=0))
+    calls = {"n": 0}
+
+    def always_transient(*args, **kwargs):
+        calls["n"] += 1
+        raise _transient()
+
+    agent._execute_unified_chat_completion = always_transient
+
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
+
+    assert calls["n"] == 2  # initial attempt + one ordinary retry, no extra parks
+
+
+def test_non_transient_error_is_not_parked():
+    agent = _agent(_fast_config(max_retries=0))
+    calls = {"n": 0}
+
+    def bad_request(*args, **kwargs):
+        calls["n"] += 1
+        raise LLMError("400 Bad Request", is_retryable=False)
+
+    agent._execute_unified_chat_completion = bad_request
+
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
+
+    assert calls["n"] == 1
+
+
+def test_rate_limit_is_not_treated_as_transport_outage():
+    agent = _agent(_fast_config(max_retries=0))
+    calls = {"n": 0}
+
+    def rate_limited(*args, **kwargs):
+        calls["n"] += 1
+        raise LLMError("rate limit exceeded (429)", is_retryable=True)
+
+    agent._execute_unified_chat_completion = rate_limited
+
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
+
+    assert calls["n"] == 1
+
+
+def test_partial_answer_blocks_recovery():
+    agent = _agent(_fast_config(max_retries=0))
+    calls = {"n": 0}
+    streamed = []
+
+    def fails_after_delta(*args, **kwargs):
+        calls["n"] += 1
+        callback = kwargs.get("stream_callback")
+        callback(StreamEvent(type=StreamEventType.DELTA_TEXT, content="partial"))
+        raise _transient()
+
+    agent._execute_unified_chat_completion = fails_after_delta
+
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry(
+            [{"role": "user", "content": "hi"}], stream_callback=streamed.append
+        )
+
+    assert calls["n"] == 1
+    assert streamed[0].content == "partial"
+
+
+def test_recovery_cycles_exhausted_raises_last_error():
+    agent = _agent(_fast_config(max_retries=1, recovery_cycles=2))
+    calls = {"n": 0}
+    retry_events = []
+
+    def always_transient(*args, **kwargs):
+        calls["n"] += 1
+        raise _transient()
+
+    agent._execute_unified_chat_completion = always_transient
+    agent.stream_emitter.add_callback(retry_events.append)
+
+    with pytest.raises(LLMError, match="503"):
+        agent._chat_completion_with_retry([{"role": "user", "content": "hi"}])
+
+    assert calls["n"] == 4  # 2 ordinary attempts + 2 recovery cycles
+    recovery_events = [
+        e for e in retry_events if e.metadata.get("reason") == "provider_outage"
+    ]
+    assert [e.metadata["attempt"] for e in recovery_events] == [1, 2]
+
+
+def test_recovery_waits_for_fallback_chain_exhaustion():
+    config = _fast_config(max_retries=0, recovery_cycles=1)
+    calls = {"n": 0}
+
+    def first_fails_then_succeeds(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _transient()
+        return "ok"
+
+    agent = _agent(config, fallback_models=["openai/gpt-4o"])
+    agent._execute_unified_chat_completion = first_fails_then_succeeds
+
+    # A fallback entry is still available: the ordinary fallback path owns the
+    # retry, so recovery must not start early.
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry(
+            [{"role": "user", "content": "hi"}], _fallback_index=0
+        )
+    assert calls["n"] == 1
+
+    calls["n"] = 0
+    result = agent._chat_completion_with_retry(
+        [{"role": "user", "content": "hi"}], _fallback_index=1
+    )
+    assert result == "ok"
+    assert calls["n"] == 2
+
+
+def test_chat_completion_recovers_raw_transient_provider_error():
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=1))
+    calls = {"n": 0}
+
+    def raw_provider_error(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("503 Service Unavailable")
+        return "ok"
+
+    agent._execute_unified_chat_completion = raw_provider_error
+
+    result = agent._chat_completion([{"role": "user", "content": "hi"}], stream=False)
+
+    assert result == "ok"
+    assert calls["n"] == 2
+
+
+def test_recovery_delay_honours_retry_after():
+    agent = _agent()
+    error = _transient()
+    error.retry_after = 2.0
+
+    assert agent._recovery_delay(0, error) >= 2.0
+
+
+def test_retry_dict_carries_recovery_fields():
+    """The existing retry= channel exposes recovery without a parallel config."""
+    agent = _agent({
+        "max_retries": 0,
+        "base_delay": 0.001,
+        "max_delay": 0.002,
+        "recovery_cycles": 1,
+        "recovery_backoff": [0.001],
+        "recovery_max_wait": 0.01,
+    })
+
+    assert agent._retry_config.recovery_cycles == 1
+    assert agent._retry_config.recovery_backoff == (0.001,)
+
+
+def test_recovery_config_validation_and_defaults():
+    assert RetryBackoffConfig().recovery_cycles == 0
+    with pytest.raises(ValueError, match="recovery_cycles"):
+        RetryBackoffConfig(recovery_cycles=-1)
+    with pytest.raises(ValueError, match="recovery_backoff"):
+        RetryBackoffConfig(recovery_backoff=())
+    with pytest.raises(ValueError, match="recovery_max_wait"):
+        RetryBackoffConfig(recovery_max_wait=0)
+
+
+def test_async_transient_recovery_reenters_and_returns_answer():
+    agent = _agent()
+    calls = {"n": 0}
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise _transient()
+        return "recovered answer"
+
+    agent._execute_unified_achat_completion = flaky
+
+    result = asyncio.run(
+        agent._achat_completion_with_retry([{"role": "user", "content": "hi"}])
+    )
+
+    assert result == "recovered answer"
+    assert calls["n"] == 3
+
+
+def test_public_chat_rides_out_a_transient_provider_outage(monkeypatch):
+    """End-to-end: the public chat() entry point survives one short 503 blip."""
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            hits.append(1)
+            if len(hits) == 1:
+                body = json.dumps({
+                    "error": {
+                        "message": "503 Service Unavailable",
+                        "type": "server_error",
+                        "code": "503",
+                    }
+                }).encode()
+                status = 503
+            else:
+                body = json.dumps({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "recovered"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                }).encode()
+                status = 200
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("OPENAI_API_BASE", base)
+    monkeypatch.setenv("OPENAI_MODEL_NAME", "gpt-4o-mini")
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
+    monkeypatch.setenv("OPENAI_TIMEOUT", "2")
+    try:
+        agent = _agent(_fast_config(max_retries=0, recovery_cycles=2))
+        result = agent.chat("hi", stream=False)
+    finally:
+        server.shutdown()
+
+    assert result == "recovered"
+    assert len(hits) == 2  # first request fails, one recovery cycle succeeds
