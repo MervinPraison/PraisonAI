@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -56,10 +57,36 @@ def verify(spec: ServerSpec, timeout: float = 30.0, headers: Optional[Dict[str, 
         return ProbeResult(False, error=str(exc) or type(exc).__name__)
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _resolve_argv(argv: List[str]) -> List[str]:
+    """Resolve the command to a real executable file so Windows can launch it.
+
+    On Windows ``npx``, ``npm`` and similar tools are ``.cmd`` scripts, and
+    ``subprocess.Popen`` does not search ``PATHEXT``, so ``["npx", ...]``
+    fails with ``WinError 2``. A bare ``shutil.which("npx")`` can also return
+    the extension-less shell script that ships next to ``npx.cmd``, which
+    fails with ``WinError 193``. So an extension-less command is looked up
+    with each ``PATHEXT`` extension in turn. Elsewhere, or when nothing is
+    found, the command is left unchanged.
+    """
+    if not _is_windows() or not argv or not argv[0]:
+        return argv
+    cmd = argv[0]
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if os.path.splitext(cmd)[1].lower() in {e.lower() for e in exts}:
+        found = shutil.which(cmd)
+    else:
+        found = next((p for p in (shutil.which(cmd + e) for e in exts) if p), None)
+    return [found or cmd, *argv[1:]]
+
+
 def _verify_stdio(spec: ServerSpec, timeout: float) -> ProbeResult:
     errlog = tempfile.TemporaryFile()
     proc = subprocess.Popen(
-        spec.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
+        _resolve_argv(spec.argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
         env={**os.environ, "PRAISONAI_MCP_PROBE": "1"},
     )
     lines: "queue.Queue[Optional[bytes]]" = queue.Queue()
