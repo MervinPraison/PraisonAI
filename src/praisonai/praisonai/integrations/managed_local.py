@@ -13,7 +13,7 @@ Usage::
 
     managed = LocalManagedAgent(
         config=LocalManagedConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
         )
     )
@@ -50,6 +50,12 @@ _PIP_SPECIFIER_RE = re.compile(r'^[A-Za-z0-9._\-\[\]<>=,~!+ ]+$')
 
 _DEFAULT_SYSTEM = "You are a helpful coding assistant."
 
+
+def _sdk_default_model() -> str:
+    from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+    return DEFAULT_MODEL
+
+
 _DEFAULT_TOOLS = [
     "execute_command",
     "read_file",
@@ -72,7 +78,7 @@ class LocalManagedConfig:
     Example::
 
         cfg = LocalManagedConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
             tools=["execute_command", "read_file", "write_file"],
         )
@@ -80,7 +86,7 @@ class LocalManagedConfig:
 
     # ── Agent fields ──
     name: str = "Agent"
-    model: str = "gpt-4o"
+    model: str = field(default_factory=_sdk_default_model)
     system: str = _DEFAULT_SYSTEM
     tools: List[str] = field(default_factory=lambda: list(_DEFAULT_TOOLS))
     max_turns: int = 25
@@ -305,7 +311,7 @@ class LocalManagedAgent(ManagedBackendBase):
     # ------------------------------------------------------------------
     def _resolve_model(self) -> str:
         """Resolve the model string from config, provider, or env."""
-        model = self._cfg.get("model", "gpt-4o")
+        model = self._cfg.get("model", _sdk_default_model())
 
         # Provider-specific prefixes for litellm routing
         if self.provider == "ollama" and "/" not in model:
