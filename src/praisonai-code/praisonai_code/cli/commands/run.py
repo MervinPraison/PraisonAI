@@ -1592,7 +1592,8 @@ def run_main(
     plan: bool = typer.Option(False, "--plan", help="Read-only planning mode: the agent may explore/read/search but every mutating tool is denied (maps to --approval plan)"),
     # Session continuity options
     continue_session: bool = typer.Option(False, "--continue", "-c", help="Continue the most recent session for this project"),
-    session: Optional[str] = typer.Option(None, "--session", "-s", help="Resume a specific session ID"),
+    session: Optional[str] = typer.Option(None, "--session", "-s", help="Resume a session ID, or start a new session with that exact ID if it does not exist"),
+    require_existing_session: bool = typer.Option(False, "--require-existing-session", help="With --session, fail with 'Session not found' instead of creating a new session"),
     pick: bool = typer.Option(False, "--pick", "--interactive-session", help="Interactively pick a recent session to resume before running (TTY only; ignored with --session/--continue or --json)"),
     fork: bool = typer.Option(False, "--fork", help="Fork from the specified session (requires --session)"),
     no_save: bool = typer.Option(False, "--no-save", help="Don't auto-save session after execution"),
@@ -1643,7 +1644,8 @@ def run_main(
             not target or _is_yaml_file(target) or agent or command or interactive
             or profile or profile_deep or image or attach or worktree or keep
             or restore is not None or revert is not None or durable or resume is not None
-            or continue_session or session is not None or pick or fork or framework
+            or continue_session or session is not None or require_existing_session
+            or pick or fork or framework
             or subagents or approve_all_tools or output_mode not in (None, "text", "json")
         ):
             raise typer.BadParameter("--dry-run supports a new direct prompt only")
@@ -1829,6 +1831,20 @@ def run_main(
     if continue_session and session:
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
+
+    if require_existing_session and not session:
+        output.print_error("--require-existing-session requires --session")
+        raise typer.Exit(1)
+
+    # --session <id> resumes an existing session or starts a new one with that
+    # exact id (matching core Session(session_id=...)). --fork and the strict
+    # opt-in still need an existing session.
+    if session and (fork or require_existing_session):
+        from ..state.project_sessions import session_exists_anywhere
+
+        if not session_exists_anywhere(session):
+            output.print_error(f"Session not found: {session}")
+            raise typer.Exit(1)
 
     is_yaml_target = bool(target and _is_yaml_file(target))
 
@@ -2147,7 +2163,7 @@ def run_main(
             "  --trace           Enable tracing\n"
             "  --memory          Enable memory\n"
             "  --continue, -c    Continue the most recent session\n"
-            "  --session, -s     Resume a specific session ID\n"
+            "  --session, -s     Resume a session ID (created if it does not exist)\n"
             "  --fork            Fork from specified session\n"
             "  --no-save         Don't auto-save session\n"
             "  --agent, -a       Use a named custom agent\n"
@@ -2480,10 +2496,13 @@ def _run_from_file(
                 if session_exists_anywhere(session):
                     session_id = session
                     output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
-                
+                else:
+                    session_id = session
+                    output.print_info(f"Starting new session: {session_id}")
+
                 # Handle forking
                 if fork:
                     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
@@ -2698,9 +2717,13 @@ def _run_prompt(
                     session_id = session
                     if not _json_stdout:
                         output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
+                else:
+                    session_id = session
+                    if not _json_stdout:
+                        output.print_info(f"Starting new session: {session_id}")
                 
                 # Handle forking
                 if fork:
@@ -3257,9 +3280,11 @@ def _run_from_file_profiled(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-            else:
+            elif fork:
                 typer.echo(f"Error: Session not found: {session}", err=True)
                 raise typer.Exit(1)
+            else:
+                session_id = session
     
     if not no_save:
         import uuid
@@ -3673,10 +3698,13 @@ def _run_custom_agent(
                 if session_exists_anywhere(session):
                     session_id = session
                     output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
-                
+                else:
+                    session_id = session
+                    output.print_info(f"Starting new session: {session_id}")
+
                 if fork:
                     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
                     from ..utils.project import get_project_sessions_dir
@@ -3845,9 +3873,11 @@ def _run_prompt_profiled(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-            else:
+            elif fork:
                 typer.echo(f"Error: Session not found: {session}", err=True)
                 raise typer.Exit(1)
+            else:
+                session_id = session
     
     if not no_save:
         import uuid
