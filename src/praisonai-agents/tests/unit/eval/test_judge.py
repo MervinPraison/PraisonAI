@@ -86,14 +86,17 @@ class TestJudgeClass:
         judge = Judge(threshold=1.0)
         for value in (
             "N/A (out of 10)", "/10", "[**N/A** / 10]", "[\u00a0/10]",
-            "[1-10]", "10-12", "8.5-9", "[**8.5** – 9]",
+            "[1-10]", "10-12", "8.5-9", "[**8.5** – 9]", "[8.5 - **9**]",
         ):
             message.content = f"SCORE: {value}\nREASONING: Insufficient evidence"
             result = judge.run(output="unknown", expected="4")
             assert result.passed is False
             assert result.reasoning == "Insufficient evidence"
 
-        for value in ("8.5/10", "[8.5]", "[**8.5**]", "(`8.5`/10)", "[\u00a08.5]", "8.5 - clear"):
+        for value in (
+            "8.5/10", "[8.5]", "[**8.5**]", "(`8.5`/10)", "[\u00a08.5]",
+            "8.5 - clear", '"8.5"', "'8.5'",
+        ):
             message.content = f"**SCORE:** {value}\nREASONING: Good match"
             result = judge.run(output="4", expected="4")
             assert result.passed is True
