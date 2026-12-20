@@ -410,7 +410,7 @@ def _extract_score_reasoning(response_text: str) -> tuple:
             value = match.group(2).strip().strip('*_`').strip()
 
             if field_name == 'score':
-                number = re.search(r'-?\d+(?:\.\d+)?', value)
+                number = re.match(r'[+-]?\d+(?:\.\d+)?', value.lstrip('[( '))
                 if number:
                     try:
                         score = max(1.0, min(10.0, float(number.group(0))))
