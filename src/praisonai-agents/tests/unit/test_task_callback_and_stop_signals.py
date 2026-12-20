@@ -69,6 +69,19 @@ class TestCallbackRunsOnce:
         assert len(calls) == 1
         assert t.non_fatal_errors == ["callback: inner bug"]
 
+    def test_single_positional_callback_with_keyword_options_runs(self):
+        calls = []
+
+        def publish(output, *, enabled=True):
+            if enabled:
+                calls.append(output.raw)
+
+        task = _task(publish)
+        AgentTeam(agents=[], tasks=[task], output="silent").start()
+
+        assert calls == ["item-hello"]
+        assert task.non_fatal_errors == []
+
     def test_async_callable_object_is_awaited(self):
         calls = []
 
@@ -98,6 +111,23 @@ class TestNonFatalErrorsPerRun:
         assert t.result.raw == "item-ok3"
         assert t.result.non_fatal_errors is None
         assert t.non_fatal_errors == []
+
+    def test_consecutive_starts_clear_previous_error(self):
+        def notify(output):
+            if output.raw == "item-first":
+                raise RuntimeError("first notification failed")
+
+        task = _task(notify, description="process {{x}}")
+        team = AgentTeam(agents=[], tasks=[task], output="silent")
+        team.variables = {"x": "first"}
+        team.start()
+        assert task.result.non_fatal_errors == ["callback: first notification failed"]
+
+        team.variables = {"x": "second"}
+        team.start()
+        assert task.result.raw == "item-second"
+        assert task.result.non_fatal_errors is None
+        assert task.non_fatal_errors == []
 
     def test_reset_helpers_clear_and_restore(self):
         t = _task(None)

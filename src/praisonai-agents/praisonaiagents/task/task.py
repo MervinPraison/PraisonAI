@@ -986,7 +986,8 @@ Context:
         # Guard only the signature inspection: a TypeError raised inside the
         # callback itself must propagate, not trigger a second call.
         try:
-            param_count = len(inspect.signature(self.callback).parameters)
+            signature = inspect.signature(self.callback)
+            param_count = len(signature.parameters)
         except (TypeError, ValueError) as e:
             logger.warning(f"Task {self.id}: Callback signature inspection failed, falling back to single parameter: {e}")
             param_count = 1
@@ -1006,7 +1007,14 @@ Context:
                 'retry_count': getattr(self, 'retry_count', 0),
                 'async_execution': self.async_execution
             }
-            result = self.callback(task_output, metadata)
+            try:
+                signature.bind(task_output, metadata)
+            except TypeError:
+                # Optional keyword-only arguments and **kwargs do not accept
+                # a second positional argument. Preserve the one-argument call.
+                result = self.callback(task_output)
+            else:
+                result = self.callback(task_output, metadata)
         elif param_count == 1:
             # Backward compatible: single parameter callback
             result = self.callback(task_output)
