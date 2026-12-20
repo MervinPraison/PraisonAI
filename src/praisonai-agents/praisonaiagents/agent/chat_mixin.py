@@ -3669,7 +3669,10 @@ class ChatMixin:
                         raise
 
             if _recovery_state is not None and "recovered_result" in _recovery_state:
-                return _recovery_state.pop("recovered_result")
+                # The nested turn already recorded usage/AFTER_LLM. Keep the
+                # outer response so wrap_model_call/after_model rewrites survive.
+                _recovery_state.pop("recovered_result", None)
+                return final_response
 
             # Emit LLM response trace event with token usage
             _duration_ms = (time.time() - start_time) * 1000
