@@ -3493,7 +3493,9 @@
       storageFeedback.textContent = 'Exporting diagnostic bundle…';
       try {
         const host = getHost();
+        let tauriExportAttempted = false;
         if (typeof host.invokeTauri === 'function') {
+          tauriExportAttempted = true;
           try {
             const bundle = await host.invokeTauri('export_diagnostic_bundle');
             if (bundle) {
@@ -3512,25 +3514,65 @@
           storageFeedback.classList.add('is-error');
           return;
         }
-        const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = el('a', {
-          href: url,
-          download: 'praisonai-computer-diagnostics.json',
-          className: 'is-hidden',
-        });
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => {
+        const jsonText = JSON.stringify(res.data, null, 2);
+        const isTauriWebview = typeof window !== 'undefined' && Boolean(window.__TAURI__);
+        let downloadTriggered = false;
+        try {
+          if (typeof Blob !== 'undefined'
+              && typeof URL !== 'undefined'
+              && typeof URL.createObjectURL === 'function') {
+            const a = el('a', {
+              download: 'praisonai-computer-diagnostics.json',
+              className: 'is-hidden',
+            });
+            if ('download' in a) {
+              const blob = new Blob([jsonText], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              a.setAttribute('href', url);
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              downloadTriggered = true;
+              setTimeout(() => {
+                try {
+                  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+                    URL.revokeObjectURL(url);
+                  }
+                } catch {}
+              }, 1000);
+            }
+          }
+        } catch {}
+
+        // Tauri WKWebView often silently ignores <a download> on blob: URLs when native
+        // export_diagnostic_bundle fails; copy JSON to clipboard as a reliable fallback
+        // and report a truthful status instead of claiming a file download succeeded.
+        let copied = false;
+        if (isTauriWebview || tauriExportAttempted || !downloadTriggered) {
           try {
-            if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-              URL.revokeObjectURL(url);
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              await navigator.clipboard.writeText(jsonText);
+              copied = true;
             }
           } catch {}
-        }, 1000);
-        storageFeedback.textContent = 'Diagnostic bundle downloaded (praisonai-computer-diagnostics.json).';
-        storageFeedback.classList.add('is-ok');
+        }
+
+        if (copied) {
+          storageFeedback.textContent = (isTauriWebview || tauriExportAttempted)
+            ? 'Native export unavailable — diagnostic JSON copied to clipboard.'
+            : 'Diagnostic JSON copied to clipboard (browser download unavailable).';
+          storageFeedback.classList.add('is-ok');
+          notifyToast('Diagnostic JSON copied to clipboard');
+        } else if (downloadTriggered && !isTauriWebview && !tauriExportAttempted) {
+          storageFeedback.textContent = 'Diagnostic bundle downloaded (praisonai-computer-diagnostics.json).';
+          storageFeedback.classList.add('is-ok');
+        } else if (downloadTriggered) {
+          storageFeedback.textContent = 'Native export unavailable; attempted browser download (clipboard unavailable).';
+          storageFeedback.classList.add('is-ok');
+        } else {
+          storageFeedback.textContent = 'Could not save or copy diagnostic bundle in this window.';
+          storageFeedback.classList.add('is-error');
+        }
       } finally {
         exportDiagBtn.disabled = false;
       }

@@ -4310,7 +4310,7 @@ fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
 #[tauri::command]
 fn relaunch_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
     require_main_window(&window)?;
-    let _ = app.save_window_state(StateFlags::all());
+    let _ = app.save_window_state(persisted_window_state_flags());
     mark_clean_exit();
     if let Some(state) = app.try_state::<AppState>() {
         state.shutting_down.store(true, Ordering::SeqCst);
@@ -5825,6 +5825,14 @@ fn should_reopen_main_window(
     !has_visible_windows || !main_is_visible || main_is_minimized
 }
 
+/// Window-state flags persisted and restored for `"main"`.
+///
+/// Excludes `DECORATIONS`, `VISIBLE`, and `FULLSCREEN` so saved window state
+/// can never corrupt macOS `titleBarStyle: "Overlay"` or hide the main window.
+fn persisted_window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
 /// Fast CLI dispatch before booting GTK/X11/WebKit/Tauri.
 ///
 /// Handles `--probe-permissions`, `--version`, `open`, and (on Unix) `exec`s the bundled venv
@@ -6056,6 +6064,7 @@ fn main() {
         }))
         .plugin(
             tauri_plugin_window_state::Builder::default()
+                .with_state_flags(persisted_window_state_flags())
                 .with_filter(|label| !label.starts_with("computer-"))
                 .build(),
         )
@@ -6198,12 +6207,14 @@ fn main() {
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(400));
                         SAVE_PENDING.store(false, Ordering::SeqCst);
-                        let _ = app.save_window_state(StateFlags::all());
+                        let _ = app.save_window_state(persisted_window_state_flags());
                     });
                 }
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.app_handle().save_window_state(StateFlags::all());
+                let _ = window
+                    .app_handle()
+                    .save_window_state(persisted_window_state_flags());
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -6280,7 +6291,7 @@ fn main() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
-                let _ = app.save_window_state(StateFlags::all());
+                let _ = app.save_window_state(persisted_window_state_flags());
                 mark_clean_exit();
                 if let Some(gs) =
                     app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
@@ -7810,6 +7821,17 @@ mod hotkey_tests {
         assert!(should_reopen_main_window(true, true, true));
         // Already visible & unminimized main window needs no redundant show.
         assert!(!should_reopen_main_window(true, true, false));
+    }
+
+    #[test]
+    fn persisted_window_state_flags_exclude_decorations_and_visible() {
+        let flags = persisted_window_state_flags();
+        assert!(flags.contains(StateFlags::SIZE));
+        assert!(flags.contains(StateFlags::POSITION));
+        assert!(flags.contains(StateFlags::MAXIMIZED));
+        assert!(!flags.contains(StateFlags::DECORATIONS));
+        assert!(!flags.contains(StateFlags::VISIBLE));
+        assert!(!flags.contains(StateFlags::FULLSCREEN));
     }
 
     #[test]
