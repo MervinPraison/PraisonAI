@@ -117,7 +117,7 @@ def _governs_network(engine) -> bool:
 def egress_policy_scope(engine):
     """Enforce ``engine.check_network`` on every URL checked in this context.
 
-    The agent tool loop enters this with ``Agent(policy=...)``; build the
+    The agent tool loop enters this with ``agent.policy``; build the
     policy with ``create_network_policy(allow_hosts=[...], deny_hosts=[...])``.
     Engines without ``net:`` rules leave egress unchanged.
     """

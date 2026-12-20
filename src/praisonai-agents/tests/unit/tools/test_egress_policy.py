@@ -82,7 +82,8 @@ def fetch_url(url: str) -> str:
 
 
 def test_agent_tool_calls_run_under_agent_policy():
-    agent = Agent(name="egress", tools=[fetch_url], policy=_engine(allow_hosts=["api.openai.com"]))
+    agent = Agent(name="egress", tools=[fetch_url])
+    agent.policy = _engine(allow_hosts=["api.openai.com"])
     assert agent.execute_tool("fetch_url", {"url": "https://api.openai.com/"}) == "ok"
     assert agent.execute_tool("fetch_url", {"url": "https://evil.example.net/"}) == "blocked"
     result = asyncio.run(agent.execute_tool_async("fetch_url", {"url": "https://evil.example.net/"}))

@@ -1724,7 +1724,7 @@ Write the complete compiled report:"""
         key_token = _tool_retry_key.set(uuid4().hex)
         from ..tools.url_safety import egress_policy_scope
         try:
-            # Network egress rules of Agent(policy=...) apply to the tool body.
+            # Apply the configured agent policy to the tool body.
             with egress_policy_scope(getattr(self, "_policy", None)):
                 result = await self._execute_tool_async_hooked(function_name, arguments, tool_call_id, tools_override)
         finally:
