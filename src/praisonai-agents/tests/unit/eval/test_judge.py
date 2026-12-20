@@ -87,6 +87,7 @@ class TestJudgeClass:
         for value in (
             "N/A (out of 10)", "/10", "[**N/A** / 10]", "[\u00a0/10]",
             "[1-10]", "10-12", "8.5-9", "[**8.5** – 9]", "[8.5 - **9**]",
+            "[8.5] – [9]", "(8.5)-(9)",
         ):
             message.content = f"SCORE: {value}\nREASONING: Insufficient evidence"
             result = judge.run(output="unknown", expected="4")
@@ -95,7 +96,7 @@ class TestJudgeClass:
 
         for value in (
             "8.5/10", "[8.5]", "[**8.5**]", "(`8.5`/10)", "[\u00a08.5]",
-            "8.5 - clear", '"8.5"', "'8.5'",
+            "8.5 - clear", '"8.5"', "'8.5'", "8.5 (-1 penalty)", "[8.5] [-1 penalty]",
         ):
             message.content = f"**SCORE:** {value}\nREASONING: Good match"
             result = judge.run(output="4", expected="4")
