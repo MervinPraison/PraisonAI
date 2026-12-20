@@ -163,6 +163,22 @@ test2,Test Two,Goodbye world"""
         assert test_cases[0].name == "Test One"
         assert test_cases[0].prompts == ["Hello world"]
     
+    def test_parse_csv_with_utf8_bom(self):
+        """A BOM from a spreadsheet export must not hide the first column."""
+        from praisonai.cli.features.csv_test_runner import parse_csv
+
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".csv", delete=False, encoding="utf-8-sig"
+        ) as f:
+            f.write("id,name,prompts\nsmoke_hello,Hello,Say hi\n")
+            f.flush()
+
+            test_cases = parse_csv(Path(f.name))
+
+        assert len(test_cases) == 1
+        assert test_cases[0].id == "smoke_hello"
+        assert test_cases[0].prompts == ["Say hi"]
+    
     def test_parse_json_prompts(self):
         """Test parsing CSV with JSON prompts array."""
         from praisonai.cli.features.csv_test_runner import parse_csv
