@@ -279,26 +279,15 @@ class _ChannelBotOS:
                 return None
             return bot
 
-        bot = self._channel_bots.get(platform)
-        if bot is not None:
-            return bot
         plat_low = platform.lower()
-        # Case-insensitive channel-name lookup mirrors the gateway's prior lookup
-        # so a configured "Telegram" resolves a "telegram" target and vice versa.
-        for name, candidate in self._channel_bots.items():
-            if name.lower() == plat_low:
-                return candidate
-        # Platform-type fallback for single-account named channels (e.g.
-        # ``tg_only`` with ``bot.platform == "telegram"``). Fail closed when
-        # multiple channels share the same platform so an ambiguous bare
-        # platform name never silently misdelivers through the wrong account (#7863).
+        # Check platform-level ambiguity BEFORE bare channel-name shortcuts so
+        # having both "telegram" and "tg_work" (both with platform="telegram")
+        # fails closed on bare "telegram" instead of picking the bare entry (#7863).
         plat_matches = [
             (name, candidate)
             for name, candidate in self._channel_bots.items()
             if str(getattr(candidate, "platform", "") or "").lower() == plat_low
         ]
-        if len(plat_matches) == 1:
-            return plat_matches[0][1]
         if len(plat_matches) > 1:
             names = ", ".join(name for name, _ in plat_matches)
             logger.warning(
@@ -307,6 +296,18 @@ class _ChannelBotOS:
                 platform,
                 names,
             )
+            return None
+
+        bot = self._channel_bots.get(platform)
+        if bot is not None:
+            return bot
+        # Case-insensitive channel-name lookup mirrors the gateway's prior lookup
+        # so a configured "Telegram" resolves a "telegram" target and vice versa.
+        for name, candidate in self._channel_bots.items():
+            if name.lower() == plat_low:
+                return candidate
+        if len(plat_matches) == 1:
+            return plat_matches[0][1]
         return None
 
 
@@ -9165,8 +9166,11 @@ class WebSocketGateway:
         activity = getattr(manager, "_delivery_activity", None)
         if not callable(activity):
             return self
-        channel_name = channel if channel in self._channel_bots else next(
-            (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
+        channel_name = next(
+            (name for name, candidate in self._channel_bots.items() if candidate is bot),
+            channel if channel in self._channel_bots else next(
+                (name for name in self._channel_bots if name.lower() == channel.lower()), channel,
+            ),
         )
         adapter = getattr(bot, "_adapter", None) or bot
         storage_account = getattr(getattr(adapter, "config", None), "account", None) or "default"

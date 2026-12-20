@@ -114,6 +114,7 @@ class SessionContext:
     user_id: str = ""
     user_name: str = ""
     unified_user_id: str = ""
+    account: str = ""
     # New fields for platform awareness
     origin: Optional[Origin] = None
     reachable_targets: Optional[List[ReachableTarget]] = None
@@ -156,6 +157,7 @@ class SessionContext:
             user_id=d.get("user_id", ""),
             user_name=d.get("user_name", ""),
             unified_user_id=d.get("unified_user_id", ""),
+            account=d.get("account", ""),
             origin=origin,
             reachable_targets=targets,
         )
@@ -176,6 +178,7 @@ def set_session_context(
     unified_user_id: str = "",
     origin: Optional[Origin] = None,
     reachable_targets: Optional[List[ReachableTarget]] = None,
+    account: str = "",
 ) -> Token:
     """Set the task-local session context. Returns a token for ``clear``."""
     ctx = SessionContext(
@@ -186,6 +189,7 @@ def set_session_context(
         user_id=user_id,
         user_name=user_name,
         unified_user_id=unified_user_id,
+        account=account,
         origin=origin,
         reachable_targets=reachable_targets,
     )

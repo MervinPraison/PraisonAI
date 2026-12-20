@@ -33,7 +33,11 @@ from praisonaiagents.gateway import (
     ThreadResult,
 )
 
-from .delivery import DeliveryRouter, SessionSource
+from .delivery import (
+    DeliveryRouter,
+    SessionSource,
+    _split_platform_account,
+)
 from ._outbound_media import (
     MediaDeliveryError,
     OutboundMediaPolicy,
@@ -245,13 +249,16 @@ class BotOutboundMessenger:
 
     def _is_attested(self, platform: str, channel_id: str) -> bool:
         """Whether ``platform:channel_id`` is a chat this gateway knows."""
+        target_plat, target_acct = _split_platform_account(platform)
         origin = self._origin
-        if (
-            origin is not None
-            and (origin.platform or "").lower() == platform.lower()
-            and str(origin.channel_id) == str(channel_id)
-        ):
-            return True
+        if origin is not None and str(origin.channel_id) == str(channel_id):
+            orig_plat, orig_parsed_acct = _split_platform_account(origin.platform or "")
+            orig_acct = getattr(origin, "account", None) or orig_parsed_acct
+            if (
+                orig_plat == target_plat
+                and (orig_acct or "").lower() == (target_acct or "").lower()
+            ):
+                return True
         try:
             return bool(self._router.directory.has_channel(platform, str(channel_id)))
         except Exception as e:  # pragma: no cover — defensive, fail closed

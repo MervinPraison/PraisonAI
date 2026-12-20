@@ -393,16 +393,17 @@ class BotOS:
             if cand is not None and str(getattr(cand, "platform", "")).lower() == plat:
                 return cand
             return None
+        # Check ambiguity across BOTH bare and qualified registrations on ``plat``
+        # before returning a bare registration, so registering ``add_bot(a)`` and
+        # ``add_bot(b, account="work")`` fails closed on bare ``get_bot("telegram")``.
+        matches = []
         direct = self._bots.get(plat)
         if direct is not None:
-            return direct
-        # Single-account backward compatibility when the sole bot on ``plat``
-        # was registered under ``plat/<account>``. Fail closed when >1 accounts
-        # exist so a bare platform name never misdelivers through the wrong bot.
-        matches = [
+            matches.append(direct)
+        matches.extend(
             b for key, b in self._bots.items()
             if key.startswith(f"{plat}/")
-        ]
+        )
         if len(matches) == 1:
             return matches[0]
         return None
@@ -954,12 +955,17 @@ class BotOS:
                 else:
                     source = delivery
                 if source.channel and source.channel_id:
+                    src_plat, src_parsed_acct = (
+                        source.channel.split("/", 1)
+                        if "/" in source.channel
+                        else (source.channel, None)
+                    )
                     origin = SessionSource(
-                        platform=source.channel,
+                        platform=src_plat.strip(),
                         channel_id=source.channel_id,
                         user_id=getattr(source, "user_id", None),
                         thread_id=getattr(source, "thread_id", None) or None,
-                        account=getattr(source, "account", None) or None,
+                        account=getattr(source, "account", None) or (src_parsed_acct.strip() if src_parsed_acct else None),
                     )
                     target = "origin"
 

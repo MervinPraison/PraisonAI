@@ -1493,7 +1493,7 @@ class BotSessionManager:
                         for t in targets_data
                     ]
             
-            ctx_token = _set_ctx(
+            _ctx_kwargs = dict(
                 platform=self._platform,
                 chat_id=chat_id,
                 thread_id=thread_id,
@@ -1503,6 +1503,10 @@ class BotSessionManager:
                 origin=origin,
                 reachable_targets=reachable_targets,
             )
+            try:
+                ctx_token = _set_ctx(**_ctx_kwargs, account=self._account or "")
+            except TypeError:
+                ctx_token = _set_ctx(**_ctx_kwargs)
         except Exception:  # pragma: no cover — defensive
             _clear_ctx = None  # type: ignore[assignment]
 

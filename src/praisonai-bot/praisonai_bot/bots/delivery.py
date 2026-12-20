@@ -175,6 +175,23 @@ def _format_route_key(platform: str, account: Optional[str]) -> str:
     return f"{platform}/{account}" if account else platform
 
 
+def _bot_scope_key(platform: str, account: Optional[str], bot: Any) -> str:
+    """Canonical scope key for dead-target tracking based on the resolved bot.
+
+    Ensures bare ``telegram`` and qualified ``telegram/work`` resolving to the
+    same sole bot share one dead-target entry while distinct accounts remain
+    isolated (#7863).
+    """
+    resolved_acct = (
+        account
+        or getattr(bot, "_account", None)
+        or getattr(bot, "_channel_name", None)
+    )
+    if resolved_acct and str(resolved_acct).strip().lower() == platform.lower():
+        resolved_acct = None
+    return _format_route_key(platform, str(resolved_acct).strip() if resolved_acct else None)
+
+
 @dataclass
 class SessionSource:
     """Source information for a message/session."""
@@ -616,7 +633,7 @@ class DeliveryRouter:
         existing = getattr(adapter, "_rate_limiter", None)
         if existing is not None:
             return existing
-        cache_key = _format_route_key(platform, account)
+        cache_key: Any = id(bot) if bot is not None else _format_route_key(platform, account)
         limiter = self._rate_limiters.get(cache_key)
         if limiter is not None:
             return limiter
@@ -626,7 +643,8 @@ class DeliveryRouter:
             limiter = RateLimiter.for_platform(platform)
         except Exception:  # pragma: no cover - defensive
             logger.debug(
-                "DeliveryRouter: rate limiter unavailable for %s", cache_key,
+                "DeliveryRouter: rate limiter unavailable for %s",
+                _format_route_key(platform, account),
                 exc_info=True,
             )
             return None
@@ -789,13 +807,14 @@ class DeliveryRouter:
         # Check if it's a platform[/account] name (use home channel) - BEFORE aliases
         platform_key, account = _split_platform_account(target)
         if platform_key and self._lookup_bot(platform_key, account):
-            home_channel = None
             if account:
+                # Named account must NOT fall back to the bare-platform home,
+                # which may belong to a sibling account on the same platform.
                 home_channel = (
                     self.directory.get_home_channel(f"{platform_key}/{account}")
                     or self.directory.get_home_channel(account)
                 )
-            if not home_channel:
+            else:
                 home_channel = self.directory.get_home_channel(platform_key)
             if home_channel:
                 return (platform_key, account, home_channel, None)
@@ -915,6 +934,7 @@ class DeliveryRouter:
             if not bot:
                 logger.warning(f"DeliveryRouter: platform '{route_key}' not available")
                 return False
+            dead_key = _bot_scope_key(platform, account, bot)
 
             # Outbound secret redaction (Issue #5055): the proactive/scheduled
             # path (agent ``send_message``, continuable deliveries) does NOT pass
@@ -966,9 +986,9 @@ class DeliveryRouter:
             # send through so a recovered target (bot re-added, group restored)
             # can clear itself far sooner than the long TTL would allow.
             if self._dead_targets is not None and self._dead_targets.is_dead(
-                route_key, channel_id
+                dead_key, channel_id
             ):
-                if self._dead_targets.should_reprobe(route_key, channel_id):
+                if self._dead_targets.should_reprobe(dead_key, channel_id):
                     logger.info(
                         "DeliveryRouter: re-probing dead target %s:%s "
                         "(target_reprobe_attempt)",
@@ -1104,7 +1124,7 @@ class DeliveryRouter:
                     )
                     try:
                         self._dead_targets.mark_dead(
-                            route_key, channel_id, reason=reason
+                            dead_key, channel_id, reason=reason
                         )
                     except Exception:
                         logger.debug(
@@ -1131,7 +1151,7 @@ class DeliveryRouter:
             # target (user re-added the bot, group restored) resumes delivery.
             if self._dead_targets is not None:
                 try:
-                    self._dead_targets.clear(route_key, channel_id)
+                    self._dead_targets.clear(dead_key, channel_id)
                 except Exception:
                     logger.debug(
                         "DeliveryRouter: dead-target clear failed", exc_info=True

@@ -7,14 +7,25 @@ scheduled deliveries, and hook replies must all land on the exact account —
 never silently falling back to another account on the same platform.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from praisonai_bot.bots._outbound_messenger import BotOutboundMessenger
 from praisonai_bot.bots._session import BotSessionManager
+from praisonai_bot.bots.bot import Bot
 from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.bots.delivery import DeliveryRouter, SessionSource
 from praisonai_bot.gateway.server import WebSocketGateway, _ChannelBotOS
+
+
+@pytest.fixture(autouse=True)
+def _isolate_home(tmp_path, monkeypatch):
+    """Prevent ChannelDirectory persistence from writing to the developer's home."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
 
 class _AccountBot:
@@ -291,3 +302,154 @@ class TestGatewayMultiAccountRouting:
 
         assert bot._channel_name == "tg_work"
         assert sess._account == "tg_work"
+
+
+class TestReviewRegressionFixes:
+    @pytest.mark.asyncio
+    async def test_outbound_messenger_attests_account_origin_and_refuses_sibling(self):
+        work = _AccountBot("telegram", "work")
+        personal = _AccountBot("telegram", "personal")
+        botos = BotOS()
+        botos.add_bot(work, account="work-bot")
+        botos.add_bot(personal, account="personal-bot")
+
+        origin = SessionSource(platform="telegram", channel_id="c1", account="work-bot")
+        messenger = BotOutboundMessenger(botos.delivery_router, origin=origin)
+
+        # Origin send succeeds even without a pre-populated directory entry.
+        res = await messenger.send("origin", "origin reply")
+        assert res.ok is True
+        assert work.sends == [("c1", "origin reply", None)]
+
+        # Cross-account destination on the same chat_id is NOT attested by work origin.
+        bad = await messenger.send("telegram/personal-bot:c1", "leak")
+        assert bad.ok is False
+        assert personal.sends == []
+
+    def test_bot_attach_gateway_runtime_transfers_account_to_lazy_session(self):
+        bot = Bot("telegram", token="test-token")
+        botos = BotOS()
+        botos.add_bot(bot, account="work-bot")
+        assert bot._account == "work-bot"
+
+        # Simulate lazy adapter build / reconnect creating a fresh session later.
+        fresh_session = BotSessionManager(platform="telegram")
+        fake_adapter = SimpleNamespace(_session=fresh_session)
+        bot._attach_gateway_runtime(fake_adapter)
+        assert fresh_session._account == "work-bot"
+
+    def test_bare_and_named_registrations_fail_closed_on_ambiguous_bare_lookup(self):
+        default_bot = _AccountBot("telegram", "default")
+        work_bot = _AccountBot("telegram", "work")
+
+        botos = BotOS()
+        botos.add_bot(default_bot)
+        botos.add_bot(work_bot, account="work")
+        assert botos.get_bot("telegram") is None
+        assert botos.get_bot("telegram/work") is work_bot
+        assert botos.get_bot("telegram/telegram") is default_bot
+
+        gw_view = _ChannelBotOS({"telegram": default_bot, "tg_work": work_bot})
+        assert gw_view.get_bot("telegram") is None
+        assert gw_view.get_bot("telegram/telegram") is default_bot
+        assert gw_view.get_bot("telegram/tg_work") is work_bot
+        assert gw_view.get_bot("tg_work") is work_bot
+
+    @pytest.mark.asyncio
+    async def test_named_account_home_does_not_fall_back_to_bare_platform_home(self):
+        work = _AccountBot("telegram", "work")
+        botos = BotOS()
+        botos.add_bot(work, account="work-bot")
+        router = botos.delivery_router
+        router.directory.set_home_channel("telegram", "shared-bare-home")
+
+        # Named account has no home of its own -> must fail closed, not use bare home.
+        assert await router.deliver("telegram/work-bot", "no fallback") is False
+        assert work.sends == []
+
+    @pytest.mark.asyncio
+    async def test_sole_bot_shares_dead_target_and_rate_limiter_across_spellings(
+        self, tmp_path
+    ):
+        from praisonai_bot.bots import DeadTargetRegistry
+
+        sole = _AccountBot("discord", "work")
+        botos = BotOS()
+        botos.add_bot(sole, account="work")
+        dead = DeadTargetRegistry(persist_path=tmp_path / "dead.json")
+        router = DeliveryRouter(botos, dead_targets=dead)
+
+        # Bare and qualified routes to the same sole bot share one rate-limiter bucket.
+        assert router._rate_limiter_for("discord", "work") is router._rate_limiter_for(
+            "discord"
+        )
+
+        # Permanent failure via qualified route suppresses later bare route to the same bot.
+        sole._fail_next = RuntimeError("403 Forbidden: Missing Access")
+        assert await router.deliver("discord/work:555", "first") is False
+        assert await router.deliver("discord:555", "second") is False
+        assert sole.sends == []
+
+    def test_delivery_target_roundtrips_account_and_schedule_add_preserves_ctx_account(
+        self, tmp_path
+    ):
+        from praisonaiagents.scheduler.models import DeliveryTarget
+        from praisonaiagents.scheduler.store import FileScheduleStore
+        from praisonaiagents.session.context import (
+            clear_session_context,
+            set_session_context,
+        )
+        from praisonaiagents.tools.schedule_tools import schedule_add, set_store
+
+        dt = DeliveryTarget(channel="telegram", channel_id="100", account="work-bot")
+        assert DeliveryTarget.from_dict(dt.to_dict()).account == "work-bot"
+
+        store = FileScheduleStore(str(tmp_path / "jobs.json"))
+        set_store(store)
+        tok = set_session_context(
+            platform="telegram", chat_id="100", account="work-bot"
+        )
+        try:
+            res = schedule_add(
+                name="work-reminder",
+                schedule="every 10 minutes",
+                message="ping",
+                deliver="origin",
+                channel="telegram",
+                channel_id="100",
+            )
+            assert "added" in res
+        finally:
+            clear_session_context(tok)
+        job = store.get_by_name("work-reminder")
+        assert job is not None and job.origin is not None
+        assert job.origin.account == "work-bot"
+
+    def test_scheduled_delivery_activity_uses_registry_key_for_qualified_channel(self):
+        gw = WebSocketGateway()
+        seen_profiles = []
+
+        class _ActivitySession:
+            def _delivery_activity(
+                self, session_id, chat_id, thread_id, storage_account, profiles
+            ):
+                seen_profiles.append(set(profiles))
+                return (False, 120.0)
+
+        work = _AccountBot("telegram", "work")
+        work._session = _ActivitySession()
+        gw._channel_bots["tg_work"] = work
+        gw._routing_bindings["tg_work"] = [
+            SimpleNamespace(
+                profile="team-a", channel_id="c1", thread_id=None, account=None
+            )
+        ]
+
+        delivery = SimpleNamespace(
+            channel="telegram/tg_work",
+            channel_id="c1",
+            thread_id=None,
+            session_id="s1",
+        )
+        gw._scheduled_delivery_activity(delivery)
+        assert seen_profiles == [{"team-a"}]
