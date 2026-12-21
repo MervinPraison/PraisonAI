@@ -475,3 +475,30 @@ b = 3
 
             assert result["success"] is True
             assert path.read_bytes() == prefix + b"c = 4" + os.linesep.encode() + b"d = 5"
+
+    def test_apply_diff_preserves_literal_cr_in_replacement_payload(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "notes.txt"
+        patch = create_diff_block("old", "replacement\rliteral", start_line=2)
+        for delimiter in ("\n", "\r\n"):
+            path.write_bytes(b"heading\nold\nfooter\n")
+
+            result = apply_diff("notes.txt", patch.replace("\n", delimiter), workspace=str(tmp_path))
+
+            assert result["success"] is True
+            assert path.read_bytes() == b"heading\nreplacement\rliteral\nfooter\n"
+
+    def test_expanding_mixed_ending_tail_preserves_matched_and_adds_native_boundary(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "notes.txt"
+        patch = create_diff_block("old first\nold last", "new first\ninserted\nnew last", start_line=2)
+        for prefix, matched in ((b"heading\n", b"\r\n"), (b"heading\r\n", b"\n")):
+            path.write_bytes(prefix + b"old first" + matched + b"old last")
+
+            result = apply_diff("notes.txt", patch, workspace=str(tmp_path))
+
+            assert result["success"] is True
+            expected = prefix + b"new first" + matched + b"inserted" + os.linesep.encode() + b"new last"
+            assert path.read_bytes() == expected

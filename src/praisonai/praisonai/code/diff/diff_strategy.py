@@ -175,7 +175,9 @@ def parse_diff_blocks(diff_content: str) -> Tuple[List[DiffBlock], Optional[str]
     Returns:
         Tuple of (list of DiffBlock, error message if any)
     """
-    diff_content = normalize_line_endings(diff_content)
+    # The patch grammar uses LF delimiters and accepts CRLF as well. A
+    # lone CR inside a SEARCH or REPLACE payload is content.
+    diff_content = diff_content.replace("\r\n", "\n")
     # Validate format first
     is_valid, error = validate_diff_format(diff_content)
     if not is_valid:
@@ -254,7 +256,8 @@ def apply_search_replace_diff(
     result_endings = re.findall(r'\r\n|\r|\n', original_content)
     # A mixed file has no single style for new lines without a local separator.
     # The public tool historically used the native text-write separator there.
-    line_ending = os.linesep if len(set(result_endings)) > 1 else detect_line_ending(original_content)
+    mixed_endings = len(set(result_endings)) > 1
+    line_ending = os.linesep if mixed_endings else detect_line_ending(original_content)
     normalized_content = normalize_line_endings(original_content)
     has_trailing_newline = normalized_content.endswith('\n')
     result_lines = normalized_content.split('\n')
@@ -427,6 +430,8 @@ def apply_search_replace_diff(
             interior_count = min(len(matched_endings), len(replace_lines)) - 1
             replacement_endings = matched_endings[:interior_count]
             new_ending = matched_endings[0] or line_ending
+            if mixed_endings and not matched_endings[-1]:
+                new_ending = line_ending
             replacement_endings.extend([new_ending] * (len(replace_lines) - interior_count - 1))
             replacement_endings.append(matched_endings[-1])
         result_endings[match_index:match_end] = replacement_endings
