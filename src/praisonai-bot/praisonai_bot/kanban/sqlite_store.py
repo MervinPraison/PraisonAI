@@ -1375,7 +1375,8 @@ class SQLiteKanbanStore:
             return None
 
         task_row = conn.execute(
-            "SELECT consecutive_failures, max_retries, status FROM tasks WHERE id = ?",
+            "SELECT consecutive_failures, max_retries, status, current_run_id "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if not task_row:
@@ -1414,6 +1415,9 @@ class SQLiteKanbanStore:
         limit = self._effective_max_retries(task_row['max_retries'])
         should_unblock = (
             task_row['status'] == TaskStatus.BLOCKED.value
+            # close_run clears its own pointer before reconciliation. Any
+            # current attempt must finish before this task can return to ready.
+            and task_row['current_run_id'] is None
             and reconciled_failures < current_failures
             and reconciled_failures < limit
             and self._was_blocked_by_circuit_breaker(conn, task_id, start_rowid)

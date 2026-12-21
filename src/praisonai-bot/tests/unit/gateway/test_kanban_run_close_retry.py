@@ -309,6 +309,33 @@ def test_completed_successor_clears_reclaim_failure_counted_after_it_started(
     assert runs[successor].outcome == "completed"
 
 
+def test_delayed_success_preserves_block_while_successor_is_in_progress(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    task = store.create_task({"title": "active successor", "status": "running", "max_retries": 1})
+    old_run = store.start_run(task.id)
+    store.close_run(old_run, "failed")
+    success = store.start_run(task.id)
+    store.move_task(task.id, "done")
+    store.move_task(task.id, "ready")
+    store.move_task(task.id, "running")
+    successor = store.start_run(task.id)
+
+    assert store.record_failure(task.id, run_id=old_run) is True
+    assert store.get_task(task.id).status.value == "blocked"
+    store.close_run(success, "completed")
+
+    refreshed = store.get_task(task.id)
+    assert refreshed.consecutive_failures == 0
+    assert refreshed.current_run_id == successor
+    assert refreshed.status.value == "blocked"
+    runs = {run.id: run for run in store.get_runs(task.id)}
+    assert runs[success].outcome == "completed"
+    assert runs[successor].ended_at is None
+
+
 @pytest.mark.parametrize("manual_block", [False, True], ids=["automatic", "manual"])
 def test_delayed_completed_close_reconciles_prior_failures_and_stale_circuit_break(
     tmp_path, monkeypatch, manual_block,
