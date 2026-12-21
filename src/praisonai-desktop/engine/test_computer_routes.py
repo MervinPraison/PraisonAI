@@ -2784,6 +2784,34 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertEqual(body_p.get("code"), "mic_prompt")
         self.assertEqual(prompt_reqs[0], 1)
 
+        # 2b) Unavailable is a missing device / unimplemented capture path, not Listening.
+        class _MicUnavailableBridge:
+            def get_permissions(self):
+                return {
+                    "screen_recording": "granted",
+                    "accessibility": "granted",
+                    "microphone": "unavailable",
+                }
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def close(self):
+                pass
+
+        with mock.patch.object(
+            computer_mod, "_create_bridge_driver", return_value=_MicUnavailableBridge()
+        ):
+            st_u, body_u, _ = self._call_json(
+                "POST",
+                "/computer/voice/start",
+                {"voice_mode": "hands-free"},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_u, 400)
+        self.assertEqual(body_u.get("code"), "mic_unavailable")
+        self.assertNotEqual(body_u.get("voice_state"), "listening")
+
         # 3) PTT mode starts in voice_state="ready" (not "idle")
         class _PttReadyBridge:
             def get_permissions(self):

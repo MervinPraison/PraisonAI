@@ -33,6 +33,70 @@ pub const fn classify_av_authorization_status(raw: isize) -> MicrophonePermissio
     }
 }
 
+/// Map a Windows CapabilityAccessManager consent string plus device presence.
+pub fn classify_windows_mic_consent(
+    consent: Option<&str>,
+    device_present: bool,
+) -> MicrophonePermissionState {
+    if !device_present {
+        return MicrophonePermissionState::Unavailable;
+    }
+    match consent.map(|s| s.trim()) {
+        Some(v) if v.eq_ignore_ascii_case("Allow") => MicrophonePermissionState::Granted,
+        Some(v) if v.eq_ignore_ascii_case("Deny") => MicrophonePermissionState::Denied,
+        Some(v) if v.eq_ignore_ascii_case("Prompt") => MicrophonePermissionState::NotDetermined,
+        Some(_) | None => MicrophonePermissionState::NotDetermined,
+    }
+}
+
+fn microphone_device_present() -> bool {
+    match crate::audio::list_audio_devices() {
+        Ok(devices) => devices.iter().any(|d| d.supports_input),
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey_w = wide(subkey);
+    let value_w = wide(value_name);
+    let mut buf = [0u16; 64];
+    let mut buf_bytes = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_bytes,
+        )
+    };
+    if status != 0 || buf_bytes < 2 {
+        return None;
+    }
+    let chars = (buf_bytes as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..chars.min(buf.len())]))
+}
+
+#[cfg(windows)]
+fn windows_microphone_consent() -> Option<String> {
+    const MIC: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    const NONPACKAGED: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
+    // Desktop Win32 apps are gated by NonPackaged first, then the parent key.
+    read_windows_reg_sz(NONPACKAGED, "Value").or_else(|| read_windows_reg_sz(MIC, "Value"))
+}
+
 /// Minimum macOS major version supporting Core Audio Process Tap (`CATapDescription`).
 pub const PROCESS_TAP_MIN_MAJOR: u32 = 14;
 
@@ -797,9 +861,21 @@ pub fn check_microphone_permission() -> MicrophonePermissionState {
     classify_av_authorization_status(raw_status)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub fn check_microphone_permission() -> MicrophonePermissionState {
-    MicrophonePermissionState::Unavailable
+    classify_windows_mic_consent(
+        windows_microphone_consent().as_deref(),
+        microphone_device_present(),
+    )
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+pub fn check_microphone_permission() -> MicrophonePermissionState {
+    if microphone_device_present() {
+        MicrophonePermissionState::Granted
+    } else {
+        MicrophonePermissionState::Unavailable
+    }
 }
 
 /// Request macOS Microphone TCC permission via `[AVCaptureDevice requestAccessForMediaType:@"soun" completionHandler:]`.
@@ -883,9 +959,27 @@ pub fn request_microphone_permission() -> MicrophonePermissionState {
     check_microphone_permission()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub fn request_microphone_permission() -> MicrophonePermissionState {
-    MicrophonePermissionState::Unavailable
+    let current = check_microphone_permission();
+    if matches!(
+        current,
+        MicrophonePermissionState::Granted | MicrophonePermissionState::Unavailable
+    ) {
+        return current;
+    }
+    // Re-enumerate devices so WASAPI can surface a Windows consent prompt.
+    // Settings is the durable fallback if the prompt cannot run.
+    let _ = crate::audio::list_audio_devices();
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", "ms-settings:privacy-microphone"])
+        .spawn();
+    check_microphone_permission()
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+pub fn request_microphone_permission() -> MicrophonePermissionState {
+    check_microphone_permission()
 }
 
 /// Cache-bypassing live probe for macOS Screen Recording access.
@@ -1054,6 +1148,30 @@ mod tests {
             serialized.as_str(),
             "\"granted\"" | "\"denied\"" | "\"not_determined\"" | "\"restricted\"" | "\"unavailable\""
         ));
+    }
+
+    #[test]
+    fn classifies_windows_microphone_consent_without_using_unavailable_as_a_stub() {
+        assert_eq!(
+            classify_windows_mic_consent(Some("Allow"), true),
+            MicrophonePermissionState::Granted
+        );
+        assert_eq!(
+            classify_windows_mic_consent(Some("Deny"), true),
+            MicrophonePermissionState::Denied
+        );
+        assert_eq!(
+            classify_windows_mic_consent(Some("Prompt"), true),
+            MicrophonePermissionState::NotDetermined
+        );
+        assert_eq!(
+            classify_windows_mic_consent(None, true),
+            MicrophonePermissionState::NotDetermined
+        );
+        assert_eq!(
+            classify_windows_mic_consent(Some("Allow"), false),
+            MicrophonePermissionState::Unavailable
+        );
     }
 
     #[test]
