@@ -3073,16 +3073,12 @@ Your Role: {self.role}
                 if isinstance(self._context_param, _ContextConfig):
                     # Build ManagerConfig from ContextConfig fields
                     manager_config = self._manager_config_from_context_config(self._context_param)
-                    # Check if llm_summarize is enabled in ContextConfig
-                    llm_summarize_enabled = getattr(self._context_param, 'llm_summarize', False)
-                    if llm_summarize_enabled:
-                        manager_config.llm_summarize = True
                     self._context_manager = ContextManager(
                         model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                         config=manager_config,
                         agent_name=self.name or "Agent",
                         session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                        llm_summarize_fn=self._create_llm_summarize_fn() if llm_summarize_enabled else None,
+                        llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
                     )
                 else:
                     self._context_manager = None
@@ -3122,13 +3118,12 @@ Your Role: {self.role}
                 from ..context.models import ContextConfig as _ContextConfig
                 context_config = _ContextConfig(**self._context_param)
                 manager_config = self._manager_config_from_context_config(context_config)
-                llm_summarize_enabled = self._context_param.get('llm_summarize', False)
                 self._context_manager = ContextManager(
                     model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                     config=manager_config,
                     agent_name=self.name or "Agent",
                     session_cache=self._session_dedup_cache,
-                    llm_summarize_fn=self._create_llm_summarize_fn() if llm_summarize_enabled else None,
+                    llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
                 )
             except Exception as e:
                 logger.debug(f"Context dict conversion failed: {e}")
@@ -3150,17 +3145,18 @@ Your Role: {self.role}
         self._context_manager_initialized = True
 
     def _manager_config_from_context_config(self, cc: Any) -> Any:
-        """Build a ManagerConfig from a ContextConfig (single source of truth)."""
-        from ..context import ManagerConfig
-        return ManagerConfig(
-            auto_compact=cc.auto_compact,
-            compact_threshold=cc.compact_threshold,
-            strategy=cc.strategy,
-            output_reserve=cc.output_reserve,
+        """Build a ManagerConfig from a ContextConfig (single source of truth).
+
+        ManagerConfig is ContextConfig, so copy every field and only map the
+        aliases the manager reads.
+        """
+        import dataclasses
+        monitor = getattr(cc, "monitor", None)
+        return dataclasses.replace(
+            cc,
             default_tool_output_max=cc.tool_output_max,  # Map field name
             protected_tools=list(cc.protected_tools),
-            keep_recent_turns=cc.keep_recent_turns,
-            monitor_enabled=cc.monitor.enabled if cc.monitor else False,
+            monitor_enabled=bool(cc.monitor_enabled or getattr(monitor, "enabled", False)),
         )
 
     def _create_llm_summarize_fn(self) -> Optional[Callable]:
