@@ -12,12 +12,14 @@
 //!   fail-safe, 5-second hook rotation, and CJK IME / Gamepad filters.
 //! - [`canvas_d2d`]: Native layered click-through overlay canvas with `UpdateLayeredWindowIndirect`
 //!   dirty bands, `GetWindowDisplayAffinity` verification, 1.5px 4-state border, and reduced motion.
+//! - [`permissions`]: Windows microphone privacy consent AND-gate and WinMM capture-device check.
 
 pub mod canvas_d2d;
 pub mod capture;
 pub mod dpi;
 pub mod hooks;
 pub mod input;
+pub(crate) mod permissions;
 pub mod uia;
 
 pub use canvas_d2d::WinOverlayCanvas;

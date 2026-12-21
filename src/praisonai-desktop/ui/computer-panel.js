@@ -2937,7 +2937,15 @@
         const rawCode = String(
           (res.data && (res.data.code || res.data.state || res.data.voice_state || res.data.reason)) || '',
         ).toLowerCase();
-        if (rawCode.includes('mic') || rawCode.includes('permission') || res.status === 403) {
+        if (rawCode === 'mic_unavailable') {
+          state.voiceState = 'error';
+          state.permissions.microphone = 'unavailable';
+          renderPermissions();
+        } else if (rawCode === 'mic_prompt') {
+          state.voiceState = 'off';
+          state.permissions.microphone = 'prompt';
+          renderPermissions();
+        } else if (rawCode.includes('mic') || rawCode.includes('permission') || res.status === 403) {
           state.voiceState = 'mic_denied';
           state.permissions.microphone = 'denied';
           renderPermissions();
@@ -2954,7 +2962,9 @@
             ? 'Microphone permission denied. Grant Microphone access below.'
             : state.voiceState === 'no_stt'
               ? 'Speech-to-text is unavailable. Configure a local or cloud STT model.'
-              : 'Could not start voice listening.',
+              : rawCode === 'mic_unavailable'
+                ? 'No microphone device is available. Connect a microphone and try again.'
+                : 'Could not start voice listening.',
         );
         renderVoiceControls();
         return false;
