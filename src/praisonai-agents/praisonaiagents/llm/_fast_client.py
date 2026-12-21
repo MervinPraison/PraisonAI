@@ -522,7 +522,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
 
 # Threaded sends whose caller gave up but whose request still runs. While any exist, new
 # calls in this process take the async path, so repeated cancellations can't pile up
-# threads and sockets. Each one ends when its request ends or hits the transport timeout.
+# threads and sockets. Each one ends when its request ends or a socket operation times
+# out (the timeout is per operation, not a total deadline).
 _abandoned_sends = set()
 _abandoned_lock = threading.Lock()
 
@@ -547,7 +548,7 @@ async def _in_thread(fn, *args):
     """``await fn(*args)`` run on a daemon thread, in a copy of the caller's context: unlike
     the loop's executor, a call still running when the caller is cancelled never delays
     interpreter exit. A call cancelled before the thread starts it is skipped; one already
-    running is not stopped: it runs until it ends or hits the transport timeout, and its
+    running is not stopped: it runs until it ends or a socket operation times out, and its
     outcome is dropped."""
     loop = asyncio.get_running_loop()
     future = loop.create_future()

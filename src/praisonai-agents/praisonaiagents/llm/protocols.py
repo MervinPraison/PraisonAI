@@ -289,7 +289,8 @@ class LLMTransportProtocol(Protocol):
     optional class attribute ``send_in_thread = True``: a sync caller's single call
     then runs ``send()`` in a thread instead of awaiting ``asend()``. If that caller
     is cancelled, the thread's request is not stopped: it runs until it ends or
-    reaches ``timeout``, and its result is dropped.
+    one socket operation exceeds ``timeout`` (a per-operation limit), and its
+    result is dropped.
     """
 
     def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,
