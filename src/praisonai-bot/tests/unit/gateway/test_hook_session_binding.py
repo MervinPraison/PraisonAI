@@ -297,26 +297,40 @@ async def test_hook_serializes_same_session_and_overlaps_distinct_sessions():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rate_limited", [False, True])
 async def test_hook_clone_preserves_configured_backend_without_sharing_it(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, rate_limited
 ):
     from praisonaiagents.llm.llm import LLM
+    from praisonaiagents.llm.rate_limiter import RateLimiter
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
     monkeypatch.chdir(tmp_path)
-    backend = LLM(model="openai/gpt-4o-mini", base_url="https://provider.example.test/v1")
+    limiter = RateLimiter(requests_per_minute=60) if rate_limited else None
+    backend = LLM(
+        model="openai/gpt-4o-mini",
+        base_url="https://provider.example.test/v1",
+        rate_limiter=limiter,
+    )
     agent = Agent(name="sandbox", llm=backend, output="silent")
     gateway = _make_gateway("sandbox", agent)
+    configured_backends = []
 
     async def record(clone, message):
         configured = clone.llm_instance
         assert configured is not backend
         assert configured.base_url == backend.base_url
+        assert configured._rate_limiter is limiter
+        assert configured.extra_settings["rate_limiter"] is limiter
+        assert configured._agent_history_append.__self__ is clone
+        configured_backends.append(configured)
         return "ok"
 
     gateway._dispatch_agent_turn = record
-    result = await gateway._run_hook(_make_hook(), {"item": "A", "text": "hello"})
-    assert result["ok"] is True
+    for item in ("A", "B"):
+        result = await gateway._run_hook(_make_hook(), {"item": item, "text": "hello"})
+        assert result["ok"] is True
+    assert configured_backends[0] is not configured_backends[1]
     assert backend._agent_history_append.__self__ is agent
 
 
