@@ -531,6 +531,21 @@ def is_gpt6_luna_model(model_name: str) -> bool:
     return model == "gpt-6-luna" or model.startswith("gpt-6-luna-")
 
 
+def is_gpt6_model(model_name: str) -> bool:
+    """Check if a model belongs to the GPT-6 family (with or without provider prefix).
+
+    Matches ``gpt-6``, ``gpt-6-luna``, ``gpt-6.1-terra``, ``gpt-6.2-sol``,
+    ``gpt-6.2-astra``, and dated snapshots (e.g. ``gpt-6.2-sol-2026-11-01``).
+    All GPT-6 variants share the same ``/v1/chat/completions`` ``reasoning_effort``
+    contract (function tools or custom sampling require ``reasoning_effort="none"``
+    unless a non-none effort is explicitly requested, and ``"minimal"`` is rejected).
+    """
+    if not model_name or not isinstance(model_name, str):
+        return False
+    model = model_name.split("/")[-1].lower()
+    return model == "gpt-6" or model.startswith(("gpt-6-", "gpt-6."))
+
+
 @lru_cache(maxsize=256)
 def is_reasoning_model(model_name: str) -> bool:
     """
