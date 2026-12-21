@@ -1747,6 +1747,59 @@ author: override-author
 class TestCLIToolsDoctor:
     """CLI tests for tools doctor command."""
     
+    @pytest.mark.parametrize("flags", [[], ["--json"]])
+    def test_console_tools_doctor_diagnoses_once(self, flags, monkeypatch, capsys, tmp_path):
+        import json
+        import sys
+
+        from praisonai.__main__ import main
+        from praisonai.templates.tools_doctor import ToolsDoctor
+
+        diagnosis = {
+            "praisonai_tools_installed": False,
+            "praisonaiagents_installed": True,
+            "builtin_tools": ["calculator"],
+            "praisonai_tools_available": [],
+            "custom_tools_dirs": [],
+            "tool_dependencies": {},
+            "issues": [],
+        }
+        calls = []
+
+        def diagnose(_doctor):
+            calls.append(True)
+            return diagnosis
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
+        monkeypatch.setattr(sys, "argv", ["praisonai", "tools", "doctor", *flags])
+
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+        assert exc.value.code == 0
+        assert len(calls) == 1
+        output = capsys.readouterr().out
+        if flags:
+            assert json.loads(output) == diagnosis
+        else:
+            assert "PraisonAI Tools Doctor" in output
+            assert "calculator" in output
+
+    def test_tools_doctor_reports_missing_wrapper(self, monkeypatch):
+        import sys
+
+        from praisonai_code.cli.commands.tools import app
+        from typer.testing import CliRunner
+
+        monkeypatch.setitem(sys.modules, "praisonai.cli.features.tools", None)
+
+        result = CliRunner().invoke(app, ["doctor"])
+
+        assert result.exit_code == 1
+        assert "Install the full wrapper: pip install praisonai" in result.output
+
     def test_cli_doctor_runs(self):
         """Test that CLI doctor command runs."""
         from praisonai.cli.features.tools import ToolsHandler
