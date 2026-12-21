@@ -1782,6 +1782,33 @@ class TestCLIToolsDoctor:
             # If not JSON, check for expected content
             assert "tools" in output.lower()
 
+    @pytest.mark.parametrize("args", [[], ["--json"]])
+    def test_cli_doctor_diagnoses_once(self, args, capsys):
+        """The doctor probe runs once; output and return value share it (#7846)."""
+        from unittest.mock import patch
+
+        from praisonai.cli.features.tools import ToolsHandler
+        from praisonai.templates.tools_doctor import ToolsDoctor
+
+        real_diagnose = ToolsDoctor.diagnose
+        calls = []
+
+        def counting_diagnose(self):
+            calls.append(1)
+            return real_diagnose(self)
+
+        with patch.object(ToolsDoctor, "diagnose", counting_diagnose):
+            result = ToolsHandler().action_doctor(args)
+
+        assert len(calls) == 1
+        assert "praisonai_tools_installed" in result
+        output = capsys.readouterr().out
+        doctor = ToolsDoctor()
+        expected = (
+            doctor.diagnose_json(result) if args else doctor.diagnose_human(result)
+        )
+        assert output == expected + "\n"
+
 
 # Run tests
 if __name__ == "__main__":
