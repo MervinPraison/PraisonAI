@@ -121,7 +121,7 @@ export function fnmatch(name: string, pattern: string): boolean {
 
 /** Escape a string for literal use inside a RegExp (Python `re.escape`). */
 function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+  return text.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
 }
 
 /** `os.path.basename` for an already `/`-normalised path (empty for `a/b/`). */
@@ -502,7 +502,8 @@ export class IgnoreMatcher {
       }
       if (directoryOnly) parts.push('/.*');
       try {
-        const regex = new RegExp(`^(?:${parts.join('')})$`, 's');
+        // Python matches a single Unicode code point for ? and classes.
+        const regex = new RegExp(`^(?:${parts.join('')})$`, 'su');
         // Absolute paths match at any component boundary; relative
         // paths stay anchored. A matched directory also excludes
         // everything under it (ancestor-prefix test).

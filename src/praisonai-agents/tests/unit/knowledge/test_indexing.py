@@ -160,6 +160,17 @@ class TestIgnoreMatcher:
         assert matcher.should_ignore("debug.log") is True
         assert matcher.should_ignore("important.log") is False
 
+    def test_recursive_patterns_match_one_unicode_code_point(self):
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        wildcard = IgnoreMatcher(patterns=["**/team-?.txt"])
+        assert wildcard.should_ignore("notes/team-😀.txt")
+        assert not wildcard.should_ignore("notes/team-😀a.txt")
+
+        glob_class = IgnoreMatcher(patterns=["**/team-[😀].txt"])
+        assert glob_class.should_ignore("team-😀.txt")
+        assert not glob_class.should_ignore("team-😃.txt")
+
     def test_double_star_patterns(self):
         """** matches zero or more directories, anchored to the whole path."""
         from praisonaiagents.knowledge.indexing import IgnoreMatcher

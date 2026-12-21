@@ -267,6 +267,16 @@ describe('IgnoreMatcher', () => {
     expect(neg.shouldIgnore('aab.txt')).toBe(true);
   });
 
+  it('matches one Unicode code point in recursive patterns', () => {
+    const wildcard = new IgnoreMatcher(['**/team-?.txt']);
+    expect(wildcard.shouldIgnore('notes/team-😀.txt')).toBe(true);
+    expect(wildcard.shouldIgnore('notes/team-😀a.txt')).toBe(false);
+
+    const globClass = new IgnoreMatcher(['**/team-[😀].txt']);
+    expect(globClass.shouldIgnore('team-😀.txt')).toBe(true);
+    expect(globClass.shouldIgnore('team-😃.txt')).toBe(false);
+  });
+
   it('normalises Windows separators and matches path segments', () => {
     const m = new IgnoreMatcher(['tmp']);
     expect(m.shouldIgnore('a\\tmp\\file.txt')).toBe(true);
