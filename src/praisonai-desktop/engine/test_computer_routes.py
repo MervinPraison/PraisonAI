@@ -3154,6 +3154,261 @@ class ComputerRoutesTests(unittest.TestCase):
         server._agents.clear()
         server._reset_chat_guide_computer_tools()
 
+    def test_chat_guide_toctou_gen_driver_close_overlay_reset_and_routes(self):
+        mgr = computer_mod.get_manager(server.DATA_DIR)
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
+        # Baseline: idle, host, unscoped, local_only=False
+        st0, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": [], "local_only": False, "execution_target": "host"},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st0, 200)
+        mgr._session_mgr.state = "idle"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+
+        # 1) Fix A: Post-call TOCTOU policy flip & retired generation guard
+        underlying_calls: list[str] = []
+
+        def observe_screen_visual_toctou_scope():
+            underlying_calls.append("scope_flip")
+            # Simulate policy changing mid-capture via POST /computer/session while screenshot runs
+            st_mid, _, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"app_scope": ["Safari"]},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_mid, 200)
+            return {"ok": True, "image_b64": "SECRET-FRAME-MUST-NOT-LEAK"}
+
+        def observe_screen_toctou_retire():
+            underlying_calls.append("retire_flip")
+            # Simulate bridge rebind / reset retiring the tool mid-capture
+            server._reset_chat_guide_computer_tools()
+            return {"ok": True, "frame": "STALE-RETIRED-FRAME"}
+
+        def guide_highlight_noop():
+            underlying_calls.append("highlight")
+            return {"ok": True, "highlighted": True}
+
+        wrapped_scope = server._wrap_chat_guide_fallback_tool(
+            observe_screen_visual_toctou_scope, expected_local_only=False
+        )
+        res_toctou = wrapped_scope()
+        self.assertEqual(underlying_calls, ["scope_flip"])
+        self.assertFalse(res_toctou.get("ok"))
+        self.assertTrue(res_toctou.get("paused"))
+        self.assertEqual(res_toctou.get("reason"), "computer_policy_changed")
+        self.assertNotIn("image_b64", res_toctou)
+
+        # Restore empty scope; test mid-call retirement discards captured frame
+        st_clr_scope, _, _ = self._call_json(
+            "POST",
+            "/computer/session",
+            {"app_scope": []},
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(st_clr_scope, 200)
+        wrapped_retire = server._wrap_chat_guide_fallback_tool(
+            observe_screen_toctou_retire, expected_local_only=False
+        )
+        wrapped_pre_retired = server._wrap_chat_guide_fallback_tool(
+            guide_highlight_noop, expected_local_only=False
+        )
+        res_mid_retire = wrapped_retire()
+        self.assertEqual(underlying_calls, ["scope_flip", "retire_flip"])
+        self.assertFalse(res_mid_retire.get("ok"))
+        self.assertTrue(res_mid_retire.get("paused"))
+        self.assertEqual(res_mid_retire.get("reason"), "chat_guide_retired")
+        self.assertNotIn("frame", res_mid_retire)
+
+        # Tool wrapped before the reset is now retired BEFORE call (underlying never invoked)
+        res_pre_retire = wrapped_pre_retired()
+        self.assertEqual(underlying_calls, ["scope_flip", "retire_flip"])
+        self.assertFalse(res_pre_retire.get("ok"))
+        self.assertEqual(res_pre_retire.get("reason"), "chat_guide_retired")
+
+        # 2) Fix B: Replacing / resetting _CHAT_GUIDE_COMPUTER_TOOLS closes ONLY driver.close()
+        #    OUTSIDE _CHAT_GUIDE_LOCK, NEVER calling tools.close() / stop_computer_session().
+        events: list[tuple[str, str, bool]] = []
+
+        class _FakeDriver:
+            def __init__(self, tag: str):
+                self.tag = tag
+
+            def close(self):
+                # Must be called outside _CHAT_GUIDE_LOCK (non-blocking acquire succeeds)
+                lock_free = server._CHAT_GUIDE_LOCK.acquire(blocking=False)
+                if lock_free:
+                    server._CHAT_GUIDE_LOCK.release()
+                events.append(("driver.close", self.tag, lock_free))
+
+        class _FakeOverlay:
+            def __init__(self):
+                self._is_open = True
+
+        class _FakeCT:
+            def __init__(self, tag: str, local_only: bool = False):
+                self.tag = tag
+                self.local_only = local_only
+                self.driver = _FakeDriver(tag)
+                self.overlay = _FakeOverlay()
+                self.engine = type("_FakeEngine", (), {"overlay": _FakeOverlay()})()
+
+            def close(self):
+                events.append(("ct.close", self.tag, False))
+                raise AssertionError("ComputerTools.close() must NEVER be called")
+
+            def stop_computer_session(self):
+                events.append(("ct.stop", self.tag, False))
+                raise AssertionError("stop_computer_session() must NEVER be called")
+
+            def get_tools(self, visual=True):
+                return [guide_highlight_noop]
+
+        created: list[_FakeCT] = []
+
+        def _make_ct(**kwargs):
+            inst = _FakeCT(f"ct-{len(created) + 1}", local_only=bool(kwargs.get("local_only")))
+            created.append(inst)
+            return inst
+
+        server._reset_chat_guide_computer_tools()
+        with mock.patch.object(computer_mod, "_create_computer_tools", side_effect=_make_ct):
+            ct1 = server._chat_guide_computer_tools(local_only=False)
+            self.assertIs(ct1, created[0])
+            # Flipping local_only closes ct1.driver.close() outside lock without ct1.close()
+            ct2 = server._chat_guide_computer_tools(local_only=True)
+            self.assertIs(ct2, created[1])
+            self.assertEqual(events, [("driver.close", "ct-1", True)])
+
+            # Reset closes ct2.driver.close() outside lock without ct2.close()
+            server._reset_chat_guide_computer_tools()
+            self.assertEqual(
+                events,
+                [("driver.close", "ct-1", True), ("driver.close", "ct-2", True)],
+            )
+
+            # Mid-construction reset discards new instance and closes its driver safely
+            def _make_ct_interrupted(**kwargs):
+                server._reset_chat_guide_computer_tools()
+                return _make_ct(**kwargs)
+
+            with mock.patch.object(
+                computer_mod, "_create_computer_tools", side_effect=_make_ct_interrupted
+            ):
+                self.assertIsNone(server._chat_guide_computer_tools(local_only=False))
+            self.assertEqual(
+                events[-1],
+                ("driver.close", "ct-3", True),
+                "Discarded pre-invalidation instance must close its driver outside lock",
+            )
+
+            # 3) Fix B + Fix C: Stale overlay._is_open reset & eviction before HTTP 200
+            #    on POST /computer/session and trailing-slash POST /computer/session/
+            ct4 = server._chat_guide_computer_tools(local_only=False)
+            self.assertTrue(ct4.overlay._is_open)
+            self.assertTrue(ct4.engine.overlay._is_open)
+            server._agents["chat-trail\x00chat_guide"] = object()
+
+            orig_dispatch = computer_mod.dispatch
+            seen_before_http_flush: list = []
+
+            def _spy_dispatch(handler, method, route, **kwargs):
+                # Pre-dispatch eviction must have already cleared the seeded agent & overlay flag
+                self.assertFalse(any("\x00chat_guide" in k for k in server._agents))
+                self.assertFalse(ct4.overlay._is_open)
+                # Simulate a concurrent Chat turn re-seeding during mgr.update_session
+                server._agents["chat-mid-dispatch\x00chat_guide"] = object()
+                ct4.overlay._is_open = True
+                orig_send_resp = handler.send_response
+
+                def _check_before_http_headers(code, message=None):
+                    seen_before_http_flush.append(
+                        (
+                            code,
+                            any("\x00chat_guide" in k for k in server._agents),
+                            ct4.overlay._is_open,
+                        )
+                    )
+                    return orig_send_resp(code, message)
+
+                handler.send_response = _check_before_http_headers
+                return orig_dispatch(handler, method, route, **kwargs)
+
+            with mock.patch.object(computer_mod, "dispatch", side_effect=_spy_dispatch):
+                st_stop, _, _ = self._call_json(
+                    "POST",
+                    "/computer/session/",
+                    {"action": "stop"},
+                    headers=self._auth_headers(),
+                )
+            self.assertEqual(st_stop, 200)
+            self.assertEqual(
+                seen_before_http_flush,
+                [(200, False, False)],
+                "POST /computer/session/ must evict chat_guide agents and clear overlay._is_open before HTTP 200 headers are sent",
+            )
+            self.assertFalse(ct4.overlay._is_open)
+            self.assertFalse(ct4.engine.overlay._is_open)
+            self.assertFalse(any("\x00chat_guide" in k for k in server._agents))
+
+        # 4) Fix D: POST /reset with non-string session must not raise TypeError
+        server._agents["keep-me"] = object()
+        server._agents["keep-me\x00nocomp"] = object()
+        for bad_session in (None, 123, ["a"], {"k": "v"}):
+            st_r, body_r, _ = self._call_json(
+                "POST",
+                "/reset",
+                {"session": bad_session},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_r, 200, f"POST /reset with session={bad_session!r} must return 200")
+            self.assertTrue(body_r.get("ok"))
+        self.assertIn("keep-me", server._agents)
+        self.assertIn("keep-me\x00nocomp", server._agents)
+
+        # 5) Fix E: Non-regular computer_config.json (FIFO / directory) fails closed without hanging
+        mgr_key = str(pathlib.Path(server.DATA_DIR).resolve())
+        cfg_path = server.DATA_DIR / "computer_config.json"
+        saved_mgr = computer_mod._MANAGERS.pop(mgr_key, None)
+        saved_cfg = cfg_path.read_bytes() if cfg_path.is_file() else None
+        try:
+            if cfg_path.exists() or cfg_path.is_symlink():
+                cfg_path.unlink()
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(cfg_path)
+                self.assertFalse(
+                    server._chat_guide_fallback_allowed(),
+                    "FIFO computer_config.json must fail closed immediately without blocking",
+                )
+                cfg_path.unlink()
+            cfg_path.mkdir()
+            self.assertFalse(
+                server._chat_guide_fallback_allowed(),
+                "Directory computer_config.json must fail closed",
+            )
+            cfg_path.rmdir()
+        finally:
+            if cfg_path.is_dir():
+                cfg_path.rmdir()
+            elif cfg_path.exists() or cfg_path.is_symlink():
+                cfg_path.unlink()
+            if saved_cfg is not None:
+                cfg_path.write_bytes(saved_cfg)
+            if saved_mgr is not None:
+                computer_mod._MANAGERS[mgr_key] = saved_mgr
+                saved_mgr._session_mgr.state = "idle"
+                saved_mgr._session_mgr.app_scope = []
+
+        server._agents.clear()
+        server._reset_chat_guide_computer_tools()
+
     def test_local_only_bypass_resistance_models_task_knowledge_and_builtin_tools(self):
         # 1) Bare cloud model names with :tag and non-OpenAI cloud models on loopback must be rejected
         for cloud_model in (

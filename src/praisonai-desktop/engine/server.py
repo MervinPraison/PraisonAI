@@ -2328,13 +2328,57 @@ def _evict_chat_guide_agents() -> None:
             _agents.pop(k, None)
 
 
+def _close_chat_guide_driver(tools_obj) -> None:
+    """Best-effort close ONLY the underlying driver of a retired ComputerTools instance.
+
+    Never call ``tools_obj.close()`` because ``ComputerTools.close()`` aliases
+    ``stop_computer_session()`` which releases OS modifiers and clears overlays.
+    """
+    if tools_obj is None:
+        return
+    driver = getattr(tools_obj, "driver", None)
+    close_fn = getattr(driver, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug(
+                "chat guide retired driver close failed: %s", exc
+            )
+
+
+def _mark_chat_guide_overlay_closed() -> None:
+    """Reset cached Guide overlay ``_is_open`` so future highlights re-open native canvases."""
+    with _CHAT_GUIDE_LOCK:
+        cached = _CHAT_GUIDE_COMPUTER_TOOLS
+    if cached is None:
+        return
+    seen = set()
+    for overlay in (
+        getattr(cached, "overlay", None),
+        getattr(getattr(cached, "engine", None), "overlay", None),
+    ):
+        if overlay is None or id(overlay) in seen:
+            continue
+        seen.add(id(overlay))
+        if hasattr(overlay, "_is_open"):
+            try:
+                overlay._is_open = False
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "chat guide overlay _is_open reset failed: %s", exc
+                )
+
+
 def _reset_chat_guide_computer_tools() -> None:
     """Drop the cached idle Guide ComputerTools instance and any chat-guide agents."""
     global _CHAT_GUIDE_COMPUTER_TOOLS, _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY, _CHAT_GUIDE_GEN
     with _CHAT_GUIDE_LOCK:
+        old = _CHAT_GUIDE_COMPUTER_TOOLS
         _CHAT_GUIDE_COMPUTER_TOOLS = None
         _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
         _CHAT_GUIDE_GEN += 1
+    _close_chat_guide_driver(old)
     _evict_chat_guide_agents()
 
 
@@ -2403,9 +2447,11 @@ def _chat_guide_fallback_allowed() -> bool:
             )
             return False
     cfg_path = DATA_DIR / "computer_config.json"
-    if not cfg_path.exists() and not cfg_path.is_symlink():
-        return True
     try:
+        if not cfg_path.exists() and not cfg_path.is_symlink():
+            return True
+        if not cfg_path.is_file():
+            return False
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return False
@@ -2444,6 +2490,7 @@ def _chat_guide_computer_tools(local_only: bool = False):
 
     want_local_only = bool(local_only)
     evict_agents = False
+    old_to_close = None
     with _CHAT_GUIDE_LOCK:
         cached = _CHAT_GUIDE_COMPUTER_TOOLS
         cached_local_only = _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY
@@ -2458,12 +2505,15 @@ def _chat_guide_computer_tools(local_only: bool = False):
         if cached is not None or (
             cached_local_only is not None and cached_local_only != want_local_only
         ):
+            old_to_close = cached
             _CHAT_GUIDE_COMPUTER_TOOLS = None
             _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = None
             _CHAT_GUIDE_GEN += 1
             evict_agents = True
         gen = _CHAT_GUIDE_GEN
 
+    if old_to_close is not None:
+        _close_chat_guide_driver(old_to_close)
     if evict_agents:
         _evict_chat_guide_agents()
 
@@ -2482,6 +2532,9 @@ def _chat_guide_computer_tools(local_only: bool = False):
         return None
 
     evict_after = False
+    replaced_old = None
+    discard_new = None
+    result_obj = tools_obj
     with _CHAT_GUIDE_LOCK:
         cached = _CHAT_GUIDE_COMPUTER_TOOLS
         if (
@@ -2489,39 +2542,61 @@ def _chat_guide_computer_tools(local_only: bool = False):
             and _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY == want_local_only
             and not getattr(cached, "stopped", False)
         ):
-            return cached
-        if _CHAT_GUIDE_GEN != gen:
+            discard_new = tools_obj
+            result_obj = cached
+        elif _CHAT_GUIDE_GEN != gen:
             # Reset (e.g. bridge rebind) or local_only flip occurred during
             # unlocked construction; discard this pre-invalidation instance.
-            return None
-        if cached is not None:
-            evict_after = True
-        _CHAT_GUIDE_COMPUTER_TOOLS_REV += 1
-        try:
-            tools_obj._praison_tools_rev = f"chat-guide-{_CHAT_GUIDE_COMPUTER_TOOLS_REV}"
-        except Exception as exc:  # noqa: BLE001
-            logging.getLogger(__name__).debug(
-                "chat guide tools rev tag skipped: %s", exc
-            )
-        _CHAT_GUIDE_COMPUTER_TOOLS = tools_obj
-        _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = want_local_only
+            discard_new = tools_obj
+            result_obj = None
+        else:
+            if cached is not None:
+                replaced_old = cached
+                evict_after = True
+            _CHAT_GUIDE_COMPUTER_TOOLS_REV += 1
+            try:
+                tools_obj._praison_tools_rev = f"chat-guide-{_CHAT_GUIDE_COMPUTER_TOOLS_REV}"
+                tools_obj._praison_guide_gen = gen
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "chat guide tools rev tag skipped: %s", exc
+                )
+            _CHAT_GUIDE_COMPUTER_TOOLS = tools_obj
+            _CHAT_GUIDE_COMPUTER_TOOLS_LOCAL_ONLY = want_local_only
 
+    if discard_new is not None:
+        _close_chat_guide_driver(discard_new)
+    if replaced_old is not None:
+        _close_chat_guide_driver(replaced_old)
     if evict_after:
         _evict_chat_guide_agents()
-    return tools_obj
+    return result_obj
 
 
 def _tool_callable_name(tool) -> str:
     return str(getattr(tool, "__name__", None) or getattr(tool, "name", None) or "")
 
 
-def _chat_guide_fallback_block_reason(*, expected_local_only: bool):
-    """Re-verify live Computer policy before executing an idle Chat-Guide fallback tool.
+def _chat_guide_fallback_block_reason(*, expected_local_only: bool, bound_gen=None):
+    """Re-verify live Computer policy before and after executing a Chat-Guide fallback tool.
 
-    Guards against mid-turn policy changes (App Scope added, execution_target
-    switched to Docker/Lume, session paused or started, or Local-Only Privacy
-    Lock toggled while Chat is waiting for the model).
+    Guards against mid-turn or mid-call policy changes (bridge rebind/reset,
+    App Scope added, execution_target switched to Docker/Lume, session paused
+    or started, or Local-Only Privacy Lock toggled).
     """
+    if bound_gen is not None:
+        with _CHAT_GUIDE_LOCK:
+            current_gen = _CHAT_GUIDE_GEN
+        if current_gen != bound_gen:
+            return {
+                "ok": False,
+                "paused": True,
+                "reason": "chat_guide_retired",
+                "error": (
+                    "Idle Chat screen fallback was retired (bridge rebound or reset); "
+                    "refusing stale screen fallback call. Retry on the next message."
+                ),
+            }
     _sid, _mode, active_tools = _active_computer_session_tools()
     if active_tools is not None:
         return {
@@ -2557,18 +2632,29 @@ def _chat_guide_fallback_block_reason(*, expected_local_only: bool):
     return None
 
 
-def _wrap_chat_guide_fallback_tool(tool, *, expected_local_only: bool):
-    """Wrap an idle Chat-Guide fallback callable to re-check policy on every call."""
+def _wrap_chat_guide_fallback_tool(tool, *, expected_local_only: bool, bound_gen=None):
+    """Wrap an idle Chat-Guide fallback callable to re-check policy before and after every call."""
+    if bound_gen is None:
+        with _CHAT_GUIDE_LOCK:
+            bound_gen = _CHAT_GUIDE_GEN
     assigned = tuple(a for a in functools.WRAPPER_ASSIGNMENTS if hasattr(tool, a))
 
     @functools.wraps(tool, assigned=assigned)
     def _guarded_chat_guide_tool(*args, **kwargs):
         blocked = _chat_guide_fallback_block_reason(
-            expected_local_only=expected_local_only
+            expected_local_only=expected_local_only,
+            bound_gen=bound_gen,
         )
         if blocked is not None:
             return blocked
-        return tool(*args, **kwargs)
+        result = tool(*args, **kwargs)
+        blocked_after = _chat_guide_fallback_block_reason(
+            expected_local_only=expected_local_only,
+            bound_gen=bound_gen,
+        )
+        if blocked_after is not None:
+            return blocked_after
+        return result
 
     if hasattr(tool, "name") and not hasattr(_guarded_chat_guide_tool, "name"):
         _guarded_chat_guide_tool.name = tool.name
@@ -2606,8 +2692,13 @@ def _extend_agent_tools_with_computer(
             if fallback_local_only is None
             else bool(fallback_local_only)
         )
+        bound_gen = getattr(comp_tools, "_praison_guide_gen", None)
         raw_tools = [
-            _wrap_chat_guide_fallback_tool(t, expected_local_only=expected_lo)
+            _wrap_chat_guide_fallback_tool(
+                t,
+                expected_local_only=expected_lo,
+                bound_gen=bound_gen,
+            )
             for t in raw_tools
             if _tool_callable_name(t) in _CHAT_GUIDE_SAFE_TOOL_NAMES
         ]
@@ -3242,6 +3333,23 @@ class Handler(BaseHTTPRequestHandler):
     def _computer_dispatch(self, method: str, route: str) -> None:
         """Lazily dispatch /computer/* routes to engine/computer.py."""
         _computer = _import_computer_module()
+        clean_route = route.rstrip("/")
+        is_session_mutation = (
+            clean_route == "/computer/session"
+            and method in ("POST", "PUT", "PATCH", "DELETE")
+        )
+        had_inst_json = "_json" in self.__dict__
+        orig_json = self._json
+        if is_session_mutation:
+            _evict_chat_guide_agents()
+            _mark_chat_guide_overlay_closed()
+
+            def _evict_before_json(*args, **kwargs):
+                _evict_chat_guide_agents()
+                _mark_chat_guide_overlay_closed()
+                return orig_json(*args, **kwargs)
+
+            self._json = _evict_before_json
         try:
             _computer.dispatch(
                 self,
@@ -3252,8 +3360,13 @@ class Handler(BaseHTTPRequestHandler):
                 settings_fn=resolve_desktop_model_config,
             )
         finally:
-            if route == "/computer/session" and method in ("POST", "PUT", "PATCH", "DELETE"):
+            if is_session_mutation:
+                if had_inst_json:
+                    self._json = orig_json
+                else:
+                    self.__dict__.pop("_json", None)
                 _evict_chat_guide_agents()
+                _mark_chat_guide_overlay_closed()
 
     def _studio_dispatch(self, method: str, route: str) -> None:
         """Route /studio/* to StudioManager."""
@@ -4236,11 +4349,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "JSON object body required"}, 400)
                 return
             session = reset_body.get("session", "default")
-            with _agent_lock:
-                _agents.pop(session, None)
-                prefix = session + "\x00"
-                for k in [k for k in _agents if k.startswith(prefix)]:
-                    _agents.pop(k, None)
+            if isinstance(session, str):
+                with _agent_lock:
+                    _agents.pop(session, None)
+                    prefix = session + "\x00"
+                    for k in [k for k in _agents if k.startswith(prefix)]:
+                        _agents.pop(k, None)
             body = json.dumps({"ok": True}).encode()
             self.send_response(200)
             self._cors()
