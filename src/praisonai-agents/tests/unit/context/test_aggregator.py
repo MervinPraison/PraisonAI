@@ -66,6 +66,20 @@ def test_multiple_labelled_sources_stay_within_budget():
     assert result.tokens_used == aggregator._estimate_tokens(result.context)
 
 
+def test_mixed_labels_separators_and_truncated_context_use_exact_counts():
+    aggregator = ContextAggregator(max_tokens=250, separator=" 界 ")
+    aggregator.register_source("a字", lambda q: "alpha" * 20, priority=1)
+    aggregator.register_source("b", lambda q: "beta界" * 100, priority=2)
+    aggregator.register_source("c", lambda q: "unused", priority=3)
+
+    result = _run(aggregator.aggregate("query"))
+
+    assert result.context.startswith("**a字**:\n" + "alpha" * 20 + " 界 **b**:\n")
+    assert result.context.endswith("...")
+    assert result.sources_used == ["a字", "b"]
+    assert result.tokens_used == aggregator._estimate_tokens(result.context) == 250
+
+
 def test_truncate_to_tokens_helper():
     aggregator = ContextAggregator()
     cjk_text = "\u4f60\u597d" * 100

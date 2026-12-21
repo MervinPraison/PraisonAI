@@ -225,57 +225,62 @@ class ContextAggregator:
         # Sort by priority (lower = first)
         contexts.sort(key=lambda x: x[3])
         
-        # Merge and truncate to fit token budget. Fit is judged on the
-        # exact candidate string (labels and separators included), because
-        # the estimator truncates, so summing per-part estimates can both
-        # overflow the budget and under-report ``tokens_used``.
+        # Counts add across labels, separators and content. Round only the
+        # total, just as the canonical estimator does for the final string.
+        from .tokens import _count_ascii, _estimate_tokens_from_char_counts
+
         merged_parts = []
         sources_used = []
+        total_length = 0
+        total_ascii = 0
 
         for context, name, _, _ in contexts:
-            label = f"**{name}**:\n" if self.include_source_labels else ""
-            candidate = self.separator.join([*merged_parts, label + context])
+            prefix = self.separator if merged_parts else ""
+            if self.include_source_labels:
+                prefix += f"**{name}**:\n"
+            part = prefix + context
+            part_length = len(part)
+            part_ascii = _count_ascii(part)
 
-            if self._estimate_tokens(candidate) <= max_tokens:
-                merged_parts.append(label + context)
+            if _estimate_tokens_from_char_counts(
+                total_length + part_length, total_ascii + part_ascii
+            ) <= max_tokens:
+                merged_parts.append(part)
                 sources_used.append(name)
+                total_length += part_length
+                total_ascii += part_ascii
                 continue
 
-            # Try to fit a partial prefix of this source, then stop:
-            # lower-priority sources do not jump the queue.
-            current_tokens = (
-                self._estimate_tokens(self.separator.join(merged_parts))
-                if merged_parts else 0
-            )
-            separator_tokens = (
-                self._estimate_tokens(self.separator) if merged_parts else 0
-            )
+            # Try a partial prefix of this source and preserve priority order.
+            current_tokens = _estimate_tokens_from_char_counts(total_length, total_ascii)
+            separator_tokens = self._estimate_tokens(self.separator) if merged_parts else 0
             if max_tokens - current_tokens - separator_tokens > 100:
-                # Longest prefix whose labelled, ellipsised candidate fits.
+                ellipsis = "..."
+                fixed_length = total_length + len(prefix) + len(ellipsis)
+                fixed_ascii = total_ascii + _count_ascii(prefix) + len(ellipsis)
                 lo, hi = 0, len(context)
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
-                    trial = self.separator.join(
-                        [*merged_parts, label + context[:mid] + "..."]
-                    )
-                    if self._estimate_tokens(trial) <= max_tokens:
+                    if _estimate_tokens_from_char_counts(
+                        fixed_length + mid, fixed_ascii + _count_ascii(context[:mid])
+                    ) <= max_tokens:
                         lo = mid
                     else:
                         hi = mid - 1
-                part = label + context[:lo] + "..."
-                if self._estimate_tokens(
-                    self.separator.join([*merged_parts, part])
-                ) <= max_tokens:
-                    merged_parts.append(part)
+                kept = context[:lo]
+                final_length = fixed_length + len(kept)
+                final_ascii = fixed_ascii + _count_ascii(kept)
+                if _estimate_tokens_from_char_counts(final_length, final_ascii) <= max_tokens:
+                    merged_parts.append(prefix + kept + ellipsis)
                     sources_used.append(name)
+                    total_length = final_length
+                    total_ascii = final_ascii
             break
 
-        merged_context = self.separator.join(merged_parts)
-
         return AggregatedContext(
-            context=merged_context,
+            context="".join(merged_parts),
             sources_used=sources_used,
-            tokens_used=self._estimate_tokens(merged_context),
+            tokens_used=_estimate_tokens_from_char_counts(total_length, total_ascii),
             fetch_times=fetch_times,
         )
 
