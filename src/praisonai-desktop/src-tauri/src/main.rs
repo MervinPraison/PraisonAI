@@ -3807,9 +3807,9 @@ fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
-/// Verify a candidate executable is a real file, executable on Unix, and not
-/// sitting inside a world-writable directory where another user could plant a
-/// trojan binary.
+/// Verify a candidate executable is a real file, executable and not
+/// world-writable on Unix, and not sitting inside a world-writable directory
+/// where another user could plant or overwrite a binary.
 fn is_trusted_executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -3820,7 +3820,8 @@ fn is_trusted_executable(path: &Path) -> bool {
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
         };
-        if meta.permissions().mode() & 0o111 == 0 {
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 || mode & 0o002 != 0 {
             return false;
         }
         let Some(parent) = path.parent() else {
@@ -3847,7 +3848,11 @@ fn isolate_python_command(command: &mut std::process::Command) {
 }
 
 /// Read installed `praisonai` / `praisonaiagents` versions from the engine venv.
-fn probe_engine_package_versions(python: &Path) -> (Option<String>, Option<String>) {
+///
+/// Returns `None` when the probe subprocess itself failed to run or exited
+/// non-zero, distinguishing probe failure from a successful probe that found
+/// missing packages (`Some((None, None))`).
+fn probe_engine_package_versions(python: &Path) -> Option<(Option<String>, Option<String>)> {
     let mut command = std::process::Command::new(python);
     no_console(&mut command);
     isolate_python_command(&mut command);
@@ -3860,11 +3865,9 @@ fn probe_engine_package_versions(python: &Path) -> (Option<String>, Option<Strin
          \texcept Exception:\n\
          \t\tprint('')",
     ]);
-    let Ok(out) = command.output() else {
-        return (None, None);
-    };
+    let out = command.output().ok()?;
     if !out.status.success() {
-        return (None, None);
+        return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
@@ -3878,7 +3881,7 @@ fn probe_engine_package_versions(python: &Path) -> (Option<String>, Option<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    (praisonai, agents)
+    Some((praisonai, agents))
 }
 
 /// Ensure `pip` is available in the engine venv before running the pip fallback.
@@ -3933,10 +3936,15 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
     }
     let stamp = std::fs::read_to_string(stamp_path(data)).ok();
     let stamp_drift = needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES);
-    let needs_update = stamp_drift || {
-        let (praisonai_ver, agents_ver) = probe_engine_package_versions(python);
-        installed_below_engine_floors(praisonai_ver.as_deref(), agents_ver.as_deref())
-    };
+    let needs_update = stamp_drift
+        || match probe_engine_package_versions(python) {
+            Some((praisonai_ver, agents_ver)) => {
+                installed_below_engine_floors(praisonai_ver.as_deref(), agents_ver.as_deref())
+            }
+            // Probe subprocess failed; treat as unknown rather than forcing a
+            // network reinstall on every launch when the stamp already matches.
+            None => false,
+        };
     if !needs_update {
         return false;
     }
@@ -3993,9 +4001,25 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
         }
     };
     let installed = match command.output() {
-        Ok(out) if out.status.success() => {
-            let (after_praisonai, after_agents) = probe_engine_package_versions(python);
-            if installed_below_engine_floors(after_praisonai.as_deref(), after_agents.as_deref()) {
+        Ok(out) if out.status.success() => match probe_engine_package_versions(python) {
+            Some((after_praisonai, after_agents))
+                if !installed_below_engine_floors(
+                    after_praisonai.as_deref(),
+                    after_agents.as_deref(),
+                ) =>
+            {
+                // Stamp only after installed versions actually meet the floors.
+                let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "updated",
+                        "detail": "Packages up to date",
+                    }),
+                );
+                true
+            }
+            Some((after_praisonai, after_agents)) => {
                 let detail = format!(
                     "packages still below floors after update (praisonai={}, praisonaiagents={})",
                     after_praisonai.as_deref().unwrap_or("missing"),
@@ -4010,19 +4034,20 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
                     }),
                 );
                 false
-            } else {
-                // Stamp only after installed versions actually meet the floors.
-                let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
+            }
+            None => {
+                let detail = "could not verify installed package versions after update";
+                eprintln!("[praisonai] {detail}");
                 let _ = app.emit(
                     "reconcile-status",
                     serde_json::json!({
-                        "state": "updated",
-                        "detail": "Packages up to date",
+                        "state": "failed",
+                        "detail": detail,
                     }),
                 );
-                true
+                false
             }
-        }
+        },
         Ok(out) => {
             let err_line = String::from_utf8_lossy(&out.stderr)
                 .lines()
@@ -8862,10 +8887,15 @@ mod hotkey_tests {
         assert!((b["x"].as_f64().unwrap() - 500.0).abs() < 1e-6);
         assert!((b["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
     }
+}
+
+#[cfg(test)]
+mod uv_trust_tests {
+    use super::*;
 
     #[cfg(unix)]
     #[test]
-    fn is_trusted_executable_rejects_non_executable_and_world_writable_dirs() {
+    fn is_trusted_executable_rejects_non_executable_and_world_writable_paths() {
         use std::os::unix::fs::PermissionsExt;
 
         let base = std::env::temp_dir().join(format!("praison-trust-exec-{}", std::process::id()));
@@ -8885,6 +8915,14 @@ mod hotkey_tests {
         std::fs::write(&non_exec, b"not executable").unwrap();
         std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
 
+        let world_writable_file = safe_dir.join("uv-world-writable");
+        std::fs::write(&world_writable_file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            &world_writable_file,
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+
         let untrusted_bin = world_dir.join("uv");
         std::fs::write(&untrusted_bin, b"#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&untrusted_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -8898,6 +8936,10 @@ mod hotkey_tests {
             "non-executable file must be rejected"
         );
         assert!(
+            !is_trusted_executable(&world_writable_file),
+            "world-writable executable file must be rejected"
+        );
+        assert!(
             !is_trusted_executable(&untrusted_bin),
             "executable in world-writable dir must be rejected"
         );
@@ -8907,5 +8949,17 @@ mod hotkey_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_engine_package_versions_returns_none_when_subprocess_fails() {
+        let missing = std::env::temp_dir().join(format!(
+            "praison-nonexistent-python-{}",
+            std::process::id()
+        ));
+        assert!(
+            probe_engine_package_versions(&missing).is_none(),
+            "spawn failure must return None rather than Some((None, None))"
+        );
     }
 }

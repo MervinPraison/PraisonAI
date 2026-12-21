@@ -178,43 +178,41 @@ fn trim_trailing_dir_seps(dir: &str, platform: Platform) -> &str {
 
 fn candidate_dedup_key(path: &Path, platform: Platform) -> String {
     let raw = path.to_string_lossy();
-    if platform.is_windows() {
-        let unified = raw.replace('\\', "/");
-        let (prefix, rest) = if let Some(r) = unified.strip_prefix("//") {
+    let normalize_backslash = platform.is_windows() || cfg!(windows);
+    let unified;
+    let src: &str = if normalize_backslash {
+        unified = raw.replace('\\', "/");
+        &unified
+    } else {
+        &raw
+    };
+    let (prefix, rest) = if platform.is_windows() {
+        if let Some(r) = src.strip_prefix("//") {
             ("//", r)
         } else {
-            ("", unified.as_str())
-        };
-        let mut out = String::from(prefix);
-        let mut prev_slash = false;
-        for ch in rest.chars() {
-            if ch == '/' {
-                if !prev_slash {
-                    out.push('/');
-                    prev_slash = true;
-                }
-            } else {
-                out.push(ch.to_ascii_lowercase());
-                prev_slash = false;
-            }
+            ("", src)
         }
-        out
     } else {
-        let mut out = String::with_capacity(raw.len());
-        let mut prev_slash = false;
-        for ch in raw.chars() {
-            if ch == '/' {
-                if !prev_slash {
-                    out.push('/');
-                    prev_slash = true;
-                }
-            } else {
-                out.push(ch);
-                prev_slash = false;
+        ("", src)
+    };
+    let mut out = String::with_capacity(src.len());
+    out.push_str(prefix);
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
             }
+        } else if platform.is_windows() {
+            out.push(ch.to_ascii_lowercase());
+            prev_slash = false;
+        } else {
+            out.push(ch);
+            prev_slash = false;
         }
-        out
     }
+    out
 }
 
 /// How to fetch `uv` when it is not already installed, per platform.
@@ -1340,17 +1338,13 @@ mod tests {
             Platform::Mac,
             Some(posix_path),
         );
-        let posix_shown: Vec<String> = posix_c
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
         assert!(
-            posix_shown.iter().any(|p| p == "/opt/custom/bin/uv"),
-            "{posix_shown:?}"
+            posix_c.contains(&Path::new("/opt/custom/bin").join("uv")),
+            "{posix_c:?}"
         );
         assert!(
-            posix_shown.iter().any(|p| p == "/usr/bin/uv"),
-            "{posix_shown:?}"
+            posix_c.contains(&Path::new("/usr/bin").join("uv")),
+            "{posix_c:?}"
         );
     }
 
@@ -1363,19 +1357,16 @@ mod tests {
             Platform::Linux,
             Some(posix_path),
         );
-        let posix_shown: Vec<String> = posix_c
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
         assert!(
-            !posix_shown
-                .iter()
-                .any(|p| p == "uv" || p == "./uv" || p.starts_with("./bin") || p.starts_with("relative")),
-            "relative PATH entries must be ignored: {posix_shown:?}"
+            !posix_c.iter().any(|p| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                s == "uv" || s == "./uv" || s.starts_with("./bin") || s.starts_with("relative")
+            }),
+            "relative PATH entries must be ignored: {posix_c:?}"
         );
         assert!(
-            posix_shown.iter().any(|p| p == "/opt/safe/bin/uv"),
-            "{posix_shown:?}"
+            posix_c.contains(&Path::new("/opt/safe/bin").join("uv")),
+            "{posix_c:?}"
         );
 
         let win_path = std::ffi::OsStr::new(r";.;.\bin;C:relative;tools\uv;C:\Safe\Bin;\\server\share\bin");
@@ -1448,27 +1439,50 @@ mod tests {
             Platform::Mac,
             Some(posix_path),
         );
-        assert_eq!(posix_c[0], PathBuf::from("/data/bin/uv"));
+        assert_eq!(posix_c[0], Path::new("/data").join("bin").join("uv"));
         assert_eq!(
             posix_c
                 .iter()
-                .filter(|p| *p == Path::new("/data/bin/uv"))
+                .filter(|p| *p == &Path::new("/data").join("bin").join("uv"))
                 .count(),
             1
         );
         assert_eq!(
             posix_c
                 .iter()
-                .filter(|p| *p == Path::new("/opt/homebrew/bin/uv"))
+                .filter(|p| *p == &Path::new("/opt/homebrew/bin").join("uv"))
                 .count(),
             1
         );
         assert_eq!(
             posix_c
                 .iter()
-                .filter(|p| *p == Path::new("/opt/custom/bin/uv"))
+                .filter(|p| *p == &Path::new("/opt/custom/bin").join("uv"))
                 .count(),
             1
+        );
+
+        let linux_c = uv_candidates_with_path(
+            Path::new("/home/me"),
+            Path::new("/data"),
+            Platform::Linux,
+            Some(std::ffi::OsStr::new("/usr/bin:/usr/local/bin")),
+        );
+        assert_eq!(
+            linux_c
+                .iter()
+                .filter(|p| *p == &Path::new("/usr/bin").join("uv"))
+                .count(),
+            1,
+            "standard /usr/bin/uv must not be duplicated from PATH: {linux_c:?}"
+        );
+        assert_eq!(
+            linux_c
+                .iter()
+                .filter(|p| *p == &Path::new("/usr/local/bin").join("uv"))
+                .count(),
+            1,
+            "standard /usr/local/bin/uv must not be duplicated from PATH: {linux_c:?}"
         );
 
         let win_path = std::ffi::OsStr::new(
@@ -1519,6 +1533,24 @@ mod tests {
         assert!(installed_below_engine_floors(Some("4.9.9"), Some("1.9.8")));
         assert!(!installed_below_engine_floors(Some("4.9.9"), Some("1.9.9")));
         assert!(installed_below_engine_floors(None, Some("1.9.9")));
+    }
+
+    #[test]
+    fn every_engine_package_declares_a_parseable_floor() {
+        for spec in ENGINE_PACKAGES {
+            let (name, expected_floor) = spec
+                .split_once(">=")
+                .unwrap_or_else(|| panic!("ENGINE_PACKAGES entry must use `>=`: {spec}"));
+            let floor = engine_package_floor(name)
+                .unwrap_or_else(|| panic!("engine_package_floor({name:?}) returned None"));
+            assert_eq!(floor, expected_floor.trim());
+            assert!(
+                parse_pep440(floor).is_some(),
+                "floor {floor:?} for {name} must parse as PEP 440"
+            );
+        }
+        assert!(engine_package_floor("praisonai").is_some());
+        assert!(engine_package_floor("praisonaiagents").is_some());
     }
 
     #[test]
