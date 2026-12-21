@@ -280,6 +280,15 @@ class TestEvaluateConditionBooleanVariables:
         assert evaluate_condition("{{status}} == approved", {"status": "Approved"}) is False
         assert evaluate_condition("{{flag}} == true", {"flag": "yes"}) is False
 
+    def test_bool_like_text_keeps_case_sensitive_equality(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{status}} != true", {"status": "True"}) is True
+        assert evaluate_condition("{{left}} != {{right}}", {"left": "FALSE", "right": "false"}) is True
+        assert evaluate_condition("{{flag}} == {{text}}", {"flag": True, "text": "True"}) is True
+        assert evaluate_condition("{{flag}} == {{text}}", {"flag": True, "text": "true"}) is False
+        assert evaluate_condition("false == {{item.notify}}", {"item": {"notify": False}}) is True
+
     def test_agentflow_if_branch_with_bool_variable(self):
         from praisonaiagents import AgentFlow
         from praisonaiagents.workflows import StepResult, if_

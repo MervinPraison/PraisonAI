@@ -174,8 +174,10 @@ def evaluate_condition(
             return bool(value) and value.lower() != 'false'
 
         op = match.group()
-        left = _resolve_operand(condition[:match.start()], variables, previous_output)
-        right = _resolve_operand(condition[match.end():], variables, previous_output)
+        left_template = condition[:match.start()].strip()
+        right_template = condition[match.end():].strip()
+        left = _resolve_operand(left_template, variables, previous_output)
+        right = _resolve_operand(right_template, variables, previous_output)
         # A new template operand after "and"/"or" denotes another
         # expression. Bare text there may be part of a literal operand.
         parts = _COMPOUND.split(masked[match.end():])[1:]
@@ -193,9 +195,11 @@ def evaluate_condition(
         if _NUMBER.fullmatch(left) and _NUMBER.fullmatch(right):
             return _COMPARISONS[op](float(left), float(right))
         if op in ('==', '!='):
-            # A Python bool renders as "True"/"False", while conditions are
-            # written with JSON's "true"/"false"; compare booleans by value.
-            if left.lower() in _BOOLEANS and right.lower() in _BOOLEANS:
+            # Normalize a real boolean only when it is compared with a bare
+            # boolean literal. Values supplied as strings keep text equality.
+            if right_template.lower() in _BOOLEANS and _is_boolean_variable(left_template, variables, previous_output):
+                left, right = left.lower(), right.lower()
+            elif left_template.lower() in _BOOLEANS and _is_boolean_variable(right_template, variables, previous_output):
                 left, right = left.lower(), right.lower()
             return _COMPARISONS[op](left, right)
 
@@ -232,6 +236,25 @@ _COMPOUND = re.compile(r'\s(?:and|or)\s', re.IGNORECASE)
 _BOOLEANS = frozenset({'true', 'false'})
 
 
+def _variable_value(name: str, variables: Dict[str, Any]) -> Any:
+    value: Any = variables
+    for part in name.split('.'):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def _is_boolean_variable(
+    template: str, variables: Dict[str, Any], previous_output: Optional[str]
+) -> bool:
+    match = _PLACEHOLDER.fullmatch(template)
+    if not match:
+        return False
+    name = match.group(1).strip()
+    if name == 'previous_output' and previous_output is not None:
+        return isinstance(previous_output, bool)
+    return isinstance(_variable_value(name, variables), bool)
+
+
 def _resolve_operand(
     text: str, variables: Dict[str, Any], previous_output: Optional[str]
 ) -> str:
@@ -240,9 +263,7 @@ def _resolve_operand(
         name = match.group(1).strip()
         if name == 'previous_output' and previous_output is not None:
             return str(previous_output)
-        value: Any = variables
-        for part in name.split('.'):
-            value = value.get(part) if isinstance(value, dict) else None
+        value = _variable_value(name, variables)
         return "" if value is None else str(value)
 
     return _PLACEHOLDER.sub(replace, text).strip()
