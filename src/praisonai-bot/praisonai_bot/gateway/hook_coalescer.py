@@ -319,23 +319,39 @@ class HookCoalescer:
                     return
                 if self._closing or gateway._hook_idem is not store:
                     return
-                if not await asyncio.to_thread(store.begin_hook, work):
-                    return  # a different worker owns the claim now
-                # Admission and SQLite may both have suspended through a reload.
-                if self._closing or gateway._hook_idem is not store:
+                async def begin_effect() -> bool:
+                    nonlocal state, renewal
+                    if self._closing or gateway._hook_idem is not store:
+                        return False
+                    if not await asyncio.to_thread(store.begin_hook, work):
+                        return False  # a different worker owns the claim now
+                    if self._closing or gateway._hook_idem is not store:
+                        return False
+                    current = gateway.get_hook(work["path"])
+                    if not current or not current.enabled or _policy(gateway, current) != work["policy"]:
+                        state = "failed"
+                        return False
+                    state = "uncertain"
+                    renewal = asyncio.create_task(_renew_execution(store, work))
+                    return True
+
+                # An agent obtains its effect claim only at the front of the queue.
+                boundary = {}
+                if hook.action == "agent" and not hook.deliver_only:
+                    boundary["before_effect"] = begin_effect
+                elif not await begin_effect():
                     return
-                hook = gateway.get_hook(work["path"])
-                if not hook or not hook.enabled or _policy(gateway, hook) != work["policy"]:
-                    state = "failed"
-                    return
-                state = "uncertain"
-                renewal = asyncio.create_task(_renew_execution(store, work))
                 result = await gateway._run_prepared_hook(
-                    hook, work["session"], work["message"], work["count"], policy=work["policy"],
+                    hook, work["session"], work["message"], work["count"],
+                    policy=work["policy"], **boundary,
                 )
                 if result.get("ok"):
                     state = "completed"
-                elif result.get("delivered") is not False:
+                elif (
+                    result.get("state") != "uncertain"
+                    and result.get("delivered") is not False
+                    and (state == "uncertain" or not result.get("configuration_changed"))
+                ):
                     state = "failed"
         except Exception as exc:  # noqa: BLE001 - never replay an attempted effect
             delay = 30.0
