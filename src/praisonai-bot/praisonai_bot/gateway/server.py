@@ -9156,6 +9156,9 @@ class WebSocketGateway:
         from praisonai_bot.bots.botos import BotOS
 
         channel = delivery.channel
+        account = getattr(delivery, "account", None) or ""
+        if account and channel and "/" not in channel:
+            channel = f"{channel}/{account}"
         chat_id = str(delivery.channel_id) if delivery.channel_id is not None else ""
         if not channel or not chat_id:
             return self

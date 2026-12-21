@@ -633,8 +633,13 @@ class DeliveryRouter:
         existing = getattr(adapter, "_rate_limiter", None)
         if existing is not None:
             return existing
-        cache_key: Any = id(bot) if bot is not None else _format_route_key(platform, account)
+        route_key = _format_route_key(platform, account)
+        cache_key: Any = id(bot) if bot is not None else route_key
         limiter = self._rate_limiters.get(cache_key)
+        if limiter is None:
+            limiter = self._rate_limiters.get(route_key)
+        if limiter is None and account is None:
+            limiter = self._rate_limiters.get(platform)
         if limiter is not None:
             return limiter
         try:
@@ -951,8 +956,18 @@ class DeliveryRouter:
             # recipient's detail level. Checked before the idempotency reserve
             # so a suppressed send never claims a durable key.
             if category is not None and self._notification_gate is not None:
+                recipient_key = f"{dead_key}:{channel_id}"
+                recipients = getattr(self._notification_gate, "_recipients", None)
+                if (
+                    isinstance(recipients, dict)
+                    and recipient_key not in recipients
+                    and dead_key != route_key
+                    and f"{route_key}:{channel_id}" in recipients
+                    and self._lookup_bot(platform, None) is bot
+                ):
+                    recipient_key = f"{route_key}:{channel_id}"
                 decision = self._notification_gate.admit(
-                    f"{route_key}:{channel_id}", category, text, identity=identity
+                    recipient_key, category, text, identity=identity
                 )
                 if not decision.send:
                     logger.info(

@@ -399,11 +399,15 @@ class TestReviewRegressionFixes:
             clear_session_context,
             set_session_context,
         )
+        from praisonaiagents import scheduler as _scheduler_mod
+        from praisonaiagents.tools import schedule_tools as _schedule_tools_mod
         from praisonaiagents.tools.schedule_tools import schedule_add, set_store
 
         dt = DeliveryTarget(channel="telegram", channel_id="100", account="work-bot")
         assert DeliveryTarget.from_dict(dt.to_dict()).account == "work-bot"
 
+        prev_tools_store = _schedule_tools_mod._store_instance
+        prev_default_store = getattr(_scheduler_mod, "_default_store", None)
         store = FileScheduleStore(str(tmp_path / "jobs.json"))
         set_store(store)
         tok = set_session_context(
@@ -421,6 +425,9 @@ class TestReviewRegressionFixes:
             assert "added" in res
         finally:
             clear_session_context(tok)
+            _schedule_tools_mod._store_instance = prev_tools_store
+            if hasattr(_scheduler_mod, "set_default_store"):
+                _scheduler_mod.set_default_store(prev_default_store)
         job = store.get_by_name("work-reminder")
         assert job is not None and job.origin is not None
         assert job.origin.account == "work-bot"
@@ -438,7 +445,9 @@ class TestReviewRegressionFixes:
 
         work = _AccountBot("telegram", "work")
         work._session = _ActivitySession()
+        personal = _AccountBot("telegram", "personal")
         gw._channel_bots["tg_work"] = work
+        gw._channel_bots["tg_personal"] = personal
         gw._routing_bindings["tg_work"] = [
             SimpleNamespace(
                 profile="team-a", channel_id="c1", thread_id=None, account=None
@@ -453,3 +462,97 @@ class TestReviewRegressionFixes:
         )
         gw._scheduled_delivery_activity(delivery)
         assert seen_profiles == [{"team-a"}]
+
+        # Also works when account is passed via delivery.account on a bare channel.
+        seen_profiles.clear()
+        delivery_with_account = SimpleNamespace(
+            channel="telegram",
+            account="tg_work",
+            channel_id="c1",
+            thread_id=None,
+            session_id="s1",
+        )
+        gw._scheduled_delivery_activity(delivery_with_account)
+        assert seen_profiles == [{"team-a"}]
+
+    def test_session_context_positional_args_backwards_compatible(self):
+        from praisonaiagents.session.context import (
+            Origin,
+            ReachableTarget,
+            SessionContext,
+        )
+
+        orig = Origin(platform="telegram", chat_type="dm", display_name="Alice")
+        targets = [ReachableTarget(name="home", platform="telegram", channel_id="100")]
+        ctx = SessionContext("telegram", "100", "dm", "", "u1", "Alice", "uu1", orig, targets)
+        assert ctx.origin is orig
+        assert ctx.reachable_targets == targets
+        assert ctx.account == ""
+
+    @pytest.mark.asyncio
+    async def test_notification_gate_canonicalizes_sole_named_account_and_isolates_siblings(
+        self,
+    ):
+        sole = _AccountBot("telegram", "work")
+        botos = BotOS()
+        botos.add_bot(sole, account="work")
+        router = DeliveryRouter(
+            botos,
+            notifications={
+                "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+                "recipients": {
+                    "telegram/work:100": {
+                        "categories": ["agent_finished"],
+                        "detail": "private",
+                    }
+                },
+            },
+        )
+        assert (
+            await router.deliver(
+                "telegram:100", "secret payload", category="agent_finished"
+            )
+            is True
+        )
+        assert sole.sends and "secret payload" not in sole.sends[-1][1]
+
+        # Adding a sibling account must NOT let telegram/personal:100 borrow bare telegram:100.
+        personal = _AccountBot("telegram", "personal")
+        botos.add_bot(personal, account="personal")
+        router2 = DeliveryRouter(
+            botos,
+            notifications={
+                "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+                "recipients": {
+                    "telegram:100": {
+                        "categories": ["agent_finished"],
+                        "detail": "private",
+                    }
+                },
+            },
+        )
+        assert (
+            await router2.deliver(
+                "telegram/personal:100", "visible payload", category="agent_finished"
+            )
+            is True
+        )
+        assert personal.sends and "visible payload" in personal.sends[-1][1]
+
+    def test_outbound_messenger_attests_unambiguous_bare_origin_target(self):
+        from praisonai_bot.bots._outbound_messenger import BotOutboundMessenger
+
+        sole = _AccountBot("telegram", "work")
+        botos = BotOS()
+        botos.add_bot(sole, account="work")
+        router = DeliveryRouter(botos)
+        origin = SessionSource(platform="telegram", channel_id="100", account="work")
+        messenger = BotOutboundMessenger(router, origin=origin)
+        # Sole named account: bare telegram:100 resolves unambiguously to the same bot.
+        assert messenger._is_attested("telegram", "100") is True
+
+        # With a sibling account, bare telegram:100 becomes ambiguous and is rejected.
+        botos.add_bot(_AccountBot("telegram", "personal"), account="personal")
+        assert messenger._is_attested("telegram", "100") is False
+        assert messenger._is_attested("telegram/work", "100") is True
+        assert messenger._is_attested("telegram/personal", "100") is False

@@ -114,10 +114,10 @@ class SessionContext:
     user_id: str = ""
     user_name: str = ""
     unified_user_id: str = ""
-    account: str = ""
     # New fields for platform awareness
     origin: Optional[Origin] = None
     reachable_targets: Optional[List[ReachableTarget]] = None
+    account: str = ""
 
     def to_dict(self) -> dict:
         # asdict already recursively converts nested dataclasses
