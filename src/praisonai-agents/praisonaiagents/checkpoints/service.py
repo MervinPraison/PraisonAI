@@ -5,6 +5,7 @@ Implements shadow git repository for file-level checkpointing.
 """
 
 import os
+import stat
 import re
 import asyncio
 from praisonaiagents._logging import get_logger
@@ -394,45 +395,26 @@ class CheckpointService:
         return env
 
     async def _unstage_oversized_files(self) -> None:
-        """
-        Remove files larger than ``config.max_file_size`` from the index so they
-        are not committed into the shadow store. Best-effort: any failure leaves
-        staging exactly as ``git add -A`` produced it and never breaks the turn.
-        """
+        """Keep oversized regular files out of the shadow checkpoint index."""
         max_size = self.config.max_file_size
         if not max_size or max_size <= 0:
             return
-        try:
-            # NUL-delimited so paths with spaces/newlines are handled safely.
-            staged = await self._run_git("diff", "--cached", "--name-only", "-z")
-            for path in staged.split("\0"):
-                if not path:
-                    continue
-                abs_path = os.path.join(self.config.workspace_dir, path)
-                try:
-                    # Use lstat so symlinks are measured by the link itself, not
-                    # their target: a small link to a large file must stay in the
-                    # checkpoint. Skip anything that isn't a regular file.
-                    if os.path.islink(abs_path) or not os.path.isfile(abs_path):
-                        continue
-                    if os.lstat(abs_path).st_size > max_size:
-                        # Keep the file on disk and skip staging it. Reset
-                        # the index entry to HEAD rather than `rm --cached`:
-                        # for an already-tracked file, `rm --cached` stages
-                        # a deletion, so the checkpoint would record the
-                        # file as deleted and restoring it would remove the
-                        # file. Reset also unstages a brand-new oversized
-                        # file, which has no HEAD entry to restore.
-                        # Literal pathspec: a filename like ``*.txt`` must
-                        # not act as a glob and unstage sibling files.
-                        await self._run_git(
-                            "reset", "--quiet", "HEAD", "--", f":(literal){path}"
-                        )
-                        logger.debug(f"Skipped oversized file from checkpoint: {path}")
-                except Exception as e:
-                    logger.debug(f"Could not evaluate size of {path}: {e}")
-        except Exception as e:
-            logger.debug(f"Oversized-file skip pass failed (continuing): {e}")
+        staged = await self._run_git("diff", "--cached", "--name-only", "-z")
+        for path in filter(None, staged.split("\0")):
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            try:
+                entry = os.lstat(abs_path)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_size <= max_size:
+                continue
+
+            # Restore the HEAD index entry without modifying the workspace.
+            # Removing a tracked entry would checkpoint it as a deletion.
+            await self._run_git(
+                "reset", "--quiet", "HEAD", "--", f":(literal){path}"
+            )
+            logger.debug("Skipped oversized file from checkpoint: %s", path)
 
     async def _maybe_gc(self, cadence: int = 20) -> None:
         """
@@ -502,10 +484,8 @@ class CheckpointService:
             # Stage all changes
             await self._run_git("add", "-A")
 
-            # Drop oversized files from the index so the shadow store never
-            # copies giant blobs (build outputs, model weights, media). This
-            # mirrors the existing "never fail the turn" contract: any error
-            # here is swallowed and staging proceeds as before.
+            # Do not commit if the oversized-file check cannot finish.
+            # A failed save is reported through CheckpointResult below.
             await self._unstage_oversized_files()
 
             # Check if there are changes

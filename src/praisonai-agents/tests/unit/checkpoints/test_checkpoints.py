@@ -363,6 +363,46 @@ class TestCheckpointService:
             assert f.read() == "x" * 100
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failed_command", ["diff", "reset"])
+    async def test_service_does_not_commit_when_size_filter_fails(
+        self, temp_workspace, temp_storage, monkeypatch, failed_command
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace,
+            storage_dir=temp_storage,
+            max_file_size=10,
+        )
+        await service.initialize()
+
+        data = os.path.join(temp_workspace, "data.txt")
+        with open(data, "w") as f:
+            f.write("small")
+        initial = await service.save("small version")
+        assert initial.success
+
+        with open(data, "w") as f:
+            f.write("x" * 100)
+        original_run = service._run_git
+
+        async def flaky(*args):
+            if args[0] == failed_command:
+                raise RuntimeError("size filter unavailable")
+            return await original_run(*args)
+
+        monkeypatch.setattr(service, "_run_git", flaky)
+        result = await service.save("oversized version")
+        assert not result.success
+        assert result.error == "size filter unavailable"
+        assert await original_run("rev-parse", "HEAD") == initial.checkpoint.id
+        with open(data) as f:
+            assert f.read() == "x" * 100
+
+        monkeypatch.setattr(service, "_run_git", original_run)
+        retry = await service.save("retry", allow_empty=True)
+        assert retry.success
+        assert await original_run("show", "HEAD:data.txt") == "small"
+
+    @pytest.mark.asyncio
     async def test_service_oversized_tracked_file_not_recorded_as_deleted(
         self, temp_workspace, temp_storage
     ):
