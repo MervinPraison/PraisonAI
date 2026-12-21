@@ -545,6 +545,24 @@ def is_gpt6_model(model_name: str) -> bool:
     return model == "gpt-6" or model.startswith(("gpt-6-", "gpt-6."))
 
 
+def _normalize_gpt6_reasoning_effort(effort: str, model_name: str) -> str | None:
+    """Translate explicit GPT-6 aliases for Chat Completions and Responses."""
+    level = effort.strip().lower()
+    if level not in ("off", "minimal") or not is_gpt6_model(model_name):
+        return effort
+    if level == "minimal":
+        return "low"
+
+    model = model_name.rsplit("/", 1)[-1].lower()
+    if is_gpt6_luna_model(model) or model == "gpt-6.1-terra":
+        return "none"
+
+    logger.debug(
+        "Leaving reasoning effort unset for %s because off is unsupported or undocumented", model
+    )
+    return None
+
+
 @lru_cache(maxsize=256)
 def is_reasoning_model(model_name: str) -> bool:
     """
