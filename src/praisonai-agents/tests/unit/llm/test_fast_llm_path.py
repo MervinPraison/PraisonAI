@@ -1217,8 +1217,12 @@ def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
     with warnings.catch_warnings():  # 3.12+ warns when forking with threads alive
         warnings.simplefilter("ignore", DeprecationWarning)
         pid = os.fork()
-    if pid == 0:  # child
-        ok = not _fast_client._abandoned_sends and held._lock.acquire(timeout=1)
-        os._exit(0 if ok else 1)
+    if pid == 0:  # child: must never return into pytest
+        code = 1
+        try:
+            ok = not _fast_client._abandoned_sends and held._lock.acquire(timeout=1)
+            code = 0 if ok else 1
+        finally:
+            os._exit(code)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0
