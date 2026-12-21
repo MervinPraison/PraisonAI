@@ -119,7 +119,7 @@ class KanbanDispatcher:
             logger.warning(f"Failed to close run {run_id} ({outcome}): {e}")
             return False
 
-    def _record_failure_safe(self, store, task_id, *, error=None):
+    def _record_failure_safe(self, store, task_id, *, error=None, run_id=None):
         """Record a failure / circuit-breaker check, swallowing errors.
 
         Returns a tri-state:
@@ -128,7 +128,7 @@ class KanbanDispatcher:
             None  -> failure accounting did NOT persist; do not blindly retry
         """
         try:
-            return store.record_failure(task_id, error=error)
+            return store.record_failure(task_id, error=error, run_id=run_id)
         except Exception as e:
             logger.warning(f"Failed to record failure for task {task_id}: {e}")
             return None
@@ -292,7 +292,7 @@ class KanbanDispatcher:
                         error='Failed to spawn worker process'
                     )
                     circuit_broken = self._record_failure_safe(
-                        store, task.id, error='Failed to spawn worker process'
+                        store, task.id, error='Failed to spawn worker process', run_id=run_id
                     )
                     if circuit_broken is False:
                         store.release_claim(task.id, self.worker_id)
@@ -1028,7 +1028,7 @@ class KanbanDispatcher:
                         else:
                             self._task_runs.pop(task_id, None)
                         circuit_broken = self._record_failure_safe(
-                            store, task_id, error=error_text
+                            store, task_id, error=error_text, run_id=run_id
                         )
                         if circuit_broken is True:
                             # Task already auto-blocked by record_failure

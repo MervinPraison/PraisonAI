@@ -248,6 +248,39 @@ def test_cleanup_error_after_failed_close_preserves_queued_outcome(tmp_path, mon
     assert task.id not in dispatcher._task_runs
 
 
+def test_completed_successor_clears_failure_counted_after_it_started(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    task = store.create_task({"title": "successor attempt", "status": "running"})
+    old_run = store.start_run(task.id)
+    dispatcher = KanbanDispatcher()
+    dispatcher.running_tasks[task.id] = SimpleNamespace(poll=lambda: 7, returncode=7)
+    dispatcher._task_runs[task.id] = old_run
+    close_run = store.close_run
+    successor = None
+
+    def close_then_start_successor(run_id, outcome, **fields):
+        nonlocal successor
+        closed = close_run(run_id, outcome, **fields)
+        store.move_task(task.id, "ready")
+        store.move_task(task.id, "running")
+        successor = store.start_run(task.id)
+        return closed
+
+    monkeypatch.setattr(store, "close_run", close_then_start_successor)
+    dispatcher._cleanup_completed_tasks(store)
+    assert successor is not None
+    assert store.get_task(task.id).consecutive_failures == 1
+
+    store.move_task(task.id, "done")
+    close_run(successor, "completed")
+    refreshed = store.get_task(task.id)
+    assert refreshed.status.value == "done"
+    assert refreshed.consecutive_failures == 0
+
+
 @pytest.mark.parametrize("manual_block", [False, True], ids=["automatic", "manual"])
 def test_delayed_completed_close_reconciles_prior_failures_and_stale_circuit_break(
     tmp_path, monkeypatch, manual_block,

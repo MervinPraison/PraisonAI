@@ -1378,13 +1378,20 @@ class SQLiteKanbanStore:
         current_failures = task_row['consecutive_failures'] or 0
         start_rowid = self._find_run_started_event_rowid(conn, task_id, run_id)
         if start_rowid is not None:
-            newer_failures = conn.execute(
-                "SELECT COUNT(*) FROM task_events "
+            failure_events = conn.execute(
+                "SELECT data FROM task_events "
                 "WHERE task_id = ? "
                 "AND event_type IN ('failure_recorded', 'circuit_broken') "
                 "AND rowid > ?",
                 (task_id, start_rowid),
-            ).fetchone()[0]
+            )
+            # The exit handler can record an older attempt after a successor
+            # starts. Events without a run ID still use their recorded order.
+            failure_run_ids = (json.loads(event['data']).get('run_id') for event in failure_events)
+            newer_failures = sum(
+                failure_run_id is None or failure_run_id > run_id
+                for failure_run_id in failure_run_ids
+            )
         else:
             newer_failures = conn.execute(
                 "SELECT COUNT(*) FROM task_runs "
@@ -1457,12 +1464,15 @@ class SQLiteKanbanStore:
             run_id, outcome, summary=summary, metadata=metadata, error=error
         )
 
-    def record_failure(self, task_id: str, *, error: Optional[str] = None) -> bool:
+    def record_failure(
+        self, task_id: str, *, error: Optional[str] = None, run_id: Optional[int] = None
+    ) -> bool:
         """Increment the consecutive-failure counter; auto-block at the limit.
 
         Args:
             task_id: Task that just failed an attempt.
             error: Optional last error to attach when auto-blocking.
+            run_id: ID of the failed attempt, when known to the caller.
 
         Returns:
             True if the task was circuit-broken (auto-blocked) by this call.
@@ -1498,6 +1508,7 @@ class SQLiteKanbanStore:
                     WHERE id = ?
                 """, (failures, now, task_id))
                 self._log_event(conn, task_id, 'circuit_broken', {
+                    'run_id': run_id,
                     'consecutive_failures': failures,
                     'max_retries': limit,
                     'error': (error or '')[:500],
@@ -1508,6 +1519,7 @@ class SQLiteKanbanStore:
                     (failures, now, task_id)
                 )
                 self._log_event(conn, task_id, 'failure_recorded', {
+                    'run_id': run_id,
                     'consecutive_failures': failures,
                     'max_retries': limit,
                 })
