@@ -1,6 +1,7 @@
 """Unit tests for ModelRouter allowed_models filtering and RouterAgent per-turn routing."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -268,6 +269,7 @@ def test_router_agent_routes_inside_agent_team(monkeypatch):
 
 def test_router_agent_routes_bare_non_openai_model_to_custom_llm_backend(monkeypatch):
     """P1-1: Bare non-OpenAI names (e.g. claude-sonnet-5-5) must use custom LLM backend, not OpenAI."""
+    pytest.importorskip("litellm")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
     agent = RouterAgent(
         name="r-provider",
@@ -341,6 +343,7 @@ def test_router_agent_fallback_model_runs_on_outage_sync_and_async(monkeypatch):
 
 def test_router_agent_preserves_inherited_auth_for_same_provider_only(monkeypatch):
     """P1-3: Inherited subscription auth must be preserved for same-provider models and not leaked cross-provider."""
+    pytest.importorskip("litellm")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
     monkeypatch.setenv("ANTHROPIC_TOKEN", "sk-ant-oat-fake")
     agent = RouterAgent(
@@ -379,17 +382,24 @@ def test_router_agent_propagates_custom_llm_init_error(monkeypatch):
         models=["gpt-4o-mini", "anthropic/claude-sonnet-5-5"],
     )
 
+    failure = RuntimeError("custom backend init failed")
+
     def _boom(**kwargs):
-        raise RuntimeError("custom backend init failed")
+        raise failure
 
+    warnings = []
     monkeypatch.setattr(router_mod, "LLM", _boom)
+    monkeypatch.setattr(router_mod.logger, "warning", warnings.append)
 
-    with pytest.raises(RuntimeError, match="custom backend init failed"):
+    with pytest.raises(RuntimeError) as caught:
         agent._build_turn_model_state("anthropic/claude-sonnet-5-5")
+
+    assert caught.value is failure
+    assert warnings == []
 
 
 def test_router_agent_concurrent_async_turns_do_not_overcount_usage(monkeypatch):
-    """P2-1: Concurrent achat() calls must not double-count shared spend deltas."""
+    """Concurrent achat calls record each completion once."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
     agent = RouterAgent(
         name="r-concurrent-usage",
@@ -398,18 +408,14 @@ def test_router_agent_concurrent_async_turns_do_not_overcount_usage(monkeypatch)
         output="silent",
         models=["gpt-6-luna", "gpt-4o-mini"],
     )
-    spend = {"cost": 0.0, "tokens": 0}
-    monkeypatch.setattr(agent, "_run_spend", lambda: (spend["cost"], spend["tokens"]))
-
     async def fake_async_completion(*args, **kwargs):
         model = agent.llm
         tokens = 15 if model == "gpt-6-luna" else 30
-        await asyncio.sleep(0.01)
-        spend["tokens"] += tokens
-        spend["cost"] += tokens * 0.001
+        await asyncio.sleep(0)
+        agent._record_llm_usage(tokens, 0, tokens * 0.001)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=f"ok:{model}", tool_calls=None), finish_reason="stop")],
-            usage=SimpleNamespace(prompt_tokens=tokens, completion_tokens=0, total_tokens=tokens),
+            usage=None,
         )
 
     monkeypatch.setattr(agent, "_execute_unified_achat_completion", fake_async_completion)
@@ -512,6 +518,73 @@ def test_router_routes_stream_without_exposing_selected_model(monkeypatch, entry
     finally:
         result.close()
     assert agent.llm == "gpt-4o-mini"
+
+
+def test_router_accounts_for_overlapping_stream_and_async_turns(monkeypatch):
+    from praisonaiagents import Agent
+
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        models=["gpt-4o-mini", "gpt-6-luna"],
+    )
+    models = {"stream": "gpt-4o-mini", "async": "gpt-6-luna"}
+    monkeypatch.setattr(agent, "_route", lambda prompt, tools=None: models[prompt])
+
+    def stream(self, prompt, **kwargs):
+        self._record_llm_usage(10, 5, 0.02)
+        yield "first chunk"
+        self._record_llm_usage(3, 4, 0.01)
+        yield "second chunk"
+
+    async def respond(self, prompt, *args, **kwargs):
+        self._record_llm_usage(20, 10, 0.05)
+        return "async reply"
+
+    monkeypatch.setattr(Agent, "_start_stream_impl", stream)
+    monkeypatch.setattr(Agent, "achat", respond)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = agent.start("stream", stream=True)
+        try:
+            assert next(result) == "first chunk"
+            assert executor.submit(lambda: asyncio.run(agent.achat("async"))).result(timeout=5) == "async reply"
+            assert list(result) == ["second chunk"]
+        finally:
+            result.close()
+
+    report = agent.get_usage_report()
+    stream_stats = report["model_usage"]["gpt-4o-mini"]
+    async_stats = report["model_usage"]["gpt-6-luna"]
+    assert stream_stats == {"calls": 1, "tokens": 22, "cost": pytest.approx(0.03)}
+    assert async_stats == {"calls": 1, "tokens": 30, "cost": pytest.approx(0.05)}
+    assert agent._run_spend() == (pytest.approx(0.08), 52)
+
+
+@pytest.mark.parametrize("record_usage", [False, True])
+def test_router_keeps_recorded_usage_when_stream_is_closed(monkeypatch, record_usage):
+    from praisonaiagents import Agent
+
+    model = "gpt-4o-mini"
+    agent = RouterAgent(instructions="Help", rules=False, output="silent", models=[model])
+
+    def stream(self, prompt, **kwargs):
+        if record_usage:
+            self._record_llm_usage(5, 4, 0.01)
+        yield "first chunk"
+        yield "second chunk"
+
+    monkeypatch.setattr(Agent, "_start_stream_impl", stream)
+    result = agent.start("task", stream=True)
+    try:
+        assert next(result) == "first chunk"
+    finally:
+        result.close()
+
+    recorded = agent.get_usage_report()["model_usage"][model]
+    if record_usage:
+        assert recorded == {"calls": 1, "tokens": 9, "cost": pytest.approx(0.01)}
+    else:
+        assert recorded == {"calls": 0, "tokens": 0, "cost": 0.0}
 
 
 def test_router_fallback_chain_uses_one_order_for_the_entire_turn():
@@ -672,3 +745,22 @@ def test_router_rejects_unregistered_model_with_explicit_price_ceiling():
 
     with pytest.raises(PraisonAIError, match="No allowed model"):
         agent.chat("Read the fixture")
+
+
+def test_router_matches_provider_qualified_profiles_during_chat():
+    cheaper_model = "openai/gpt-4o-mini"
+    reasoning_model = "anthropic/claude-sonnet-5-5"
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        models=[cheaper_model, reasoning_model],
+        primary_model=cheaper_model,
+    )
+    for model in (cheaper_model, reasoning_model):
+        agent._llm_instances[model] = SimpleNamespace(
+            model=model, get_response=lambda **kwargs: f"answered by {agent.llm}"
+        )
+
+    assert agent.start("What is 2+2?") == f"answered by {cheaper_model}"
+    assert agent.start("Implement and debug a parser") == f"answered by {reasoning_model}"
+    assert agent.model_router.estimate_cost(cheaper_model, 1000) == pytest.approx(0.000375)
+    assert agent.model_router.get_model_info("openai/claude-sonnet-5-5") is None

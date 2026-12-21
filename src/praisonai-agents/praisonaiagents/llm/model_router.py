@@ -8,7 +8,7 @@ LLM model/provider based on task complexity, cost considerations, and model capa
 import os
 from praisonaiagents._logging import get_logger
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from ..errors import PraisonAIError
 from .model_providers import DEFAULT_MODEL
@@ -298,9 +298,11 @@ class ModelRouter:
 
         if allowed_models is not None:
             allowed_names = list(dict.fromkeys(allowed_models))
-            allowed_profiles = [
-                self._model_by_name[name] for name in allowed_names if name in self._model_by_name
-            ]
+            allowed_profiles = []
+            for name in allowed_names:
+                profile = self.get_model_info(name)
+                if profile is not None:
+                    allowed_profiles.append(profile)
             tier_matches = [
                 m for m in allowed_profiles
                 if m.complexity_range[0].value <= complexity.value <= m.complexity_range[1].value
@@ -370,12 +372,20 @@ class ModelRouter:
         return selected.name
     
     def get_model_info(self, model_name: str) -> Optional[ModelProfile]:
-        """Get profile information for a specific model"""
-        return self._model_by_name.get(model_name)
+        """Get a model's profile, including a matching provider-qualified name."""
+        profile = self._model_by_name.get(model_name)
+        if profile is not None or not isinstance(model_name, str):
+            return profile
+        provider, separator, bare_name = model_name.partition("/")
+        if separator:
+            profile = self._model_by_name.get(bare_name)
+            if profile is not None and provider.lower() == profile.provider.lower():
+                return replace(profile, name=model_name)
+        return None
     
     def estimate_cost(self, model_name: str, estimated_tokens: int) -> float:
         """Estimate the cost for a given model and token count"""
-        model = self._model_by_name.get(model_name)
+        model = self.get_model_info(model_name)
         if not model:
             return 0.0
         return (model.cost_per_1k_tokens * estimated_tokens) / 1000
