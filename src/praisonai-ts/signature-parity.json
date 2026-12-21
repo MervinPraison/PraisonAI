@@ -3369,13 +3369,13 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:328",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:392",
         "resolved_class": "FileTracker"
       },
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/indexing.ts:552",
+        "location": "src/praisonai-ts/src/knowledge/indexing.ts:627",
         "resolved_class": "FileTracker"
       }
     },
