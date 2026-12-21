@@ -7417,7 +7417,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # check can raise BudgetExceededError and stop the tool loop.
             sink = _usage_sink.get()
             if sink is not None and sink[0] is self:
-                sink[1](response)
+                sink[1](response, model)
 
     def _collect_token_metrics(self, response: Any, model: str) -> Optional[TokenMetrics]:
         if not TokenMetrics or not get_token_collector:

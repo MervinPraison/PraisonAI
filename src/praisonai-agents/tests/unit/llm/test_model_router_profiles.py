@@ -1,6 +1,9 @@
 """ModelRouter's built-in catalogue (#7719)."""
 
 from collections import Counter
+from types import SimpleNamespace
+
+import pytest
 
 from praisonaiagents.llm.model_router import ModelRouter, TaskComplexity
 
@@ -24,23 +27,25 @@ def test_mid_tier_openai_profile_is_gpt_4o():
 
 
 def test_router_agent_reports_the_selected_profile_price(tmp_path, monkeypatch):
-    from praisonaiagents.agent import router_agent
-
-    class FixtureLLM:
-        def __init__(self, model, **kwargs):
-            self.model = model
-
-        def get_response(self, **kwargs):
-            return self.model, router_agent.TokenUsage(prompt_tokens=500, completion_tokens=500, total_tokens=1000)
+    from praisonaiagents.agent.router_agent import RouterAgent
 
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(router_agent, "LLM", FixtureLLM)
-    agent = router_agent.RouterAgent(
+    agent = RouterAgent(
         models=["gpt-4o-mini", "gpt-4o"], routing_strategy="manual",
         fallback_model="gpt-4o-mini", instructions="Summarize the note.",
-        api_key="fixture-key", output="silent",
+        api_key="fixture-key", output="silent", rules=False,
     )
 
+    def fixture_completion(messages, **kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content=agent.llm, tool_calls=None),
+                finish_reason="stop",
+            )],
+            usage=SimpleNamespace(prompt_tokens=500, completion_tokens=500, total_tokens=1000),
+        )
+
+    monkeypatch.setattr(agent, "_chat_completion_with_retry", fixture_completion)
     assert agent.execute("Read the fixture.") == "gpt-4o-mini"
-    assert agent.get_usage_report()["total_cost_estimate"] == 0.000375
+    assert agent.get_usage_report()["total_cost_estimate"] == pytest.approx(0.000375)
