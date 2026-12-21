@@ -4421,7 +4421,9 @@ class ChatMixin:
             else:
                 dispatcher = self._unified_dispatcher
 
-        dispatched_model = getattr(dispatcher, "model", None) or self.llm
+        dispatched_model = getattr(dispatcher, "model", None)
+        if not isinstance(dispatched_model, str) or not dispatched_model.strip():
+            dispatched_model = self.llm
         # Pre-call budget guard (parity with sync _chat_completion). Price a
         # fallback dispatcher without mutating the agent's primary model.
         if self._max_budget and self._on_budget_exceeded == "stop":
