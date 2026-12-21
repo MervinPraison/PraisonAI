@@ -87,7 +87,7 @@ def test_plugin_descriptor_sender_used_when_no_live_handler(monkeypatch):
         system_prompt_hint = ""
 
         async def standalone_sender(self, target, text):
-            sent.append((target.channel_id, text))
+            sent.append((target.channel_id, target.account, text))
 
     monkeypatch.setattr(
         _registry, "get_platform_descriptor",
@@ -96,11 +96,13 @@ def test_plugin_descriptor_sender_used_when_no_live_handler(monkeypatch):
     assert ss.resolve_standalone_sender("irc") is None
 
     ex = _agent_executor(delivery_handler=None)
-    result = _run(ex._execute_one(_job(deliver="matrix:#room")))
+    job = _job(deliver="matrix:#room")
+    job.delivery.account = "workspace"
+    result = _run(ex._execute_one(job))
 
     assert result.delivered is True
     assert result.delivery_error is None
-    assert sent == [("#room", "echo:hello")]
+    assert sent == [("#room", "workspace", "echo:hello")]
 
 
 def test_plugin_descriptor_sync_sender_supported(monkeypatch):
@@ -175,6 +177,22 @@ def test_missing_token_records_delivery_error(monkeypatch):
     assert result.delivered is False
     assert result.delivery_error is not None
     assert "TELEGRAM_BOT_TOKEN" in result.delivery_error
+
+
+def test_saved_account_requires_live_delivery(monkeypatch):
+    sent = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "default-token")
+    monkeypatch.setattr(ss, "_post_json", lambda *args, **kwargs: sent.append(args))
+    job = _job()
+    job.delivery.account = "work"
+    job = ScheduleJob.from_dict(job.to_dict())
+
+    result = _run(_agent_executor(delivery_handler=None)._execute_one(job))
+
+    assert result.status == "succeeded"
+    assert result.delivered is False
+    assert "run the gateway" in result.delivery_error
+    assert sent == []
 
 
 def test_unsupported_platform_records_delivery_error():
@@ -274,7 +292,7 @@ def test_live_handler_still_wins(monkeypatch):
     live: list = []
 
     async def deliver(target, text):
-        live.append((target.channel_id, text))
+        live.append((target.channel_id, target.account, text))
 
     def _boom(url, payload, headers=None):
         raise AssertionError("standalone sender must not be used with a live handler")
@@ -282,10 +300,12 @@ def test_live_handler_still_wins(monkeypatch):
     monkeypatch.setattr(ss, "_post_json", _boom)
 
     ex = _agent_executor(delivery_handler=deliver)
-    result = _run(ex._execute_one(_job()))
+    job = _job()
+    job.delivery.account = "work"
+    result = _run(ex._execute_one(job))
 
     assert result.delivered is True
-    assert live == [("123", "echo:hello")]
+    assert live == [("123", "work", "echo:hello")]
 
 
 def test_a_failed_delivery_is_not_recorded_as_delivered():

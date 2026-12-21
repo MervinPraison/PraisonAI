@@ -1763,7 +1763,9 @@ class ScheduledAgentExecutor:
             return result is not False
         from ._standalone_sender import resolve_standalone_sender
 
-        sender = resolve_standalone_sender(getattr(delivery, "channel", ""))
+        sender = resolve_standalone_sender(
+            getattr(delivery, "channel", ""), account=getattr(delivery, "account", None),
+        )
         if sender is None:
             raise RuntimeError(
                 "no live adapter and no standalone sender for channel "
