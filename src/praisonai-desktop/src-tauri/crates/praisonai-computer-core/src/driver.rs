@@ -411,6 +411,14 @@ pub struct CapturedFrame {
     pub scale_factor: f64,
 }
 
+/// Window-scoped capture result pairing the display-sized composited [`CapturedFrame`]
+/// with the OS-verified identity of the matched target window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedCapturedFrame {
+    pub frame: CapturedFrame,
+    pub window: AppWindowInfo,
+}
+
 impl CapturedFrame {
     /// Downscale this frame proportionally if its longest edge exceeds `max_edge`,
     /// preserving aspect ratio and pixel format. Returns a tightly packed frame.

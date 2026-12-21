@@ -38,6 +38,19 @@ pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50_032;
 /// Win32 `ES_PASSWORD` edit control window style bit (`0x0020`).
 pub const ES_PASSWORD_STYLE_BIT: u32 = 0x0020;
 
+/// Maximum UIA nodes inspected during a foreground window password scan.
+pub const MAX_UIA_SECURE_SCAN_NODES: usize = 4096;
+
+/// Wall-clock deadline (ms) for a Windows UIA password scan before failing closed (`truncated = true`).
+pub const UIA_SECURE_SCAN_DEADLINE_MS: u64 = 250;
+
+/// Result of scanning the active Windows window via UI Automation for password/credential controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiaPasswordScanResult {
+    pub nodes: Vec<UiaNodeSnapshot>,
+    pub truncated: bool,
+}
+
 /// COM apartment threading model for UI Automation workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -391,6 +404,216 @@ fn query_focused_password_in_mta() -> bool {
         bounding_rect: None,
     };
     is_password_uia_node(&snapshot)
+}
+
+/// Scan the foreground Windows window via a dedicated MTA COM `CUIAutomation` worker thread
+/// for password/credential controls whose bounding rectangles must be redacted before JPEG encoding.
+///
+/// Enforces an `IsHungAppWindow` pre-check and a hard [`UIA_SECURE_SCAN_DEADLINE_MS`] timeout
+/// so a sluggish UIA provider can never block capture; on timeout or COM failure, returns
+/// `truncated: true` fail-closed.
+#[cfg(windows)]
+pub fn scan_foreground_password_nodes_windows() -> UiaPasswordScanResult {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsHungAppWindow};
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: false,
+        };
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        };
+    }
+
+    let hwnd_raw = hwnd as usize;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("praisonai-uia-scan-mta".to_string())
+        .spawn(move || {
+            let res = scan_window_password_nodes_in_mta(hwnd_raw);
+            let _ = tx.send(res);
+        });
+    if spawned.is_err() {
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        };
+    }
+
+    match rx.recv_timeout(Duration::from_millis(UIA_SECURE_SCAN_DEADLINE_MS)) {
+        Ok(res) => res,
+        Err(_) => UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn scan_foreground_password_nodes_windows() -> UiaPasswordScanResult {
+    UiaPasswordScanResult::default()
+}
+
+#[cfg(windows)]
+fn snapshot_from_uia_element(
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> UiaNodeSnapshot {
+    let cached_is_password = unsafe { el.CachedIsPassword() }.ok().map(|b| b.as_bool());
+    let control_type_id = unsafe { el.CachedControlType() }.map(|ct| ct.0).unwrap_or(0);
+    let name = unsafe { el.CachedName() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let automation_id = unsafe { el.CachedAutomationId() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let class_name = unsafe { el.CachedClassName() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let bounding_rect = unsafe { el.CachedBoundingRectangle() }
+        .ok()
+        .and_then(|r| UiaRect::from_ltrb(r.left, r.top, r.right, r.bottom));
+
+    UiaNodeSnapshot {
+        cached_is_password,
+        control_type_id,
+        name,
+        automation_id,
+        class_name,
+        aria_role: None,
+        win32_style_bits: 0,
+        bounding_rect,
+    }
+}
+
+#[cfg(windows)]
+fn scan_window_password_nodes_in_mta(hwnd_raw: usize) -> UiaPasswordScanResult {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId,
+        UIA_NamePropertyId,
+    };
+
+    struct ComMtaGuard(bool);
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com_guard = ComMtaGuard(hr.is_ok());
+
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+            Ok(a) => a,
+            Err(_) => {
+                return UiaPasswordScanResult {
+                    nodes: Vec::new(),
+                    truncated: true,
+                };
+            }
+        };
+
+    let cache_req = match unsafe { automation.CreateCacheRequest() } {
+        Ok(r) => r,
+        Err(_) => {
+            return UiaPasswordScanResult {
+                nodes: Vec::new(),
+                truncated: true,
+            };
+        }
+    };
+    let _ = unsafe { cache_req.AddProperty(UIA_IsPasswordPropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_BoundingRectanglePropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_ControlTypePropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_NamePropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_AutomationIdPropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_ClassNamePropertyId) };
+
+    let mut nodes = Vec::new();
+    let mut truncated = false;
+    let deadline = Instant::now() + Duration::from_millis(UIA_SECURE_SCAN_DEADLINE_MS);
+
+    // Always inspect the focused element first in case it lives in an owned popup/dialog HWND.
+    if let Ok(focused) = unsafe { automation.GetFocusedElementBuildCache(&cache_req) } {
+        let snap = snapshot_from_uia_element(&focused);
+        if is_password_uia_node(&snap) && snap.bounding_rect.is_some() {
+            nodes.push(snap);
+        }
+    }
+
+    let walker = match unsafe { automation.ControlViewWalker() } {
+        Ok(w) => w,
+        Err(_) => {
+            return UiaPasswordScanResult {
+                nodes,
+                truncated: true,
+            };
+        }
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let root = match unsafe { automation.ElementFromHandleBuildCache(hwnd, &cache_req) } {
+        Ok(el) => el,
+        Err(_) => {
+            return UiaPasswordScanResult {
+                nodes,
+                truncated: true,
+            };
+        }
+    };
+
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+
+    while let Some(el) = stack.pop() {
+        if visited >= MAX_UIA_SECURE_SCAN_NODES || Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        visited += 1;
+
+        let snap = snapshot_from_uia_element(&el);
+        if is_password_uia_node(&snap) && snap.bounding_rect.is_some() {
+            let duplicate = nodes.iter().any(|existing| existing.bounding_rect == snap.bounding_rect);
+            if !duplicate {
+                nodes.push(snap);
+            }
+        }
+
+        if let Ok(mut child) = unsafe { walker.GetFirstChildElementBuildCache(&el, &cache_req) } {
+            loop {
+                if stack.len() + visited >= MAX_UIA_SECURE_SCAN_NODES || Instant::now() >= deadline
+                {
+                    truncated = true;
+                    break;
+                }
+                let next = unsafe { walker.GetNextSiblingElementBuildCache(&child, &cache_req) };
+                stack.push(child);
+                match next {
+                    Ok(sibling) => child = sibling,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    UiaPasswordScanResult { nodes, truncated }
 }
 
 #[cfg(test)]
