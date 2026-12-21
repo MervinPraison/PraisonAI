@@ -7415,6 +7415,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             pass
                     if formatted_tools:
                         completion_args["tools"] = formatted_tools
+
+                    from ..llm.openai_client import _normalize_chat_params
+                    completion_args = _normalize_chat_params(completion_args)
                     
                     # Import StreamEvent types for event emission
                     from ..streaming.events import StreamEvent, StreamEventType
@@ -7474,6 +7477,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         reasoning = getattr(delta, "reasoning_content", None)
                         if isinstance(reasoning, str) and reasoning:
                             response_reasoning.append(reasoning)
+                            if self.stream_emitter is not None:
+                                self.stream_emitter.emit(StreamEvent(
+                                    type=StreamEventType.DELTA_TEXT,
+                                    timestamp=time_module.perf_counter(),
+                                    content=reasoning,
+                                    is_reasoning=True,
+                                ))
                         
                         # Ignore empty opening deltas when tracking emitted text.
                         if delta.content:
@@ -7775,6 +7785,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args.pop('tools', None)
                                 followup_args.pop('tool_choice', None)
                                 followup_args.pop('parallel_tool_calls', None)
+                            followup_args = _normalize_chat_params(followup_args)
 
                             # Bracket the follow-up with stream events so consumers
                             # see request/terminal telemetry for the answer too --
@@ -7826,6 +7837,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 reasoning = getattr(_fdelta, "reasoning_content", None)
                                 if isinstance(reasoning, str) and reasoning:
                                     followup_reasoning.append(reasoning)
+                                    if self.stream_emitter is not None:
+                                        self.stream_emitter.emit(StreamEvent(
+                                            type=StreamEventType.DELTA_TEXT,
+                                            timestamp=time_module.perf_counter(),
+                                            content=reasoning,
+                                            is_reasoning=True,
+                                        ))
                                 for _tcd in (getattr(_fdelta, 'tool_calls', None) or []):
                                     _next_stream_calls.add(_tcd)
                                 piece = _fdelta.content
@@ -7951,17 +7969,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         self._rollback_chat_history_to(chat_history_length)
                     if _tools_ran or _yielded_text or _no_replay:
                         raise
-                    # Fall back to simulated streaming
+                    # Fall back to simulated streaming (preserving newlines/indentation)
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
-                        words = str(response).split()
-                        chunk_size = max(1, len(words) // 20)
-                        for i in range(0, len(words), chunk_size):
-                            chunk_words = words[i:i + chunk_size]
-                            chunk = ' '.join(chunk_words)
-                            if i + chunk_size < len(words):
-                                chunk += ' '
-                            yield chunk
+                        tokens = re.findall(r'\S+\s*|\s+', str(response))
+                        chunk_size = max(1, len(tokens) // 20)
+                        for i in range(0, len(tokens), chunk_size):
+                            yield "".join(tokens[i:i + chunk_size])
                 finally:
                     close_stream = getattr(provider_stream, "close", None)
                     if callable(close_stream):

@@ -163,7 +163,8 @@ a:hover{opacity:.88}
   padding:.38rem .78rem;font:inherit;font-size:.78rem;font-weight:500;cursor:pointer;
   transition:background .12s,color .12s,border-color .12s}
 .starter:hover{background:var(--elevated);color:var(--ink);border-color:var(--rule-strong)}
-#scrollBottom{position:absolute;bottom:6.5rem;left:50%;transform:translateX(-50%);z-index:20;
+#scrollAnchor{position:relative;flex:none;height:0;z-index:20;pointer-events:none}
+#scrollBottom{position:absolute;bottom:.55rem;left:50%;transform:translateX(-50%);z-index:20;pointer-events:auto;
   background:var(--elevated);color:var(--ink);border:1px solid var(--rule-strong);border-radius:999px;
   padding:.34rem .8rem;font-size:.75rem;font-weight:600;box-shadow:var(--shadow-md);
   cursor:pointer;display:inline-flex;align-items:center;gap:.3rem;transition:border-color .12s,color .12s}
@@ -196,8 +197,9 @@ a:hover{opacity:.88}
 .bubble{word-break:break-word;overflow-wrap:break-word;font-size:var(--fs);line-height:1.65}
 .bubble.plain{white-space:pre-wrap}
 .bubble>*:first-child{margin-top:0}.bubble>*:last-child{margin-bottom:0}
-.bubble h1,.bubble h2,.bubble h3{font-weight:650;line-height:1.3;margin:1.1em 0 .45em;letter-spacing:-.015em}
+.bubble h1,.bubble h2,.bubble h3,.bubble h4,.bubble h5,.bubble h6{font-weight:650;line-height:1.3;margin:1.1em 0 .45em;letter-spacing:-.015em}
 .bubble h1{font-size:1.3em}.bubble h2{font-size:1.15em}.bubble h3{font-size:1.03em}
+.bubble h4{font-size:.96em}.bubble h5{font-size:.9em;color:var(--soft)}.bubble h6{font-size:.85em;color:var(--soft)}
 .bubble p{margin:0 0 .75em}
 .bubble ul,.bubble ol{margin:0 0 .75em;padding-left:1.4em}
 .bubble li{margin:.22em 0}
@@ -430,8 +432,11 @@ button.stop{background:var(--bad);color:#fff}
 .tool.running .tool-dot{background:var(--accent);animation:pulse 1.1s ease-in-out infinite}
 .tool.ok .tool-dot{background:var(--accent)}
 .tool.err .tool-dot{background:var(--bad)}
-.tool-name{font-family:ui-monospace,Menlo,monospace;font-weight:650}
-.tool-meta{margin-left:auto;color:var(--soft);font-size:.72rem;font-variant-numeric:tabular-nums}
+.tool-name{font-family:ui-monospace,Menlo,monospace;font-weight:650;flex:none}
+.tool-arg{color:var(--mute);font-family:ui-monospace,Menlo,monospace;font-size:.74rem;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.tool-arg:empty{display:none}
+.tool-meta{margin-left:auto;color:var(--soft);font-size:.72rem;font-variant-numeric:tabular-nums;flex:none}
 .tool-chev{color:var(--soft);font-size:.66rem;transition:transform .14s;display:inline-block}
 .tool.open .tool-chev,.think.open .tool-chev{transform:rotate(90deg)}
 .tool-body{display:none;border-top:1px solid var(--rule);padding:.6rem .75rem}
@@ -457,19 +462,19 @@ button.stop{background:var(--bad);color:#fff}
    must not be: it is the same product doing a different job. */
 #train,#view-computer,#channels,#gateway,#knowledge,#images,#video,#studio{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:1.5rem 0;display:none}
 #train.on,#view-computer.on,#channels.on,#gateway.on,#knowledge.on,#images.on,#video.on,#studio.on{display:block}
-body.training #thread,body.training #f,body.training #scrollBottom,body.training #view-computer,body.training #channels,body.training #gateway,body.training #knowledge,body.training #images,body.training #video,body.training #studio{display:none}
-body.view-computer #thread,body.view-computer #f,body.view-computer #scrollBottom,body.view-computer #train,body.view-computer #channels,body.view-computer #gateway,body.view-computer #knowledge,body.view-computer #images,body.view-computer #video,body.view-computer #studio{display:none}
-body.view-channels #thread,body.view-channels #f,body.view-channels #scrollBottom,body.view-channels #train,body.view-channels #view-computer,body.view-channels #gateway,body.view-channels #knowledge,body.view-channels #images,body.view-channels #video,body.view-channels #studio{display:none}
+body.training #thread,body.training #f,body.training #scrollAnchor,body.training #scrollBottom,body.training #view-computer,body.training #channels,body.training #gateway,body.training #knowledge,body.training #images,body.training #video,body.training #studio{display:none}
+body.view-computer #thread,body.view-computer #f,body.view-computer #scrollAnchor,body.view-computer #scrollBottom,body.view-computer #train,body.view-computer #channels,body.view-computer #gateway,body.view-computer #knowledge,body.view-computer #images,body.view-computer #video,body.view-computer #studio{display:none}
+body.view-channels #thread,body.view-channels #f,body.view-channels #scrollAnchor,body.view-channels #scrollBottom,body.view-channels #train,body.view-channels #view-computer,body.view-channels #gateway,body.view-channels #knowledge,body.view-channels #images,body.view-channels #video,body.view-channels #studio{display:none}
 body.view-channels #channels{display:block}
-body.view-gateway #thread,body.view-gateway #f,body.view-gateway #scrollBottom,body.view-gateway #train,body.view-gateway #view-computer,body.view-gateway #channels,body.view-gateway #knowledge,body.view-gateway #images,body.view-gateway #video,body.view-gateway #studio{display:none}
+body.view-gateway #thread,body.view-gateway #f,body.view-gateway #scrollAnchor,body.view-gateway #scrollBottom,body.view-gateway #train,body.view-gateway #view-computer,body.view-gateway #channels,body.view-gateway #knowledge,body.view-gateway #images,body.view-gateway #video,body.view-gateway #studio{display:none}
 body.view-gateway #gateway{display:block}
-body.view-knowledge #thread,body.view-knowledge #f,body.view-knowledge #scrollBottom,body.view-knowledge #train,body.view-knowledge #view-computer,body.view-knowledge #channels,body.view-knowledge #gateway,body.view-knowledge #images,body.view-knowledge #video,body.view-knowledge #studio{display:none}
+body.view-knowledge #thread,body.view-knowledge #f,body.view-knowledge #scrollAnchor,body.view-knowledge #scrollBottom,body.view-knowledge #train,body.view-knowledge #view-computer,body.view-knowledge #channels,body.view-knowledge #gateway,body.view-knowledge #images,body.view-knowledge #video,body.view-knowledge #studio{display:none}
 body.view-knowledge #knowledge{display:block}
-body.view-images #thread,body.view-images #f,body.view-images #scrollBottom,body.view-images #train,body.view-images #view-computer,body.view-images #channels,body.view-images #gateway,body.view-images #knowledge,body.view-images #video,body.view-images #studio{display:none}
+body.view-images #thread,body.view-images #f,body.view-images #scrollAnchor,body.view-images #scrollBottom,body.view-images #train,body.view-images #view-computer,body.view-images #channels,body.view-images #gateway,body.view-images #knowledge,body.view-images #video,body.view-images #studio{display:none}
 body.view-images #images{display:block}
-body.view-video #thread,body.view-video #f,body.view-video #scrollBottom,body.view-video #train,body.view-video #view-computer,body.view-video #channels,body.view-video #gateway,body.view-video #knowledge,body.view-video #images,body.view-video #studio{display:none}
+body.view-video #thread,body.view-video #f,body.view-video #scrollAnchor,body.view-video #scrollBottom,body.view-video #train,body.view-video #view-computer,body.view-video #channels,body.view-video #gateway,body.view-video #knowledge,body.view-video #images,body.view-video #studio{display:none}
 body.view-video #video{display:block}
-body.studio #thread,body.studio #f,body.studio #scrollBottom,body.studio #train,body.studio #view-computer,body.studio #channels,body.studio #gateway,body.studio #knowledge,body.studio #images,body.studio #video{display:none}
+body.studio #thread,body.studio #f,body.studio #scrollAnchor,body.studio #scrollBottom,body.studio #train,body.studio #view-computer,body.studio #channels,body.studio #gateway,body.studio #knowledge,body.studio #images,body.studio #video{display:none}
 body.studio #studio{display:block}
 body.studio .inner.studio-wrap{max-width:52rem}
 .imgpreview{max-width:min(100%,42rem);border-radius:.6rem;border:1px solid var(--rule);margin-top:1rem;display:block}
@@ -713,13 +718,13 @@ body.studio .inner.studio-wrap{max-width:52rem}
           <button type="button" class="starter" data-prompt="Summarize the key points and action items from this text:&#10;&#10;">Summarize text</button>
           <button type="button" class="starter" data-prompt="Help me debug this error and explain the root cause:&#10;&#10;">Debug an error</button>
           <button type="button" class="starter" data-prompt="Draft a clear, concise message about ">Draft a message</button>
-          <button type="button" class="starter" data-prompt="Explain how the architecture of this project fits together.">Explain a codebase</button>
+          <button type="button" class="starter" data-starter="codebase" data-prompt="Explain how this code or architecture works:&#10;&#10;">Explain a codebase</button>
         </div>
       </div>
       <div class="inner" id="turns" role="log" aria-live="polite" aria-relevant="additions"
            aria-label="Conversation"></div>
     </div>
-    <button type="button" id="scrollBottom" class="is-hidden" aria-label="Scroll to latest message">↓ Latest</button>
+    <div id="scrollAnchor"><button type="button" id="scrollBottom" class="is-hidden" aria-label="Scroll to latest message">↓ Latest</button></div>
     <form id="f"><div class="inner"><div class="fi">
   <div class="queued" id="queued"></div>
   <div class="chips" id="chips"></div>
@@ -1555,6 +1560,7 @@ window.addEventListener('scroll',()=>{
 },{passive:true});
 window.addEventListener('resize',()=>{
   if(window.scrollX||window.scrollY) window.scrollTo(0,0);
+  if(typeof stick==='function') stick();
 });
 
 function askConfirm(message, {danger=true, ok='Delete', cancel='Cancel'}={}){
@@ -1688,8 +1694,16 @@ const syncEmpty=()=>{ thread.classList.toggle('empty', turns.children.length===0
 document.getElementById('starters')?.addEventListener('click',e=>{
   const btn=e.target.closest('.starter');
   if(!btn||box.disabled) return;
-  setComposer(btn.dataset.prompt||'');
+  let prompt=btn.dataset.prompt||'';
+  if(btn.dataset.starter==='codebase'){
+    const root=document.getElementById('wsRoot')?.title?.trim();
+    prompt=root
+      ? 'Explain how the architecture of the project at '+root+' fits together.'
+      : 'Explain how this code or architecture works:\n\n';
+  }
+  setComposer(prompt);
   focusBox();
+  try{ box.setSelectionRange(box.value.length, box.value.length); }catch{}
 });
 let toolsOn=true;
 let knowledgeOn=false;
@@ -1724,6 +1738,7 @@ async function refreshChats(){
     const groups={};
     for(const c of chats){ (groups[c.project||'']??=[]).push(c); }
     const order=Object.keys(groups).sort((a,b)=>a===''?1:b===''?-1:a.localeCompare(b));
+    const hasProjects=order.some(Boolean);
     for(const g of order){
       if(g){ const lbl=document.createElement('div'); lbl.className='sectlbl proj-lbl';
              lbl.textContent=g+(projInstr[g]?' \u2699':'');
@@ -1742,6 +1757,10 @@ async function refreshChats(){
              lbl.onclick=editInstr;
              lbl.onkeydown=e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); editInstr(); } };
              chatsEl.appendChild(lbl); }
+      else if(hasProjects){
+             const lbl=document.createElement('div'); lbl.className='sectlbl';
+             lbl.textContent='Other chats';
+             chatsEl.appendChild(lbl); }
       for(const c of groups[g]){
       const d=document.createElement('div');
       d.className='chat'+(c.id===chatId?' active':'')+(c.corrupt?' corrupt':'');
@@ -1749,7 +1768,7 @@ async function refreshChats(){
                  +'<span class="x" title="Delete">\u00d7</span>';
       d.querySelector('.t').textContent=c.title;
       d.querySelector('.meta').textContent=
-        [relTime(c.updated), c.count ? c.count+' messages' : null]
+        [relTime(c.updated), c.count ? `${c.count} ${c.count===1?'message':'messages'}` : null]
           .filter(Boolean).join(' \u00b7 ');
       d.querySelector('.t').title=c.title;   // truncated titles are unreadable otherwise
       d.tabIndex=0;
@@ -1795,18 +1814,46 @@ async function openChat(id){
     const msgs=c.messages||[];
     msgs.forEach((m,i)=>{
       const b=turn(m.role==='user'?'u':'a', m.role==='user'?'You':'PraisonAI');
+      const host=b.parentElement;
       if(m.role==='user'){ b.classList.add('plain'); b.textContent=m.content; }
-      else b.innerHTML=md(m.content);
-      b.parentElement.classList.remove('live');
+      else {
+        if(m.reasoning && CFG.show_reasoning!==false){
+          const th=thinkBlock(host, b);
+          th.classList.remove('open');
+          th.querySelector('.think-head')?.setAttribute('aria-expanded','false');
+          th.querySelector('.lbl').textContent=
+            m.reasoning_seconds!=null ? `Thought for ${m.reasoning_seconds}s` : 'Thought';
+          th.querySelector('.think-body').textContent=String(m.reasoning);
+        }
+        if(Array.isArray(m.tools) && m.tools.length){
+          m.tools.forEach((t,ti)=>{
+            const cid=t.call_id||`hist-${i}-${ti}`;
+            const tname=t.name||'tool';
+            toolCard(host, cid, tname, t.args??{}, b);
+            toolResult(host, cid, tname, t.ok!==false, t.output??'', t.seconds??null, b);
+          });
+        }
+        b.innerHTML=md(m.content);
+        if(m.usage && typeof m.usage==='object' && CFG.show_stats!==false){
+          const st=document.createElement('div'); st.className='stats';
+          const parts=[];
+          if(m.usage.chars!=null) parts.push(`${m.usage.chars} chars`);
+          if(m.usage.seconds!=null) parts.push(`${m.usage.seconds}s`);
+          if(m.usage.ttft!=null) parts.push(`${m.usage.ttft}s to first token`);
+          if(parts.length){ st.textContent=parts.join(' \u00b7 '); host.appendChild(st); }
+        }
+      }
+      host.classList.remove('live');
       // Stored position, not DOM position -- see addActions.
-      b.parentElement.dataset.msgIndex=String(i);
+      host.dataset.msgIndex=String(i);
       if(m.role!=='user'){
-        addActions(b.parentElement, msgs[i-1]?.content||'', m.content, i-1,
+        addActions(host, msgs[i-1]?.content||'', m.content, i-1,
                    m.version_count||1, m.version_active||0);
       }
     });
   }catch{}
   refreshChats(); atBottom=true; stick();
+  requestAnimationFrame(()=>{ if(atBottom) thread.scrollTop=thread.scrollHeight; syncScrollBtn(); });
 }
 
 // Follow the tail only while the reader is already at the bottom. WebKit has no
@@ -1818,6 +1865,7 @@ thread.addEventListener('scroll',()=>{
 const stick=()=>{ if(atBottom) thread.scrollTop=thread.scrollHeight; syncScrollBtn(); };
 scrollBottomBtn?.addEventListener('click',()=>{
   atBottom=true; thread.scrollTop=thread.scrollHeight; syncScrollBtn();
+  requestAnimationFrame(()=>{ if(atBottom) thread.scrollTop=thread.scrollHeight; syncScrollBtn(); });
 });
 
 // Compact markdown renderer. Deliberately small and dependency-free: a CDN is
@@ -1835,11 +1883,13 @@ const escCode=t=>t.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"'
 // never recoloured.
 const KW = /\b(const|let|var|function|return|if|else|for|while|class|import|from|export|async|await|new|try|catch|finally|throw|def|elif|lambda|pass|with|as|in|is|not|and|or|None|True|False|self|fn|mut|pub|impl|struct|enum|match|use|type|interface|public|private|static|void)\b/g;
 const STR = /("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|\/\/[^\n]*|#[^\n]*)/g;
+const PLAIN_LANG = /^(?:text|txt|plain|plaintext|ascii|tree|log|output|none)$/i;
+const INLINE_FENCE_LANG = /^(?:text|txt|plain|plaintext|ascii|tree|log|output|none|js|jsx|ts|tsx|javascript|typescript|py|python|rb|ruby|rs|rust|go|golang|java|kt|kotlin|swift|c|cpp|c\+\+|cs|c#|csharp|php|sh|bash|zsh|shell|sql|html|css|scss|json|yaml|yml|toml|xml|md|markdown|diff|dockerfile|makefile|graphql|lua|perl|r|scala|zig|elixir|erlang|haskell|ocaml|dart|ini|env|csv)$/i;
 function hl(code){
   const plain = t => escCode(t)
     .replace(KW, '<span class="tok-k">$1</span>')
     .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-n">$1</span>')
-    .replace(/\b([A-Za-z_]\w*)\s*\(/g, '<span class="tok-f">$1</span>(');
+    .replace(/\b([A-Za-z_]\w*)(\s*)\(/g, '<span class="tok-f">$1</span>$2(');
   const out = []; let i = 0, m;
   STR.lastIndex = 0;
   while ((m = STR.exec(code))) {
@@ -1853,28 +1903,198 @@ function hl(code){
 }
 
 function md(src){
+  src = String(src ?? '').replace(/\u0000/g, '').replace(/\u0001/g, '').replace(/\r\n?/g, '\n');
   const blocks=[]; // pull fenced code out first so nothing inside it is transformed
   const renderCode=(lang,code)=>{
-    const lbl=lang?esc(lang):'text';
+    const cleanLang=(lang||'').trim();
+    const lbl=cleanLang?esc(cleanLang):'text';
+    const body=code.replace(/\n$/,'');
+    const html=(!cleanLang||PLAIN_LANG.test(cleanLang))?escCode(body):hl(body);
     return `<div class="codeblock"><div class="codehd"><span class="codelang">${lbl}</span>`
       +`<button type="button" class="copy">Copy</button></div>`
-      +`<pre><code data-lang="${esc(lang)}">${hl(code.replace(/\n$/,''))}</code></pre></div>`;
+      +`<pre><code data-lang="${esc(cleanLang)}">${html}</code></pre></div>`;
   };
-  src=src.replace(/```([\w-]*)\n([\s\S]*?)```/g,(m,lang,code)=>{
+  const pushBlock=(lang,code)=>{
     blocks.push(renderCode(lang,code));
     return `\u0000${blocks.length-1}\u0000`;
-  });
-  // Handle an unclosed fenced block while a reply is mid-stream so code does
-  // not flash as plain paragraphs before the closing ``` arrives.
-  src=src.replace(/```([\w-]*)\n([\s\S]*)$/, (m,lang,code)=>{
-    blocks.push(renderCode(lang,code));
-    return `\u0000${blocks.length-1}\u0000`;
-  });
-  const inline=t=>esc(t)
-    .replace(/`([^`]+)`/g,'<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
+  };
+  // Extract inline single-line ```...``` (3+ backticks opening & closing on one line)
+  // onto its own placeholder line so block code never lands inside <p> or inverts
+  // subsequent single-backtick inline code spans across prose.
+  const extractInlineFences=line=>{
+    const emitted=[];
+    let pos=0, prose='';
+    while(pos<line.length){
+      if(line[pos]==='`'){
+        let n=0;
+        while(pos+n<line.length && line[pos+n]==='`') n++;
+        if(n>=3){
+          let j=pos+n, close=-1;
+          while(j<line.length){
+            if(line[j]==='`'){
+              let m=0;
+              while(j+m<line.length && line[j+m]==='`') m++;
+              if(m===n){ close=j; break; }
+              j+=m;
+            }else{ j++; }
+          }
+          if(close>=0){
+            if(prose.trim()) emitted.push(emitted.length ? prose.trim() : prose.replace(/\s+$/,''));
+            prose='';
+            let inner=line.slice(pos+n, close);
+            let lang='', code=inner;
+            const lm=inner.match(/^([A-Za-z][A-Za-z0-9_+.#-]*)[ \t]+([\s\S]*)$/);
+            if(lm && INLINE_FENCE_LANG.test(lm[1])){ lang=lm[1]; code=lm[2]; }
+            emitted.push(pushBlock(lang, code.trim()));
+            pos=close+n;
+            continue;
+          }
+        }
+        prose+=line.slice(pos, pos+n);
+        pos+=n;
+      }else{
+        prose+=line[pos++];
+      }
+    }
+    if(emitted.length){ if(prose.trim()) emitted.push(prose.trim()); }
+    else emitted.push(prose);
+    return emitted;
+  };
+  // CommonMark line-by-line fence scanner (3+ backticks or tildes, indented,
+  // info strings with c++/c#/tsx or trailing spaces, and mid-stream unclosed fences).
+  const scanned=[];
+  let fenceChar='', fenceLen=0, fenceLang='', fenceIndent=0, fenceLines=[];
+  for(const rawLine of src.split('\n')){
+    if(fenceChar){
+      const cm=rawLine.match(/^\s*(`{3,}|~{3,})\s*$/);
+      if(cm && cm[1][0]===fenceChar && cm[1].length>=fenceLen){
+        scanned.push(pushBlock(fenceLang, fenceLines.join('\n')));
+        fenceChar=''; fenceLen=0; fenceLang=''; fenceIndent=0; fenceLines=[];
+      }else{
+        let c=rawLine;
+        if(fenceIndent>0){
+          let k=0;
+          while(k<fenceIndent && k<c.length && c[k]===' ') k++;
+          c=c.slice(k);
+        }
+        fenceLines.push(c);
+      }
+      continue;
+    }
+    const btOpen=rawLine.match(/^([ \t]*)(`{3,})([^`]*)$/);
+    if(btOpen){
+      fenceChar='`'; fenceLen=btOpen[2].length; fenceIndent=btOpen[1].length;
+      fenceLang=(btOpen[3].trim().split(/\s+/)[0]||'');
+      fenceLines=[];
+      continue;
+    }
+    const tildeInline=rawLine.match(/^\s*(~{3,})([^\n]+?)\1\s*$/);
+    if(tildeInline){
+      let inner=tildeInline[2], lang='', code=inner;
+      const lm=inner.match(/^([A-Za-z][A-Za-z0-9_+.#-]*)[ \t]+([\s\S]*)$/);
+      if(lm && INLINE_FENCE_LANG.test(lm[1])){ lang=lm[1]; code=lm[2]; }
+      scanned.push(pushBlock(lang, code.trim()));
+      continue;
+    }
+    const tildeOpen=rawLine.match(/^([ \t]*)(~{3,})(.*)$/);
+    if(tildeOpen){
+      fenceChar='~'; fenceLen=tildeOpen[2].length; fenceIndent=tildeOpen[1].length;
+      fenceLang=(tildeOpen[3].trim().split(/\s+/)[0]||'');
+      fenceLines=[];
+      continue;
+    }
+    if(rawLine.includes('```')){
+      for(const part of extractInlineFences(rawLine)) scanned.push(part);
+    }else{
+      scanned.push(rawLine);
+    }
+  }
+  if(fenceChar){
+    scanned.push(pushBlock(fenceLang, fenceLines.join('\n')));
+  }
+  const fmtText=s=>s
+    .replace(/\*\*\*((?:[^*\n]|\*(?!\*\*))+?)\*\*\*/g,'<strong><em>$1</em></strong>')
+    .replace(/\*\*((?:[^*\n]|\*(?!\*)|\*(?=\*\*(?!\*)))+?)\*\*(?!\*)/g,'<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+    .replace(/~~((?:[^~\n]|~(?!~))+?)~~/g,'<del>$1</del>');
+  const inline=t=>{
+    // Exact-length CommonMark multi-backtick inline code extractor BEFORE esc()
+    // and formatting, so * / ** / _ / links inside code spans stay intact and
+    // unmatched backtick runs can never invert across prose.
+    const tokens=[];
+    let buf='';
+    for(let i=0;i<t.length;){
+      if(t[i]==='`'){
+        let n=0;
+        while(i+n<t.length && t[i+n]==='`') n++;
+        let j=i+n, found=-1;
+        while(j<t.length){
+          if(t[j]==='`'){
+            let m=0;
+            while(j+m<t.length && t[j+m]==='`') m++;
+            if(m===n){ found=j; break; }
+            j+=m;
+          }else{ j++; }
+        }
+        if(found>=0){
+          let span=t.slice(i+n, found);
+          if(span.length>=2 && span[0]===' ' && span[span.length-1]===' ' && /[^ ]/.test(span)){
+            span=span.slice(1,-1);
+          }
+          tokens.push(`<code>${esc(span)}</code>`);
+          buf+=`\u0001${tokens.length-1}\u0001`;
+          i=found+n;
+        }else{
+          buf+=t.slice(i, i+n);
+          i+=n;
+        }
+      }else{
+        buf+=t[i++];
+      }
+    }
+    // Escape HTML (including ") before parsing links so a quote in a URL can
+    // never break out of href="..." to inject attributes like id="f".
+    const escaped=esc(buf);
+    // Extract [label](https://...) with balanced parentheses so Wikipedia-style
+    // URLs work and URL characters are protected from bold/italic/strike regexes.
+    let linked='';
+    for(let i=0;i<escaped.length;){
+      if(escaped[i]==='['){
+        let bDepth=1, closeBr=-1;
+        for(let j=i+1;j<escaped.length;j++){
+          if(escaped[j]==='\n') break;
+          if(escaped[j]==='[') bDepth++;
+          else if(escaped[j]===']'){ bDepth--; if(bDepth===0){ closeBr=j; break; } }
+        }
+        if(closeBr>i+1 && escaped[closeBr+1]==='('){
+          const urlStart=closeBr+2;
+          if(/^https?:/i.test(escaped.slice(urlStart))){
+            let pDepth=1, closeP=-1;
+            for(let k=urlStart;k<escaped.length;k++){
+              const ch=escaped[k];
+              if(/\s/.test(ch)) break;
+              if(ch==='(') pDepth++;
+              else if(ch===')'){ pDepth--; if(pDepth===0){ closeP=k; break; } }
+            }
+            if(closeP>urlStart){
+              const label=escaped.slice(i+1, closeBr);
+              const url=escaped.slice(urlStart, closeP);
+              tokens.push(`<a href="${url}" target="_blank" rel="noreferrer">${fmtText(label)}</a>`);
+              linked+=`\u0001${tokens.length-1}\u0001`;
+              i=closeP+1;
+              continue;
+            }
+          }
+        }
+      }
+      linked+=escaped[i++];
+    }
+    let res=fmtText(linked);
+    // Two passes resolve <a> wrappers first and any <code> spans nested inside them.
+    res=res.replace(/\u0001(\d+)\u0001/g,(_,idx)=>tokens[+idx]);
+    res=res.replace(/\u0001(\d+)\u0001/g,(_,idx)=>tokens[+idx]);
+    return res;
+  };
   const splitCells=r=>{
     const cells=[]; let cur=''; const s=r.trim();
     const start=s.startsWith('|')?1:0;
@@ -1891,10 +2111,10 @@ function md(src){
     cells.push(cur.trim());
     return cells;
   };
-  const isSep=r=>/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(r);
+  const isSep=r=>r.includes('|') && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(r);
   const out=[]; let list=null;
   const closeList=()=>{ if(list){ out.push(`</${list}>`); list=null; } };
-  const lines=src.split('\n');
+  const lines=scanned;
   for(let idx=0; idx<lines.length; idx++){
     const line=lines[idx].replace(/\s+$/,'');
     if(/^\u0000\d+\u0000$/.test(line)){ closeList(); out.push(line); continue; }
@@ -1913,9 +2133,21 @@ function md(src){
       continue;
     }
     let m;
-    if((m=line.match(/^(#{1,3})\s+(.*)$/))){ closeList(); out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); continue; }
-    if(/^(---|\*\*\*|___)\s*$/.test(line)){ closeList(); out.push('<hr>'); continue; }
-    if((m=line.match(/^>\s?(.*)$/))){ closeList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
+    if((m=line.match(/^(#{1,6})\s+(.*)$/))){ closeList(); out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); continue; }
+    if(/^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(line)){ closeList(); out.push('<hr>'); continue; }
+    if((m=line.match(/^>\s?(.*)$/))){
+      closeList();
+      const q=[inline(m[1])];
+      while(idx+1<lines.length){
+        const nextLine=lines[idx+1].replace(/\s+$/,'');
+        const nm=nextLine.match(/^>\s?(.*)$/);
+        if(!nm) break;
+        idx+=1;
+        q.push(inline(nm[1]));
+      }
+      out.push(`<blockquote>${q.join('<br>')}</blockquote>`);
+      continue;
+    }
     if((m=line.match(/^\s*[-*+]\s+(.*)$/))){ if(list!=='ul'){closeList();out.push('<ul>');list='ul';} out.push(`<li>${inline(m[1])}</li>`); continue; }
     if((m=line.match(/^\s*\d+[.)]\s+(.*)$/))){ if(list!=='ol'){closeList();out.push('<ol>');list='ol';} out.push(`<li>${inline(m[1])}</li>`); continue; }
     closeList(); out.push(`<p>${inline(line)}</p>`);
@@ -1928,16 +2160,32 @@ function md(src){
 // when several run in parallel. State lives on the element, not in a lookup that
 // could drift from the DOM.
 const MAX_OUTPUT=20000, MAX_LINES=2000;
-function toolCard(host,callId,name,args){
+function toolArgSummary(args){
+  let obj=args;
+  if(typeof obj==='string'){ try{ obj=JSON.parse(obj); }catch{ return ''; } }
+  if(!obj || typeof obj!=='object') return '';
+  for(const k of ['path','query','url','command','goal']){
+    const v=obj[k];
+    if(typeof v==='string' && v.trim()){
+      const s=v.trim().replace(/\s+/g,' ');
+      return s.length>64 ? s.slice(0,61)+'\u2026' : s;
+    }
+  }
+  return '';
+}
+function toolCard(host,callId,name,args,before){
   const el=document.createElement('div');
   el.className='tool running'; el.dataset.call=callId;
   el.innerHTML=`<div class="tool-head" role="button" tabindex="0" aria-expanded="false"><span class="tool-dot"></span>
-      <span class="tool-name"></span><span class="tool-meta">running…</span>
+      <span class="tool-name"></span><span class="tool-arg"></span><span class="tool-meta">running…</span>
       <span class="tool-chev" aria-hidden="true">▸</span></div>
     <div class="tool-body"><div class="tool-label">Arguments</div><pre class="args"></pre>
       <div class="out-wrap is-hidden">
         <div class="tool-label">Result</div><pre class="out"></pre></div></div>`;
   el.querySelector('.tool-name').textContent=name;
+  const argSum=toolArgSummary(args);
+  const argEl=el.querySelector('.tool-arg');
+  if(argSum){ argEl.textContent='\u00b7 '+argSum; argEl.title=argSum; }
   el.querySelector('.args').textContent=
     typeof args==='string'?args:JSON.stringify(args??{},null,2);
   const head=el.querySelector('.tool-head');
@@ -1954,14 +2202,16 @@ function toolCard(host,callId,name,args){
     open.onclick=()=>window.wsOpenPreview(args.path);
     el.querySelector('.tool-body').appendChild(open);
   }
-  host.appendChild(el); stick();
+  if(before && before.parentNode===host) host.insertBefore(el, before);
+  else host.appendChild(el);
+  stick();
   return el;
 }
-function toolResult(host,callId,name,ok,output,seconds){
+function toolResult(host,callId,name,ok,output,seconds,before){
   let el=host.querySelector(`.tool[data-call="${CSS.escape(callId||'')}"]`);
   // A result with no matching call still gets a card: dropping it would hide a
   // tool that ran, which is worse than showing one we cannot pair up.
-  if(!el) el=toolCard(host,callId,name,{});
+  if(!el) el=toolCard(host,callId,name,{},before);
   el.className=`tool ${ok?'ok':'err'}`+(el.classList.contains('open')?' open':'');
   el.querySelector('.tool-meta').textContent=
     (ok?'':'failed · ')+(seconds!=null?`${seconds}s`:'done');
@@ -2093,16 +2343,19 @@ function addActions(turnEl, prompt, answer, userIndex, versions, active){
 /** "just now" / "14m" / "3h" / "Tue" / "12 Mar" -- short enough for a sidebar. */
 function relTime(epochSeconds){
   if(!epochSeconds) return '';
-  const d=Math.max(0,Math.floor(Date.now()/1000-epochSeconds));
+  const sec=epochSeconds>1e12?epochSeconds/1000:epochSeconds;
+  const d=Math.max(0,Math.floor(Date.now()/1000-sec));
   if(d<60) return 'just now';
   if(d<3600) return Math.floor(d/60)+'m ago';
   if(d<86400) return Math.floor(d/3600)+'h ago';
-  const then=new Date(epochSeconds*1000);
+  const then=new Date(sec*1000);
   if(d<604800) return then.toLocaleDateString(undefined,{weekday:'short'});
-  return then.toLocaleDateString(undefined,{day:'numeric',month:'short'});
+  const opts={day:'numeric',month:'short'};
+  if(then.getFullYear()!==new Date().getFullYear()) opts.year='numeric';
+  return then.toLocaleDateString(undefined,opts);
 }
 
-function thinkBlock(host){
+function thinkBlock(host, before){
   const el=document.createElement('div');
   el.className='think';
   const startOpen=CFG.collapse_reasoning!==true;
@@ -2116,7 +2369,9 @@ function thinkBlock(host){
   };
   head.onclick=toggle;
   head.onkeydown=e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); toggle(); } };
-  host.appendChild(el); stick();
+  if(before && before.parentNode===host) host.insertBefore(el, before);
+  else host.appendChild(el);
+  stick();
   return el;
 }
 
@@ -2609,6 +2864,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
   send.style.display='none'; stopBtn.classList.remove('is-hidden'); focusBox();
   const runId=rid(); activeRun=runId;
   const sent=attached; attached=[]; renderChips();
+  atBottom=true;
   const ub=turn('u','You'); ub.classList.add('plain'); ub.textContent=text;
   const out=turn('a','PraisonAI');
   out.innerHTML='<span class="caret"></span>';
@@ -2619,103 +2875,151 @@ document.getElementById('f').addEventListener('submit',async e=>{
   const host=out.parentElement;
   let think=null, thinkText='', thinkStart=0, thinkTimer=null, draft=null;
   const paint=()=>{ out.innerHTML=md(acc); stick(); };
+  const insertAboveOut=el=>{
+    if(out && out.parentNode===host) host.insertBefore(el, out);
+    else host.appendChild(el);
+  };
+  const finishThink=()=>{
+    if(!think) return;
+    clearInterval(thinkTimer); thinkTimer=null;
+    const lbl=think.querySelector('.lbl');
+    if(lbl) lbl.textContent=`Thought for ${((Date.now()-thinkStart)/1000).toFixed(1)}s`;
+    think=null;
+  };
+  const handleFrame=frame=>{
+    const ev=(frame.match(/^event:\s*(.+)$/m)||[])[1]?.trim();
+    const dataLines=[...frame.matchAll(/^data:\s?(.*)$/gm)].map(m=>m[1]);
+    const dl=dataLines.length ? dataLines.join('\n') : '';
+    if(!ev) return;
+    let data={};
+    if(dl){
+      try{ data=JSON.parse(dl); }catch{ return; }
+    }
+    if(ev==='delta'){
+      finishThink();
+      const chunk=String(data.text??'');
+      if(chunk){
+        acc+=chunk; streamed+=chunk.length;
+        if(canPublish(streamed)) paint();
+      }
+    }
+    else if(ev==='reasoning'){
+      if(CFG.show_reasoning!==false){
+        const chunk=String(data.text??'');
+        if(chunk){
+          if(!think){ think=thinkBlock(host, out); thinkStart=Date.now();
+            thinkTimer=setInterval(()=>{ if(think) think.querySelector('.lbl').textContent=
+              `Thinking… ${((Date.now()-thinkStart)/1000).toFixed(1)}s`; },100); }
+          thinkText+=chunk; think.querySelector('.think-body').textContent=thinkText; stick();
+        }
+      } }
+    else if(ev==='approval_request'){
+      // Without this the engine blocks for the full approval timeout and
+      // then declines -- a five-minute freeze showing only a caret.
+      const el=document.createElement('div'); el.className='approval';
+      el.innerHTML='<b></b><code></code><div class="btns">'
+        +'<button class="allow">Allow once</button>'
+        +'<button class="always">Always allow</button>'
+        +'<button class="deny">Deny</button></div>';
+      el.querySelector('b').textContent='Allow '+data.name+'?';
+      el.querySelector('code').textContent=JSON.stringify(data.args||{});
+      const answer=async choice=>{
+        const btns=el.querySelector('.btns');
+        // Only report the decision once the engine has acknowledged it.
+        // Announcing it first meant a failed request still read as
+        // "Allowed" while the run sat blocked until its timeout.
+        btns.innerHTML='<span class="hint">Sending\u2026</span>';
+        try{
+          const r=await engineFetch('http://127.0.0.1:'+PORT+'/approve/'+data.approval_id,
+            {method:'POST',headers:engineHeaders({'content-type':'application/json'}),
+             body:JSON.stringify({choice})});
+          if(!r.ok) throw new Error('engine returned '+r.status);
+          btns.innerHTML='<span class="hint">'
+            +(choice==='deny'?'Denied':'Allowed')+'</span>';
+        }catch(e){
+          btns.innerHTML='<span class="hint errhint">'
+            +'Could not send your decision \u2014 '+e.message+'</span>';
+          const retry=document.createElement('button');
+          retry.className='ctool'; retry.textContent='Retry';
+          retry.onclick=()=>answer(choice); btns.appendChild(retry);
+        }
+      };
+      el.querySelector('.allow').onclick=()=>answer('allow');
+      el.querySelector('.always').onclick=()=>answer('always');
+      el.querySelector('.deny').onclick=()=>answer('deny');
+      insertAboveOut(el); stick(); }
+    else if(ev==='tool_drafting'){
+      // A status, not a row. Materialising a card from a name-only event
+      // strands an argless placeholder if the call is abandoned.
+      if(!draft){ draft=document.createElement('div'); draft.className='drafting';
+                  insertAboveOut(draft); }
+      draft.textContent=`Preparing ${data.name}…`; stick(); }
+    else if(ev==='tool_call'){ finishThink(); paint(); draft?.remove(); draft=null;
+                               toolCard(host,data.call_id,data.name,data.args,out); }
+    else if(ev==='tool_result'){ toolResult(host,data.call_id,data.name,data.ok,data.output,data.seconds,out); }
+    else if(ev==='usage'){
+      if(CFG.show_stats!==false){
+        const st=document.createElement('div'); st.className='stats';
+        st.textContent=`${data.chars} chars · ${data.seconds}s`
+          +(data.ttft!=null?` · ${data.ttft}s to first token`:'');
+        host.appendChild(st);
+      } }
+    else if(ev==='error'){ finishThink(); out.innerHTML=md(acc); banner=true;
+      const titles={auth:'Authentication failed',rate_limit:'Rate limited',
+                    empty:'No output',
+                    no_answer:'The tools ran, but no answer came back',
+                    internal:'The engine reported an error'};
+      fail(titles[data.kind]||titles.internal, data.message,'', text); }
+    else if(ev==='cancelled'){ finishThink(); paint(); banner=true;
+      const c=document.createElement('div'); c.className='cancelled';
+      c.textContent='Stopped'; out.parentElement.appendChild(c); }
+    else if(ev==='end'){ finishThink(); paint(); userIndex=data?.user_index ?? null;
+      versions=data?.versions ?? 1; vactive=data?.active ?? 0; }
+  };
 
   try{
     // SSE straight from the webview to the engine. Nothing streams through IPC.
     const res=await engineFetch(`http://127.0.0.1:${PORT}/chat`,{
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({prompt:text,chat_id:chatId,session:chatId,run_id:runId,
       attachments:sent,tools:toolsOn,use_knowledge:knowledgeOn,regenerate_of:regen})});
+    if(!res.ok){
+      let msg=`HTTP ${res.status}`;
+      try{
+        const ct=res.headers?.get?.('content-type')||'';
+        if(ct.includes('json')){
+          const j=await res.json();
+          msg=j.error||j.message||msg;
+        }else{
+          const txt=(await res.text()).trim();
+          if(txt) msg=txt.slice(0,300);
+        }
+      }catch{}
+      out.innerHTML=''; banner=true;
+      fail('The engine reported an error', msg, '', text);
+      return;
+    }
     const reader=res.body.getReader(); activeReader=reader;
     const dec=new TextDecoder();
     let buf='';
     for(;;){
-      const {done,value}=await reader.read(); if(done) break;
-      buf+=dec.decode(value,{stream:true});
+      const {done,value}=await reader.read();
+      if(done){
+        buf=(buf+(dec.decode()||'')).replace(/\r\n?/g,'\n');
+        break;
+      }
+      buf=(buf+dec.decode(value,{stream:true})).replace(/\r\n/g,'\n');
       let i;
       while((i=buf.indexOf('\n\n'))>=0){
         const frame=buf.slice(0,i); buf=buf.slice(i+2);
-        const ev=(frame.match(/^event: (.+)$/m)||[])[1];
-        const dl=(frame.match(/^data: (.+)$/m)||[])[1];
-        if(!ev) continue;
-        const data=dl?JSON.parse(dl):{};
-        if(ev==='delta'){
-          if(think){ clearInterval(thinkTimer);
-            think.querySelector('.lbl').textContent=
-              `Thought for ${((Date.now()-thinkStart)/1000).toFixed(1)}s`;
-            think=null; }
-          acc+=data.text; streamed+=data.text.length;
-          if(canPublish(streamed)) paint(); }
-        else if(ev==='reasoning'){
-          if(CFG.show_reasoning!==false){
-            if(!think){ think=thinkBlock(host); thinkStart=Date.now();
-              thinkTimer=setInterval(()=>{ if(think) think.querySelector('.lbl').textContent=
-                `Thinking… ${((Date.now()-thinkStart)/1000).toFixed(1)}s`; },100); }
-            thinkText+=data.text; think.querySelector('.think-body').textContent=thinkText; stick();
-          } }
-        else if(ev==='approval_request'){
-          // Without this the engine blocks for the full approval timeout and
-          // then declines -- a five-minute freeze showing only a caret.
-          const el=document.createElement('div'); el.className='approval';
-          el.innerHTML='<b></b><code></code><div class="btns">'
-            +'<button class="allow">Allow once</button>'
-            +'<button class="always">Always allow</button>'
-            +'<button class="deny">Deny</button></div>';
-          el.querySelector('b').textContent='Allow '+data.name+'?';
-          el.querySelector('code').textContent=JSON.stringify(data.args||{});
-          const answer=async choice=>{
-            const btns=el.querySelector('.btns');
-            // Only report the decision once the engine has acknowledged it.
-            // Announcing it first meant a failed request still read as
-            // "Allowed" while the run sat blocked until its timeout.
-            btns.innerHTML='<span class="hint">Sending\u2026</span>';
-            try{
-              const r=await engineFetch('http://127.0.0.1:'+PORT+'/approve/'+data.approval_id,
-                {method:'POST',headers:engineHeaders({'content-type':'application/json'}),
-                 body:JSON.stringify({choice})});
-              if(!r.ok) throw new Error('engine returned '+r.status);
-              btns.innerHTML='<span class="hint">'
-                +(choice==='deny'?'Denied':'Allowed')+'</span>';
-            }catch(e){
-              btns.innerHTML='<span class="hint errhint">'
-                +'Could not send your decision \u2014 '+e.message+'</span>';
-              const retry=document.createElement('button');
-              retry.className='ctool'; retry.textContent='Retry';
-              retry.onclick=()=>answer(choice); btns.appendChild(retry);
-            }
-          };
-          el.querySelector('.allow').onclick=()=>answer('allow');
-          el.querySelector('.always').onclick=()=>answer('always');
-          el.querySelector('.deny').onclick=()=>answer('deny');
-          host.appendChild(el); stick(); }
-        else if(ev==='tool_drafting'){
-          // A status, not a row. Materialising a card from a name-only event
-          // strands an argless placeholder if the call is abandoned.
-          if(!draft){ draft=document.createElement('div'); draft.className='drafting';
-                      host.appendChild(draft); }
-          draft.textContent=`Preparing ${data.name}…`; stick(); }
-        else if(ev==='tool_call'){ paint(); draft?.remove(); draft=null;
-                                   toolCard(host,data.call_id,data.name,data.args); }
-        else if(ev==='tool_result'){ toolResult(host,data.call_id,data.name,data.ok,data.output,data.seconds); }
-        else if(ev==='usage'){
-          if(CFG.show_stats!==false){
-            const st=document.createElement('div'); st.className='stats';
-            st.textContent=`${data.chars} chars · ${data.seconds}s`
-              +(data.ttft!=null?` · ${data.ttft}s to first token`:'');
-            host.appendChild(st);
-          } }
-        else if(ev==='error'){ out.innerHTML=md(acc); banner=true;
-          const titles={auth:'Authentication failed',rate_limit:'Rate limited',
-                        empty:'No output',
-                        no_answer:'The tools ran, but no answer came back',
-                        internal:'The engine reported an error'};
-          fail(titles[data.kind]||titles.internal, data.message,'', text); }
-        else if(ev==='cancelled'){ paint(); banner=true;
-          const c=document.createElement('div'); c.className='cancelled';
-          c.textContent='Stopped'; out.parentElement.appendChild(c); }
-        else if(ev==='end'){ paint(); userIndex=data?.user_index ?? null;
-          versions=data?.versions ?? 1; vactive=data?.active ?? 0; }
+        handleFrame(frame);
       }
     }
+    let i;
+    while((i=buf.indexOf('\n\n'))>=0){
+      const frame=buf.slice(0,i); buf=buf.slice(i+2);
+      handleFrame(frame);
+    }
+    if(buf.trim()) handleFrame(buf);
     paint();
     // Only when nothing has already been said about it. The engine reports
     // its own failures, and this line used to add a second banner underneath
@@ -2726,7 +3030,7 @@ document.getElementById('f').addEventListener('submit',async e=>{
       fail('No output','The engine finished without producing any text.','',text);
   }catch(err){ fail('Connection to the engine failed', String(err),'', text); }
   finally{
-    clearInterval(thinkTimer); draft?.remove();
+    finishThink(); clearInterval(thinkTimer); draft?.remove();
     addActions(out.parentElement, text, acc, userIndex, versions, vactive);
     out.parentElement.classList.remove('live');
     activeRun=null; activeReader=null;
@@ -2990,6 +3294,7 @@ function autosize(){
   const maxPx=parseFloat(getComputedStyle(box).maxHeight)||160;
   box.style.height=Math.min(box.scrollHeight,maxPx)+'px';
   send.classList.toggle('is-empty', !box.value.trim());
+  stick();
 }
 box.addEventListener('input',autosize);
 /** Set the composer's text from code. Assigning `.value` fires no input
@@ -3591,7 +3896,7 @@ document.getElementById('search').addEventListener('click',()=>{
       const {chats}=await (await engineFetch(`http://127.0.0.1:${PORT}/chats`)).json();
       const recent=(chats||[]).slice(0,8).map(c=>({
         id:c.id, title:c.title,
-        snippet:[relTime(c.updated), c.count?c.count+' messages':null].filter(Boolean).join(' · ')
+        snippet:[relTime(c.updated), c.count?`${c.count} ${c.count===1?'message':'messages'}`:null].filter(Boolean).join(' · ')
       }));
       if(!q.value.trim()) renderRows(recent, 'No conversations yet.');
     }catch{}
@@ -3650,7 +3955,7 @@ document.addEventListener('click',e=>{
 });
 
 box.addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&!e.shiftKey){ e.preventDefault(); document.getElementById('f').requestSubmit(); }
+  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){ e.preventDefault(); document.getElementById('f').requestSubmit(); }
 });
 
 /* --- training ------------------------------------------------------------
