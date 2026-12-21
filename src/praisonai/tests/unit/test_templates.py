@@ -1756,6 +1756,39 @@ class TestCLIToolsDoctor:
         # Should have doctor action
         assert "doctor" in handler.get_actions()
     
+    def test_cli_doctor_diagnoses_once(self):
+        """Legacy handler runs ToolsDoctor.diagnose() once per invocation."""
+        from unittest import mock
+        from praisonai.cli.features.tools import ToolsHandler
+
+        handler = ToolsHandler()
+        with mock.patch("praisonai.templates.tools_doctor.ToolsDoctor") as Doctor:
+            inst = Doctor.return_value
+            inst.diagnose.return_value = {"issues": []}
+            inst.diagnose_human.return_value = "ok"
+            handler.action_doctor([])
+            inst.diagnose.assert_called_once()
+            inst.diagnose_human.assert_called_once_with({"issues": []})
+
+    def test_doctor_formatters_reuse_result(self):
+        from unittest import mock
+        from praisonai.templates.tools_doctor import ToolsDoctor
+
+        doctor = ToolsDoctor()
+        payload = {
+            "issues": [],
+            "praisonai_tools_installed": False,
+            "praisonaiagents_installed": True,
+            "builtin_tools": [],
+            "praisonai_tools_available": [],
+            "custom_tools_dirs": [],
+            "tool_dependencies": {},
+        }
+        with mock.patch.object(doctor, "diagnose") as diag:
+            doctor.diagnose_json(payload)
+            doctor.diagnose_human(payload)
+            diag.assert_not_called()
+
     def test_cli_doctor_json_flag(self):
         """Test that CLI doctor supports --json flag."""
         from praisonai.cli.features.tools import ToolsHandler

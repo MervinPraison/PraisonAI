@@ -280,13 +280,12 @@ Built-in tools include: internet_search, calculator, file operations, etc.
             from praisonai.templates.tools_doctor import ToolsDoctor
             
             doctor = ToolsDoctor()
-            
+            result = doctor.diagnose()
             if json_output:
-                print(doctor.diagnose_json())
+                print(doctor.diagnose_json(result))
             else:
-                print(doctor.diagnose_human())
-            
-            return doctor.diagnose()
+                print(doctor.diagnose_human(result))
+            return result
             
         except Exception as e:
             self.print_status(f"Error running diagnostics: {e}", "error")

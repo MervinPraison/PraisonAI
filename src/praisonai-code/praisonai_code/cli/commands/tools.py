@@ -547,6 +547,25 @@ def _run_installer(package: str, *, upgrade: bool, global_env: bool) -> None:
     importlib.invalidate_caches()
 
 
+@app.command("doctor")
+def tools_doctor(
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Output diagnosis as JSON",
+    ),
+):
+    """Diagnose tool availability, optional dependencies, and custom tool dirs."""
+    from praisonai.templates.tools_doctor import ToolsDoctor
+
+    doctor = ToolsDoctor()
+    result = doctor.diagnose()
+    if json_output:
+        console.print(doctor.diagnose_json(result))
+    else:
+        console.print(doctor.diagnose_human(result))
+
+
 @app.command("test")
 def tools_test(
     name: str = typer.Argument(..., help="Tool name to test"),
