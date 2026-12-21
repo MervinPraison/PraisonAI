@@ -86,6 +86,7 @@ class KanbanDispatcher:
         )
         self.running_tasks: Dict[str, subprocess.Popen] = {}
         self._task_runs: Dict[str, int] = {}  # task_id -> open run_id
+        self._pending_run_closes: Dict[int, Dict[str, Any]] = {}
         self.worker_id = f"gateway_{os.getpid()}"
 
     # Serialises blocking git/SQLite work handed to worker threads, so two
@@ -108,8 +109,13 @@ class KanbanDispatcher:
         """
         try:
             store.close_run(run_id, outcome, summary=summary, metadata=metadata, error=error)
+            self._pending_run_closes.pop(run_id, None)
             return True
         except Exception as e:
+            self._pending_run_closes[run_id] = {
+                'outcome': outcome, 'summary': summary,
+                'metadata': metadata, 'error': error,
+            }
             logger.warning(f"Failed to close run {run_id} ({outcome}): {e}")
             return False
 
@@ -130,27 +136,15 @@ class KanbanDispatcher:
     def _retry_pending_run_closes(self, store):
         """Retry closing runs whose close failed transiently on a prior cycle.
 
-        A run id stays in ``_task_runs`` after its task leaves ``running_tasks``
-        only when ``_close_run_safe`` returned False (transient store error).
-        Those entries would otherwise never be revisited until shutdown, leaving
-        the run open and ``tasks.current_run_id`` stale. Close them as failed
-        (the worker already exited) and forget the id once the close persists.
+        Replay the original outcome and fields, even after process/log cleanup
+        or a later attempt replaces the task's active run. A failed database
+        write must not turn a completed worker into a failed run.
         """
-        if not self._task_runs:
-            return
-        for task_id in list(self._task_runs.keys()):
-            if task_id in self.running_tasks:
-                # Still active; its close is handled by the per-process loop.
-                continue
-            run_id = self._task_runs.get(task_id)
-            if run_id is None:
-                self._task_runs.pop(task_id, None)
-                continue
-            if self._close_run_safe(
-                store, run_id, 'failed',
-                error='Run close retried after a prior transient store error',
-            ):
-                self._task_runs.pop(task_id, None)
+        for run_id, fields in list(self._pending_run_closes.items()):
+            if self._close_run_safe(store, run_id, **fields):
+                for task_id, tracked_run in list(self._task_runs.items()):
+                    if tracked_run == run_id:
+                        self._task_runs.pop(task_id)
 
     def _get_kanban_store(self):
         """Get kanban store instance."""
