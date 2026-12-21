@@ -3811,12 +3811,16 @@ fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
 /// world-writable on Unix, and not sitting inside a world-writable directory
 /// where another user could plant or overwrite a binary.
 fn is_trusted_executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
+    #[cfg(not(unix))]
+    {
+        path.is_file()
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if !path.is_file() {
+            return false;
+        }
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
         };
@@ -3830,11 +3834,8 @@ fn is_trusted_executable(path: &Path) -> bool {
         let Ok(parent_meta) = std::fs::metadata(parent) else {
             return false;
         };
-        if parent_meta.permissions().mode() & 0o002 != 0 {
-            return false;
-        }
+        parent_meta.permissions().mode() & 0o002 == 0
     }
-    true
 }
 
 /// Strip inherited interpreter-poisoning variables and disable user-site
