@@ -164,7 +164,13 @@ class TestResponsesApiSupport:
         p_min = client._build_responses_input(msgs, "openai/gpt-6-luna", reasoning_effort="minimal")
         assert p_min["reasoning"] == {"effort": "low"}
 
-        # Non-Luna reasoning models pass through untouched
+        p_sol_off = client._build_responses_input(msgs, "gpt-6.2-sol", reasoning_effort="off")
+        assert p_sol_off["reasoning"] == {"effort": "none"}
+
+        p_sol_min = client._build_responses_input(msgs, "openai/gpt-6.2-sol", reasoning_effort="minimal")
+        assert p_sol_min["reasoning"] == {"effort": "low"}
+
+        # Non-GPT-6 reasoning models pass through untouched
         p_other = client._build_responses_input(msgs, "gpt-5", reasoning_effort="minimal")
         assert p_other["reasoning"] == {"effort": "minimal"}
 

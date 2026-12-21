@@ -143,10 +143,12 @@ def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_model
 
     assert out == "8"
     assert len(recorder.requests) == 2
+    from praisonaiagents.llm.model_capabilities import is_gpt6_model
+
     for req in recorder.requests:
         assert "max_tokens" not in req
         assert req.get("max_completion_tokens") == 256
-        if model_name.startswith("gpt-6"):
+        if is_gpt6_model(model_name):
             # GPT-6 Chat Completions requires reasoning_effort="none" when tools or
             # custom sampling are passed without an explicit non-none effort.
             assert req.get("reasoning_effort") == "none"
