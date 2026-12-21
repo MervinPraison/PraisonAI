@@ -495,23 +495,20 @@ class KanbanDispatcher:
 
     def _reclaim_stale_claims(self, store: Any):
         """Sweep running tasks and reclaim those stranded by dead/stale workers."""
-        reclaim = getattr(store, 'reclaim_stale_claims', None)
-        if reclaim is None:
-            return
         try:
-            reclaimed = reclaim(stale_timeout_seconds=self.stale_timeout_seconds)
-        except TypeError:
-            reclaimed = reclaim()
+            reclaimed = store.reclaim_stale_claims_with_runs(
+                stale_timeout_seconds=self.stale_timeout_seconds
+            )
         except Exception as e:
             logger.error(f"Error during stale-claim reclamation: {e}")
             return
 
-        for task_id in reclaimed or []:
+        for task_id, run_id in reclaimed.items():
             logger.warning(f"Reclaimed stale kanban task {task_id} back to 'ready'")
             # The store closed the abandoned run as 'crashed' atomically with
             # the reclaim; count the attempt so the circuit breaker sees it.
             self._record_failure_safe(
-                store, task_id, error='Worker died or went stale; claim reclaimed'
+                store, task_id, error='Worker died or went stale; claim reclaimed', run_id=run_id
             )
             # The running -> ready transition is announced as
             # KANBAN_TASK_MOVED (reclaimed=True) by the store itself;

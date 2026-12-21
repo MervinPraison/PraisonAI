@@ -1068,6 +1068,12 @@ class SQLiteKanbanStore:
         return is_process_running(pid)
 
     def reclaim_stale_claims(self, *, stale_timeout_seconds: int = 1800) -> List[str]:
+        """Return task IDs for reclaimed stale claims."""
+        return list(self.reclaim_stale_claims_with_runs(stale_timeout_seconds=stale_timeout_seconds))
+
+    def reclaim_stale_claims_with_runs(
+        self, *, stale_timeout_seconds: int = 1800
+    ) -> Dict[str, Optional[int]]:
         """Reclaim running tasks whose lease expired and whose worker is dead/stale.
 
         A task is reclaimed (returned to 'ready') when its lease (claim_expires)
@@ -1084,10 +1090,10 @@ class SQLiteKanbanStore:
             stale_timeout_seconds: Heartbeat staleness threshold.
 
         Returns:
-            List of task IDs that were reclaimed back to 'ready'.
+            Reclaimed task IDs mapped to the attempt ID held by the old claim.
         """
         from datetime import timezone, timedelta
-        reclaimed: List[str] = []
+        reclaimed: Dict[str, Optional[int]] = {}
         reclaim_details: Dict[str, Dict[str, Any]] = {}
         now = datetime.now(timezone.utc)
 
@@ -1146,7 +1152,7 @@ class SQLiteKanbanStore:
                 """, (now.isoformat(), row['id'], row['claim_lock'], row['version']))
 
                 if result.rowcount > 0:
-                    reclaimed.append(row['id'])
+                    reclaimed[row['id']] = row['current_run_id']
                     reason = 'dead' if not worker_alive else 'stale_heartbeat'
                     # Close the abandoned attempt in the same transaction, so a
                     # dispatcher that claims the task next can never have its

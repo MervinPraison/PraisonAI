@@ -281,6 +281,34 @@ def test_completed_successor_clears_failure_counted_after_it_started(tmp_path, m
     assert refreshed.consecutive_failures == 0
 
 
+def test_completed_successor_clears_reclaim_failure_counted_after_it_started(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    monkeypatch.setattr(store, "_pid_alive", lambda pid: False)
+    task = store.create_task({"title": "reclaimed attempt", "status": "ready"})
+    assert store.claim_task(task.id, "original", ttl_seconds=0)
+    abandoned = store.start_run(task.id)
+
+    reclaimed = store.reclaim_stale_claims_with_runs()
+    assert reclaimed == {task.id: abandoned}
+    assert store.claim_task(task.id, "successor", ttl_seconds=60)
+    successor = store.start_run(task.id)
+    store.record_failure(task.id, error="synthetic reclaimed attempt", run_id=reclaimed[task.id])
+    assert store.get_task(task.id).consecutive_failures == 1
+    assert store.get_task(task.id).current_run_id == successor
+
+    store.move_task(task.id, "done")
+    store.close_run(successor, "completed")
+    assert store.get_task(task.id).consecutive_failures == 0
+    runs = {run.id: run for run in store.get_runs(task.id)}
+    assert runs[abandoned].outcome == "crashed"
+    assert runs[successor].outcome == "completed"
+
+
 @pytest.mark.parametrize("manual_block", [False, True], ids=["automatic", "manual"])
 def test_delayed_completed_close_reconciles_prior_failures_and_stale_circuit_break(
     tmp_path, monkeypatch, manual_block,
