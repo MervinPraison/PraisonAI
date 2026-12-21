@@ -3380,8 +3380,8 @@ class _ComputerVoiceController:
                         mic_state = _normalize_permission_state(refreshed.get("microphone"))
                 if mic_state in ("prompt", "unknown"):
                     err_msg = (
-                        "Microphone permission prompt is pending. Accept the macOS Microphone "
-                        "permission prompt (or grant Microphone in System Settings) and try again."
+                        "Microphone permission prompt is pending. Accept the OS Microphone "
+                        "permission prompt (or grant Microphone in privacy settings) and try again."
                     )
                     with self._lock:
                         self.active = False
@@ -3397,8 +3397,24 @@ class _ComputerVoiceController:
                         "microphone": mic_state,
                         "error": err_msg,
                     }
+            if mic_state == "unavailable":
+                err_msg = "No microphone device is available. Connect a microphone and try again."
+                with self._lock:
+                    self.active = False
+                    self.voice_mode = norm_vm
+                    self.voice_state = "error"
+                    self.last_error = err_msg
+                self._set_state("error", message=err_msg, push_hud=False)
+                self._revert_hud_voice_off()
+                return 400, {
+                    "ok": False,
+                    "code": "mic_unavailable",
+                    "voice_state": "error",
+                    "microphone": mic_state,
+                    "error": err_msg,
+                }
             if mic_state in ("denied", "restricted"):
-                err_msg = "Microphone access denied. Grant Microphone access in System Settings."
+                err_msg = "Microphone access denied. Grant Microphone access in OS privacy settings."
                 with self._lock:
                     self.active = False
                     self.voice_mode = norm_vm
@@ -4792,7 +4808,7 @@ class ComputerManager:
                 )
             if microphone in ("denied", "restricted"):
                 notes.append(
-                    "Grant Microphone access in System Settings -> Privacy & Security -> Microphone."
+                    "Grant Microphone access in OS privacy settings -> Microphone."
                 )
             if isinstance(signing, Mapping) and signing.get("stale_tcc_likely"):
                 notes.append(
@@ -5051,8 +5067,8 @@ class ComputerManager:
                 "microphone": "unknown",
                 "granted": False,
                 "message": (
-                    "Desktop bridge is not connected. Open System Settings -> "
-                    "Privacy & Security -> Microphone to grant access."
+                    "Desktop bridge is not connected. Open OS privacy settings -> "
+                    "Microphone to grant access."
                 ),
             }
 
@@ -5073,8 +5089,10 @@ class ComputerManager:
             granted = mic_state == "granted"
             if granted:
                 msg = "Microphone access granted."
+            elif mic_state == "unavailable":
+                msg = "No microphone device is available. Connect a microphone and try again."
             elif mic_state in ("denied", "restricted"):
-                msg = "Microphone access denied. Open System Settings -> Privacy & Security -> Microphone."
+                msg = "Microphone access denied. Open OS privacy settings -> Microphone."
             else:
                 msg = "Microphone permission prompt shown."
             return 200, {

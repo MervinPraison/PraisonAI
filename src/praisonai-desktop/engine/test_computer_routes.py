@@ -2784,6 +2784,61 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertEqual(body_p.get("code"), "mic_prompt")
         self.assertEqual(prompt_reqs[0], 1)
 
+        # 2b) Unavailable microphone returns 400 mic_unavailable on /computer/voice/start
+        #     and reports a missing-device message (not "prompt shown") on /computer/permissions/microphone/request.
+        unavail_hud_calls = []
+
+        class _MicUnavailableBridge:
+            def get_permissions(self):
+                return {
+                    "screen_recording": "granted",
+                    "accessibility": "granted",
+                    "microphone": "unavailable",
+                }
+
+            def request_microphone_permission(self):
+                return {"microphone": "unavailable", "granted": False}
+
+            def call_rpc(self, method, params=None, **_kw):
+                unavail_hud_calls.append((method, dict(params or {})))
+                return {"ok": True}
+
+            def close(self):
+                pass
+
+        with mock.patch.object(
+            computer_mod, "_create_bridge_driver", return_value=_MicUnavailableBridge()
+        ):
+            st_u, body_u, _ = self._call_json(
+                "POST",
+                "/computer/voice/start",
+                {"voice_mode": "hands-free"},
+                headers=self._auth_headers(),
+            )
+            st_ur, body_ur, _ = self._call_json(
+                "POST",
+                "/computer/permissions/microphone/request",
+                {},
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(st_u, 400)
+        self.assertEqual(body_u.get("code"), "mic_unavailable")
+        self.assertEqual(body_u.get("voice_state"), "error")
+        self.assertEqual(body_u.get("microphone"), "unavailable")
+        self.assertTrue(
+            any(
+                m == "voice_status" and p.get("active") is False and p.get("voice_state") == "off"
+                for m, p in unavail_hud_calls
+            ),
+            "mic_unavailable voice_start must revert HUD voice_status to off",
+        )
+        self.assertEqual(st_ur, 200)
+        self.assertTrue(body_ur.get("ok"))
+        self.assertEqual(body_ur.get("microphone"), "unavailable")
+        self.assertFalse(body_ur.get("granted"))
+        self.assertIn("No microphone device is available", body_ur.get("message", ""))
+        self.assertNotIn("prompt shown", body_ur.get("message", "").lower())
+
         # 3) PTT mode starts in voice_state="ready" (not "idle")
         class _PttReadyBridge:
             def get_permissions(self):

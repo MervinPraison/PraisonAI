@@ -2550,3 +2550,60 @@ test('Mode dropdown syncs to backend via POST /computer/mode when voice is activ
     `Expected refreshSession() GET /computer/session calls on voice lifecycle events, got ${sessionGets.length}`,
   );
 });
+
+test('startVoiceSession preserves microphone=unavailable and voiceState=error on mic_unavailable (and prompt on mic_prompt)', async (t) => {
+  let voiceResponse = {
+    ok: false,
+    status: 400,
+    json: async () => ({
+      ok: false,
+      code: 'mic_unavailable',
+      voice_state: 'error',
+      microphone: 'unavailable',
+      error: 'No microphone device is available. Connect a microphone and try again.',
+    }),
+  };
+  const b = await boot({
+    permissionsResponses: [
+      { permissions: { screen_recording: 'granted', accessibility: 'granted', microphone: 'unavailable' } },
+    ],
+    voiceStartHandler: async () => voiceResponse,
+  });
+  t.after(() => b.close());
+  click(b.doc.getElementById('tab-computer'));
+  await settle();
+
+  const panel = b.window.__PRAISONAI_COMPUTER_PANEL__;
+  const startedUnavail = await panel.startVoice('hands-free');
+  await settle();
+  assert.equal(startedUnavail, false);
+  assert.equal(panel.getState().voiceState, 'error');
+  assert.equal(panel.getState().permissions.microphone, 'unavailable');
+  assert.equal(
+    b.doc.querySelector('[data-permission="microphone"] [data-perm-state]')?.getAttribute('data-perm-state'),
+    'unavailable',
+  );
+  assert.match(b.doc.getElementById('cp-voice-transcript').textContent, /No microphone device is available/);
+
+  // Also ensure mic_prompt does not overwrite microphone permission with denied.
+  voiceResponse = {
+    ok: false,
+    status: 400,
+    json: async () => ({
+      ok: false,
+      code: 'mic_prompt',
+      voice_state: 'off',
+      microphone: 'prompt',
+      error: 'Microphone permission prompt is pending.',
+    }),
+  };
+  const startedPrompt = await panel.startVoice('hands-free');
+  await settle();
+  assert.equal(startedPrompt, false);
+  assert.equal(panel.getState().voiceState, 'off');
+  assert.equal(panel.getState().permissions.microphone, 'prompt');
+  assert.equal(
+    b.doc.querySelector('[data-permission="microphone"] [data-perm-state]')?.getAttribute('data-perm-state'),
+    'prompt',
+  );
+});

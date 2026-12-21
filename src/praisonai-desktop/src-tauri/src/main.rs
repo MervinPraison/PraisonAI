@@ -467,11 +467,12 @@ fn os_permissions_snapshot_json() -> serde_json::Value {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let mic = check_microphone_permission();
         serde_json::json!({
             "platform": std::env::consts::OS,
             "screen_recording": "granted",
             "accessibility": "granted",
-            "microphone": "unavailable",
+            "microphone": mic_permission_to_str(mic),
             "needs_restart": false,
         })
     }
@@ -8692,5 +8693,21 @@ mod hotkey_tests {
         assert!(!b.is_null(), "Monitor 2 node bounds must not be wiped to null");
         assert!((b["x"].as_f64().unwrap() - 500.0).abs() < 1e-6);
         assert!((b["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn os_permissions_snapshot_reports_live_microphone_state() {
+        let snap = os_permissions_snapshot_json();
+        let mic = snap["microphone"]
+            .as_str()
+            .expect("os_permissions_snapshot_json must include microphone string");
+        assert!(
+            matches!(
+                mic,
+                "granted" | "denied" | "not_determined" | "restricted" | "unavailable"
+            ),
+            "unexpected microphone permission state: {mic}"
+        );
+        assert_eq!(mic, mic_permission_to_str(check_microphone_permission()));
     }
 }
