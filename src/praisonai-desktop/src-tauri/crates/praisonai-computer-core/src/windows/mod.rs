@@ -22,8 +22,8 @@ pub mod uia;
 
 pub use canvas_d2d::WinOverlayCanvas;
 pub use capture::{
-    select_adapter_for_output, AdapterOutputBinding, WinCaptureConfig, WinCaptureDriver,
-    WinCaptureStateMachine, WinPrivateWgcConfig, WinProcessIdentity,
+    select_adapter_for_output, window_matches_app_scope, AdapterOutputBinding, WinCaptureConfig,
+    WinCaptureDriver, WinCaptureStateMachine, WinPrivateWgcConfig, WinProcessIdentity,
 };
 pub use dpi::{virtual_desk_normalized_coord, PerMonitorDpiGuard, VirtualDesktopBounds};
 pub use hooks::{should_rotate_hook, WinHookMonitor, WinHookStateMachine};

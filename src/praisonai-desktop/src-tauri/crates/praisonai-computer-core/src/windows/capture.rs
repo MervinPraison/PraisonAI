@@ -434,6 +434,53 @@ impl WinCaptureDriver {
         self.flags.native_driver
     }
 
+    /// Capture only the window matching `app_scope`, composited onto a black display frame.
+    ///
+    /// Unrelated windows stay black, so App Scope never falls back to a full-desktop grab.
+    pub fn capture_app_scope(&self, scopes: &[String]) -> Result<CapturedFrame, CaptureError> {
+        if !self.flags.native_driver {
+            return Err(CaptureError::Unsupported(format!(
+                "disabled by runtime flag {ENV_NATIVE_DRIVER}=0"
+            )));
+        }
+        if scopes.iter().all(|s| s.trim().is_empty()) {
+            return self.capture_display(None);
+        }
+
+        #[cfg(windows)]
+        {
+            use crate::windows::dpi::PerMonitorDpiGuard;
+            let _dpi = PerMonitorDpiGuard::enter();
+            let hwnd = find_window_for_app_scope(scopes)?;
+            let (win_x, win_y, win_w, win_h, win_pixels) = capture_hwnd_bgra(hwnd)?;
+            let displays = self.list_displays()?;
+            let cx = win_x + (win_w as i32 / 2);
+            let cy = win_y + (win_h as i32 / 2);
+            let target = displays
+                .iter()
+                .find(|d| {
+                    let left = d.origin_x.round() as i32;
+                    let top = d.origin_y.round() as i32;
+                    let right = left + d.pixel_width as i32;
+                    let bottom = top + d.pixel_height as i32;
+                    cx >= left && cx < right && cy >= top && cy < bottom
+                })
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first())
+                .cloned()
+                .ok_or_else(|| CaptureError::DisplayNotFound("primary".to_string()))?;
+            composite_scoped_window(&target, win_x, win_y, win_w, win_h, &win_pixels)
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = scopes;
+            Err(CaptureError::Unsupported(
+                "window-scoped capture is not available on this platform".to_string(),
+            ))
+        }
+    }
+
     /// Inspect the current capture backend state.
     pub fn current_backend(&self) -> WinCaptureBackend {
         self.state
@@ -667,6 +714,300 @@ fn capture_display_gdi(display: &DisplayInfo) -> Result<CapturedFrame, CaptureEr
         return Err(CaptureError::Backend(
             "GDI BitBlt/GetDIBits capture failed".to_string(),
         ));
+    }
+
+    Ok(CapturedFrame {
+        display_id: display.id.clone(),
+        width,
+        height,
+        stride,
+        format: PixelFormat::Bgra8,
+        pixels,
+        timestamp_ms: now_epoch_ms(),
+        scale_factor: display.scale_factor,
+    })
+}
+
+/// True when a window title or executable path matches an App Scope token.
+pub fn window_matches_app_scope(scope: &str, title: &str, exe_path: &str) -> bool {
+    let needle = scope.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let title_l = title.to_ascii_lowercase();
+    let exe_l = exe_path.to_ascii_lowercase();
+    let stem = std::path::Path::new(&exe_l)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    title_l.contains(&needle) || exe_l.contains(&needle) || stem.contains(&needle)
+}
+
+#[cfg(windows)]
+fn query_window_identity(hwnd: windows_sys::Win32::Foundation::HWND) -> (u32, String, String) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
+
+    let mut title_buf = [0u16; 512];
+    let title_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+    let title = if title_len > 0 {
+        String::from_utf16_lossy(&title_buf[..title_len as usize])
+    } else {
+        String::new()
+    };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return (0, title, String::new());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return (pid, title, String::new());
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle) };
+    let exe = if ok != 0 && len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
+    };
+    (pid, title, exe)
+}
+
+#[cfg(windows)]
+struct ScopeWindowHit {
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    area: i32,
+    foreground: bool,
+}
+
+#[cfg(windows)]
+fn find_window_for_app_scope(scopes: &[String]) -> Result<windows_sys::Win32::Foundation::HWND, CaptureError> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    };
+
+    struct EnumState {
+        scopes: Vec<String>,
+        self_pid: u32,
+        hits: Vec<ScopeWindowHit>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut EnumState);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return TRUE;
+        }
+        let (pid, title, exe) = query_window_identity(hwnd);
+        if pid == 0 || pid == state.self_pid {
+            return TRUE;
+        }
+        if exe.to_ascii_lowercase().contains("praisonai") {
+            return TRUE;
+        }
+        let matched = state
+            .scopes
+            .iter()
+            .any(|scope| window_matches_app_scope(scope, &title, &exe));
+        if !matched {
+            return TRUE;
+        }
+        let mut rect = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return TRUE;
+        }
+        let area = (rect.right - rect.left).saturating_mul(rect.bottom - rect.top);
+        if area <= 0 {
+            return TRUE;
+        }
+        state.hits.push(ScopeWindowHit {
+            hwnd,
+            area,
+            foreground: hwnd == GetForegroundWindow(),
+        });
+        TRUE
+    }
+
+    let mut state = EnumState {
+        scopes: scopes.to_vec(),
+        self_pid: std::process::id(),
+        hits: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut state as *mut EnumState as LPARAM);
+    }
+    state
+        .hits
+        .into_iter()
+        .max_by_key(|hit| (hit.foreground, hit.area))
+        .map(|hit| hit.hwnd)
+        .ok_or_else(|| {
+            CaptureError::Backend(format!(
+                "no visible window matched App Scope {}",
+                scopes.join(", ")
+            ))
+        })
+}
+
+#[cfg(windows)]
+fn capture_hwnd_bgra(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Result<(i32, i32, u32, u32, Vec<u8>), CaptureError> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
+        GetWindowDC, ReleaseDC, SelectObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+    use windows_sys::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = 0x0000_0002;
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return Err(CaptureError::Backend("GetWindowRect failed".to_string()));
+    }
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Backend(
+            "cannot capture zero-sized scoped window".to_string(),
+        ));
+    }
+
+    let window_dc = unsafe { GetWindowDC(hwnd) };
+    if window_dc.is_null() {
+        return Err(CaptureError::Backend("GetWindowDC failed".to_string()));
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(window_dc) };
+    if mem_dc.is_null() {
+        unsafe { ReleaseDC(hwnd, window_dc) };
+        return Err(CaptureError::Backend(
+            "CreateCompatibleDC failed".to_string(),
+        ));
+    }
+    let hbitmap = unsafe { CreateCompatibleBitmap(window_dc, width as i32, height as i32) };
+    if hbitmap.is_null() {
+        unsafe {
+            DeleteDC(mem_dc);
+            ReleaseDC(hwnd, window_dc);
+        }
+        return Err(CaptureError::Backend(
+            "CreateCompatibleBitmap failed".to_string(),
+        ));
+    }
+    let prev = unsafe { SelectObject(mem_dc, hbitmap) };
+    let printed = unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) };
+    if printed == 0 {
+        let _ = unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                window_dc,
+                0,
+                0,
+                SRCCOPY,
+            )
+        };
+    }
+
+    let stride = (width as usize).saturating_mul(4);
+    let mut pixels = vec![0u8; stride.saturating_mul(height as usize)];
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: pixels.len() as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [unsafe { std::mem::zeroed() }],
+    };
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc,
+            hbitmap,
+            0,
+            height,
+            pixels.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe {
+        SelectObject(mem_dc, prev);
+        DeleteObject(hbitmap);
+        DeleteDC(mem_dc);
+        ReleaseDC(hwnd, window_dc);
+    }
+    if lines == 0 {
+        return Err(CaptureError::Backend(
+            "scoped window GetDIBits failed".to_string(),
+        ));
+    }
+    Ok((rect.left, rect.top, width, height, pixels))
+}
+
+#[cfg(windows)]
+fn composite_scoped_window(
+    display: &DisplayInfo,
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    win_pixels: &[u8],
+) -> Result<CapturedFrame, CaptureError> {
+    use crate::driver::PixelFormat;
+
+    let width = display.pixel_width;
+    let height = display.pixel_height;
+    let stride = (width as usize).saturating_mul(4);
+    let mut pixels = vec![0u8; stride.saturating_mul(height as usize)];
+    let origin_x = display.origin_x.round() as i32;
+    let origin_y = display.origin_y.round() as i32;
+
+    for row in 0..win_h {
+        let dest_y = win_y + row as i32 - origin_y;
+        if dest_y < 0 || dest_y >= height as i32 {
+            continue;
+        }
+        for col in 0..win_w {
+            let dest_x = win_x + col as i32 - origin_x;
+            if dest_x < 0 || dest_x >= width as i32 {
+                continue;
+            }
+            let src = ((row as usize) * (win_w as usize) + col as usize) * 4;
+            let dst = ((dest_y as usize) * stride) + (dest_x as usize) * 4;
+            if src + 3 < win_pixels.len() && dst + 3 < pixels.len() {
+                pixels[dst..dst + 4].copy_from_slice(&win_pixels[src..src + 4]);
+            }
+        }
     }
 
     Ok(CapturedFrame {
@@ -998,5 +1339,25 @@ mod tests {
                 Err(CaptureError::DesktopUnavailable("lock screen".to_string()))
             );
         }
+    }
+
+    #[test]
+    fn app_scope_matches_notepad_title_or_exe() {
+        assert!(window_matches_app_scope(
+            "Notepad",
+            "Untitled - Notepad",
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(window_matches_app_scope(
+            "notepad.exe",
+            "Something else",
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(!window_matches_app_scope(
+            "Notepad",
+            "PraisonAI",
+            r"C:\Program Files\PraisonAI\praisonai-desktop.exe"
+        ));
+        assert!(!window_matches_app_scope("  ", "Notepad", "notepad.exe"));
     }
 }
