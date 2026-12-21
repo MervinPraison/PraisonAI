@@ -546,6 +546,8 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
     from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
 
     class Which(FakeLLMTransport):
+        send_in_running_loop = True
+
         def __init__(self):
             super().__init__()
             self.used = []
@@ -561,7 +563,7 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
     _set_mode(monkeypatch, True)
     which = Which()
     monkeypatch.setattr(_fast_client, "_transport", which)
-    server = ScriptedServer([(200, {}, completion())] * 4)
+    server = ScriptedServer([(200, {}, completion())] * 5)
     try:
         client = OpenAIClient(base_url=server.url)
 
@@ -571,12 +573,16 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
 
         async def overlapping():
             return await asyncio.gather(create(), create())
-        assert run_coroutine_on_thread_loop(create()).choices[0].message.content == "hello"
+        # timeout=None as the sync adapter passes it (3.11's wait_for would add a second task)
+        assert run_coroutine_on_thread_loop(create(), timeout=None).choices[0].message.content == "hello"
         assert which.used == ["send"]
-        run_coroutine_on_thread_loop(overlapping())  # two calls at once: neither may block the other
+        run_coroutine_on_thread_loop(overlapping(), timeout=None)  # two calls at once: neither may block the other
         assert which.used[1:] == ["asend", "asend"]
         asyncio.run(create())  # an async caller's own loop is never blocked
         assert which.used[3:] == ["asend"]
+        del Which.send_in_running_loop  # a transport that doesn't say so is never called blocking
+        run_coroutine_on_thread_loop(create(), timeout=None)
+        assert which.used[4:] == ["asend"]
     finally:
         server.close()
 

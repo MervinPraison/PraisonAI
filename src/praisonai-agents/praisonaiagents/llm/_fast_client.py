@@ -494,9 +494,12 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if self._closed and not client.is_closed():
                 await client.close()  # used after close(): fail as a closed SDK client does
             return await client.chat.completions.create(**to_sdk(kwargs))
+        # A sync agent.start() runs this on its own thread loop: when nothing else is on it,
+        # a transport that allows it does the blocking send() and skips its async stack (aiohttp).
+        blocking = getattr(transport, "send_in_running_loop", False) and sync_caller_owns_loop()
         for attempt in range(max_retries + 1):
             try:
-                if sync_caller_owns_loop():  # a sync agent.start(): skip the async stack (aiohttp)
+                if blocking:
                     outcome = transport.send("POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)

@@ -151,9 +151,9 @@ def sync_caller_owns_loop() -> bool:
         return False
     try:
         loop = asyncio.get_running_loop()
-    except RuntimeError:
+        return runner.get_loop() is loop and len(asyncio.all_tasks(loop)) == 1
+    except RuntimeError:  # no running loop, or a closed runner
         return False
-    return runner.get_loop() is loop and len(asyncio.all_tasks(loop)) == 1
 
 
 def is_async_context() -> bool:
