@@ -139,20 +139,14 @@ def run_coroutine_on_thread_loop(coro: Awaitable[T], timeout: Optional[float] = 
             atexit.register(_close_thread_runner)
             _atexit_registered = True
     wrapped = asyncio.wait_for(coro, timeout) if timeout is not None else coro
-    outer, _thread_loop.has_deadline = getattr(_thread_loop, "has_deadline", False), timeout is not None
-    try:
-        return runner.run(wrapped, context=contextvars.copy_context())
-    finally:
-        _thread_loop.has_deadline = outer
+    return runner.run(wrapped, context=contextvars.copy_context())
 
 
-def sync_caller_owns_loop() -> bool:
+def _sync_caller_alone() -> bool:
     """True inside :func:`run_coroutine_on_thread_loop` while the calling coroutine is
-    the loop's only task and set no timeout: a blocking call then holds up nothing but
-    the sync caller, who is already waiting for this result."""
+    the loop's only task, i.e. one sync caller waiting for one result."""
     runner = getattr(_thread_loop, "runner", None)
-    if runner is None or getattr(_thread_loop, "pid", None) != os.getpid() \
-            or getattr(_thread_loop, "has_deadline", False):
+    if runner is None or getattr(_thread_loop, "pid", None) != os.getpid():
         return False
     try:
         loop = asyncio.get_running_loop()

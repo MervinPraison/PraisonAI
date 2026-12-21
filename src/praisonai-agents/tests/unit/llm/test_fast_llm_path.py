@@ -541,23 +541,28 @@ def test_custom_tool_calls_stay_sdk_objects(monkeypatch, transport):
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
 def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, transport):
-    """A sync agent.start() runs the async path on the thread's own loop: with nothing
-    else on that loop, the blocking send() is used (no aiohttp import, no thread hop)."""
+    """A sync agent.start() runs the async path on the thread's own loop: one call alone
+    there runs send() in a thread (no aiohttp import) and leaves the loop free."""
+    import threading
+    import time as _time
     from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
 
     class Which(FakeLLMTransport):
-        send_in_running_loop = True
+        send_in_thread = True
+        delay = 0
 
         def __init__(self):
             super().__init__()
             self.used = []
 
         def send(self, *args):
-            self.used.append("send")
+            self.used.append(("send", threading.current_thread().name))
+            _time.sleep(self.delay)
             return FakeLLMTransport.send(self, *args)
 
         async def asend(self, *args):
-            self.used.append("asend")
+            self.used.append(("asend", None))
+            await asyncio.sleep(self.delay)
             return await asyncio.to_thread(FakeLLMTransport.send, self, *args)
 
     _set_mode(monkeypatch, True)
@@ -575,16 +580,20 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
             return await asyncio.gather(create(), create())
         # timeout=None as the sync adapter passes it (3.11's wait_for would add a second task)
         assert run_coroutine_on_thread_loop(create(), timeout=None).choices[0].message.content == "hello"
-        assert which.used == ["send"]
-        run_coroutine_on_thread_loop(overlapping(), timeout=None)  # two calls at once: neither may block the other
-        assert which.used[1:] == ["asend", "asend"]
-        asyncio.run(create())  # an async caller's own loop is never blocked
-        assert which.used[3:] == ["asend"]
-        run_coroutine_on_thread_loop(create(), timeout=30)  # a caller's deadline must stay able to fire
-        assert which.used[4:] == ["asend"]
-        del Which.send_in_running_loop  # a transport that doesn't say so is never called blocking
+        assert which.used == [("send", "praisonai-llm-send")]
+        run_coroutine_on_thread_loop(overlapping(), timeout=None)  # calls at once: the async stack
+        assert which.used[1:] == [("asend", None)] * 2
+        asyncio.run(create())  # an async caller's own loop: always the async stack
+        assert which.used[3:] == [("asend", None)]
+        Which.delay = 2  # the loop stays free while send() runs, so a deadline still fires
+        started = _time.monotonic()
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            run_coroutine_on_thread_loop(create(), timeout=0.2)
+        assert _time.monotonic() - started < 1.5
+        Which.delay = 0
+        del Which.send_in_thread  # a transport that doesn't say so is never sent from a thread
         run_coroutine_on_thread_loop(create(), timeout=None)
-        assert which.used[5:] == ["asend"]
+        assert which.used[-1] == ("asend", None)
     finally:
         server.close()
 

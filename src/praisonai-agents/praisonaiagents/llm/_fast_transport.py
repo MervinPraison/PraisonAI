@@ -186,7 +186,7 @@ def _parse_proxy_env():
 class FastTransport:
     """:class:`LLMTransportProtocol` on ``http.client`` (sync) and aiohttp (async)."""
 
-    send_in_running_loop = True  # send() never touches asyncio, so a sync caller's loop may call it
+    send_in_thread = True  # send() is thread-safe and never touches asyncio
 
     def __init__(self):
         self._lock = threading.Lock()

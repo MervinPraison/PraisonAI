@@ -285,8 +285,9 @@ class LLMTransportProtocol(Protocol):
     SDK instead, or ``None``. Without it, any of those variables means the SDK.
     An :class:`LLMTransportError` whose ``retryable`` attribute is ``False`` is
     raised to the caller at once instead of being retried.
-    A transport whose ``send()`` never uses asyncio sets ``send_in_running_loop =
-    True``; a sync caller's own loop then calls it instead of ``asend()``.
+    A transport whose ``send()`` is thread-safe and never uses asyncio may set the
+    optional class attribute ``send_in_thread = True``: a sync caller's single call
+    then runs ``send()`` in a thread instead of awaiting ``asend()``.
     """
 
     def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,

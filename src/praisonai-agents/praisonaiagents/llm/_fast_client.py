@@ -27,7 +27,7 @@ import threading
 import time
 
 from .._logging import get_logger
-from ..utils.async_bridge import sync_caller_owns_loop
+from ..utils.async_bridge import _sync_caller_alone
 from ._fast_views import FastView, parse_completion, to_sdk
 from .protocols import LLMTransportError
 
@@ -494,13 +494,14 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if self._closed and not client.is_closed():
                 await client.close()  # used after close(): fail as a closed SDK client does
             return await client.chat.completions.create(**to_sdk(kwargs))
-        # A sync agent.start() runs this on its own thread loop: when nothing else is on it,
-        # a transport that allows it does the blocking send() and skips its async stack (aiohttp).
-        blocking = getattr(transport, "send_in_running_loop", False)
+        # A sync agent.start() runs this on its own thread loop. For one call alone there, a
+        # transport that allows it runs the blocking send() in a thread instead of loading its
+        # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
+        threaded = getattr(transport, "send_in_thread", False)
         for attempt in range(max_retries + 1):
             try:
-                if blocking and sync_caller_owns_loop():
-                    outcome = transport.send("POST", url, headers, data, timeout)
+                if threaded and _sync_caller_alone():
+                    outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
@@ -511,6 +512,30 @@ class AsyncFastOpenAIClient(_FastClientBase):
             await asyncio.sleep(result.delay)
             if self._closed:
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
+
+
+async def _in_thread(fn, *args):
+    """``await fn(*args)`` run on a daemon thread: unlike the loop's executor, a call still
+    running when the caller is cancelled never delays interpreter exit."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def settle(ok, value):
+        if not future.done():  # the caller may have been cancelled meanwhile
+            (future.set_result if ok else future.set_exception)(value)
+
+    def work():
+        try:
+            outcome = (True, fn(*args))
+        except BaseException as err:  # noqa: BLE001 - handed to the awaiting caller
+            outcome = (False, err)
+        try:
+            loop.call_soon_threadsafe(settle, *outcome)
+        except RuntimeError:  # the loop closed while the call ran; nobody is waiting
+            pass
+
+    threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
+    return await future
 
 
 def _parse(headers, body):
