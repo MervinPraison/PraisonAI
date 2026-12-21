@@ -32,7 +32,8 @@ use tauri::{
 use tokio::sync::oneshot;
 
 use crate::computer::panel_macos::{
-    configure_macos_overlay_window, macos_notch_top_inset_for_app,
+    capture_previous_non_self_frontmost_pid, configure_macos_overlay_window,
+    macos_notch_top_inset_for_app, request_restore_previous_app_if_self_active,
     show_overlay_without_activating, start_macos_escape_monitor_for_app,
     unregister_overlay_window, MacosEscapeMonitorGuard,
 };
@@ -170,6 +171,7 @@ struct ActiveConfirm {
     payload: ConfirmPillPayload,
     waiter: oneshot::Sender<ConfirmDecision>,
     escape_monitor: Option<ActiveEscapeMonitor>,
+    previous_frontmost_pid: Option<u32>,
 }
 
 /// Snapshot of the HUD/overlay visual trust state and status message.
@@ -256,6 +258,7 @@ pub struct OverlayState {
     pub primary_scale_factor: Mutex<f64>,
     pub primary_notch_inset: Mutex<f64>,
     active_confirm: Mutex<Option<ActiveConfirm>>,
+    pending_focus_restore_pid: Mutex<Option<u32>>,
     pub capture_excluded: AtomicBool,
     pub hud_state: Mutex<HudTrustState>,
     pub last_active_hud_state: Mutex<String>,
@@ -276,6 +279,7 @@ impl Default for OverlayState {
             primary_scale_factor: Mutex::new(1.0),
             primary_notch_inset: Mutex::new(0.0),
             active_confirm: Mutex::new(None),
+            pending_focus_restore_pid: Mutex::new(None),
             capture_excluded: AtomicBool::new(false),
             hud_state: Mutex::new(HudTrustState::default()),
             last_active_hud_state: Mutex::new("guide".into()),
@@ -575,14 +579,40 @@ impl OverlayState {
         drop(to_drop);
     }
 
+    /// Take any PID whose macOS focus restoration was initiated when `ConfirmPill` closed.
+    pub fn take_pending_focus_restore_pid(&self) -> Option<u32> {
+        self.pending_focus_restore_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn set_pending_focus_restore_pid(&self, pid: Option<u32>) {
+        *self
+            .pending_focus_restore_pid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pid;
+    }
+
     /// Install a new pending confirm payload + oneshot waiter atomically under one lock,
     /// superseding any prior waiter and dropping/sending outside the lock.
     pub fn begin_confirm_waiter(
         &self,
         payload: ConfirmPillPayload,
     ) -> oneshot::Receiver<ConfirmDecision> {
+        self.begin_confirm_waiter_with_previous_pid(payload, None)
+    }
+
+    /// Install a new pending confirm payload + oneshot waiter while recording the external
+    /// frontmost app PID that was active before `ConfirmPill` appeared.
+    pub fn begin_confirm_waiter_with_previous_pid(
+        &self,
+        payload: ConfirmPillPayload,
+        previous_frontmost_pid: Option<u32>,
+    ) -> oneshot::Receiver<ConfirmDecision> {
         let normalized = payload.normalized();
         let (tx, rx) = oneshot::channel();
+        self.set_pending_focus_restore_pid(None);
         let prev = {
             let mut guard = self
                 .active_confirm
@@ -592,6 +622,7 @@ impl OverlayState {
                 payload: normalized,
                 waiter: tx,
                 escape_monitor: None,
+                previous_frontmost_pid,
             });
             self.set_confirm_pill_active(true);
             prev
@@ -601,6 +632,7 @@ impl OverlayState {
             payload: old_payload,
             waiter: old_tx,
             escape_monitor: old_monitor,
+            previous_frontmost_pid: _,
         }) = prev
         {
             drop(old_monitor);
@@ -614,14 +646,14 @@ impl OverlayState {
         rx
     }
 
-    /// Validate `action_id` against the pending confirmation, clear state atomically,
-    /// stop Escape monitoring, and resolve the oneshot waiter strictly outside the lock.
-    pub fn resolve_confirm_waiter(
+    /// Take the active `ConfirmPill` waiter without sending yet so callers can hide the
+    /// overlay and initiate focus restoration BEFORE waking the bridge RPC thread.
+    fn take_confirm_waiter_for_response(
         &self,
         action_id: &str,
         approved: bool,
         reason: Option<String>,
-    ) -> Result<ConfirmDecision, String> {
+    ) -> Result<(ConfirmDecision, oneshot::Sender<ConfirmDecision>, Option<u32>), String> {
         let trimmed = action_id.trim();
         if trimmed.is_empty() {
             return Err("action_id must not be empty".into());
@@ -649,6 +681,7 @@ impl OverlayState {
             payload,
             waiter,
             escape_monitor,
+            previous_frontmost_pid,
         } = taken;
         drop(escape_monitor);
 
@@ -660,6 +693,19 @@ impl OverlayState {
                 .unwrap_or_else(|| if approved { "approved" } else { "denied" }.into()),
         };
 
+        Ok((decision, waiter, previous_frontmost_pid))
+    }
+
+    /// Validate `action_id` against the pending confirmation, clear state atomically,
+    /// stop Escape monitoring, and resolve the oneshot waiter strictly outside the lock.
+    pub fn resolve_confirm_waiter(
+        &self,
+        action_id: &str,
+        approved: bool,
+        reason: Option<String>,
+    ) -> Result<ConfirmDecision, String> {
+        let (decision, waiter, _) =
+            self.take_confirm_waiter_for_response(action_id, approved, reason)?;
         let _ = waiter.send(decision.clone());
         Ok(decision)
     }
@@ -690,6 +736,7 @@ impl OverlayState {
             payload,
             waiter,
             escape_monitor,
+            previous_frontmost_pid: _,
         } = taken;
         drop(escape_monitor);
 
@@ -717,6 +764,7 @@ impl OverlayState {
             payload,
             waiter,
             escape_monitor,
+            previous_frontmost_pid: _,
         } = taken?;
         drop(escape_monitor);
 
@@ -1830,8 +1878,9 @@ pub fn show_confirm_pill<R: Runtime>(
         );
     }
 
+    let previous_frontmost_pid = capture_previous_non_self_frontmost_pid();
     let expected_action_id = normalized.effective_id().to_string();
-    let rx = state.begin_confirm_waiter(normalized.clone());
+    let rx = state.begin_confirm_waiter_with_previous_pid(normalized.clone(), previous_frontmost_pid);
 
     if let Some(existing) = app.get_webview_window(CONFIRM_LABEL) {
         let _ = existing.set_content_protected(true);
@@ -1969,7 +2018,8 @@ fn emit_confirm_reset_and_clear_hud_chip<R: Runtime>(
 }
 
 /// Resolve the active `ConfirmPill` waiter, stop passive Escape monitoring, hide
-/// `CONFIRM_LABEL`, and emit `computer-confirm-decision` to `main`.
+/// `CONFIRM_LABEL`, restore focus to the previous external app if clicking the pill
+/// activated PraisonAI, and emit `computer-confirm-decision` to `main`.
 pub fn respond_confirm<R: Runtime>(
     app: &AppHandle<R>,
     state: &OverlayState,
@@ -1977,12 +2027,16 @@ pub fn respond_confirm<R: Runtime>(
     approved: bool,
     reason: Option<String>,
 ) -> Result<ConfirmDecision, String> {
-    let decision = state.resolve_confirm_waiter(action_id, approved, reason)?;
+    let (decision, waiter, previous_frontmost_pid) =
+        state.take_confirm_waiter_for_response(action_id, approved, reason)?;
     emit_confirm_reset_and_clear_hud_chip(app, state, &decision.reason);
     if let Some(win) = app.get_webview_window(CONFIRM_LABEL) {
         unregister_overlay_window(&win);
         let _ = win.hide();
     }
+    let restored_pid = request_restore_previous_app_if_self_active(previous_frontmost_pid);
+    state.set_pending_focus_restore_pid(restored_pid);
+    let _ = waiter.send(decision.clone());
     let _ = app.emit_to("main", "computer-confirm-decision", &decision);
     Ok(decision)
 }

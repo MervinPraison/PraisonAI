@@ -3704,6 +3704,16 @@ impl BridgeHandler for DesktopBridgeHandler {
                         }
                     }
                 };
+                if decision.approved {
+                    if let Some(restored_pid) = state.overlay.take_pending_focus_restore_pid() {
+                        let _ = praisonai_desktop_core::computer::panel_macos::wait_for_frontmost_pid(
+                            restored_pid,
+                            Duration::from_millis(300),
+                        );
+                    }
+                } else {
+                    let _ = state.overlay.take_pending_focus_restore_pid();
+                }
                 JsonRpcResponse::ok(req.id, confirm_decision_to_json(&decision))
             }
             "dismiss_confirm" => {

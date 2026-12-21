@@ -7244,10 +7244,17 @@ class ComputerManager:
                             f"scan_count={diag['secure_rects_count']} "
                             f"tree_truncated={diag['tree_truncated']}"
                         )
-                        msg = (
-                            "Screenshot contains unmasked password/secure fields — "
-                            "refusing to record or send to model."
-                        )
+                        if diag["secure_rects_truncated"] and diag["secure_rects_count"] == 0:
+                            app_label = f" of {diag['app_name']!r}" if diag["app_name"] else ""
+                            msg = (
+                                f"Privacy check could not finish scanning{app_label} for password "
+                                "fields — refusing to record or send screenshot to model."
+                            )
+                        else:
+                            msg = (
+                                "Screenshot contains unmasked password/secure fields — "
+                                "refusing to record or send to model."
+                            )
                         _record_journal_event(
                             journal,
                             "task_error",

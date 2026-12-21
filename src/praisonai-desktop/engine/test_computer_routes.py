@@ -4801,6 +4801,119 @@ class ComputerRoutesTests(unittest.TestCase):
 
             self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
 
+    def test_unmaskable_secure_frame_truncated_zero_count_reports_incomplete_scan(self):
+        try:
+            from praisonaiagents.computer.protocols import (
+                A11yNode,
+                A11yTree,
+                DisplayGeometry,
+                FrameEnvelope,
+            )
+        except ImportError:
+            self.skipTest("praisonaiagents not installed in stdlib-only mode")
+
+        monorepo_wrapper = pathlib.Path(__file__).resolve().parents[2] / "praisonai"
+        if (monorepo_wrapper / "praisonai" / "computer").is_dir() and str(monorepo_wrapper) not in sys.path:
+            sys.path.insert(0, str(monorepo_wrapper))
+
+        geom = DisplayGeometry(
+            display_id="display-5",
+            x=-3440,
+            y=-360,
+            width_pt=3440,
+            height_pt=1440,
+            width_px=1920,
+            height_px=804,
+        )
+
+        class _TruncatedZeroDriver:
+            def __init__(self):
+                self.fence = type("_F", (), {"current_generation": 1, "validate": lambda _s, _g: True})()
+
+            def get_permissions(self):
+                return {"screen_recording": "granted", "accessibility": "granted", "microphone": "granted"}
+
+            def register_notification_handler(self, method, cb):
+                pass
+
+            def call_rpc(self, method, params=None, **_kw):
+                return {"ok": True}
+
+            def frontmost_app(self):
+                return (99, "PraisonAI")
+
+            def window_at(self, point, display_id=None):
+                return (99, "PraisonAI")
+
+            def is_secure_input_active(self):
+                return False
+
+            def release_all_modifiers(self):
+                return None
+
+            def send_stop(self, reason="user"):
+                pass
+
+            def close(self):
+                pass
+
+            def capture_frame(self, display_id=None, app_scope=None):
+                frame = FrameEnvelope(
+                    image_bytes=b"\xff\xd8\xff\xe0EMPTY\xff\xd9",
+                    mime_type="image/jpeg",
+                    width=1920,
+                    height=804,
+                    generation_id=1,
+                    capture_ntp_ms=int(time.time() * 1000),
+                    geometry=geom,
+                    display_id="display-5",
+                )
+                frame.metadata = {
+                    "secure_rects_truncated": True,
+                    "secure_rects_masked": False,
+                    "secure_rects_count": 0,
+                }
+                return frame
+
+            def snapshot_a11y(self, pid=None, redact_secrets=True, display_id=None):
+                return A11yTree(
+                    app_name="PraisonAI",
+                    pid=99,
+                    truncated=True,
+                    nodes=(A11yNode(ref_id="ax-0", role="AXWindow", name="PraisonAI"),),
+                )
+
+        drv = _TruncatedZeroDriver()
+
+        def _never_planner(goal, frame, a11y, **_kw):
+            raise AssertionError("VLM planner must never be invoked for a held frame")
+
+        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "trunc-zero.sock")
+        with (
+            mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
+            mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_never_planner),
+            mock.patch.object(
+                server,
+                "load_settings",
+                return_value={**server.DEFAULT_SETTINGS, "model": "qwen3-vl:8b", "base_url": ""},
+            ),
+        ):
+            st_s, _body_s, _ = self._call_json(
+                "POST",
+                "/computer/session",
+                {"action": "start", "mode": "guide"},
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(st_s, 200)
+            mgr = computer_mod.get_manager(server.DATA_DIR)
+            res = mgr.run_task_loop("inspect screen", mode="guide")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "unmaskable_secure_frame")
+            self.assertIn("could not finish scanning", res["error"])
+            self.assertIn("PraisonAI", res["error"])
+            self.assertNotIn("contains unmasked password", res["error"])
+            self._call_json("POST", "/computer/session", {"action": "stop"}, headers=self._auth_headers())
+
     def test_local_only_transition_cancels_task_stops_cloud_voice_and_invalidates_cloud_tools(self):
         import queue as _queue
         from praisonaiagents.computer.protocols import (
