@@ -15,6 +15,6 @@ def test_validate_accepts_schedule_store_keys():
 
 def test_validate_still_warns_schedule_typo():
     data = {"schedule": {"job": {}}}
-    messages = validate_config_data(data, source="test-config.yaml")
+    messages = validate_config_data(data, source="test-config.yaml", strict=False)
     assert len(messages) == 1
     assert "schedule" in messages[0]
