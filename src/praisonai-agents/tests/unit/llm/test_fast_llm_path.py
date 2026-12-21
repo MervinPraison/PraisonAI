@@ -615,7 +615,7 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         assert which.used[-1][0] == "send"
         # while that abandoned send still runs, new calls take the async path
         assert _fast_client._abandoned_sends
-        run_coroutine_on_thread_loop(create(), timeout=5)
+        run_coroutine_on_thread_loop(create(), timeout=None)  # the throttle is the only reason
         assert which.used[-1][0] == "asend"
         release.set()
         for thread in which.threads:
@@ -631,6 +631,26 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         for thread in which.threads:
             thread.join(5)
         server.close()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
+def test_sync_caller_alone_only_for_the_bridge_loop_with_one_task():
+    from praisonaiagents.utils.async_bridge import _sync_caller_alone, run_coroutine_on_thread_loop
+
+    async def alone():
+        return _sync_caller_alone()
+
+    async def with_background_task():
+        task = asyncio.ensure_future(asyncio.sleep(1))
+        try:
+            return _sync_caller_alone()
+        finally:
+            task.cancel()
+
+    assert run_coroutine_on_thread_loop(alone(), timeout=None) is True
+    assert run_coroutine_on_thread_loop(with_background_task(), timeout=None) is False
+    assert asyncio.run(alone()) is False  # an async caller's own loop
+    assert _sync_caller_alone() is False  # no running loop
 
 
 def test_cancel_after_the_send_finished_leaves_nothing_abandoned(monkeypatch):
