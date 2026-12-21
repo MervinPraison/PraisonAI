@@ -200,7 +200,7 @@ class Rule:
                 # filename ("foo.py"); match the basename against the pattern
                 # tail so path-less references still activate the rule. A path
                 # with directories must match the directories in the pattern.
-                if "**/" in recursive and "/" not in candidate:
+                if "**/" in recursive and "/" not in normalized:
                     tail = recursive.split("**/", 1)[1]
                     if fnmatch.fnmatch(candidate, tail):
                         return True

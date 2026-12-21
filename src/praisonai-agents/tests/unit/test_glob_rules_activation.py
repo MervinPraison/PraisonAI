@@ -161,6 +161,8 @@ class TestGlobRulesForPaths:
 
         for other in (
             "docs/src/example.py",
+            "./main.py",
+            str(tmp_path / "main.py"),
             str(tmp_path / "docs/src/example.py"),
             str(tmp_path / "src/../docs/example.py"),
         ):
