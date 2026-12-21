@@ -3669,13 +3669,13 @@ impl BridgeHandler for DesktopBridgeHandler {
                 let timeout = Duration::from_secs_f64(payload.timeout_s.clamp(0.1, 300.0));
                 let on_escape = make_escape_cancel_callback(self.app.clone(), action_id.clone());
 
-                let rx = match overlay::show_confirm_pill(
+                let (rx, mut restored_pid_rx) = match overlay::show_confirm_pill(
                     &self.app,
                     &state.overlay,
                     payload,
                     on_escape,
                 ) {
-                    Ok((_st, rx)) => rx,
+                    Ok((_st, rx, restored_pid_rx)) => (rx, restored_pid_rx),
                     Err(e) => return JsonRpcResponse::err(req.id, -32000, e),
                 };
                 #[cfg(target_os = "macos")]
@@ -3704,6 +3704,14 @@ impl BridgeHandler for DesktopBridgeHandler {
                         }
                     }
                 };
+                if decision.approved {
+                    if let Some(restored_pid) = restored_pid_rx.try_recv().ok().flatten() {
+                        let _ = praisonai_desktop_core::computer::panel_macos::wait_for_frontmost_pid(
+                            restored_pid,
+                            Duration::from_millis(300),
+                        );
+                    }
+                }
                 JsonRpcResponse::ok(req.id, confirm_decision_to_json(&decision))
             }
             "dismiss_confirm" => {
