@@ -4377,6 +4377,18 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 response_text, tool_calls = self._process_stream_delta(
                                                     delta, response_text, tool_calls, formatted_tools
                                                 )
+                                                if _emit and getattr(delta, "content", None):
+                                                    stream_callback(StreamEvent(
+                                                        type=(
+                                                            StreamEventType.FIRST_TOKEN
+                                                            if not _first_token_emitted
+                                                            else StreamEventType.DELTA_TEXT
+                                                        ),
+                                                        timestamp=time.perf_counter(),
+                                                        content=delta.content,
+                                                    ))
+                                                    _first_token_emitted = True
+                                                    _last_content_time = time.perf_counter()
                                                 live.update(_get_display_functions()['display_generating'](response_text, current_time))
                                 else:
                                     # Non-verbose streaming: no display_generating during streaming
@@ -4397,6 +4409,18 @@ Respond with ONLY a valid JSON tool call in this format:
                                             response_text, tool_calls = self._process_stream_delta(
                                                 delta, response_text, tool_calls, formatted_tools
                                             )
+                                            if _emit and getattr(delta, "content", None):
+                                                stream_callback(StreamEvent(
+                                                    type=(
+                                                        StreamEventType.FIRST_TOKEN
+                                                        if not _first_token_emitted
+                                                        else StreamEventType.DELTA_TEXT
+                                                    ),
+                                                    timestamp=time.perf_counter(),
+                                                    content=delta.content,
+                                                ))
+                                                _first_token_emitted = True
+                                                _last_content_time = time.perf_counter()
                                 streaming_success = True
                             except Exception as streaming_error:
                                 # Handle streaming errors with recovery logic
