@@ -135,9 +135,13 @@ class TestAgentConstructionValidation:
         with pytest.raises((ToolValidationError, DuplicateToolNameError), match="Duplicate tool name"):
             self._agent([search_crm, search_crm_alias])
 
-    def test_lambda_tool_fails_at_construction(self):
+    def test_lambda_tool_is_rejected_when_advertised(self):
+        # Construction tolerates unnamed helpers (external-agent test doubles
+        # pass a bare lambda), and advertising raises instead of sending
+        # ``<lambda>`` to a real provider (Issue #7570 review).
+        agent = self._agent([search_crm, lambda q: q])
         with pytest.raises(ToolValidationError, match="no valid name"):
-            self._agent([search_crm, lambda q: q])
+            agent._format_tools_for_completion()
 
     def test_distinct_tools_construct_and_index(self):
         agent = self._agent([search_crm, search_inventory])

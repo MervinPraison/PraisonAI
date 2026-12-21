@@ -604,7 +604,7 @@ def _is_provider_descriptor(tool: Any) -> bool:
     return is_hosted_tool(tool)
 
 
-def index_tools(tools) -> Dict[str, Any]:
+def index_tools(tools, *, allow_unnamed: bool = False) -> Dict[str, Any]:
     """Return a ``{name: tool}`` table, raising on duplicate or invalid names.
 
     Tools were identified by bare ``__name__`` in every schema-generation and
@@ -617,6 +617,13 @@ def index_tools(tools) -> Dict[str, Any]:
     Container objects (MCP servers) and provider-hosted specs are skipped:
     they carry no model-facing name and are expanded or forwarded by their
     own paths.
+
+    With ``allow_unnamed=True`` tools that have no provider-legal name are
+    skipped rather than rejected. Construction and dispatch use that mode so
+    an unnamed helper (a lambda from a test double, an opaque object) does
+    not break every unrelated tool; advertising tools to a model
+    (``_format_tools_for_completion``) stays strict and raises instead of
+    sending an invalid name like ``<lambda>`` to a real provider.
     """
     table: Dict[str, Any] = {}
     for tool in tools:
@@ -624,6 +631,8 @@ def index_tools(tools) -> Dict[str, Any]:
             continue
         name = tool_name(tool)
         if not name or not _TOOL_NAME_RE.fullmatch(name):
+            if allow_unnamed:
+                continue
             raise ToolValidationError(
                 f"Tool {tool!r} has no valid name; wrap it with @tool(name='...')"
             )

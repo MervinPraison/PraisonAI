@@ -623,10 +623,12 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         runtime additions), and a stale table would make a newly added tool
         unreachable or let a duplicate name shadow silently. The list is
         small, so the rebuild is negligible next to any tool execution.
+        Unnamed tools are skipped here (they cannot be dispatched by name);
+        duplicate names still raise.
         """
         from ..tools.base import index_tools
 
-        return index_tools(self.tools or [])
+        return index_tools(self.tools or [], allow_unnamed=True)
 
     @staticmethod
     def _hosted_backend_for(provider: str):
@@ -2171,11 +2173,13 @@ Your Role: {self.role}
         self.handoffs = handoffs if handoffs else []
         self._process_handoffs()
 
-        # Fail fast on duplicate or provider-invalid tool names, including the
-        # callables ``_process_handoffs()`` just converted: the same name used
-        # to collapse silently into the first tool at request time
-        # (Issue #7570). The table itself is rebuilt on demand by
-        # ``_tool_index()`` because tools are still appended after construction.
+        # Fail fast on duplicate tool names, including the callables
+        # ``_process_handoffs()`` just converted: the same name used to
+        # collapse silently into the first tool at request time (Issue #7570).
+        # Unnamed tools are tolerated here (an opaque helper or test double
+        # must not break other tools); advertising to a model raises instead.
+        # The table itself is rebuilt on demand by ``_tool_index()`` because
+        # tools are still appended after construction.
         from ..tools.base import index_tools
         self._tool_index()
 

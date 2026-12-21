@@ -4521,15 +4521,15 @@ class ToolExecutionMixin:
             return not (plugin_owners and not self._is_plugin_tool_active(tool))
 
         if tools_override is not None:
-            return index_tools([tool for tool in tools_override if active(tool)])
+            return index_tools([tool for tool in tools_override if active(tool)], allow_unnamed=True)
         turn = [tool for tool in (self._turn_scope_tools() or ()) if active(tool)]
         own_source = self.tools if isinstance(self.tools, (list, tuple)) else []
         own = [
             tool for tool in own_source
             if active(tool) and not any(tool is x for x in turn)
         ]
-        table = index_tools(turn)
-        for name, tool in index_tools(own).items():
+        table = index_tools(turn, allow_unnamed=True)
+        for name, tool in index_tools(own, allow_unnamed=True).items():
             table.setdefault(name, tool)
         return table
 
