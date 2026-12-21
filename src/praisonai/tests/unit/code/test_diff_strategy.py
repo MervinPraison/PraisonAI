@@ -449,3 +449,16 @@ b = 3
 
         assert result.success is True
         assert result.content == "a = 1\nb = 2"
+
+    def test_apply_diff_tool_keeps_blank_line_after_cr_boundary(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "mixed.py"
+        path.write_bytes(b"a = 1\rremove = 2\n\nc = 3")
+        patch = create_diff_block("remove = 2", "", start_line=2)
+
+        result = apply_diff("mixed.py", patch, workspace=str(tmp_path))
+
+        assert result["success"] is True
+        assert path.read_text() == "a = 1\n\nc = 3"
+        assert path.read_bytes() == b"a = 1\r\r\nc = 3"

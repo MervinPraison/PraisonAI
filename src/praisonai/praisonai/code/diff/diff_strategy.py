@@ -435,7 +435,14 @@ def apply_search_replace_diff(
     # Keep the original EOF convention if the last line was removed.
     if result_endings and not has_trailing_newline:
         result_endings[-1] = ""
-    final_content = "".join(line + ending for line, ending in zip(result_lines, result_endings))
+    chunks = []
+    for line, ending in zip(result_lines, result_endings):
+        # A blank LF line moved just after a lone CR would be read as
+        # one CRLF separator. Spell the blank line with CRLF in that case.
+        if not line and ending == "\n" and chunks and chunks[-1].endswith("\r"):
+            ending = "\r\n"
+        chunks.append(line + ending)
+    final_content = "".join(chunks)
     
     if applied_count == 0:
         return DiffResult(
