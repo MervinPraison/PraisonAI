@@ -501,7 +501,7 @@ class AsyncFastOpenAIClient(_FastClientBase):
         threaded = getattr(transport, "send_in_thread", False)
         for attempt in range(max_retries + 1):
             try:
-                if threaded and _sync_caller_alone():
+                if threaded and _sync_caller_alone() and not _abandoned_sends:
                     outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)
@@ -515,30 +515,55 @@ class AsyncFastOpenAIClient(_FastClientBase):
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
 
 
+# Threaded sends whose caller gave up but whose request still runs. While any exist, new
+# calls take the async path, so repeated cancellations can't pile up threads and sockets.
+_abandoned_sends = set()
+_abandoned_lock = threading.Lock()
+
+
 async def _in_thread(fn, *args):
     """``await fn(*args)`` run on a daemon thread, in a copy of the caller's context: unlike
     the loop's executor, a call still running when the caller is cancelled never delays
-    interpreter exit. A cancelled call is not stopped: the request runs on until it ends
-    or hits the transport timeout, and its outcome is dropped."""
+    interpreter exit. A call cancelled before the thread starts it is skipped; one already
+    running is not stopped: it runs until it ends or hits the transport timeout, and its
+    outcome is dropped."""
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     ctx = contextvars.copy_context()
+    token = object()
+    gone = threading.Event()
+
+    def on_done(fut):
+        if fut.cancelled():
+            with _abandoned_lock:
+                _abandoned_sends.add(token)
+            gone.set()
+
+    future.add_done_callback(on_done)
 
     def settle(ok, value):
         if future.done():  # the caller was cancelled meanwhile
             logger.debug("LLM call finished after its caller gave up; result dropped")
             return
+        if not ok and isinstance(value, StopIteration):  # a future refuses StopIteration
+            value = RuntimeError(f"transport send() raised StopIteration: {value!r}")
         (future.set_result if ok else future.set_exception)(value)
 
     def work():
         try:
-            outcome = (True, ctx.run(fn, *args))
-        except BaseException as err:  # noqa: BLE001 - handed to the awaiting caller
-            outcome = (False, err)
-        try:
-            loop.call_soon_threadsafe(settle, *outcome)
-        except RuntimeError:  # the loop closed while the call ran; nobody is waiting
-            logger.debug("LLM call finished after its event loop closed; result dropped")
+            if gone.is_set():  # cancelled before the request was sent: don't send it
+                return
+            try:
+                outcome = (True, ctx.run(fn, *args))
+            except BaseException as err:  # noqa: BLE001 - handed to the awaiting caller
+                outcome = (False, err)
+            try:
+                loop.call_soon_threadsafe(settle, *outcome)
+            except RuntimeError:  # the loop closed while the call ran; nobody is waiting
+                logger.debug("LLM call finished after its event loop closed; result dropped")
+        finally:
+            with _abandoned_lock:
+                _abandoned_sends.discard(token)
 
     threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
     return await future

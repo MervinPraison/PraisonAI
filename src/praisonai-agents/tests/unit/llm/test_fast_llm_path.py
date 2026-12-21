@@ -544,7 +544,6 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
     """A sync agent.start() runs the async path on the thread's own loop: one call alone
     there runs send() in a thread (no aiohttp import) and leaves the loop free."""
     import contextvars
-    import sys
     import threading
     from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
 
@@ -597,13 +596,23 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         asyncio.run(create())  # an async caller's own loop: always the async stack
         assert which.used[3][0] == "asend"
         release.clear()  # the call now blocks; the loop stays free, so a deadline still fires
+
+        async def deadline():
+            async with asyncio.timeout(0.2):  # same task, so the threaded path is taken
+                return await create()
         started = time.monotonic()
         with pytest.raises((asyncio.TimeoutError, TimeoutError)):
-            run_coroutine_on_thread_loop(create(), timeout=0.2)
+            run_coroutine_on_thread_loop(deadline(), timeout=None)
         assert time.monotonic() - started < 1.5
-        # 3.12+ passes the deadline without a second task; 3.11's wait_for adds one
-        assert which.used[-1][0] == ("send" if sys.version_info >= (3, 12) else "asend")
+        assert which.used[-1][0] == "send"
+        # while that abandoned send still runs, new calls take the async path
+        assert _fast_client._abandoned_sends
         release.set()
+        for thread in which.threads:
+            thread.join(5)
+        assert not _fast_client._abandoned_sends
+        run_coroutine_on_thread_loop(create(), timeout=None)
+        assert which.used[-1][0] == "send"
         del Which.send_in_thread  # a transport that doesn't say so is never sent from a thread
         run_coroutine_on_thread_loop(create(), timeout=None)
         assert which.used[-1][0] == "asend"
@@ -611,6 +620,33 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         release.set()
         for thread in which.threads:
             thread.join(5)
+        server.close()
+
+
+def test_threaded_send_raising_stopiteration_still_settles(monkeypatch, transport):
+    """A future refuses StopIteration; the caller must get an error, not hang."""
+    from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
+
+    class Stops(FakeLLMTransport):
+        send_in_thread = True
+
+        def send(self, *args):
+            raise StopIteration("boom")
+
+    _set_mode(monkeypatch, True)
+    monkeypatch.setattr(_fast_client, "_transport", Stops())
+    server = ScriptedServer([])
+    try:
+        client = OpenAIClient(base_url=server.url)
+        coro = client.async_client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
+        started = time.monotonic()
+        with pytest.raises(Exception) as info:
+            run_coroutine_on_thread_loop(coro, timeout=None)
+        assert time.monotonic() - started < 8
+        chain = [info.value, info.value.__cause__, info.value.__context__]
+        assert any("StopIteration" in repr(err) for err in chain)
+    finally:
         server.close()
 
 
