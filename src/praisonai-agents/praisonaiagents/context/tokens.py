@@ -217,6 +217,18 @@ def estimate_image_tokens(part: Dict[str, Any]) -> int:
 _tokenizer_cache: Dict[str, Any] = {}
 
 
+def _count_ascii(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("ascii", "ignore"))
+
+
+def _estimate_tokens_from_char_counts(length: int, ascii_count: int) -> int:
+    if not length:
+        return 0
+    total = (ascii_count * ASCII_TOKENS_PER_CHAR
+             + (length - ascii_count) * NON_ASCII_TOKENS_PER_CHAR)
+    return max(1, int(total))
+
+
 def estimate_tokens_heuristic(text: str) -> int:
     """
     Estimate token count using character-based heuristic.
@@ -235,11 +247,7 @@ def estimate_tokens_heuristic(text: str) -> int:
     # C-speed counting instead of a per-character Python loop
     if text.isascii():
         return max(1, int(len(text) * ASCII_TOKENS_PER_CHAR))
-    ascii_count = len(text.encode("ascii", "ignore"))
-    total = (ascii_count * ASCII_TOKENS_PER_CHAR
-             + (len(text) - ascii_count) * NON_ASCII_TOKENS_PER_CHAR)
-    
-    return max(1, int(total))
+    return _estimate_tokens_from_char_counts(len(text), len(text.encode("ascii", "ignore")))
 
 
 def _get_tiktoken_encoder(model: str):
