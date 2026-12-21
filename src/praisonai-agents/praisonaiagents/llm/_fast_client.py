@@ -498,7 +498,9 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # A sync agent.start() runs this on its own thread loop. For one call alone there, a
         # transport that allows it runs the blocking send() in a thread instead of loading its
         # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
-        # A finite timeout bounds how long a cancelled call's thread can outlive its caller.
+        # Only with a finite timeout: it is per socket operation, so it stops a dead server
+        # from holding a cancelled call's thread forever, but a server that keeps sending
+        # slowly can still hold it. The throttle below stops such threads piling up.
         threaded = getattr(transport, "send_in_thread", False) is True and all(
             t is not None and math.isfinite(t) for t in timeout)
         if threaded and not _thread_send_ok():
