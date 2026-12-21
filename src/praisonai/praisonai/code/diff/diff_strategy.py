@@ -249,16 +249,16 @@ def apply_search_replace_diff(
             error="No valid SEARCH/REPLACE blocks found in diff"
         )
     
-    # Detect line ending from original content
+    # Match on normalized text and keep each original separator alongside its line.
     line_ending = detect_line_ending(original_content)
-    # Match on '\n'-only text; a CRLF file would otherwise leave '\r' on
-    # every line and no SEARCH block could match exactly.
+    result_endings = re.findall(r'\r\n|\r|\n', original_content)
     normalized_content = normalize_line_endings(original_content)
     has_trailing_newline = normalized_content.endswith('\n')
     result_lines = normalized_content.split('\n')
     if has_trailing_newline:
-        # Drop the empty element after the final newline; restored below.
-        result_lines = result_lines[:-1]
+        result_lines.pop()
+    else:
+        result_endings.append("")
     
     delta = 0  # Track line number changes from previous replacements
     applied_count = 0
@@ -414,15 +414,28 @@ def apply_search_replace_diff(
         before_match = result_lines[:match_index]
         after_match = result_lines[match_index + len(search_lines):]
         result_lines = before_match + indented_replace_lines + after_match
+
+        # Retain the matched block's boundary and existing separators. New
+        # lines use the local convention, falling back to the file's default.
+        match_end = match_index + len(search_lines)
+        replacement_endings = []
+        if replace_lines:
+            matched_endings = result_endings[match_index:match_end]
+            interior_count = min(len(matched_endings), len(replace_lines)) - 1
+            replacement_endings = matched_endings[:interior_count]
+            new_ending = matched_endings[0] or line_ending
+            replacement_endings.extend([new_ending] * (len(replace_lines) - interior_count - 1))
+            replacement_endings.append(matched_endings[-1])
+        result_endings[match_index:match_end] = replacement_endings
         
         # Update delta
         delta += len(replace_lines) - len(matched_lines)
         applied_count += 1
     
-    # Build final content
-    final_content = line_ending.join(result_lines)
-    if has_trailing_newline and result_lines:
-        final_content += line_ending
+    # Keep the original EOF convention if the last line was removed.
+    if result_endings and not has_trailing_newline:
+        result_endings[-1] = ""
+    final_content = "".join(line + ending for line, ending in zip(result_lines, result_endings))
     
     if applied_count == 0:
         return DiffResult(

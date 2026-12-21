@@ -416,3 +416,36 @@ b = 3
         assert result["success"] is True
         assert path.read_bytes() == b"a = 1\r\nb = 3\r\nc = 3\r\n"
         assert Path(result["backup_path"]).read_bytes() == original
+
+    def test_apply_diff_tool_preserves_mixed_line_endings(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "mixed.py"
+        path.write_bytes(b"a = 1\nb = 2\r\nc = 3\rd = 4")
+        patch = create_diff_block("b = 2", "b = 5\nb2 = 6", start_line=2)
+
+        result = apply_diff("mixed.py", patch, workspace=str(tmp_path))
+
+        assert result["success"] is True
+        assert path.read_bytes() == b"a = 1\nb = 5\r\nb2 = 6\r\nc = 3\rd = 4"
+
+    def test_apply_diff_tool_preserves_cr_line_endings(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff
+
+        path = tmp_path / "legacy.py"
+        path.write_bytes(b"a = 1\rb = 2\rc = 3\r")
+
+        result = apply_diff("legacy.py", self.DIFF, workspace=str(tmp_path))
+
+        assert result["success"] is True
+        assert path.read_bytes() == b"a = 1\rb = 3\rc = 3\r"
+
+    def test_delete_final_line_keeps_original_missing_newline(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+        from praisonai.code.tools.apply_diff import create_diff_block
+
+        patch = create_diff_block("c = 3", "", start_line=3)
+        result = apply_search_replace_diff("a = 1\nb = 2\r\nc = 3", patch)
+
+        assert result.success is True
+        assert result.content == "a = 1\nb = 2"
