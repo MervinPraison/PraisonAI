@@ -247,3 +247,134 @@ def test_cleanup_error_after_failed_close_preserves_queued_outcome(tmp_path, mon
     assert not dispatcher._pending_run_closes
     assert task.id not in dispatcher._task_runs
 
+
+def test_delayed_completed_close_reconciles_prior_failures_and_stale_circuit_break(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    task = store.create_task({
+        "title": "synthetic stale circuit break",
+        "status": "running",
+        "max_retries": 3,
+    })
+
+    # Two failures predate the successful run.
+    for idx in range(1, 3):
+        prior_run = store.start_run(task.id)
+        store.close_run(prior_run, "failed", error=f"prior failure {idx}")
+        assert store.record_failure(task.id, error=f"prior failure {idx}") is False
+    assert store.get_task(task.id).consecutive_failures == 2
+
+    # Run A completes, but its close write fails transiently.
+    run_a = store.start_run(task.id)
+    log = tmp_path / "worker.log"
+    log.write_text("run A succeeded\n", encoding="utf-8")
+    dispatcher = KanbanDispatcher()
+    dispatcher.running_tasks[task.id] = SimpleNamespace(poll=lambda: 0, returncode=0)
+    dispatcher._task_runs[task.id] = run_a
+    dispatcher._temp_logs = {task.id: str(log)}
+    close_run = store.close_run
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("synthetic transient write failure")
+
+    monkeypatch.setattr(store, "close_run", unavailable)
+    dispatcher._cleanup_completed_tasks(store)
+    assert run_a in dispatcher._pending_run_closes
+    assert store.get_task(task.id).consecutive_failures == 2
+
+    # Before Run A's close replays, task is reopened and Run B fails,
+    # tripping the circuit breaker only because the two pre-A failures remained.
+    monkeypatch.setattr(store, "close_run", close_run)
+    store.move_task(task.id, "ready")
+    store.move_task(task.id, "running")
+    run_b = store.start_run(task.id)
+    store.close_run(run_b, "failed", error="run B failure")
+    assert store.record_failure(task.id, error="run B failure") is True
+    assert store.get_task(task.id).consecutive_failures == 3
+    assert store.get_task(task.id).status.value == "blocked"
+
+    # Replaying Run A must drop the two pre-A failures, keep Run B's failure,
+    # and clear the stale circuit-breaker block.
+    dispatcher._retry_pending_run_closes(store)
+
+    reopened = SQLiteKanbanStore(board="result-retry")
+    refreshed = reopened.get_task(task.id)
+    assert refreshed.consecutive_failures == 1
+    assert refreshed.status.value == "ready"
+    assert refreshed.claim_lock is None
+    runs = {r.id: r for r in reopened.get_runs(task.id)}
+    assert runs[run_a].outcome == "completed"
+    assert runs[run_b].outcome == "failed"
+    assert not dispatcher._pending_run_closes
+
+
+def test_delayed_completed_close_preserves_manual_block_and_real_post_success_block(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+
+    # Case 1: Explicitly moved to blocked after stale circuit break -> keep blocked,
+    # but still reconcile consecutive_failures to only post-success failures.
+    manual = store.create_task({
+        "title": "manual block preserved",
+        "status": "running",
+        "max_retries": 3,
+    })
+    for idx in range(2):
+        r = store.start_run(manual.id)
+        store.close_run(r, "failed", error=f"prior {idx}")
+        store.record_failure(manual.id, error=f"prior {idx}")
+    run_a = store.start_run(manual.id)
+    dispatcher = KanbanDispatcher()
+    close_run = store.close_run
+    monkeypatch.setattr(
+        store, "close_run",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("transient")),
+    )
+    assert not dispatcher._close_run_safe(store, run_a, "completed", summary="ok")
+    monkeypatch.setattr(store, "close_run", close_run)
+    run_b = store.start_run(manual.id)
+    store.close_run(run_b, "failed", error="after A")
+    assert store.record_failure(manual.id, error="after A") is True
+    store.move_task(manual.id, "blocked")
+    dispatcher._retry_pending_run_closes(store)
+    manual_after = store.get_task(manual.id)
+    assert manual_after.consecutive_failures == 1
+    assert manual_after.status.value == "blocked"
+
+    # Case 2: Enough post-success failures to legitimately hit max_retries -> keep blocked.
+    legit = store.create_task({
+        "title": "post-success block preserved",
+        "status": "running",
+        "max_retries": 2,
+    })
+    r0 = store.start_run(legit.id)
+    store.close_run(r0, "failed", error="prior")
+    store.record_failure(legit.id, error="prior")
+    run_ok = store.start_run(legit.id)
+    monkeypatch.setattr(
+        store, "close_run",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("transient")),
+    )
+    assert not dispatcher._close_run_safe(store, run_ok, "completed", summary="ok")
+    monkeypatch.setattr(store, "close_run", close_run)
+    for idx in range(2):
+        store.move_task(legit.id, "running")
+        rf = store.start_run(legit.id)
+        store.close_run(rf, "failed", error=f"after ok {idx}")
+        store.record_failure(legit.id, error=f"after ok {idx}")
+    assert store.get_task(legit.id).consecutive_failures == 3
+    assert store.get_task(legit.id).status.value == "blocked"
+    dispatcher._retry_pending_run_closes(store)
+    legit_after = store.get_task(legit.id)
+    assert legit_after.consecutive_failures == 2
+    assert legit_after.status.value == "blocked"
+
+
