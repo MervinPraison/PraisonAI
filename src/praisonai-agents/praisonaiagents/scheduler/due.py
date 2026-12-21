@@ -9,7 +9,7 @@ definition of "is this job due now?" rather than duplicating it.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -122,10 +122,16 @@ def scheduled_instant(
         except ImportError:
             return None
         try:
-            base_datetime = datetime.fromtimestamp(
-                now, resolve_schedule_timezone(sched.tz or default_timezone)
-            )
-            return croniter(sched.cron_expr, base_datetime).get_prev(datetime).timestamp()
+            zone = resolve_schedule_timezone(sched.tz or default_timezone)
+            base_utc = datetime.fromtimestamp(now, timezone.utc)
+            if not base_utc.microsecond:
+                # get_prev is strict. Accept the shifted lookup only if it
+                # finds this tick, since the shift can alter DST fold handling.
+                after_tick = (base_utc + timedelta(microseconds=1)).astimezone(zone)
+                tick = croniter(sched.cron_expr, after_tick).get_prev(datetime).timestamp()
+                if tick == now:
+                    return tick
+            return croniter(sched.cron_expr, base_utc.astimezone(zone)).get_prev(datetime).timestamp()
         except (ValueError, KeyError, TypeError):
             return None
     return None
@@ -246,6 +252,37 @@ def past_until(job: Any, now: float, default_timezone: str | None = None) -> boo
         logger.warning("Invalid 'until' timestamp for job %s: %s", job.id, until)
         return True
     return now >= until_ts
+
+
+DEFAULT_IDLE_THRESHOLD_SECONDS = 60.0
+
+
+def is_session_idle(job: Any, probe: Any) -> bool:
+    """Return ``False`` when an ``idle_only`` job's target session is active.
+
+    A session is active when a turn is in flight or the last activity was
+    less than ``idle_threshold_seconds`` ago (default 60s). An explicit main
+    session requires observed inactivity. Legacy jobs still use the delivery
+    session and run if the probe has no activity information.
+    """
+    if not getattr(job, "idle_only", False):
+        return True
+    explicit_session = (
+        getattr(job, "session_id", None) if getattr(job, "session_target", None) == "main" else None
+    )
+    if probe is None:
+        return not explicit_session
+    delivery = getattr(job, "delivery", None)
+    session_id = getattr(job, "execution_session_id", None) or getattr(delivery, "session_id", None)
+    if not session_id:
+        return True
+    if probe.is_session_busy(session_id):
+        return False
+    gap = probe.seconds_since_activity(session_id)
+    threshold = getattr(job, "idle_threshold_seconds", None)
+    if threshold is None:
+        threshold = DEFAULT_IDLE_THRESHOLD_SECONDS
+    return not explicit_session if gap is None else gap >= threshold
 
 
 def is_due(

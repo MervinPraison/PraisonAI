@@ -140,7 +140,7 @@ class JobWorkflowExecutor:
                 if step_type == "agent":
                     agent_info = step_target if isinstance(step_target, dict) else {"instructions": step_target}
                     role = agent_info.get("role", "Assistant")
-                    model = agent_info.get("model", "gpt-4o-mini")
+                    model = agent_info.get("model", "gpt-6-luna")
                     display = f"agent: {role} (model: {model})"
                 elif step_type == "judge":
                     judge_info = step_target if isinstance(step_target, dict) else {"criteria": step_target}
@@ -549,7 +549,7 @@ class JobWorkflowExecutor:
         agent_name = agent_config.get("name", step.get("name", "workflow-agent"))
         role = agent_config.get("role", "Assistant")
         instructions = agent_config.get("instructions", "")
-        model = agent_config.get("model", "gpt-4o-mini")
+        model = agent_config.get("model", "gpt-6-luna")
         tools = self._resolve_agent_tools(agent_config.get("tools", []))
         
         try:
@@ -621,7 +621,7 @@ class JobWorkflowExecutor:
         
         criteria = judge_config.get("criteria", "Output is high quality")
         threshold = float(judge_config.get("threshold", 7.0))
-        model = judge_config.get("model", "gpt-4o-mini")
+        model = judge_config.get("model", "gpt-6-luna")
         on_fail = judge_config.get("on_fail", "stop")  # stop | warn
 
         # 'retry' would require re-running the upstream gated step, which the

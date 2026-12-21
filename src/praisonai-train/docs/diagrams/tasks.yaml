@@ -1,0 +1,37 @@
+type: fan
+label: "One command trains many kinds of model: the task key in config.yaml picks the trainer."
+source:
+  title: praisonai-train llm -c config.yaml
+  note: "task: picks the trainer"
+  highlight: true
+targets_eyebrow: "task: in config.yaml"
+targets:
+  - title: Text LLM (default)
+    note: "SFT, CPT, DPO, ORPO, GRPO, RLOO, CPO, KTO"
+    badge: GPU-TESTED
+    status: pass
+  - title: Vision (image -> text)
+    note: "vision: true or a VL model"
+  - title: embedding
+    note: "retrieval embeddings, Matryoshka"
+    badge: GPU-TESTED
+    status: pass
+  - title: text-diffusion
+    note: "DiffusionGemma, LLaDA, Dream, SDAR"
+    badge: GPU-TESTED
+    status: pass
+  - title: reranker
+    note: "cross-encoders"
+    badge: NEW
+  - title: classification
+    note: "single- or multi-label"
+    badge: NEW
+  - title: speech
+    note: "Whisper speech-to-text"
+    badge: NEW
+  - title: tts
+    note: "Orpheus, CSM, Llasa, Spark, OuteTTS"
+    badge: NEW
+  - title: image
+    note: "SD, SDXL, SD3, Flux, Qwen-Image LoRA"
+    badge: NEW

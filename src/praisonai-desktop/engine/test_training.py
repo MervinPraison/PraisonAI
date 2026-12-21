@@ -16,6 +16,7 @@ import types
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import training                                          # noqa: E402
@@ -100,6 +101,30 @@ class ParseMetric(unittest.TestCase):
     def test_scientific_notation_survives(self):
         got = training.parse_metric("{'loss': 8.6e-05, 'learning_rate': 1e-4, 'epoch': 2.0}")
         self.assertAlmostEqual(got["loss"], 8.6e-05)
+
+    def test_transformers_4x_line_with_extra_keys(self):
+        got = training.parse_metric(
+            "{'loss': 1.8353, 'grad_norm': 0.9, 'learning_rate': 0.00019, "
+            "'epoch': 0.0123}")
+        self.assertEqual(got, {"loss": 1.8353, "learning_rate": 0.00019,
+                               "epoch": 0.0123})
+
+    def test_transformers_5x_quoted_numbers(self):
+        got = training.parse_metric(
+            "{'loss': '2.551e-05', 'grad_norm': '0.001067', "
+            "'learning_rate': '5.865e-05', 'epoch': '0.7343'}")
+        self.assertEqual(got, {"loss": 2.551e-05, "learning_rate": 5.865e-05,
+                               "epoch": 0.7343})
+
+    def test_keys_in_any_order_and_prefix_noise(self):
+        got = training.parse_metric(
+            "  3%|3 | 4/120 [00:09] {'epoch': '0.5', 'learning_rate': '1e-4', "
+            "'mean_token_accuracy': '0.8', 'loss': '1.5'}")
+        self.assertEqual(got, {"loss": 1.5, "learning_rate": 1e-4, "epoch": 0.5})
+
+    def test_eval_line_without_loss_is_none(self):
+        self.assertIsNone(training.parse_metric(
+            "{'eval_loss': '1.2', 'epoch': '1.0'}"))
 
     def test_a_partial_line_is_not_a_partial_metric(self):
         # A dict without learning_rate must yield nothing rather than a metric
@@ -689,11 +714,17 @@ class SurvivingARestart(unittest.TestCase):
         # write. Were the write non-atomic, an interrupted _reload would skip
         # the record, the live run would vanish, and stop() and the single-GPU
         # guard would both lose it.
-        run = self._start_a_live_run()
+        self._start_a_live_run()
         state = pathlib.Path(self.home, "runs", "run-live", "run.json")
         self.assertTrue(state.exists(), "the live run was never persisted")
         import json
-        json.loads(state.read_text())          # complete JSON, not a fragment
+
+        # RUNNING is visible in memory before the supervisor replaces run.json.
+        # Read complete snapshots until that write has finished.
+        self.assertTrue(
+            _wait(lambda: json.loads(state.read_text(encoding="utf-8"))["state"] == training.RUNNING),
+            "the running state was not persisted",
+        )
         siblings = list(state.parent.glob("run.json.*.tmp"))
         self.assertEqual(siblings, [], f"a temp file was left behind: {siblings}")
 
@@ -954,6 +985,540 @@ class RunLifecycle(unittest.TestCase):
             import json
             loaded = json.load(open(path))
         self.assertEqual(loaded, config)
+
+
+# --- the Train form in ui/index.html ------------------------------------------
+
+UI = pathlib.Path(__file__).resolve().parent.parent / "ui" / "index.html"
+
+
+def _method_options():
+    """(value, label, disabled) for each option of the Train form's method menu."""
+    from html.parser import HTMLParser
+
+    class Options(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.inside, self.current, self.found = False, None, []
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "select":
+                self.inside = attrs.get("id") == "tMethod"
+            elif tag == "option" and self.inside:
+                self.current = [attrs.get("value"), "", "disabled" in attrs]
+                self.found.append(self.current)
+
+        def handle_endtag(self, tag):
+            if tag == "select":
+                self.inside = False
+
+        def handle_data(self, data):
+            if self.current is not None and self.inside:
+                self.current[1] += data
+
+    parser = Options()
+    parser.feed(UI.read_text(encoding="utf-8"))
+    return [(v, label.strip(), disabled) for v, label, disabled in parser.found]
+
+
+def _train_config(fields):
+    """Run the page's own trainConfig() in node against these form values."""
+    import json
+    src = UI.read_text(encoding="utf-8")
+    start = src.index("function trainConfig(){")
+    depth, end = 0, start
+    for end in range(src.index("{", start), len(src)):
+        depth += {"{": 1, "}": -1}.get(src[end], 0)
+        if depth == 0:
+            break
+    script = (
+        "const FIELDS=" + json.dumps(fields) + ";\n"
+        "class FormData{get(k){return k in FIELDS?FIELDS[k]:null;}}\n"
+        "const trainForm={};\n" + src[start:end + 1] + "\n"
+        "process.stdout.write(JSON.stringify(trainConfig()));\n")
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                         check=True, timeout=30)
+    return json.loads(out.stdout)
+
+
+class TrainForm(unittest.TestCase):
+    BASE = {"method": "sft", "model_name": "m", "dataset": "d", "load_in_4bit": "true"}
+
+    def test_reward_can_be_chosen(self):
+        """The trainer loads a reward model now, so the menu offers it."""
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        self.assertIn("sft", options)
+        label, disabled = options["reward"]
+        self.assertFalse(disabled, "reward is not selectable")
+        self.assertNotIn("not available", label)
+
+    def test_rloo_and_distill_can_be_chosen(self):
+        options = {v: (label, disabled) for v, label, disabled in _method_options()}
+        for name in ("rloo", "distill"):
+            self.assertIn(name, options)
+            self.assertFalse(options[name][1], f"{name} is not selectable")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_teacher_model_reaches_the_config_only_when_filled(self):
+        config = _train_config(dict(self.BASE, method="distill", teacher_model="org/teacher"))
+        self.assertEqual(config["teacher_model"], "org/teacher")
+        self.assertNotIn("teacher_model", _train_config(self.BASE))
+        # a value left in the hidden field does not leak into another method
+        self.assertNotIn("teacher_model", _train_config(dict(self.BASE, teacher_model="x")))
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_toggle_reaches_the_config_as_the_only_precision(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="true"))
+        self.assertIs(config["load_in_fp8"], True)
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_is_omitted_when_off(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="false"))
+        self.assertNotIn("load_in_fp8", config)
+        self.assertIs(config["load_in_4bit"], True)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp4_formats_stay_strings_and_are_the_only_precision(self):
+        for fmt in ("nvfp4", "mxfp4"):
+            config = _train_config(dict(self.BASE, load_in_4bit=fmt))
+            self.assertEqual(config["load_in_4bit"], fmt)
+            self.assertNotIn("load_in_fp8", config)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_fp8_block_keeps_its_name_and_turns_4bit_off(self):
+        config = _train_config(dict(self.BASE, load_in_fp8="block"))
+        self.assertEqual(config["load_in_fp8"], "block")
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_float8_training_turns_4bit_off_and_keeps_the_recipe(self):
+        config = _train_config(dict(self.BASE, float8_training="true"))
+        self.assertIs(config["float8_training"], True)
+        self.assertIs(config["load_in_4bit"], False)
+        config = _train_config(dict(self.BASE, float8_training="int8_lora"))
+        self.assertEqual(config["float8_training"], "int8_lora")
+        self.assertIs(config["load_in_4bit"], False)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_float8_and_offload_are_omitted_when_empty(self):
+        config = _train_config(dict(self.BASE, float8_training="", offload_layers=""))
+        self.assertNotIn("float8_training", config)
+        self.assertNotIn("offload_layers", config)
+        self.assertIs(config["load_in_4bit"], True)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_offload_auto_reaches_the_config(self):
+        config = _train_config(dict(self.BASE, offload_layers="auto"))
+        self.assertEqual(config["offload_layers"], "auto")
+        self.assertIs(config["load_in_4bit"], True)
+
+    def test_every_unsloth_optimiser_is_offered(self):
+        src = UI.read_text(encoding="utf-8")
+        block = src[src.index('id="tOptim"'):]
+        block = block[:block.index("</select>")]
+        for name in ("muon", "muon_8bit", "adamw_4bit_unsloth"):
+            self.assertIn(f'value="{name}"', block)
+
+    def test_precision_selects_offer_the_new_formats(self):
+        src = UI.read_text(encoding="utf-8")
+        for select, values in (("tQuant", ("nvfp4", "mxfp4")), ("tFp8", ("block",)),
+                               ("tFloat8", ("true", "int8_lora")), ("tOffload", ("auto",))):
+            self.assertIn(f'id="{select}"', src)
+            block = src[src.index(f'id="{select}"'):]
+            block = block[:block.index("</select>")]
+            for v in values:
+                self.assertIn(f'value="{v}"', block)
+
+
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("PRAISONAI_TRAIN_CMD", None)
+
+    def test_local_paths_are_checked_without_guessing_hub_ids(self):
+        with tempfile.TemporaryDirectory() as path, mock.patch.dict(
+            os.environ, {"PRAISONAI_TRAIN_CMD": "other-python"}
+        ):
+            file = pathlib.Path(path) / "dataset.jsonl"
+            config = {"dataset": [{"name": str(file)}, {"name": "org/hub.jsonl"}]}
+            out = training.preflight(config)
+            self.assertEqual(out["problems"], [f"dataset file not found: {file}"])
+            self.assertIn("another environment", out["warnings"][0])
+            file.touch()
+            self.assertEqual(training.preflight(config)["problems"], [])
+
+    def test_remote_paths_and_gpu_are_left_to_the_remote_trainer(self):
+        with mock.patch("training.os.path.isfile") as isfile, \
+                mock.patch("training.shutil.disk_usage") as disk_usage:
+            out = training.preflight(
+                {"dataset": "/remote/data.jsonl", "remote": {"host": "gpubox"}},
+                runs_dir="unused")
+        isfile.assert_not_called()
+        disk_usage.assert_not_called()
+        self.assertEqual(out["problems"], [])
+        self.assertIn("remote", out["warnings"][0])
+
+    def test_disk_preflight_uses_nearest_existing_output_directory(self):
+        os.environ["PRAISONAI_TRAIN_CMD"] = "other-python"
+        with tempfile.TemporaryDirectory() as base, \
+                mock.patch("training.shutil.disk_usage") as disk_usage:
+            for free_gib in (3, 10):
+                with self.subTest(free_gib=free_gib):
+                    disk_usage.return_value = types.SimpleNamespace(free=free_gib * 2 ** 30)
+                    runs_dir = pathlib.Path(base) / "runs"
+                    out = training.preflight({"output_dir": "outputs"}, runs_dir=runs_dir)
+                    self.assertEqual(disk_usage.call_args.args[0], base)
+                    self.assertEqual(out["problems"], [])
+                    warning = next((w for w in out["warnings"] if "Low disk" in w), "")
+                    if free_gib < 10:
+                        self.assertIn("3.0 GiB free for outputs", warning)
+                    else:
+                        self.assertEqual(warning, "")
+
+    def test_confirmed_cuda_mismatch_is_reported(self):
+        with mock.patch("training._driver_probe", return_value="Update the CUDA driver"), \
+                mock.patch("sys.platform", "linux"):
+            out = training.preflight({"dataset": "org/data"})
+        self.assertEqual(out["problems"], ["Update the CUDA driver"])
+
+    def test_mlx_host_checks_the_package_without_probing_nvidia(self):
+        with mock.patch("training._driver_probe", return_value="Install praisonai-train") as probe, \
+                mock.patch("sys.platform", "darwin"):
+            self.assertEqual(training.preflight({})["problems"], ["Install praisonai-train"])
+        probe.assert_called_once_with(check_cuda=False)
+
+    def test_the_probe_runs_in_a_child_so_the_engine_never_imports_torch(self):
+        before = set(sys.modules)
+        run = mock.Mock(return_value=types.SimpleNamespace(returncode=0, stdout="mismatch\n"))
+        self.assertEqual(training._driver_probe("py", run=run), "mismatch")
+        self.assertEqual(run.call_args.args[0][:2], ["py", "-c"])
+        self.assertFalse({m for m in set(sys.modules) - before
+                          if m.split(".")[0] in ("torch", "praisonai_train")})
+
+    def test_probe_outcomes(self):
+        def child(code, out=""):
+            return mock.Mock(return_value=types.SimpleNamespace(returncode=code, stdout=out))
+        self.assertIsNone(training._driver_probe("py", run=child(0)))          # no mismatch
+        self.assertIsNone(training._driver_probe("py", run=child(1, "x")))     # probe crashed
+        self.assertIn("Install praisonai-train", training._driver_probe("py", run=child(3)))
+        boom = mock.Mock(side_effect=subprocess.TimeoutExpired("py", 60))
+        self.assertIsNone(training._driver_probe("py", run=boom))
+
+    def test_the_real_probe_script_runs(self):
+        # The script itself, in this interpreter: exit 0 (installed) or 3 (not).
+        out = subprocess.run([sys.executable, "-c", training._PROBE.replace(
+            "praisonai_train.preflight", "praisonai_train_absent_xyz"), "package"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 3, out.stderr)
+
+
+# Stands in for `praisonai-train export gguf`: the real argv reaches it, only
+# the interpreter and module are substituted through PRAISONAI_TRAIN_CMD.
+FIXTURE_EXPORTER = """\
+import json, os, sys, time
+args = sys.argv[1:]
+assert args[:2] == ["export", "gguf"], args
+model, quant = args[args.index("--model-dir") + 1], args[args.index("--quant") + 1]
+with open(args[args.index("--config") + 1]) as config_file:
+    config = json.load(config_file)
+assert config["model_name"] == "unsloth/tiny"
+assert "hf_model_name" not in config, config
+if "load_in_4bit" in config:
+    assert config["load_in_4bit"] is False, config
+    assert config["model_kwargs"] == {"load_in_16bit": True}, config
+if quant == "q8_0":
+    print("Not enough disk space for GGUF export: need 9.0 GiB, have 2.0 GiB")
+    sys.exit(1)
+if quant == "q5_k_m":
+    time.sleep(3)
+if quant != "f16":
+    os.makedirs(os.path.join(model, "gguf"), exist_ok=True)
+    open(os.path.join(model, "gguf", "model.Q4_K_M.gguf"), "wb").write(b"GGUF")
+    open(os.path.join(model, "gguf", "Modelfile"), "w").write("FROM ./model.Q4_K_M.gguf\\n")
+print("Exported model to gguf.")
+"""
+
+
+class GgufExport(unittest.TestCase):
+    """Exporting a finished run's model through the Train CLI."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="praison-export-")
+        self.scripts = tempfile.mkdtemp(prefix="praison-export-fixture-")
+        script = os.path.join(self.scripts, "exporter.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(FIXTURE_EXPORTER)
+        env = mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{script}" llm'})
+        env.start()
+        self.addCleanup(env.stop)
+        self.trainer = training.Trainer(self.home, sys.executable)
+        self.trainer.command_builder = _script("import os; os.makedirs('lora_model')")
+
+    def tearDown(self):
+        self.trainer.stop()
+        self.trainer.stop_export()
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.scripts, ignore_errors=True)
+
+    def _finished_run(self, **config):
+        run = self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d.json", **config})
+        self.assertTrue(_wait(lambda: run.state in training.TERMINAL), run.state)
+        self.assertEqual(run.state, training.DONE, run.error)
+        return run
+
+    def _export(self, run, quant):
+        self.trainer.export_gguf(run.id, quant)
+        self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING), run.export)
+        return run.export
+
+    def test_a_successful_export_preserves_precision_and_reports_local_artifacts(self):
+        run = self._finished_run(load_in_4bit=False, hf_model_name="ignored-destination",
+                                 model_kwargs={"load_in_16bit": True, "device_map": "auto"})
+        export = self._export(run, "q4_k_m")
+        self.assertEqual(export["state"], training.DONE, export)
+        names = sorted(os.path.basename(p) for p in export["artifacts"])
+        self.assertEqual(names, ["Modelfile", "model.Q4_K_M.gguf"])
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        self.assertEqual(export["output_dir"], os.path.join(run_dir, "lora_model", "gguf"))
+        for path in export["artifacts"]:
+            self.assertTrue(os.path.realpath(path).startswith(run_dir + os.sep), path)
+
+    def test_a_failed_export_says_why(self):
+        export = self._export(self._finished_run(), "q8_0")
+        self.assertEqual(export["state"], training.FAILED)
+        self.assertIn("Not enough disk space", export["error"])
+        self.assertEqual(export["artifacts"], [])
+
+    def test_an_export_that_writes_no_gguf_is_not_reported_done(self):
+        run = self._finished_run()
+        self.assertEqual(self._export(run, "q4_k_m")["state"], training.DONE)
+        export = self._export(run, "f16")
+        self.assertEqual(export["state"], training.FAILED)
+        self.assertIn("no .gguf", export["error"])
+
+    def test_a_second_export_while_one_runs_is_refused(self):
+        run = self._finished_run()
+        self.trainer.export_gguf(run.id, "q5_k_m")
+        with self.assertRaises(RuntimeError):
+            self.trainer.export_gguf(run.id, "q4_k_m")
+        with self.assertRaisesRegex(RuntimeError, "wait for the GGUF export"):
+            self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d.json"})
+        self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING))
+
+    def test_quitting_ends_a_live_export(self):
+        run = self._finished_run()
+        self.trainer.export_gguf(run.id, "q5_k_m")
+        self.assertTrue(_wait(lambda: self.trainer._export_proc is not None))
+        self.trainer.stop_export()
+        self.assertTrue(_wait(lambda: run.export["state"] != training.RUNNING, 2.5))
+        self.assertEqual(run.export["state"], training.FAILED)
+
+    def test_unsupported_exports_are_refused_before_anything_runs(self):
+        run = self._finished_run()
+        with self.assertRaises(LookupError):
+            self.trainer.export_gguf("no-such-run")
+        with self.assertRaises(ValueError):
+            self.trainer.export_gguf(run.id, "q4_k_m --hf me/x")
+        remote = self._finished_run(remote={"host": "gpubox"})
+        with self.assertRaisesRegex(ValueError, "remote"):
+            self.trainer.export_gguf(remote.id)
+        escaped = self._finished_run(final_model_dir="..")
+        with self.assertRaisesRegex(ValueError, "no trained model"):
+            self.trainer.export_gguf(escaped.id)
+        with mock.patch.dict(os.environ, {"PRAISONAI_TRAIN_CMD": f'"{sys.executable}" x.py'}):
+            with self.assertRaisesRegex(ValueError, "must end in `llm`"):
+                self.trainer.export_gguf(run.id)
+        self.assertTrue(all(r.export is None for r in self.trainer.history))
+
+    def test_an_unfinished_run_cannot_be_exported(self):
+        self.trainer.command_builder = _script("import sys; sys.exit(1)")
+        run = self.trainer.start({"model_name": "unsloth/tiny", "dataset": "d.json"})
+        self.assertTrue(_wait(lambda: run.state in training.TERMINAL))
+        with self.assertRaisesRegex(ValueError, "only a finished run"):
+            self.trainer.export_gguf(run.id)
+
+    def test_unsloth_gguf_gguf_artifacts_are_discovered(self):
+        unsloth_script = os.path.join(self.scripts, "unsloth_exporter.py")
+        with open(unsloth_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model-dir') + 1]\n"
+                "out = os.path.join(model, 'gguf_gguf')\n"
+                "os.makedirs(out, exist_ok=True)\n"
+                "open(os.path.join(out, 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n"
+                "open(os.path.join(out, 'Modelfile'), 'w').write('FROM ./model.Q4_K_M.gguf\\n')\n"
+            )
+        run = self._finished_run()
+        with mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{unsloth_script}" llm'
+        }):
+            export = self._export(run, "q4_k_m")
+        self.assertEqual(export["state"], training.DONE, export)
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        expected_dir = os.path.join(run_dir, "lora_model", "gguf_gguf")
+        self.assertEqual(export["output_dir"], expected_dir)
+        self.assertEqual(
+            sorted(os.path.basename(p) for p in export["artifacts"]),
+            ["Modelfile", "model.Q4_K_M.gguf"],
+        )
+        for path in export["artifacts"]:
+            self.assertEqual(os.path.dirname(path), expected_dir)
+
+    def test_symlinked_gguf_gguf_is_rejected_fail_closed(self):
+        outside = tempfile.mkdtemp(prefix="praison-outside-gguf-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        with open(os.path.join(outside, "escaped.gguf"), "wb") as fh:
+            fh.write(b"GGUF")
+
+        # 1) Pre-existing symlink at <model_dir>/gguf_gguf is rejected before spawn.
+        run = self._finished_run()
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        link_path = os.path.join(run_dir, "lora_model", "gguf_gguf")
+        try:
+            os.symlink(outside, link_path)
+        except OSError:
+            self.skipTest("symlinks unavailable in this environment")
+        with self.assertRaisesRegex(ValueError, "inside the trained model folder"):
+            self.trainer.export_gguf(run.id, "q4_k_m")
+        self.assertIsNone(run.export)
+
+        # 2) Symlink created during export at <model_dir>/gguf_gguf is ignored fail-closed.
+        run2 = self._finished_run()
+        symlink_script = os.path.join(self.scripts, "symlink_exporter.py")
+        with open(symlink_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model-dir') + 1]\n"
+                f"os.symlink({outside!r}, os.path.join(model, 'gguf_gguf'))\n"
+            )
+        with mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{symlink_script}" llm'
+        }):
+            export = self._export(run2, "q4_k_m")
+        self.assertEqual(export["state"], training.FAILED, export)
+        self.assertEqual(export["artifacts"], [])
+        self.assertIsNone(export["output_dir"])
+        self.assertIn("no .gguf", export["error"])
+
+    def test_unexpected_exception_in_wait_for_export_marks_failed_and_releases_lock(self):
+        run = self._finished_run()
+        real_artifacts = training._export_artifacts
+        calls = {"n": 0}
+
+        def flaky_artifacts(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_artifacts(*args, **kwargs)
+            raise RuntimeError("artifact scan exploded")
+
+        with mock.patch("training._export_artifacts", side_effect=flaky_artifacts):
+            export = self._export(run, "q4_k_m")
+
+        self.assertEqual(export["state"], training.FAILED, export)
+        self.assertIn("artifact scan exploded", export["error"])
+        self.assertIsNone(self.trainer._export_proc,
+                          "failed export monitoring leaked _export_proc and wedged the GPU lock")
+
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        leftover_scratch = [name for name in os.listdir(run_dir) if name.startswith("gguf-export-")]
+        self.assertEqual(leftover_scratch, [], f"scratch directory leaked: {leftover_scratch}")
+
+        # A subsequent training run and a subsequent export must both succeed (no 409 wedge).
+        next_run = self._finished_run()
+        self.assertEqual(next_run.state, training.DONE)
+        second_export = self._export(next_run, "q4_k_m")
+        self.assertEqual(second_export["state"], training.DONE, second_export)
+
+    def test_export_load_settings_keeps_model_access_and_strips_publishing_keys(self):
+        settings = training._export_load_settings({
+            "model_name": "org/gated-custom-model",
+            "dtype": "bfloat16",
+            "load_in_4bit": False,
+            "trust_remote_code": True,
+            "hf_token": "hf_secret_token_value",
+            "hf_model_name": "me/should-not-publish",
+            "ollama_model": "my-local-ollama",
+            "push_to_hub": True,
+            "hub_model_id": "me/should-not-push",
+            "hf_private": True,
+            "huggingface_save": True,
+            "model_kwargs": {
+                "load_in_16bit": True,
+                "trust_remote_code": True,
+                "device_map": "auto",
+            },
+        })
+        self.assertEqual(settings["model_name"], "org/gated-custom-model")
+        self.assertIs(settings["trust_remote_code"], True)
+        self.assertEqual(settings["hf_token"], "hf_secret_token_value")
+        self.assertEqual(
+            settings["model_kwargs"],
+            {"load_in_16bit": True, "trust_remote_code": True},
+        )
+        for forbidden in (
+            "hf_model_name",
+            "ollama_model",
+            "push_to_hub",
+            "hub_model_id",
+            "hf_private",
+            "huggingface_save",
+        ):
+            self.assertNotIn(forbidden, settings)
+
+    def test_export_load_json_is_private_0600_and_contains_model_access_settings(self):
+        import json
+
+        report_path = os.path.join(self.scripts, "load_report.json")
+        inspect_script = os.path.join(self.scripts, "inspect_exporter.py")
+        with open(inspect_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "model = args[args.index('--model-dir') + 1]\n"
+                "cfg_path = args[args.index('--config') + 1]\n"
+                "mode = os.stat(cfg_path).st_mode & 0o777\n"
+                "with open(cfg_path, encoding='utf-8') as f:\n"
+                "    cfg = json.load(f)\n"
+                f"with open({report_path!r}, 'w', encoding='utf-8') as out:\n"
+                "    json.dump({'mode': mode, 'config': cfg}, out)\n"
+                "os.makedirs(os.path.join(model, 'gguf'), exist_ok=True)\n"
+                "open(os.path.join(model, 'gguf', 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n"
+            )
+
+        run = self._finished_run(
+            trust_remote_code=True,
+            hf_token="hf_gated_token_123",
+            hf_model_name="me/ignored-dest",
+            ollama_model="ignored-ollama",
+            push_to_hub=True,
+            hub_model_id="me/ignored-hub",
+        )
+        with mock.patch.dict(os.environ, {
+            "PRAISONAI_TRAIN_CMD": f'"{sys.executable}" -u "{inspect_script}" llm'
+        }):
+            export = self._export(run, "q4_k_m")
+        self.assertEqual(export["state"], training.DONE, export)
+
+        with open(report_path, encoding="utf-8") as fh:
+            report = json.load(fh)
+        if os.name != "nt":
+            self.assertEqual(
+                report["mode"],
+                0o600,
+                f"load.json must be 0600 on POSIX, got {oct(report['mode'])}",
+            )
+        cfg = report["config"]
+        self.assertIs(cfg.get("trust_remote_code"), True)
+        self.assertEqual(cfg.get("hf_token"), "hf_gated_token_123")
+        for forbidden in ("hf_model_name", "ollama_model", "push_to_hub", "hub_model_id"):
+            self.assertNotIn(forbidden, cfg)
 
 
 if __name__ == "__main__":

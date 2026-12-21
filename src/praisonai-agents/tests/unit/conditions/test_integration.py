@@ -224,3 +224,84 @@ class TestEvaluateConditionFailSafeFallback:
 
         assert evaluate_condition("{{flag}}", {"flag": "a == b"}) is True
         assert evaluate_condition("{{flag}}", {"flag": "a != b"}) is True
+
+
+class TestEvaluateConditionExponentFloats:
+    """Floats that str() writes with an exponent must still compare
+    numerically (issue #7188)."""
+
+    def test_small_float_less_than(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{p_value}} < 0.05", {"p_value": 0.0003}) is True
+        assert evaluate_condition("{{p_value}} < 0.05", {"p_value": 0.00003}) is True
+        assert evaluate_condition("{{p_value}} > 0.05", {"p_value": 0.00003}) is False
+
+    def test_large_float_greater_than(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{tokens}} > 1000", {"tokens": 1e16}) is True
+        assert evaluate_condition("{{tokens}} <= 1000", {"tokens": 1e16}) is False
+
+    def test_exponent_on_right_operand(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{x}} >= {{y}}", {"x": 1, "y": 1e-05}) is True
+        assert evaluate_condition("{{x}} == 1e-05", {"x": 0.00001}) is True
+
+    def test_task_evaluate_when(self):
+        from praisonaiagents import Task
+
+        task = Task(description="report", when="{{p_value}} < 0.05")
+        assert task.evaluate_when({"p_value": 0.00003}) is True
+
+
+class TestEvaluateConditionBooleanVariables:
+    """A Python bool renders as "True"/"False"; conditions use true/false."""
+
+    def test_bool_variable_equals_lowercase_literal(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{notify}} == true", {"notify": True}) is True
+        assert evaluate_condition("{{notify}} == false", {"notify": False}) is True
+        assert evaluate_condition("{{notify}} == true", {"notify": False}) is False
+        assert evaluate_condition("{{notify}} != true", {"notify": False}) is True
+        assert evaluate_condition("{{notify}} != false", {"notify": False}) is False
+
+    def test_capitalized_literal_still_matches(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{notify}} == True", {"notify": True}) is True
+        assert evaluate_condition("{{notify}} == true", {"notify": "true"}) is True
+
+    def test_other_strings_stay_case_sensitive(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{status}} == approved", {"status": "Approved"}) is False
+        assert evaluate_condition("{{flag}} == true", {"flag": "yes"}) is False
+
+    def test_bool_like_text_keeps_case_sensitive_equality(self):
+        from praisonaiagents.conditions.evaluator import evaluate_condition
+
+        assert evaluate_condition("{{status}} != true", {"status": "True"}) is True
+        assert evaluate_condition("{{left}} != {{right}}", {"left": "FALSE", "right": "false"}) is True
+        assert evaluate_condition("{{flag}} == {{text}}", {"flag": True, "text": "True"}) is True
+        assert evaluate_condition("{{flag}} == {{text}}", {"flag": True, "text": "true"}) is False
+        assert evaluate_condition("false == {{item.notify}}", {"item": {"notify": False}}) is True
+
+    def test_agentflow_if_branch_with_bool_variable(self):
+        from praisonaiagents import AgentFlow
+        from praisonaiagents.workflows import StepResult, if_
+
+        hits = []
+
+        def notify(ctx):
+            hits.append("notify")
+            return StepResult(output="sent")
+
+        flow = AgentFlow(
+            steps=[if_(condition="{{notify}} == true", then_steps=[notify])],
+            variables={"notify": True},
+        )
+        flow.start("run")
+        assert hits == ["notify"]

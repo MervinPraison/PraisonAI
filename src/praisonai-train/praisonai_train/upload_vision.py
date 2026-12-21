@@ -8,7 +8,7 @@ It reads configuration from config.yaml and provides options to upload in differ
 import os
 
 from praisonai_train._hub import (
-    clean_local_repo_dir, hf_push_errors, hub_push_kwargs,
+    clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_gguf, push_merged, push_card,
 )
 import yaml
 import shutil
@@ -18,8 +18,10 @@ import subprocess
 def _lazy_import_vision_upload_deps():
     """Import heavy vision deps only when needed (mirrors train_vision.py)."""
     try:
-        import torch
+        # unsloth first: it patches transformers/peft only when imported first.
+        import unsloth  # noqa: F401
         from unsloth import FastVisionModel
+        import torch
         globals().update({"torch": torch, "FastVisionModel": FastVisionModel})
     except ImportError as e:
         raise ImportError(
@@ -45,7 +47,12 @@ class UploadVisionModel:
         """Load the trained model for uploading."""
         print("DEBUG: Loading trained model and tokenizer...")
         self.model, original_tokenizer = FastVisionModel.from_pretrained(
-            model_name=self.config.get("output_dir", "lora_model"),
+            # Where train_vision.py saved the adapter: final_model_dir, else the
+            # old output_dir key, else the trainer's default folder (the old
+            # default "lora_model" is the LLM trainer's folder, never written here).
+            model_name=(self.config.get("final_model_dir")
+                        or self.config.get("output_dir")
+                        or "lora_vision_model"),
             load_in_4bit=self.config.get("load_in_4bit", True)
         )
         self.hf_tokenizer = original_tokenizer
@@ -58,51 +65,31 @@ class UploadVisionModel:
         # directory name and not a Hub repo id. This copy did not, so a bare
         # `hf_model_name` deleted a local directory of the same name.
         clean_local_repo_dir(self.config["hf_model_name"])
-        with hf_push_errors(self.config["hf_model_name"]):
-            self.model.push_to_hub_merged(
-                self.config["hf_model_name"],
-                self.hf_tokenizer,
-                save_method=self.config.get("save_method", "merged_16bit"),
-                **hub_push_kwargs(self.config)
-            )
+        push_merged(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
+                    save_method=self.config.get("save_method", "merged_16bit"))
         print("DEBUG: Model saved to Hugging Face Hub successfully.")
 
     def push_model_gguf(self):
         """Push model in GGUF format to Hugging Face Hub."""
         print(f"DEBUG: Pushing GGUF model to Hugging Face Hub: {self.config['hf_model_name']}")
-        with hf_push_errors(self.config["hf_model_name"]):
-            self.model.push_to_hub_gguf(
-                self.config["hf_model_name"],
-                self.hf_tokenizer,
-                quantization_method=self.config.get("quantization_method", "q4_k_m"),
-                **hub_push_kwargs(self.config)
-            )
+        push_gguf(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
+                  quantization_method=self.config.get("quantization_method", "q4_k_m"))
         print("DEBUG: GGUF model pushed to Hugging Face Hub successfully.")
 
     def prepare_modelfile_content(self):
-        """Prepare Ollama modelfile content using Llama 3.2 vision template."""
-        output_model = self.config["hf_model_name"]
-        
-        # Using Llama 3.2 vision template format
-        template = """{{- range $index, $_ := .Messages }}<|start_header_id|>{{ .Role }}<|end_header_id|>
+        """Ollama Modelfile in the base model's own chat format.
 
-{{ .Content }}
-{{- if gt (len (slice $.Messages $index)) 1 }}<|eot_id|>
-{{- else if ne .Role "assistant" }}<|eot_id|><|start_header_id|>assistant<|end_header_id|>
-
-{{ end }}
-{{- end }}"""
-        
-        # Assemble the modelfile content with Llama 3.2 vision parameters
-        modelfile = f"FROM {output_model}\n"
-        modelfile += "TEMPLATE \"""" + template + "\"""\n"
-        modelfile += "PARAMETER temperature 0.6\n"
-        modelfile += "PARAMETER top_p 0.9\n"
-        return modelfile
+        Shares train_vision.build_vision_modelfile: unsloth's template mapper /
+        the processor's own template first, the old Llama-3.2 text only as a
+        fallback (it used to be written for every vision model).
+        """
+        from praisonai_train.train_vision import build_vision_modelfile
+        return build_vision_modelfile(
+            self.hf_tokenizer, self.config.get("model_name"), self.config["hf_model_name"])
 
     def create_and_push_ollama_model(self):
         """Create and push model to Ollama."""
-        from .train._ollama import create_and_push_ollama_model
+        from praisonai_train.train._ollama import create_and_push_ollama_model
         print(f"DEBUG: Creating Ollama model: {self.config['ollama_model']}:{self.config['model_parameters']}")
         modelfile_content = self.prepare_modelfile_content()
         print("DEBUG: Starting Ollama server and creating model...")
@@ -126,6 +113,10 @@ class UploadVisionModel:
         
         if target in ["all", "huggingface_gguf"]:
             self.push_model_gguf()
+
+        if target in ["all", "huggingface", "huggingface_gguf"]:
+            push_card(self.config.get("final_model_dir") or self.config.get("output_dir")
+                      or "lora_vision_model", self.config["hf_model_name"])
             
         if target in ["all", "ollama"]:
             self.create_and_push_ollama_model()

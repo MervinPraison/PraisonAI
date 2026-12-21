@@ -6,6 +6,7 @@ Provides citations, streaming, and async support.
 """
 
 from praisonaiagents._logging import get_logger
+import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
@@ -137,8 +138,9 @@ class RAG:
         if not self._llm_initialized:
             try:
                 from praisonaiagents.llm import LLM
-                # Use default model from config or fallback to gpt-4o-mini
-                model = self.config.model if self.config.model else "gpt-4o-mini"
+                from praisonaiagents.llm.model_providers import DEFAULT_MODEL
+                # Use default model from config or fallback to DEFAULT_MODEL
+                model = self.config.model if self.config.model else DEFAULT_MODEL
                 self._llm = LLM(model=model)
                 self._llm_initialized = True
             except ImportError:
@@ -595,9 +597,9 @@ class RAG:
             else:
                 # Fallback to non-streaming
                 answer = self._generate(prompt, self.config.system_prompt)
-                # Simulate streaming by yielding words
-                for word in answer.split():
-                    yield word + " "
+                # Simulate streaming while preserving newlines and indentation
+                for token in re.findall(r'\S+\s*|\s+', str(answer)):
+                    yield token
         except Exception as e:
             logger.error(f"Streaming failed: {e}")
             yield f"Error: {e}"

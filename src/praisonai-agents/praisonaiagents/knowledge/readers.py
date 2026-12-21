@@ -225,18 +225,18 @@ def detect_source_kind(source: str) -> str:
     if source.startswith(("http://", "https://", "ftp://", "s3://", "gs://")):
         return "url"
     
+    # An existing path is taken literally, even when its name contains a
+    # glob metacharacter (e.g. "report [final].pdf"); globbing it would not
+    # match the file itself.
+    if os.path.isdir(source):
+        return "directory"
+    if os.path.isfile(source):
+        return "file"
+
     # Check for glob pattern
     if "*" in source or "?" in source or "[" in source:
         return "glob"
-    
-    # Check if it's a directory
-    if os.path.isdir(source):
-        return "directory"
-    
-    # Check if it's a file
-    if os.path.isfile(source):
-        return "file"
-    
+
     # Check if it looks like a file path (has extension)
     if os.path.splitext(source)[1]:
         return "file"

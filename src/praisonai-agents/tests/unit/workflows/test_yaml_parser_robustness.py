@@ -79,12 +79,10 @@ steps:
                 assert workflow is not None
                 assert len(workflow.steps) > 0
                 
-                # Check that the agent has the robustness attributes
+                # The task owns its retry and failure settings.
                 agent = workflow.steps[0]
-                assert hasattr(agent, '_yaml_skip_on_failure')
-                assert agent._yaml_skip_on_failure == True
-                assert hasattr(agent, '_yaml_retry_delay')
-                assert agent._yaml_retry_delay == 1.5
+                assert agent.skip_on_failure is True
+                assert agent.retry_delay == 1.5
             finally:
                 os.unlink(f.name)
     
@@ -184,8 +182,7 @@ steps:
                 workflow = parser.parse_file(f.name)
                 
                 agent = workflow.steps[0]
-                assert hasattr(agent, '_yaml_retry_delay')
-                assert agent._yaml_retry_delay == 0.5
+                assert agent.retry_delay == 0.5
             finally:
                 os.unlink(f.name)
     
@@ -218,8 +215,7 @@ steps:
                 workflow = parser.parse_file(f.name)
                 
                 agent = workflow.steps[0]
-                assert hasattr(agent, '_yaml_skip_on_failure')
-                assert agent._yaml_skip_on_failure == False
+                assert agent.skip_on_failure is False
             finally:
                 os.unlink(f.name)
 
@@ -276,12 +272,12 @@ steps:
                 
                 # Verify first step (researcher)
                 researcher = workflow.steps[0]
-                assert researcher._yaml_skip_on_failure == True
-                assert researcher._yaml_retry_delay == 1.0
+                assert researcher.skip_on_failure is True
+                assert researcher.retry_delay == 1.0
                 
                 # Verify second step (writer)
                 writer = workflow.steps[1]
-                assert writer._yaml_skip_on_failure == False
-                assert writer._yaml_retry_delay == 2.0
+                assert writer.skip_on_failure is False
+                assert writer.retry_delay == 2.0
             finally:
                 os.unlink(f.name)

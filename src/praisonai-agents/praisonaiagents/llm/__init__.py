@@ -232,6 +232,10 @@ def __getattr__(name):
             from .model_providers import resolve_provider
             _lazy_cache[name] = resolve_provider
             return resolve_provider
+        elif name == "DEFAULT_MODEL":
+            from .model_providers import DEFAULT_MODEL
+            _lazy_cache[name] = DEFAULT_MODEL
+            return DEFAULT_MODEL
 
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -293,6 +297,7 @@ __all__ = [
     # Error Classification (G5)
     "ErrorCategory",
     "classify_error",
-    # Model-name → provider-id resolution
+    # Model-name → provider-id resolution & default model
     "resolve_provider",
+    "DEFAULT_MODEL",
 ]

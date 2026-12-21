@@ -15,6 +15,11 @@ from pathlib import Path
 pytest.importorskip("chromadb")
 
 
+@pytest.fixture(autouse=True)
+def _isolated_knowledge_store(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def openai_api_key():
     """Get OpenAI API key from environment."""
@@ -153,8 +158,10 @@ class TestKnowledgeSearchLive:
         agent = Agent(
             name="KnowledgeSearchAgent",
             instructions="You are a research assistant that can search through knowledge bases efficiently.",
-            knowledge=[str(doc) for doc in Path(sample_knowledge_files).glob("*.txt")],
-            knowledge_config=KnowledgeConfig(include_citations=True, top_k=5),
+            knowledge=KnowledgeConfig(
+                sources=[str(doc) for doc in Path(sample_knowledge_files).glob("*.txt")],
+                retrieval_k=5,
+            ),
             llm="gpt-4o-mini"
         )
         

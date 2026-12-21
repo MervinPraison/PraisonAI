@@ -42,6 +42,9 @@ def parse_frontmatter(content: str) -> Tuple[dict, str]:
     Raises:
         ParseError: If frontmatter is missing or invalid
     """
+    # Editors on Windows often save UTF-8 with a byte order mark, which
+    # ``read_text(encoding="utf-8")`` keeps as a leading U+FEFF.
+    content = content.removeprefix("\ufeff")
     if not content.startswith("---"):
         raise ParseError("SKILL.md must start with YAML frontmatter (---)")
 
@@ -113,7 +116,10 @@ def read_properties(skill_dir: Path) -> SkillProperties:
 
     content = skill_md.read_text(encoding="utf-8")
     metadata, _ = parse_frontmatter(content)
+    return _properties_from_frontmatter(metadata, skill_dir)
 
+
+def _properties_from_frontmatter(metadata: dict, skill_dir: Path) -> SkillProperties:
     if "name" not in metadata:
         raise ValidationError("Missing required field in frontmatter: name")
     if "description" not in metadata:

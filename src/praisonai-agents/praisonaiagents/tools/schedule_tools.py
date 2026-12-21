@@ -119,6 +119,7 @@ def schedule_add(
         schedule: When to run. Accepted formats:
             - "hourly", "daily"
             - "*/30m", "*/6h", "*/10s"  (interval)
+            - "every 5 minutes", "every 2 days"  (interval)
             - "cron:0 7 * * *"          (cron expression)
             - "at:2026-03-01T09:00:00"  (one-shot ISO timestamp)
             - "in 20 minutes"           (relative one-shot)
@@ -131,8 +132,9 @@ def schedule_add(
         channel_id: Target chat/channel/group ID on the platform.
         agent_id: Which agent should execute this job. If empty, the
                   executor uses its default agent.
-        session_id: Optional session ID to preserve conversation context.
-                    If set, the agent will have access to prior chat history.
+        session_id: Optional session ID for delivery. Jobs created by this
+                    tool run in an isolated context. A trusted YAML or Python
+                    configuration can bind a main-session job to a conversation.
         accept_suggestion: If set, accept the suggestion with this ID
             after the job is successfully added.
         continuable: When True (default), a delivered result seeds a resumable

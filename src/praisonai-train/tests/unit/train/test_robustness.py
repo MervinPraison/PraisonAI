@@ -11,6 +11,17 @@ import praisonai_train.train.llm.trainer as trainer_mod
 import praisonai_train.train._ollama as ollama_mod
 
 
+@pytest.fixture(autouse=True)
+def _ollama_installed(monkeypatch):
+    """These tests cover export WITH the ollama CLI (subprocess is faked);
+    without this they depended on the machine having ollama on PATH. The
+    missing-binary path has its own tests in test_gguf_export_preflight.py."""
+    real = ollama_mod.shutil.which
+    monkeypatch.setattr(ollama_mod.shutil, "which",
+                        lambda name, *a, **k: "/usr/bin/ollama" if name == "ollama"
+                        else real(name, *a, **k))
+
+
 # --------------------------------------------------------------------------- #
 # Helpers / fakes
 # --------------------------------------------------------------------------- #
@@ -35,6 +46,8 @@ class _FreeDisk:
 def _make_trainer(config, monkeypatch, gpu=True, free_gb=500):
     """Build a bare TrainModel with a controllable GPU/disk environment."""
     monkeypatch.setattr(trainer_mod, "torch", _FakeTorch(gpu), raising=False)
+    from praisonai_train.train import backend
+    monkeypatch.setattr(backend, "mlx_available", lambda: False)  # same on a Mac
     monkeypatch.setattr(trainer_mod.shutil, "disk_usage", lambda *_a, **_k: _FreeDisk(free_gb))
     obj = trainer_mod.TrainModel.__new__(trainer_mod.TrainModel)
     obj.config = config
@@ -97,7 +110,7 @@ def test_main_wrapper_keyboardinterrupt_clean(monkeypatch, capsys):
 # --------------------------------------------------------------------------- #
 def test_no_gpu_raises_friendly(monkeypatch):
     obj = _make_trainer(_valid_config(), monkeypatch, gpu=False)
-    with pytest.raises(ValueError, match="No CUDA GPU detected"):
+    with pytest.raises(ValueError, match="No GPU detected"):
         obj.validate_config()
 
 
@@ -112,8 +125,10 @@ def test_missing_hf_token_raises_friendly(monkeypatch):
         _valid_config(huggingface_save=True, hf_model_name="me/model"),
         monkeypatch,
     )
-    with pytest.raises(ValueError, match="no credentials were found"):
+    with pytest.raises(ValueError, match="no credentials were found") as e:
         obj.validate_config()
+    # huggingface_hub >= 1.0 installs only the `hf` command.
+    assert "hf auth login" in str(e.value) and "huggingface-cli" not in str(e.value)
 
 
 def test_bad_quantization_raises_friendly(monkeypatch):
@@ -148,7 +163,7 @@ def test_low_disk_raises_friendly(monkeypatch):
 
 
 def test_cached_hf_login_accepted(monkeypatch):
-    """A cached `huggingface-cli login` (no env token) must NOT be rejected."""
+    """A cached `hf auth login` (no env token) must NOT be rejected."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
     monkeypatch.setattr(
@@ -294,6 +309,10 @@ def test_export_command_dispatches_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_merged(self):
             called["target"] = "hf"
 
@@ -339,6 +358,10 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
 
@@ -360,7 +383,8 @@ def test_export_gguf_saves_local_without_hf(monkeypatch, tmp_path):
     assert called.get("calls") == ["save_gguf"]
 
 
-def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
+@pytest.mark.parametrize("saved_gguf", [None, "new.Q4_K_M.gguf"])
+def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path, saved_gguf):
     """`export gguf --hf` must save locally AND push to the Hub."""
     import praisonai_train.cli.commands.train as cli
 
@@ -378,11 +402,17 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def save_model_gguf(self):
             called.setdefault("calls", []).append("save_gguf")
+            return saved_gguf
 
-        def push_model_gguf(self):
+        def push_model_gguf(self, **kwargs):
             called.setdefault("calls", []).append("push_gguf")
+            called["push_kwargs"] = kwargs
 
     monkeypatch.setattr(trainer_mod, "TrainModel", _FakeTrainer)
 
@@ -396,6 +426,7 @@ def test_export_gguf_saves_local_and_pushes_with_hf(monkeypatch, tmp_path):
         base_model="unsloth/gemma-2-2b",
     )
     assert called.get("calls") == ["save_gguf", "push_gguf"]
+    assert called["push_kwargs"] == ({"saved_gguf": saved_gguf} if saved_gguf else {})
 
 
 def test_export_command_bad_target_exits(monkeypatch, tmp_path):
@@ -450,6 +481,10 @@ def _ollama_export_cfg(monkeypatch, tmp_path, push, config_push=None):
         def load_model(self):
             return ("MODEL", "TOK")
 
+        def attach_loaded(self, model, tok):
+            self.model, self.hf_tokenizer = model, tok
+            return self
+
         def create_and_push_ollama_model(self):
             seen.update(self.config)
 
@@ -497,3 +532,18 @@ def test_llm_trainer_forwards_ollama_push(monkeypatch, value, expected):
     )
     trainer_mod.TrainModel.create_and_push_ollama_model(fake)
     assert captured["push"] is expected
+
+
+@pytest.mark.parametrize("method,refused", [("rloo", True), ("reward", True), ("grpo", False),
+                                            ("dpo", False)])
+def test_methods_mlx_cannot_run_are_refused_before_any_download(monkeypatch, method, refused):
+    monkeypatch.setenv("HF_TOKEN", "hf_fake")
+    obj = _make_trainer(_valid_config(method=method), monkeypatch, gpu=False)
+    from praisonai_train.train import backend
+    monkeypatch.setattr(backend, "mlx_available", lambda: True)
+    if refused:
+        with pytest.raises(ValueError, match=r"does not run on Apple Silicon.*grpo"):
+            obj.validate_config()
+    else:
+        obj.validate_config()
+        assert obj.backend == "mlx"

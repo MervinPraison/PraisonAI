@@ -1,0 +1,16 @@
+framework: praisonai
+topic: Release brief
+roles:
+  release_writer:
+    role: Release Writer
+    goal: Deliver a release brief that matches the project's sources
+    backstory: You write short, factual release briefs from project records only.
+    llm: openai/gpt-4o-mini
+    tools:
+      - read_project_source
+    skills:
+      - skills/release-brief
+    tasks:
+      write_brief:
+        description: Write a release brief using the release-brief skill and current project sources.
+        expected_output: One JSON object with product, playbook, owner, date, source revision and missing facts.

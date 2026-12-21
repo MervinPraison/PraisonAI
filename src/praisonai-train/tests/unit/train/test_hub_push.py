@@ -133,7 +133,8 @@ def test_a_rejected_token_says_what_to_do():
     with pytest.raises(RuntimeError) as e:
         _hub.raise_hf_push_error(_Err(401), "me/model")
     msg = str(e.value)
-    assert "huggingface-cli login" in msg or "HF_TOKEN" in msg
+    assert "hf auth login" in msg and "HF_TOKEN" in msg
+    assert "huggingface-cli" not in msg  # huggingface_hub >= 1.0 ships only `hf`
     assert "me/model" in msg
 
 
@@ -150,3 +151,12 @@ def test_an_unclassified_failure_still_names_the_repo():
     with pytest.raises(RuntimeError) as e:
         _hub.raise_hf_push_error(_Err(500), "me/model")
     assert "me/model" in str(e.value)
+
+
+def test_a_rejected_token_on_a_trainer_push_names_the_hf_command():
+    from praisonai_train.train.llm.trainer import TrainModel
+    tm = TrainModel.__new__(TrainModel)
+    tm.config = {}
+    with pytest.raises(RuntimeError) as e:
+        tm._raise_hf_push_error(_Err(401), "me/model")
+    assert "hf auth login" in str(e.value) and "huggingface-cli" not in str(e.value)

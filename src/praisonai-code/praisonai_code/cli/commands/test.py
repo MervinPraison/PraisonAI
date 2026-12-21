@@ -124,6 +124,33 @@ def _set_environment(tier: str, provider: Optional[str], live: bool):
         os.environ["PRAISONAI_TEST_PROVIDERS"] = provider
 
 
+def _find_tests_root() -> Optional[str]:
+    """Return the directory whose ``tests/`` folder pytest should run.
+
+    Tries the current directory, then ``src/praisonai`` under it, then the
+    source checkout containing this module. The module-relative candidate
+    must be a project root (has ``pyproject.toml``): for an installed wheel
+    it resolves to ``site-packages``, whose ``tests/`` folder belongs to
+    whichever third-party package shipped one.
+    """
+    cwd = os.getcwd()
+    module_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    candidates = [
+        (cwd, False),
+        (os.path.join(cwd, "src", "praisonai"), False),
+        (module_root, True),
+    ]
+    for test_dir, needs_project in candidates:
+        if not os.path.isdir(os.path.join(test_dir, "tests")):
+            continue
+        if needs_project and not os.path.isfile(os.path.join(test_dir, "pyproject.toml")):
+            continue
+        return test_dir
+    return None
+
+
 def _print_skip_summary(tier: str, provider: Optional[str], live: bool):
     """Print summary of what will be skipped."""
     typer.echo("\n📋 Test Configuration:")
@@ -224,20 +251,7 @@ def run(
     typer.echo(f"🧪 Running: {' '.join(args)}")
     typer.echo("")
     
-    # Find the tests directory
-    # Try current directory first, then src/praisonai
-    test_dirs = [
-        os.getcwd(),
-        os.path.join(os.getcwd(), "src", "praisonai"),
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
-    ]
-    
-    cwd = None
-    for test_dir in test_dirs:
-        if os.path.isdir(os.path.join(test_dir, "tests")):
-            cwd = test_dir
-            break
-    
+    cwd = _find_tests_root()
     if not cwd:
         typer.echo("❌ Could not find tests directory")
         raise typer.Exit(1)

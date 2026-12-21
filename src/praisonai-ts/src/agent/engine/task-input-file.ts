@@ -23,7 +23,10 @@ import { inheritedExecutionConfig } from './task-loop';
  * inside quotes stays part of the field rather than starting a new record.
  * Returns one string[] per logical record.
  */
-export function parseCsv(contents: string): string[][] {
+export function parseCsv(
+    contents: string,
+    { escapeBackslash = true, skipWhitespaceRecords = false } = {},
+): string[][] {
     const records: string[][] = [];
     let record: string[] = [];
     let field = '';
@@ -43,15 +46,19 @@ export function parseCsv(contents: string): string[][] {
             }
             continue;
         }
-        if (ch === '\\' && i + 1 < contents.length) { field += contents[++i]; started = true; continue; }
+        if (escapeBackslash && ch === '\\' && i + 1 < contents.length) { field += contents[++i]; started = true; continue; }
         if (ch === '"') { quoted = true; started = true; continue; }
         if (ch === ',') { pushField(); started = true; continue; }
         if (ch === '\r') { continue; }
-        if (ch === '\n') { if (started || field.length > 0) pushRecord(); continue; }
+        if (ch === '\n') {
+            if (started) pushRecord();
+            else field = '';
+            continue;
+        }
         field += ch;
-        started = true;
+        if (!skipWhitespaceRecords || ch.trim()) started = true;
     }
-    if (started || field.length > 0) pushRecord();
+    if (started) pushRecord();
     return records;
 }
 

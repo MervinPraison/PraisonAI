@@ -72,6 +72,7 @@ import {
   resolveAutonomy,
   type AutonomyConfig,
 } from './features/autonomy';
+import { resolveBudget, type AgentBudget, type BudgetExceededAction } from './features/budget';
 // Type-only: the learn stores import fs/os/path at their top level, and a
 // value import would put them on this file's graph, which the webview gate
 // rejects. The manager is constructed on first use instead.
@@ -279,6 +280,20 @@ export interface SimpleAgentConfig {
    * Extra tool calls beyond this cap in one turn are ignored.
    */
   maxToolCallsPerTurn?: number;
+  /**
+   * Maximum USD this agent may spend on model calls over its lifetime
+   * (Python's `ExecutionConfig.max_budget`). Cost comes from provider-reported
+   * token usage priced with `MODEL_PRICING` (unknown models use its `default`
+   * entry). Unset or `0` means no budget.
+   */
+  maxBudget?: number;
+  /**
+   * What happens once `maxBudget` is reached (Python's
+   * `ExecutionConfig.on_budget_exceeded`, default `'stop'`): `'stop'` throws
+   * `BudgetExceededError` and refuses every later model call on this agent,
+   * `'warn'` logs, and a function is called with `(totalCost, maxBudget)`.
+   */
+  onBudgetExceeded?: BudgetExceededAction;
   /** Database adapter for persistence */
   db?: DbAdapter;
   /** Session ID for conversation persistence (auto-generated if not provided) */
@@ -862,6 +877,8 @@ export class Agent {
   private approvalManager?: ApprovalManager;
   private maxIterations: number;
   private maxToolCallsPerTurn: number;
+  /** Resolved from `maxBudget`/`onBudgetExceeded`; meters every model call. */
+  private _budget?: AgentBudget;
   /**
    * Terminal reason for the most recent run (mirrors Python's
    * `Agent.last_stop_reason`). `null` until the agent has run at least once.
@@ -1092,6 +1109,7 @@ export class Agent {
     }
     this.maxIterations = config.maxIterations ?? 20;
     this.maxToolCallsPerTurn = config.maxToolCallsPerTurn ?? 10;
+    this._budget = resolveBudget(this.name, config.maxBudget, config.onBudgetExceeded ?? 'stop');
     this.dbAdapter = config.db;
     this.sessionId = config.sessionId || this.generateSessionId();
     this.runId = config.runId || randomUUID();
@@ -1197,11 +1215,25 @@ export class Agent {
     this._useAISDKBackend = providerId !== 'openai';
     this._backend = null;
     this._backendPromise = null;
-    this.llmService = new OpenAIService(modelId, {
+    this.llmService = this.openAIService(modelId);
+  }
+
+  /** An OpenAIService on this agent's credentials, metered by `maxBudget` when set. */
+  private openAIService(modelId: string): OpenAIService {
+    const budget = this._budget;
+    const service = new OpenAIService(modelId, {
       apiKey: this._apiKey,
       baseURL: this._baseURL,
       fetch: this._fetch,
+      ...(budget ? { onUsage: (usage: unknown) => budget.add(modelId, usage) } : {}),
     });
+    // Usage arrives through onUsage; the proxy only refuses and settles.
+    return budget ? budget.meter(service, modelId, { readUsage: false }) : service;
+  }
+
+  /** Meter an AI SDK provider's calls against `maxBudget` when set. */
+  private meteredProvider(provider: LLMProvider, model: string): LLMProvider {
+    return this._budget ? this._budget.meter(provider, parseModelString(model).modelId) : provider;
   }
 
   /**
@@ -1373,10 +1405,21 @@ export class Agent {
   /** Extra JSON body fields for OpenAI-compatible requests (see wrapFetchWithBodyExtras). */
   private requestExtras(): Record<string, unknown> {
     const extras: Record<string, unknown> = {};
+    const bare = this.llm.split('/').pop() ?? this.llm;
     const nimReasoning = nvidiaNimReasoningKwargs(this.llm, this.reasoningEffort);
     if (nimReasoning) extras.chat_template_kwargs = nimReasoning;
-    else if (this.reasoningEffort && this.reasoningEffort !== 'off') extras.reasoning_effort = this.reasoningEffort;
-    if (this.defaultMaxTokens !== undefined) extras.max_tokens = this.defaultMaxTokens;
+    else if (this.reasoningEffort === 'off') {
+      if (/^gpt-6-luna(?:$|-)/i.test(bare)) extras.reasoning_effort = 'none';
+    } else if (this.reasoningEffort) {
+      extras.reasoning_effort = this.reasoningEffort;
+    }
+    if (this.defaultMaxTokens !== undefined) {
+      if (/^(gpt-5|gpt-6|o1|o3|o4)(?:$|[.-])/i.test(bare)) {
+        extras.max_completion_tokens = this.defaultMaxTokens;
+      } else {
+        extras.max_tokens = this.defaultMaxTokens;
+      }
+    }
     if (this._turnSeed !== undefined) extras.seed = this._turnSeed;
     if (this._toolConfig?.parallel !== undefined) extras.parallel_tool_calls = this._toolConfig.parallel;
     return extras;
@@ -1763,6 +1806,7 @@ export class Agent {
 
   private async applyPlanning(prompt: string): Promise<string> {
     if (!this.planning) return prompt;
+    this._budget?.ensureAvailable();
     const { PlanningAgent } = await import('../planning');
     const cfg: PlanningAgentConfig = typeof this.planning === 'object' ? this.planning : {};
     const planner = new PlanningAgent({
@@ -2652,11 +2696,7 @@ export class Agent {
       ? { providerId: 'openai', modelId: model }
       : parseModelString(model);
     if (parsed.providerId === 'openai') {
-      const service = new OpenAIService(parsed.modelId, {
-        apiKey: this._apiKey,
-        baseURL: this._baseURL,
-        fetch: this._fetch,
-      });
+      const service = this.openAIService(parsed.modelId);
       const response = await service.generateChat(
         messages as any, temperature, undefined, undefined,
         opts.schema ? this.getResponseFormat(opts.schema) : undefined, opts.signal,
@@ -2665,13 +2705,14 @@ export class Agent {
     }
     const { resolveBackend } = await import('../llm/backend-resolver');
     const resolved = await resolveBackend(model, { attribution: { agentId: this.name } });
+    const provider = this.meteredProvider(resolved.provider, model);
     if (opts.schema) {
-      const structured = await resolved.provider.generateObject({
+      const structured = await provider.generateObject({
         messages: messages as any, schema: opts.schema, temperature, signal: opts.signal,
       });
       return typeof structured.object === 'string' ? structured.object : JSON.stringify(structured.object);
     }
-    const result = await resolved.provider.generateText({ messages: messages as any, temperature, signal: opts.signal });
+    const result = await provider.generateText({ messages: messages as any, temperature, signal: opts.signal });
     return result.text ?? '';
   }
 
@@ -3939,10 +3980,11 @@ export class Agent {
             sessionId: this.sessionId,
           },
         });
-        this._backend = result.provider;
+        const provider = this.meteredProvider(result.provider, this.llm);
+        this._backend = provider;
         this._backendSource = result.source;
         Logger.debug(`Agent ${this.name} using ${result.source} backend for ${this.llm}`);
-        return result;
+        return { ...result, provider };
       })();
     }
 

@@ -159,7 +159,123 @@ class TestIgnoreMatcher:
         
         assert matcher.should_ignore("debug.log") is True
         assert matcher.should_ignore("important.log") is False
-    
+
+    def test_recursive_patterns_match_one_unicode_code_point(self):
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        wildcard = IgnoreMatcher(patterns=["**/team-?.txt"])
+        assert wildcard.should_ignore("notes/team-😀.txt")
+        assert not wildcard.should_ignore("notes/team-😀a.txt")
+
+        glob_class = IgnoreMatcher(patterns=["**/team-[😀].txt"])
+        assert glob_class.should_ignore("team-😀.txt")
+        assert not glob_class.should_ignore("team-😃.txt")
+
+    def test_double_star_patterns(self):
+        """** matches zero or more directories, anchored to the whole path."""
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        logs = IgnoreMatcher(patterns=["**/*.log"])
+        assert logs.should_ignore("a.log") is True
+        assert logs.should_ignore("x/a.log") is True
+        assert logs.should_ignore("x/a.log.bak") is False
+
+        docs = IgnoreMatcher(patterns=["docs/**"])
+        assert docs.should_ignore("docs/a.txt") is True
+        assert docs.should_ignore("mydocs/a.txt") is False
+
+        src = IgnoreMatcher(patterns=["src/**/*.py"])
+        assert src.should_ignore("src/a.py") is True
+        assert src.should_ignore("src/x/a.py") is True
+        assert src.should_ignore("xsrc/x/a.py") is False
+        assert src.should_ignore("src/a.py.bak") is False
+
+        modules = IgnoreMatcher(patterns=["**/node_modules/**"])
+        assert modules.should_ignore("node_modules/pkg/index.js") is True
+        assert modules.should_ignore("a/node_modules/pkg/index.js") is True
+        assert modules.should_ignore("a/node_modules2/pkg/index.js") is False
+
+        # Trailing slash = directory: everything under it is ignored.
+        cache = IgnoreMatcher(patterns=["**/cache/"])
+        assert cache.should_ignore("cache/data.json") is True
+        assert cache.should_ignore("a/cache/data.json") is True
+        assert cache.should_ignore("a/cache2/data.json") is False
+
+        # In a glob class ^ is literal and only ! negates; a ] right
+        # after [ or [! is a literal member, not the closing bracket.
+        caret = IgnoreMatcher(patterns=["**/[^a].txt"])
+        assert caret.should_ignore("a.txt") is True
+        assert caret.should_ignore("^.txt") is True
+        assert caret.should_ignore("b.txt") is False
+
+        bracket = IgnoreMatcher(patterns=["**/[!]].txt"])
+        assert bracket.should_ignore("a.txt") is True
+        assert bracket.should_ignore("].txt") is False
+
+        adjacent = IgnoreMatcher(patterns=["**/**/notes.txt"])
+        assert adjacent.should_ignore("notes.txt") is True
+        assert adjacent.should_ignore("a/b/notes.txt") is True
+        assert adjacent.should_ignore("a/b/notes.txt.bak") is False
+
+        # A negated class never matches the path separator.
+        cls = IgnoreMatcher(patterns=["**/a[!x]b.txt"])
+        assert cls.should_ignore("a/b.txt") is False
+        assert cls.should_ignore("aab.txt") is True
+
+        # Neither does a positive class, even via a range over /.
+        rng = IgnoreMatcher(patterns=["**/a[.-0]b.txt"])
+        assert rng.should_ignore("a/b.txt") is False
+        assert rng.should_ignore("a.b.txt") is True
+        assert rng.should_ignore("a0b.txt") is True
+
+        # A leading - in a negated class is literal, not a range
+        # from the injected separator.
+        dash = IgnoreMatcher(patterns=["**/[!-a].txt"])
+        assert dash.should_ignore("Z.txt") is True
+        assert dash.should_ignore("7.txt") is True
+        assert dash.should_ignore("-.txt") is False
+        assert dash.should_ignore("a.txt") is False
+
+        # Directory-only patterns need a descendant: a regular file
+        # named cache is not skipped.
+        assert cache.should_ignore("cache") is False
+        assert cache.should_ignore("a/cache") is False
+
+        # A matched directory excludes everything under it, even
+        # without a trailing /**, at component boundaries only.
+        nm = IgnoreMatcher(patterns=["**/node_modules"])
+        assert nm.should_ignore("a/node_modules/pkg/index.js") is True
+        assert nm.should_ignore("node_modules/pkg/index.js") is True
+        assert nm.should_ignore("a/node_modules2/pkg/index.js") is False
+
+        # ** spans newlines in filenames; leading ./ is normalized.
+        assert docs.should_ignore("docs/a\nb.txt") is True
+        assert docs.should_ignore("./docs/a.txt") is True
+
+        # **/ is zero-directory only as a standalone component; after
+        # literal text the separator is required, so an exception
+        # cannot waive a root-level file outside its path.
+        exc = IgnoreMatcher(patterns=["*.txt", "!public**/report.txt"])
+        assert exc.should_ignore("publicreport.txt") is True
+        assert exc.should_ignore("public/report.txt") is False
+        assert exc.should_ignore("public/x/report.txt") is False
+
+        # Documented absolute paths: anchored rules match at a
+        # component boundary inside the absolute path.
+        priv = IgnoreMatcher(patterns=["private/**"])
+        assert priv.should_ignore("/workspace/private/report.txt") is True
+        assert priv.should_ignore("/workspace/privatex/report.txt") is False
+
+    def test_recursive_patterns_keep_relative_paths_anchored(self):
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        pattern = IgnoreMatcher(patterns=["reports/**/meeting-?.txt"])
+        assert pattern.should_ignore("reports/meeting-😀.txt")
+        assert pattern.should_ignore("reports/2026/meeting-a.txt")
+        assert pattern.should_ignore(r"C:\workspace\reports\meeting-a.txt")
+        assert not pattern.should_ignore("archive/reports/meeting-a.txt")
+        assert not pattern.should_ignore("reports/meeting-a.txt\n")
+
     def test_from_file(self):
         """IgnoreMatcher should load patterns from .praisonignore file."""
         from praisonaiagents.knowledge.indexing import IgnoreMatcher
@@ -287,12 +403,8 @@ class TestFileTracker:
 class TestKnowledgeIndex:
     """Tests for Knowledge.index() method.
 
-    The methods that actually index embed every chunk through the configured
-    provider — a real network call. Unmarked, `pytest tests/unit` issued live
-    embedding requests and failed on any key lacking access to the default
-    model, so those carry the repo's ``live`` marker (tests/conftest.py) and
-    skip unless PRAISONAI_LIVE_TESTS=1. The deterministic API-contract check
-    below only inspects the class and stays in the default suite.
+    Embeddings come from the offline stub in this directory's conftest, and
+    each test runs in its own directory, so these run in the default suite.
     """
     
     def test_knowledge_has_index_method(self):
@@ -301,8 +413,7 @@ class TestKnowledgeIndex:
         
         assert hasattr(Knowledge, "index")
     
-    @pytest.mark.live
-    def test_index_returns_result(self):
+    def test_index_returns_result(self, knowledge_dependencies):
         """Knowledge.index() should return IndexResult."""
         from praisonaiagents.knowledge import Knowledge
         from praisonaiagents.knowledge.indexing import IndexResult
@@ -313,13 +424,12 @@ class TestKnowledgeIndex:
                 f.write("Test content for indexing")
             
             knowledge = Knowledge()
-            result = knowledge.index(tmpdir)
+            result = knowledge.index(tmpdir, user_id="test_user")
             
             assert isinstance(result, IndexResult)
             assert result.files_indexed >= 1
     
-    @pytest.mark.live
-    def test_incremental_index(self):
+    def test_incremental_index(self, knowledge_dependencies):
         """Knowledge.index() should support incremental indexing."""
         from praisonaiagents.knowledge import Knowledge
         
@@ -331,11 +441,11 @@ class TestKnowledgeIndex:
             knowledge = Knowledge()
             
             # First index
-            result1 = knowledge.index(tmpdir, incremental=True)
+            result1 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result1.files_indexed == 1
             
             # Second index (no changes)
-            result2 = knowledge.index(tmpdir, incremental=True)
+            result2 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result2.files_indexed == 0
             assert result2.files_skipped == 1
             
@@ -344,12 +454,11 @@ class TestKnowledgeIndex:
                 f.write("New content")
             
             # Third index (one new file)
-            result3 = knowledge.index(tmpdir, incremental=True)
+            result3 = knowledge.index(tmpdir, user_id="test_user", incremental=True)
             assert result3.files_indexed == 1
             assert result3.files_skipped == 1
     
-    @pytest.mark.live
-    def test_index_respects_ignore_patterns(self):
+    def test_index_respects_ignore_patterns(self, knowledge_dependencies):
         """Knowledge.index() should respect exclude_glob patterns."""
         from praisonaiagents.knowledge import Knowledge
         
@@ -374,8 +483,7 @@ class TestKnowledgeIndex:
             # Should only index main.txt (*.log files excluded)
             assert result.files_indexed == 1
     
-    @pytest.mark.live
-    def test_index_with_include_exclude_globs(self):
+    def test_index_with_include_exclude_globs(self, knowledge_dependencies):
         """Knowledge.index() should support include/exclude globs."""
         from praisonaiagents.knowledge import Knowledge
         
@@ -410,8 +518,7 @@ class TestKnowledgeIndex:
             )
             assert result.files_indexed == 1
     
-    @pytest.mark.live
-    def test_get_corpus_stats(self):
+    def test_get_corpus_stats(self, knowledge_dependencies):
         """Knowledge should provide corpus stats."""
         from praisonaiagents.knowledge import Knowledge
         from praisonaiagents.knowledge.indexing import CorpusStats

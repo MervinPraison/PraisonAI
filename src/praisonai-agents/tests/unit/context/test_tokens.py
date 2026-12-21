@@ -148,6 +148,48 @@ class TestTokenEstimation:
         assert estimator.estimate_messages([{"role": "user", "content": "Hi"}]) > 0
         assert estimator.estimate_tools([]) == 0
     
+    def test_estimate_message_tokens_tool_calls_none(self):
+        """tool_calls=None (OpenAI SDK model_dump()) must not raise."""
+        from praisonaiagents.context.tokens import (
+            estimate_message_tokens,
+            estimate_messages_tokens,
+        )
+        msg = {"role": "assistant", "content": "Hello there", "tool_calls": None}
+        plain = {"role": "assistant", "content": "Hello there"}
+        assert estimate_message_tokens(msg) == estimate_message_tokens(plain)
+        assert estimate_messages_tokens([msg]) > 0
+
+    def test_estimate_message_tokens_dict_arguments(self):
+        """Tool call arguments given as a dict are counted like their JSON."""
+        from praisonaiagents.context.tokens import estimate_message_tokens
+        as_dict = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"function": {"name": "search", "arguments": {"query": "weather in Paris"}}}
+            ],
+        }
+        as_str = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"function": {"name": "search", "arguments": '{"query": "weather in Paris"}'}}
+            ],
+        }
+        assert estimate_message_tokens(as_dict) == estimate_message_tokens(as_str)
+
+        empty_dict = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"function": {"name": "ping", "arguments": {}}}],
+        }
+        empty_str = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"function": {"name": "ping", "arguments": "{}"}}],
+        }
+        assert estimate_message_tokens(empty_dict) == estimate_message_tokens(empty_str)
+
     def test_get_estimator(self):
         """Test get_estimator factory."""
         from praisonaiagents.context.tokens import get_estimator
@@ -155,6 +197,50 @@ class TestTokenEstimation:
         estimator = get_estimator(use_accurate=False)
         assert estimator is not None
         assert estimator.estimate("test") > 0
+
+
+    def test_get_estimator_respects_model(self, monkeypatch):
+        """A different model must not reuse the cached estimator of another model."""
+        from praisonaiagents.context import tokens
+        from praisonaiagents.context.tokens import get_estimator
+
+        # Restore the module-level cache on teardown.
+        monkeypatch.setattr(tokens, "_default_estimator", None)
+        assert get_estimator(use_accurate=True, model="gpt-4").model == "gpt-4"
+        assert get_estimator(use_accurate=True, model="gpt-4o").model == "gpt-4o"
+        assert get_estimator(use_accurate=True, model="gpt-4o") is get_estimator(
+            use_accurate=True, model="gpt-4o"
+        )
+
+    def test_get_estimator_returns_checked_model_during_concurrent_lookup(self, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from praisonaiagents.context import tokens
+
+        checking = Event()
+        cache_replaced = Event()
+
+        class CachedEstimator:
+            use_accurate = False
+
+            @property
+            def model(self):
+                if not checking.is_set():
+                    checking.set()
+                    assert cache_replaced.wait(5)
+                return "gpt-4"
+
+        cached = CachedEstimator()
+        monkeypatch.setattr(tokens, "_default_estimator", cached)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(tokens.get_estimator, model="gpt-4")
+            try:
+                assert checking.wait(5)
+                assert tokens.get_estimator(model="gpt-4o").model == "gpt-4o"
+            finally:
+                cache_replaced.set()
+            assert first.result(timeout=5) is cached
 
 
 class TestTokenEstimationAccuracy:
@@ -222,3 +308,36 @@ class TestFormatPercent:
         from praisonaiagents.context import format_percent
         assert format_percent(1.1) == "110.0%"
         assert format_percent(1.5) == "150.0%"
+
+
+class TestPositiveDimsBoolGuard:
+    """Ensure bool values are rejected as image dimensions."""
+
+    def test_positive_dims_rejects_booleans(self):
+        from praisonaiagents.context.tokens import _positive_dims
+
+        assert _positive_dims({"width": True, "height": 100}) is None
+        assert _positive_dims({"width": 100, "height": True}) is None
+        assert _positive_dims({"width": True, "height": True}) is None
+        assert _positive_dims({"width": False, "height": 100}) is None
+        assert _positive_dims({"width": 640, "height": 480}) == (640, 480)
+
+
+def test_sdk_tool_calls_count_like_serialized_calls():
+    from types import SimpleNamespace
+
+    from praisonaiagents.context.tokens import estimate_messages_tokens
+
+    def estimate(calls):
+        return estimate_messages_tokens([
+            {"role": "assistant", "content": None, "tool_calls": calls}
+        ])
+
+    args = '{"query":"' + "observations " * 100 + '"}'
+    function = {"name": "search", "arguments": args}
+    call = SimpleNamespace(function=SimpleNamespace(**function))
+    serialized = {"function": function}
+    expected = estimate([serialized, serialized])
+    assert expected > estimate([serialized])
+    assert estimate([call, serialized]) == expected
+    assert estimate([call, call]) == expected

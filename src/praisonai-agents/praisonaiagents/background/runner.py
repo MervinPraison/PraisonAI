@@ -6,14 +6,17 @@ Manages background task execution.
 
 import asyncio
 import threading
+from contextlib import nullcontext
 from praisonaiagents._logging import get_logger
-from typing import Optional, List, Dict, Any, Callable, Union
+from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from datetime import datetime
 
-from .task import BackgroundTask, TaskStatus
+from .task import BackgroundTask, TaskStatus, _new_task_id
 from .config import BackgroundConfig
 
 logger = get_logger(__name__)
+
+_TASK_ID_SPACE = 1 << 32
 
 
 def _safe_on_complete(
@@ -31,6 +34,18 @@ def _safe_on_complete(
         on_complete(task)
     except Exception as cb_error:
         logger.warning(f"on_complete callback error: {cb_error}")
+
+
+def _signal_stop(task: "BackgroundTask") -> None:
+    """Tell a still-running worker thread to stop at its next step boundary.
+
+    A thread cannot be cancelled, so cancel/timeout only end the awaiting
+    coroutine. SDK agents observe the stop in their existing per-turn
+    cancellation checks.
+    """
+    stop = getattr(task, "_stop_signal", None)
+    if stop is not None:
+        stop.set()
 
 
 class BackgroundRunner:
@@ -69,6 +84,10 @@ class BackgroundRunner:
         """
         self.config = config or BackgroundConfig()
         self._tasks: Dict[str, BackgroundTask] = {}
+        # Short IDs are scoped to this runner. Advance through the whole format
+        # once so cleared IDs cannot alias later tasks without retaining tombstones.
+        self._task_id_seed = int(_new_task_id(), 16)
+        self._issued_task_ids = 0
         # Guards every read/write of ``_tasks``. This runner is a process-wide
         # singleton (``get_background_runner``) whose sync wrappers insert on a
         # separate background-loop thread via ``run_coroutine_threadsafe`` while
@@ -135,19 +154,41 @@ class BackgroundRunner:
         """
         kwargs = kwargs or {}
         
-        task = BackgroundTask(
-            name=name or func.__name__,
-            metadata={
-                "func_name": func.__name__,
-                "timeout": timeout or self.config.default_timeout
-            }
-        )
-        
+        func_name = func.__name__
         with self._tasks_lock:
+            if self._issued_task_ids == _TASK_ID_SPACE:
+                from ..errors import PraisonAIError
+
+                raise PraisonAIError("Background task ID space exhausted")
+            task_id = (self._task_id_seed + self._issued_task_ids) % _TASK_ID_SPACE
+            task = BackgroundTask(
+                id=f"{task_id:08x}",
+                name=name or func_name,
+                metadata={
+                    "func_name": func_name,
+                    "timeout": timeout or self.config.default_timeout,
+                },
+            )
+            self._issued_task_ids += 1
             self._tasks[task.id] = task
-        
+
+        execution_started = False
+
+        def finish_cancellation():
+            _signal_stop(task)
+            if not task.is_completed:
+                task.cancel()
+            logger.info(f"Background task cancelled: {task.name}")
+            _safe_on_complete(on_complete, task)
+
+        def finish_cancelled_before_start(future):
+            if future.cancelled() and not execution_started:
+                finish_cancellation()
+
         # Create the execution coroutine
         async def execute():
+            nonlocal execution_started
+            execution_started = True
             # The semaphore acquisition is inside the ``try`` so cancellation
             # while queued (waiting for a slot) still routes through the
             # ``CancelledError`` handler and fires ``on_complete`` — matching
@@ -165,9 +206,8 @@ class BackgroundRunner:
                         )
                     else:
                         # Run sync function in thread pool
-                        loop = asyncio.get_event_loop()
                         result = await asyncio.wait_for(
-                            loop.run_in_executor(None, lambda: func(*args, **kwargs)),
+                            asyncio.to_thread(func, *args, **kwargs),
                             timeout=timeout or self.config.default_timeout
                         )
 
@@ -179,17 +219,14 @@ class BackgroundRunner:
                     return result
 
             except asyncio.TimeoutError:
+                _signal_stop(task)
                 task.fail(f"Task timed out after {timeout or self.config.default_timeout}s")
                 logger.warning(f"Background task timed out: {task.name}")
 
                 _safe_on_complete(on_complete, task)
 
             except asyncio.CancelledError:
-                task.cancel()
-                logger.info(f"Background task cancelled: {task.name}")
-
-                _safe_on_complete(on_complete, task)
-
+                finish_cancellation()
                 raise
 
             except Exception as e:
@@ -200,6 +237,7 @@ class BackgroundRunner:
         
         # Create and store the future
         task._future = asyncio.create_task(execute())
+        task._future.add_done_callback(finish_cancelled_before_start)
         
         return task
     
@@ -235,14 +273,29 @@ class BackgroundRunner:
             func = agent.run
         else:
             raise ValueError("Agent must have start(), chat(), or run() method")
-        
-        return await self.submit(
-            func=func,
-            args=(prompt,),
-            name=task_name,
-            timeout=timeout,
-            on_complete=on_complete
-        )
+
+        from ..agent.agent import Agent
+
+        stop = None
+        scope = nullcontext()
+        if isinstance(agent, Agent):
+            from ..agent.chat_mixin import _stop_scope
+
+            stop = threading.Event()
+            scope = _stop_scope(stop)
+
+        # create_task and to_thread copy this context into the worker. The
+        # runner owns the stop event, so leaving this scope does not set it.
+        with scope:
+            task = await self.submit(
+                func=func,
+                args=(prompt,),
+                name=task_name,
+                timeout=timeout,
+                on_complete=on_complete,
+            )
+        task._stop_signal = stop
+        return task
     
     def get_task(self, task_id: str) -> Optional[BackgroundTask]:
         """Get a task by ID."""
@@ -268,15 +321,18 @@ class BackgroundRunner:
             return False
         
         task.cancel()
-        
+        _signal_stop(task)
+
         if task._future and not task._future.done():
             task._future.cancel()
-        
+
         return True
-    
+
     async def cancel_all(self):
-        """Cancel all running tasks."""
-        for task in self.running_tasks:
+        """Cancel all running and queued tasks."""
+        with self._tasks_lock:
+            live = [t for t in self._tasks.values() if not t.is_completed]
+        for task in live:
             await self.cancel_task(task.id)
     
     async def wait_all(self, timeout: Optional[float] = None) -> List[BackgroundTask]:
@@ -317,22 +373,110 @@ class BackgroundRunner:
             for task_id in completed_ids:
                 del self._tasks[task_id]
     
-    def list_tasks(self, status: Optional[TaskStatus] = None) -> List[Dict[str, Any]]:
+    def _select_tasks(self, task_ids: Iterable[str]) -> Dict[str, Optional[BackgroundTask]]:
+        ids = dict.fromkeys(task_ids)
+        with self._tasks_lock:
+            selected = {}
+            for task_id in ids:
+                task = self._tasks.get(task_id)
+                if task is None and not self._was_task_id_issued(task_id):
+                    raise KeyError(task_id)
+                selected[task_id] = task
+            return selected
+
+    def _was_task_id_issued(self, task_id: str) -> bool:
+        # Call under _tasks_lock. Undo the seeded wrap to test the issued range.
+        if (not isinstance(task_id, str) or len(task_id) != 8
+                or any(char not in "0123456789abcdef" for char in task_id)):
+            return False
+        offset = (int(task_id, 16) - self._task_id_seed) % _TASK_ID_SPACE
+        return offset < self._issued_task_ids
+
+    @staticmethod
+    def _batch_snapshots(
+        tasks: Dict[str, Optional[BackgroundTask]], status: Optional[TaskStatus] = None
+    ) -> List[Dict[str, Any]]:
+        snapshots = []
+        for task_id, task in tasks.items():
+            if task is not None:
+                snapshot = task.snapshot()
+                if status is None or snapshot["status"] == status:
+                    snapshots.append(snapshot)
+            elif status is None:
+                snapshots.append({
+                    "id": task_id,
+                    "name": "",
+                    "status": "cleared",
+                    "progress": None,
+                    "result": None,
+                    "error": None,
+                    "created_at": None,
+                    "started_at": None,
+                    "completed_at": None,
+                    "duration_seconds": None,
+                    "metadata": {},
+                })
+        return snapshots
+
+    async def wait_tasks(
+        self, task_ids: Iterable[str], timeout: Optional[float] = None
+    ) -> List[Dict[str, Any]]:
+        """Wait for selected tasks and return their status snapshots.
+
+        Pending tasks must belong to the current event loop, otherwise this
+        raises ValueError. IDs are processed in input order, with duplicates
+        removed. An unknown ID raises KeyError before waiting. A previously
+        issued ID that has been cleared returns a batch-only "cleared" snapshot
+        without task data, while its siblings are still returned.
+
+        After the timeout (in seconds), unfinished tasks are included with
+        their current status. A timeout or cancellation of the waiter leaves
+        the submitted tasks running. Failures and cancellations are reported
+        in the snapshots. Results are the original Python objects, as with
+        an individual task wait.
+        """
+        tasks = self._select_tasks(task_ids)
+        futures = [
+            task._future
+            for task in tasks.values()
+            if task is not None
+            and task._future is not None
+            # A pre-start cancellation publishes its status in the runner's
+            # done callback, queued before asyncio.wait's own callback.
+            and (not task._future.done() or not task.is_completed)
+        ]
+        if futures:
+            loop = asyncio.get_running_loop()
+            if any(future.get_loop() is not loop for future in futures):
+                raise ValueError("Pending tasks must belong to the current event loop")
+            await asyncio.wait(futures, timeout=timeout)
+        return self._batch_snapshots(tasks)
+
+    def list_tasks(
+        self,
+        status: Optional[TaskStatus] = None,
+        *,
+        task_ids: Optional[Iterable[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """
         List tasks with optional status filter.
         
         Args:
             status: Optional status to filter by
+            task_ids: Optional IDs in output order. Duplicates are removed
+                and an unknown ID raises KeyError. Selected batches retain
+                raw results and represent cleared IDs like wait_tasks. A status
+                filter skips cleared IDs. Omitting IDs keeps the original
+                text representation.
             
         Returns:
             List of task dictionaries
         """
-        with self._tasks_lock:
-            tasks = list(self._tasks.values())
-        
+        if task_ids is not None:
+            return self._batch_snapshots(self._select_tasks(task_ids), status)
+        tasks = self.tasks
         if status:
             tasks = [t for t in tasks if t.status == status]
-        
         return [t.to_dict() for t in tasks]
     
     async def start_cleanup_loop(self):
@@ -403,9 +547,10 @@ class BackgroundRunner:
         """Cancel a task from synchronous code (or an unrelated event loop).
 
         Schedules :meth:`cancel_task` on the shared background loop where the
-        task's future lives, so the underlying execution is actually stopped
-        (not merely marked cancelled). Safe to call from within a running
-        event loop because it hops threads via ``run_coroutine_threadsafe``.
+        task's future lives. SDK agents observe the stop at the next
+        cancellation check. Other sync workers can keep running.
+        This is safe within a running event loop because it schedules the
+        cancellation through ``run_coroutine_threadsafe``.
 
         Args:
             task_id: ID of task to cancel

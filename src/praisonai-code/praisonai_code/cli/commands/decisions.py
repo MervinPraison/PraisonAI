@@ -90,9 +90,9 @@ def decisions_triage(
         "--route-question",
         help="Question name whose choice selects the chat route",
     ),
-    billing_model: str = typer.Option("gpt-4o-mini", help="Chat LLM when route=billing"),
-    technical_model: str = typer.Option("gpt-4o-mini", help="Chat LLM when route=technical"),
-    other_model: str = typer.Option("gpt-4o-mini", help="Chat LLM when route=other"),
+    billing_model: str = typer.Option("gpt-6-luna", help="Chat LLM when route=billing"),
+    technical_model: str = typer.Option("gpt-6-luna", help="Chat LLM when route=technical"),
+    other_model: str = typer.Option("gpt-6-luna", help="Chat LLM when route=other"),
     skip_chat: bool = typer.Option(
         False, "--skip-chat", help="Only run decision model (no OpenAI/chat LLM call)"
     ),

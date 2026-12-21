@@ -6,37 +6,75 @@ narrower than the user asked for, which is the pattern the whole audit kept
 turning up.
 """
 
-import re
+import ast
+import importlib.util
 from pathlib import Path
 
 import pytest
 
 from praisonai_train.train.llm import trainer as trainer_mod
 
-UNSLOTH_SAVE = Path("/Users/praison/unsloth/unsloth/save.py")
+
+def _installed_unsloth_save():
+    """save.py of the unsloth in THIS environment, or None.
+
+    Located with find_spec, which does not run unsloth/__init__.py (that
+    imports torch and wants a GPU), so the comparison runs on any host that
+    has unsloth installed -- not only on one developer's checkout.
+    """
+    try:
+        spec = importlib.util.find_spec("unsloth")
+    except Exception:
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for root in spec.submodule_search_locations:
+        path = Path(root) / "save.py"
+        if path.is_file():
+            return path
+    return None
+
+
+def _module_literal(path, name):
+    """The keys of a module-level literal (dict / set / list) in a source file."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            return set(ast.literal_eval(node.value))
+    raise AssertionError(f"{name} not found in {path}")
+
+
+UNSLOTH_SAVE = _installed_unsloth_save()
 
 
 # --------------------------------------------------------------------------- #
 # Quantisation
 # --------------------------------------------------------------------------- #
-@pytest.mark.skipif(not UNSLOTH_SAVE.exists(), reason="unsloth not checked out here")
+@pytest.mark.skipif(UNSLOTH_SAVE is None, reason="unsloth is not installed here")
 def test_the_quant_list_matches_unsloths_own():
     """A literal, not an import -- so a test has to keep the two in step.
 
     Importing unsloth here would pull torch into `llm --dry-run`, so the list
     is copied. That copy is exactly the kind of thing that silently rots, hence
-    this.
+    this: it reads the installed unsloth's own tables.
     """
-    src = UNSLOTH_SAVE.read_text()
-
-    def block(name):
-        i = src.index(f"{name} = ")
-        j = src.index("\n]", i) if "\n]" in src[i:i + 4000] else src.index("}", i)
-        return set(re.findall(r'"([a-z0-9_]+)"', src[i:j]))
-
-    assert trainer_mod.ALLOWED_QUANTS == block("ALLOWED_QUANTS"), (
+    assert trainer_mod.ALLOWED_QUANTS == _module_literal(UNSLOTH_SAVE, "ALLOWED_QUANTS"), (
         "the quant list has drifted from unsloth's")
-    assert trainer_mod.IMATRIX_QUANTS == block("IMATRIX_QUANTS")
+    assert trainer_mod.IMATRIX_QUANTS == _module_literal(UNSLOTH_SAVE, "IMATRIX_QUANTS")
+
+
+def test_the_unsloth_lookup_reads_the_installed_package(tmp_path, monkeypatch):
+    """No developer's home directory: the path comes from the environment."""
+    pkg = tmp_path / "unsloth"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("raise RuntimeError('no GPU here')\n")
+    (pkg / "save.py").write_text('ALLOWED_QUANTS = {"q4_k_m": "x", "f16": "y"}\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(__import__("sys").modules, "unsloth", raising=False)
+    found = _installed_unsloth_save()
+    assert found == pkg / "save.py"
+    assert _module_literal(found, "ALLOWED_QUANTS") == {"q4_k_m", "f16"}
 
 
 @pytest.mark.parametrize("quant", ["q3_k_l", "q4_k_s", "q5_k_s", "f32", "q3_k_xs"])

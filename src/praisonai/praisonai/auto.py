@@ -66,43 +66,31 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
     """True for rate-limit / server / network errors worth retrying.
 
     Auth, bad-request and schema errors are terminal and must fail fast so the
-    OpenAI fallback still fires immediately.
+    OpenAI fallback still fires immediately. Context-limit errors are not
+    retried either: this leg cannot compact, so the same request would fail
+    again. Classification is delegated to the core SDK.
     """
+    from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
+
+    category = classify_error(exc)
+    if category == ErrorCategory.CONTEXT_LIMIT:
+        return False
+    # Preserve retries for upstream gateway 5xx codes the SDK does not classify.
     status = getattr(exc, "status_code", None)
-    if isinstance(status, int):
-        return status in (408, 429) or status >= 500
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return True
-    name = type(exc).__name__
-    return "Timeout" in name or "Connection" in name
+    return category in (ErrorCategory.RATE_LIMIT, ErrorCategory.TRANSIENT) or (
+        isinstance(status, int) and 500 <= status <= 599
+    )
 
 
 def _retry_after_seconds(exc: BaseException) -> Optional[float]:
     """Return the provider's ``Retry-After`` hint in seconds, if present.
 
-    Accepts both forms allowed by RFC 9110: delta-seconds and HTTP-date.
+    Delegates to the core SDK, which accepts both RFC 9110 forms
+    (delta-seconds and HTTP-date).
     """
-    headers = getattr(getattr(exc, "response", None), "headers", None)
-    try:
-        value = headers.get("retry-after") if headers is not None else None
-    except AttributeError:
-        return None
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        pass
-    try:
-        from email.utils import parsedate_to_datetime
-        from datetime import datetime, timezone
+    from praisonaiagents.llm.error_classifier import extract_retry_after
 
-        when = parsedate_to_datetime(value)
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
-    except (TypeError, ValueError, IndexError):
-        return None
+    return extract_retry_after(exc, cap_seconds=_LLM_RETRY_MAX_DELAY)
 
 
 async def _retry_transient(fn):

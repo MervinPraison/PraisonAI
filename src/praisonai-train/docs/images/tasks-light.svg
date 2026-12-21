@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 260" width="780" height="260" role="img" aria-label="One command trains many kinds of model: the task key in config.yaml picks the trainer.">
+<style>.bgr{fill:#ffffff}
+.eb{font:500 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#74756e;letter-spacing:.1em}
+.ebA{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12;letter-spacing:.1em}
+.h1{font:650 22px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#20211e}
+.h2{font:600 16px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#20211e}
+.tx{font:500 14.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#3c3d38}
+.sm{font:400 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#74756e}
+.mono{font:500 13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#20211e}
+.pill{fill:#fffef8;stroke:#b8b7ab;stroke-width:1.2}
+.pillHi{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.4}
+.card{fill:#fffef8;stroke:#20211e;stroke-width:1.5}
+.soft{fill:#f3f0e6;stroke:#b8b7ab;stroke-width:1.1}
+.dash{fill:none;stroke:#9a6a12;stroke-width:1.5;stroke-dasharray:6 6}
+.wire{fill:none;stroke:#b8b7ab;stroke-width:1.5}
+.wireBack{fill:none;stroke:#9b3b2e;stroke-width:1.7;stroke-dasharray:5 4}
+.wireHi{fill:none;stroke:#9a6a12;stroke-width:2.2}
+.wireOk{fill:none;stroke:#2f6b45;stroke-width:2}
+.wireIdle{fill:none;stroke:#b8b7ab;stroke-width:1.4;stroke-dasharray:3 4;opacity:.72}
+.life{fill:none;stroke:#b8b7ab;stroke-width:1.2;stroke-dasharray:4 4}
+.flow{fill:none;stroke:#9a6a12;stroke-width:1.9;stroke-dasharray:4 10;animation:flow 1.6s linear infinite}
+.flowR{fill:none;stroke:#9a6a12;stroke-width:1.9;stroke-dasharray:4 10;animation:flowR 1.6s linear infinite}
+.flowBi{fill:none;stroke:#9a6a12;stroke-width:1.9;stroke-dasharray:4 6;opacity:.75}
+.flowOk{fill:none;stroke:#2f6b45;stroke-width:1.9;stroke-dasharray:4 10;animation:flow 1.6s linear infinite}
+.flowOkR{fill:none;stroke:#2f6b45;stroke-width:1.9;stroke-dasharray:4 10;animation:flowR 1.6s linear infinite}
+.flowOkBi{fill:none;stroke:#2f6b45;stroke-width:1.9;stroke-dasharray:4 6;opacity:.78}
+.back{fill:none;stroke:#9b3b2e;stroke-width:1.9;stroke-dasharray:6 6;animation:flow 1.6s linear infinite}
+.backR{fill:none;stroke:#9b3b2e;stroke-width:1.9;stroke-dasharray:6 6;animation:flowR 1.6s linear infinite}
+.backBi{fill:none;stroke:#9b3b2e;stroke-width:1.9;stroke-dasharray:5 5;opacity:.78}
+.box{fill:#fffef8;stroke:#20211e;stroke-width:1.5}
+.boxHi{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.7}
+.boxBack{fill:#fffef8;stroke:#9b3b2e;stroke-width:1.7;stroke-dasharray:4 3}
+.boxOk{fill:#e1eedf;stroke:#2f6b45;stroke-width:1.7}
+.boxWarn{fill:#f6ead0;stroke:#9a6a12;stroke-width:1.7}
+.boxDanger{fill:#fdf0ee;stroke:#9b3b2e;stroke-width:1.8}
+.boxIdle{fill:#f3f0e6;stroke:#b8b7ab;stroke-width:1.4;opacity:.85}
+.badgeOk{fill:#e1eedf;stroke:#2f6b45;stroke-width:1.1}
+.badgeOkT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#2f6b45;letter-spacing:.04em}
+.badgeWarn{fill:#f6ead0;stroke:#9a6a12;stroke-width:1.1}
+.badgeWarnT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12;letter-spacing:.04em}
+.badgeDanger{fill:#fdf0ee;stroke:#9b3b2e;stroke-width:1.1}
+.badgeDangerT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9b3b2e;letter-spacing:.04em}
+.badgeIdle{fill:#f3f0e6;stroke:#b8b7ab;stroke-width:1.1}
+.badgeIdleT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#74756e;letter-spacing:.04em}
+.badgeAcc{fill:#f6ead0;stroke:#9a6a12;stroke-width:1.1}
+.badgeAccT{font:650 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12;letter-spacing:.04em}
+.node{fill:#fffef8;stroke:#20211e;stroke-width:1.5}
+.nodeHi{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.7}
+.nodeBack{fill:#fffef8;stroke:#9b3b2e;stroke-width:1.7;stroke-dasharray:4 3}
+.orbit{fill:none;stroke:#b8b7ab;stroke-width:1.5}
+.orbitF{fill:none;stroke:#9a6a12;stroke-width:2.1;stroke-dasharray:3 12;animation:flow 1.8s linear infinite}
+.orbitFR{fill:none;stroke:#9a6a12;stroke-width:2.1;stroke-dasharray:3 12;animation:flowR 1.8s linear infinite}
+.ring{fill:none;stroke:#20211e;stroke-width:1.4}
+.ring.m{stroke-dasharray:7 6;stroke:#9a6a12;animation:flow 2.4s linear infinite}
+.inner{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.5}
+.lab{font:650 13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#20211e;letter-spacing:.05em}
+.q{font:italic 400 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#74756e}
+.p{font:500 12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12}
+.edgeTag{fill:#fffef8;stroke:#b8b7ab;stroke-width:1.1}
+.noteBox{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.3;stroke-dasharray:4 3}
+.noteTx{font:500 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#20211e}
+.arr{fill:#9a6a12}
+.arrBack{fill:#9b3b2e}
+.arrOk{fill:#2f6b45}
+.arrIdle{fill:#74756e}
+.okb{fill:#e1eedf}.okt{font:600 12px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#2f6b45}
+.dot{fill:#9a6a12}
+.pkt{fill:#9a6a12;opacity:.9}
+.pktB{fill:#9b3b2e;opacity:.9}
+.pktOk{fill:#2f6b45;opacity:.9}
+.bt{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9b3b2e;letter-spacing:.08em}
+.num{font:650 13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#9a6a12}
+.grid{fill:none;stroke:#b8b7ab;stroke-opacity:.5;stroke-width:1;stroke-dasharray:3 4}
+.axis{fill:none;stroke:#b8b7ab;stroke-width:1.4}
+.divider{fill:none;stroke:#b8b7ab;stroke-width:1.1}
+.frameBox{fill:#f3f0e6;fill-opacity:.7;stroke:#9a6a12;stroke-opacity:.55;stroke-width:1.2;stroke-dasharray:5 4}
+.frameTab{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.1}
+.s0{fill:none;stroke:#9a6a12;stroke-width:2.2}.s1{fill:none;stroke:#4f7cff;stroke-width:2.2}.s2{fill:none;stroke:#10b981;stroke-width:2.2}.s3{fill:none;stroke:#e11d48;stroke-width:2.2}.s4{fill:none;stroke:#8b5cf6;stroke-width:2.2}.s5{fill:none;stroke:#06b6d4;stroke-width:2.2}
+.s0b{fill:#9a6a12;stroke:#fffef8;stroke-width:1.4}.s1b{fill:#4f7cff;stroke:#fffef8;stroke-width:1.4}.s2b{fill:#10b981;stroke:#fffef8;stroke-width:1.4}.s3b{fill:#e11d48;stroke:#fffef8;stroke-width:1.4}.s4b{fill:#8b5cf6;stroke:#fffef8;stroke-width:1.4}.s5b{fill:#06b6d4;stroke:#fffef8;stroke-width:1.4}
+.s0f{fill:#efe6cf;stroke:#9a6a12;stroke-width:1.4}.s1f{fill:#e8efff;stroke:#4f7cff;stroke-width:1.4}.s2f{fill:#e5f8f0;stroke:#10b981;stroke-width:1.4}.s3f{fill:#fde8ee;stroke:#e11d48;stroke-width:1.4}.s4f{fill:#f0ebfe;stroke:#8b5cf6;stroke-width:1.4}.s5f{fill:#e3f7fb;stroke:#06b6d4;stroke-width:1.4}
+.s0v{fill:#9a6a12;fill-opacity:.22;stroke:#9a6a12;stroke-width:1.8}.s1v{fill:#4f7cff;fill-opacity:.22;stroke:#4f7cff;stroke-width:1.8}.s2v{fill:#10b981;fill-opacity:.22;stroke:#10b981;stroke-width:1.8}
+@keyframes flow{to{stroke-dashoffset:-28}}
+@keyframes flowR{to{stroke-dashoffset:28}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.pkt,.pktB{display:none}.pktOk{display:none}}</style>
+<rect class="bgr" x="0" y="0" width="780" height="260" rx="12"/>
+<text class="eb" x="320" y="24">TASK: IN CONFIG.YAML</text>
+<rect class="soft" x="308" y="30" width="454" height="222" rx="12"/>
+<rect class="boxHi" x="18" y="90" width="226" height="102" rx="12"/>
+<text class="h2" x="36" y="122" text-anchor="start">praisonai-train llm</text>
+<text class="h2" x="36" y="144" text-anchor="start">-c config.yaml</text>
+<text class="sm" x="36" y="170" text-anchor="start">task: picks the trainer</text>
+<path class="wire" d="M244 141 H291"/>
+<path class="flow" d="M244 141 H291"/>
+<circle r="3.4" class="pkt"><animateMotion dur="1.7s" repeatCount="indefinite" path="M244 141 H291" keyPoints="0;1" keyTimes="0;1" calcMode="linear"/></circle>
+<polygon class="arr" points="297,141 289,145.2 289,136.8"/>
+<rect class="boxOk" x="320" y="40" width="214" height="34" rx="17"/>
+<text class="tx" x="427" y="62" text-anchor="middle">Text LLM (default)</text>
+<rect class="badgeOk" x="449" y="31" width="79" height="18" rx="9"/>
+<text class="badgeOkT" x="488.5" y="43.5" text-anchor="middle">GPU-TESTED</text>
+<rect class="pill" x="320" y="82" width="214" height="34" rx="17"/>
+<text class="tx" x="427" y="104" text-anchor="middle">Vision (image -&gt; text)</text>
+<rect class="boxOk" x="320" y="124" width="214" height="34" rx="17"/>
+<text class="tx" x="427" y="146" text-anchor="middle">embedding</text>
+<rect class="badgeOk" x="449" y="115" width="79" height="18" rx="9"/>
+<text class="badgeOkT" x="488.5" y="127.5" text-anchor="middle">GPU-TESTED</text>
+<rect class="boxOk" x="320" y="166" width="214" height="34" rx="17"/>
+<text class="tx" x="427" y="188" text-anchor="middle">text-diffusion</text>
+<rect class="badgeOk" x="449" y="157" width="79" height="18" rx="9"/>
+<text class="badgeOkT" x="488.5" y="169.5" text-anchor="middle">GPU-TESTED</text>
+<rect class="pill" x="320" y="208" width="214" height="34" rx="17"/>
+<text class="tx" x="427" y="230" text-anchor="middle">reranker</text>
+<rect class="badgeAcc" x="494" y="199" width="34" height="18" rx="9"/>
+<text class="badgeAccT" x="511" y="211.5" text-anchor="middle">NEW</text>
+<rect class="pill" x="548" y="40" width="214" height="34" rx="17"/>
+<text class="tx" x="655" y="62" text-anchor="middle">classification</text>
+<rect class="badgeAcc" x="722" y="31" width="34" height="18" rx="9"/>
+<text class="badgeAccT" x="739" y="43.5" text-anchor="middle">NEW</text>
+<rect class="pill" x="548" y="82" width="214" height="34" rx="17"/>
+<text class="tx" x="655" y="104" text-anchor="middle">speech</text>
+<rect class="badgeAcc" x="722" y="73" width="34" height="18" rx="9"/>
+<text class="badgeAccT" x="739" y="85.5" text-anchor="middle">NEW</text>
+<rect class="pill" x="548" y="124" width="214" height="34" rx="17"/>
+<text class="tx" x="655" y="146" text-anchor="middle">tts</text>
+<rect class="badgeAcc" x="722" y="115" width="34" height="18" rx="9"/>
+<text class="badgeAccT" x="739" y="127.5" text-anchor="middle">NEW</text>
+<rect class="pill" x="548" y="166" width="214" height="34" rx="17"/>
+<text class="tx" x="655" y="188" text-anchor="middle">image</text>
+<rect class="badgeAcc" x="722" y="157" width="34" height="18" rx="9"/>
+<text class="badgeAccT" x="739" y="169.5" text-anchor="middle">NEW</text>
+<path class="wire" d="M298 141 H308"/>
+</svg>

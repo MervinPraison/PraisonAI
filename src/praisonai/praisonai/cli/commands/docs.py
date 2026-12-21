@@ -162,6 +162,7 @@ def docs_run(
     """
     # Lazy import to avoid loading at CLI startup
     from praisonai.suite_runner import DocsSource, SuiteExecutor, RunResult
+    from praisonai.suite_runner.summary import summary_lines
     
     # Resolve paths
     docs = docs_path or _get_default_docs_path()
@@ -276,19 +277,13 @@ def docs_run(
     
     # Print summary
     totals = report.totals
-    total_count = sum(totals.values())
     
     if not quiet:
         typer.echo("\n" + "=" * 60)
         typer.echo("SUMMARY")
         typer.echo("=" * 60)
-        typer.echo(f"  ✅ Passed:  {totals['passed']}")
-        typer.echo(f"  ❌ Failed:  {totals['failed']}")
-        typer.echo(f"  ⏭️ Skipped: {totals['skipped']}")
-        typer.echo(f"  ⏱️ Timeout: {totals['timeout']}")
-        typer.echo(f"  📝 Not Run: {totals['not_run']}")
-        typer.echo("  ─────────────────")
-        typer.echo(f"  Total:     {total_count}")
+        for line in summary_lines(totals):
+            typer.echo(line)
         typer.echo("=" * 60)
         
         if output_dir.exists():
@@ -1179,6 +1174,7 @@ def cli_run_all(
     import shlex
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from praisonai.suite_runner import CLIDocsSource, RunResult, RunReport, SuiteReporter
+    from praisonai.suite_runner.summary import summary_lines
     
     # Resolve paths
     if docs_path:
@@ -1387,12 +1383,8 @@ def cli_run_all(
         print("=" * 60)
         print("SUMMARY")
         print("=" * 60)
-        print(f"  PASSED:  {totals.get('passed', 0)}")
-        print(f"  FAILED:  {totals.get('failed', 0)}")
-        print(f"  SKIPPED: {totals.get('skipped', 0)}")
-        print(f"  TIMEOUT: {totals.get('timeout', 0)}")
-        print("  -----------------")
-        print(f"  TOTAL:   {totals.get('total', 0)}")
+        for line in summary_lines(totals, ci=True):
+            print(line)
         print("=" * 60)
         print(f"Reports: {output_dir}")
     else:
@@ -1400,12 +1392,8 @@ def cli_run_all(
         typer.echo("=" * 60)
         typer.echo("SUMMARY")
         typer.echo("=" * 60)
-        typer.echo(f"  ✅ Passed:  {totals.get('passed', 0)}")
-        typer.echo(f"  ❌ Failed:  {totals.get('failed', 0)}")
-        typer.echo(f"  ⏭️ Skipped: {totals.get('skipped', 0)}")
-        typer.echo(f"  ⏱️ Timeout: {totals.get('timeout', 0)}")
-        typer.echo("  ─────────────────")
-        typer.echo(f"  Total:     {totals.get('total', 0)}")
+        for line in summary_lines(totals):
+            typer.echo(line)
         typer.echo("=" * 60)
         typer.echo(f"\n📄 JSON report: {json_path}")
         typer.echo(f"📄 Markdown report: {md_path}")

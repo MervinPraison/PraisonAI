@@ -63,11 +63,14 @@ def test_mcp_timeout_raises():
 
 @pytest.mark.skipif(not mcp_module.MCP_AVAILABLE, reason="mcp package not installed")
 def test_mcp_init_error_raises():
-    """An init error surfaced by the runner raises RuntimeError."""
+    """A runner startup failure supports both SDK and RuntimeError handlers."""
+    from praisonaiagents.errors import PraisonAIError
+
     factory = _make_runner_factory(init_error="boom while starting server")
     with patch.object(mcp_module, "MCPToolRunner", factory):
-        with pytest.raises(RuntimeError, match="initialization failed"):
+        with pytest.raises(PraisonAIError, match="initialization failed") as exc:
             MCP("/usr/bin/python fake_server.py", timeout=5)
+    assert isinstance(exc.value, RuntimeError)
 
 
 @pytest.mark.skipif(not mcp_module.MCP_AVAILABLE, reason="mcp package not installed")

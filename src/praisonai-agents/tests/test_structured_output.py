@@ -52,10 +52,9 @@ steps:
         assert len(workflow.steps) == 1
         step = workflow.steps[0]
         
-        # Check that _yaml_output_json was parsed (stored on agent, then transferred to step)
-        # The step is an Agent with _yaml_output_json attribute
-        assert hasattr(step, '_yaml_output_json')
-        
+        assert step.output_json["type"] == "array"
+        assert step.output_variable == "topics"
+
     def test_parse_pydantic_reference(self):
         """Test Option B: Pydantic model reference in YAML."""
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
@@ -80,8 +79,8 @@ steps:
         assert len(workflow.steps) == 1
         step = workflow.steps[0]
         
-        # Check that _yaml_output_pydantic was parsed (stored on agent)
-        assert hasattr(step, '_yaml_output_pydantic')
+        assert step.output_pydantic == "TopicList"
+        assert step.output_variable == "topics"
 
 
 class TestStructuredOutputWiring:

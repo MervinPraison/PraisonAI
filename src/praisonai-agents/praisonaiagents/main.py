@@ -449,7 +449,15 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
     logger.debug(f"Cleaned message in display_tool_call: {repr(message)}")
     
     # Execute synchronous callbacks (always, even when console is None)
-    execute_sync_callback('tool_call', message=message, tool_name=tool_name, tool_input=tool_input, tool_output=tool_output)
+    execute_sync_callback(
+        'tool_call',
+        message=message,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        tool_output=tool_output,
+        elapsed_time=elapsed_time,
+        success=success,
+    )
     
     # Only print if console is provided (verbose mode)
     if console is not None:
@@ -497,7 +505,9 @@ def display_error(message: str, console=None):
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
+    from .secrets import redact_outbound
+    # Provider errors can echo the API key (e.g. a 401 body); never render it.
+    message = redact_outbound(_clean_display_content(str(message)))
 
     # Execute synchronous callbacks
     execute_sync_callback('error', message=message)

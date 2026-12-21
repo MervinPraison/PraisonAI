@@ -19,7 +19,7 @@ class TestUIStateModel:
         """Test default state values."""
         state = UIStateModel()
         assert state.session_id == ""
-        assert state.model == "gpt-4o-mini"
+        assert state.model == "gpt-6-luna"
         assert state.messages == []
         assert state.is_processing is False
         assert state.current_screen == "main"

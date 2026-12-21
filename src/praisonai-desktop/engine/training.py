@@ -28,8 +28,11 @@ import itertools
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -43,11 +46,15 @@ PENDING, RUNNING, STOPPING, DONE, FAILED, CANCELLED = (
     "pending", "running", "stopping", "done", "failed", "cancelled")
 TERMINAL = frozenset({DONE, FAILED, CANCELLED})
 
-# trl/transformers print one dict per logging step. This is the only line shape
-# worth parsing; everything else is noise the log view can show verbatim.
+# trl/transformers print one dict per logging step. transformers 4.x logs
+# numbers bare (`{'loss': 1.2, ...}`); 5.x logs them as quoted strings
+# (`{'loss': '2.551e-05', ...}`). Keys come in any order with extra keys
+# (grad_norm, mean_token_accuracy, ...), so parse key/value pairs, not a fixed
+# sequence. Everything else is noise the log view can show verbatim.
+_DICT = re.compile(r"\{[^{}]*\}")
 _METRIC = re.compile(
-    r"\{'loss':\s*([0-9.eE+-]+).*?'learning_rate':\s*([0-9.eE+-]+)"
-    r".*?'epoch':\s*([0-9.eE+-]+)")
+    r"""['"](\w+)['"]\s*:\s*['"]?\s*([0-9.eE+-]+)\s*['"]?""")
+_METRIC_KEYS = ("loss", "learning_rate", "epoch")
 _STEP = re.compile(r"(\d+)\s*/\s*(\d+)\s*\[")
 
 
@@ -57,14 +64,15 @@ def parse_metric(line):
     Returns None rather than partial values: a chart plotting a loss with no
     step is worse than a chart with a gap.
     """
-    m = _METRIC.search(line or "")
-    if not m:
-        return None
-    try:
-        return {"loss": float(m.group(1)), "learning_rate": float(m.group(2)),
-                "epoch": float(m.group(3))}
-    except (TypeError, ValueError):
-        return None
+    for block in _DICT.findall(line or ""):
+        pairs = dict(_METRIC.findall(block))
+        if not all(k in pairs for k in _METRIC_KEYS):
+            continue
+        try:
+            return {k: float(pairs[k]) for k in _METRIC_KEYS}
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def parse_progress(line):
@@ -79,6 +87,7 @@ def parse_progress(line):
 
 
 IS_WINDOWS = os.name == "nt"
+CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
 
 # Reserved DOS device names. They are alphanumeric, so an allowlist cannot see
 # them, and `os.makedirs("CON")` on Windows fails or resolves to a device.
@@ -168,6 +177,7 @@ class Run:
         # an unrelated process. The start time pins which process the pid meant,
         # exactly as src-tauri/src/adopt.rs does for the engine.
         self.pid_start = None
+        self.export = None           # the latest GGUF export of this run, if any
         self._lock = threading.Lock()
 
     # -- event history --------------------------------------------------
@@ -229,6 +239,7 @@ class Trainer:
         self.command_builder = command_builder
         self.dir = os.path.join(str(home), "runs")
         self.current = None
+        self._export_proc = None     # the live `export gguf` child, if any
         # Finished runs are kept so the history list can show them, but not
         # without limit -- each retains its event ring and metric series.
         self.history = collections.deque(maxlen=MAX_HISTORY)
@@ -337,6 +348,8 @@ class Trainer:
         so the honest answer is no.
         """
         with self._lock:
+            if self._export_proc is not None:
+                raise RuntimeError("wait for the GGUF export to finish; one GPU runs one job")
             if self.current and self.current.state not in TERMINAL:
                 raise RuntimeError(
                     f"run {self.current.id} is {self.current.state}. "
@@ -421,8 +434,8 @@ class Trainer:
         return base + ["--config", run.config_path]
 
     def _spawn(self, run):
-        return subprocess.Popen(
-            self._command(run),
+        pg_kwargs = _new_process_group()
+        common = dict(
             cwd=os.path.dirname(run.config_path),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             # text=True alone decodes in the locale encoding -- cp1252 on a
@@ -431,9 +444,30 @@ class Trainer:
             # undefined and raise *inside* the reader loop, freezing the log
             # and the loss chart while the run carries on to completion.
             text=True, encoding="utf-8", errors="replace", bufsize=1,
+        )
+        if (IS_WINDOWS or sys.platform == "win32") and "creationflags" in pg_kwargs:
+            flags = pg_kwargs["creationflags"] | CREATE_BREAKAWAY_FROM_JOB
+            try:
+                return subprocess.Popen(
+                    self._command(run),
+                    **common,
+                    creationflags=flags,
+                )
+            except OSError:
+                # Inside a Windows Job Object without JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+                # CreateProcess fails with ERROR_ACCESS_DENIED. Retry without
+                # CREATE_BREAKAWAY_FROM_JOB so training still starts cleanly.
+                return subprocess.Popen(
+                    self._command(run),
+                    **common,
+                    creationflags=flags & ~CREATE_BREAKAWAY_FROM_JOB,
+                )
+        return subprocess.Popen(
+            self._command(run),
+            **common,
             # Its own group, so stopping kills the trainer AND anything it
             # spawned. Signalling the pid alone leaves the real work running.
-            **_new_process_group(),
+            **pg_kwargs,
         )
 
     @staticmethod
@@ -572,6 +606,255 @@ class Trainer:
                 return run
         return None
 
+    # -- exporting -------------------------------------------------------
+    def export_gguf(self, run_id, quant="q4_k_m"):
+        """Run `praisonai-train export gguf` on a finished local run's model.
+
+        The model directory is taken from the run's own config and must sit
+        inside the run's folder, so a request can only export what this run
+        trained. The exporter's own disk and GPU checks still apply.
+        """
+        if quant not in EXPORT_QUANTS:
+            raise ValueError(f"quant must be one of: {', '.join(EXPORT_QUANTS)}")
+        with self._lock:
+            run = self.get(run_id)
+        if run is None:
+            raise LookupError(f"no such run: {run_id}")
+        if run.state != DONE:
+            raise ValueError(f"run {run.id} is {run.state}; only a finished run can be exported")
+        config = _read_config(run.config_path)
+        if config.get("remote"):
+            raise ValueError("this run trained on a remote host; export it there "
+                             "with `praisonai-train export gguf`")
+        run_dir = os.path.realpath(os.path.dirname(run.config_path))
+        model_dir = os.path.realpath(
+            os.path.join(run_dir, str(config.get("final_model_dir") or "lora_model")))
+        if os.path.commonpath([run_dir, model_dir]) != run_dir or not os.path.isdir(model_dir):
+            raise ValueError("no trained model in this run's folder")
+        output_dirs = tuple(os.path.join(model_dir, name) for name in EXPORT_OUTPUT_SUBDIRS)
+        for candidate in output_dirs:
+            if not _is_confined_export_dir(model_dir, candidate):
+                raise ValueError("the GGUF output directory must be inside the trained model folder")
+        override = os.environ.get("PRAISONAI_TRAIN_CMD", "").strip()
+        base = (split_command(override) if override
+                else [self.python, "-m", "praisonai_train", "llm"])
+        if base[-1:] != ["llm"]:
+            raise ValueError("PRAISONAI_TRAIN_CMD must end in `llm` for Desktop to export with it")
+        # Pass model-loading settings only. The Train CLI supplies its local
+        # output path when destination and publishing settings are omitted.
+        argv = base[:-1] + ["export", "gguf", "--model-dir", model_dir, "--quant", quant]
+        export_config = _export_load_settings(config)
+        log_path = os.path.join(run_dir, "export.log")
+        if os.path.islink(log_path):
+            raise ValueError("the export log must be inside this run's folder")
+        kwargs = _new_process_group()
+        if "creationflags" in kwargs:
+            kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+        with self._lock:
+            if self._export_proc is not None or (self.current and self.current.state not in TERMINAL):
+                raise RuntimeError("another training or export job is using the GPU; "
+                                   "wait for it to finish")
+            before = _export_artifacts(output_dirs, model_dir=model_dir)
+            # Same lock as shutdown, so stop_export waits for Popen to publish
+            # the process handle before deciding whether it must stop a child.
+            scratch = None
+            try:
+                scratch = tempfile.TemporaryDirectory(prefix="gguf-export-", dir=run_dir, ignore_cleanup_errors=True)
+                config_path = os.path.join(scratch.name, "load.json")
+                _write_export_config(config_path, export_config)
+                with open(log_path, "w", encoding="utf-8") as log:
+                    proc = subprocess.Popen([*argv, "--config", config_path], cwd=run_dir,
+                                            stdout=log, stderr=subprocess.STDOUT, **kwargs)
+            except OSError as exc:
+                if scratch is not None:
+                    scratch.cleanup()
+                raise RuntimeError(f"could not start the exporter: {exc}") from exc
+            self._export_proc = proc
+            run.export = {"state": RUNNING, "quant": quant, "started": time.time(),
+                          "ended": None, "error": None, "artifacts": [], "output_dir": None}
+            threading.Thread(target=self._wait_for_export,
+                             args=(run, proc, log_path, model_dir, output_dirs, before, scratch),
+                             daemon=True).start()
+            return dict(run.export)
+
+    def _wait_for_export(self, run, proc, log_path, model_dir, output_dirs, before, scratch):
+        artifacts = []
+        actual_output_dir = None
+        error = None
+        try:
+            code = proc.wait()
+            artifacts = sorted(
+                path for path, stamp in _export_artifacts(output_dirs, model_dir=model_dir).items()
+                if before.get(path) != stamp
+            )
+            gguf_artifacts = [path for path in artifacts if path.lower().endswith(".gguf")]
+            if code != 0:
+                error = _last_meaningful_line(log_path) or f"exit {code}"
+            elif not gguf_artifacts:
+                error = "the exporter finished but wrote no .gguf file"
+            else:
+                actual_output_dir = _matching_output_dir(output_dirs, gguf_artifacts[0])
+        except Exception as exc:  # noqa: BLE001 - never leave export running or GPU lock wedged
+            detail = str(exc).strip()
+            error = (f"export failed unexpectedly: {detail}" if detail
+                     else f"export failed unexpectedly ({type(exc).__name__})")
+        finally:
+            if scratch is not None:
+                try:
+                    scratch.cleanup()
+                except Exception:  # noqa: BLE001 - best-effort temp cleanup
+                    pass
+            with self._lock:
+                run.export = {
+                    **(run.export or {}),
+                    "state": FAILED if error else DONE,
+                    "error": error,
+                    "ended": time.time(),
+                    "artifacts": artifacts,
+                    "output_dir": actual_output_dir,
+                    "log": log_path,
+                }
+                self._export_proc = None
+
+    def stop_export(self):
+        """End a live export with the engine, as stop() does for training."""
+        with self._lock:
+            proc = self._export_proc
+        if proc is not None and proc.poll() is None:
+            _terminate_group(proc)
+
+
+EXPORT_QUANTS = ("q4_k_m", "q5_k_m", "q8_0", "f16")
+EXPORT_OUTPUT_SUBDIRS = ("gguf", "gguf_gguf")
+
+
+def _read_config(path):
+    """Read the saved run settings before starting an export."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        try:
+            import yaml
+        except ImportError:  # _write_config fell back to JSON
+            data = json.loads(text)
+        else:
+            try:
+                data = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise ValueError("the saved training configuration is invalid") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError("could not read the saved training configuration") from exc
+    if not isinstance(data, dict):
+        raise ValueError("the saved training configuration must be a mapping")
+    return data
+
+
+def _write_export_config(path, data):
+    """Write the temporary export load config with owner-only permissions (0600)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        config_file = os.fdopen(fd, "w", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with config_file:
+        json.dump(data, config_file)
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+
+
+def _export_load_settings(config):
+    """Only copy settings that affect loading the trained model."""
+    precision = ("load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8")
+    fields = ("model_name", "model", "dtype", "max_seq_length", "qat_scheme",
+              "task", "chat_template", "trust_remote_code", "hf_token", *precision)
+    result = {key: config[key] for key in fields
+              if isinstance(config.get(key), (str, int, bool, float))}
+    model_kwargs = config.get("model_kwargs")
+    if isinstance(model_kwargs, dict):
+        overrides = {key: model_kwargs[key] for key in (*precision, "trust_remote_code")
+                     if isinstance(model_kwargs.get(key), (str, int, bool, float))}
+        if overrides:
+            result["model_kwargs"] = overrides
+    return result
+
+
+def _is_confined_export_dir(model_dir, candidate):
+    """True when `candidate` is not a symlink and resolves strictly inside `model_dir`."""
+    if os.path.islink(candidate):
+        return False
+    real_model = os.path.realpath(model_dir)
+    real_candidate = os.path.realpath(candidate)
+    if real_candidate != candidate or real_candidate == real_model:
+        return False
+    try:
+        return os.path.commonpath([real_model, real_candidate]) == real_model
+    except ValueError:
+        return False
+
+
+def _matching_output_dir(output_dirs, artifact_path):
+    """Return the candidate export root containing `artifact_path`."""
+    real_artifact = os.path.realpath(artifact_path)
+    for candidate in output_dirs:
+        real_candidate = os.path.realpath(candidate)
+        try:
+            if os.path.commonpath([real_candidate, real_artifact]) == real_candidate:
+                return candidate
+        except ValueError:
+            continue
+    return os.path.dirname(artifact_path)
+
+
+def _export_artifacts(output_dirs, model_dir=None):
+    """Metadata for local artifacts so pre-existing files do not count as new output."""
+    if isinstance(output_dirs, (str, os.PathLike)):
+        roots = (os.fspath(output_dirs),)
+    else:
+        roots = tuple(os.fspath(d) for d in output_dirs)
+    real_model = os.path.realpath(model_dir) if model_dir is not None else None
+    found = {}
+    for output_dir in roots:
+        if os.path.islink(output_dir):
+            continue
+        real_output = os.path.realpath(output_dir)
+        if real_output != output_dir:
+            continue
+        if real_model is not None:
+            if real_output == real_model:
+                continue
+            try:
+                if os.path.commonpath([real_model, real_output]) != real_model:
+                    continue
+            except ValueError:
+                continue
+        if not os.path.isdir(output_dir):
+            continue
+        for root, dirs, files in os.walk(output_dir, followlinks=False):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for name in files:
+                if name.lower().endswith(".gguf") or name == "Modelfile":
+                    path = os.path.join(root, name)
+                    if os.path.islink(path):
+                        continue
+                    real_path = os.path.realpath(path)
+                    try:
+                        if os.path.commonpath([real_output, real_path]) != real_output:
+                            continue
+                        if real_model is not None and os.path.commonpath([real_model, real_path]) != real_model:
+                            continue
+                    except ValueError:
+                        continue
+                    try:
+                        stat = os.stat(path)
+                    except OSError:
+                        continue
+                    found[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    return found
+
 
 # What each method needs beyond a model and a dataset.
 #
@@ -586,7 +869,12 @@ class Trainer:
 # per-method hint instead, and the trainer still enforces them.
 METHOD_REQUIREMENTS = {
     "grpo": ("reward_funcs",),
+    "rloo": ("reward_funcs",),      # GRPO's inputs, a different advantage estimate
+    "distill": ("teacher_model",),  # the model whose outputs the student learns from
 }
+
+# Requirements the form has a field for; the rest can only come from the CLI.
+FORM_FIELDS = frozenset({"teacher_model"})
 
 # The columns each method expects, for the error message rather than a check.
 METHOD_COLUMNS = {
@@ -596,6 +884,9 @@ METHOD_COLUMNS = {
     "cpo": ("prompt", "chosen", "rejected"),
     "kto": ("prompt", "completion", "label"),
     "reward": ("chosen", "rejected"),
+    "grpo": ("prompt",),
+    "rloo": ("prompt",),
+    "distill": ("prompt",),
 }
 
 
@@ -605,10 +896,98 @@ def check_method_requirements(config):
     missing = [key for key in METHOD_REQUIREMENTS.get(method, ())
                if not config.get(key)]
     if missing:
-        raise ValueError(
-            f"{method} needs {', '.join(missing)}, which this form does not "
-            f"collect -- run it from the command line instead")
+        cli_only = [key for key in missing if key not in FORM_FIELDS]
+        hint = (", which this form does not collect -- run it from the command "
+                "line instead") if cli_only else ""
+        raise ValueError(f"{method} needs {', '.join(missing)}{hint}")
     return method
+
+
+def preflight(config, *, runs_dir=None):
+    """Check local datasets, output space and the trainer environment."""
+    problems, warnings = [], []
+    if config.get("remote"):
+        warnings.append("Dataset and GPU checks run on the remote training machine.")
+        return {"problems": problems, "warnings": warnings}
+
+    dataset = config.get("dataset")
+    for source in dataset if isinstance(dataset, list) else [dataset]:
+        if isinstance(source, dict):
+            if source.get("data_files"):
+                continue  # The trainer resolves explicit data_files.
+            source = source.get("name")
+        if not isinstance(source, str) or not source.strip():
+            continue
+        path = os.path.expanduser(source.strip())
+        if os.path.isabs(path):
+            if not os.path.isfile(path):
+                problems.append(f"dataset file not found: {path}")
+        elif path.startswith(("./", "../", ".\\", "..\\")) or os.path.isfile(path):
+            problems.append(f"Use the full path to the local dataset: {path}")
+
+    if os.environ.get("PRAISONAI_TRAIN_CMD", "").strip():
+        warnings.append("GPU checks skipped: the trainer runs in another environment.")
+    else:
+        # Check that Train is installed on every host. Apple Silicon can use
+        # MLX, so it does not need an NVIDIA driver probe.
+        problem = _driver_probe(check_cuda=sys.platform != "darwin" and config.get("train") is not False)
+        if problem:
+            problems.append(problem)
+    if runs_dir is not None:
+        # Relative output directories sit beneath a new run folder.
+        output = os.path.expanduser(str(config.get("output_dir") or "outputs"))
+        free_gib = _free_gib(os.path.join(runs_dir, output))
+        if free_gib is not None and free_gib < 10:  # LLM trainer's minimum
+            warnings.append(
+                f"Low disk: {free_gib:.1f} GiB free for {output}. "
+                "Free up space or choose an output folder with at least 10 GiB free.")
+    return {"problems": problems, "warnings": warnings}
+
+
+def _free_gib(path):
+    """Measure the nearest existing directory on the output volume."""
+    path = os.path.abspath(path)
+    while not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+    try:
+        return shutil.disk_usage(path).free / 2 ** 30
+    except OSError:
+        return None
+
+
+# Run in a child so the engine stays stdlib-only: the probe imports torch.
+_PROBE = """\
+import sys
+from contextlib import redirect_stdout
+
+with redirect_stdout(sys.stderr):
+    try:
+        import praisonai_train.preflight as preflight
+    except ImportError:
+        sys.exit(3)
+    probe = getattr(preflight, "torch_driver_problem", None)
+    problem = probe() if sys.argv[1] == "cuda" and probe else None
+print(problem or "")
+"""
+
+
+def _driver_probe(python=None, run=subprocess.run, *, check_cuda=True):
+    """Report a missing Train installation or a confirmed CUDA mismatch."""
+    mode = "cuda" if check_cuda else "package"
+    try:
+        out = run([python or sys.executable, "-c", _PROBE, mode], capture_output=True,
+                  text=True, encoding="utf-8", errors="replace", timeout=60,
+                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode == 3:
+        return "Install praisonai-train in the Desktop engine's Python environment."
+    if out.returncode != 0:
+        return None
+    return (out.stdout or "").strip() or None
 
 
 def _new_process_group():
@@ -624,8 +1003,12 @@ def _new_process_group():
         # rather than being the one path nobody runs until a user reports it.
         # CREATE_NO_WINDOW keeps a console from flashing: a Tauri app is a GUI
         # process with no console attached, so a bare Popen pops a black box.
+        # CREATE_BREAKAWAY_FROM_JOB lets active GPU fine-tuning survive a
+        # shell crash/restart when the shell runs inside a breakaway-enabled
+        # Job Object; _spawn() retries without it on OSError/access denied.
         return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | CREATE_BREAKAWAY_FROM_JOB}
     return {"start_new_session": True}
 
 

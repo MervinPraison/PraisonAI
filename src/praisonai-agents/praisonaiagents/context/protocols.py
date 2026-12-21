@@ -458,7 +458,7 @@ class ContextCompactionPolicyProtocol(Protocol):
     def compute_context_budget(
         self,
         messages: List[Dict[str, Any]],
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         tools: Optional[List[Dict[str, Any]]] = None,
         system_prompt: Optional[str] = None
     ) -> ContextBudgetResult:

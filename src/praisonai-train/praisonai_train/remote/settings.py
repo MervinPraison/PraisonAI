@@ -22,7 +22,7 @@ REMOTE_KEYS = (
     ("workdir", "--remote-workdir", "~/.praisonai-train",
      "Directory on the remote host to work in."),
     ("gpus", "--remote-gpus", 1,
-     "How many GPUs the run expects to find."),
+     "How many GPUs the run expects to find (default: num_gpus, else 1)."),
 )
 
 # Anything the user must never put in a config file, because the file is
@@ -48,6 +48,18 @@ def flag_for(key: str) -> str:
     raise KeyError(key)
 
 
+def _config_gpus(config: dict):
+    """GPUs the training config itself asks for: ``num_gpus: N`` (also the world
+    size of ``fsdp2: true`` with ``num_gpus``). ``fsdp2`` alone means every GPU
+    the remote has, which is not knowable here. None when unusable."""
+    n = config.get("num_gpus")
+    if isinstance(n, str) and n.strip().isdigit():
+        n = int(n)
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        return None
+    return n
+
+
 def resolve(config: dict, overrides: dict) -> dict:
     """The remote block from the config, with flags on top.
 
@@ -69,6 +81,9 @@ def resolve(config: dict, overrides: dict) -> dict:
         block = raw
 
     merged = defaults()
+    wanted = _config_gpus(config)
+    if wanted is not None:  # below the block and the flag, above the default of 1
+        merged["gpus"] = wanted
     merged.update({k: v for k, v in block.items() if v is not None})
     merged.update({k: v for k, v in (overrides or {}).items() if v is not None})
 
@@ -132,3 +147,23 @@ def validate(block: dict) -> None:
 def redact(block: dict) -> dict:
     """The block as it is safe to print."""
     return {k: v for k, v in (block or {}).items() if k.lower() not in FORBIDDEN_KEYS}
+
+
+def fetch_hint(host: str, run_id: str, path: str = "lora_model",
+               python: str = "python3", workdir: str = "~/.praisonai-train") -> str:
+    """The `remote fetch` command that brings a finished run's folder back.
+
+    A run ends with only `status: completed`; the adapter stays on the host
+    until fetched. --python and --workdir are named only when they are not the
+    defaults, and quoted so the local shell keeps a `~` for the remote one.
+    """
+    import shlex
+
+    cmd = ["praisonai-train", "remote", "fetch"]
+    if python != "python3":
+        cmd.extend(["--python", python])
+    if workdir != "~/.praisonai-train":
+        cmd.extend(["--workdir", workdir])
+    if path.startswith("-"):
+        cmd.append("--")
+    return shlex.join([*cmd, host, run_id, path])

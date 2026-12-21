@@ -330,3 +330,72 @@ def test_a_vanished_pin_is_repaired_not_merely_ignored(tmp_path):
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "later")
     assert get_git_root_commit(str(repo)) == real_root
+
+
+def _count_root_lookups(monkeypatch):
+    lookups = []
+    real = project_mod.get_git_root
+
+    def counting(path=None):
+        lookups.append(path)
+        return real(path)
+
+    monkeypatch.setattr(project_mod, "get_git_root", counting)
+    return lookups
+
+
+def test_resolve_looks_up_the_git_root_once_outside_a_repo(tmp_path, monkeypatch):
+    """Every identity strategy shares one ``git rev-parse --show-toplevel``.
+
+    Each strategy used to run its own, so one resolve outside a repository
+    spawned the same failing lookup five times.
+    """
+    expected = get_legacy_project_id(str(tmp_path))
+    lookups = _count_root_lookups(monkeypatch)
+
+    assert resolve_project_identity(str(tmp_path)) == (expected, "path")
+    assert lookups == [str(tmp_path)]
+
+
+@requires_git
+def test_resolve_looks_up_the_git_root_once_inside_a_repo(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    lookups = _count_root_lookups(monkeypatch)
+
+    # No remote and no commits: falls all the way through to the cached id.
+    cached_id, source = resolve_project_identity(str(repo))
+    assert source == "cached-id"
+    assert lookups == [str(repo)]
+
+    (repo / "f.txt").write_text("x")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    del lookups[:]
+    root_id, source = resolve_project_identity(str(repo))
+    assert source == "root-commit"
+    assert root_id != cached_id
+    assert lookups == [str(repo)]
+
+
+def test_project_session_store_resolves_the_identity_once(tmp_path, monkeypatch):
+    from praisonai_code.cli.state.project_sessions import ProjectSessionStore
+    from praisonai_code.cli.utils.project import get_project_sessions_dir
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    work = tmp_path / "work"
+    work.mkdir()
+    resolved = []
+    real = project_mod.resolve_project_identity
+
+    def counting(path=None):
+        resolved.append(path)
+        return real(path)
+
+    monkeypatch.setattr(project_mod, "resolve_project_identity", counting)
+    store = ProjectSessionStore(str(work))
+
+    assert resolved == [str(work)]
+    assert store.project_id == get_legacy_project_id(str(work))
+    assert Path(store.session_dir) == get_project_sessions_dir(str(work))

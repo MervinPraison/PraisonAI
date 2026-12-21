@@ -31,7 +31,7 @@ directories = [
 
 [defaults]
 # Default LLM model
-model = "gpt-4o-mini"
+model = "gpt-6-luna"
 
 # Custom LLM endpoint (optional)
 # base_url = "http://localhost:11434/v1"

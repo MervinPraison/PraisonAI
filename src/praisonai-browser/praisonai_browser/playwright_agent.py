@@ -38,7 +38,7 @@ class PlaywrightBrowserAgent:
     
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str = "gpt-6-luna",
         max_steps: int = 15,
         headless: bool = True,
         browser_type: str = "chromium",  # chromium, firefox, webkit
@@ -133,6 +133,14 @@ class PlaywrightBrowserAgent:
                 return {"success": True}
             
             elif action_type == "type":
+                from ._protocol_bridge import resolve_type_value
+
+                value = resolve_type_value(action)
+                if not isinstance(value, str) or not value:
+                    return {
+                        "success": False,
+                        "error": "type action requires nonempty 'value' or 'text'",
+                    }
                 # Clear and type
                 await self.page.fill(selector, value)
                 return {"success": True}
@@ -187,6 +195,7 @@ class PlaywrightBrowserAgent:
             # Create browser agent
             agent = BrowserAgent(model=self.model, max_steps=self.max_steps, verbose=self.verbose)
             
+            last_action_error = None
             # Main automation loop
             for step in range(self.max_steps):
                 # Get page state
@@ -205,6 +214,9 @@ class PlaywrightBrowserAgent:
                     "step_number": step,
                 }
                 
+                if last_action_error:
+                    observation["last_action_error"] = last_action_error
+
                 # Get action from agent
                 action = await agent.aprocess_observation(observation)
                 action = normalize_action(action)
@@ -229,8 +241,10 @@ class PlaywrightBrowserAgent:
                 # Execute action
                 result = await self._execute_action(action)
                 
+                last_action_error = None
                 if not result.get("success"):
-                    logger.warning(f"Action failed: {result.get('error')}")
+                    last_action_error = result.get("error") or "Previous action failed"
+                    logger.warning(f"Action failed: {last_action_error}")
                 
                 await asyncio.sleep(0.5)
             
@@ -250,7 +264,7 @@ class PlaywrightBrowserAgent:
 async def run_playwright(
     goal: str,
     url: str = "https://www.google.com",
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     headless: bool = True,
     browser_type: str = "chromium",
     max_steps: int = 15,

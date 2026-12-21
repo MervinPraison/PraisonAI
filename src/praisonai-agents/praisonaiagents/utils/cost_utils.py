@@ -48,6 +48,13 @@ _FALLBACK_PRICING: Dict[str, Dict[str, float]] = {
     "gpt-5.6": {"input": 4.00, "output": 20.00, "cache_read": 0.1, "cache_write": 1.25},
     "gpt-5.6-luna": {"input": 0.20, "output": 1.20, "cache_read": 0.1, "cache_write": 1.25},
     "gpt-5.6-terra": {"input": 2.00, "output": 12.00, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6-luna": {"input": 0.10, "output": 0.50, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6.1-terra": {"input": 1.00, "output": 5.00, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6.1-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6.2-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6-astra": {"input": 10.00, "output": 50.00, "cache_read": 0.1, "cache_write": 1.25},
+    "gpt-6.2-astra": {"input": 8.00, "output": 40.00, "cache_read": 0.05, "cache_write": 1.25},
     # Anthropic models ("claude-opus-4" is Opus 4.5+; Opus 4.0/4.1 kept their old price)
     "claude-opus-4": {"input": 5.00, "output": 25.00, "cache_read": 0.1, "cache_write": 1.25},
     "claude-opus-4-0": {"input": 15.00, "output": 75.00, "cache_read": 0.1, "cache_write": 1.25},
@@ -276,28 +283,8 @@ def _calculate_fallback_cost(
     Returns:
         Estimated cost in USD
     """
-    model_name = (model or "gpt-4o-mini").lower()
-    # Strip a provider prefix (e.g. "openai/gpt-4o-mini" -> "gpt-4o-mini") so
-    # litellm-style names still resolve against the fallback table.
-    if "/" in model_name:
-        model_name = model_name.rsplit("/", 1)[-1]
+    pricing = _lookup_model_pricing(model or "gpt-4o-mini") or _FALLBACK_PRICING["default"]
 
-    # Find matching pricing. Match longest keys first and require an exact
-    # match or a prefix boundary ("<key>-...") so that "gpt-4o-mini" does not
-    # fall through to the "gpt-4o" entry (which billed it at 16.7x the real
-    # rate). "default" is excluded from matching and used only as a fallback.
-    pricing = None
-    for key in sorted(
-        (k for k in _FALLBACK_PRICING if k != "default"), key=len, reverse=True
-    ):
-        if model_name == key or model_name.startswith(key + "-"):
-            pricing = _FALLBACK_PRICING[key]
-            break
-    if pricing is None:
-        pricing = _loaded_litellm_pricing(
-            (model or "").lower(), model_name
-        ) or _FALLBACK_PRICING["default"]
-    
     # Calculate cost (pricing is per 1M tokens). Cached/cache-write tokens are
     # part of prompt_tokens; price them at their multiplier of the input rate.
     cached = min(_usage_int(cached_tokens), prompt_tokens)
@@ -311,6 +298,18 @@ def _calculate_fallback_cost(
     output_cost = (completion_tokens / 1_000_000) * pricing["output"]
     
     return round(input_cost + output_cost, 6)
+
+
+def _lookup_model_pricing(model: str) -> Optional[Dict[str, float]]:
+    """Return a known local or loaded provider rate, without the generic default."""
+    requested = model.lower()
+    bare = requested.rsplit("/", 1)[-1]
+    # More-specific entries win. A hyphen boundary admits dated versions
+    # without accidentally matching a different model family.
+    for key in sorted((k for k in _FALLBACK_PRICING if k != "default"), key=len, reverse=True):
+        if bare == key or bare.startswith(key + "-"):
+            return _FALLBACK_PRICING[key]
+    return _loaded_litellm_pricing(requested, bare)
 
 
 def _loaded_litellm_pricing(*names: str) -> Optional[Dict[str, float]]:

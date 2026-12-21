@@ -11,17 +11,36 @@ Provides lightweight backends that ship with the core SDK:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import threading
 from praisonaiagents._logging import get_logger
 from typing import Any, Optional
 
 from .protocols import ApprovalDecision, ApprovalRequest
+from ..llm.model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
 # All console backends share stdin, even across agents and async wrappers.
 _console_prompt_lock = threading.Lock()
+
+# Without a terminal (a pipe, a service, CI), wait this long for an answer on
+# stdin, then deny. ``echo o | script`` still answers at once.
+_OFF_TERMINAL_WAIT_SECONDS = 300.0
+# Set while an off-terminal prompt has timed out but its reader is still
+# blocked on stdin. Later prompts deny at once instead of each waiting again;
+# it clears when that reader finally gets a line or EOF.
+_stdin_stalled = threading.Event()
+
+
+def _stdin_is_terminal() -> bool:
+    import sys
+    stdin = sys.stdin
+    try:
+        return bool(stdin is not None and stdin.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
 
 # Lazy Rich imports (same pattern as old approval.py)
 _rich_console = None
@@ -227,6 +246,7 @@ class ConsoleBackend:
         Console = _get_rich_console()
         Panel = _get_rich_panel()
         Prompt = _get_rich_prompt()
+        from rich.text import Text
 
         console = Console()
 
@@ -238,10 +258,16 @@ class ConsoleBackend:
         }
         risk_color = risk_colors.get(request.risk_level, "white")
 
-        tool_info = f"[bold]Function:[/] {request.tool_name}\n"
-        tool_info += f"[bold]Risk Level:[/] [{risk_color}]{request.risk_level.upper()}[/{risk_color}]\n"
+        tool_info = Text.assemble(
+            ("Function: ", "bold"),
+            f"{request.tool_name}\n",
+            ("Risk Level: ", "bold"),
+            (str(request.risk_level).upper(), risk_color),
+            "\n",
+        )
         if request.agent_name:
-            tool_info += f"[bold]Agent:[/] {request.agent_name}\n"
+            tool_info.append("Agent: ", "bold")
+            tool_info.append(f"{request.agent_name}\n")
 
         # For file-mutating tools a rendered unified diff is attached to the
         # request context so the reviewer sees the actual change (path plus
@@ -249,18 +275,19 @@ class ConsoleBackend:
         # argument summary when no diff is present (non-edit tools).
         diff = (request.context or {}).get("diff")
         if diff:
-            tool_info += "[bold]Diff:[/]\n"
-            tool_info += self._render_diff_markup(diff)
+            tool_info.append("Diff:\n", "bold")
+            tool_info.append(Text.from_markup(self._render_diff_markup(diff), emoji=False))
         else:
-            tool_info += "[bold]Arguments:[/]\n"
+            tool_info.append("Arguments:\n", "bold")
             for key, value in request.arguments.items():
                 str_value = str(value)
                 if len(str_value) > 100:
                     str_value = str_value[:97] + "..."
-                tool_info += f"  {key}: {str_value}\n"
+                tool_info.append(f"  {key}: {str_value}\n")
 
+        tool_info.rstrip()
         console.print(Panel(
-            tool_info.strip(),
+            tool_info,
             title="🔒 Tool Approval Required",
             border_style=risk_color,
             title_align="left",
@@ -270,11 +297,11 @@ class ConsoleBackend:
         always_label = f"always ({suggested})" if suggested else "always"
 
         try:
-            console.print(
-                f"[{risk_color}]Allow {request.tool_name}?[/{risk_color}]  "
-                f"[o] once   [s] this session   [a] {always_label}   "
-                f"[n] no   [d] deny & redirect"
-            )
+            console.print(Text.assemble(
+                (f"Allow {request.tool_name}?", risk_color),
+                f"  [o] once   [s] this session   [a] {always_label}   "
+                "[n] no   [d] deny & redirect",
+            ))
             choice = Prompt.ask(
                 "Choice",
                 choices=["o", "s", "a", "n", "d"],
@@ -297,11 +324,69 @@ class ConsoleBackend:
             return (True, "always", suggested or None, None)
         return (True, "once", None, None)
 
+    def _prompt_off_terminal(self, request: ApprovalRequest, timeout: Optional[float]):
+        """Read the answer from a non-terminal stdin, giving up after a while.
+
+        An open pipe that never sends a line would otherwise block forever.
+        Returns ``None`` when no answer arrives in time.
+        """
+        if _stdin_stalled.is_set():
+            return None  # an earlier prompt is still waiting on this stdin
+        wait = timeout if timeout and timeout > 0 else _OFF_TERMINAL_WAIT_SECONDS
+        import time
+        deadline = time.monotonic() + wait
+        # Acquire before spawning. A queued prompt must never start after its deadline.
+        if not _console_prompt_lock.acquire(timeout=wait):
+            return None
+        box: dict = {}
+        finished = threading.Condition()
+
+        def _ask() -> None:
+            try:
+                if time.monotonic() >= deadline:
+                    return
+                result = self._prompt_user(request)
+                if time.monotonic() < deadline:
+                    box["result"] = result
+            except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
+                box["error"] = exc
+            finally:
+                with finished:
+                    box["done"] = True
+                    _stdin_stalled.clear()
+                    finished.notify()
+                _console_prompt_lock.release()
+
+        try:
+            threading.Thread(target=_ask, name="praisonai-approval-stdin", daemon=True).start()
+        except BaseException:
+            _console_prompt_lock.release()
+            raise
+        # Serialize timeout and completion so a late answer always clears the stall.
+        with finished:
+            if not finished.wait_for(lambda: "done" in box, max(0, deadline - time.monotonic())):
+                _stdin_stalled.set()
+                return None
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         """Synchronous approval via Rich console prompt."""
         try:
-            with _console_prompt_lock:
-                approved, scope, scope_pattern, feedback = self._prompt_user(request)
+            if _stdin_is_terminal():
+                with _console_prompt_lock:
+                    answer = self._prompt_user(request)
+            else:
+                answer = self._prompt_off_terminal(request, timeout)
+                if answer is None:
+                    logger.warning(
+                        "No approval answer for %s on stdin (not a terminal), so it is denied. "
+                        "Configure an approval backend or set PRAISONAI_AUTO_APPROVE=true "
+                        "for unattended runs.", request.tool_name)
+                    return ApprovalDecision(
+                        approved=False, reason="No answer on stdin (no terminal)", approver="console")
+            approved, scope, scope_pattern, feedback = answer
             if approved:
                 return ApprovalDecision(
                     approved=True,
@@ -340,7 +425,7 @@ class AgentApproval:
         approver_agent: An Agent instance that will evaluate approval requests.
             If ``None``, a default approver agent is created with sensible
             instructions.
-        llm: LLM model to use for the default approver agent (default ``gpt-4o-mini``).
+        llm: LLM model to use for the default approver agent (default ``gpt-6-luna``).
 
     Example::
 
@@ -361,7 +446,7 @@ class AgentApproval:
     def __init__(
         self,
         approver_agent: Any = None,
-        llm: str = "gpt-4o-mini",
+        llm: str = DEFAULT_MODEL,
     ):
         self._approver_agent = approver_agent
         self._llm = llm
@@ -498,6 +583,15 @@ class CallbackBackend:
 
     def request_approval_sync(self, request: ApprovalRequest, timeout: Optional[float] = None) -> ApprovalDecision:
         result = self._callback(request.tool_name, request.arguments, request.risk_level)
+        if inspect.isawaitable(result):
+            # An ``async def`` callback returns a coroutine, which is always truthy.
+            # Await it so the callback's own answer decides; deny if it cannot finish.
+            from .utils import run_coroutine_safely
+            try:
+                result = run_coroutine_safely(result, timeout=timeout)
+            except Exception as e:  # noqa: BLE001 — fail closed
+                logger.debug("Async approval callback failed: %s", e)
+                return ApprovalDecision(approved=False, reason="Approval callback failed")
         if isinstance(result, ApprovalDecision):
             return result
         # Legacy callbacks may return dict-like or bool
@@ -513,6 +607,9 @@ class CallbackBackend:
             result = await loop.run_in_executor(
                 None, self._callback, request.tool_name, request.arguments, request.risk_level,
             )
+            # Callable objects and decorated callbacks can return an awaitable too.
+            if inspect.isawaitable(result):
+                result = await result
         if isinstance(result, ApprovalDecision):
             return result
         if isinstance(result, bool):

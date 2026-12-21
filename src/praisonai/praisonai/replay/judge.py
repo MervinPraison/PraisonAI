@@ -5,6 +5,7 @@ Analyzes trace events to evaluate how effectively context was passed
 between agents and how well agents performed their tasks.
 
 DRY: Reuses BaseLLMGrader from praisonaiagents.eval for LLM-as-judge logic.
+     Completions go through the core praisonaiagents LLM client.
 """
 
 import json
@@ -17,6 +18,36 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _complete(
+    prompt: Any,
+    *,
+    model: str,
+    max_tokens: int,
+    temperature: Optional[float] = None,
+) -> str:
+    """Run a non-streaming completion through the core LLM client."""
+    from praisonaiagents.llm import LLM
+
+    configure = getattr(LLM, "_ensure_configured", None)
+    if configure is None:
+        # Supported older SDKs reset application callbacks on first use.
+        # Preserve the judge's prior completion path until those SDKs age out.
+        from litellm import completion
+
+        options = {"temperature": temperature} if temperature is not None else {}
+        response = completion(
+            model=model, messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_tokens, **options,
+        )
+        return response.choices[0].message.content or ""
+
+    configure(keep_callbacks=True)
+    llm = LLM(model=model, max_tokens=max_tokens)
+    return llm.response(
+        prompt, temperature=temperature, stream=False, verbose=False,
+    ) or ""
 
 
 def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
@@ -37,8 +68,6 @@ def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
     import os
     
     try:
-        import litellm
-        
         # Prepare image content
         if image_path.startswith(('http://', 'https://')):
             # URL - pass directly
@@ -68,19 +97,14 @@ def _read_image_for_judge(image_path: str, model: str = "gpt-4o-mini") -> str:
             return f"[Image not found: {image_path}]"
         
         # Use vision model to describe the image
-        response = litellm.completion(
+        description = _complete(
+            [
+                {"type": "text", "text": "Describe this image in detail. Include: main subject, colors, text visible, key elements, and overall composition. Be factual and specific."},
+                image_content,
+            ],
             model=model,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image in detail. Include: main subject, colors, text visible, key elements, and overall composition. Be factual and specific."},
-                    image_content
-                ]
-            }],
             max_tokens=500,
         )
-        
-        description = response.choices[0].message.content or ""
         return f"[IMAGE DESCRIPTION: {description}]"
         
     except Exception as e:
@@ -218,8 +242,6 @@ def _llm_summarize(
         return text
     
     try:
-        import litellm
-        
         prompt = f"""Summarize this {context} concisely while preserving ALL key information, facts, and data points.
 Keep the summary under {max_chars} characters. Preserve any lists, numbers, URLs, and specific details.
 
@@ -228,14 +250,12 @@ CONTENT TO SUMMARIZE:
 
 SUMMARY (preserve all key facts and data):"""
         
-        response = litellm.completion(
+        summary = _complete(
+            prompt,
             model=model,
-            messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
             max_tokens=max_chars // 3,  # ~3 chars per token
         )
-        
-        summary = response.choices[0].message.content or ""
         if summary and len(summary) < len(text):
             return f"[LLM SUMMARY of {len(text):,} chars]\n{summary}"
         
@@ -324,6 +344,9 @@ def chunk_split(
     Returns:
         List of text chunks (or dicts with metadata if include_metadata=True)
     """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+
     if not text or len(text) <= max_chars:
         if include_metadata:
             return [{"content": text, "chunk_index": 0, "total_chunks": 1}]
@@ -372,7 +395,10 @@ def chunk_split(
             chunk_index += 1
         
         # Move start position, accounting for overlap
-        start = end - overlap if overlap > 0 and end < len(text) else end
+        next_start = end - overlap if overlap > 0 and end < len(text) else end
+        # An overlap as large as the chunk would move start back to (or before) where
+        # this chunk began, so the loop never advances: drop the overlap in that case.
+        start = next_start if next_start > start else end
     
     # If we hit max_chunks but have remaining text, append it to last chunk
     if start < len(text) and chunks:
@@ -497,8 +523,6 @@ class ChunkedEvaluator:
         Returns:
             Dict with score and reasoning
         """
-        litellm = self._get_litellm()
-        
         # Add chunk context to the prompt
         chunk_context = f"\n[CHUNK {chunk_index + 1} of {total_chunks}]\n"
         if chunk_index > 0:
@@ -511,14 +535,12 @@ class ChunkedEvaluator:
         )
         
         try:
-            response = litellm.completion(
+            response_text = _complete(
+                prompt,
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
-            
-            response_text = response.choices[0].message.content or ""
             return {
                 "score": self._extract_score(response_text),
                 "chunk_size": len(chunk),
@@ -1268,8 +1290,6 @@ SUGGESTIONS:
     
     def _evaluate_tool_call(self, tool_event: Dict[str, Any]) -> ToolEvaluation:
         """Evaluate a single tool call using LLM judge."""
-        litellm = self._get_litellm()
-        
         tool_name = tool_event.get("tool_name", "unknown")
         agent_name = tool_event.get("agent_name", "unknown")
         result = str(tool_event.get("result", ""))[:2000]
@@ -1296,14 +1316,12 @@ REASONING: [brief explanation]
 """
         
         try:
-            response = litellm.completion(
+            response_text = _complete(
+                prompt,
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
                 max_tokens=300,
             )
-            
-            response_text = response.choices[0].message.content or ""
             return self._parse_tool_evaluation(response_text, tool_name, agent_name, was_truncated)
             
         except Exception as e:
@@ -1606,8 +1624,6 @@ REASONING: [brief explanation]
             recipe_goal: The overall recipe/workflow goal
             input_validation_issues: List of input validation issues (unresolved templates)
         """
-        litellm = self._get_litellm()
-        
         # Get raw data - handle multimodal content (lists) gracefully
         def _normalize_content(items):
             """Convert items to strings, handling multimodal content."""
@@ -1754,14 +1770,12 @@ REASONING: [brief explanation]
         )
         
         try:
-            response = litellm.completion(
+            response_text = _complete(
+                prompt,
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
-            
-            response_text = response.choices[0].message.content or ""
             return self._parse_response(response_text, agent_name, agent_info)
             
         except Exception as e:
@@ -1810,8 +1824,6 @@ REASONING: [brief explanation]
         Returns:
             ContextEffectivenessScore with aggregated scores from all chunks
         """
-        litellm = self._get_litellm()
-        
         # Split output into chunks (output is usually the largest)
         output_chunks = chunk_split(
             raw_output,
@@ -1926,14 +1938,12 @@ REASONING: [brief explanation]
             )
             
             try:
-                response = litellm.completion(
+                response_text = _complete(
+                    prompt,
                     model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
                 )
-                
-                response_text = response.choices[0].message.content or ""
                 chunk_score = self._parse_response(response_text, agent_name, agent_info)
                 
                 # Collect scores from this chunk

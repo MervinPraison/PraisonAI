@@ -54,41 +54,40 @@ def openai_api_key():
     return key
 
 
+def _rag_agent(sample_documents, collection, retrieval_k=None):
+    """Agent whose knowledge is the sample docs, in a store private to this test.
+
+    The Agent indexes its own sources under its own scope, so no separate
+    Knowledge() pre-indexing is needed.
+    """
+    from praisonaiagents import Agent, KnowledgeConfig
+
+    config = KnowledgeConfig(
+        sources=[str(doc) for doc in Path(sample_documents).glob("*.txt")],
+        vector_store={
+            "provider": "chroma",
+            "config": {"collection_name": collection, "path": f"{sample_documents}/.{collection}"},
+        },
+    )
+    if retrieval_k is not None:
+        config.retrieval_k = retrieval_k
+    return Agent(
+        name="TestAgent",
+        instructions="You are a helpful assistant that answers questions based on provided knowledge.",
+        # Pinned: the openai_api_key fixture gates on an OpenAI key, so an
+        # inherited OPENAI_MODEL_NAME must not route these calls elsewhere.
+        llm="gpt-4o-mini",
+        knowledge=config,
+    )
+
+
 @pytest.mark.live
 class TestAgentRAGLiveQuery:
     """Live tests for Agent RAG query functionality."""
     
     def test_agent_rag_query_with_citations(self, openai_api_key, sample_documents):
         """Test Agent.rag_query returns answer with citations."""
-        from praisonaiagents import Agent
-        from praisonaiagents.knowledge import Knowledge
-        
-        # Create knowledge base
-        knowledge_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": "test_agent_live",
-                    "path": f"{sample_documents}/.chroma",
-                }
-            }
-        }
-        
-        # Pre-index documents
-        knowledge = Knowledge(config=knowledge_config)
-        user_id = "test_user_agent"
-        for doc in Path(sample_documents).glob("*.txt"):
-            knowledge.add(str(doc), user_id=user_id)
-        
-        # Create agent with knowledge and rag_config
-        agent = Agent(
-            name="TestAgent",
-            instructions="You are a helpful assistant that answers questions based on provided knowledge.",
-            knowledge=[str(doc) for doc in Path(sample_documents).glob("*.txt")],
-            knowledge_config=knowledge_config,
-            rag_config={"include_citations": True, "top_k": 3},
-            user_id=user_id,
-        )
+        agent = _rag_agent(sample_documents, "test_agent_live", retrieval_k=3)
         
         # Use agent.rag_query for RAG with citations
         result = agent.rag_query("What is the capital of France?")
@@ -102,40 +101,14 @@ class TestAgentRAGLiveQuery:
     
     def test_agent_rag_property_access(self, openai_api_key, sample_documents):
         """Test Agent.rag property provides RAG instance."""
-        from praisonaiagents import Agent
-        from praisonaiagents.knowledge import Knowledge
-        
-        knowledge_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": "test_agent_rag_prop",
-                    "path": f"{sample_documents}/.chroma_prop",
-                }
-            }
-        }
-        
-        # Pre-index
-        knowledge = Knowledge(config=knowledge_config)
-        user_id = "test_user_prop"
-        for doc in Path(sample_documents).glob("*.txt"):
-            knowledge.add(str(doc), user_id=user_id)
-        
-        agent = Agent(
-            name="TestAgent",
-            instructions="Test agent",
-            knowledge=[str(doc) for doc in Path(sample_documents).glob("*.txt")],
-            knowledge_config=knowledge_config,
-            rag_config={"include_citations": True},
-            user_id=user_id,
-        )
+        agent = _rag_agent(sample_documents, "test_agent_rag_prop")
         
         # Access RAG through property
         rag = agent.rag
         assert rag is not None
         
         # Query through RAG directly
-        result = rag.query("Who created Python?", user_id=user_id)
+        result = rag.query("Who created Python?", user_id=agent.user_id, agent_id=agent.agent_id)
         assert "guido" in result.answer.lower() or "rossum" in result.answer.lower()
 
 
@@ -145,37 +118,12 @@ class TestAgentRAGLiveStreaming:
     
     def test_agent_rag_stream(self, openai_api_key, sample_documents):
         """Test Agent.rag.stream produces chunks."""
-        from praisonaiagents import Agent
-        from praisonaiagents.knowledge import Knowledge
-        
-        knowledge_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": "test_agent_stream",
-                    "path": f"{sample_documents}/.chroma_stream",
-                }
-            }
-        }
-        
-        # Pre-index
-        knowledge = Knowledge(config=knowledge_config)
-        user_id = "test_user_stream"
-        for doc in Path(sample_documents).glob("*.txt"):
-            knowledge.add(str(doc), user_id=user_id)
-        
-        agent = Agent(
-            name="TestAgent",
-            instructions="Test agent",
-            knowledge=[str(doc) for doc in Path(sample_documents).glob("*.txt")],
-            knowledge_config=knowledge_config,
-            rag_config={"stream": True},
-            user_id=user_id,
-        )
+        agent = _rag_agent(sample_documents, "test_agent_stream")
         
         # Stream through RAG
         chunks = []
-        for chunk in agent.rag.stream("Tell me about machine learning", user_id=user_id):
+        for chunk in agent.rag.stream("Tell me about machine learning",
+                                      user_id=agent.user_id, agent_id=agent.agent_id):
             chunks.append(chunk)
         
         # Should have multiple chunks
@@ -192,33 +140,7 @@ class TestAgentRAGLiveCitations:
     
     def test_agent_citations_have_source_info(self, openai_api_key, sample_documents):
         """Test that Agent RAG citations have proper source information."""
-        from praisonaiagents import Agent
-        from praisonaiagents.knowledge import Knowledge
-        
-        knowledge_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": "test_agent_citations",
-                    "path": f"{sample_documents}/.chroma_citations",
-                }
-            }
-        }
-        
-        # Pre-index
-        knowledge = Knowledge(config=knowledge_config)
-        user_id = "test_user_citations"
-        for doc in Path(sample_documents).glob("*.txt"):
-            knowledge.add(str(doc), user_id=user_id)
-        
-        agent = Agent(
-            name="TestAgent",
-            instructions="Test agent",
-            knowledge=[str(doc) for doc in Path(sample_documents).glob("*.txt")],
-            knowledge_config=knowledge_config,
-            rag_config={"include_citations": True, "top_k": 5},
-            user_id=user_id,
-        )
+        agent = _rag_agent(sample_documents, "test_agent_citations", retrieval_k=5)
         
         result = agent.rag_query("What is the capital of France?")
         

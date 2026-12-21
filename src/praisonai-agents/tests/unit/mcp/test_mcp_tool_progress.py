@@ -32,7 +32,7 @@ def test_agent_restarts_dead_mcp_runner_and_delivers_progress(monkeypatch, tmp_p
             # The server can return the tool result only after progress reaches the agent.
             release_file.touch()
 
-    with MCP(command=sys.executable, args=[str(server), str(release_file)], timeout=15) as mcp:
+    with MCP(command=f'"{sys.executable}"', args=[str(server), str(release_file)], timeout=15) as mcp:
         with Agent(
             instructions="Run the requested task.",
             llm=model,

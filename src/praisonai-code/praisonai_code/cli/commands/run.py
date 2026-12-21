@@ -114,7 +114,9 @@ def _run_succeeded(result: Any) -> bool:
     if result is None:
         return False
     if isinstance(result, str):
-        return bool(result.strip())
+        # YAML failures carry a nonempty diagnostic. A successful agent
+        # may produce exactly the same text, so use the workflow status.
+        return getattr(result, "workflow_status", None) != "failed" and bool(result.strip())
     return True
 
 
@@ -962,6 +964,12 @@ def _apply_config_defaults(
     except (ValueError, OSError):
         return mcp, mcp_env, permissions_config, mcp_servers
 
+    permissions_config, mcp_servers = _resolve_run_defaults(config, permissions_config)
+    return mcp, mcp_env, permissions_config, mcp_servers
+
+
+def _resolve_run_defaults(config, permissions_config):
+    """Use the same configuration snapshot for preview and execution."""
     # MCP: collect all enabled servers (local + remote) from config. The
     # explicit single-string ``--mcp`` flag, when given, is wired separately
     # via ``args.mcp`` and merged alongside these by the run handler.
@@ -977,7 +985,7 @@ def _apply_config_defaults(
         else:
             permissions_config = config_perms
 
-    return mcp, mcp_env, permissions_config, mcp_servers
+    return permissions_config, mcp_servers
 
 
 def _resolve_config_instructions() -> List[str]:
@@ -1080,6 +1088,41 @@ def _auto_checkpoint(label: str, *, no_checkpoint: bool, workspace_dir: Optional
     except Exception as e:  # pragma: no cover - defensive, never block the run
         if getattr(output, "is_verbose", False):
             typer.echo(f"Auto-checkpoint skipped: {e}", err=True)
+
+
+def _durable_journal_path() -> str:
+    """Scope replay to the original checkout and working directory."""
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from praisonaiagents.paths import get_runs_dir
+
+    from ..utils.project import get_project_id
+
+    cwd = os.path.normcase(str(Path.cwd().resolve()))
+    workspace = hashlib.sha256(os.fsencode(cwd)).hexdigest()[:24]
+    return str(get_runs_dir() / "projects" / get_project_id() / workspace / "journal.db")
+
+
+def _resolve_resume_run(ref: str) -> tuple:
+    """Return ``(run_id, task)`` of an interrupted durable run ('last' or an id)."""
+    from praisonaiagents.runtime.journal import RunJournal
+
+    journal = RunJournal(_durable_journal_path())
+    try:
+        candidates = journal.interrupted_runs()  # oldest first
+        run_id = candidates[-1] if candidates and ref in ("last", "latest") else ref
+        meta = journal.run_meta(run_id) if run_id in candidates else None
+    finally:
+        journal.close()
+    if meta is None or not meta.task:
+        get_output_controller().print_error(
+            f"No interrupted durable run found for '{ref}' from this working directory. "
+            "Only runs started with --durable can be resumed."
+        )
+        raise typer.Exit(1)
+    return run_id, meta.task
 
 
 def _restore_checkpoint(ref: str, workspace_dir: Optional[str] = None) -> None:
@@ -1259,18 +1302,23 @@ def _try_attach_runtime(
     output_mode: Optional[str],
     session_id: Optional[str],
     event_id: Optional[str] = None,
+    json_stdout: bool = False,
 ) -> bool:
-    """Forward a plain prompt to a warm runtime when one is running.
+    """Forward a prompt to a warm runtime when one is running.
 
     Returns True when the request was handled by the warm runtime (so the caller
     should skip in-process execution), or False to fall back to the normal
     in-process path. Any runtime error is treated as a transparent fall-back.
 
-    Only the simple text path is attached: structured ``actions``/``json`` output
-    modes and session continuity stay in-process to preserve their behaviour.
+    Text modes and the ``--output json`` envelope (``json_stdout``) attach, as do
+    session-continuity runs (``session_id``). The outcome contract matches the
+    in-process path: the runtime reports the agent's stop reason, so blocked and
+    truncated runs keep their status and exit code 2. ``actions``/``stream``/
+    ``stream-json`` need per-step in-process event bridging and stay in-process.
     """
-    # Structured output modes have richer in-process event bridging; don't attach.
-    if output_mode in ("actions", "json", "stream", "stream-json"):
+    if output_mode in _IN_PROCESS_OUTPUT_MODES and not (
+        output_mode == "json" and json_stdout
+    ):
         return False
 
     try:
@@ -1288,6 +1336,10 @@ def _try_attach_runtime(
     output = get_output_controller()
     try:
         client = RuntimeClient(descriptor)
+        # Check before dispatch: retrying after a legacy daemon has run the
+        # prompt could repeat tool actions or append a second session turn.
+        if json_stdout and not client.supports_stop_reason():
+            return False
         result = client.run(
             prompt, model=model, session_id=session_id, event_id=event_id
         )
@@ -1295,17 +1347,87 @@ def _try_attach_runtime(
         # Runtime went away mid-flight; fall back to in-process execution.
         return False
 
-    # The warm runtime handled the request; apply the same failure contract as
-    # the in-process paths so an empty result exits non-zero instead of silently
-    # reporting success.
+    # The warm runtime handled the request; apply the same outcome contract as
+    # the in-process path so an empty result exits non-zero. For the json
+    # envelope also mirror its blocked > failed > truncated > ok ordering so
+    # scripts see an identical status/exit code whether or not a runtime served
+    # the run. Text attach keeps its existing empty-result-only contract.
+    stop_reason = getattr(result, "stop_reason", None) if json_stdout else None
+    block_reason = stop_reason if stop_reason in _BLOCK_REASON_MESSAGES else None
+    if block_reason:
+        _emit_json_outcome(json_stdout, block_reason, result)
+        _report_run_blocked(output, result, block_reason, suppress_human=True)
     if not _run_succeeded(result):
-        _report_run_failure(output)
+        _emit_json_outcome(json_stdout, "failed", result)
+        _report_run_failure(output, suppress_human=json_stdout)
+    if stop_reason == "max_steps":
+        _emit_json_outcome(json_stdout, "truncated", result)
+        _report_run_truncated(output, result, suppress_human=json_stdout)
     output.emit_result(
         message="Prompt completed",
         data={"result": str(result) if result else None},
     )
-    if result and not output.is_json_mode:
+    if json_stdout:
+        _emit_json_outcome(json_stdout, "ok", result)
+    elif result and not output.is_json_mode:
         print(result)
+    return True
+
+
+_DAEMON_AUTOSTART_ENV = "PRAISONAI_DAEMON_AUTOSTART"
+
+
+def _maybe_autostart_runtime(output_mode: Optional[str]) -> bool:
+    """Spawn a detached loopback warm runtime so *later* runs attach warm.
+
+    Opt-in via ``PRAISONAI_DAEMON_AUTOSTART=1``: the runtime keeps the
+    environment it was started with (API keys, base URL) until it idles out,
+    so this is never the default. The current run does not wait for it and
+    stays in-process, so first-run latency is unchanged. The child binds
+    ``127.0.0.1``, is token-gated, and exits after the default idle timeout.
+    Returns True when a runtime was spawned.
+    """
+    import os
+
+    if os.environ.get(_DAEMON_AUTOSTART_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    if output_mode in ("actions", "json", "stream", "stream-json"):
+        return False  # these modes never attach, so a runtime would be unused
+    try:
+        from praisonai_code.runtime import get_runtime_descriptor
+        from praisonai_code.runtime.descriptor import get_runtime_lock_path
+        from praisonaiagents.session.store import FileLock
+    except ImportError:
+        return False
+
+    import subprocess
+    import sys
+    import time
+
+    # Serialize stale-marker recovery too. The guard covers the launch, while
+    # the marker covers the child's readiness window after the guard is released.
+    marker = get_runtime_lock_path().with_name("autostart.lock")
+    try:
+        with FileLock(str(marker.with_suffix(".guard")), timeout=0):
+            if get_runtime_descriptor() is not None:
+                return False
+            if marker.exists() and time.time() - marker.stat().st_mtime <= 30:
+                return False
+            marker.touch(mode=0o600)
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "praisonai_code.runtime",
+                     "--host", "127.0.0.1", "--port", "0", "--origin", "auto"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                marker.unlink(missing_ok=True)
+                return False
+    except OSError:
+        return False
     return True
 
 
@@ -1486,6 +1608,9 @@ def run_main(
     no_checkpoint: bool = typer.Option(False, "--no-checkpoint", help="Disable automatic file checkpoint before the run"),
     restore: Optional[str] = typer.Option(None, "--restore", help="Restore the workspace files only to a checkpoint id (or 'last') and exit"),
     revert: Optional[str] = typer.Option(None, "--revert", help="Revert files + conversation together to a prior turn ('last' or N), showing the diff first, and exit", flag_value="last", is_flag=False),
+    # Durable run journal / crash-safe resume of an interrupted turn.
+    durable: bool = typer.Option(False, "--durable", help="Journal each tool step so an interrupted run can be resumed with --resume"),
+    resume: Optional[str] = typer.Option(None, "--resume", help="Resume an interrupted --durable run from this working directory ('last' or a run id) from its last completed step. Re-pass the same --tools/--mcp flags."),
     # Warm-runtime live session: tag this run so other terminals can `attach`.
     attach: Optional[str] = typer.Option(None, "--attach", help="Run on the warm runtime under this session id so other terminals can observe it via `praisonai attach <id>`"),
     # Per-run git-worktree isolation: run on a fresh branch/worktree.
@@ -1494,6 +1619,7 @@ def run_main(
     append_system_prompt: Optional[str] = typer.Option(None, "--append-system-prompt", help="Append text (or @file) to the system prompt for this invocation only. Env fallback: PRAISONAI_APPEND_SYSTEM_PROMPT"),
     # Multimodal attachment for one-shot runs
     image: Optional[List[str]] = typer.Option(None, "--image", help="Attach an image (local path or http(s):// URL) to a one-shot run so the agent can see it. Repeatable."),
+    dry_run: bool = typer.Option(False, "--dry-run", "--explain", help="Preview configuration for a new direct prompt without calling the LLM"),
 ):
     """
     Run agents from a file or prompt.
@@ -1507,8 +1633,31 @@ def run_main(
         praisonai run "What is 2+2?" --profile
         praisonai run "Describe this screenshot" --image bug.png
         praisonai run "Compare these" --image a.png --image b.png
+        praisonai run --durable "Migrate the module"
+        praisonai run --resume last
+        praisonai run --explain --tools github "Fix the failing test"
     """
     output = get_output_controller()
+    if dry_run:
+        # Session lookups can migrate files. Exit before those, checkpoint
+        # operations, journal locks, plugin discovery or prompt processing.
+        if (
+            not target or _is_yaml_file(target) or agent or command or interactive
+            or profile or profile_deep or image or attach or worktree or keep
+            or restore is not None or revert is not None or durable or resume is not None
+            or continue_session or session is not None or pick or fork or framework
+            or subagents or approve_all_tools or output_mode not in (None, "text", "json")
+        ):
+            raise typer.BadParameter("--dry-run supports a new direct prompt only")
+        if plan and _plan_permission_conflicts(approval, allow, deny, permission_default):
+            raise typer.BadParameter("--plan conflicts with explicit permission flags")
+        _print_effective_config(
+            output, output_mode, target, model=model, tools=tools, toolset=toolset,
+            approval="plan" if plan else approval, allow=allow, deny=deny,
+            permissions=permissions, permission_default=permission_default,
+        )
+        return
+
     _ = get_current_context()  # Initialize context
 
     # Per-tool usage tally for `praisonai usage --by tool` (Issue #6158).
@@ -1545,6 +1694,47 @@ def run_main(
         _revert_checkpoint(revert, session=session)
         return
 
+    # --durable / --resume reuse the core RunJournal + DurableRunContext. They are
+    # wired only on the in-process direct-prompt path, so reject every other
+    # surface instead of silently dropping the request.
+    resume_run_id = None
+    if durable or resume is not None:
+        if resume is not None and (not resume or resume.startswith("-")):
+            raise typer.BadParameter("Specify 'last' or a run ID.", param_hint="--resume")
+        if (
+            agent or command or profile or profile_deep or image
+            or attach or worktree or _is_yaml_file(target)
+        ):
+            output.print_error(
+                "--durable/--resume are only supported for direct prompt runs "
+                "(not with --agent, --command, --profile, --image, --attach, --worktree or a YAML file)"
+            )
+            raise typer.Exit(1)
+        if continue_session or session or pick or fork:
+            output.print_error("--durable/--resume cannot be combined with session continuation.")
+            raise typer.Exit(1)
+        if resume is not None and target:
+            output.print_error("--resume uses the recorded prompt. Remove the prompt argument.")
+            raise typer.Exit(1)
+
+        # Keep journal selection and execution under one project lock. A run
+        # still marked running may belong to an active CLI or to a crashed one.
+        from praisonaiagents.session.store import FileLock
+
+        lock = FileLock(_durable_journal_path() + ".active", timeout=0)
+        try:
+            acquired = lock.acquire()
+        except OSError as exc:
+            output.print_error(f"Cannot open the durable run journal: {exc}")
+            raise typer.Exit(1) from exc
+        if not acquired:
+            output.print_error("Another durable run is active or its journal is unavailable.")
+            raise typer.Exit(1)
+        ctx.call_on_close(lock.release)
+        if resume is not None:
+            resume_run_id, target = _resolve_resume_run(resume)
+            durable = True
+
     # Resolve --append-system-prompt (literal text or @file) and export it so
     # every downstream agent-construction path appends it to the system prompt.
     from ..utils.append_prompt import apply_append_system_prompt
@@ -1570,7 +1760,10 @@ def run_main(
             typer.echo("Error: --approval stream requires stream-json output.", err=True)
             raise typer.Exit(1)
         output_mode = "stream-json"
-    if not (agent or command) and not _is_yaml_file(target) and not stream_approval:
+    if (
+        not (agent or command) and not _is_yaml_file(target)
+        and not stream_approval and resume_run_id is None
+    ):
         from ..utils.stdin import resolve_cli_input
         target = resolve_cli_input(target)
 
@@ -2151,7 +2344,42 @@ def run_main(
             instructions=merged_instructions,
             append_system_prompt=resolved_append_prompt,
             image=image,
+            durable=durable,
+            resume_run_id=resume_run_id,
         )
+
+
+def _print_effective_config(output, output_mode: Optional[str], target, **options) -> None:
+    """Print the ``--dry-run``/``--explain`` report (JSON or human-readable)."""
+    from ..configuration.effective import resolve_effective_config
+
+    report = resolve_effective_config(target, **options)
+    if output_mode == "json" or output.is_json_mode:
+        import json
+
+        typer.echo(json.dumps(report, indent=2, default=str))
+        return
+
+    target_info = report["target"]
+    model_info = report["model"]
+    perms = report["permissions"]
+    sess = report["session"]
+    output.print("[bold]Effective configuration (dry run, no LLM call):[/bold]")
+    output.print(f"  target: {target_info['kind']}")
+    output.print(f"  model: {model_info['value']}  [dim]({model_info['source']})[/dim]")
+    tool_list = ", ".join(f"{t['name']} [{t['kind']}]" for t in report["tools"])
+    output.print(f"  tools: {tool_list or '(none requested)'}")
+    output.print(f"  permission mode: {perms['mode']}")
+    for pattern, action in perms["rules"].items():
+        output.print(f"    {pattern}: {action}")
+    output.print(f"  mcp servers: {', '.join(report['mcp_servers']) or '(none)'}")
+    output.print(f"  session: {sess['mode']}{' ' + sess['id'] if sess['id'] else ''}")
+    output.print("  config sources (low → high precedence):")
+    for source in report["config_sources"] or ["(defaults only)"]:
+        output.print(f"    {source}")
+    output.print("  paths:")
+    for name, path in report["paths"].items():
+        output.print(f"    {name}: {path}")
 
 
 def _yaml_json_stdout(output_mode, output):
@@ -2381,6 +2609,8 @@ def _run_prompt(
     instructions: Optional[List[str]] = None,
     append_system_prompt: Optional[str] = None,
     image: Optional[List[str]] = None,
+    durable: bool = False,
+    resume_run_id: Optional[str] = None,
 ):
     """Run a direct prompt."""
     output = get_output_controller()
@@ -2458,16 +2688,18 @@ def _run_prompt(
             if continue_session:
                 # Find last session for this project
                 session_id = find_last_session()
-                if session_id:
-                    output.print_info(f"Continuing session: {session_id}")
-                else:
-                    output.print_warning("No previous sessions found. Starting new session.")
+                if not _json_stdout:
+                    if session_id:
+                        output.print_info(f"Continuing session: {session_id}")
+                    else:
+                        output.print_warning("No previous sessions found. Starting new session.")
                     
             elif session:
                 # Use specific session
                 if session_exists_anywhere(session):
                     session_id = session
-                    output.print_info(f"Resuming session: {session_id}")
+                    if not _json_stdout:
+                        output.print_info(f"Resuming session: {session_id}")
                 else:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
@@ -2481,7 +2713,8 @@ def _run_prompt(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-                    output.print_info(f"Forked session {session} -> {forked_session_id}")
+                    if not _json_stdout:
+                        output.print_info(f"Forked session {session} -> {forked_session_id}")
 
         # Enable auto-save if not disabled (for all runs, not just session continuity)
         if not no_save:
@@ -2497,7 +2730,8 @@ def _run_prompt(
 
         # Detect-and-attach: if a warm runtime is running, forward the plain
         # prompt to it (skipping per-invocation cold-start) and fall back to
-        # in-process execution otherwise. Only the simple text path attaches;
+        # in-process execution otherwise. Text modes and the `--output json`
+        # envelope attach; streaming structured modes and
         # per-invocation tool/approval/memory overrides stay in-process so their
         # behaviour is preserved exactly.
         # Session continuity now attaches to a warm, per-session agent in the
@@ -2530,10 +2764,14 @@ def _run_prompt(
             and max_tokens == DEFAULT_MAX_TOKENS
             and not isolated
             and not append_system_prompt
+            and not _rules_disabled(no_rules)
             and not image
+            # The run journal is opened by the in-process Agent; the warm
+            # runtime would silently run the turn without it.
+            and not durable
             and not any([
                 mcp, mcp_servers, tools, toolset, approval, approve_all_tools,
-                memory, permissions_config, fork, instructions,
+                memory, permissions_config, fork, instructions, allow_local_tools,
             ])
         )
         # Keep the two identities separate:
@@ -2552,8 +2790,15 @@ def _run_prompt(
             output_mode=output_mode,
             session_id=session_id,
             event_id=runtime_event_id,
+            # `--output json` attaches too: the runtime reports the stop reason,
+            # so the `{result, status}` envelope and exit code are unchanged.
+            json_stdout=_json_stdout,
         ):
             return
+        if runtime_eligible:
+            # Opt-in (PRAISONAI_DAEMON_AUTOSTART): leave a warm runtime ready
+            # for the next eligible run; this run continues in-process.
+            _maybe_autostart_runtime(output_mode)
 
         # An --image attachment is handled by the vision path in
         # handle_direct_prompt (ImageHandler); the in-process path builds a
@@ -2574,6 +2819,7 @@ def _run_prompt(
         )
         if (
             output_mode in _IN_PROCESS_OUTPUT_MODES
+            or durable
             or _text_run_renders_in_process(output_mode, image=image)
         ) and not image:
             from praisonaiagents import Agent
@@ -2619,6 +2865,14 @@ def _run_prompt(
                 instructions=instructions,
                 verbose=verbose,
             )
+            if durable:
+                from praisonaiagents.config.feature_configs import ExecutionConfig
+
+                agent_config["execution"] = ExecutionConfig(
+                    durable=True,
+                    journal_path=_durable_journal_path(),
+                    resume_run_id=resume_run_id,
+                )
             agent = Agent(**agent_config)
             # Reasoning effort applied via the property setter (not a
             # constructor kwarg) so defaults are unchanged when omitted.
@@ -3169,6 +3423,14 @@ def _wire_subagent_delegation(
     agent_config["tools"] = existing_tools + [FunctionTool(spawn_subagent), FunctionTool(subagent_result)]
 
 
+def _rules_disabled(no_rules: bool) -> bool:
+    import os
+
+    return no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
+        "1", "true", "yes",
+    )
+
+
 def _wire_subtree_context_hook(
     agent_config: Dict[str, Any],
     *,
@@ -3203,11 +3465,7 @@ def _wire_subtree_context_hook(
     """
     import os
 
-    if no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    ):
+    if _rules_disabled(no_rules):
         return
 
     try:

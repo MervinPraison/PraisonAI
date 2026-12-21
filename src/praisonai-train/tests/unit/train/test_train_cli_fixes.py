@@ -41,13 +41,14 @@ def test_train_llm_forwards_dataset_as_option(tmp_path, monkeypatch):
 
     captured = {}
     with patch("praisonai_train.train.llm.launch.launch",
-               side_effect=lambda config: captured.setdefault("config", dict(config))):
+               side_effect=lambda config, config_path=None: captured.update(
+                   config=dict(config), path=config_path)):
         train_cmd.train_llm(
             "/data/my_tamil_sft.jsonl", model="unsloth/Llama-3.1-8B", verbose=False)
 
     import yaml
 
-    written = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    written = yaml.safe_load(captured["path"].read_text())
     names = [d.get("name") for d in (written.get("dataset") or []) if isinstance(d, dict)]
     assert "/data/my_tamil_sft.jsonl" in names, (
         f"the dataset did not reach the config the trainer reads: {written}")

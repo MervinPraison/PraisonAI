@@ -8,6 +8,11 @@ from unittest.mock import Mock, patch, MagicMock
 import os
 import tempfile
 
+# Import the submodule up front so patch('praisonai.tools.audio...') resolves
+# to it on Python 3.10, whose mock walks attributes and would otherwise get
+# praisonaiagents.tools from praisonai's lazy __getattr__.
+import praisonai.tools.audio  # noqa: F401
+
 
 class TestTTSTool:
     """Test TTS tool functionality."""

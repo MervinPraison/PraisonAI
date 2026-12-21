@@ -22,6 +22,35 @@ from .tokens import estimate_messages_tokens, estimate_message_tokens
 logger = logging.getLogger(__name__)
 
 
+def _skip_leading_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop leading ``role="tool"`` messages that lost their ``tool_calls`` message."""
+    start = 0
+    while start < len(messages) and messages[start].get("role") == "tool":
+        start += 1
+    return messages[start:]
+
+
+def _extract_tool_summaries(messages: List[Dict[str, Any]]) -> List[str]:
+    """Extract summaries of tool results."""
+    summaries = []
+
+    for msg in messages:
+        if msg.get("role") == "tool":
+            tool_name = msg.get("name", "Unknown tool")
+            content = _message_text(msg)
+
+            if content:
+                # Create brief summary
+                summary = f"{tool_name}: "
+                if len(content) > 200:
+                    summary += content[:150] + "..."
+                else:
+                    summary += content
+                summaries.append(summary)
+
+    return summaries[-5:]  # Last 5 tool results
+
+
 class HybridConversationAnalyzer:
     """
     Hybrid conversation analyzer using both LLM and rule-based analysis.
@@ -65,7 +94,7 @@ class HybridConversationAnalyzer:
         ]
         
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             if not content or msg.get("role") not in ("user", "assistant"):
                 continue
             
@@ -106,7 +135,7 @@ class HybridConversationAnalyzer:
         # frequency counting and case-insensitive action/focus patterns.
         original_content = []
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             if content and msg.get("role") in ("user", "assistant"):
                 original_content.append(content)
         
@@ -179,7 +208,7 @@ class HybridConversationAnalyzer:
         # Fallback: Look at first user message
         for msg in messages:
             if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 if content:
                     # Extract first sentence or first 100 chars
                     first_sentence = content.split('.')[0].strip()
@@ -202,7 +231,7 @@ class HybridConversationAnalyzer:
         ]
         
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             role = msg.get("role", "")
             
             if not content or role not in ("user", "assistant"):
@@ -291,7 +320,7 @@ class HybridConversationAnalyzer:
         preferences = self._extract_preferences(messages)
         
         # Extract tool results summary
-        tool_summaries = self._extract_tool_summaries(messages)
+        tool_summaries = _extract_tool_summaries(messages)
         
         # Extract important facts (statements from assistant)
         facts = self._extract_facts(messages)
@@ -320,7 +349,7 @@ class HybridConversationAnalyzer:
         text_parts = []
         for msg in messages:
             role = msg.get("role", "")
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             
             if content and role in ("user", "assistant"):
                 # Truncate very long content
@@ -341,7 +370,7 @@ class HybridConversationAnalyzer:
         
         for msg in messages:
             if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 for pattern in preference_patterns:
                     matches = re.finditer(pattern, content)
                     for match in matches:
@@ -350,26 +379,6 @@ class HybridConversationAnalyzer:
                             preferences.append(pref)
         
         return list(dict.fromkeys(preferences))[-5:]  # Last 5 unique preferences
-    
-    def _extract_tool_summaries(self, messages: List[Dict[str, Any]]) -> List[str]:
-        """Extract summaries of tool results."""
-        summaries = []
-        
-        for msg in messages:
-            if msg.get("role") == "tool":
-                tool_name = msg.get("name", "Unknown tool")
-                content = str(msg.get("content", ""))
-                
-                if content:
-                    # Create brief summary
-                    summary = f"{tool_name}: "
-                    if len(content) > 200:
-                        summary += content[:150] + "..."
-                    else:
-                        summary += content
-                    summaries.append(summary)
-        
-        return summaries[-5:]  # Last 5 tool results
     
     def _extract_facts(self, messages: List[Dict[str, Any]]) -> List[str]:
         """Extract important factual statements."""
@@ -382,7 +391,7 @@ class HybridConversationAnalyzer:
         
         for msg in messages:
             if msg.get("role") == "assistant":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 for pattern in fact_patterns:
                     matches = re.finditer(pattern, content)
                     for match in matches:
@@ -402,7 +411,7 @@ class HybridConversationAnalyzer:
         ]
         
         for msg in messages:
-            content = str(msg.get("content", ""))
+            content = _message_text(msg)
             for pattern in action_patterns:
                 matches = re.finditer(pattern, content)
                 for match in matches:
@@ -423,7 +432,7 @@ class HybridConversationAnalyzer:
         # Look for goals in recent user messages first
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = str(msg.get("content", ""))
+                content = _message_text(msg)
                 for pattern in goal_patterns:
                     match = re.search(pattern, content)
                     if match:
@@ -440,7 +449,7 @@ class HybridConversationAnalyzer:
         formal_count = 0
         
         for msg in messages:
-            content = str(msg.get("content", "")).lower()
+            content = _message_text(msg).lower()
             
             # Informal indicators
             informal_patterns = ["yeah", "ok", "cool", "awesome", "thanks", "lol", "btw"]
@@ -509,35 +518,76 @@ class IntelligentConversationCompactor:
         
         # Calculate tokens used by system messages and recent messages
         system_tokens = estimate_messages_tokens(system_msgs) if self.preserve_system_messages else 0
-        recent_msgs = other_msgs[-preserve_recent:] if other_msgs else []
-        recent_tokens = estimate_messages_tokens(recent_msgs)
+        # Normalize the legacy ``other_msgs[-preserve_recent:]`` boundary.
+        legacy_split = slice(-preserve_recent, None).indices(len(other_msgs))[0]
+        split = legacy_split
+        # Shift a split inside a tool exchange back to its assistant call.
+        # This keeps the result available even when the older context is
+        # summarized by an analyzer that doesn't read tool messages.
+        if split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+            start = split
+            while start > 0 and other_msgs[start].get("role") == "tool":
+                start -= 1
+            call = other_msgs[start]
+            if call.get("role") == "assistant" and call.get("tool_calls"):
+                split = start
+            else:
+                # A result without an original call cannot go in the tail.
+                while split < len(other_msgs) and other_msgs[split].get("role") == "tool":
+                    split += 1
+        recent_msgs = other_msgs[split:]
+        # Dropping detached results must not cause a request that previously
+        # needed emergency truncation to start summarizing tool content.
+        budgeted_recent = other_msgs[legacy_split:] if split > legacy_split else recent_msgs
+        recent_tokens = estimate_messages_tokens(budgeted_recent)
         
         # Available space for summary
         available_tokens = target_tokens - system_tokens - recent_tokens
         
+        analysis_end = legacy_split
+        summarize_recent_exchange = False
         if available_tokens <= 0:
-            # Emergency: truncate to fit
-            if self.preserve_system_messages:
-                result = system_msgs + recent_msgs[-2:]  # Keep last 2
+            if split < legacy_split and (
+                system_tokens + estimate_messages_tokens(other_msgs[legacy_split:]) < target_tokens
+            ):
+                # The legacy request had room for a summary, but its recent
+                # slice cut a tool exchange in two. Summarize the complete
+                # exchange so the final request keeps its findings without
+                # sending detached results or dropping into emergency trim.
+                while analysis_end < len(other_msgs) and other_msgs[analysis_end].get("role") == "tool":
+                    analysis_end += 1
+                recent_msgs = other_msgs[analysis_end:]
+                summarize_recent_exchange = True
             else:
-                result = recent_msgs[-3:]  # Keep last 3
-            
-            context = ConversationContext(
-                original_message_count=len(messages),
-                compacted_message_count=len(result),
-            )
-            return result, context
-        
-        # Find messages to compact (exclude recent ones)
-        compact_msgs = other_msgs[:-preserve_recent] if len(other_msgs) > preserve_recent else []
-        
+                if self.preserve_system_messages:
+                    result = system_msgs + _skip_leading_tool_messages(recent_msgs[-2:])
+                else:
+                    result = _skip_leading_tool_messages(recent_msgs[-3:])
+                context = ConversationContext(
+                    original_message_count=len(messages),
+                    compacted_message_count=len(result),
+                )
+                return result, context
+
+        compact_msgs = other_msgs[:analysis_end]
+
         if not compact_msgs:
-            # Nothing to compact
+            if split > legacy_split:
+                result = system_msgs + recent_msgs if self.preserve_system_messages else recent_msgs
+                context = ConversationContext(
+                    original_message_count=len(messages),
+                    compacted_message_count=len(result),
+                )
+                return result, context
             context = ConversationContext(original_message_count=len(messages))
             return messages, context
         
         # Analyze conversation to extract context
         context = self.analyzer.analyze_conversation(compact_msgs)
+        if summarize_recent_exchange and not context.tool_results_summary:
+            # The LLM analyzer excludes tool messages from its analysis
+            # prompt. Retain the same bounded tool facts as rule-based analysis.
+            context.tool_results_summary = _extract_tool_summaries(compact_msgs)
         context.original_message_count = len(messages)
         context.compacted_message_count = len(system_msgs) + 1 + len(recent_msgs)  # +1 for summary
         
@@ -575,7 +625,7 @@ class IntelligentConversationCompactor:
         current_start = 0
         
         for i, msg in enumerate(messages):
-            content = str(msg.get("content", "")).lower()
+            content = _message_text(msg).lower()
             
             # Boundary indicators
             if any(indicator in content for indicator in [
@@ -591,6 +641,29 @@ class IntelligentConversationCompactor:
             boundaries.append((current_start, len(messages) - 1))
         
         return boundaries
+
+
+def _message_text(msg: Dict[str, Any]) -> str:
+    """Return a message's text content.
+
+    ``content`` is ``None`` on assistant tool-call turns and a list of parts on
+    multimodal turns; ``str()`` on those would inject ``"None"`` or a Python
+    list repr into the analysis and the LLM prompt.
+    """
+    content = msg.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return " ".join(p for p in parts if p)
+    return str(content)
 
 
 # Factory functions for lazy loading (following AGENTS.md protocol-driven design)

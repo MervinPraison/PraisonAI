@@ -270,6 +270,10 @@ _TIMEOUT_UNSET = object()
 # in ``_setup_event_tracking`` so concurrent instances don't corrupt them.
 _EVENT_TRACKING_LOCK = threading.Lock()
 
+# Serializes the one-time LiteLLM setup in ``LLM._ensure_configured`` so two
+# first instances cannot reset the global callback lists in turn.
+_CONFIGURE_LOCK = threading.Lock()
+
 
 def _request_stop_reason(method):
     """Keep nested response calls from replacing their caller's outcome."""
@@ -586,6 +590,8 @@ class LLM:
     # Default window sizes for different models (75% of actual to be safe)
     MODEL_WINDOWS = {
         # OpenAI
+        "gpt-6-luna": 750000,             # 1,000,000 actual
+        "gpt-6": 300000,                  # 400,000 actual
         "gpt-4": 6144,                    # 8,192 actual
         "gpt-4o": 96000,                       # 128,000 actual
         "gpt-4o-mini": 96000,            # 128,000 actual
@@ -669,7 +675,7 @@ Respond with ONLY a valid JSON tool call in this format:
     OLLAMA_SUMMARY_ITERATION_THRESHOLD = 1
 
     @classmethod
-    def _configure_logging(cls):
+    def _configure_logging(cls, *, keep_callbacks: bool = False):
         """Configure logging settings once for all LLM instances."""
         # First, configure litellm via the centralized logging module
         from .._logging import configure_litellm
@@ -682,19 +688,20 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Set litellm options globally
             litellm.set_verbose = False
-            # Preserve externally-set callbacks (e.g., from observability providers)
-            _existing_callbacks = getattr(litellm, 'callbacks', []) or []
-            _existing_success = getattr(litellm, 'success_callback', []) or []
-            _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
-                'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
-            )]
-            litellm.success_callback = _obs_success
-            litellm._async_success_callback = []
-            litellm.callbacks = _obs_callbacks
-            
+            if not keep_callbacks:
+                # Preserve externally-set callbacks (e.g., from observability providers)
+                _existing_callbacks = getattr(litellm, 'callbacks', []) or []
+                _existing_success = getattr(litellm, 'success_callback', []) or []
+                _obs_callbacks = [c for c in _existing_callbacks if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                _obs_success = [c for c in _existing_success if isinstance(c, str) and c in (
+                    'langsmith', 'langfuse', 'datadog', 'opik', 'braintrust', 'mlflow', 'langwatch',
+                )]
+                litellm.success_callback = _obs_success
+                litellm._async_success_callback = []
+                litellm.callbacks = _obs_callbacks
+
             # Suppress all litellm debug info
             litellm.suppress_debug_info = True
             if hasattr(litellm, '_logging'):
@@ -731,6 +738,15 @@ Respond with ONLY a valid JSON tool call in this format:
         except ImportError:
             # If litellm not installed, we'll handle it in __init__
             pass
+
+    @staticmethod
+    def _ensure_configured(*, keep_callbacks: bool = False) -> None:
+        """Run first-use LiteLLM setup, optionally keeping application callbacks."""
+        if LLM._logging_configured:
+            return
+        with _CONFIGURE_LOCK:
+            if not LLM._logging_configured:
+                LLM._configure_logging(keep_callbacks=keep_callbacks)
 
     def _should_log_config(self, verbose=None):
         """Cheap predicate for whether debug config logging is enabled.
@@ -837,9 +853,8 @@ Respond with ONLY a valid JSON tool call in this format:
         **extra_settings
     ):
         # Configure logging only once at the class level
-        if not LLM._logging_configured:
-            LLM._configure_logging()
-            
+        LLM._ensure_configured()
+
         # Use cached LiteLLM module or import once (avoids repeated import overhead)
         if LLM._litellm_module is None:
             try:
@@ -1436,8 +1451,8 @@ Respond with ONLY a valid JSON tool call in this format:
 
         # The process is shutting down (e.g. Ctrl-C mid-call): every retry
         # fails the same way and only delays exit.
-        from .error_classifier import is_shutdown_error
-        shutting_down = is_shutdown_error(error)
+        from .error_classifier import is_shutdown_error, is_unverified_stream_error
+        shutting_down = is_shutdown_error(error) or is_unverified_stream_error(error)
 
         # Non-retryable errors (includes billing errors)
         if shutting_down or error_kind in ["auth_permanent", "model_not_found", "format_error", "billing"]:
@@ -2258,6 +2273,12 @@ Respond with ONLY a valid JSON tool call in this format:
                     response = self._call_with_retry(complete, **completion_params)
                     break
                 except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _completion_to_stream_chunk
+                        response = iter([_completion_to_stream_chunk(self._call_with_retry(litellm.completion, **fb))])
+                        break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
         except BaseException as exc:
@@ -2298,10 +2319,15 @@ Respond with ONLY a valid JSON tool call in this format:
     def _track_stream_usage(self, stream):
         """Yield the stream's chunks, then track the last usage seen (F-08)."""
         usage_chunk = None
-        for chunk in stream:
-            if getattr(chunk, "usage", None):
-                usage_chunk = chunk
-            yield chunk
+        try:
+            for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage_chunk = chunk
+                yield chunk
+        except BaseException:
+            # A read failure or GeneratorExit leaves the provider unconsumed.
+            self._close_sync_stream(stream)
+            raise
         if usage_chunk is not None:
             self._track_token_usage(usage_chunk, self._response_model_for_tracking(usage_chunk))
 
@@ -2334,6 +2360,12 @@ Respond with ONLY a valid JSON tool call in this format:
                     )
                     break
                 except Exception as e:
+                    from .error_classifier import _unverified_stream_fallback_params
+                    fb = _unverified_stream_fallback_params(e, logger, completion_params.get("model", self.model), self, completion_params) if completion_params.get("stream") else None
+                    if fb is not None:
+                        from .openai_client import _async_single_chunk
+                        response = _async_single_chunk(await self._call_with_retry_async(litellm.acompletion, **fb))
+                        break
                     if not self._shrink_on_context_overflow(e, completion_params, step):
                         raise
         except BaseException as exc:
@@ -2672,6 +2704,21 @@ Respond with ONLY a valid JSON tool call in this format:
         from .adapters import record_ollama_tool_result
 
         record_ollama_tool_result(tool_result_mapping, function_name, tool_result)
+
+    @staticmethod
+    def _has_multimodal_content(value: Any) -> bool:
+        """Return True when a tool result carries structured multimodal parts."""
+        if value is None:
+            return False
+        if getattr(value, "is_multimodal", False):
+            return True
+        content = getattr(value, "content", None)
+        if isinstance(content, list) and content:
+            return any(
+                isinstance(p, dict) and p.get("type") in ("image", "image_url", "file", "resource")
+                for p in content
+            )
+        return False
 
     def _try_append_multimodal_tool_result(
         self,
@@ -4330,6 +4377,18 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 response_text, tool_calls = self._process_stream_delta(
                                                     delta, response_text, tool_calls, formatted_tools
                                                 )
+                                                if _emit and getattr(delta, "content", None):
+                                                    stream_callback(StreamEvent(
+                                                        type=(
+                                                            StreamEventType.FIRST_TOKEN
+                                                            if not _first_token_emitted
+                                                            else StreamEventType.DELTA_TEXT
+                                                        ),
+                                                        timestamp=time.perf_counter(),
+                                                        content=delta.content,
+                                                    ))
+                                                    _first_token_emitted = True
+                                                    _last_content_time = time.perf_counter()
                                                 live.update(_get_display_functions()['display_generating'](response_text, current_time))
                                 else:
                                     # Non-verbose streaming: no display_generating during streaming
@@ -4350,6 +4409,18 @@ Respond with ONLY a valid JSON tool call in this format:
                                             response_text, tool_calls = self._process_stream_delta(
                                                 delta, response_text, tool_calls, formatted_tools
                                             )
+                                            if _emit and getattr(delta, "content", None):
+                                                stream_callback(StreamEvent(
+                                                    type=(
+                                                        StreamEventType.FIRST_TOKEN
+                                                        if not _first_token_emitted
+                                                        else StreamEventType.DELTA_TEXT
+                                                    ),
+                                                    timestamp=time.perf_counter(),
+                                                    content=delta.content,
+                                                ))
+                                                _first_token_emitted = True
+                                                _last_content_time = time.perf_counter()
                                 streaming_success = True
                             except Exception as streaming_error:
                                 # Handle streaming errors with recovery logic
@@ -4858,8 +4929,10 @@ Respond with ONLY a valid JSON tool call in this format:
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             # Guard against non-JSON-serializable results (datetime,
                             # set, bytes, custom objects) so a serialization failure
-                            # doesn't abort the run downstream.
-                            if tool_result is not None:
+                            # doesn't abort the run downstream. Preserve multimodal
+                            # ToolResult objects intact so _try_append_multimodal_tool_result
+                            # can emit their image/file parts to the model.
+                            if tool_result is not None and not self._has_multimodal_content(tool_result):
                                 try:
                                     json.dumps(tool_result)
                                 except (TypeError, ValueError):
@@ -4888,7 +4961,13 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console)
                             
                             # Always trigger callback for status output (even when verbose=False)
-                            result_str = json.dumps(tool_result) if tool_result else "empty"
+                            if not tool_result:
+                                result_str = "empty"
+                            else:
+                                try:
+                                    result_str = json.dumps(tool_result)
+                                except (TypeError, ValueError):
+                                    result_str = str(tool_result)
                             _get_display_functions()['execute_sync_callback'](
                                 'tool_call',
                                 message=f"Calling function: {function_name}",
@@ -4897,17 +4976,17 @@ Respond with ONLY a valid JSON tool call in this format:
                                 tool_output=result_str[:200] if result_str else None
                             )
                                 
-                            # Check if this is Ollama provider
-                            if self._is_ollama_provider():
-                                # For Ollama, use user role and format as natural language
-                                messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
-                            elif self._try_append_multimodal_tool_result(
+                            # Check for multimodal tool results FIRST (including Ollama VLMs)
+                            if self._try_append_multimodal_tool_result(
                                 messages, tool_result, tool_call_id,
                                 function_name=function_name,
                                 deferred_followups=_deferred_media_followups,
                             ):
                                 # Multimodal result (image/file) emitted as model-visible parts
                                 pass
+                            elif self._is_ollama_provider():
+                                # For Ollama, use user role and format as natural language
+                                messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
                             else:
                                 # For other providers, use tool role with tool_call_id
                                 messages.append(self._create_tool_message(
@@ -5565,6 +5644,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # For non-recoverable errors, re-raise immediately
                             logger.error(f"Non-recoverable stream iterator error: {iterator_error}")
                             raise iterator_error
+                    finally:
+                        self._close_sync_stream(stream_iterator)
                     
                     # Emit intermediate LLM narrative for display
                     # (parity with non-streaming path above)
@@ -5692,6 +5773,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         )
                         _batch_elapsed = _perf_counter() - _batch_started
                         
+                        _deferred_media_followups: List[Dict[str, Any]] = []
                         for tool_result in tool_results:
                             # Register any deferred handle so its eventual
                             # background result is re-injected, not lost.
@@ -5721,28 +5803,33 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 )
                             except Exception as _cb_error:
                                 logger.debug(f"tool_call callback failed for '{tool_result.function_name}': {_cb_error}")
-                            if tool_result.error is None:
-                                # Successful execution
-                                tool_message = self._create_tool_message(
-                                    tool_result.function_name, 
-                                    tool_result.result, 
-                                    tool_result.tool_call_id, 
-                                    tool_result.is_ollama
-                                )
+                            if tool_result.error is None and self._try_append_multimodal_tool_result(
+                                messages,
+                                tool_result.result,
+                                tool_result.tool_call_id,
+                                function_name=tool_result.function_name,
+                                deferred_followups=_deferred_media_followups,
+                            ):
+                                # Multimodal result (image/file) emitted as model-visible parts
+                                pass
                             else:
-                                # Error during execution (already logged by executor)
                                 tool_message = self._create_tool_message(
                                     tool_result.function_name,
-                                    tool_result.result,  # Contains error message
+                                    tool_result.result,
                                     tool_result.tool_call_id,
-                                    tool_result.is_ollama
+                                    tool_result.is_ollama,
                                 )
-                            messages.append(tool_message)
+                                messages.append(tool_message)
 
                         # Report any unparseable tool-call arguments so the
                         # model can re-emit them (never dispatched with {}).
                         for _err_msg in parse_error_messages:
                             messages.append(_err_msg)
+
+                        # Flush deferred media follow-ups after all tool replies
+                        # for this turn have been appended (provider contract).
+                        if _deferred_media_followups:
+                            messages.extend(_deferred_media_followups)
 
                         # A cancellation may arrive while the tool batch is
                         # running.  The executor returns promptly with
@@ -5862,6 +5949,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         iteration_index=0,
                                     ))
 
+                                _follow_deferred_media: List[Dict[str, Any]] = []
                                 if is_ollama and not parallel_tool_calls:
                                     # Mirror the first streamed batch: an Ollama
                                     # follow-up batch can also contain a call whose
@@ -5895,12 +5983,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             )
                                     for tool_result in follow_results:
                                         self._register_deferred_if_any(tool_result)
-                                        messages.append(self._create_tool_message(
-                                            tool_result.function_name,
+                                        if tool_result.error is None and self._try_append_multimodal_tool_result(
+                                            messages,
                                             tool_result.result,
                                             tool_result.tool_call_id,
-                                            tool_result.is_ollama,
-                                        ))
+                                            function_name=tool_result.function_name,
+                                            deferred_followups=_follow_deferred_media,
+                                        ):
+                                            pass
+                                        else:
+                                            messages.append(self._create_tool_message(
+                                                tool_result.function_name,
+                                                tool_result.result,
+                                                tool_result.tool_call_id,
+                                                tool_result.is_ollama,
+                                            ))
                                 else:
                                     follow_results = executor.execute_batch(
                                         follow_batch, execute_tool_fn,
@@ -5915,15 +6012,26 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                                 tool_result.function_name,
                                                 tool_result.result,
                                             )
-                                        messages.append(self._create_tool_message(
-                                            tool_result.function_name,
+                                        if tool_result.error is None and self._try_append_multimodal_tool_result(
+                                            messages,
                                             tool_result.result,
                                             tool_result.tool_call_id,
-                                            tool_result.is_ollama,
-                                        ))
+                                            function_name=tool_result.function_name,
+                                            deferred_followups=_follow_deferred_media,
+                                        ):
+                                            pass
+                                        else:
+                                            messages.append(self._create_tool_message(
+                                                tool_result.function_name,
+                                                tool_result.result,
+                                                tool_result.tool_call_id,
+                                                tool_result.is_ollama,
+                                            ))
                                 tool_results.extend(follow_results)
                                 for _err_msg in follow_parse_errors:
                                     messages.append(_err_msg)
+                                if _follow_deferred_media:
+                                    messages.extend(_follow_deferred_media)
 
                                 messages = self._manage_context_in_loop(messages)
                             else:
@@ -6097,6 +6205,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 return {"error": str(tool_error)}
 
                         tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
+                        _fallback_deferred_media: List[Dict[str, Any]] = []
                         for tool_call in tool_calls:
                             tool_call_count += 1
                             function_name, arguments, tool_call_id = (
@@ -6147,8 +6256,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 logger.debug(
                                     f"tool_call callback failed for '{function_name}': {cb_error}")
                             tool_results.append(tool_result)
-                            messages.append(self._create_tool_message(
-                                function_name, tool_result, tool_call_id, is_ollama))
+                            if self._try_append_multimodal_tool_result(
+                                messages,
+                                tool_result,
+                                tool_call_id,
+                                function_name=function_name,
+                                deferred_followups=_fallback_deferred_media,
+                            ):
+                                pass
+                            else:
+                                messages.append(self._create_tool_message(
+                                    function_name, tool_result, tool_call_id, is_ollama))
+                        if _fallback_deferred_media:
+                            messages.extend(_fallback_deferred_media)
                         # Loop: ask again now the results are in the messages.
                     else:
                         logger.warning(
@@ -6906,17 +7026,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             else:
                                 display_message += "Function returned no output"
                             _get_display_functions()['display_tool_call'](display_message, console=self.console)
-                        # Check if it's Ollama provider
-                        if self._is_ollama_provider():
-                            # For Ollama, use user role and format as natural language
-                            messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
-                        elif self._try_append_multimodal_tool_result(
+                        # Check for multimodal tool results FIRST (including Ollama VLMs)
+                        if self._try_append_multimodal_tool_result(
                             messages, tool_result, tool_call_id,
                             function_name=function_name,
                             deferred_followups=_deferred_media_followups,
                         ):
                             # Multimodal result (image/file) emitted as model-visible parts
                             pass
+                        elif self._is_ollama_provider():
+                            # For Ollama, use user role and format as natural language
+                            messages.append(self._format_ollama_tool_result_message(function_name, tool_result))
                         else:
                             # For other providers, use tool role with tool_call_id
                             messages.append(self._create_tool_message(
@@ -7297,7 +7417,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # check can raise BudgetExceededError and stop the tool loop.
             sink = _usage_sink.get()
             if sink is not None and sink[0] is self:
-                sink[1](response)
+                sink[1](response, model)
 
     def _collect_token_metrics(self, response: Any, model: str) -> Optional[TokenMetrics]:
         if not TokenMetrics or not get_token_collector:
@@ -7593,9 +7713,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         copies ``_llm_instance`` per gateway channel, issue #5052) would raise
         ``TypeError: cannot pickle ContextVar``. Every other attribute is copied
         normally, brand-new ContextVars start the clone's attribution clean, and
-        thread locks on LLM subclasses (RateLimiter/FailoverManager) get fresh
-        locks so configured LLMs clone cleanly (issues #1746 / #5052 / #3933).
+        direct thread locks on LLM subclasses get fresh locks. The configured
+        built-in rate limiter remains shared so copies use the same quota.
         """
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None:
+            from .rate_limiter import RateLimiter
+
+            if type(limiter) is RateLimiter:
+                memo.setdefault(id(limiter), limiter)
+
         cls = self.__class__
         clone = cls.__new__(cls)
         memo[id(self)] = clone
@@ -7855,20 +7982,45 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if key not in extra_body:
                     params.setdefault(key, value)
 
-        # Reasoning models (o1/o3/gpt-5.x) require max_completion_tokens and
+        # Reasoning models (o1/o3/gpt-5.x/gpt-6.x) require max_completion_tokens and
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_reasoning_model
-        if is_reasoning_model(params['model']):
+        from .model_capabilities import is_gpt6_luna_model, is_gpt6_model, is_reasoning_model
+        effective_model = params.get('model') or self.model or ''
+        is_luna = is_gpt6_luna_model(effective_model)
+        if is_luna:
+            extra_body = params.get('extra_body') or {}
+            current_effort = params.get('reasoning_effort', extra_body.get('reasoning_effort'))
+            has_non_default_sampling = (
+                ('temperature' in params and params['temperature'] != 1.0)
+                or ('top_p' in params and params['top_p'] is not None and params['top_p'] != 1.0)
+                or bool(params.get('logprobs'))
+            )
+            if (params.get('tools') or has_non_default_sampling) and (
+                current_effort is None or current_effort == 'none'
+            ):
+                params['reasoning_effort'] = 'none'
+        if is_reasoning_model(effective_model):
             # Map max_tokens -> max_completion_tokens unless the caller already
             # provided max_completion_tokens explicitly (which takes precedence).
             if 'max_tokens' in params:
                 params.setdefault('max_completion_tokens', params['max_tokens'])
                 params.pop('max_tokens', None)
+            keep_sampling = (
+                {'temperature', 'top_p', 'logprobs', 'top_logprobs'}
+                if (is_luna and params.get('reasoning_effort') == 'none')
+                else ()
+            )
             for param in ('temperature', 'top_p', 'presence_penalty',
-                          'frequency_penalty', 'logit_bias'):
-                params.pop(param, None)
+                          'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
+                if param not in keep_sampling:
+                    params.pop(param, None)
+        if 'reasoning_effort' in params and is_gpt6_model(effective_model):
+            allowed = list(params.get('allowed_openai_params') or [])
+            if 'reasoning_effort' not in allowed:
+                allowed.append('reasoning_effort')
+            params['allowed_openai_params'] = allowed
 
         if output_json or output_pydantic:
             from .model_capabilities import supports_structured_outputs
@@ -8049,9 +8201,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # normalises them to "azure/<model>" – the prefixes below handle both.
         _openai_prefixes = (
             "gpt-4o", "gpt-4-turbo", "gpt-4.1", "gpt-4.5",
+            "gpt-5", "gpt-6",
             "o1", "o3", "o4",
             "chatgpt-4o",
             "azure/gpt-4o", "azure/gpt-4-turbo", "azure/gpt-4.1",
+            "azure/gpt-5", "azure/gpt-6",
             "azure/o1", "azure/o3", "azure/o4",
         )
         # Match on prefix (gpt-4o, gpt-4o-mini, gpt-4o-2024-08-06, etc.)
@@ -8197,14 +8351,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             temperature = self.temperature
         if temperature is not None:
             params["temperature"] = temperature
-        if self.max_tokens:
-            params["max_output_tokens"] = self.max_tokens
+        max_output_tokens = kwargs.get("max_output_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_completion_tokens")
+        if max_output_tokens is None:
+            max_output_tokens = kwargs.get("max_tokens")
+        if max_output_tokens is None and self.max_tokens:
+            max_output_tokens = self.max_tokens
+        if max_output_tokens is not None:
+            params["max_output_tokens"] = max_output_tokens
         if self.top_p is not None:
             params["top_p"] = self.top_p
         if self.base_url:
             params["base_url"] = self.base_url
         if self.api_key:
             params["api_key"] = self.api_key
+        api_version = getattr(self, "api_version", None)
+        if api_version:
+            params["api_version"] = api_version
         if self.timeout:
             params["timeout"] = self.timeout
 
@@ -8224,6 +8388,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # ── Structured output ───────────────────────────────────────────
         output_json = kwargs.pop("output_json", None)
         output_pydantic = kwargs.pop("output_pydantic", None)
+        response_format = kwargs.pop("response_format", None)
+        if response_format is None:
+            response_format = getattr(self, "response_format", None)
         schema_model = output_json or output_pydantic
         if schema_model:
             from .model_capabilities import supports_structured_outputs
@@ -8239,11 +8406,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "strict": True,
                         }
                     }
+        elif response_format and "text" not in kwargs:
+            from .openai_client import OpenAIClient
+            text_format = OpenAIClient._responses_text_format(response_format)
+            if text_format:
+                params["text"] = {"format": text_format}
 
         # ── Pass through remaining kwargs (stream, etc.) ────────────────
         # Filter out internal PraisonAI params that are not Responses API params
         _internal = {
             'output_json', 'output_pydantic',
+            'max_tokens', 'max_completion_tokens', 'response_format',
             'reflection', 'self_reflect', 'max_reflect', 'min_reflect', 'reflect_llm',
             'verbose', 'markdown',
             'agent_name', 'agent_role', 'agent_tools',
@@ -8367,7 +8540,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _replay_llm_end(span)
         return response
 
-    async def _call_responses_api_async_impl(self, **params) -> Any:
+    async def _call_responses_api_async_impl(self, *, _track_usage: bool = True, **params) -> Any:
         """
         Call ``litellm.aresponses()`` asynchronously with retry support.
         Returns a ``ResponsesAPIResponse`` object.
@@ -8393,7 +8566,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response
 
         response = await self._call_with_retry_async(call_responses, **params)
-        self._track_token_usage(response, self._response_model_for_tracking(response))
+        if _track_usage:
+            self._track_token_usage(response, self._response_model_for_tracking(response))
         return response
 
     def _raise_responses_failure(self, error) -> None:
@@ -8486,16 +8660,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return response_text, tool_calls if tool_calls else None, reasoning_content
 
     @staticmethod
-    def _close_responses_stream(stream) -> None:
+    def _close_sync_stream(stream) -> None:
         """Close a stream or its LiteLLM transport without masking its error."""
         try:
             close = getattr(stream, "close", None)
             if not callable(close):
                 close = getattr(getattr(stream, "response", None), "close", None)
+            if not callable(close):
+                close = getattr(getattr(stream, "completion_stream", None), "close", None)
             if callable(close):
                 close()
         except Exception:
-            logger.debug("Responses stream cleanup failed", exc_info=True)
+            logger.debug("Synchronous stream cleanup failed", exc_info=True)
 
     @staticmethod
     async def _aclose_responses_stream(stream) -> None:
@@ -8558,6 +8734,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _replay_stream_result(span, result)
         return result
 
+    def _emit_responses_fallback(self, resp, stream_callback, _emit):
+        text, tool_calls, reasoning = self._extract_from_responses_output(resp)
+        if _emit:
+            from ..streaming.events import StreamEvent, StreamEventType
+            if reasoning:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=reasoning, is_reasoning=True))
+            if text:
+                stream_callback(StreamEvent(type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(), content=text, is_reasoning=False))
+        return text, tool_calls, resp
+
     def _responses_stream_events(
         self,
         params: Dict[str, Any],
@@ -8596,11 +8782,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return litellm.responses(**provider_params)
 
         request = self._prepare_responses_continuation(params)
-        response_stream = (
-            request.stream(submit, self._close_responses_stream)
-            if request is not None else submit(**params)
-        )
+        response_stream = None
         try:
+            response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
             for event in response_stream:
                 # Access event type — handle both object and dict
                 if isinstance(event, dict):
@@ -8707,8 +8891,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 "arguments": fn_args,
                             }
 
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            text, calls, resp = self._emit_responses_fallback(self._call_responses_api_impl(**fb), stream_callback, _emit)
+            if text:
+                if on_text_delta is not None:
+                    on_text_delta()
+                yield text
+            return text, calls, resp
         finally:
-            self._close_responses_stream(response_stream)
+            if response_stream is not None:
+                self._close_sync_stream(response_stream)
 
         # ── Build tool_calls list in output_index order ─────────────
         tool_calls: List[Dict[str, Any]] = []
@@ -8770,11 +8966,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return await litellm.aresponses(**provider_params)
 
         request = self._prepare_responses_continuation(params)
-        if request is not None:
-            response_stream = request.astream(submit, self._aclose_responses_stream)
-        else:
-            response_stream = await submit(**params)
+        response_stream = None
         try:
+            response_stream = request.astream(submit, self._aclose_responses_stream) if request is not None else await submit(**params)
             async for event in response_stream:
                 if isinstance(event, dict):
                     evt_type = event.get("type", "")
@@ -8862,8 +9056,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         else:
                             _pending_tools[idx] = {"id": call_id, "name": fn_name, "arguments": fn_args}
 
+        except Exception as exc:
+            from .error_classifier import _unverified_stream_fallback_params
+            fb = None if response_text else _unverified_stream_fallback_params(exc, logger, params.get("model", self.model), self, params)
+            if fb is None:
+                raise
+            return self._emit_responses_fallback(
+                await self._call_responses_api_async_impl(_track_usage=False, **fb),
+                stream_callback,
+                _emit,
+            )
         finally:
-            await self._aclose_responses_stream(response_stream)
+            if response_stream is not None:
+                await self._aclose_responses_stream(response_stream)
 
         tool_calls: List[Dict[str, Any]] = []
         for idx in sorted(_pending_tools.keys()):
@@ -9138,7 +9343,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response: {str(error)}")
             raise
 
     # Async version of response function. Response without tool calls
@@ -9233,7 +9439,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return response_text.strip() if response_text else ""
 
         except Exception as error:
-            _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
+            if verbose:
+                _get_display_functions()['display_error'](f"Error in response_async: {str(error)}")
             raise
 
     def _generate_tool_definition(self, function_or_name) -> Optional[Dict]:

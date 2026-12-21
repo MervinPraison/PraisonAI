@@ -122,6 +122,7 @@ def _scan(rel: str, root: Path = _SRC) -> set:
 OPERATOR = frozenset({
     "praisonai-agents/praisonaiagents/decisions/system_one.py::asystem_one::aiohttp.ClientSession",
     "praisonai-agents/praisonaiagents/decisions/system_one.py::system_one::urlopen",
+    "praisonai-agents/praisonaiagents/llm/_fast_transport.py::FastTransport._session::aiohttp.ClientSession",
     "praisonai-agents/praisonaiagents/mcp/mcp_http_stream.py::HTTPStreamTransport.__aenter__::aiohttp.ClientSession",
     "praisonai-agents/praisonaiagents/session/api.py::Session._test_remote_connection::requests.get",
     "praisonai-agents/praisonaiagents/session/api.py::Session._test_remote_connection::requests.head",
@@ -140,6 +141,10 @@ OPERATOR = frozenset({
     "praisonai-code/praisonai_code/cli/features/n8n.py::N8nHandler._activate_workflow::requests.post",
     "praisonai-code/praisonai_code/cli/features/n8n.py::N8nHandler._create_workflow_via_api::requests.post",
     "praisonai-deploy/praisonai_deploy/api.py::check_api_health::urlopen",
+    # `praisonai-train data from-docs`: --endpoint / OPENAI_BASE_URL, default local Ollama.
+    "praisonai-train/praisonai_train/data/from_docs.py::make_chat.chat::urlopen",
+    # Train server management uses the operator-provided URL (`serve lora --url`).
+    "praisonai-train/praisonai_train/train/_serve_engines.py::_fetch_server::httpx.Client",
     # `praisonai connect --url`: the operator probes a server URL they typed.
     "praisonai-mcp/praisonai_mcp/connect/probe.py::_verify_url.post::urlopen",
     "praisonai-mcp/praisonai_mcp/mcp_server/auth/oauth.py::OAuthManager._token_request::httpx.AsyncClient",
@@ -152,6 +157,10 @@ OPERATOR = frozenset({
     "praisonai/praisonai/cli/features/endpoints.py::EndpointsHandler._stream_request::urlopen",
     "praisonai/praisonai/cli/features/tools.py::ToolsHandler.action_add::urlopen",
     "praisonai/praisonai/cli/langfuse_client.py::LangfuseClient.__init__::requests.Session",
+    # `praisonai.computer` realtime & vision: operator-configured endpoint/base_url (default vendor/local).
+    "praisonai/praisonai/computer/realtime/gemini_live.py::GeminiLiveSession._open_websocket::aiohttp.ClientSession",
+    "praisonai/praisonai/computer/realtime/ollama_vision.py::_http_post_json::urlopen",
+    "praisonai/praisonai/computer/realtime/openai_realtime.py::OpenAIRealtimeSession._open_websocket::aiohttp.ClientSession",
     "praisonai/praisonai/endpoints/providers/a2a.py::A2AProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/a2u.py::A2UProvider.invoke_stream::urlopen",
     "praisonai/praisonai/endpoints/providers/base.py::BaseProvider._make_request::urlopen",
@@ -247,6 +256,7 @@ LOCAL = frozenset({
     "praisonai-code/praisonai_code/llm/local_detect.py::_get_json::urlopen",
     "praisonai-code/praisonai_code/runtime/client.py::RuntimeClient._post::urlopen",
     "praisonai-code/praisonai_code/runtime/client.py::RuntimeClient.attach::urlopen",
+    "praisonai-sandbox/praisonai_sandbox/gui_desktop.py::LumeVmSandbox._api_request._do_req::urlopen",
     "praisonai-train/praisonai_train/train/_llamacpp.py::_server_ready::urlopen",
     "praisonai-train/praisonai_train/train/_ollama.py::_ollama_ready::urlopen",
 })

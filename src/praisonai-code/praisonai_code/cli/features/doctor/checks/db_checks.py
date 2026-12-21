@@ -5,6 +5,7 @@ Validates database connectivity and configuration.
 """
 
 import os
+import sys
 
 from ..models import (
     CheckCategory,
@@ -14,6 +15,27 @@ from ..models import (
     DoctorConfig,
 )
 from ..registry import register_check
+
+
+def _driver_import_warning(
+    check_id: str,
+    title: str,
+    package: str,
+    exc: Exception,
+    remediation: str | None = None,
+) -> CheckResult:
+    """Build a WARN CheckResult when an optional driver fails to import."""
+    return CheckResult(
+        id=check_id,
+        title=title,
+        category=CheckCategory.DATABASE,
+        status=CheckStatus.WARN,
+        message=f"{title} installed but failed to import: {type(exc).__name__}",
+        details=str(exc)[:200],
+        remediation=remediation
+        or f"Reinstall or upgrade {package} and its dependencies: pip install --upgrade {package}",
+        severity=CheckSeverity.LOW,
+    )
 
 
 def _parse_dsn(dsn: str) -> dict:
@@ -103,6 +125,20 @@ def check_db_driver_postgresql(config: DoctorConfig) -> CheckResult:
                 message="PostgreSQL driver not installed (optional)",
                 remediation="Install with: pip install psycopg2-binary or pip install asyncpg",
             )
+        except Exception as e:  # noqa: BLE001
+            return _driver_import_warning(
+                "db_driver_postgresql",
+                "PostgreSQL Driver",
+                "asyncpg",
+                e,
+            )
+    except Exception as e:  # noqa: BLE001
+        return _driver_import_warning(
+            "db_driver_postgresql",
+            "PostgreSQL Driver",
+            "psycopg2-binary",
+            e,
+        )
 
 
 @register_check(
@@ -163,6 +199,13 @@ def check_db_driver_redis(config: DoctorConfig) -> CheckResult:
             message="Redis driver not installed (optional)",
             remediation="Install with: pip install redis",
         )
+    except Exception as e:  # noqa: BLE001
+        return _driver_import_warning(
+            "db_driver_redis",
+            "Redis Driver",
+            "redis",
+            e,
+        )
 
 
 @register_check(
@@ -192,6 +235,21 @@ def check_db_driver_mongodb(config: DoctorConfig) -> CheckResult:
             status=CheckStatus.SKIP,
             message="MongoDB driver not installed (optional)",
             remediation="Install with: pip install pymongo",
+        )
+    except Exception as e:  # noqa: BLE001
+        err_text = str(e)
+        remediation = None
+        if "GEN_EMAIL" in err_text or "pyopenssl" in err_text.lower() or "openssl" in err_text.lower():
+            remediation = (
+                'Upgrade pyOpenSSL (pip install "pyopenssl>=23.2.0") '
+                "or uninstall unused pymongo (pip uninstall pymongo)"
+            )
+        return _driver_import_warning(
+            "db_driver_mongodb",
+            "MongoDB Driver",
+            "pymongo",
+            e,
+            remediation=remediation,
         )
 
 
@@ -363,4 +421,21 @@ def check_db_chromadb(config: DoctorConfig) -> CheckResult:
             status=CheckStatus.SKIP,
             message="ChromaDB not installed (required for Knowledge/RAG features)",
             remediation="Install with: pip install chromadb",
+        )
+    except Exception as e:  # noqa: BLE001
+        error_type = type(e)
+        protobuf_mismatch = (
+            error_type.__module__ == "google.protobuf.runtime_version"
+            and error_type.__name__ == "VersionError"
+        )
+        return _driver_import_warning(
+            "db_chromadb",
+            "ChromaDB (Vector Store)",
+            "chromadb",
+            e,
+            remediation=(
+                "Use the installer for this Python environment "
+                f"({sys.executable}) to upgrade chromadb and protobuf together."
+                if protobuf_mismatch else None
+            ),
         )

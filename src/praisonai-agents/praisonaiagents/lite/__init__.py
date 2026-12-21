@@ -216,7 +216,7 @@ class LiteAgent:
 
 
 def create_openai_llm_fn(
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     api_key: Optional[str] = None,
     **kwargs
 ) -> Callable[[List[Dict]], str]:
@@ -247,12 +247,15 @@ def create_openai_llm_fn(
                 "Install with: pip install openai"
             )
         
+        from ..llm.openai_client import _normalize_chat_params
+
         client = openai.OpenAI(api_key=api_key)
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            **kwargs
-        )
+        params = _normalize_chat_params({
+            "model": model,
+            "messages": messages,
+            **kwargs,
+        })
+        response = client.chat.completions.create(**params)
         return response.choices[0].message.content or ""
     
     return llm_fn

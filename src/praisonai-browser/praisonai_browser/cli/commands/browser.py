@@ -57,7 +57,7 @@ def _bridge_unreachable_message(port: int = 8765) -> str:
 def start_server(
     port: int = typer.Option(8765, "--port", "-p", help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", "--host", "-H", help="Host to bind to"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model to use"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model to use"),
     max_steps: int = typer.Option(20, "--max-steps", help="Maximum steps per session"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging"),
 ):
@@ -470,7 +470,11 @@ def _run_alternative_engine(
             console.print(f"\n[red]❌ Task failed:[/red] {result.get('error', 'Unknown error')}")
             raise typer.Exit(1)
     
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        console.print(f"[red]Error:[/red] {str(exc) or 'Browser automation timed out'}")
+        raise typer.Exit(3) from None
 
 
 @app.command("run")
@@ -478,7 +482,7 @@ def run_agent(
     goal: str = typer.Argument(..., help="Goal to execute"),
     url: str = typer.Option("https://www.google.com", "--url", "-u", help="Start URL"),
     extension_path: str = typer.Option(None, "--extension", "-e", help="Extension dist path"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model"),
     max_steps: int = typer.Option(20, "--max-steps", help="Maximum steps"),
     timeout: int = typer.Option(120, "--timeout", "-t", help="Timeout in seconds"),
     headless: bool = typer.Option(False, "--headless", help="Run headless (experimental)"),
@@ -2265,7 +2269,7 @@ def doctor_api_keys(
     # Validate with actual API call
     if validate:
         console.print("\n[dim]Validating with API call...[/dim]")
-        test_model = model or "gpt-4o-mini"
+        test_model = model or "gpt-6-luna"
         result = check_api_key_valid(test_model)
         
         if result.status.value == "pass":
@@ -2318,7 +2322,7 @@ def doctor_env():
 
 @doctor_app.command("agent")
 def doctor_agent(
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model to test"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model to test"),
 ):
     """Test agent LLM capability.
     
@@ -2362,7 +2366,7 @@ def doctor_agent(
 def doctor_flow(
     bridge_port: int = typer.Option(8765, "--bridge-port", help="Bridge server port"),
     chrome_port: int = typer.Option(9222, "--chrome-port", help="Chrome debug port"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model"),
     skip_llm: bool = typer.Option(False, "--skip-llm", help="Skip LLM API test"),
     json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
@@ -2443,7 +2447,7 @@ def doctor_all(
         doctor_flow(
             bridge_port=8765,
             chrome_port=9222,
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             skip_llm=True,  # Skip by default for speed
             json_output=json_output,
         )
@@ -2458,7 +2462,7 @@ def launch_browser(
     goal: Optional[str] = typer.Argument(None, help="Goal to execute (optional)"),
     url: str = typer.Option("https://www.google.com", "--url", "-u", help="Start URL"),
     extension_path: Optional[str] = typer.Option(None, "--extension", "-e", help="Extension dist path"),
-    model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="LLM model"),
+    model: str = typer.Option("gpt-6-luna", "--model", "-m", help="LLM model"),
     max_steps: int = typer.Option(20, "--max-steps", help="Maximum steps"),
     timeout: float = typer.Option(120.0, "--timeout", "-t", help="Timeout in seconds for automation"),
     port: int = typer.Option(9222, "--port", "-p", help="Chrome debug port"),
@@ -2850,6 +2854,7 @@ def launch_browser(
         console.print(f"   [dim]Engine: {engine}[/dim]")
         console.print()
         
+        exit_code = 0
         try:
             # Enable vision mode for dynamic screenshot analysis when recording or debug
             enable_vision = record_video or debug
@@ -3110,15 +3115,10 @@ def launch_browser(
                         
                         raise Exception(f"Extension not connected to bridge server after {elapsed}s. Manual: Load unpacked from {extension_path}")
                     
-                    try:
-                        result = await run_with_extension()
-                        if not result.get("error"):
-                            return result
-                        console.print(f"[yellow]Extension mode failed: {result.get('error')}[/yellow]")
-                        raise Exception(result.get("error", "Extension mode failed"))
-                    except Exception as e:
-                        console.print(f"[red]Extension mode error: {e}[/red]")
-                        raise
+                    result = await run_with_extension()
+                    if result.get("error"):
+                        result.setdefault("status", "error")
+                    return result
                 
                 # Auto mode: try extension first, fall back to CDP
                 if selected_engine == "auto":
@@ -3222,8 +3222,10 @@ def launch_browser(
                         console.print(f"[dim]Profiling report error: {e}[/dim]")
                 
         except KeyboardInterrupt:
+            exit_code = 130
             console.print("\n[yellow]Interrupted[/yellow]")
         except Exception as e:
+            exit_code = 3 if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else 2
             console.print(f"[red]Error:[/red] {e}")
         
         # Cleanup
@@ -3251,6 +3253,11 @@ def launch_browser(
             except Exception:
                 pass
         
+        if exit_code:
+            raise typer.Exit(exit_code)
+        if not result.get("success"):
+            _exit_for_status(result)
+            raise typer.Exit(1)
         console.print("[green]Done[/green]")
     else:
         # No goal - run interactive chat mode
@@ -3332,9 +3339,25 @@ def launch_browser(
                         
                         # CDP fallback
                         from praisonai_browser.cdp_agent import run_cdp_only
+                        from praisonai_browser.cdp_utils import get_pages
+
+                        pages = [
+                            p for p in await asyncio.wait_for(get_pages(port), timeout)
+                            if p.type == "page" and not p.url.startswith("chrome-extension://")
+                        ]
+                        if not pages:
+                            raise RuntimeError("No eligible Chrome tab to attach to")
+                        choice = 1
+                        if len(pages) > 1:
+                            for i, page in enumerate(pages, 1):
+                                console.print(f"{i}. {page.title} ({page.url})", markup=False)
+                            choice = int(console.input("Choose a tab number: "))
+                            if not 1 <= choice <= len(pages):
+                                raise ValueError("Invalid tab number")
                         result = await run_cdp_only(
                             goal=goal_input,
-                            url=None,  # Use current page
+                            url=None,
+                            target_id=pages[choice - 1].id,
                             model=model,
                             port=port,
                             max_steps=max_steps,

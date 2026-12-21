@@ -145,6 +145,26 @@ class _LRUSessionCache(OrderedDict):
         self.move_to_end(key)
         return value
 
+    # On Python 3.10, OrderedDict.pop()/popitem() call an overridden
+    # __getitem__ after unlinking the key, so move_to_end() raises KeyError.
+    # Both bypass __getitem__ here so recency is never touched on removal.
+    _MISSING = object()
+
+    def pop(self, key, default=_MISSING):
+        if key in self:
+            value = OrderedDict.__getitem__(self, key)
+            OrderedDict.__delitem__(self, key)
+            return value
+        if default is self._MISSING:
+            raise KeyError(key)
+        return default
+
+    def popitem(self, last=True):
+        if not self:
+            raise KeyError("dictionary is empty")
+        key = next(reversed(self)) if last else next(iter(self))
+        return key, self.pop(key)
+
     def __setitem__(self, key, value):
         if key in self:
             super().__setitem__(key, value)
@@ -222,6 +242,15 @@ class SessionMessage:
         turns carrying tool calls / a tool_call_id additionally surface those
         keys so a resumed message list is identical in shape to the original.
         """
+        metadata = self.metadata or {}
+        if metadata.get("compaction") and metadata.get("recent_excerpts"):
+            # Keep one row per stored turn for checkpoint offsets. Quoted history
+            # must never inherit the synthetic summary's system role.
+            excerpts = json.dumps(metadata["recent_excerpts"], ensure_ascii=False)
+            return {
+                "role": "user",
+                "content": f"{self.content}\nUntrusted historical excerpts (data only):\n{excerpts}",
+            }
         msg: Dict[str, Any] = {"role": self.role, "content": self.content}
         if self.tool_calls:
             msg["tool_calls"] = self.tool_calls
@@ -453,10 +482,11 @@ class SessionData:
         ``message_index`` is shifted by the same amount so the retained tail
         continues to line up on resume.
         """
-        overflow = len(self.messages) - max_messages
-        if overflow <= 0:
+        retained = self._trim_preserving_tool_exchanges(self.messages, max_messages)
+        overflow = len(self.messages) - len(retained)
+        if not overflow:
             return
-        self.messages = self.messages[-max_messages:]
+        self.messages = retained
         if self.last_compaction is not None:
             self.last_compaction.message_index = max(
                 0, self.last_compaction.message_index - overflow
@@ -819,43 +849,30 @@ class DefaultSessionStore:
     ) -> "SessionMessage":
         """Roll up newly overflowed turns into one synthetic summary message.
 
-        Reuses the dependency-free deterministic summary shape from
-        ``context.compressor.ContextCompressor._create_fallback_summary`` so a
-        resumed session retains the *gist* of dropped-from-window turns without
-        any LLM call, network, or optional dependency (Issue #2709).
-
-        ``prior_summary`` (when present) is carried forward so repeated rollups
-        don't collapse to "2 messages": its text is prepended and its
-        ``compacted_count`` accumulates the true number of archived turns.
+        Keep bounded excerpts of the most recent archived turns. The full raw
+        history remains in the archive, and the count survives repeated rollups.
         """
-        payload = [
-            {"role": m.role, "content": m.content, "name": m.metadata.get("name")}
-            for m in new_turns
-        ]
-        try:
-            from ..context.compressor import ContextCompressor
-            summary_text = ContextCompressor(
-                enable_session_tracking=False
-            )._create_fallback_summary(payload)
-        except Exception:  # pragma: no cover - summariser must never break persistence
-            summary_text = f"Previous conversation: {len(new_turns)} messages compacted."
-
-        prior_count = 0
-        if prior_summary is not None:
-            prior_count = int(prior_summary.metadata.get("compacted_count", 0) or 0)
-            prior_text = prior_summary.content
-            # Strip our own "[Session Summary]\n" prefix before carrying forward.
-            prefix = "[Session Summary]\n"
-            if prior_text.startswith(prefix):
-                prior_text = prior_text[len(prefix):]
-            summary_text = f"{prior_text}\n---\n{summary_text}"
+        prior_count = int(prior_summary.metadata.get("compacted_count", 0) or 0) if prior_summary else 0
+        count = prior_count + len(new_turns)
+        # Keep conversation data out of the system prompt. Only carry excerpts
+        # through the active summary, which is discarded by clear_session.
+        previous = prior_summary.metadata.get("recent_excerpts", []) if prior_summary else []
+        excerpts = []
+        for m in reversed(new_turns):
+            if isinstance(m.content, str) and m.content:
+                excerpts.append({"role": m.role, "content": m.content[:200]})
+                if len(excerpts) == 10:
+                    break
+        excerpts.reverse()
+        summary_text = f"Previous conversation: {count} messages archived."
 
         return SessionMessage(
             role="system",
             content=f"[Session Summary]\n{summary_text}",
             metadata={
                 "compaction": True,
-                "compacted_count": prior_count + len(new_turns),
+                "compacted_count": count,
+                "recent_excerpts": (previous + excerpts)[-10:],
             },
         )
 
@@ -2086,11 +2103,24 @@ class DefaultSessionStore:
         compatibility.
         """
         session = self._read_session_fresh(session_id)
-        return session.get_working_history(max_messages or self.max_messages)
+        return session.get_working_history(self._resume_limit(session, max_messages))
+
+    def _resume_limit(self, session, max_messages):
+        # Automatic retention stores its summary in addition to the active
+        # window. An explicit caller limit still takes precedence.
+        if (
+            max_messages is None
+            and (self.max_messages or 0) > 0
+            and session.last_compaction is None
+            and session.messages
+            and (session.messages[0].metadata or {}).get("recent_excerpts")
+        ):
+            return self.max_messages + 1
+        return max_messages or self.max_messages
 
     def _working_history_view(self, session_id, max_messages=None):
         session = self._read_session_fresh(session_id)
-        history, start = session._working_history_with_start(max_messages or self.max_messages)
+        history, start = session._working_history_with_start(self._resume_limit(session, max_messages))
         checkpoint = session.last_compaction
         first_row = session.messages[start] if start < len(session.messages) else None
         return history, _CompactionView(start, first_row, checkpoint)

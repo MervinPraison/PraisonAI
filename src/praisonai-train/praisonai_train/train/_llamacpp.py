@@ -265,3 +265,128 @@ def benchmark(
         "accept_rate": parsed["accept_rate"],
         "mtp": bool(draft_gguf),
     }
+
+
+# --------------------------------------------------------------------------
+# Direct GGUF export: merged folder -> convert_hf_to_gguf.py -> llama-quantize.
+#
+# unsloth's save_pretrained_gguf writes a full BF16 GGUF before quantizing
+# (~1.07x the model on top of the 16-bit merge). Converting straight to q8_0
+# (or the requested type when the converter writes it) skips that file.
+# --------------------------------------------------------------------------
+_CONVERT_HINT = (
+    "llama.cpp's convert_hf_to_gguf.py not found. Clone llama.cpp "
+    "(https://github.com/ggml-org/llama.cpp), `pip install -r requirements.txt` in it, "
+    "and set LLAMA_CPP_DIR to the checkout (or LLAMA_CPP_CONVERT to the script)."
+)
+
+
+def _llama_cpp_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    env = os.environ.get("LLAMA_CPP_DIR")
+    if env:
+        dirs.append(Path(env).expanduser())
+    dirs += [Path.cwd() / "llama.cpp", Path.home() / "llama.cpp",
+             Path.home() / ".unsloth" / "llama.cpp"]
+    return dirs
+
+
+def find_convert_script() -> str:
+    """Locate llama.cpp's ``convert_hf_to_gguf.py`` (LLAMA_CPP_CONVERT, LLAMA_CPP_DIR,
+    ./llama.cpp, ~/llama.cpp, ~/.unsloth/llama.cpp)."""
+    env = os.environ.get("LLAMA_CPP_CONVERT")
+    if env and Path(env).is_file():
+        return str(Path(env))
+    for d in _llama_cpp_dirs():
+        candidate = d / "convert_hf_to_gguf.py"
+        if candidate.is_file():
+            return str(candidate)
+    raise RuntimeError(_CONVERT_HINT)
+
+
+def find_quantize_binary() -> str:
+    """Locate ``llama-quantize`` (LLAMA_CPP_BIN / PATH, then a llama.cpp checkout)."""
+    try:
+        return find_llama_binary("llama-quantize")
+    except RuntimeError:
+        pass
+    for d in _llama_cpp_dirs():
+        for candidate in (d / "build" / "bin" / "llama-quantize", d / "llama-quantize"):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    raise RuntimeError(_INSTALL_HINT.replace("binary not found", "llama-quantize not found"))
+
+
+def direct_route_available() -> bool:
+    """True when both the converter and llama-quantize can be found."""
+    try:
+        find_convert_script()
+        find_quantize_binary()
+    except RuntimeError:
+        return False
+    return True
+
+
+def build_convert_cmd(python: str, script: str, model_dir, outfile, outtype: str) -> List[str]:
+    return [str(python), str(script), str(model_dir), "--outfile", str(outfile),
+            "--outtype", str(outtype)]
+
+
+def build_quantize_cmd(binary: str, src, dst, quant: str) -> List[str]:
+    # Requantizing a q8_0 file needs --allow-requantize; harmless from f16/bf16.
+    return [str(binary), "--allow-requantize", str(src), str(dst), str(quant).upper()]
+
+
+def _run_step(cmd: List[str], what: str, run) -> None:
+    res = run(cmd, capture_output=True, text=True)
+    if getattr(res, "returncode", 1) != 0:
+        tail = (res.stderr or res.stdout or "").strip().splitlines()[-20:]
+        raise RuntimeError(f"{what} failed ({' '.join(cmd)}):\n" + "\n".join(tail))
+
+
+def export_gguf_direct(
+    merged_dir,
+    out_dir,
+    quant: str,
+    name: Optional[str] = None,
+    intermediate: str = "q8_0",
+    python: Optional[str] = None,
+    convert_script: Optional[str] = None,
+    quantize_bin: Optional[str] = None,
+    run=subprocess.run,
+) -> Path:
+    """Convert a merged 16-bit HF folder to ``<out_dir>/<name>.<QUANT>.gguf``.
+
+    Types the converter writes itself (f16, bf16, q8_0, f32) take one step.
+    Anything else converts to ``intermediate`` (q8_0, or f16 for the best
+    quality) and is then quantized; the intermediate file is removed after.
+    """
+    import sys
+
+    quant = str(quant or "q8_0").lower()
+    from ._export_preflight import CONVERT_OUTTYPES
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    stem = name or Path(str(merged_dir)).name or "model"
+    final = out / f"{stem}.{quant.upper()}.gguf"
+    script = convert_script or find_convert_script()
+    py = python or sys.executable
+    with tempfile.TemporaryDirectory(prefix=".gguf-", dir=out) as staging_dir:
+        staging = Path(staging_dir)
+        staged_final = staging / final.name
+        if quant in CONVERT_OUTTYPES:
+            _run_step(build_convert_cmd(py, script, merged_dir, staged_final, quant),
+                      "convert_hf_to_gguf.py", run)
+        else:
+            inter_type = str(intermediate or "q8_0").lower()
+            if inter_type not in CONVERT_OUTTYPES:
+                raise ValueError(f"gguf_intermediate '{intermediate}' must be one of "
+                                 f"{', '.join(sorted(CONVERT_OUTTYPES))}.")
+            quantizer = quantize_bin or find_quantize_binary()
+            inter = staging / f"{stem}.{inter_type.upper()}.intermediate.gguf"
+            _run_step(build_convert_cmd(py, script, merged_dir, inter, inter_type),
+                      "convert_hf_to_gguf.py", run)
+            _run_step(build_quantize_cmd(quantizer, inter, staged_final, quant),
+                      "llama-quantize", run)
+        staged_final.replace(final)
+    return final

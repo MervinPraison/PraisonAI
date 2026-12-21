@@ -1,11 +1,14 @@
-ollama_save: "true"
-ollama_push: "true"  # set "false" to keep the Ollama model local (no upload to ollama.com)
-huggingface_save: "true"
-train: "true"
+# Publishing is opt-in: nothing leaves this machine until you turn it on and
+# set the names to your own accounts.
+train: true
+huggingface_save: false        # true = push the merged model to hf_model_name
+ollama_save: false             # true = build an Ollama model named ollama_model
+ollama_push: false             # true = also upload it to ollama.com
+hf_model_name: "your-hf-username/my-finetune"
+ollama_model: "my-finetune"
 
-model_name: "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit"
-hf_model_name: "mervinpraison/llama-3.1-tamilan-8B-test"
-ollama_model: "mervinpraison/llama3.1-tamilan-test"
+# `praisonai-train models` lists what the installed unsloth can load.
+model_name: "unsloth/Qwen3-8B-unsloth-bnb-4bit"
 model_parameters: "8b"
 
 max_seq_length: 2048
@@ -30,7 +33,6 @@ loftq_config: null
 dataset:
   - name: "yahma/alpaca-cleaned"
     split_type: "train"
-    processing_func: "format_prompts"
     rename:
       input: "input"
       output: "output"
@@ -57,8 +59,14 @@ lr_scheduler_type: "linear"
 seed: 3407
 output_dir: "outputs"
 
-quantization_method:
-  - "q4_k_m"
+quantization_method: "q4_k_m"     # GGUF quant, used only when exporting
+# GGUF export route. unsloth (default) writes a 16-bit merge AND a full BF16 GGUF
+# before quantizing (~2.4x the model on disk). direct converts the merge with
+# llama.cpp straight to q8_0, then llama-quantize (needs LLAMA_CPP_DIR). Disk and
+# memory are checked first; unset switches to direct only when unsloth won't fit.
+# gguf_route: direct
+# model_size_gb: 70               # only if the model size can't be read
+# export_check_memory: true       # refuse a merge that won't fit in RAM
 
 # =====================================================================
 # Optional flexibility (all safe to omit — sensible defaults apply).

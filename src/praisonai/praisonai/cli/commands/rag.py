@@ -22,6 +22,19 @@ from contextlib import contextmanager
 app = typer.Typer(help="RAG (Retrieval Augmented Generation) commands")
 
 
+def _chroma_store_config(collection: str) -> dict:
+    """On-disk Chroma path (canonical + legacy fallback), same as unified retrieval."""
+    from praisonai_code.cli.configuration.paths import get_knowledge_store_path
+
+    return {
+        "provider": "chroma",
+        "config": {
+            "collection_name": collection,
+            "path": get_knowledge_store_path(collection),
+        },
+    }
+
+
 @contextmanager
 def rag_profiler(enabled: bool, profile_out: Optional[Path], profile_top: int = 20):
     """
@@ -39,6 +52,9 @@ def rag_profiler(enabled: bool, profile_out: Optional[Path], profile_top: int = 
 def rag_index(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection/index name"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (Chroma; same as query)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     chunking: str = typer.Option("recursive", "--chunking", help="Chunking strategy: token, sentence, recursive, semantic"),
     chunk_size: int = typer.Option(512, "--chunk-size", help="Chunk size in tokens"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
@@ -71,13 +87,7 @@ def rag_index(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                },
+                "vector_store": _chroma_store_config(collection),
                 # --chunking and --chunk-size were declared, shown in this
                 # command's own example, and never read: knowledge_config
                 # carried only vector_store, so Knowledge used its defaults
@@ -88,24 +98,21 @@ def rag_index(
                 },
             }
             
-            # Load config file if provided
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    file_config = yaml.safe_load(f)
-                    if "knowledge" in file_config:
-                        file_knowledge = file_config["knowledge"] or {}
-                        # A shallow update would let a file's "chunker" replace the
-                        # whole dict, silently dropping the explicit --chunking /
-                        # --chunk-size the user passed. Merge chunker key-by-key so
-                        # the file only overrides the fields it actually sets.
-                        cli_chunker = dict(knowledge_config["chunker"])
-                        file_chunker = file_knowledge.get("chunker")
-                        knowledge_config.update(file_knowledge)
-                        if isinstance(file_chunker, dict):
-                            cli_chunker.update(file_chunker)
-                            knowledge_config["chunker"] = cli_chunker
-            
+            from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
+
+            file_config = _load_config(config)
+            if "knowledge" in file_config:
+                file_knowledge = file_config["knowledge"] or {}
+                cli_chunker = dict(knowledge_config["chunker"])
+                file_chunker = file_knowledge.get("chunker")
+                knowledge_config.update(file_knowledge)
+                if isinstance(file_chunker, dict):
+                    cli_chunker.update(file_chunker)
+                    knowledge_config["chunker"] = cli_chunker
+            scope = resolve_scope(
+                file_config, user_id=user_id, agent_id=agent_id, run_id=run_id
+            )
+
             # Initialize Knowledge
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             failed = []
@@ -120,10 +127,17 @@ def rag_index(
                 for source in sources:
                     task = progress.add_task(f"Indexing {source}...", total=None)
                     try:
-                        result = knowledge.add(source)
+                        result = knowledge.add(source, **scope)
                         count = len(result.get("results", [])) if isinstance(result, dict) else 0
                         if count:
-                            console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
+                            if result.get("failed_chunks") or result.get("errors"):
+                                failed.append(source)
+                                console.print(
+                                    f"[yellow]![/yellow] Indexed {count} chunks from {source}, "
+                                    "but some files or chunks failed"
+                                )
+                            else:
+                                console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
                         else:
                             # Zero chunks is not success. Knowledge swallows per-file
                             # failures, so this is the only place a user can be told
@@ -139,8 +153,6 @@ def rag_index(
                     progress.remove_task(task)
             
             if failed:
-                # "Indexing complete!" printed unconditionally, so a run in
-                # which every source failed still ended green, exit 0.
                 console.print(
                     f"\n[bold red]Indexing finished with {len(failed)} "
                     f"failed source(s)[/bold red] Collection: {collection}"
@@ -154,7 +166,7 @@ def rag_index(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except typer.Exit:
             # The failed-source summary above already raised typer.Exit(1);
@@ -173,6 +185,9 @@ def rag_query(
     hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
     rerank: bool = typer.Option(False, "--rerank", help="Enable reranking of results"),
     citations: bool = typer.Option(True, "--citations/--no-citations", help="Include citations"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -203,13 +218,7 @@ def rag_query(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                }
+                "vector_store": _chroma_store_config(collection),
             }
             
             # Add hybrid retrieval config if enabled
@@ -219,16 +228,24 @@ def rag_query(
                 }
             
             # Load config file if provided
+            file_config = {}
             if config and config.exists():
                 import yaml
                 with open(config) as f:
-                    file_config = yaml.safe_load(f)
+                    loaded_config = yaml.safe_load(f)
+                if isinstance(loaded_config, dict):
+                    file_config = loaded_config
                     if "knowledge" in file_config:
                         knowledge_config.update(file_config["knowledge"])
-            
+            scope = {}
+            for key, flag in (("user_id", user_id), ("agent_id", agent_id), ("run_id", run_id)):
+                value = flag or file_config.get(key)
+                if value:
+                    scope[key] = str(value)
+
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-            
+
             # Determine retrieval strategy
             retrieval_strategy = RetrievalStrategy.HYBRID if hybrid else RetrievalStrategy.BASIC
             
@@ -245,9 +262,9 @@ def rag_query(
                 strategy_str = "hybrid (dense + BM25)" if hybrid else "dense"
                 rerank_str = " with reranking" if rerank else ""
                 console.print(f"[dim]Querying collection '{collection}' using {strategy_str}{rerank_str}, top_k={top_k}...[/dim]")
-            
-            result = rag.query(question)
-            
+
+            result = rag.query(question, **scope)
+
             # Display answer
             console.print(Panel(
                 Markdown(result.answer),
@@ -276,7 +293,7 @@ def rag_query(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")
@@ -317,13 +334,7 @@ def rag_chat(
         
         # Build config - use unified knowledge path
         knowledge_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": collection,
-                    "path": f"./.praison/knowledge/{collection}",
-                }
-            }
+            "vector_store": _chroma_store_config(collection),
         }
         
         # Add hybrid retrieval config if enabled
@@ -399,7 +410,7 @@ def rag_chat(
         
     except ImportError as e:
         console.print(f"[red]Error:[/red] Missing dependency: {e}")
-        console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+        console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]Error:[/red] {e}")
@@ -456,13 +467,7 @@ def rag_eval(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                }
+"vector_store": _chroma_store_config(collection)
             }
             
             # Initialize
@@ -547,7 +552,7 @@ def rag_eval(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except typer.Exit:
             raise
@@ -615,7 +620,7 @@ def rag_serve(
             from typing import List as TypingList, Optional as TypingOptional
         except ImportError:
             console.print("[red]Error:[/red] FastAPI/uvicorn not installed")
-            console.print("Install with: pip install 'praisonai[rag-api]'")
+            console.print("Install with: pip install 'praisonai\\[api]'")
             raise typer.Exit(1)
         
         try:
@@ -625,13 +630,7 @@ def rag_serve(
             
             # Build config - use unified knowledge path
             knowledge_config = {
-                "vector_store": {
-                    "provider": "chroma",
-                    "config": {
-                        "collection_name": collection,
-                        "path": f"./.praison/knowledge/{collection}",
-                    }
-                }
+"vector_store": _chroma_store_config(collection)
             }
             
             # Add hybrid retrieval config if enabled
@@ -874,7 +873,7 @@ def rag_serve(
             
         except ImportError as e:
             console.print(f"[red]Error:[/red] Missing dependency: {e}")
-            console.print("Install with: pip install 'praisonaiagents[knowledge]'")
+            console.print("Install with: pip install 'praisonaiagents\\[knowledge]'")
             raise typer.Exit(1)
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")

@@ -7,9 +7,14 @@ LLM model/provider based on task complexity, cost considerations, and model capa
 
 import os
 from praisonaiagents._logging import get_logger
-from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from dataclasses import dataclass, replace
 from enum import IntEnum
+from ..errors import PraisonAIError
+from .model_providers import DEFAULT_MODEL
+
+if TYPE_CHECKING:
+    from ..agent import Agent
 
 logger = get_logger(__name__)
 
@@ -33,6 +38,10 @@ class ModelProfile:
     supports_tools: bool = True
     supports_streaming: bool = True
 
+class _ModelSelectionError(ValueError, PraisonAIError):
+    """No configured profile supports a requested route."""
+
+
 class ModelRouter:
     """
     Intelligent model router that selects the best model based on task requirements.
@@ -48,28 +57,37 @@ class ModelRouter:
     DEFAULT_MODELS = [
         # Lightweight/cheap models for simple tasks
         ModelProfile(
+            name="gpt-6-luna",
+            provider="openai",
+            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
+            cost_per_1k_tokens=0.0003,  # Average of $0.0001 input, $0.0005 output ($0.10/$0.50 per 1M)
+            strengths=["speed", "cost-effective", "multimodal", "basic-reasoning"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1000000
+        ),
+        ModelProfile(
             name="gpt-4o-mini",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.00075,  # Average of $0.00015 input, $0.0006 output
+            cost_per_1k_tokens=0.000375,  # Average of $0.00015 input, $0.0006 output
             strengths=["speed", "cost-effective", "basic-reasoning"],
             capabilities=["text", "function-calling"],
             context_window=128000
         ),
         ModelProfile(
-            name="gemini/gemini-1.5-flash",
+            name="gemini/gemini-3.5-flash-lite",
             provider="google",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.000125,  # Very cost-effective
+            cost_per_1k_tokens=0.0014,  # Average of $0.0003 input, $0.0025 output ($0.30/$2.50 per 1M)
             strengths=["speed", "cost-effective", "multimodal"],
             capabilities=["text", "vision", "function-calling"],
             context_window=1048576
         ),
         ModelProfile(
-            name="claude-3-haiku-20240307",
+            name="claude-haiku-4-5-20251001",
             provider="anthropic",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
-            cost_per_1k_tokens=0.0008,  # Average of $0.00025 input, $0.00125 output
+            cost_per_1k_tokens=0.003,  # Average of $0.001 input, $0.005 output ($1/$5 per 1M)
             strengths=["speed", "instruction-following"],
             capabilities=["text", "function-calling"],
             context_window=200000
@@ -77,19 +95,19 @@ class ModelRouter:
         
         # Mid-tier models for moderate complexity
         ModelProfile(
-            name="gpt-4o-mini",
+            name="gpt-4o",
             provider="openai",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
-            cost_per_1k_tokens=0.0075,  # Average of $0.0025 input, $0.01 output
+            cost_per_1k_tokens=0.00625,  # Average of $0.0025 input, $0.01 output
             strengths=["reasoning", "code-generation", "general-purpose"],
             capabilities=["text", "vision", "function-calling"],
             context_window=128000
         ),
         ModelProfile(
-            name="claude-3-5-sonnet-20241022",
+            name="claude-sonnet-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.009,  # Average of $0.003 input, $0.015 output
+            cost_per_1k_tokens=0.006,  # Average of $0.002 input, $0.01 output ($2/$10 per 1M)
             strengths=["reasoning", "code-generation", "analysis", "writing"],
             capabilities=["text", "vision", "function-calling"],
             context_window=200000
@@ -97,19 +115,19 @@ class ModelRouter:
         
         # High-end models for complex tasks
         ModelProfile(
-            name="gemini/gemini-1.5-pro",
+            name="gemini/gemini-3.8-flash",
             provider="google",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.00625,  # Average of $0.00125 input, $0.005 output
+            cost_per_1k_tokens=0.00225,  # Average of $0.00075 input, $0.00375 output ($0.75/$3.75 per 1M)
             strengths=["reasoning", "long-context", "multimodal"],
             capabilities=["text", "vision", "function-calling"],
             context_window=2097152  # 2M context
         ),
         ModelProfile(
-            name="claude-3-opus-20240229",
+            name="claude-opus-5-5",
             provider="anthropic",
             complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.045,  # Average of $0.015 input, $0.075 output
+            cost_per_1k_tokens=0.012,  # Average of $0.004 input, $0.02 output ($4/$20 per 1M)
             strengths=["deep-reasoning", "complex-analysis", "creative-writing"],
             capabilities=["text", "vision", "function-calling"],
             context_window=200000
@@ -142,7 +160,7 @@ class ModelRouter:
             preferred_providers: List of preferred providers in order
         """
         self.models = models or self.DEFAULT_MODELS
-        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', 'gpt-4o-mini')
+        self.default_model = default_model or os.getenv('OPENAI_MODEL_NAME', DEFAULT_MODEL)
         self.cost_threshold = cost_threshold
         self.preferred_providers = preferred_providers or []
         
@@ -218,13 +236,34 @@ class ModelRouter:
         # Default to moderate
         return TaskComplexity.MODERATE
     
+    def _filter_candidates(
+        self,
+        pool: List[ModelProfile],
+        required_capabilities: Optional[List[str]] = None,
+        tools_required: Optional[List[str]] = None,
+        context_size: Optional[int] = None,
+    ) -> List[ModelProfile]:
+        candidates = list(pool)
+        if required_capabilities:
+            candidates = [
+                m for m in candidates
+                if all(cap in m.capabilities for cap in required_capabilities)
+            ]
+        if tools_required:
+            candidates = [m for m in candidates if m.supports_tools]
+        if context_size:
+            candidates = [m for m in candidates if m.context_window >= context_size]
+        if self.cost_threshold is not None:
+            candidates = [m for m in candidates if m.cost_per_1k_tokens <= self.cost_threshold]
+        return candidates
+
     def select_model(
         self,
         task_description: str,
         required_capabilities: Optional[List[str]] = None,
         tools_required: Optional[List[str]] = None,
         context_size: Optional[int] = None,
-        budget_conscious: bool = True
+        budget_conscious: bool = True,
     ) -> str:
         """
         Select the most appropriate model for a given task.
@@ -239,39 +278,78 @@ class ModelRouter:
         Returns:
             Model name string to use
         """
+        return self._select_model(
+            task_description, required_capabilities, tools_required, context_size, budget_conscious
+        )
+
+    def _select_model(
+        self,
+        task_description: str,
+        required_capabilities: Optional[List[str]] = None,
+        tools_required: Optional[List[str]] = None,
+        context_size: Optional[int] = None,
+        budget_conscious: bool = True,
+        *,
+        allowed_models: Optional[List[str]] = None,
+    ) -> str:
+        """Select among declared profiles when RouterAgent limits the model pool."""
         # Analyze task complexity
         complexity = self.analyze_task_complexity(task_description, tools_required, context_size)
-        
-        # Get candidate models for this complexity level
-        candidates = self._models_by_complexity.get(complexity, [])
-        
-        if not candidates:
-            logger.warning(f"No models found for complexity {complexity}, using default")
-            return self.default_model
-        
-        # Filter by required capabilities
-        if required_capabilities:
-            candidates = [
-                m for m in candidates
-                if all(cap in m.capabilities for cap in required_capabilities)
+
+        if allowed_models is not None:
+            allowed_names = list(dict.fromkeys(allowed_models))
+            allowed_profiles = []
+            for name in allowed_names:
+                profile = self.get_model_info(name)
+                if profile is not None:
+                    allowed_profiles.append(profile)
+            tier_matches = [
+                m for m in allowed_profiles
+                if m.complexity_range[0].value <= complexity.value <= m.complexity_range[1].value
             ]
-        
-        # Filter by tool support if needed
-        if tools_required:
-            candidates = [m for m in candidates if m.supports_tools]
-        
-        # Filter by context window if specified
-        if context_size:
-            candidates = [m for m in candidates if m.context_window >= context_size]
-        
-        # Filter by cost threshold if specified
-        if self.cost_threshold:
-            candidates = [m for m in candidates if m.cost_per_1k_tokens <= self.cost_threshold]
-        
-        if not candidates:
-            logger.warning("No models meet all criteria, using default")
-            return self.default_model
-        
+            candidates = self._filter_candidates(
+                tier_matches, required_capabilities, tools_required, context_size
+            )
+            if not candidates:
+                # No configured model covers this exact tier: relax only the
+                # complexity tier and pick the nearest configured tier, never
+                # restoring models rejected by mandatory filters.
+                fallback_pool = self._filter_candidates(
+                    allowed_profiles, required_capabilities, tools_required, context_size
+                )
+                if not fallback_pool:
+                    raise _ModelSelectionError(
+                        f"No allowed model in {allowed_names} satisfies the required constraints "
+                        f"(capabilities={required_capabilities}, tools={bool(tools_required)}, "
+                        f"context_size={context_size}, cost_threshold={self.cost_threshold})"
+                    )
+
+                def _complexity_distance(profile: ModelProfile) -> int:
+                    lo, hi = profile.complexity_range
+                    if complexity.value < lo.value:
+                        return lo.value - complexity.value
+                    if complexity.value > hi.value:
+                        return complexity.value - hi.value
+                    return 0
+
+                min_dist = min(_complexity_distance(m) for m in fallback_pool)
+                candidates = [m for m in fallback_pool if _complexity_distance(m) == min_dist]
+        else:
+            # Get candidate models for this complexity level
+            candidates = self._models_by_complexity.get(complexity, [])
+
+            if not candidates:
+                logger.warning(f"No models found for complexity {complexity}, using default")
+                return self.default_model
+
+            candidates = self._filter_candidates(
+                candidates, required_capabilities, tools_required, context_size
+            )
+
+            if not candidates:
+                logger.warning("No models meet all criteria, using default")
+                return self.default_model
+
         # Sort by selection criteria
         if budget_conscious:
             # Sort by cost (ascending)
@@ -279,7 +357,7 @@ class ModelRouter:
         else:
             # Sort by capability (descending complexity)
             candidates.sort(key=lambda m: m.complexity_range[1].value, reverse=True)
-        
+
         # Apply provider preferences
         if self.preferred_providers:
             for provider in self.preferred_providers:
@@ -287,19 +365,27 @@ class ModelRouter:
                     if model.provider == provider:
                         logger.info(f"Selected model: {model.name} (complexity: {complexity}, cost: ${model.cost_per_1k_tokens}/1k tokens)")
                         return model.name
-        
+
         # Return the best candidate
         selected = candidates[0]
         logger.info(f"Selected model: {selected.name} (complexity: {complexity}, cost: ${selected.cost_per_1k_tokens}/1k tokens)")
         return selected.name
     
     def get_model_info(self, model_name: str) -> Optional[ModelProfile]:
-        """Get profile information for a specific model"""
-        return self._model_by_name.get(model_name)
+        """Get a model's profile, including a matching provider-qualified name."""
+        profile = self._model_by_name.get(model_name)
+        if profile is not None or not isinstance(model_name, str):
+            return profile
+        provider, separator, bare_name = model_name.partition("/")
+        if separator:
+            profile = self._model_by_name.get(bare_name)
+            if profile is not None and provider.lower() == profile.provider.lower():
+                return replace(profile, name=model_name)
+        return None
     
     def estimate_cost(self, model_name: str, estimated_tokens: int) -> float:
         """Estimate the cost for a given model and token count"""
-        model = self._model_by_name.get(model_name)
+        model = self.get_model_info(model_name)
         if not model:
             return 0.0
         return (model.cost_per_1k_tokens * estimated_tokens) / 1000

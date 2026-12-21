@@ -66,8 +66,11 @@ class ProjectSessionStore(DefaultSessionStore):
         self.project_id = get_project_id(project_path)
         self.project_name = get_project_name(project_path)
         
-        # Use project-specific session directory
-        project_session_dir = get_project_sessions_dir(project_path)
+        # Use project-specific session directory, built from the id resolved
+        # above rather than resolving the project identity a second time.
+        from praisonaiagents.paths import get_sessions_dir
+
+        project_session_dir = get_sessions_dir() / f"projects/{self.project_id}"
 
         # Discoverability for pre-existing path-scoped sessions: if the resolved
         # (git-aware) id differs from the legacy resolved-path hash and only the
@@ -76,8 +79,6 @@ class ProjectSessionStore(DefaultSessionStore):
         try:
             legacy_id = get_legacy_project_id(project_path)
             if legacy_id != self.project_id:
-                from praisonaiagents.paths import get_sessions_dir
-
                 legacy_dir = get_sessions_dir() / f"projects/{legacy_id}"
                 _migrate_legacy_sessions(Path(project_session_dir), legacy_dir)
         except Exception:

@@ -211,7 +211,7 @@ def ui(
     single-page chat experience.
 
     For the full dashboard with agents, memory, knowledge, etc.,
-    use: praisonai claw
+    use: praisonai dashboard
 
     Examples:
         praisonai ui

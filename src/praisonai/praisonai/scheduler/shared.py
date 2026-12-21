@@ -10,6 +10,11 @@ logger = logging.getLogger(__name__)
 # schedule that degrades to a coarse interval is visible without log spam.
 _CRON_WARNING_EMITTED = False
 
+# Strong references to fire-and-forget callback tasks scheduled by safe_call().
+# The event loop only holds tasks weakly, so an unreferenced task can be
+# garbage-collected mid-await. Each task removes itself when done.
+_PENDING_CALLBACK_TASKS: set = set()
+
 
 def _warn_cron_unavailable() -> None:
     """Warn once that cron degrades to a coarse interval without ``croniter``.
@@ -289,12 +294,16 @@ def safe_call(cb, *args) -> None:
                 except Exception as e:
                     log.error("Scheduler async callback raised: %s", e)
             else:
-                # Running loop exists, schedule as task
+                # Running loop exists, schedule as task and keep a strong
+                # reference until it finishes (see _PENDING_CALLBACK_TASKS).
                 task = loop.create_task(result)
-                task.add_done_callback(
-                    lambda t: t.exception() and log.error(
-                        "Scheduler async callback raised: %s", t.exception()
-                    )
-                )
+                _PENDING_CALLBACK_TASKS.add(task)
+
+                def _on_done(t):
+                    _PENDING_CALLBACK_TASKS.discard(t)
+                    if not t.cancelled() and t.exception() is not None:
+                        log.error("Scheduler async callback raised: %s", t.exception())
+
+                task.add_done_callback(_on_done)
     except Exception as e:
         log.error("Scheduler callback raised: %s", e)

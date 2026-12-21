@@ -1,10 +1,8 @@
 """End-to-end tests for the training routes, against a real engine process.
 
-The engine is spawned exactly as the Tauri shell spawns it, the port is read
-from the line it announces on stdout, and every assertion goes over loopback
-HTTP. Nothing here is mocked: an earlier lifecycle suite in this repo silently
-skipped all eleven of its tests for months because it probed for the engine in
-a way that could not work, so these fail loudly rather than skip.
+The engine runs in a subprocess with a temporary data directory and its file
+credential store. Tests read the announced port and exercise real HTTP routes
+over loopback.
 """
 
 import atexit
@@ -20,10 +18,20 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
-ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+ENGINE_DIR = pathlib.Path(__file__).resolve().parent
+ENGINE_START = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import server
+
+server._SECRETS = server.FileSecretStore(server.DATA_DIR)
+server.main()
+"""
 PORT_MARKER = "PRAISONAI_PORT="
 
 
@@ -36,9 +44,13 @@ class EngineProcess:
                    PRAISONAI_DESKTOP_HOME=self.home,
                    PRAISONAI_TRAIN_CMD=train_cmd)
         self.proc = subprocess.Popen(
-            [sys.executable, "-u", ENGINE], env=env,
+            [sys.executable, "-u", "-c", ENGINE_START, str(ENGINE_DIR)], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.port = self._await_port()
+        try:
+            self.port = self._await_port()
+        except BaseException:
+            self.close()
+            raise
 
     def _await_port(self, timeout=60):
         deadline = time.time() + timeout
@@ -89,7 +101,10 @@ class EngineProcess:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        shutil.rmtree(self.home, ignore_errors=True)
+            self.proc.wait()
+        finally:
+            self.proc.stdout.close()
+            shutil.rmtree(self.home, ignore_errors=True)
 
 
 _SCRIPTS = tempfile.mkdtemp(prefix="praison-train-scripts-")
@@ -355,6 +370,27 @@ class MethodPreflight(unittest.TestCase):
                                             reward_funcs=["mod:fn"])})
         self.assertEqual(status, 200, body)
 
+    def test_rloo_needs_reward_functions_like_grpo(self):
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="rloo")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("reward_funcs", body.get("error", ""))
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="rloo",
+                                            reward_funcs=["mod:fn"])})
+        self.assertEqual(status, 200, body)
+
+    def test_distill_needs_a_teacher_model_and_the_form_collects_it(self):
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="distill")})
+        self.assertEqual(status, 400, body)
+        self.assertIn("teacher_model", body.get("error", ""))
+        self.assertNotIn("command line", body["error"])  # the form has the field
+        status, body = self.engine.request(
+            "/train/start", {"config": dict(CONFIG, method="distill",
+                                            teacher_model="org/teacher")})
+        self.assertEqual(status, 200, body)
+
     def test_the_default_method_still_starts(self):
         status, body = self.engine.request("/train/start", {"config": CONFIG})
         self.assertEqual(status, 200, body)
@@ -365,6 +401,33 @@ class MethodPreflight(unittest.TestCase):
         status, body = self.engine.request(
             "/train/start", {"config": dict(CONFIG, method="dpo")})
         self.assertEqual(status, 200, body)
+
+
+class EnvironmentPreflight(unittest.TestCase):
+    """POST /train/preflight answers before Start, and starts nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        # PRAISONAI_TRAIN_CMD is set, so the engine must not judge its own torch.
+        cls.engine = EngineProcess(_python("print('ok')"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def test_a_missing_dataset_file_is_reported_without_starting_training(self):
+        missing = os.path.join(self.engine.home, "absent.jsonl")
+        status, body = self.engine.request("/train/preflight", {"config": {
+            "model_name": "unsloth/Qwen3-8B", "dataset": [{"name": missing}]}})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(any("not found" in p for p in body["problems"]), body)
+        self.assertTrue(any("skipped" in w for w in body["warnings"]), body)
+        _, runs = self.engine.request("/train/runs")
+        self.assertEqual(runs["runs"], [])            # a check is not a run
+
+    def test_a_config_that_is_not_an_object_is_refused(self):
+        status, body = self.engine.request("/train/preflight", {"config": ["x"]})
+        self.assertEqual(status, 400, body)
 
 
 class TrainConcurrency(unittest.TestCase):
@@ -409,6 +472,91 @@ class TrainConcurrency(unittest.TestCase):
         status, body = self.engine.request("/health")
         self.assertEqual(status, 200, "the engine died with the run it stopped")
         self.assertIsNone(self.engine.proc.poll(), "the engine process exited")
+
+
+class GgufExportRoutes(unittest.TestCase):
+    """POST /train/export/<run> then poll GET /train/export?run=<run>."""
+
+    # One script plays both subcommands, as praisonai_train does.
+    FIXTURE = (
+        "import os, sys\n"
+        "if sys.argv[1] == 'llm':\n"
+        "    os.makedirs('lora_model')\n"
+        "    sys.exit(0)\n"
+        "model = sys.argv[sys.argv.index('--model-dir') + 1]\n"
+        "quant = sys.argv[sys.argv.index('--quant') + 1]\n"
+        "if quant == 'q8_0':\n"
+        "    print('llama.cpp could not be built')\n"
+        "    sys.exit(1)\n"
+        "if quant == 'q5_k_m':\n"
+        "    os.makedirs(os.path.join(model, 'gguf_gguf'), exist_ok=True)\n"
+        "    open(os.path.join(model, 'gguf_gguf', 'model.Q5_K_M.gguf'), 'wb').write(b'GGUF')\n"
+        "    sys.exit(0)\n"
+        "os.makedirs(os.path.join(model, 'gguf'), exist_ok=True)\n"
+        "open(os.path.join(model, 'gguf', 'model.Q4_K_M.gguf'), 'wb').write(b'GGUF')\n")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = EngineProcess(_python(cls.FIXTURE) + " llm")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close()
+
+    def _finished_run(self):
+        status, body = self.engine.request("/train/start", {"config": CONFIG})
+        self.assertEqual(status, 200, body)
+        run_id = body["run"]["id"]
+        self.assertTrue(_wait(lambda: (self.engine.request("/train/status")[1]
+                                       .get("run") or {}).get("state") == "done"))
+        return run_id
+
+    def _exported(self, run_id, quant):
+        status, body = self.engine.request(f"/train/export/{run_id}", {"quant": quant})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["export"]["state"], "running")
+        poll = lambda: self.engine.request(f"/train/export?run={run_id}")[1]["export"]
+        self.assertTrue(_wait(lambda: poll()["state"] != "running"))
+        return poll()
+
+    def test_a_finished_run_exports_and_reports_the_gguf(self):
+        export = self._exported(self._finished_run(), "q4_k_m")
+        self.assertEqual(export["state"], "done", export)
+        self.assertTrue(export["artifacts"][0].endswith("model.Q4_K_M.gguf"), export)
+        self.assertTrue(export["output_dir"].endswith(os.sep + "gguf"), export)
+
+    def test_unsloth_gguf_gguf_route_exports_and_reports_actual_output_dir(self):
+        export = self._exported(self._finished_run(), "q5_k_m")
+        self.assertEqual(export["state"], "done", export)
+        self.assertTrue(export["artifacts"][0].endswith("model.Q5_K_M.gguf"), export)
+        self.assertTrue(export["output_dir"].endswith(os.sep + "gguf_gguf"), export)
+
+    def test_symlinked_gguf_gguf_route_is_refused(self):
+        run_id = self._finished_run()
+        outside = tempfile.mkdtemp(prefix="praison-route-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        link_path = os.path.join(self.engine.home, "runs", run_id, "lora_model", "gguf_gguf")
+        try:
+            os.symlink(outside, link_path)
+        except OSError:
+            self.skipTest("symlinks unavailable in this environment")
+        status, body = self.engine.request(f"/train/export/{run_id}", {"quant": "q5_k_m"})
+        self.assertEqual(status, 400, body)
+        self.assertIn("inside the trained model folder", body.get("error", ""))
+
+    def test_a_failed_export_reports_the_exporter_message(self):
+        export = self._exported(self._finished_run(), "q8_0")
+        self.assertEqual(export["state"], "failed")
+        self.assertIn("llama.cpp", export["error"])
+
+    def test_unknown_runs_and_bad_quants_are_refused(self):
+        status, _ = self.engine.request("/train/export/no-such-run", {"quant": "q4_k_m"})
+        self.assertEqual(status, 404)
+        status, _ = self.engine.request("/train/export?run=no-such-run")
+        self.assertEqual(status, 404)
+        status, body = self.engine.request(
+            f"/train/export/{self._finished_run()}", {"quant": "iq1_s"})
+        self.assertEqual(status, 400, body)
 
 
 class ChatsListing(unittest.TestCase):
@@ -554,6 +702,157 @@ class DeleteChats(unittest.TestCase):
         status, body = self.engine.request("/chats/..", method="DELETE")
         self.assertEqual(status, 400, body)
         self.assertFalse(body.get("ok", True))
+
+
+class ShutdownStopsExport(unittest.TestCase):
+    """_stop_everything must still call stop_export() even if stop() raises."""
+
+    def test_stop_export_runs_even_when_stop_raises(self):
+        if str(ENGINE_DIR) not in sys.path:
+            sys.path.insert(0, str(ENGINE_DIR))
+        import server
+
+        calls = []
+
+        class FlakyTrainer:
+            def stop(self):
+                calls.append("stop")
+                raise RuntimeError("stop failed")
+
+            def stop_export(self):
+                calls.append("stop_export")
+
+        previous = server._TRAINER
+        server._TRAINER = FlakyTrainer()
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                server._stop_everything()
+        finally:
+            server._TRAINER = previous
+
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(calls, ["stop", "stop_export"])
+
+    def test_parent_watchdog_exit_preserves_training_and_attempts_export_cleanup(self):
+        if str(ENGINE_DIR) not in sys.path:
+            sys.path.insert(0, str(ENGINE_DIR))
+        import server
+
+        events = []
+        trainer = mock.Mock(spec=["stop", "stop_export"])
+
+        def failed_export_cleanup():
+            events.append("stop_export")
+            raise RuntimeError("export cleanup failed")
+
+        trainer.stop_export.side_effect = failed_export_cleanup
+        with (
+            mock.patch.object(server, "_TRAINER", trainer),
+            mock.patch.object(server, "clear_lock", side_effect=lambda: events.append("clear_lock")),
+            mock.patch.object(server, "clear_engine_token", side_effect=lambda: events.append("clear_token")),
+            mock.patch.object(server.os, "_exit", side_effect=lambda code: events.append(("os._exit", code))),
+        ):
+            server._parent_watchdog_exit()
+
+        trainer.stop.assert_not_called()
+        trainer.stop_export.assert_called_once_with()
+        self.assertEqual(events, ["stop_export", "clear_lock", "clear_token", ("os._exit", 0)])
+
+    @unittest.skipIf(os.name == "nt", "POSIX stdin pipe EOF watchdog; Windows uses Job Objects")
+    def test_parent_stdin_eof_stops_live_export_subprocess(self):
+        pid_dir = tempfile.mkdtemp(prefix="praison-export-wd-pid-")
+        self.addCleanup(shutil.rmtree, pid_dir, True)
+        pidfile = os.path.join(pid_dir, "export.pid")
+        home = tempfile.mkdtemp(prefix="praison-export-wd-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+
+        fixture = (
+            "import os, sys, time\n"
+            "if sys.argv[1] == 'llm':\n"
+            "    os.makedirs('lora_model', exist_ok=True)\n"
+            "    sys.exit(0)\n"
+            f"open({pidfile!r}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(300)\n"
+        )
+        train_cmd = _python(fixture) + " llm"
+        env = dict(
+            os.environ,
+            PRAISONAI_DESKTOP_HOME=home,
+            PRAISONAI_TRAIN_CMD=train_cmd,
+            EXIT_WITH_PARENT="1",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", ENGINE_START, str(ENGINE_DIR)],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        export_pid = None
+        try:
+            port = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("engine exited before announcing a port")
+                if PORT_MARKER in line:
+                    port = int(line.split(PORT_MARKER, 1)[1].strip())
+                    break
+            self.assertIsNotNone(port)
+
+            def req(path, payload=None):
+                data = json.dumps(payload).encode() if payload is not None else None
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=data,
+                    method="POST" if data is not None else "GET",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(request, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read() or b"{}")
+
+            status, body = req("/train/start", {"config": CONFIG})
+            self.assertEqual(status, 200, body)
+            run_id = body["run"]["id"]
+            self.assertTrue(_wait(lambda: (req("/train/status")[1].get("run") or {}).get("state") == "done"))
+
+            status, body = req(f"/train/export/{run_id}", {"quant": "q4_k_m"})
+            self.assertEqual(status, 200, body)
+            self.assertTrue(_wait(lambda: os.path.exists(pidfile) and bool(pathlib.Path(pidfile).read_text().strip())))
+            export_pid = int(pathlib.Path(pidfile).read_text().strip())
+
+            # Closing stdin simulates parent shell death / crash (EXIT_WITH_PARENT=1).
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=15), 0)
+
+            def _alive(pid):
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    return True
+
+            self.assertTrue(
+                _wait(lambda: not _alive(export_pid), 10),
+                f"the GGUF exporter (pid {export_pid}) outlived parent stdin EOF",
+            )
+        finally:
+            if export_pid is not None:
+                try:
+                    os.kill(export_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
 
 
 if __name__ == "__main__":

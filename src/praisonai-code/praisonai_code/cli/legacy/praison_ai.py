@@ -682,7 +682,7 @@ class PraisonAI:
                 _launch_aiui_app("ui_realtime", "ui_realtime", 8085, "127.0.0.1", None, False, "Realtime Voice")
             except ImportError:
                 print("\033[91mERROR: Realtime UI is not installed.\033[0m")
-                print('Install with: pip install "praisonai[ui]"')
+                print('Install with: pip install "praisonai\\[ui]"')
                 sys.exit(1)
             return
 
@@ -691,15 +691,21 @@ class PraisonAI:
             call_available = importlib.util.find_spec("praisonai.api.call") is not None
             if not call_available:
                 print("[red]ERROR: Call feature is not installed. Install with:[/red]")
-                print("\npip install \"praisonai[call]\"\n")
+                print("\npip install \"praisonai\\[call]\"\n")
                 return
             _get_call_module().main(_build_call_args(args))
             return
 
         if args.command == 'train':
+            if 'init' in sys.argv:
+                # `train init` installs the training environment, so it must run
+                # before the dependency check that exists to point people at it.
+                _get_setup_conda_env_main()()
+                print("All packages installed")
+                return
             if not TRAIN_AVAILABLE:
                 print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                print("\npip install \"praisonai[train]\"")
+                print("\npip install \"praisonai\\[train]\"")
                 print("Or run: praisonai train init\n")
                 sys.exit(1)
             config_yaml_destination = os.path.join(os.getcwd(), 'config.yaml')
@@ -735,12 +741,11 @@ class PraisonAI:
                 config["huggingface_save"] = "true"
             if args.ollama:
                 config["ollama_save"] = "true"
-
-            if 'init' in sys.argv:
-                setup_conda_main = _get_setup_conda_env_main()
-                setup_conda_main()
-                print("All packages installed")
-                return
+            if args.hf or args.ollama:
+                # The trainer subprocess reads config.yaml, not this dict:
+                # publishing asked for on the command line must be in the file.
+                with open('config.yaml', 'w') as f:
+                    yaml.dump(config, f, default_flow_style=False, indent=2)
 
             # Check if conda is available and environment exists
             conda_available = True
@@ -1091,7 +1096,7 @@ class PraisonAI:
             import importlib.util
             if not importlib.util.find_spec("praisonai.api.call"):
                 print("[red]ERROR: Call feature is not installed. Install with:[/red]")
-                print("\npip install \"praisonai[call]\"\n")
+                print("\npip install \"praisonai\\[call]\"\n")
                 sys.exit(1)
             
             call_args = _build_call_args(args)
@@ -1122,14 +1127,18 @@ class PraisonAI:
                     _launch_aiui_app("ui_realtime", "ui_realtime", 8085, "127.0.0.1", None, False, "Realtime Voice")
                 except ImportError:
                     print("\033[91mERROR: Realtime UI is not installed.\033[0m")
-                    print('Install with: pip install "praisonai[ui]"')
+                    print('Install with: pip install "praisonai\\[ui]"')
                     sys.exit(1)
                 sys.exit(0)
 
             elif args.command == 'train':
+                if 'init' in sys.argv:
+                    _get_setup_conda_env_main()()
+                    print("All packages installed")
+                    sys.exit(0)
                 if not TRAIN_AVAILABLE:
                     print("[red]ERROR: Training dependencies not installed. Install with:[/red]")
-                    print("\npip install \"praisonai[train]\"")
+                    print("\npip install \"praisonai\\[train]\"")
                     print("Or run: praisonai train init\n")
                     sys.exit(1)
                 package_root = os.path.dirname(os.path.abspath(__file__))
@@ -1622,7 +1631,7 @@ class PraisonAI:
             
             
             elif args.command == 'claw':
-                # Claw command - PraisonAI Dashboard (same app as `praisonai dashboard`)
+                # Deprecated alias of `praisonai dashboard` (prints a notice)
                 # Routes to Typer CLI for claw command (launches AIUI dashboard)
                 from ..app import app as typer_app, register_commands
                 register_commands()
@@ -1729,11 +1738,11 @@ class PraisonAI:
                 if not list_framework_choices():
                     print("[red]ERROR: No framework adapter is installed.[/red]")
                     print("\npip install praisonaiagents  # native PraisonAI")
-                    print("pip install \"praisonai-frameworks[crewai]\"  # CrewAI")
-                    print("pip install \"praisonai-frameworks[autogen]\"  # AutoGen")
-                    print("pip install \"praisonai-frameworks[openai-agents]\"  # OpenAI Agents SDK")
-                    print("pip install \"praisonai-frameworks[agno]\"  # Agno")
-                    print("pip install \"praisonai-frameworks[google-adk]\"  # Google ADK\n")
+                    print("pip install \"praisonai-frameworks\\[crewai]\"  # CrewAI")
+                    print("pip install \"praisonai-frameworks\\[autogen]\"  # AutoGen")
+                    print("pip install \"praisonai-frameworks\\[openai-agents]\"  # OpenAI Agents SDK")
+                    print("pip install \"praisonai-frameworks\\[agno]\"  # Agno")
+                    print("pip install \"praisonai-frameworks\\[google-adk]\"  # Google ADK\n")
                     sys.exit(1)
             except ImportError:
                 if not CREWAI_AVAILABLE and not AUTOGEN_AVAILABLE and not PRAISONAI_AVAILABLE:
@@ -2005,6 +2014,8 @@ class PraisonAI:
         tool_timeout = getattr(self.args, 'tool_timeout', None)
         if tool_timeout is not None:
             cli_config['tool_timeout'] = tool_timeout
+            if getattr(self.args, '_tool_timeout_explicit', False):
+                cli_config['_tool_timeout_explicit'] = True
         
         # Extract --tool-retry-* flags for retry policy
         retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)
@@ -2294,7 +2305,7 @@ class PraisonAI:
                     goal=agent_config.get('goal', ''),
                     backstory=agent_config.get('backstory', ''),
                     instructions=agent_config.get('instructions', ''),
-                    llm=agent_config.get('llm', 'gpt-4o-mini'), output="minimal"
+                    llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)
@@ -2515,7 +2526,7 @@ class PraisonAI:
                 ui_name="Agents Dashboard"
             )
         except ImportError:
-            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai[ui]\"' to use the agents dashboard.")
+            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai\\[ui]\"' to use the agents dashboard.")
 
     def handle_memory_command(self, *args, **kwargs):
         from praisonai_code._wrapper_bridge import import_wrapper_module

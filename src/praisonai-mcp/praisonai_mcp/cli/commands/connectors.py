@@ -92,7 +92,7 @@ def connectors_sync(
     name: Optional[str] = typer.Argument(None, help="Connector name (omit to sync all)"),
     timeout: float = typer.Option(30.0, "--timeout", "-t", help="Timeout in seconds"),
 ):
-    """Sync tool schemas from configured connectors to the local index."""
+    """Sync tools to the local index. Exit with code 1 if any connector fails."""
     mcp_sync(server=name, timeout=timeout)
 
 @app.command("tools")

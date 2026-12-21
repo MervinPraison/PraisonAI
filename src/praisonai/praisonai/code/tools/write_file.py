@@ -122,17 +122,22 @@ def write_file(
                 }
         
         # Preserve line endings if file exists
+        write_newline = None
         if file_existed:
             try:
-                with open(abs_path, 'r', encoding=encoding, errors='replace') as f:
+                # newline='' keeps '\r\n' visible; the default mode would
+                # translate it to '\n' and the file would always look LF.
+                with open(abs_path, 'r', encoding=encoding, errors='replace', newline='') as f:
                     original_content = f.read()
                 original_line_ending = detect_line_ending(original_content)
                 processed_content = normalize_line_endings(processed_content, original_line_ending)
+                # Endings are already final; write them without translation.
+                write_newline = ''
             except Exception:
                 pass  # If we can't read, just use the content as-is
         
         # Write the file
-        atomic_write(abs_path, processed_content, encoding=encoding)
+        atomic_write(abs_path, processed_content, encoding=encoding, newline=write_newline)
         
         return {
             'success': True,

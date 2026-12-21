@@ -36,14 +36,18 @@ def mod():
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.path.normpath(
         os.path.join(here, "..", "..", "..", "praisonai_train", "train_vision.py"))
-    for name in ("torch", "unsloth", "transformers", "datasets", "trl", "peft"):
-        module = types.ModuleType(name)
-        module.__version__ = "0.0-stub"
-        sys.modules.setdefault(name, module)
-    spec = importlib.util.spec_from_file_location("train_vision_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    # The stubs are removed after this module's tests: a stub `datasets` left in
+    # sys.modules broke every later test that imports the real one.
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("torch", "unsloth", "transformers", "datasets", "trl", "peft"):
+            if name not in sys.modules:
+                module = types.ModuleType(name)
+                module.__version__ = "0.0-stub"
+                patch.setitem(sys.modules, name, module)
+        spec = importlib.util.spec_from_file_location("train_vision_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
 
 
 @pytest.fixture(scope="module")

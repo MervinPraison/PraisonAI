@@ -56,7 +56,7 @@ def app_command(
         from praisonaiagents import AgentOSConfig
     except ImportError as e:
         console.print(f"[red]Error importing AgentOS: {e}[/red]")
-        console.print("[yellow]Install with: pip install praisonai[api][/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
         raise click.Abort()
     
     # Load agents from config file if provided
@@ -95,7 +95,7 @@ def app_command(
         agent_app.serve()
     except ImportError as e:
         console.print(f"[red]Missing dependency: {e}[/red]")
-        console.print("[yellow]Install with: pip install praisonai[api][/yellow]")
+        console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
         raise click.Abort()
     except Exception as e:
         console.print(f"[red]Error starting server: {e}[/red]")

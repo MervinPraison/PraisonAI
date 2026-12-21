@@ -300,6 +300,26 @@ class BenchmarkReport:
         }
 
 
+def _build_direct_completion_kwargs(
+    model: str,
+    max_tokens: int = 16,
+    *,
+    for_litellm: bool = False,
+) -> Dict[str, Any]:
+    """Build direct completion kwargs compatible with reasoning and standard models."""
+    base = (model or "").split("/")[-1].lower()
+    is_reasoning = base.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+    is_luna = base == "gpt-6-luna" or base.startswith("gpt-6-luna-")
+    if is_reasoning:
+        kwargs: Dict[str, Any] = {"max_completion_tokens": max_tokens}
+        if is_luna:
+            kwargs["reasoning_effort"] = "none"
+            if for_litellm:
+                kwargs["allowed_openai_params"] = ["reasoning_effort"]
+        return kwargs
+    return {"max_tokens": max_tokens}
+
+
 class BenchmarkHandler(FlagHandler):
     """
     Comprehensive benchmarking handler for PraisonAI.
@@ -314,7 +334,7 @@ class BenchmarkHandler(FlagHandler):
     
     DEFAULT_PROMPT = "Hi"
     DEFAULT_ITERATIONS = 3
-    DEFAULT_MODEL = "gpt-4o-mini"
+    DEFAULT_MODEL = "gpt-6-luna"
     
     # Benchmark paths
     PATHS = [
@@ -581,6 +601,7 @@ class BenchmarkHandler(FlagHandler):
     
     def benchmark_openai_sdk_deep(self, prompt: str, iteration: int, is_cold: bool, limit: int = 30) -> BenchmarkRun:
         """Benchmark OpenAI SDK with deep cProfile profiling (in-process)."""
+        completion_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL)
         t0 = time.perf_counter()
         
         # Import timing
@@ -610,7 +631,7 @@ class BenchmarkHandler(FlagHandler):
             response = client.chat.completions.create(
                 model=self.DEFAULT_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=10
+                **completion_kwargs,
             )
             result = response.choices[0].message.content
             t_network = time.perf_counter()
@@ -658,6 +679,8 @@ class BenchmarkHandler(FlagHandler):
     
     def benchmark_openai_sdk(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark raw OpenAI SDK."""
+        extra_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL)
+        extra_kwargs_repr = ", ".join(f"{k}={v!r}" for k, v in extra_kwargs.items())
         code = f'''
 import time
 import json
@@ -671,9 +694,9 @@ client = openai.OpenAI()
 t_init = time.perf_counter()
 
 response = client.chat.completions.create(
-    model="{self.DEFAULT_MODEL}",
-    messages=[{{"role": "user", "content": "{prompt}"}}],
-    max_tokens=10
+    model={self.DEFAULT_MODEL!r},
+    messages=[{{"role": "user", "content": {prompt!r}}}],
+    {extra_kwargs_repr},
 )
 t_network = time.perf_counter()
 
@@ -686,7 +709,7 @@ print(json.dumps({{
     "network_ms": (t_network - t_init) * 1000,
     "exec_ms": (t_end - t_network) * 1000,
     "total_ms": (t_end - t0) * 1000,
-    "response": result[:50]
+    "response": (result or "")[:50]
 }}))
 '''
         timings, stdout, stderr = self._run_subprocess_benchmark(code)
@@ -923,6 +946,8 @@ print(json.dumps({{
     
     def benchmark_litellm_standalone(self, prompt: str, iteration: int, is_cold: bool) -> BenchmarkRun:
         """Benchmark LiteLLM standalone (raw)."""
+        extra_kwargs = _build_direct_completion_kwargs(self.DEFAULT_MODEL, for_litellm=True)
+        extra_kwargs_repr = ", ".join(f"{k}={v!r}" for k, v in extra_kwargs.items())
         code = f'''
 import time
 import json
@@ -937,9 +962,9 @@ litellm.drop_params = True
 t_init = time.perf_counter()
 
 response = litellm.completion(
-    model="{self.DEFAULT_MODEL}",
-    messages=[{{"role": "user", "content": "{prompt}"}}],
-    max_tokens=10
+    model={self.DEFAULT_MODEL!r},
+    messages=[{{"role": "user", "content": {prompt!r}}}],
+    {extra_kwargs_repr},
 )
 t_network = time.perf_counter()
 

@@ -14,6 +14,7 @@ Diff Format:
     >>>>>>> REPLACE
 """
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -28,6 +29,7 @@ from ..utils.file_utils import (
     every_line_has_line_numbers,
     add_line_numbers,
     detect_line_ending,
+    normalize_line_endings,
 )
 
 
@@ -173,6 +175,9 @@ def parse_diff_blocks(diff_content: str) -> Tuple[List[DiffBlock], Optional[str]
     Returns:
         Tuple of (list of DiffBlock, error message if any)
     """
+    # The patch grammar uses LF delimiters and accepts CRLF as well. A
+    # lone CR inside a SEARCH or REPLACE payload is content.
+    diff_content = diff_content.replace("\r\n", "\n")
     # Validate format first
     is_valid, error = validate_diff_format(diff_content)
     if not is_valid:
@@ -247,13 +252,19 @@ def apply_search_replace_diff(
             error="No valid SEARCH/REPLACE blocks found in diff"
         )
     
-    # Detect line ending from original content
-    line_ending = detect_line_ending(original_content)
-    result_lines = original_content.split('\n')
-    if original_content.endswith('\n'):
-        # Handle trailing newline
-        if result_lines and result_lines[-1] == '':
-            result_lines = result_lines[:-1]
+    # Match on normalized text and keep each original separator alongside its line.
+    result_endings = re.findall(r'\r\n|\r|\n', original_content)
+    # A mixed file has no single style for new lines without a local separator.
+    # The public tool historically used the native text-write separator there.
+    mixed_endings = len(set(result_endings)) > 1
+    line_ending = os.linesep if mixed_endings else detect_line_ending(original_content)
+    normalized_content = normalize_line_endings(original_content)
+    has_trailing_newline = normalized_content.endswith('\n')
+    result_lines = normalized_content.split('\n')
+    if has_trailing_newline:
+        result_lines.pop()
+    else:
+        result_endings.append("")
     
     delta = 0  # Track line number changes from previous replacements
     applied_count = 0
@@ -409,13 +420,37 @@ def apply_search_replace_diff(
         before_match = result_lines[:match_index]
         after_match = result_lines[match_index + len(search_lines):]
         result_lines = before_match + indented_replace_lines + after_match
+
+        # Retain the matched block's boundary and existing separators. New
+        # lines use the local convention, falling back to the file's default.
+        match_end = match_index + len(search_lines)
+        replacement_endings = []
+        if replace_lines:
+            matched_endings = result_endings[match_index:match_end]
+            interior_count = min(len(matched_endings), len(replace_lines)) - 1
+            replacement_endings = matched_endings[:interior_count]
+            new_ending = matched_endings[0] or line_ending
+            if mixed_endings and not matched_endings[-1]:
+                new_ending = line_ending
+            replacement_endings.extend([new_ending] * (len(replace_lines) - interior_count - 1))
+            replacement_endings.append(matched_endings[-1])
+        result_endings[match_index:match_end] = replacement_endings
         
         # Update delta
         delta += len(replace_lines) - len(matched_lines)
         applied_count += 1
     
-    # Build final content
-    final_content = line_ending.join(result_lines)
+    # Keep the original EOF convention if the last line was removed.
+    if result_endings and not has_trailing_newline:
+        result_endings[-1] = ""
+    chunks = []
+    for line, ending in zip(result_lines, result_endings):
+        # A blank LF line moved just after a lone CR would be read as
+        # one CRLF separator. Spell the blank line with CRLF in that case.
+        if not line and ending == "\n" and chunks and chunks[-1].endswith("\r"):
+            ending = "\r\n"
+        chunks.append(line + ending)
+    final_content = "".join(chunks)
     
     if applied_count == 0:
         return DiffResult(

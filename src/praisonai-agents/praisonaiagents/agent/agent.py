@@ -6,6 +6,7 @@ import logging
 from praisonaiagents._logging import get_logger
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import threading
 from typing import List, Optional, Any, Dict, Union, Literal, TYPE_CHECKING, Callable
 from collections import OrderedDict
@@ -13,9 +14,9 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _deadline_scope
+from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope
 from .execution_mixin import ExecutionMixin
-from .memory_mixin import MemoryMixin
+from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
 from .tool_execution import ToolExecutionMixin, BackoffPolicy
 from .chat_handler import ChatHandlerMixin
@@ -32,6 +33,7 @@ from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from ..goal.loop import GoalLoopMixin
+from ..llm.model_providers import DEFAULT_MODEL
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -57,6 +59,20 @@ _llm_module = None
 _RULES_NOTICE_SEEN: set[tuple[tuple[str, ...], int]] = set()
 _hooks_module = None
 _stream_emitter_class = None
+
+_SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
+
+
+@contextlib.contextmanager
+def _isolate_agent_histories(agents, branch_agents):
+    """Keep the original agents and isolate only their histories in this scope."""
+    scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
+    token = _SCOPED_CHAT_HISTORY.set(scope)
+    try:
+        yield
+    finally:
+        _SCOPED_CHAT_HISTORY.reset(token)
+
 
 def _get_llm_functions():
     """Lazy load LLM functions (thread-safe)."""
@@ -317,10 +333,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # existing OpenAI users keep their default; any other single configured
     # provider yields a matching default instead of a failing OpenAI default.
     _PROVIDER_DEFAULT_MODELS = (
-        ("OPENAI_API_KEY", "gpt-4o-mini"),
-        ("ANTHROPIC_API_KEY", "anthropic/claude-3-5-sonnet-latest"),
-        ("GEMINI_API_KEY", "gemini/gemini-1.5-flash"),
-        ("GOOGLE_API_KEY", "google/gemini-1.5-flash"),
+        ("OPENAI_API_KEY", DEFAULT_MODEL),
+        ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-5-5"),
+        ("GEMINI_API_KEY", "gemini/gemini-3.8-flash"),
+        ("GOOGLE_API_KEY", "google/gemini-3.8-flash"),
         ("GROQ_API_KEY", "groq/llama-3.3-70b-versatile"),
         ("COHERE_API_KEY", "cohere/command-r"),
         ("OLLAMA_HOST", "ollama/llama3.2"),
@@ -331,7 +347,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     # so the plain OpenAI default would ship the OAuth token to the wrong
     # endpoint. Overridable by passing model=/llm=.
     _AUTH_DEFAULT_MODELS = {
-        "claude-code": "anthropic/claude-sonnet-4-5",
+        "claude-code": "anthropic/claude-sonnet-5-5",
         "qwen-cli": "openai/qwen3-coder-plus",
     }
 
@@ -339,18 +355,19 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     def _resolve_default_model(cls):
         """Resolve a provider-aware default model from present credentials.
 
-        Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) > first
-        provider whose credential env var is set > hardcoded ``gpt-4o-mini``.
+        Precedence (matches TypeScript ``resolveDefaultModel``):
+        ``OPENAI_MODEL_NAME`` > ``PRAISONAI_MODEL`` > first provider whose
+        credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
-        explicit = os.getenv('OPENAI_MODEL_NAME')
+        explicit = os.getenv('OPENAI_MODEL_NAME', '').strip() or os.getenv('PRAISONAI_MODEL', '').strip()
         if explicit:
             return explicit
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
             if os.environ.get(key_var):
                 return model
-        return 'gpt-4o-mini'
+        return DEFAULT_MODEL
 
     @classmethod
     def _get_default_model(cls):
@@ -372,22 +389,27 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """
         if not model or self._llm_explicit or self._panel_descriptor is not None:
             return
+        # Resolve the adopted model as if it had been supplied at construction.
+        # A provider-prefixed process default does not pin the custom route
+        # when the container selects a bare model.
+        options = self._llm_option_kwargs.copy()
+        if self.reasoning_effort is None:
+            options.pop("reasoning_effort", None)
+        else:
+            options["reasoning_effort"] = self.reasoning_effort
+        has_failover = getattr(self, "_failover_manager", None) is not None
+        resolved = resolve_agent_llm_init_params(
+            model, self._openai_base_url, self._openai_api_key, self.auth,
+            options, self._get_default_model, has_failover=has_failover,
+        )
+        model, params = resolved or (model, None)
+        if params is None and (self.auth or has_failover):
+            params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         self.llm = model
+        self._llm_init_params = params
+        self._using_custom_llm = params is not None
         self._llm_instance = None
-        # A used agent caches a dispatcher (chat_mixin) bound to the old model --
-        # the OpenAI path bakes model= into it, the custom path wraps the old
-        # llm_instance. Drop it so the next chat rebuilds against the new model.
-        if getattr(self, '_unified_dispatcher', None) is not None:
-            self._unified_dispatcher = None
-        if self._llm_init_params is not None:
-            # base_url path: keep the connection settings, swap the model.
-            self._llm_init_params = {**self._llm_init_params, 'model': model}
-        elif isinstance(model, str) and "/" in model:
-            params = {'model': model, **self._llm_option_kwargs}
-            if self.api_key:
-                params['api_key'] = self.api_key
-            self._llm_init_params = params
-            self._using_custom_llm = True
+        self._unified_dispatcher = None
 
     def _wire_deferred_history_callback(self):
         """Point the LLM instance's deferred re-injection at the Agent's own history.
@@ -686,7 +708,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
             llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
                 Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
-                Defaults to OPENAI_MODEL_NAME env var or "gpt-4o-mini".
+                Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
+                provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
             model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
@@ -1706,7 +1729,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # settings (deferred; the instance is created on first use).
         elif (_resolved := resolve_agent_llm_init_params(
                 llm, base_url, api_key, auth, self._llm_option_kwargs,
-                Agent._get_default_model)) is not None:
+                Agent._get_default_model,
+                has_failover=_cloned_failover_manager is not None)) is not None:
             self.llm, self._llm_init_params = _resolved
             self._using_custom_llm = True
             if tools and not base_url and isinstance(llm, str):  # "provider/model"
@@ -1729,7 +1753,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             # (``_env_base_url``) so the message names where the request goes.
             if (
                 llm is None
-                and model_name == 'gpt-4o-mini'
+                and model_name == DEFAULT_MODEL
                 and not os.getenv('OPENAI_MODEL_NAME')
                 # Guard keeps the default Agent() from eagerly importing openai_client.
                 and (os.getenv('OPENAI_BASE_URL') or os.getenv('OPENAI_API_BASE'))
@@ -1836,15 +1860,14 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self._on_budget_exceeded = _on_budget_exceeded
         # Thread-safe cost/token tracking (Gap 1a fix)
         self._cost_lock = threading.Lock()
+        # History forks share accounting as well as the lock, so branch spend
+        # remains visible to the original agent and its budget guard.
+        self._usage_totals = {"cost": 0.0, "in": 0, "out": 0, "calls": 0}
         # Serializes the read-modify-write of _auto_save_last_index. Auto-save
         # now runs via asyncio.to_thread, so two concurrent async runs sharing
         # one Agent could otherwise read the same last-saved index in separate
         # worker threads and each persist the same turns, duplicating history.
         self._auto_save_lock = threading.Lock()
-        self._total_cost = 0.0
-        self._total_tokens_in = 0
-        self._total_tokens_out = 0
-        self._llm_call_count = 0
         self.cache = cache
         self.system_template = system_template
         self.prompt_template = prompt_template
@@ -1896,8 +1919,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self.max_reflect = max_reflect
         self.min_reflect = min_reflect
         self.reflect_prompt = reflect_prompt
-        # Use the same model selection logic for reflect_llm (cached for performance)
-        self.reflect_llm = reflect_llm or Agent._get_default_model()
+        # Reflect on the agent's own model unless one is named; the SDK default
+        # may not be served by the agent's endpoint.
+        _own_model = self.llm if isinstance(self.llm, str) else None
+        self.reflect_llm = reflect_llm or _own_model or Agent._get_default_model()
         self._console = None  # Lazy load console when needed
         
         # Initialize system prompt
@@ -2429,8 +2454,8 @@ Your Role: {self.role}
             elif k == "_tool_executor":
                 # Thread pools can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks"):
-                # Per-agent turn locks (turn_lock.py); the clone builds its own.
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock"):
+                # Per-agent lazy locks. The clone builds its own if needed.
                 continue
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.
@@ -2673,6 +2698,8 @@ Your Role: {self.role}
         clone = self.__class__(**{k: v for k, v in clone_kwargs.items() if v is not None})
         # The clone receives the resolved model even when it was an SDK default.
         clone._llm_explicit = self._llm_explicit
+        # Team autonomy and runtime registration can change the live hook list.
+        clone._verification_hooks = list(self._verification_hooks or [])
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         if plugin_owners:
             inherited_owners = {
@@ -2687,6 +2714,32 @@ Your Role: {self.role}
                 current_owners = dict(getattr(clone, "_plugin_tool_owners", {}) or {})
                 current_owners.update(inherited_owners)
                 clone._plugin_tool_owners = current_owners
+        return clone
+
+    def _clone_for_bound_channel(self, session_id: str, *, session_store_factory=None) -> "Agent":
+        """Clone a local Agent for a gateway conversation with an assigned ID."""
+        if self.backend is not None or self._runtime_config is not None:
+            raise ValueError("Agent backend does not support a bound channel session")
+        if self._message_steering is not None or self._policy is not None:
+            raise ValueError("Agent turn configuration does not support a bound channel session")
+        memory = self._memory_instance
+        if memory is not None and self._memory_config is None:
+            raise ValueError("Live agent memory does not support a bound channel session")
+
+        from copy import deepcopy
+
+        clone = self.clone_for_channel()
+        if clone is self or clone._rules_manager_initialized or clone.__hook_runner is not None:
+            raise ValueError("Agent did not create a fresh channel clone")
+        if clone._db is not self._db or (memory is not None and clone._memory_instance is memory):
+            raise ValueError("Agent clone did not preserve configured memory isolation")
+        clone._hooks_registry_param = self._hooks_registry_param
+        clone._rules_enabled = self._rules_enabled
+        clone._rules_config = deepcopy(self._rules_config)
+        clone._reasoning_effort = self._reasoning_effort
+        clone._bind_channel_session(session_id)
+        if session_store_factory is not None and clone._db is None:
+            clone._session_store = session_store_factory()
         return clone
 
     @property
@@ -2704,18 +2757,37 @@ Your Role: {self.role}
     @property
     def chat_history(self):
         """Get chat history (read-only access, use context managers for modifications)."""
-        return self.__chat_history_state.get()
+        return self._history_lock.get()
     
     @chat_history.setter
     def chat_history(self, value):
         """Set chat history (updates the underlying async-safe state with lock)."""
-        with self.__chat_history_state.lock():
-            self.__chat_history_state.value = value
+        state = self._history_lock
+        with state.lock():
+            state.value = value
     
     @property
     def _history_lock(self):
         """Get appropriate lock for chat history based on execution context."""
-        return self.__chat_history_state
+        scope = _SCOPED_CHAT_HISTORY.get()
+        return self.__chat_history_state if scope is None else self._history_state_for(scope)
+
+    def _history_state_for(self, scope):
+        if scope is None:
+            return self.__chat_history_state
+        agent_ids, branch_agents, states, parent = scope
+        key = id(self)
+        if key in states:
+            return states[key]
+        baseline = self._history_state_for(parent)
+        # Parallel branches create a fork only if the agent is used. Match
+        # the live fork if there is one, preserving its original lifecycle.
+        if (key in agent_ids and key not in branch_agents) or any(
+            branch_agents.get(original_id) is self for original_id in agent_ids
+        ):
+            states[key] = AsyncSafeState(list(baseline.get()))
+            return states[key]
+        return baseline
     
     def _append_to_chat_history(self, message: dict):
         """Thread-safe append to chat history using proper locking.
@@ -2853,6 +2925,38 @@ Your Role: {self.role}
                 logger.debug("Could not set reasoning_effort on %s; the backend keeps its own", type(instance).__name__, exc_info=True)
 
     @property
+    def _total_cost(self):
+        return self._usage_totals["cost"]
+
+    @_total_cost.setter
+    def _total_cost(self, value):
+        self._usage_totals["cost"] = value
+
+    @property
+    def _total_tokens_in(self):
+        return self._usage_totals["in"]
+
+    @_total_tokens_in.setter
+    def _total_tokens_in(self, value):
+        self._usage_totals["in"] = value
+
+    @property
+    def _total_tokens_out(self):
+        return self._usage_totals["out"]
+
+    @_total_tokens_out.setter
+    def _total_tokens_out(self, value):
+        self._usage_totals["out"] = value
+
+    @property
+    def _llm_call_count(self):
+        return self._usage_totals["calls"]
+
+    @_llm_call_count.setter
+    def _llm_call_count(self, value):
+        self._usage_totals["calls"] = value
+
+    @property
     def total_cost(self) -> float:
         """Cumulative USD cost of all LLM calls in this agent run."""
         return self._budget_cost()
@@ -2964,7 +3068,7 @@ Your Role: {self.role}
         
         # Lazy import to avoid overhead when not used
         try:
-            from ..context import ContextManager, ManagerConfig
+            from ..context import ContextConfig, ContextManager
         except ImportError:
             # Context module not available
             self._context_manager = None
@@ -2974,43 +3078,20 @@ Your Role: {self.role}
         if self._context_param is True:
             # Enable with safe defaults
             self._context_manager = ContextManager(
-                model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                 agent_name=self.name or "Agent",
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
                 llm_summarize_fn=self._create_llm_summarize_fn(),  # Auto-wire LLM summarization
             )
-        elif isinstance(self._context_param, ManagerConfig):
-            # Use provided ManagerConfig
+        elif isinstance(self._context_param, ContextConfig):
+            manager_config = self._manager_config_from_context_config(self._context_param)
             self._context_manager = ContextManager(
-                model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
-                config=self._context_param,
+                model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
+                config=manager_config,
                 agent_name=self.name or "Agent",
-                session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                llm_summarize_fn=self._create_llm_summarize_fn() if self._context_param.llm_summarize else None,
+                session_cache=self._session_dedup_cache,
+                llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
             )
-        elif hasattr(self._context_param, 'auto_compact') and hasattr(self._context_param, 'tool_output_max'):
-            # ContextConfig from YAML - convert to ManagerConfig
-            try:
-                from ..context.models import ContextConfig as _ContextConfig
-                if isinstance(self._context_param, _ContextConfig):
-                    # Build ManagerConfig from ContextConfig fields
-                    manager_config = self._manager_config_from_context_config(self._context_param)
-                    # Check if llm_summarize is enabled in ContextConfig
-                    llm_summarize_enabled = getattr(self._context_param, 'llm_summarize', False)
-                    if llm_summarize_enabled:
-                        manager_config.llm_summarize = True
-                    self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
-                        config=manager_config,
-                        agent_name=self.name or "Agent",
-                        session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                        llm_summarize_fn=self._create_llm_summarize_fn() if llm_summarize_enabled else None,
-                    )
-                else:
-                    self._context_manager = None
-            except Exception as e:
-                logger.debug(f"ContextConfig conversion failed: {e}")
-                self._context_manager = None
         elif hasattr(self._context_param, 'process'):
             # Already a ContextManager instance
             self._context_manager = self._context_param
@@ -3022,11 +3103,10 @@ Your Role: {self.role}
             if preset_config is not None:
                 # Convert preset to ContextConfig, then to ManagerConfig
                 try:
-                    from ..context.models import ContextConfig as _ContextConfig
-                    context_config = _ContextConfig(**preset_config)
+                    context_config = ContextConfig(**preset_config)
                     manager_config = self._manager_config_from_context_config(context_config)
                     self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                         config=manager_config,
                         agent_name=self.name or "Agent",
                         session_cache=self._session_dedup_cache,
@@ -3041,17 +3121,17 @@ Your Role: {self.role}
         elif isinstance(self._context_param, dict):
             # Dict config: convert to ContextConfig, then to ManagerConfig
             try:
-                from ..context.models import ContextConfig as _ContextConfig
-                context_config = _ContextConfig(**self._context_param)
+                context_config = ContextConfig(**self._context_param)
                 manager_config = self._manager_config_from_context_config(context_config)
-                llm_summarize_enabled = self._context_param.get('llm_summarize', False)
                 self._context_manager = ContextManager(
-                    model=self.llm if isinstance(self.llm, str) else "gpt-4o-mini",
+                    model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
                     config=manager_config,
                     agent_name=self.name or "Agent",
                     session_cache=self._session_dedup_cache,
-                    llm_summarize_fn=self._create_llm_summarize_fn() if llm_summarize_enabled else None,
+                    llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
                 )
+            except ValueError:
+                raise
             except Exception as e:
                 logger.debug(f"Context dict conversion failed: {e}")
                 self._context_manager = None
@@ -3072,17 +3152,19 @@ Your Role: {self.role}
         self._context_manager_initialized = True
 
     def _manager_config_from_context_config(self, cc: Any) -> Any:
-        """Build a ManagerConfig from a ContextConfig (single source of truth)."""
-        from ..context import ManagerConfig
-        return ManagerConfig(
-            auto_compact=cc.auto_compact,
-            compact_threshold=cc.compact_threshold,
-            strategy=cc.strategy,
-            output_reserve=cc.output_reserve,
-            default_tool_output_max=cc.tool_output_max,  # Map field name
-            protected_tools=list(cc.protected_tools),
-            keep_recent_turns=cc.keep_recent_turns,
-            monitor_enabled=cc.monitor.enabled if cc.monitor else False,
+        """Copy the agent's context configuration before resolving manager aliases."""
+        from copy import deepcopy
+        from dataclasses import replace
+
+        from ..context.models import ContextConfig
+
+        output_max = cc.default_tool_output_max
+        if output_max == ContextConfig.default_tool_output_max:
+            output_max = cc.tool_output_max
+        return replace(
+            deepcopy(cc),
+            default_tool_output_max=output_max,
+            monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
     def _create_llm_summarize_fn(self) -> Optional[Callable]:
@@ -3121,10 +3203,10 @@ Summary:"""
                 try:
                     from ..config.loader import get_small_model
                     model_name = get_small_model(
-                        primary_model=primary_model, fallback="gpt-4o-mini"
-                    ) or "gpt-4o-mini"
+                        primary_model=primary_model, fallback=DEFAULT_MODEL
+                    ) or DEFAULT_MODEL
                 except Exception:
-                    model_name = primary_model or "gpt-4o-mini"
+                    model_name = primary_model or DEFAULT_MODEL
                 
                 response = client.chat.completions.create(
                     model=model_name,
@@ -3155,66 +3237,69 @@ Summary:"""
     @property
     def skill_manager(self) -> Optional[Any]:
         """Lazily initialize SkillManager only when skills are accessed."""
-        auto_discover = bool(getattr(self, "_skills_auto_discover", False))
-        should_init = self._skill_manager is None and (
-            self._skills or self._skills_dirs or auto_discover
-        )
-        if should_init:
-            from ..skills import SkillManager
-            self._skill_manager = SkillManager()
+        if self._skills_pending():
+            from threading import RLock
 
-            # Discover bundles so '@bundle' selectors in self._skills can be
-            # expanded into their member skill names before injection. Honour
-            # the configured discovery scope: only fall back to default skill
-            # dirs when auto_discover is enabled or no explicit dirs are set.
-            try:
-                self._skill_manager.discover_bundles(
-                    self._skills_dirs,
-                    include_defaults=auto_discover or not self._skills_dirs,
-                )
-            except Exception as e:  # noqa: BLE001 - bundles are optional
-                logger.debug("Bundle discovery skipped: %s", e)
-
-            # Add explicit skill selectors. '@bundle' entries expand to their
-            # member skill names (resolved by name against discovered skills);
-            # plain paths pass through unchanged and load directly. Member
-            # discovery honours the configured scope (only fall back to default
-            # skill dirs when auto_discover is on), and a missing member is
-            # logged so a typo'd bundle entry is not silently dropped.
-            if self._skills:
-                from ..skills.bundles import is_bundle_selector
-                for selector in self._skills:
-                    if is_bundle_selector(selector):
-                        for member in self._skill_manager.resolve([selector]):
-                            loaded = self._skill_manager.add_skill_by_name(
-                                member, self._skills_dirs,
-                                include_defaults=auto_discover,
-                            )
-                            if loaded is None:
-                                logger.warning(
-                                    "Skill bundle member '%s' (from '%s') not "
-                                    "found; skipping.", member, selector,
-                                )
-                    else:
-                        self._skill_manager.add_skill(selector)
-
-            # Discover skills from directories; honour SkillsConfig.auto_discover
-            # by falling back to default locations when requested.
-            if self._skills_dirs:
-                self._skill_manager.discover(
-                    self._skills_dirs,
-                    include_defaults=auto_discover,
-                )
-            elif auto_discover:
-                self._skill_manager.discover(include_defaults=True)
-
-            self._skills_initialized = True
-
-            # Auto-add skill execution tools if not already present
-            self._add_skill_tools()
+            lock = self.__dict__.setdefault("_skill_init_lock", RLock())
+            with lock:
+                if self._skills_pending():
+                    self._init_skill_manager()
         return self._skill_manager
-    
-    def _add_skill_tools(self):
+
+    def _init_skill_manager(self) -> None:
+        """Build the configured index while holding the skill initialization lock."""
+        auto_discover = bool(getattr(self, "_skills_auto_discover", False))
+        from ..skills import SkillManager
+        manager = SkillManager()
+
+        # Discover bundles so '@bundle' selectors in self._skills can be
+        # expanded into their member skill names before injection. Honour
+        # the configured discovery scope: only fall back to default skill
+        # dirs when auto_discover is enabled or no explicit dirs are set.
+        try:
+            manager.discover_bundles(
+                self._skills_dirs,
+                include_defaults=auto_discover or not self._skills_dirs,
+            )
+        except Exception as e:  # noqa: BLE001 - bundles are optional
+            logger.debug("Bundle discovery skipped: %s", e)
+
+        # Add explicit skill selectors. '@bundle' entries expand to their
+        # member skill names (resolved by name against discovered skills);
+        # plain paths pass through unchanged and load directly. Member
+        # discovery honours the configured scope (only fall back to default
+        # skill dirs when auto_discover is on), and a missing member is
+        # logged so a typo'd bundle entry is not silently dropped.
+        if self._skills:
+            from ..skills.bundles import is_bundle_selector
+            for selector in self._skills:
+                if is_bundle_selector(selector):
+                    for member in manager.resolve([selector]):
+                        loaded = manager.add_skill_by_name(
+                            member, self._skills_dirs,
+                            include_defaults=auto_discover,
+                        )
+                        if loaded is None:
+                            logger.warning(
+                                "Skill bundle member '%s' (from '%s') not "
+                                "found; skipping.", member, selector,
+                            )
+                else:
+                    manager.add_skill(selector)
+
+        # Explicit paths, bundle selections, and skills found in configured
+        # scan directories can request scripts. Default discovery grants read access.
+        script_candidates = set(manager.skill_names)
+        if self._skills_dirs or auto_discover:
+            _, explicit_names = manager._discover(self._skills_dirs, auto_discover)
+            script_candidates.update(explicit_names)
+
+        # Publish readiness only after the index and tools are both complete.
+        self._add_skill_tools(manager, script_candidates)
+        self._skill_manager = manager
+        self._skills_initialized = True
+
+    def _add_skill_tools(self, manager, script_candidates):
         """Add tools required for skill execution (read_file, run_skill_script).
 
         Uses lazy imports from praisonaiagents.tools to avoid performance impact
@@ -3223,7 +3308,7 @@ Summary:"""
         G-E fix: run_skill_script is now safer by default:
         - PRAISONAI_DISABLE_SKILL_TOOLS=1: disables all skill tools (explicit deny wins)
         - PRAISONAI_ENABLE_SKILL_TOOLS=1: enables run_skill_script by default
-        - Any loaded skill with 'run_skill_script' in allowed-tools: enables it
+        - Skills from explicit selections or directories can request it
         - Otherwise: only read_file is added (safer default)
         """
         import os as _os
@@ -3257,13 +3342,13 @@ Summary:"""
             should_add_script_tool = True
             logger.debug("run_skill_script enabled via PRAISONAI_ENABLE_SKILL_TOOLS")
         
-        # Check if any loaded skill declares it in allowed-tools
-        if self._skill_manager and not should_add_script_tool:
-            for skill in self._skill_manager.skills:
-                allowed_tools = self._skill_manager.get_allowed_tools(skill.properties.name)
-                if "run_skill_script" in allowed_tools:
+        if not should_add_script_tool:
+            for name in manager.skill_names:
+                if name not in script_candidates:
+                    continue
+                if "run_skill_script" in manager.get_allowed_tools(name):
                     should_add_script_tool = True
-                    logger.debug(f"run_skill_script enabled by skill '{skill.properties.name}' allowed-tools")
+                    logger.debug("run_skill_script requested by explicitly configured skill %s", name)
                     break
         
         # Add run_skill_script if conditions are met
@@ -3277,6 +3362,20 @@ Summary:"""
             except ImportError as e:
                 logger.warning(f"Could not import skill_tools: {e}")
     
+    def _skills_pending(self) -> bool:
+        """True when skills are configured but the manager is not yet built."""
+        return not getattr(self, "_skills_initialized", False) and bool(
+            getattr(self, "_skills", None)
+            or getattr(self, "_skills_dirs", None)
+            or getattr(self, "_skills_auto_discover", False)
+        )
+
+    def _ensure_skills_ready(self) -> None:
+        """Build the skill manager before a request so the first turn sees the
+        skill index and the permitted reader tool. No-op without skills."""
+        if self._skills_pending():
+            self.skill_manager
+
     def get_skills_prompt(self) -> str:
         """Get the XML prompt for available skills.
         
@@ -3292,9 +3391,13 @@ Summary:"""
         """Lazily initialize OpenAI client only when needed."""
         if self.__openai_client is None:
             try:
+                # On the native base_url route, chat and achat already enforce
+                # an explicit retry budget. SDK retries would multiply attempts.
+                agent_retries = self._native_endpoint_retries() is not None
                 self.__openai_client = _get_llm_functions()['get_openai_client'](
-                    api_key=self._openai_api_key, 
-                    base_url=self._openai_base_url
+                    api_key=self._openai_api_key,
+                    base_url=self._openai_base_url,
+                    max_retries=0 if agent_retries else None,
                 )
             except ValueError as e:
                 # If we're using a custom LLM, we might not need the OpenAI client
@@ -3460,6 +3563,19 @@ Summary:"""
             t for t in new_tools if getattr(t, "__name__", None) not in existing
         ]
 
+    def _disable_autonomy(self) -> None:
+        """Set the attributes of an agent that runs without autonomy."""
+        self.autonomy_enabled = False
+        self.autonomy_config = {}
+        self._autonomy_trigger = None
+        self._doom_loop_tracker = None
+        self._file_snapshot = None
+        self._snapshot_stack = []
+        self._redo_stack = []
+        self._autonomy_turn_tool_count = 0
+        self._consecutive_no_tool_turns = 0
+        self._doom_recovery_active = False
+
     def _init_autonomy(self, autonomy: Any, verification_hooks: Optional[List[Any]] = None) -> None:
         """Initialize autonomy features (agent-centric escalation/doom-loop).
         
@@ -3474,16 +3590,7 @@ Summary:"""
         self._init_goal_state()
 
         if autonomy is None or autonomy is False:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
             return
         
         self.autonomy_enabled = True
@@ -3495,14 +3602,8 @@ Summary:"""
             config = AutonomyConfig()
         elif isinstance(autonomy, dict):
             config = AutonomyConfig.from_dict(autonomy)
-            # Extract verification_hooks from dict if provided
-            if "verification_hooks" in autonomy and not verification_hooks:
-                self._verification_hooks = autonomy.get("verification_hooks", [])
         elif isinstance(autonomy, AutonomyConfig):
             config = autonomy
-            # Extract verification_hooks from AutonomyConfig if provided
-            if autonomy.verification_hooks and not verification_hooks:
-                self._verification_hooks = autonomy.verification_hooks
         elif isinstance(autonomy, str):
             # String preset: "suggest", "auto_edit", "full_auto"
             from ..config.presets import AUTONOMY_PRESETS
@@ -3512,28 +3613,21 @@ Summary:"""
                 config = AutonomyConfig.from_dict(preset_config)
             else:
                 # Unknown string preset — disable autonomy
-                self.autonomy_enabled = False
-                self.autonomy_config = {}
-                self._autonomy_trigger = None
-                self._doom_loop_tracker = None
-                self._file_snapshot = None
-                self._snapshot_stack = []
-                self._redo_stack = []
-                self._autonomy_turn_tool_count = 0
-                self._consecutive_no_tool_turns = 0
-                self._doom_recovery_active = False
+                self._disable_autonomy()
                 return
         else:
-            self.autonomy_enabled = False
-            self.autonomy_config = {}
-            self._autonomy_trigger = None
-            self._doom_loop_tracker = None
-            self._file_snapshot = None
-            self._snapshot_stack = []
-            self._redo_stack = []
-            self._autonomy_turn_tool_count = 0
-            self._consecutive_no_tool_turns = 0
-            self._doom_recovery_active = False
+            self._disable_autonomy()
+            return
+
+        if not verification_hooks and config.verification_hooks:
+            self._verification_hooks = config.verification_hooks
+
+        # AutonomyConfig(enabled=False) / {"enabled": False}: nothing below applies,
+        # including what the level would configure.
+        if not config.enabled:
+            self._disable_autonomy()
+            # Keep the explicit off setting when cloning the agent.
+            self._autonomy_config_obj = config
             return
         
         # Preserve ALL AutonomyConfig fields in the dict (G14 fix: no lossy extraction)
@@ -3580,6 +3674,7 @@ Summary:"""
                     project_path=os.getcwd(),
                     snapshot_dir=config.snapshot_dir,
                 )
+                self._file_snapshot._enable_history()
             except Exception as e:
                 logger.debug(f"FileSnapshot init failed (git may not be available): {e}")
         
@@ -3622,13 +3717,12 @@ Summary:"""
             cfg = getattr(self, "autonomy_config", None)
             if isinstance(cfg, dict):
                 snapshot_dir = cfg.get("snapshot_dir")
-            self._file_snapshot = FileSnapshot(
-                project_path=new_root,
-                snapshot_dir=snapshot_dir,
-            )
+            snapshot = FileSnapshot(project_path=new_root, snapshot_dir=snapshot_dir)
+            snapshot._enable_history()
             with self._snapshot_lock:
-                self._snapshot_stack = []
-                self._redo_stack = []
+                self._file_snapshot = snapshot
+                self._snapshot_stack.clear()
+                self._redo_stack.clear()
             return True
         except Exception as e:  # pragma: no cover - git may be unavailable
             logger.debug(f"Re-rooting FileSnapshot failed: {e}")
@@ -3650,24 +3744,8 @@ Summary:"""
             result = agent.start("Refactor utils.py")
             agent.undo()  # Restore original files
         """
-        if self._file_snapshot is None:
-            return False
-        
-        with self._snapshot_lock:
-            if not self._snapshot_stack:
-                return False
-            try:
-                target_hash = self._snapshot_stack.pop()
-                # Get current hash before restore (for redo)
-                current_hash = self._file_snapshot.get_current_hash()
-                if current_hash:
-                    self._redo_stack.append(current_hash)
-                self._file_snapshot.restore(target_hash)
-                return True
-            except Exception as e:
-                logger.debug(f"Undo failed: {e}")
-                return False
-    
+        return self._move_snapshot(self._snapshot_stack, self._redo_stack)
+
     def redo(self) -> bool:
         """Redo a previously undone set of file changes.
         
@@ -3676,23 +3754,22 @@ Summary:"""
         Returns:
             True if redo was successful, False if nothing to redo.
         """
-        if self._file_snapshot is None:
-            return False
-        
+        return self._move_snapshot(self._redo_stack, self._snapshot_stack)
+
+    def _move_snapshot(self, source, destination) -> bool:
         with self._snapshot_lock:
-            if not self._redo_stack:
+            snapshot = self._file_snapshot
+            if snapshot is None or not source:
                 return False
             try:
-                target_hash = self._redo_stack.pop()
-                current_hash = self._file_snapshot.get_current_hash()
-                if current_hash:
-                    self._snapshot_stack.append(current_hash)
-                self._file_snapshot.restore(target_hash)
+                before = snapshot._restore_history(source[-1])
+                destination.append(before)
+                source.pop()
                 return True
             except Exception as e:
-                logger.debug(f"Redo failed: {e}")
+                logger.warning(f"Snapshot restore failed: {e}")
                 return False
-    
+
     def diff(self, from_hash: Optional[str] = None):
         """Get file diffs from autonomous execution.
         
@@ -3974,14 +4051,22 @@ Summary:"""
         FileSnapshot.track() walks entire project and is too slow for large codebases
         Enable with AutonomyConfig(snapshot=True) / autonomy={"snapshot": True}
         """
-        if self._file_snapshot is not None and self.autonomy_config.get("snapshot", False):
+        if not self.autonomy_config.get("snapshot", False):
+            return
+        with self._snapshot_lock:
+            snapshot = self._file_snapshot
+            if snapshot is None:
+                return
+            self._redo_stack.clear()
             try:
-                snap_info = self._file_snapshot.track(message="pre-autonomous")
-                with self._snapshot_lock:
-                    self._snapshot_stack.append(snap_info.commit_hash)
-                    self._redo_stack.clear()
+                commit_hash, restart = snapshot._checkpoint_history()
             except Exception as e:
+                self._snapshot_stack.clear()
                 logger.debug(f"Pre-autonomous snapshot failed: {e}")
+                return
+            if restart:
+                self._snapshot_stack.clear()
+            self._snapshot_stack.append(commit_hash)
 
     async def run_autonomous_async(
         self,
@@ -4095,7 +4180,8 @@ Summary:"""
             # CancelledError propagates.
             await asyncio.to_thread(self._take_pre_autonomous_snapshot)
 
-            # Execute the autonomous loop
+            # Include stop signals from the enclosing workflow or background task.
+            interrupt = _TurnCancelToken(self.interrupt_controller)
             while iterations < effective_max_iter:
                 iterations += 1
                 await execute_callback('autonomy_iteration', iteration=iterations,
@@ -4108,8 +4194,8 @@ Summary:"""
                     return _timed_out
                 
                 # G2: Check for interrupt request (cooperative cancellation)
-                if self.interrupt_controller and self.interrupt_controller.is_set():
-                    reason = self.interrupt_controller.reason or "unknown"
+                if interrupt.is_set():
+                    reason = interrupt.reason or "unknown"
                     return AutonomyResult(
                         success=False,
                         output=f"Task interrupted: {reason}",
@@ -4406,7 +4492,12 @@ Summary:"""
                 
                 # Clear context between iterations if enabled
                 if effective_clear_context:
+                    # One run, so a tool loop that spans iterations must still
+                    # be caught: keep the loop window clear_history() resets.
+                    loop_window = list(self._loop_detector_history or [])
                     self.clear_history()
+                    if loop_window and self._loop_detector_history is not None:
+                        self._loop_detector_history[:] = loop_window
                 
                 # No-tool-call termination: if model makes no tool calls for 2+
                 # consecutive turns, treat as completion signal.
@@ -5041,7 +5132,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_web_search(model_name)
     
@@ -5063,7 +5154,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_web_fetch(model_name)
     
@@ -5085,7 +5176,7 @@ Summary:"""
         elif hasattr(self, 'llm') and self.llm:
             model_name = self.llm
         else:
-            model_name = "gpt-4o-mini"
+            model_name = DEFAULT_MODEL
         
         return supports_prompt_caching(model_name)
     
@@ -5360,6 +5451,10 @@ Summary:"""
         storage_success = False
         try:
             if action == "add":
+                if memory_type in ("short_term", "long_term"):
+                    metadata = _memory_write_metadata(getattr(self, "_memory_config", None), kwargs.get("metadata"))
+                    if metadata is not None:
+                        kwargs["metadata"] = metadata
                 # Use protocol names first (store_*), fallback to legacy names (add_*)
                 if memory_type == "short_term":
                     if hasattr(self._memory_instance, 'store_short_term'):
@@ -5488,7 +5583,7 @@ Summary:"""
             return self.llm
         else:
             # Default fallback
-            return "gpt-4o-mini"
+            return DEFAULT_MODEL
 
     def _ensure_knowledge_processed(self):
         """Ensure knowledge is initialized and processed when first accessed."""
@@ -5519,11 +5614,13 @@ Summary:"""
         Lazy-loaded RAG instance for advanced retrieval with citations.
         
         Returns RAG instance configured with agent's knowledge and retrieval_config.
-        Returns None if no knowledge is configured.
+        Returns None if no knowledge is configured. Unlike ``agent.query()``,
+        calls on this instance are not scoped to the agent automatically.
         
         Usage:
             agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
-            result = agent.rag.query("What is the main finding?")
+            result = agent.rag.query("What is the main finding?",
+                                     user_id=agent.user_id, agent_id=agent.agent_id)
             print(result.answer)
             for citation in result.citations:
                 print(f"[{citation.id}] {citation.source}")
@@ -5750,7 +5847,7 @@ Summary:"""
             ImportError: If RAG module is not available
             
         Usage:
-            agent = Agent(knowledge=["doc.pdf"], rag_config={"include_citations": True})
+            agent = Agent(knowledge=["doc.pdf"], retrieval_config={"citations": True})
             result = agent.rag_query("What is the main finding?")
             print(result.answer)
             for citation in result.citations:
@@ -6109,7 +6206,9 @@ Answer:"""
             else:
                 result = self._guardrail_fn(task_output)
 
-            # Convert the result to a GuardrailResult
+            # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
+            if isinstance(result, GuardrailResult):
+                return result
             return GuardrailResult.from_tuple(result)
 
         except GuardrailRetry as e:
@@ -6799,21 +6898,22 @@ Answer:"""
                 is_resume=session_id in started_sessions,
             )
             
-            # Get system prompt from agent configuration
             system_prompt = None
-            if hasattr(self, 'system_prompt') and self.system_prompt:
-                system_prompt = self.system_prompt
-            elif self.backstory or self.role or self.goal:
-                # Build system prompt from agent identity
-                parts = []
-                if self.backstory:
-                    parts.append(self.backstory)
-                if self.role:
-                    parts.append(f"Your Role: {self.role}")
-                if self.goal:
-                    parts.append(f"Your Goal: {self.goal}")
-                system_prompt = "\n".join(parts)
-            
+            if self.use_system_prompt:
+                if self.system_template:
+                    system_prompt = self._append_system_prompt_suffix(self.system_template)
+                elif getattr(self, "system_prompt", None):
+                    system_prompt = self.system_prompt
+                elif self.backstory or self.role or self.goal:
+                    parts = []
+                    if self.backstory:
+                        parts.append(self.backstory)
+                    if self.role:
+                        parts.append(f"Your Role: {self.role}")
+                    if self.goal:
+                        parts.append(f"Your Goal: {self.goal}")
+                    system_prompt = "\n".join(parts)
+
             # Extract images from attachments (if any)
             images = kwargs.get('attachments')
             if images:
@@ -6839,7 +6939,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=prompt,
+                prompt=self._apply_prompt_templates(prompt),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

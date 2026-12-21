@@ -12,19 +12,19 @@ async fn main() -> anyhow::Result<()> {
     let _analyst = Agent::new()
         .name("analyst")
         .instructions("You analyze data and provide insights.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     let _summarizer = Agent::new()
         .name("summarizer")
         .instructions("You create concise summaries.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     let _reviewer = Agent::new()
         .name("reviewer")
         .instructions("You review and improve content quality.")
-        .model("gpt-4o-mini")
+        .model("gpt-6-luna")
         .build()?;
 
     // Pattern 1: Sequential Workflow
@@ -35,21 +35,21 @@ async fn main() -> anyhow::Result<()> {
             Agent::new()
                 .name("analyst")
                 .instructions("Analyze")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .agent(
             Agent::new()
                 .name("summarizer")
                 .instructions("Summarize")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .agent(
             Agent::new()
                 .name("reviewer")
                 .instructions("Review")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .process(Process::Sequential)
@@ -64,21 +64,21 @@ async fn main() -> anyhow::Result<()> {
             Agent::new()
                 .name("analyst")
                 .instructions("Analyze")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .agent(
             Agent::new()
                 .name("summarizer")
                 .instructions("Summarize")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .agent(
             Agent::new()
                 .name("reviewer")
                 .instructions("Review")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .process(Process::Parallel)
@@ -93,14 +93,14 @@ async fn main() -> anyhow::Result<()> {
             Agent::new()
                 .name("researcher")
                 .instructions("Research")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .agent(
             Agent::new()
                 .name("writer")
                 .instructions("Write")
-                .model("gpt-4o-mini")
+                .model("gpt-6-luna")
                 .build()?,
         )
         .process(Process::Hierarchical)

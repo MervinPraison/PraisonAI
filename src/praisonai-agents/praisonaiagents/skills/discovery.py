@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from .parser import find_skill_md, read_properties
 from .models import SkillProperties
@@ -53,23 +53,32 @@ def get_default_skill_dirs() -> List[Path]:
     # Remote skill cache populated by `praisonai skills sync` (declarative
     # remote sources). Each source keeps a `current` alias pointing at its
     # last-good versioned tree; adding those makes synced remote skills
-    # discoverable by every agent without re-running install. Cheap: a couple
-    # of `exists()` checks, no network and no YAML parsing. Lowest precedence
-    # (appended after user skills) so local always wins.
-    remote_cache = get_cache_dir() / "remote-skills"
-    if remote_cache.exists() and remote_cache.is_dir():
-        try:
-            for source_dir in remote_cache.iterdir():
-                current = source_dir / "current"
-                if current.exists() and current.is_dir() and current not in dirs:
-                    dirs.append(current)
-        except OSError:
-            pass
+    # discoverable by every agent without re-running install, without accessing
+    # the network. Append after user skills to preserve their precedence.
+    dirs.extend(_cached_remote_skill_dirs())
 
     # System-level directory (Unix-like systems)
     system_dir = Path("/etc/praison/skills")
     if system_dir.exists() and system_dir.is_dir():
         dirs.append(system_dir)
+
+    return dirs
+
+
+def _cached_remote_skill_dirs() -> List[Path]:
+    dirs = []
+    remote_cache = get_cache_dir() / "remote-skills"
+    if remote_cache.exists() and remote_cache.is_dir():
+        from .remote import _catalog_skill_dirs
+
+        try:
+            for source_dir in remote_cache.iterdir():
+                current = source_dir / "current"
+                if current.exists() and current.is_dir() and current not in dirs:
+                    dirs.append(current)
+                    dirs.extend(skill for skill in _catalog_skill_dirs(current) if skill not in dirs)
+        except OSError:
+            pass
 
     return dirs
 
@@ -94,28 +103,36 @@ def discover_skills(
     Returns:
         List of SkillProperties for all valid skills found
     """
-    all_dirs = []
+    skills, _ = _scan_skills(skill_dirs, include_defaults, sources)
+    return skills
 
-    # Add explicit directories
-    if skill_dirs:
-        for d in skill_dirs:
-            path = Path(d).expanduser().resolve()
-            if path.exists() and path.is_dir():
-                all_dirs.append(path)
 
-    # Add default directories
-    if include_defaults:
-        all_dirs.extend(get_default_skill_dirs())
+def _scan_skills(
+    skill_dirs: Optional[List[str]],
+    include_defaults: bool,
+    sources: Optional[List] = None,
+) -> Tuple[List[SkillProperties], Set[str]]:
+    """Scan once and retain the names actually found by explicit directories."""
+    explicit_dirs = []
+    for directory in skill_dirs or ():
+        path = Path(directory).expanduser().resolve()
+        if path.exists() and path.is_dir():
+            explicit_dirs.append(path)
+    all_dirs = list(explicit_dirs)
 
-    # Add remote sources last (lowest precedence; local always wins).
-    # Lazy import keeps zero cost when no remote sources are configured.
+    # Refresh before collecting defaults so they see the latest cached tree.
+    remote_dirs = []
     if sources:
         try:
             from .remote import fetch_remote_skill_dirs
 
-            all_dirs.extend(fetch_remote_skill_dirs(sources))
+            remote_dirs = fetch_remote_skill_dirs(sources)
         except Exception as exc:  # noqa: BLE001 - never break local discovery
             logger.warning("Skipping remote skill sources: %s", exc)
+
+    if include_defaults:
+        all_dirs.extend(get_default_skill_dirs())
+    all_dirs.extend(remote_dirs)
 
     # Remove duplicates while preserving order
     seen = set()
@@ -126,8 +143,10 @@ def discover_skills(
             unique_dirs.append(d)
 
     skills = []
+    explicit_names: Set[str] = set()
+    explicit_dir_set = set(explicit_dirs)
 
-    def _add_skill(item: Path) -> None:
+    def _add_skill(item: Path, explicit: bool) -> None:
         # Check if this directory contains a SKILL.md
         if find_skill_md(item) is None:
             return
@@ -144,23 +163,27 @@ def discover_skills(
             )
             return
         skills.append(props)
+        if explicit:
+            explicit_names.add(props.name)
 
     for parent_dir in unique_dirs:
+        explicit = parent_dir in explicit_dir_set
         # A returned dir may itself be a single skill (SKILL.md at its root,
         # e.g. a remote repo cached as one skill) or a parent holding skill
         # subdirectories. Handle both without double-counting.
         if find_skill_md(parent_dir) is not None:
-            _add_skill(parent_dir)
+            _add_skill(parent_dir, explicit)
             continue
         try:
             for item in parent_dir.iterdir():
                 if item.is_dir():
-                    _add_skill(item)
+                    _add_skill(item, explicit)
         except PermissionError as exc:
             logger.warning("Cannot read skills directory %s: %s", parent_dir, exc)
-            continue
+        except FileNotFoundError:
+            continue  # A concurrent cache refresh can remove an old snapshot.
 
-    return skills
+    return skills, explicit_names
 
 
 def discover_skill(skill_path: str) -> Optional[SkillProperties]:

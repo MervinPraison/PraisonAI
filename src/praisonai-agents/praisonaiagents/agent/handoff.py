@@ -15,8 +15,10 @@ import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 import inspect
-from contextlib import contextmanager, asynccontextmanager
+import re
+from contextlib import ExitStack, contextmanager, asynccontextmanager
 from praisonaiagents._logging import get_logger
+from ..llm.model_providers import DEFAULT_MODEL
 import asyncio
 import contextvars
 import threading
@@ -162,8 +164,29 @@ from ..errors import (
     HandoffCycleError, 
     HandoffDepthError, 
     HandoffTimeoutError,
-    HandoffValidationError
+    HandoffValidationError,
+    PraisonAIConfigError,
 )
+
+_UNSAFE_TOOL_NAME = re.compile(r"[^a-z0-9_-]+")
+_MAX_TOOL_NAME_LENGTH = 64
+
+
+def _default_tool_name(prefix: str, agent_name: str) -> str:
+    """Preserve valid defaults and suffix names that would lose information."""
+    normalized = agent_name.lower().replace(" ", "_")
+    room = _MAX_TOOL_NAME_LENGTH - len(prefix)
+    if len(normalized) <= room and not _UNSAFE_TOOL_NAME.search(normalized):
+        return f"{prefix}{normalized}"
+
+    # FNV-1a over UTF-8. The TypeScript SDK uses the same digest.
+    digest = 0x811C9DC5
+    for byte in normalized.encode("utf-8"):
+        digest = ((digest ^ byte) * 0x01000193) & 0xFFFFFFFF
+    stem = _UNSAFE_TOOL_NAME.sub("_", normalized)[:room - 10].strip("_")
+    # Uppercase H distinguishes a generated suffix from a valid lowercased name.
+    return f"{prefix}{stem + '_' if stem else ''}H{digest:08x}"
+
 
 # Per-task/per-thread storage for tracking handoff chains.
 #
@@ -177,6 +200,11 @@ from ..errors import (
 # by ``parallel_handoffs`` via ``asyncio.gather``).
 _handoff_chain_var: "contextvars.ContextVar[Optional[List[str]]]" = contextvars.ContextVar(
     "handoff_chain", default=None
+)
+
+# Targets (by id) already running a sync handoff in this context.
+_handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = contextvars.ContextVar(
+    "handoff_targets", default={}
 )
 
 def _get_handoff_chain() -> List[str]:
@@ -445,6 +473,26 @@ class Handoff:
         # running loop on first use.
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Same limit for the sync paths (handoff_to() and the handoff tool).
+        self._sync_semaphore: Optional[threading.Semaphore] = (
+            threading.Semaphore(self.config.max_concurrent)
+            if self.config.max_concurrent > 0 else None
+        )
+
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        for name in ("_sync_semaphore", "_semaphore", "_semaphore_loop"):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._semaphore = None
+        self._semaphore_loop = None
+        self._sync_semaphore = (
+            threading.Semaphore(self.config.max_concurrent)
+            if self.config.max_concurrent > 0 else None
+        )
 
     def _get_semaphore(self) -> Optional[asyncio.Semaphore]:
         """Return this handoff's async semaphore, bound to the current loop.
@@ -483,9 +531,7 @@ class Handoff:
         
     def default_tool_name(self) -> str:
         """Generate default tool name based on agent name."""
-        # Convert agent name to snake_case for tool name
-        agent_name = self.agent.name.lower().replace(' ', '_')
-        return f"transfer_to_{agent_name}"
+        return _default_tool_name("transfer_to_", self.agent.name)
         
     def default_tool_description(self) -> str:
         """Generate default tool description based on agent role and goal."""
@@ -553,7 +599,7 @@ class Handoff:
                 value = getattr(llm, attr, None)
                 if isinstance(value, str) and value:
                     return value
-        return 'gpt-4o-mini'
+        return DEFAULT_MODEL
 
     def _apply_seed(self, prior_messages: Optional[List[Any]]):
         """Prepend ``prior_messages`` to the target's ``chat_history``.
@@ -585,7 +631,9 @@ class Handoff:
             self.agent.chat_history = original
 
     @contextmanager
-    def _seed_target_history(self, prior_messages: Optional[List[Any]]):
+    def _seed_target_history(
+        self, prior_messages: Optional[List[Any]], *, lock_timeout: Optional[float] = None
+    ):
         """Temporarily seed the filtered handoff context onto the target agent.
 
         The configured ``context_policy``/``input_filter`` produce the messages the
@@ -605,7 +653,7 @@ class Handoff:
         seeded turn stays atomic. This is the synchronous variant.
         """
         lock = _get_handoff_seed_lock(self.agent)
-        with lock.sync():
+        with lock.sync(timeout=lock_timeout):
             seeded, original = self._apply_seed(prior_messages)
             try:
                 yield
@@ -653,9 +701,115 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
-        with self._seed_target_history(prior_messages):
+        def _call():
             response = self.agent.chat(prompt, tools=effective_tools)
             return self._raise_if_target_failed(response)
+
+        return self._run_with_limits(source_agent, _call, prior_messages)
+
+    def _run_with_limits(
+        self,
+        source_agent: 'Agent',
+        call: Callable[[], Any],
+        prior_messages: Optional[List[Any]],
+    ) -> Any:
+        """Apply a shared deadline to admission, history locking and execution."""
+        from .async_safety import _LockAcquireTimeout
+
+        timeout = self.config.timeout_seconds
+        if timeout != timeout:  # NaN must not silently disable the deadline.
+            raise PraisonAIConfigError("Handoff timeout_seconds cannot be NaN")
+        deadline = None
+        if timeout and timeout > 0:
+            deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX)
+
+        def remaining():
+            if deadline is None:
+                return None
+            return min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+
+        def timeout_error():
+            source_name = getattr(source_agent, "name", "unknown")
+            return HandoffTimeoutError(
+                f"Handoff to {self.agent.name} timed out after {timeout}s",
+                timeout_seconds=timeout,
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+            )
+
+        # A copied context can name a target locked by another worker.
+        # Reentry is only safe on the thread that owns the target history.
+        targets = _handoff_targets_var.get()
+        target = id(self.agent)
+        if target in targets and _get_handoff_seed_lock(self.agent)._is_owned_by_current_thread():
+            outer_deadline = targets[target]
+            if deadline is not None and (outer_deadline is None or deadline < outer_deadline):
+                raise PraisonAIConfigError(
+                    "A reentrant sync handoff cannot set an earlier deadline than its outer handoff"
+                )
+            if outer_deadline is not None and time.monotonic() >= outer_deadline:
+                raise timeout_error()
+            with self._seed_target_history(prior_messages):
+                return call()
+
+        semaphore = self._sync_semaphore
+        # Reject expired waits before allocating a worker thread.
+        if semaphore is not None and not semaphore.acquire(timeout=remaining()):
+            raise timeout_error()
+
+        def _limited():
+            token = _handoff_targets_var.set({**targets, target: deadline})
+            try:
+                lock_timeout = remaining()
+                if lock_timeout == 0.0:
+                    raise timeout_error()
+                with ExitStack() as stack:
+                    try:
+                        stack.enter_context(
+                            self._seed_target_history(prior_messages, lock_timeout=lock_timeout)
+                        )
+                    except _LockAcquireTimeout as exc:
+                        raise timeout_error() from exc
+                    # The worker can have started or acquired the lock late.
+                    if remaining() == 0.0:
+                        raise timeout_error()
+                    return call()
+            finally:
+                _handoff_targets_var.reset(token)
+                if semaphore is not None:
+                    semaphore.release()
+
+        if deadline is None:
+            return _limited()
+
+        outcome: Dict[str, Any] = {}
+
+        def _worker():
+            try:
+                outcome["response"] = ctx.run(_limited)
+            except BaseException as e:  # re-raised on the caller's thread
+                outcome["error"] = e
+
+        try:
+            ctx = contextvars.copy_context()
+            worker = threading.Thread(
+                target=_worker, name=f"handoff-{self.agent.name}", daemon=True
+            )
+            worker.start()
+        except Exception:
+            if semaphore is not None:
+                semaphore.release()
+            raise
+
+        # A running target cannot be killed. It keeps its slot and history
+        # lock until it exits; only queued work is prevented from starting.
+        worker.join(remaining())
+        if worker.is_alive():
+            raise timeout_error()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["response"]
 
     def _raise_if_target_failed(self, response: Any) -> Any:
         """Re-raise the target's failed turn so every caller reports failure.

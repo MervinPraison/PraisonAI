@@ -171,7 +171,7 @@ class AsyncBridge:
         fut = self.submit(coro)
         try:
             return fut.result(timeout=timeout)
-        except (TimeoutError, concurrent.futures.TimeoutError):
+        except (TimeoutError, concurrent.futures.TimeoutError) as exc:
             fut.cancel()
             try:
                 fut.exception(timeout=1.0)
@@ -182,7 +182,13 @@ class AsyncBridge:
                 FutureCancelledError,
             ):
                 pass
-            raise
+            if isinstance(exc, TimeoutError):
+                raise
+            # Python 3.10: concurrent.futures.TimeoutError is not the builtin
+            # TimeoutError this function documents, so raise that instead.
+            raise TimeoutError(
+                f"run_sync() timed out after {timeout} seconds"
+            ) from exc
         except BaseException:
             fut.cancel()
             raise

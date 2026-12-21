@@ -17,8 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
+import json
 import logging
+import os
 import re
+import threading
 import time
 import weakref
 from contextlib import asynccontextmanager
@@ -26,6 +30,18 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from .._lockmap import LockMap
+from ._model_override import (
+    MODEL_OVERRIDE_METADATA_KEY,
+    ModelOverride,
+    build_client,
+    capture_agent_config,
+    coerce_override,
+    configured_agent_view,
+    needs_new_client,
+    override_allowed_in_shared_session,
+    swap_agent_client,
+    swap_agent_model,
+)
 from ._reset_policy import SessionResetPolicy
 from ._admission import AdmissionRejected
 
@@ -34,6 +50,58 @@ if TYPE_CHECKING:
     from praisonaiagents.gateway import WarmSession, MemoryPressureProtocol
 
 logger = logging.getLogger(__name__)
+
+# Process-wide coordination for shared Agent instances: channel managers that
+# route to the same agent id must serialize turns and share one configured
+# baseline, otherwise one channel could capture another channel's temporary
+# per-turn client swap as its configured settings.
+_SHARED_AGENT_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SHARED_AGENT_SNAPSHOTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SHARED_AGENT_STATE_GUARD = threading.Lock()
+
+
+# Bound warm lookup metadata independently of configured overrides and pending writes.
+_MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
+
+
+class _AgentTurnLock(asyncio.Lock):
+    """Serialize a shared Agent while shedding waiters when its worker drains."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.draining = asyncio.Event()
+        self._queued = 0
+
+    async def acquire(self) -> bool:
+        if self.draining.is_set():
+            raise AdmissionRejected()
+        if not self.locked() and not self._queued:
+            return await super().acquire()
+
+        self._queued += 1
+        acquire = asyncio.create_task(super().acquire())
+        drain = asyncio.create_task(self.draining.wait())
+        admitted = False
+        try:
+            await asyncio.wait((acquire, drain), return_when=asyncio.FIRST_COMPLETED)
+            if drain.done() and drain.result():
+                raise AdmissionRejected()
+            admitted = acquire.result()
+            return admitted
+        finally:
+            self._queued -= 1
+            drain.cancel()
+            # A cancelled caller can race with successful lock acquisition.
+            # Hand the lock back if the caller never took ownership.
+            if not acquire.done():
+                acquire.cancel()
+            elif not admitted and not acquire.cancelled():
+                if acquire.exception() is None and acquire.result():
+                    self.release()
+
+    def release(self) -> None:
+        super().release()
+        self.draining.clear()
 
 # --------------------------------------------------------------------------
 # Durability degradation registry (Issue #4339)
@@ -267,6 +335,8 @@ class BotSessionManager:
         # failed/partial persist leaves the key absent and the memory-pressure
         # sweep never evicts the only current copy (would lose data).
         self._flushed: set[str] = set()
+        # Keep the durable revision and whether its view included routing metadata.
+        self._rewrite_bases: Dict[str, tuple[bytes, bool]] = {}
         # N4: optional inbound DLQ — when set, failed agent.chat() calls
         # are persisted for later replay. Default ``None`` preserves
         # legacy behaviour (exception bubbles up untouched).
@@ -336,8 +406,30 @@ class BotSessionManager:
         # Per-user model overrides set via the /model command. Applied per-turn
         # inside the agent lock in chat() and restored afterwards so a shared
         # Agent instance never leaks one user's model to another. Keyed by
-        # storage_key (same as _histories).
-        self._model_overrides: Dict[str, Any] = {}
+        # storage_key (same as _histories). Values are ModelOverride objects
+        # (model + optional provider/base_url), never bare strings, so a switch
+        # can rebuild the client instead of only renaming the model.
+        self._model_overrides: dict[str, ModelOverride] = {}
+        # Rebuilt clients for active overrides, per (agent, storage_key), so a
+        # warm shared agent builds one client per switch instead of one per
+        # turn. Restored/never leaked across users by chat()'s finally block.
+        self._model_override_clients: weakref.WeakKeyDictionary = (
+            weakref.WeakKeyDictionary()
+        )
+        # Bound the keys whose durable override has been consulted so warm
+        # sessions avoid reading metadata on every turn.
+        self._model_override_loaded: set = set()
+        # storage_keys whose durable override still needs a successful clear
+        # (a failed metadata write stays retryable instead of being forgotten).
+        self._model_override_pending_clear: set[str] = set()
+        # Per-session reentrant locks serialize override state transitions and
+        # durable writes for that key across the event loop and executor
+        # threads without letting one cold key's store I/O block another key.
+        self._model_override_locks = weakref.WeakValueDictionary()
+        self._model_override_locks_guard = threading.Lock()
+        # Background cleanups for timed-out/cancelled executor turns that still
+        # hold the shared agent lock until their worker actually stops.
+        self._deferred_turn_cleanups: set = set()
         # Prompt-cache-stability contract (Issue #3352): last prompt-prefix
         # signature seen per storage_key. The prefix is the cache-relevant
         # part of every request (model + tool schemas + system-prompt fp); a
@@ -671,6 +763,7 @@ class BotSessionManager:
         chat_id: str = "",
         thread_id: str = "",
         chat_type: str = "",
+        _include_profile: bool = True,
     ) -> str:
         """Resolve a raw platform user id to the in-memory/store key.
 
@@ -733,12 +826,33 @@ class BotSessionManager:
         # ``chat()`` runs). The ContextVar never leaks across turns because
         # ``chat()`` resets it in ``finally``; the staged field is consumed by
         # the next ``chat()`` so it cannot silently persist either.
+        if not _include_profile:
+            return base
         profile_ns = _ACTIVE_PROFILE_NS.get()
         if profile_ns is None:
             profile_ns = self._staged_profile_namespace
-        if profile_ns:
-            return f"profile:{profile_ns}:{base}"
-        return base
+        return self._profile_storage_key(base, profile_ns)
+
+    @staticmethod
+    def _profile_storage_key(base: str, profile: Optional[str]) -> str:
+        return f"profile:{profile}:{base}" if profile else base
+
+    def _delivery_activity(
+        self, session_id: str, chat_id: str, thread_id: str, account: str,
+        profiles: set[str],
+    ) -> tuple[bool, Optional[float]]:
+        """Snapshot activity for a native delivery without consuming staged state."""
+        base_keys = {
+            self._storage_key(session_id, _include_profile=False),
+            self._storage_key(session_id, chat_id=chat_id, thread_id=thread_id,
+                              account=account, _include_profile=False),
+        }
+        keys = base_keys | {
+            self._profile_storage_key(base, profile) for base in base_keys for profile in profiles
+        }
+        busy = any(k in self._active_runs or self._in_flight.get(k, 0) for k in keys)
+        newest = max((self._last_active[k] for k in keys if k in self._last_active), default=None)
+        return busy, None if newest is None else max(0.0, time.monotonic() - newest)
 
     def _persist_key(self, storage_key: str) -> str:
         """Derive the persistent-store key from an in-memory storage key.
@@ -761,18 +875,399 @@ class BotSessionManager:
         """
         return self._persist_key(self._storage_key(user_id, **route))
 
+    # ------------------------------------------------------------------
+    # Runtime model switch (/model) — Issue #7486
+    # ------------------------------------------------------------------
+    #
+    # The override is a ModelOverride (model + optional provider/base_url).
+    # chat() applies it inside the per-agent lock for that turn only, swapping
+    # in a rebuilt client when the provider/endpoint changed, and restores the
+    # shared agent afterwards. The non-secret parts are written through the
+    # session store's existing metadata surface so a gateway restart keeps the
+    # switch; the API key is re-resolved from the agent/environment, never
+    # stored.
+
+    def _remember_agent_config(self, agent: Agent) -> None:
+        """Capture the agent's unchanged configured LLM settings."""
+        try:
+            snapshot = capture_agent_config(agent)
+            with _SHARED_AGENT_STATE_GUARD:
+                _SHARED_AGENT_SNAPSHOTS[agent] = snapshot
+        except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
+            pass
+
+    def _configured_agent_view(self, agent: Agent):
+        """Return a view of the agent's stable configured settings."""
+        try:
+            with _SHARED_AGENT_STATE_GUARD:
+                snapshot = _SHARED_AGENT_SNAPSHOTS.get(agent)
+        except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
+            snapshot = None
+        if snapshot is None:
+            snapshot = capture_agent_config(agent)
+            try:
+                with _SHARED_AGENT_STATE_GUARD:
+                    _SHARED_AGENT_SNAPSHOTS[agent] = snapshot
+            except TypeError:
+                pass
+        return configured_agent_view(agent, snapshot)
+
+    def _override_key_lock(self, storage_key: str) -> threading.RLock:
+        with self._model_override_locks_guard:
+            lock = self._model_override_locks.get(storage_key)
+            if lock is None:
+                # Holders and waiters keep a strong reference via their
+                # context manager. The registry only tracks live locks.
+                lock = threading.RLock()
+                self._model_override_locks[storage_key] = lock
+            return lock
+
+    def _mark_model_override_loaded(self, storage_key: str) -> None:
+        with self._model_override_locks_guard:
+            if len(self._model_override_loaded) >= _MODEL_OVERRIDE_LOOKUP_LIMIT:
+                if storage_key in self._model_override_loaded:
+                    return
+                self._model_override_loaded.pop()
+            self._model_override_loaded.add(storage_key)
+
+    def set_model_override(
+        self,
+        user_id: str,
+        override: Any,
+        *,
+        agent: Agent | None = None,
+    ) -> tuple[ModelOverride, bool]:
+        """Store a runtime model switch and persist its non-secret parts.
+
+        When *agent* is given the switch is validated (and its client built)
+        up front, so an unusable provider/base_url fails at the command rather
+        than on the next turn. The build uses the shared configured snapshot
+        rather than a transient per-turn swap on a shared agent. Returns
+        ``(override, persisted)``.
+        """
+        resolved = coerce_override(override)
+        if resolved is None:
+            raise ValueError("A model override is required")
+        storage_key = self._storage_key(user_id)
+        if agent is not None and hasattr(agent, "llm"):
+            view = self._configured_agent_view(agent)
+            if needs_new_client(view, resolved):
+                kind, client = build_client(view, resolved)
+                self._cache_override_client(
+                    agent, storage_key, resolved, kind, client,
+                    settings_key=getattr(view, "_snapshot_key", None),
+                )
+        with self._override_key_lock(storage_key):
+            self._model_overrides[storage_key] = resolved
+            self._mark_model_override_loaded(storage_key)
+            persisted = self._persist_model_override(storage_key, resolved)
+            if persisted:
+                # Only a successful durable write supersedes an older pending
+                # clear; otherwise the later retry must not erase this switch.
+                self._model_override_pending_clear.discard(storage_key)
+        return resolved, persisted
+
+    def get_model_override(self, user_id: str) -> ModelOverride | None:
+        """Return the effective runtime switch for *user_id*, if any.
+
+        Falls back to the durable copy on the session record. Recent lookups
+        are cached, and a saved switch survives a gateway restart.
+        """
+        storage_key = self._storage_key(user_id)
+        # Read cached switches without waiting on another key's store I/O.
+        # An in-memory manager has no durable state to load on a miss.
+        cached = self._model_overrides.get(storage_key)
+        if cached is not None or self._store is None:
+            return cached
+        if (
+            storage_key not in self._model_override_pending_clear
+            and storage_key in self._model_override_loaded
+        ):
+            return None
+        with self._override_key_lock(storage_key):
+            cached = self._model_overrides.get(storage_key)
+            if cached is not None:
+                return cached
+            if storage_key in self._model_override_pending_clear:
+                # A prior durable clear failed; retry it until it succeeds, and
+                # do not rehydrate the stale record back into memory while
+                # pending. The per-key lock keeps this write ordered with a new
+                # set_model_override write for the same key.
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                return None
+            if storage_key not in self._model_override_loaded:
+                self._rehydrate_model_override(storage_key)
+            return self._model_overrides.get(storage_key)
+
+    def _has_durable_metadata(self) -> bool:
+        return callable(getattr(self._store, "update_session_metadata", None))
+
+    def _clear_durable_model_override(self, storage_key: str) -> bool:
+        """Attempt a durable clear; return True when no durable write is pending."""
+        if not self._has_durable_metadata():
+            return True
+        return self._persist_model_override(storage_key, None)
+
+    def clear_model_override(self, user_id: str) -> bool:
+        """Drop the in-memory and durable switch for *user_id* (e.g. ``/new``).
+
+        Keeps Issue #4318 fixed: after a reset the next turn really is back on
+        the agent's configured model, including after a restart (the durable
+        copy is cleared too). The durable clear is attempted even when the
+        cached read found nothing, so a transient read failure cannot suppress
+        it; failed writes stay pending and retryable.
+        """
+        storage_key = self._storage_key(user_id)
+        with self._override_key_lock(storage_key):
+            override = self._model_overrides.pop(storage_key, None)
+            if (
+                override is None
+                and storage_key not in self._model_override_pending_clear
+            ):
+                override = self.get_model_override(user_id)
+                self._model_overrides.pop(storage_key, None)
+            self._mark_model_override_loaded(storage_key)
+            for cached_agent in list(self._model_override_clients):
+                self._model_override_clients[cached_agent].pop(storage_key, None)
+            had_override = override is not None
+            if self._has_durable_metadata():
+                if not self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.add(storage_key)
+                    logger.warning(
+                        "Failed to clear persisted model override for %s; "
+                        "keeping the clear pending for retry",
+                        storage_key,
+                    )
+                    return False
+            self._model_override_pending_clear.discard(storage_key)
+            return had_override
+
+    def _persist_model_override(
+        self, storage_key: str, override: ModelOverride | None
+    ) -> bool:
+        """Write the non-secret switch onto the existing session record."""
+        store = self._store
+        update = getattr(store, "update_session_metadata", None)
+        if not callable(update):
+            # A minimal SessionStoreProtocol implementation keeps the switch
+            # in memory only; behaviour matches the pre-fix wrapper there.
+            return False
+        payload = override.to_metadata() if override is not None else {}
+        try:
+            return bool(
+                update(
+                    self._persist_key(storage_key),
+                    **{MODEL_OVERRIDE_METADATA_KEY: payload},
+                )
+            )
+        except Exception as e:  # noqa: BLE001 - persistence is best-effort
+            logger.warning("Failed to persist model override: %s", e)
+            return False
+
+    def _maybe_rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
+        """Restore a persisted switch when its load state is cold."""
+        with self._override_key_lock(storage_key):
+            if storage_key in self._model_override_pending_clear:
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                return self._model_overrides.get(storage_key)
+            if storage_key in self._model_override_loaded:
+                return self._model_overrides.get(storage_key)
+            return self._rehydrate_model_override(storage_key)
+
+    def _looks_like_unconfirmed_empty_read(
+        self, store: Any, storage_key: str, session: Any
+    ) -> bool:
+        """Detect a store's empty-session fallback after a transient I/O error."""
+        metadata = getattr(session, "metadata", None) or {}
+        messages = getattr(session, "messages", None) or []
+        if metadata or messages:
+            return False
+        path_getter = getattr(store, "_get_session_path", None)
+        if not callable(path_getter):
+            return False
+        try:
+            return os.path.exists(path_getter(self._persist_key(storage_key)))
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def _rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
+        """Restore a persisted switch for *storage_key* from the session store."""
+        with self._override_key_lock(storage_key):
+            if storage_key in self._model_overrides:
+                return self._model_overrides[storage_key]
+            store = self._store
+            get_session = getattr(store, "get_session", None)
+            if not callable(get_session):
+                self._mark_model_override_loaded(storage_key)
+                return None
+            try:
+                session = get_session(self._persist_key(storage_key))
+            except Exception as e:  # noqa: BLE001 - a bad record must not block chat
+                # Do not cache a failed read as a confirmed miss; leave the key
+                # unloaded so a later attempt can retry.
+                logger.debug("Could not read persisted model override: %s", e)
+                return None
+            if session is None:
+                self._mark_model_override_loaded(storage_key)
+                return None
+            metadata = getattr(session, "metadata", None) or {}
+            payload = metadata.get(MODEL_OVERRIDE_METADATA_KEY)
+            if payload is None and self._looks_like_unconfirmed_empty_read(
+                store, storage_key, session
+            ):
+                # DefaultSessionStore returns an empty SessionData on a
+                # transient read failure; treat that as retryable, not as a
+                # confirmed absence of the override.
+                return None
+            self._mark_model_override_loaded(storage_key)
+            override = ModelOverride.from_metadata(payload)
+            if override is not None:
+                self._model_overrides[storage_key] = override
+            return override
+
+    def _cache_override_client(
+        self,
+        agent: Agent,
+        storage_key: str,
+        override: ModelOverride,
+        kind: str,
+        client: Any,
+        *,
+        settings_key: Any = None,
+    ) -> None:
+        try:
+            per_agent = self._model_override_clients.get(agent)
+            if per_agent is None:
+                per_agent = {}
+                self._model_override_clients[agent] = per_agent
+            per_agent[storage_key] = (
+                override.fingerprint(), settings_key, kind, client,
+            )
+        except TypeError:  # pragma: no cover - unhashable/unweakrefable fake
+            pass
+
+    def _apply_model_override(
+        self,
+        agent: Agent,
+        storage_key: str,
+        override: ModelOverride,
+    ):
+        """Apply *override* to *agent* for one turn; return the restore callable."""
+        if not hasattr(agent, "llm"):
+            return None
+        view = self._configured_agent_view(agent)
+        if not needs_new_client(view, override):
+            # Model-only switch on a plain OpenAI agent: renaming the model and
+            # dropping the cached dispatcher makes the next turn rebuild its
+            # client against the new name (core Agent.switch_model's contract).
+            return swap_agent_model(agent, override)
+
+        settings_key = getattr(view, "_snapshot_key", None)
+        cached = None
+        per_agent = self._model_override_clients.get(agent)
+        if per_agent is not None:
+            cached = per_agent.get(storage_key)
+        if (
+            cached is not None
+            and cached[0] == override.fingerprint()
+            and cached[1] == settings_key
+        ):
+            kind, client = cached[2], cached[3]
+        else:
+            kind, client = build_client(view, override)
+            self._cache_override_client(
+                agent, storage_key, override, kind, client,
+                settings_key=settings_key,
+            )
+        return swap_agent_client(agent, override, kind, client)
+
+    def _durable_override_storage_keys(self) -> set[str]:
+        """Storage keys in this manager's namespace that may hold an override."""
+        store = self._store
+        list_sessions = getattr(store, "list_sessions", None)
+        if not callable(list_sessions):
+            return set()
+        try:
+            sessions = list_sessions(limit=10**9)
+        except Exception as e:  # noqa: BLE001 - best-effort global reset
+            logger.warning("Could not list sessions for model override reset: %s", e)
+            return set()
+        prefix: str | None = None
+        if self._identity_resolver is None:
+            base_prefix = f"bot_{self._platform}" if self._platform else "bot"
+            prefix = f"{base_prefix}_"
+        keys: set[str] = set()
+        for info in sessions or []:
+            session_id = info.get("session_id") or info.get("id")
+            if not isinstance(session_id, str) or not session_id:
+                continue
+            if prefix is not None:
+                if not session_id.startswith(prefix):
+                    continue
+                keys.add(session_id[len(prefix):])
+            elif self._identity_resolver is not None and self._platform:
+                # Store keys are unified user ids (see ``_persist_key``) and
+                # carry no platform marker of their own, so only accept
+                # sessions the resolver maps back to this platform. Another
+                # platform's sessions sharing the store keep their persisted
+                # overrides.
+                if self._session_in_identity_namespace(session_id):
+                    keys.add(session_id)
+            else:
+                keys.add(session_id)
+        return keys
+
+    def _session_in_identity_namespace(self, session_id: str) -> bool:
+        """Whether a unified-id store key belongs to this platform.
+
+        A unified user id is in this namespace when the resolver links it
+        back to this platform, or when it is the resolver's documented
+        unlinked fallback ``f"{platform}:{user_id}"`` for this platform.
+        """
+        resolver = self._identity_resolver
+        links_for = getattr(resolver, "links_for", None)
+        if callable(links_for):
+            try:
+                links = links_for(session_id)
+            except Exception as e:  # noqa: BLE001 - best-effort global reset
+                logger.warning(
+                    "Could not list identity links for %s: %s", session_id, e
+                )
+                links = []
+            if links:
+                return any(
+                    getattr(link, "platform", None) == self._platform for link in links
+                )
+        return session_id.startswith(f"{self._platform}:")
+
     def _get_lock(self, user_id: str, **route: str) -> asyncio.Lock:
         """Get or create an asyncio.Lock for *user_id* (storage-keyed)."""
         key = self._storage_key(user_id, **route)
         return self._locks.get(key)
 
-    def _get_agent_lock(self, agent: "Agent") -> asyncio.Lock:
-        """Get or create a lock for the *agent* instance (using WeakKeyDictionary)."""
-        lock = self._agent_locks.get(agent)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._agent_locks[agent] = lock
-        return lock
+    def _get_agent_lock(self, agent: "Agent") -> _AgentTurnLock:
+        """Get or create the process-wide lock for a shared *agent* instance.
+
+        Different channel managers can route to the same ``Agent`` object; the
+        lock must be shared across them so override installation, the turn and
+        restoration cannot interleave and one manager cannot capture another
+        manager's temporary client as its configured baseline.
+        """
+        try:
+            with _SHARED_AGENT_STATE_GUARD:
+                lock = _SHARED_AGENT_LOCKS.get(agent)
+                if lock is None:
+                    lock = _AgentTurnLock()
+                    _SHARED_AGENT_LOCKS[agent] = lock
+            return lock
+        except TypeError:  # pragma: no cover - unhashable fake
+            lock = self._agent_locks.get(agent)
+            if lock is None:
+                lock = _AgentTurnLock()
+                self._agent_locks[agent] = lock
+            return lock
 
     def _maybe_fire_session_start(self, agent: "Agent", user_id: str, **route: str) -> None:
         """Fire SESSION_START once per session lifetime (no-op without hooks)."""
@@ -866,13 +1361,82 @@ class BotSessionManager:
         except Exception as e:
             logger.debug("SESSION_END emit error (non-fatal): %s", e)
 
-    def _load_history(self, user_id: str, **route: str) -> List[Dict[str, Any]]:
+    def _read_store_history(self, key: str, *, include_routing: bool = True) -> List[Dict[str, Any]]:
+        store = self._store
+
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+        from praisonaiagents.session.store import DefaultSessionStore, FileLock
+
+        # A wrapper or its backend may define a custom history view. Only
+        # reconstruct the native projection when both use the stock reader.
+        backend = store
+        reader = getattr(store.get_chat_history, "__func__", None)
+        if reader is EncryptedSessionStore.get_chat_history:
+            backend = store._store
+            reader = getattr(backend.get_chat_history, "__func__", None)
+        if reader is not DefaultSessionStore.get_chat_history:
+            return store.get_chat_history(key)
+
+        # Pair the visible rows and any recorded decisions from one snapshot.
+        if (
+            getattr(backend._read_session_fresh, "__func__", None) is DefaultSessionStore._read_session_fresh
+            and getattr(backend.get_session, "__func__", None) is DefaultSessionStore.get_session
+            and (backend is store or type(store) is EncryptedSessionStore)
+        ):
+            # The ordinary disk reader can substitute a stale snapshot on an
+            # I/O error. A caller about to replace or move history needs a
+            # current snapshot. Use the SDK's existing locked storage read.
+            path = backend._get_session_path(key)
+            with FileLock(path, backend.lock_timeout):
+                session = backend._load_session_from_disk(key, path)
+                backend._reingest_spill(key, session)
+            if backend is not store:
+                if not include_routing:
+                    return [store._decrypt_row(row) for row in session.get_chat_history()]
+                for message in session.messages:
+                    store._decrypt_message_obj(message)
+        elif not include_routing:
+            return store.get_chat_history(key)
+        else:
+            session = store.get_session(key)
+
+        history = session.get_chat_history()
+        if not include_routing:
+            return history
+        for row, message in zip(history, session.messages):
+            metadata = message.metadata or {}
+            if "room_routing" in metadata:
+                row["metadata"] = {"room_routing": metadata["room_routing"]}
+        return history
+
+    @staticmethod
+    def _history_revision(history: List[Dict[str, Any]]) -> bytes:
+        return hashlib.sha256(json.dumps(history, sort_keys=True, default=str).encode()).digest()
+
+    def _read_rewrite_history(self, storage_key: str) -> List[Dict[str, Any]]:
+        pending = storage_key in self._histories and storage_key not in self._flushed
+        base = self._rewrite_bases.get(storage_key) if pending else None
+        include_routing = base[1] if base else True
+        history = self._read_store_history(self._persist_key(storage_key), include_routing=include_routing)
+        if history is None:
+            raise OSError("Session store did not return history")
+        revision = self._history_revision(history)
+        if pending:
+            if base is None or base[0] != revision:
+                raise OSError("Stored session history changed while a local write was pending")
+            return list(self._histories[storage_key])
+        self._rewrite_bases[storage_key] = (revision, True)
+        return list(history)
+
+    def _load_history(
+        self, user_id: str, *, preserve_room_routing: bool = False, **route: str,
+    ) -> List[Dict[str, Any]]:
         """Load user history from store (if available) or in-memory cache.
         
         Checks reset policy and clears history if a reset is needed.
         """
         storage_key = self._storage_key(user_id, **route)
-        
+
         # Check if session should be reset based on policy
         if self._should_reset_session(storage_key):
             logger.info("Auto-resetting session for user %s based on policy", user_id)
@@ -883,23 +1447,53 @@ class BotSessionManager:
             # Mark the reset time
             self._last_reset[storage_key] = time.monotonic()
             return []
-        
-        if storage_key in self._histories and storage_key not in self._flushed:
-            return list(self._histories[storage_key])
+
+        pending = storage_key in self._histories and storage_key not in self._flushed
         if self._store is not None:
-            key = self._session_key(user_id, **route)
-            try:
-                history = self._store.get_chat_history(key)
-                if history:
-                    return list(history)
-            except Exception as e:
-                logger.warning("Failed to load session from store: %s", e)
+            if preserve_room_routing or (pending and storage_key in self._rewrite_bases):
+                history = self._read_rewrite_history(storage_key)
+                # Restore a /model switch persisted before the last restart.
+                # The override is keyed per user (not per route), exactly as
+                # /model and chat() key it. Runs in the caller's executor
+                # thread, never on the loop.
+                self._maybe_rehydrate_model_override(self._storage_key(user_id))
+                return history
+            if pending:
+                return list(self._histories[storage_key])
+            history = self._read_store_history(self._persist_key(storage_key), include_routing=False)
+            if history is not None:
+                self._rewrite_bases[storage_key] = (self._history_revision(history), False)
+                self._maybe_rehydrate_model_override(self._storage_key(user_id))
+                return list(history)
         return list(self._histories.get(storage_key, []))
 
     def _save_history(
         self, user_id: str, history: List[Dict[str, Any]], **route: str
     ) -> None:
         self._save_history_for_key(self._storage_key(user_id, **route), history)
+
+    def _replace_stored_history(self, key: str, history: List[Dict[str, Any]]) -> bool:
+        from praisonaiagents.session.encrypted_store import EncryptedSessionStore
+
+        store = self._store
+        write = store.set_chat_history
+        # Older SDKs delegate bulk writes directly to the inner store. Apply
+        # its normal field encryption only when the writer is that raw method.
+        if isinstance(store, EncryptedSessionStore) and write == getattr(store._store, "set_chat_history", None):
+            encoders = (
+                ("content", store._encrypt),
+                ("metadata", store._encrypt_metadata),
+                ("tool_calls", store._encrypt_tool_calls),
+            )
+            encrypted = []
+            for message in history:
+                row = dict(message)
+                for field, encode in encoders:
+                    if field in row:
+                        row[field] = encode(row[field])
+                encrypted.append(row)
+            history = encrypted
+        return write(key, history) is not False
 
     def _save_history_for_key(
         self, storage_key: str, history: List[Dict[str, Any]],
@@ -960,7 +1554,7 @@ class BotSessionManager:
             key = self._persist_key(storage_key)
             try:
                 if hasattr(self._store, "set_chat_history"):
-                    if self._store.set_chat_history(key, history) is False:
+                    if not self._replace_stored_history(key, history):
                         logger.warning("Failed to persist session to store: write returned False")
                         return
                 else:
@@ -981,6 +1575,7 @@ class BotSessionManager:
             else:
                 # Store now durably holds this exact history — safe to evict.
                 self._flushed.add(storage_key)
+                self._rewrite_bases.pop(storage_key, None)
 
     def set_pending_tool_policy(
         self, agent: "Agent", tool_policy: Optional[Any]
@@ -1086,6 +1681,60 @@ class BotSessionManager:
                 logger.warning("Tool policy could not restore agent tools: %s", e)
 
         return _restore
+
+    @staticmethod
+    def _freeze_authority(agent: Any, tool_policy: Optional[Any]) -> Optional[Dict[str, Any]]:
+        """Serialise the turn's admitted authority (Issue #7159).
+
+        Returns ``None`` (nothing frozen, legacy behaviour) when the policy is
+        not a core ``ToolPolicy`` (e.g. a custom ``filter_tools`` object).
+        """
+        try:
+            from praisonaiagents.gateway.protocols import ToolPolicy
+
+            from ._ingress import _AdmittedTurn
+        except ImportError:  # pragma: no cover - core predates Issue #7159
+            return None
+        if tool_policy is not None and not isinstance(tool_policy, ToolPolicy):
+            return None
+        name = getattr(agent, "name", "")
+        return _AdmittedTurn(
+            agent=name if isinstance(name, str) else "", tool_policy=tool_policy
+        ).to_dict()
+
+    def _readmit_tool_policy(
+        self, journal_key: str, agent: Any, tool_policy: Optional[Any]
+    ) -> Optional[Any]:
+        """Return the tool policy for a recovered ``journal_key`` turn.
+
+        A redelivered/recovered entry runs under the stricter of the scope it
+        was admitted with and the live config (Issue #7159), so a recovered
+        turn never gains tools that either one withholds; drift is logged.
+        Entries without a frozen grant keep today's behaviour (the live
+        ``tool_policy``).
+        """
+        getter = getattr(self._ingress_journal, "get_authority", None)
+        if not callable(getter):
+            return tool_policy
+        try:
+            from ._ingress import _AdmittedTurn
+
+            grant = _AdmittedTurn.from_dict(getter(journal_key))
+        except Exception as e:
+            logger.warning("Could not read frozen authority for %s: %s", journal_key, e)
+            return tool_policy
+        if grant is None:
+            return tool_policy
+        name = getattr(agent, "name", "")
+        if grant.tool_policy != tool_policy or (grant.agent and grant.agent != name):
+            logger.warning(
+                "Inbound turn %s re-admitted under the authority frozen at admission "
+                "(agent=%r); the live route now resolves differently. Send it as a "
+                "new message to apply the current gateway config.",
+                journal_key,
+                grant.agent,
+            )
+        return _stricter_tool_policy(grant.tool_policy, tool_policy)
 
     def _admission_context(self, user_id: str):
         """Return an async context manager admitting one inbound turn.
@@ -1209,6 +1858,11 @@ class BotSessionManager:
                 "user_name": user_name,
                 "correlation_id": cid,
             }
+            # Issue #7159: freeze the authority this turn is admitted under so a
+            # recovered redelivery re-applies it instead of the live config.
+            _authority = self._freeze_authority(agent, tool_policy)
+            if _authority is not None:
+                payload["authority"] = _authority
             journal_key = self._ingress_journal.receive(
                 platform=self._platform or "unknown",
                 account=account or "default",
@@ -1234,7 +1888,8 @@ class BotSessionManager:
                 except Exception as e:  # pragma: no cover — defensive
                     logger.debug("Failed to reset profile namespace: %s", e)
                 return ""
-                
+            tool_policy = self._readmit_tool_policy(journal_key, agent, tool_policy)
+
         # Resolve the routing context once so per_chat scope (Issue #2376)
         # keys the session and locks by the shared chat — not the sender —
         # for group/channel chats, while DMs and per_user stay sender-keyed.
@@ -1394,6 +2049,9 @@ class BotSessionManager:
         # finally below regardless of outcome). ``None`` when no gate is set.
         _admission_cm = None
         _admission_active = False
+        _deferred_agent_cleanup = False
+        _human_wait_scope = None
+        _human_wait_prev = None
         # Issue #3804: mark this session in-flight for the duration of the turn
         # so the memory-pressure sweep never soft-evicts a cache with a live
         # turn executing against it. Set inside the user_lock below, cleared in
@@ -1414,6 +2072,12 @@ class BotSessionManager:
                 # is configured, so legacy behaviour is preserved exactly.
                 _admission_cm = self._admission_context(user_id)
                 try:
+                    try:
+                        from praisonaiagents.approval.registry import HUMAN_WAIT_SCOPE
+                        _human_wait_scope = HUMAN_WAIT_SCOPE
+                        _human_wait_prev = HUMAN_WAIT_SCOPE.get()
+                    except Exception:  # pragma: no cover - older core
+                        _human_wait_scope = None
                     await _admission_cm.__aenter__()
                     _admission_active = True
                 except AdmissionRejected as _rej:
@@ -1444,8 +2108,17 @@ class BotSessionManager:
                     # thread — ``run_in_executor`` does not copy ContextVars, so
                     # without this the history key would drop the tenant prefix.
                     _load_ctx = contextvars.copy_context()
+                    room_turn = False
+                    if getattr(agent, "routing", None) in ("auto", "mentions"):
+                        from ._room import GatewayRoom
+
+                        room_turn = isinstance(agent, GatewayRoom)
+                    load = partial(
+                        self._load_history, user_id,
+                        preserve_room_routing=room_turn, **route,
+                    )
                     user_history = await loop.run_in_executor(
-                        None, partial(_load_ctx.run, partial(self._load_history, user_id, **route))
+                        None, _load_ctx.run, load
                     )
                     
                     # Update last active timestamp AFTER history load and reset check
@@ -1460,67 +2133,104 @@ class BotSessionManager:
                     # W1 robustness: hold ``agent_lock`` across the FULL LLM call
                     # (not only the history swap) so concurrent users on a shared
                     # Agent instance never observe each other's chat_history.
-                    async with agent_lock:
+                    try:
+                        await agent_lock.acquire()
+                    except AdmissionRejected as rejection:
+                        if claim_ctx is not None:
+                            try:
+                                await claim_ctx.__aexit__(
+                                    type(rejection), rejection, rejection.__traceback__
+                                )
+                            except Exception as exc:  # pragma: no cover — defensive
+                                logger.debug("Failed to release claim on shed: %s", exc)
+                        return rejection.message
+                    try:
                         saved_history = agent.chat_history
-                        # #5928: merge mirror-induced same-role runs so
-                        # strict-alternation providers never see them, and fold
-                        # a trailing user mirror into this turn's prompt.
-                        from ._mirror import coalesce_mirror_turns, fold_trailing_user_mirror
-                        agent.chat_history, turn_prompt = fold_trailing_user_mirror(
-                            coalesce_mirror_turns(user_history), prompt
-                        )
-
-                        # Per-route toolset scope (Issue #2298): swap the
-                        # agent's tools to the policy-allowed subset for this
-                        # turn so untrusted inbound routes never advertise
-                        # dangerous tools to the model. Restored in the finally
-                        # below alongside chat_history/model, so a shared Agent
-                        # instance never leaks a scoped toolset to another turn.
-                        _restore_tools = self._apply_tool_policy(agent, tool_policy)
-
-                        # Apply a per-user model override (set via the /model
-                        # command) for the duration of this turn only. The swap
-                        # happens inside the per-agent lock and is restored in
-                        # the finally below, so a shared Agent instance never
-                        # leaks one user's model to another concurrent user.
-                        _model_overridden = False
-                        _saved_llm = None
-                        _override = self._model_overrides.get(self._storage_key(user_id))
-                        if _override is not None and hasattr(agent, "llm"):
-                            _saved_llm = agent.llm
-                            if _override != _saved_llm:
-                                agent.llm = _override
-                                _model_overridden = True
-
-                        # Create interrupt controller for this run and register it
-                        try:
-                            from praisonaiagents.agent.interrupt import InterruptController
-                        except ImportError:
-                            # Fallback if InterruptController is not available
-                            InterruptController = None
-                        
-                        controller = InterruptController() if InterruptController else None
                         storage_key = self._storage_key(user_id)
-                        if controller:
-                            self._active_runs[storage_key] = controller
-                        # Prompt-cache-stability contract (Issue #3352): now that
-                        # the per-turn tool/model swaps are applied, meter whether
-                        # this turn's cached prompt prefix drifted from the last
-                        # turn so silent provider-cache misses become auditable.
-                        self._check_prefix_stability(agent, storage_key)
-                        # In-run progress liveness (Issue #2393): mark progress
-                        # at run start so a fresh long run is never STUCK on a
-                        # stale inbound timestamp; streamed events refresh it
-                        # below while the turn executes.
-                        self.note_run_progress()
-
-                        # Route the built-in ``clarify`` tool to the user for
-                        # this turn instead of its best-guess fallback.
+                        controller = None
+                        _restore_tools = None
+                        _restore_model = None
+                        _clarify_token = None
                         _clarify_asked: List[Any] = []
-                        _clarify_token = _bind_turn_clarify(_clarify_asked)
-
-                        bridged_stream_callback = None
+                        _worker_future = None
+                        # Capture the unchanged configured settings before this
+                        # turn swaps any model/client on the shared agent.
+                        self._remember_agent_config(agent)
                         try:
+                            # #5928: merge mirror-induced same-role runs so
+                            # strict-alternation providers never see them, and
+                            # fold a trailing user mirror into this turn's prompt.
+                            from ._mirror import coalesce_mirror_turns, fold_trailing_user_mirror
+                            agent.chat_history, turn_prompt = fold_trailing_user_mirror(
+                                coalesce_mirror_turns(user_history), prompt
+                            )
+
+                            # Per-route toolset scope (Issue #2298): swap the
+                            # agent's tools to the policy-allowed subset for this
+                            # turn so untrusted inbound routes never advertise
+                            # dangerous tools to the model. Restored in the
+                            # finally below alongside chat_history/model, so a
+                            # shared Agent instance never leaks a scoped toolset
+                            # to another turn.
+                            _restore_tools = self._apply_tool_policy(agent, tool_policy)
+
+                            # Apply a per-user model override (set via the /model
+                            # command) for the duration of this turn only. The
+                            # swap happens inside the per-agent lock and is
+                            # restored in the finally below, so a shared Agent
+                            # instance never leaks one user's model/provider to
+                            # another concurrent user. A provider/endpoint switch
+                            # installs a rebuilt client; a model-only switch
+                            # invalidates the cached dispatcher so the next turn
+                            # rebuilds against the new name (Issue #7486).
+                            _override = self.get_model_override(user_id)
+                            if _override is not None and route:
+                                # A per_chat/group transcript is shared across
+                                # participants: only let an override keep the
+                                # approved connection (model-only) or a trusted
+                                # operator-approved endpoint receive it.
+                                if not override_allowed_in_shared_session(
+                                    self._configured_agent_view(agent), _override
+                                ):
+                                    logger.warning(
+                                        "Skipping model override for shared session %s: "
+                                        "endpoint/provider change is not approved for "
+                                        "this transcript",
+                                        storage_key,
+                                    )
+                                    _override = None
+                            if _override is not None:
+                                _restore_model = self._apply_model_override(
+                                    agent, storage_key, _override
+                                )
+
+                            # Create interrupt controller for this run and register it
+                            try:
+                                from praisonaiagents.agent.interrupt import InterruptController
+                            except ImportError:
+                                # Fallback if InterruptController is not available
+                                InterruptController = None
+
+                            controller = InterruptController() if InterruptController else None
+                            if controller:
+                                self._active_runs[storage_key] = controller
+                            # Prompt-cache-stability contract (Issue #3352): now
+                            # that the per-turn tool/model swaps are applied, meter
+                            # whether this turn's cached prompt prefix drifted from
+                            # the last turn so silent provider-cache misses become
+                            # auditable.
+                            self._check_prefix_stability(agent, storage_key)
+                            # In-run progress liveness (Issue #2393): mark
+                            # progress at run start so a fresh long run is never
+                            # STUCK on a stale inbound timestamp; streamed events
+                            # refresh it below while the turn executes.
+                            self.note_run_progress()
+
+                            # Route the built-in ``clarify`` tool to the user for
+                            # this turn instead of its best-guess fallback.
+                            _clarify_token = _bind_turn_clarify(_clarify_asked)
+
+                            bridged_stream_callback = None
                             # Choose streaming vs non-streaming path based on callback
                             if stream_callback:
                                 # Streaming path: bridge events via stream_emitter because
@@ -1626,16 +2336,27 @@ class BotSessionManager:
                                     _chat_kwargs['attachments'] = attachments
                                 chat_call = partial(agent.chat, turn_prompt, **_chat_kwargs)
                                 
-                                # Run with timeout and interruption support
+                                # Run with timeout and interruption support. Keep
+                                # the worker future shielded so a timeout/cancel
+                                # cannot orphan it while it still holds this
+                                # turn's messages; restoration waits for worker
+                                # completion in the finally below.
+                                _worker_future = asyncio.ensure_future(
+                                    loop.run_in_executor(None, _ctx.run, chat_call)
+                                )
                                 try:
                                     response = await asyncio.wait_for(
-                                        loop.run_in_executor(None, _ctx.run, chat_call),
+                                        asyncio.shield(_worker_future),
                                         timeout=self._run_timeout if self._run_timeout > 0 else None,
                                     )
                                 except asyncio.TimeoutError:
                                     if controller:
                                         controller.request("run timeout")
                                     raise BotRunTimeout(f"Agent run timed out after {self._run_timeout}s")
+                                except asyncio.CancelledError:
+                                    if controller:
+                                        controller.request("cancelled")
+                                    raise
                                 finally:
                                     if progress_emitter is not None and progress_callback is not None:
                                         try:
@@ -1649,9 +2370,19 @@ class BotSessionManager:
                             # Skip DLQ for timeout exceptions to prevent infinite retry loops
                             if self._dlq is not None and not isinstance(exc, BotRunTimeout):
                                 try:
+                                    from ._dlq import enqueue_inbound
+
+                                    _frozen = self._freeze_authority(
+                                        agent,
+                                        tool_policy.frozen
+                                        if isinstance(tool_policy, _ChainedToolFilter)
+                                        else tool_policy,
+                                    )
                                     await loop.run_in_executor(
                                         None,
-                                        lambda: self._dlq.enqueue(
+                                        lambda: enqueue_inbound(
+                                            self._dlq,
+                                            authority=json.dumps(_frozen) if _frozen else "",
                                             platform=self._platform,
                                             user_id=user_id,
                                             prompt=prompt,
@@ -1665,24 +2396,123 @@ class BotSessionManager:
                                     logger.error(
                                         "Failed to enqueue inbound DLQ entry: %s", dlq_exc
                                     )
-                            agent.chat_history = saved_history
                             raise
                         finally:
-                            agent.chat_history = saved_history
+                            # The worker already copied this context; reset the
+                            # caller's clarify binding here so a later tool in
+                            # this task cannot see the finished turn's handler.
                             if _clarify_token is not None:
                                 from praisonaiagents.tools.clarify import reset_clarify_handler
                                 reset_clarify_handler(_clarify_token)
-                            # Restore the agent's original toolset if a
-                            # per-route policy scoped it for this turn.
-                            if _restore_tools is not None:
-                                _restore_tools()
-                            # Restore the agent's original model if we applied a
-                            # per-user override for this turn.
-                            if _model_overridden:
-                                agent.llm = _saved_llm
-                            # Clean up active run tracking
-                            if controller:
-                                self._active_runs.pop(storage_key, None)
+                                _clarify_token = None
+                            # A cancelled/timed-out executor worker can still be
+                            # running with this turn's messages. Do not restore
+                            # the shared client or release the agent lock until
+                            # the worker has actually stopped, or a later user's
+                            # endpoint override could receive those messages.
+                            # Return the timeout/cancellation reply promptly and
+                            # finish restoration in a background task that owns
+                            # the lock and admission slot until the worker exits.
+                            if _worker_future is not None and not _worker_future.done():
+                                _deferred_agent_cleanup = True
+                                agent_lock.draining.set()
+                                deferred_admission = (
+                                    _admission_cm if _admission_active else None
+                                )
+                                if deferred_admission is not None:
+                                    _admission_active = False
+                                    # The admission generator owns a HUMAN_WAIT_SCOPE
+                                    # token bound in THIS context; its later reset
+                                    # from the background task will fail, so detach
+                                    # the caller's binding now. The slot itself is
+                                    # still released by the background __aexit__.
+                                    if _human_wait_scope is not None:
+                                        try:
+                                            _human_wait_scope.set(_human_wait_prev)
+                                        except Exception:  # pragma: no cover
+                                            pass
+                                deferred_inflight_key = _inflight_key
+                                _inflight_key = None
+                                deferred_state = (
+                                    saved_history,
+                                    _restore_tools,
+                                    _restore_model,
+                                    controller,
+                                    storage_key,
+                                    deferred_admission,
+                                )
+
+                                async def _finish_deferred_turn(worker):
+                                    d_admission_cm = deferred_state[5]
+                                    try:
+                                        if not worker.cancelled():
+                                            # Consume the detached worker's exception.
+                                            worker.exception()
+                                        (
+                                            d_saved_history,
+                                            d_restore_tools,
+                                            d_restore_model,
+                                            d_controller,
+                                            d_storage_key,
+                                            _d_admission,
+                                        ) = deferred_state
+                                        agent.chat_history = d_saved_history
+                                        if d_restore_tools is not None:
+                                            d_restore_tools()
+                                        if d_restore_model is not None:
+                                            d_restore_model()
+                                        if (
+                                            d_controller
+                                            and self._active_runs.get(d_storage_key)
+                                            is d_controller
+                                        ):
+                                            self._active_runs.pop(d_storage_key, None)
+                                    finally:
+                                        try:
+                                            if d_admission_cm is not None:
+                                                await d_admission_cm.__aexit__(
+                                                    None, None, None
+                                                )
+                                        except Exception:  # noqa: BLE001
+                                            logger.debug(
+                                                "Failed to release deferred admission slot",
+                                                exc_info=True,
+                                            )
+                                        finally:
+                                            self._finish_in_flight(deferred_inflight_key)
+                                            agent_lock.release()
+
+                                def _schedule_deferred_cleanup(worker):
+                                    cleanup_task = asyncio.create_task(
+                                        _finish_deferred_turn(worker)
+                                    )
+                                    self._deferred_turn_cleanups.add(cleanup_task)
+                                    cleanup_task.add_done_callback(
+                                        self._deferred_turn_cleanups.discard
+                                    )
+
+                                _worker_future.add_done_callback(_schedule_deferred_cleanup)
+                            else:
+                                agent.chat_history = saved_history
+                                # Restore the agent's original toolset if a
+                                # per-route policy scoped it for this turn.
+                                if _restore_tools is not None:
+                                    _restore_tools()
+                                # Restore the agent's original model/client if we
+                                # applied a per-user override for this turn.
+                                if _restore_model is not None:
+                                    _restore_model()
+                                # Clean up active run tracking only if this
+                                # turn's controller is still the registered one.
+                                if (
+                                    controller
+                                    and self._active_runs.get(storage_key)
+                                    is controller
+                                ):
+                                    self._active_runs.pop(storage_key, None)
+                    finally:
+                        if not _deferred_agent_cleanup:
+                            agent_lock.release()
 
                     # Persist outside the agent_lock — it's session-scoped and
                     # the agent is no longer touched. ``route`` keys the shared
@@ -1778,12 +2608,7 @@ class BotSessionManager:
             # Issue #3804: clear this turn's in-flight mark so the pressure
             # sweep can once again consider this cache for eviction. Guarded by
             # ``_inflight_key`` so a turn shed before the lock never underflows.
-            if _inflight_key is not None:
-                _n = self._in_flight.get(_inflight_key, 0) - 1
-                if _n > 0:
-                    self._in_flight[_inflight_key] = _n
-                else:
-                    self._in_flight.pop(_inflight_key, None)
+            self._finish_in_flight(_inflight_key)
             # Issue #2454: release the admission slot for this turn (frees a
             # global concurrency slot and lets a queued waiter proceed). Done
             # first so capacity is returned promptly on every exit path.
@@ -1898,6 +2723,7 @@ class BotSessionManager:
         last_response = ""
         last_decision = decision
         pending_processed: List[str] = []
+        resume_pending = getattr(type(self._run_control), "_resume_pending", None)
 
         while True:
             run_generation = None
@@ -1956,8 +2782,15 @@ class BotSessionManager:
                 if run_generation is not None:
                     await self._run_control.finish_run(user_id, run_generation)
 
-            pending = self._run_control.next_pending(user_id)
-            if not pending:
+            if resume_pending is not None:
+                pending = await resume_pending(self._run_control, user_id)
+                last_decision = RunDecision.RUN_NOW
+            else:
+                # Preserve the existing interface for injected run controllers.
+                pending = self._run_control.next_pending(user_id)
+                if pending:
+                    last_decision = await self._run_control.submit(user_id, pending)
+            if not pending or last_decision not in (RunDecision.RUN_NOW, RunDecision.INTERRUPTED):
                 break
 
             pending_processed.append(
@@ -1967,7 +2800,6 @@ class BotSessionManager:
             # A pending follow-up is a distinct, later message — drop the original
             # arrival time so it is stamped with its own (now()) receive time.
             current_received_at = None
-            last_decision = await self._run_control.submit(user_id, pending)
 
         metadata: Dict[str, Any] = {
             "run_control": True,
@@ -2003,6 +2835,7 @@ class BotSessionManager:
             # End the session so lifecycle hooks fire and can re-open later.
             self._fire_session_end(storage_key, reason="stale")
             self._histories.pop(storage_key, None)
+            self._rewrite_bases.pop(storage_key, None)
             # Drop the prompt-prefix baseline so a reopened session establishes
             # a fresh one instead of emitting a false invalidation (Issue #3352).
             self._prefix_sig.pop(storage_key, None)
@@ -2018,6 +2851,16 @@ class BotSessionManager:
         if stale:
             logger.debug("BotSessionManager: reaped %d stale sessions", len(stale))
         return len(stale)
+
+    def _finish_in_flight(self, storage_key: Optional[str]) -> None:
+        if storage_key is None:
+            return
+        remaining = self._in_flight.get(storage_key, 0) - 1
+        if remaining > 0:
+            self._in_flight[storage_key] = remaining
+        else:
+            self._in_flight.pop(storage_key, None)
+        self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
         """Snapshot the warm per-session caches as :class:`WarmSession` facts.
@@ -2060,6 +2903,7 @@ class BotSessionManager:
         if storage_key not in self._histories:
             return False
         self._histories.pop(storage_key, None)
+        self._rewrite_bases.pop(storage_key, None)
         # Reset the prompt-prefix baseline so the reloaded session starts a
         # fresh baseline rather than firing a false invalidation (Issue #3352).
         self._prefix_sig.pop(storage_key, None)
@@ -2209,6 +3053,7 @@ class BotSessionManager:
                 scope clears the shared key, not a re-derived per_user one).
         """
         self._histories.pop(storage_key, None)
+        self._rewrite_bases.pop(storage_key, None)
         # Reset the prompt-prefix baseline with the history so the next turn on
         # this key starts a fresh baseline rather than comparing against the
         # cleared session and firing a false invalidation (Issue #3352).
@@ -2283,7 +3128,8 @@ class BotSessionManager:
                 import threading
                 lock = sync_locks[storage_key] = threading.Lock()
             with lock:
-                history = list(self._load_history(user_id, **route))
+                # This append rewrites the transcript, including any completed room turns.
+                history = self._load_history(user_id, preserve_room_routing=True, **route)
                 history.append(entry)
                 self._save_history(user_id, history, **route)
                 self._last_active[storage_key] = time.monotonic()
@@ -2309,8 +3155,9 @@ class BotSessionManager:
         # actually remedies a bad/unavailable model instead of every later turn
         # silently failing at the provider (Issue #4318). Overrides are keyed by
         # the per-user storage key (no route), exactly as /model and chat() key
-        # them, so a group /new still clears the issuing user's override.
-        self._model_overrides.pop(self._storage_key(user_id), None)
+        # them, so a group /new still clears the issuing user's override. The
+        # durable copy is cleared too, or a restart would resurrect it.
+        self.clear_model_override(user_id)
 
         # Fire SESSION_END lifecycle hook (no-op when no hooks registered),
         # then forget the session so a subsequent message re-opens it.
@@ -2397,7 +3244,7 @@ class BotSessionManager:
                     user_sync_lock[storage_key] = threading.Lock()
                 
                 with user_sync_lock[storage_key]:
-                    history = list(self._load_history(user_id))
+                    history = self._load_history(user_id, preserve_room_routing=True)
                     history.append(entry)
                     self._save_history(user_id, history)
                 return True
@@ -2427,7 +3274,7 @@ class BotSessionManager:
                 # Load history (may hit disk via run_in_executor for async safety)
                 loop = asyncio.get_running_loop()
                 history = await loop.run_in_executor(
-                    None, self._load_history, user_id
+                    None, partial(self._load_history, user_id, preserve_room_routing=True)
                 )
                 history = list(history)  # Ensure it's mutable
                 history.append(entry)
@@ -2458,12 +3305,27 @@ class BotSessionManager:
                     logger.warning("Failed to clear session %s: %s", key, e)
 
         self._histories.clear()
+        self._rewrite_bases.clear()
         # Clear prompt-prefix baselines alongside history so reopened sessions
         # each establish a fresh baseline (Issue #3352).
         self._prefix_sig.clear()
         # Clear per-user model overrides too so a global reset actually starts
-        # every user fresh on the agent's configured model (Issue #4318).
-        self._model_overrides.clear()
+        # every user fresh on the agent's configured model (Issue #4318),
+        # including the durable copy that would otherwise come back on restart.
+        # Also retry any previously pending durable clears.
+        candidates = (
+            set(self._model_overrides)
+            | set(self._model_override_pending_clear)
+            | self._durable_override_storage_keys()
+        )
+        for storage_key in candidates:
+            with self._override_key_lock(storage_key):
+                if self._clear_durable_model_override(storage_key):
+                    self._model_override_pending_clear.discard(storage_key)
+                else:
+                    self._model_override_pending_clear.add(storage_key)
+                self._model_overrides.pop(storage_key, None)
+        self._model_override_clients.clear()
         return count
 
     @property
@@ -2487,17 +3349,29 @@ class BotSessionManager:
         applied here, so the caller controls exactly which session moves.
         """
         try:
-            return self._read_exported_history(storage_key)
+            history = self._read_exported_history(storage_key)
         except Exception as e:  # pragma: no cover — defensive
             logger.warning("export_history store read failed: %s", e)
-            return list(self._histories.get(storage_key, []))
+            history = list(self._histories.get(storage_key, []))
+        # Room replay metadata is local to a room's roster. Keep it out of
+        # portable transcripts, including when only the warm cache exists.
+        for index, row in enumerate(history):
+            metadata = row.get("metadata")
+            if isinstance(metadata, dict) and "room_routing" in metadata:
+                row = dict(row)
+                row.pop("metadata")
+                remaining = {key: value for key, value in metadata.items() if key != "room_routing"}
+                if remaining:
+                    row["metadata"] = remaining
+                history[index] = row
+        return history
 
     def _read_exported_history(self, storage_key: str) -> List[Dict[str, Any]]:
         if storage_key in self._histories and storage_key not in self._flushed:
             return list(self._histories[storage_key])
         if self._store is not None:
             history = self._store.get_chat_history(self._persist_key(storage_key))
-            if history:
+            if history is not None:
                 return list(history)
         return list(self._histories.get(storage_key, []))
 
@@ -2506,7 +3380,10 @@ class BotSessionManager:
     ) -> None:
         async with self._locks.get(key):
             # Let a failed read abort the append rather than replace history.
-            history = self._read_exported_history(key)
+            history = (
+                self._read_rewrite_history(key) if self._store is not None
+                else self._read_exported_history(key)
+            )
             history.extend((
                 {"role": "user", "content": prompt},
                 {"role": "assistant", "content": result},
@@ -2528,9 +3405,16 @@ class BotSessionManager:
         """
         history = list(history)
         self._histories[storage_key] = history
+        self._rewrite_bases.pop(storage_key, None)
         if self._store is not None:
             key = self._persist_key(storage_key)
             self._flushed.discard(storage_key)
+            try:
+                durable = self._read_store_history(key)
+                if durable is not None:
+                    self._rewrite_bases[storage_key] = (self._history_revision(durable), True)
+            except Exception as e:
+                logger.debug("Could not read a baseline before seeding session: %s", e)
             try:
                 if hasattr(self._store, "set_chat_history"):
                     saved = self._store.set_chat_history(key, history) is not False
@@ -2550,6 +3434,7 @@ class BotSessionManager:
             else:
                 if saved:
                     self._flushed.add(storage_key)
+                    self._rewrite_bases.pop(storage_key, None)
                 else:
                     logger.warning("seed_history store write returned False")
         self._last_active[storage_key] = time.monotonic()
@@ -2736,4 +3621,34 @@ def build_session_manager(config, platform: str, *, run_control=None) -> BotSess
         attribution=attribution,
         timestamps=timestamps,
         timestamp_template=timestamp_template,
+    )
+
+
+class _ChainedToolFilter:
+    """Apply two ``filter_tools`` policies in turn, so a tool must pass both."""
+
+    def __init__(self, frozen: Any, live: Any) -> None:
+        self.frozen, self.live = frozen, live
+
+    def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
+        return self.live.filter_tools(self.frozen.filter_tools(tools))
+
+
+def _stricter_tool_policy(frozen: Optional[Any], live: Optional[Any]) -> Optional[Any]:
+    """Combine two tool policies so a tool must pass both (``None`` = no limit)."""
+    if frozen is None or live is None:
+        return live if frozen is None else frozen
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+    if type(live) is not ToolPolicy or type(frozen) is not ToolPolicy:
+        return _ChainedToolFilter(frozen, live)  # custom filter logic: apply both
+    allow = (
+        live.allow_tools if frozen.allow_tools is None
+        else frozen.allow_tools if live.allow_tools is None
+        else set(frozen.allow_tools) & set(live.allow_tools)
+    )
+    return ToolPolicy(
+        allow_tools=allow,
+        deny_tools=set(frozen.deny_tools) | set(live.deny_tools),
+        deny_substrings=list(dict.fromkeys([*frozen.deny_substrings, *live.deny_substrings])),
     )

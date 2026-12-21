@@ -154,12 +154,14 @@ class ChromaVectorStore:
         
         records = []
         if results and results['ids'] and results['ids'][0]:
-            embeddings = (results.get('embeddings') or [[]])[0]
+            batches = results.get('embeddings')
+            embeddings = batches[0] if batches is not None and len(batches) else []
             for i, id_ in enumerate(results['ids'][0]):
                 records.append(VectorRecord(
                     id=id_,
                     text=results['documents'][0][i] if results.get('documents') else "",
-                    embedding=embeddings[i] if i < len(embeddings) else [],  # stored, not query
+                    embedding=[float(value) for value in embeddings[i]]
+                    if i < len(embeddings) else [],
                     metadata=results['metadatas'][0][i] if results.get('metadatas') else {},
                     score=1 - results['distances'][0][i] if results.get('distances') else 1.0
                 ))
@@ -221,12 +223,14 @@ class ChromaVectorStore:
         results = collection.get(ids=ids, include=["documents", "metadatas", "embeddings"])
         
         records = []
+        embeddings = results.get('embeddings') if results else None
         if results and results['ids']:
             for i, id_ in enumerate(results['ids']):
                 records.append(VectorRecord(
                     id=id_,
                     text=results['documents'][i] if results.get('documents') else "",
-                    embedding=results['embeddings'][i] if results.get('embeddings') else [],
+                    embedding=[float(value) for value in embeddings[i]]
+                    if embeddings is not None and i < len(embeddings) else [],
                     metadata=results['metadatas'][i] if results.get('metadatas') else {}
                 ))
         
@@ -308,17 +312,18 @@ class PineconeVectorStore:
             top_k=top_k,
             namespace=ns,
             filter=filter,
-            include_metadata=True
+            include_metadata=True,
+            include_values=True,
         )
-        
+
         records = []
         for match in results.get("matches", []):
-            metadata = match.get("metadata", {})
+            metadata = dict(match.get("metadata") or {})
             text = metadata.pop("text", "")
             records.append(VectorRecord(
                 id=match["id"],
                 text=text,
-                embedding=embedding,
+                embedding=list(match.get("values") or []),  # stored, not query
                 metadata=metadata,
                 score=match.get("score", 0.0)
             ))

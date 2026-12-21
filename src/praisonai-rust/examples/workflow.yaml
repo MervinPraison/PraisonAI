@@ -12,7 +12,7 @@ agents:
       1. Search for relevant information on the given topic
       2. Summarize key findings
       3. Provide citations where possible
-    model: gpt-4o-mini
+    model: gpt-6-luna
     tools:
       - search_web
 
@@ -23,7 +23,7 @@ agents:
       1. Take the research provided
       2. Create engaging, well-structured content
       3. Use clear and accessible language
-    model: gpt-4o-mini
+    model: gpt-6-luna
 
   - name: editor
     role: Editor
@@ -32,7 +32,7 @@ agents:
       1. Review the content for clarity and accuracy
       2. Fix any grammatical or stylistic issues
       3. Ensure the content flows well
-    model: gpt-4o-mini
+    model: gpt-6-luna
 
 steps:
   - agent: researcher

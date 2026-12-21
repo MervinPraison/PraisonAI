@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 
 import pytest
 from praisonaiagents import (
@@ -12,6 +13,8 @@ from praisonaiagents import (
     Workflow,
     WorkflowContext,
 )
+from praisonaiagents.agent.turn_lock import serial_aturn
+from praisonaiagents.config import OutputConfig
 
 
 @pytest.fixture
@@ -40,6 +43,204 @@ def _workflow(output_file):
         return StepResult(output="report")
 
     return Workflow(steps=[Task(name="gen", handler=generate, output_file=output_file)])
+
+
+@pytest.fixture
+def output_agent(root, monkeypatch):
+    home = root.parent / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
+    return Agent(instructions="test", output=OutputConfig(output_file="report.txt"))
+
+
+@pytest.mark.asyncio
+async def test_agent_astart_writes_final_output_off_loop(root, output_agent, monkeypatch):
+    agent = output_agent
+    target = root / "report.txt"
+    loop_thread = threading.get_ident()
+    write = agent._save_output_to_file
+    write_threads = []
+
+    async def respond(self, prompt, **kwargs):
+        return prompt
+
+    def record_write(text):
+        write_threads.append(threading.get_ident())
+        return write(text)
+
+    monkeypatch.setattr(Agent, "_achat_impl", respond)
+    monkeypatch.setattr(agent, "_save_output_to_file", record_write)
+    assert await agent.arun("silent") == "silent"
+    assert await agent.astart("streaming", stream=True) == "streaming"
+    assert not target.exists()
+    assert await agent.astart("héllo 世界", stream=False) == "héllo 世界"
+    assert len(write_threads) == 1
+    assert write_threads[0] != loop_thread
+    assert target.read_text(encoding="utf-8") == "héllo 世界"
+
+
+@pytest.mark.asyncio
+async def test_agent_astart_cancelled_model_does_not_write_output(root, output_agent, monkeypatch):
+    agent = output_agent
+    started = asyncio.Event()
+    recovered = asyncio.Event()
+
+    async def respond(self, prompt, **kwargs):
+        if prompt == "follow-up":
+            return None
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            recovered.set()
+            return "discarded"
+
+    monkeypatch.setattr(Agent, "achat", respond)
+    task = asyncio.create_task(agent.astart("cancel me", stream=False))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(recovered.wait(), timeout=2)
+    assert await agent.astart("follow-up", stream=False) is None
+    assert not (root / "report.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_agent_astart_cancelled_before_worker_starts_skips_write(root, output_agent, monkeypatch):
+    loop = asyncio.get_running_loop()
+    queued = asyncio.Event()
+    pending = loop.create_future()
+    submissions = []
+
+    async def respond(self, prompt, **kwargs):
+        return prompt
+
+    def delay_worker(executor, worker, *args):
+        submissions.append((worker, args))
+        queued.set()
+        return pending
+
+    monkeypatch.setattr(Agent, "achat", respond)
+    monkeypatch.setattr(loop, "run_in_executor", delay_worker)
+    task = asyncio.create_task(output_agent.astart("discarded", stream=False))
+    await asyncio.wait_for(queued.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+    ((worker, args),) = submissions
+    assert pending.cancelled()
+    worker(*args)
+    assert not (root / "report.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_agent_astart_in_flight_write_cannot_overwrite_next_result(root, output_agent, monkeypatch):
+    agent = output_agent
+    loop = asyncio.get_running_loop()
+    writing = asyncio.Event()
+    second_started = asyncio.Event()
+    release = threading.Event()
+    write = agent._save_output_to_file
+
+    async def respond(self, prompt, **kwargs):
+        if prompt == "second":
+            second_started.set()
+        return prompt
+
+    def delay_first_write(text):
+        if text == "first":
+            loop.call_soon_threadsafe(writing.set)
+            assert release.wait(timeout=2)
+        return write(text)
+
+    monkeypatch.setattr(Agent, "achat", respond)
+    monkeypatch.setattr(agent, "_save_output_to_file", delay_first_write)
+
+    @serial_aturn
+    async def enclosing_turn(agent):
+        return await agent.astart("first", stream=False)
+
+    first = asyncio.create_task(enclosing_turn(agent))
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=2)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        second = asyncio.create_task(agent.astart("second", stream=False))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(second_started.wait(), timeout=0.05)
+        assert not first.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await second == "second"
+    assert (root / "report.txt").read_text(encoding="utf-8") == "second"
+
+
+@pytest.mark.asyncio
+async def test_agent_astart_nested_hard_timeout_keeps_write_order(root, output_agent, monkeypatch):
+    agent = output_agent
+    loop = asyncio.get_running_loop()
+    first_writing = asyncio.Event()
+    extra_submission = asyncio.Event()
+    waiting_answer = asyncio.Event()
+    release = threading.Event()
+    write = agent._save_output_to_file
+    submit = loop.run_in_executor
+    submissions = []
+
+    async def respond(self, prompt, **kwargs):
+        if prompt == "discarded":
+            waiting_answer.set()
+        return prompt
+
+    async def expire_after_write(tasks, *, timeout):
+        await first_writing.wait()
+        return set(), tasks
+
+    def pause_first_write(text):
+        if text == "first":
+            loop.call_soon_threadsafe(first_writing.set)
+            assert release.wait(timeout=5)
+        return write(text)
+
+    def record_submit(executor, worker, *args):
+        submissions.append(worker)
+        if len(submissions) > 1:
+            extra_submission.set()
+        return submit(executor, worker, *args)
+
+    monkeypatch.setattr(Agent, "achat", respond)
+    monkeypatch.setattr(asyncio, "wait", expire_after_write)
+    monkeypatch.setattr(agent, "_save_output_to_file", pause_first_write)
+    monkeypatch.setattr(loop, "run_in_executor", record_submit)
+
+    @serial_aturn
+    async def enclosing_turn(agent):
+        return await agent.astart("first", stream=False, return_outcome=True, timeout=1)
+
+    try:
+        outcome = await asyncio.wait_for(enclosing_turn(agent), timeout=2)
+        assert outcome.reason == "hard_timeout"
+        waiting = asyncio.create_task(agent.astart("discarded", stream=False))
+        try:
+            await asyncio.wait_for(waiting_answer.wait(), timeout=2)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(extra_submission.wait(), timeout=0.1)
+        finally:
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiting, timeout=2)
+
+        second = asyncio.create_task(agent.astart("second", stream=False))
+    finally:
+        release.set()
+    assert await second == "second"
+    assert len(submissions) == 2
+    assert (root / "report.txt").read_text(encoding="utf-8") == "second"
 
 
 def test_task_output_file_traversal_blocked(root):

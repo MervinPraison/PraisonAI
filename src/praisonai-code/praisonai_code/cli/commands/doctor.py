@@ -5,6 +5,7 @@ Wraps existing doctor functionality from features/doctor/.
 Provides health checks and diagnostics.
 """
 
+from math import isfinite
 from typing import Optional
 
 import typer
@@ -22,6 +23,9 @@ def doctor_main(
     deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
     strict: bool = typer.Option(False, "--strict", help="Treat warnings as failures"),
     json_output: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
+    timeout: Optional[float] = typer.Option(
+        None, "--timeout", help="Per-check timeout in seconds for the full report or --quick (default: 10)"
+    ),
 ):
     """Run a full setup report when no subcommand is given.
 
@@ -30,6 +34,8 @@ def doctor_main(
     Use ``praisonai doctor env`` (or ``--quick``) for the fast, CI-friendly path.
     """
     if ctx.invoked_subcommand is not None:
+        if timeout is not None:
+            raise typer.BadParameter("use with the full report or --quick", param_hint="--timeout")
         return
 
     args: list = []
@@ -43,6 +49,10 @@ def doctor_main(
         args.append("--strict")
     if json_output:
         args.append("--json")
+    if timeout is not None:
+        if not isfinite(timeout) or timeout <= 0:
+            raise typer.BadParameter("must be a positive finite number", param_hint="--timeout")
+        args.extend(["--timeout", str(timeout)])
     raise typer.Exit(_run_doctor(args))
 
 

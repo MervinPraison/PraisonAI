@@ -20,12 +20,50 @@ import contextvars
 import concurrent.futures
 import threading
 import random
+from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
-from ..errors import ToolExecutionError
+from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
 from ..llm._helpers import tool_parse_error_message  # noqa: F401 - re-exported for chat_mixin
 
 logger = logging.getLogger(__name__)
+
+
+def _class_tool_method(tool):
+    """Return the execution entry point for a registered tool class."""
+    if inspect.isclass(tool):
+        for name in ("_run", "run"):
+            if hasattr(tool, name):
+                return name
+    return None
+
+
+def _class_tool_arguments(method, arguments):
+    parameters = inspect.signature(method).parameters
+    accepts_extra_keywords = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    return {
+        key: value
+        for key, value in arguments.items()
+        if key != "self" and (accepts_extra_keywords or key in parameters)
+    }
+
+
+def _with_tool_idempotency_key(target, arguments, state):
+    """Use the journal key, or fill a tool's explicit retry key parameter."""
+    try:
+        from .durable import _accepts_idempotency_key, get_durable_idempotency_key
+    except ImportError:
+        return arguments
+
+    durable_key = get_durable_idempotency_key()
+    key = durable_key or (state.metadata.get("idempotency_key") if state is not None else None)
+    if not key or (not durable_key and arguments.get("idempotency_key") not in (None, "")):
+        return arguments
+    if not _accepts_idempotency_key(target, allow_kwargs=bool(durable_key)):
+        return arguments
+    return {**arguments, "idempotency_key": key}
 
 
 def _loaded_mcp_class():
@@ -45,7 +83,7 @@ def _loaded_mcp_class():
 _MAX_ORPHANED_TOOL_EXECUTORS = 4
 
 # Effective cancel token of the turn running in *this* context, as
-# ``(agent, token)``. ``self._active_turn_token`` is a single slot overwritten by
+# ``(agent, token, counters)``. ``self._active_turn_token`` is a single slot overwritten by
 # whichever concurrent turn started last; this ContextVar (copied into tool
 # executor threads and asyncio tasks) lets each turn's tools/approvals see their
 # own token. Set/reset by ``chat``/``achat``.
@@ -128,10 +166,16 @@ def _scalar_types():
             uuid.UUID, decimal.Decimal, pathlib.PurePath)
 
 
-def _coerce_value(value, annotation):
+class _ToolArgumentError(ValueError, PraisonAIError):
+    """A model-typed tool argument failed validation; reported to the LLM as the tool error."""
+
+
+def _coerce_value(value, annotation, *, strict_model=False):
     """Best-effort cast of an LLM-supplied value to ``annotation``.
 
-    Returns ``value`` unchanged when it cannot be converted.
+    Outside tool dispatch, failed conversions return ``value`` unchanged.
+    A tool argument that fails Pydantic validation raises ``_ToolArgumentError``
+    when ``strict_model`` is enabled.
     """
     import collections.abc as cabc
     import types
@@ -142,10 +186,20 @@ def _coerce_value(value, annotation):
     origin, args = get_origin(annotation), get_args(annotation)
     if origin is _Union or origin is getattr(types, "UnionType", _Union):  # Optional/Union, X | Y
         members = [a for a in args if a is not type(None)]
-        if value is None or any(isinstance(a, type) and isinstance(value, a) for a in members):
+        if value is None or any(
+            a is not typing.Any and isinstance(a, type) and isinstance(value, a)
+            for a in members
+        ):
             return value
+        model_error = None
         for arg in members:
-            coerced = _coerce_value(value, arg)
+            if arg is typing.Any:
+                return value
+            try:
+                coerced = _coerce_value(value, arg, strict_model=strict_model)
+            except _ToolArgumentError as e:
+                model_error = e
+                continue  # another union member may accept the value
             # Inside a union, skip lossy scalar casts ("1.5"->1, "5"->False).
             if arg is int and coerced is not value and not _int_cast_exact(value, coerced):
                 continue
@@ -156,6 +210,10 @@ def _coerce_value(value, annotation):
             # Only accept a member's result if it actually produced that type.
             if coerced is not value and (not isinstance(target, type) or isinstance(coerced, target)):
                 return coerced
+            if model_error is not None and isinstance(target, type) and isinstance(value, target):
+                return value
+        if strict_model and model_error is not None:
+            raise model_error
         return value
     original = value  # returned whenever conversion does not succeed
     try:
@@ -184,24 +242,38 @@ def _coerce_value(value, annotation):
             if stripped[:1] in ('[', '{'):
                 value = json.loads(stripped)
         if is_model and isinstance(value, dict):
-            return container.model_validate(value)
+            try:
+                return container.model_validate(value)
+            except ValueError as e:  # pydantic.ValidationError: field paths and messages
+                if not strict_model:
+                    return original
+                raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
+        if container is dict and isinstance(value, dict) and len(args) == 2 and args[0] is str:
+            # JSON object keys are already strings. Apply the same recursive
+            # conversion and model validation as for list elements.
+            return {
+                key: _coerce_value(item, args[1], strict_model=strict_model)
+                for key, item in value.items()
+            }
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
-            return container(**{k: _coerce_value(v, hints[k]) if k in hints else v
+            return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
                                 for k, v in value.items()})
         if isinstance(value, (list, tuple)) and not isinstance(value, str):
             if container is tuple and args and Ellipsis not in args:
                 if len(args) != len(value):
                     return original
-                return tuple(_coerce_value(v, a) for v, a in zip(value, args))
+                return tuple(_coerce_value(v, a, strict_model=strict_model) for v, a in zip(value, args))
             if container in (set, frozenset, tuple):
                 item_ann = args[0] if args else None
-                items = [_coerce_value(v, item_ann) for v in value] if item_ann else list(value)
+                items = [_coerce_value(v, item_ann, strict_model=strict_model) for v in value] if item_ann else list(value)
                 return container(items)
             if container is list and args:
-                return [_coerce_value(v, args[0]) for v in value]
+                return [_coerce_value(v, args[0], strict_model=strict_model) for v in value]
         # Keep parsed JSON only if it matches the container (e.g. bare ``list``).
         return value if isinstance(value, container) else original
+    except _ToolArgumentError:
+        raise
     except (ValueError, TypeError):
         return original
     except Exception as e:  # e.g. pydantic.ValidationError, json.JSONDecodeError
@@ -621,6 +693,21 @@ class ToolExecutionMixin:
                     return emitter
         return None
 
+    def _tool_stream_event(self, event_type, function_name, arguments,
+                           tool_call_id, result=None, duration_ms=None):
+        """Build the same tool lifecycle event for sync and async consumers."""
+        from ..streaming.events import StreamEvent, StreamEventType
+        tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
+        if event_type is not StreamEventType.TOOL_CALL_START:
+            # Truncate result for stream event (keep it reasonable for UI display)
+            tool_call["result"] = str(result)[:500] if result else None
+        return StreamEvent(
+            type=event_type,
+            tool_call=tool_call,
+            agent_id=self.name,
+            metadata={"duration_ms": duration_ms} if duration_ms is not None else None,
+        )
+
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
         from ..tools.resolver import resolve_tool_names
@@ -1011,9 +1098,9 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments):
-        """Cast arguments to their expected types based on function signature."""
-        if not callable(func) or not arguments:
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
+        """Normalize argument names, optionally bind a tool key, and cast values."""
+        if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
         
         try:
@@ -1047,19 +1134,25 @@ class ToolExecutionMixin:
                 else:
                     sanitized[clean] = arg_value
             arguments = sanitized
+            if bind_idempotency_key:
+                from ..tools.injected import get_current_state
+
+                arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
                 if param_name in sig.parameters:
                     param = sig.parameters[param_name]
                     if param.annotation != inspect.Parameter.empty:
                         annotation = hints.get(param_name, param.annotation)
-                        casted_args[param_name] = _coerce_value(arg_value, annotation)
+                        casted_args[param_name] = _coerce_value(arg_value, annotation, strict_model=True)
                     else:
                         casted_args[param_name] = arg_value
                 else:
                     casted_args[param_name] = arg_value
             
             return casted_args
+        except _ToolArgumentError:
+            raise  # surfaced to the model as the tool error so it can retry
         except Exception as e:
             logger.debug(f"Type casting failed for {getattr(func, '__name__', 'unknown function')}: {e}")
             return arguments
@@ -1115,7 +1208,7 @@ class ToolExecutionMixin:
             return None
         return lambda: not event.is_set()
 
-    def _build_agent_state(self):
+    def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
         Shared by the sync (``execute_tool``) and async
@@ -1124,23 +1217,27 @@ class ToolExecutionMixin:
         drift where one path silently omits injected state.
         """
         from ..tools.injected import AgentState
+        from .turn_lock import _current_turn_id
+
+        run_id = getattr(self, '_current_run_id', None)
         try:
-            from .durable import get_durable_idempotency_key
+            from .durable import get_durable_idempotency_key, get_durable_run
 
             idempotency_key = get_durable_idempotency_key()
+            durable_run = get_durable_run()
+            if durable_run is not None:
+                run_id = run_id or durable_run.run_id
         except ImportError:
             idempotency_key = None
-        state_metadata = {'agent_name': self.name}
-        if idempotency_key:
-            state_metadata['idempotency_key'] = idempotency_key
+        run_id = run_id or _current_turn_id(self)
         return AgentState(
             agent_id=self.name,
-            run_id=getattr(self, '_current_run_id', 'unknown'),
+            run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
             session_id=getattr(self, '_session_id', None) or 'default',
             last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata=state_metadata,
+            metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
         )
 
@@ -1351,11 +1448,26 @@ class ToolExecutionMixin:
         with self._get_turn_tools_lock().sync():
             self._turn_tools_used = []
 
+    def _turn_tool_count(self):
+        """Only this turn's tools prevent replay. Sync and async turns can overlap."""
+        current = _active_turn_cancel.get()
+        if current and current[0] is self and len(current) > 2:
+            return current[2]["tools"]
+        return getattr(self, "_tool_run_count", 0)
+
     def _record_turn_tool(self, function_name):
-        """Append a tool name to the per-turn buffer under lock."""
-        if getattr(self, "_in_skill_review", False):
-            return
+        """Append a tool name to the per-turn buffer under lock.
+
+        Also bumps ``_tool_run_count`` (never reset), which an overflow
+        restart compares against to avoid re-running completed tools.
+        """
         with self._get_turn_tools_lock().sync():
+            self._tool_run_count = getattr(self, "_tool_run_count", 0) + 1
+            current = _active_turn_cancel.get()
+            if current and current[0] is self and len(current) > 2:
+                current[2]["tools"] += 1
+            if getattr(self, "_in_skill_review", False):
+                return
             turn_tools = getattr(self, "_turn_tools_used", None)
             if turn_tools is None:
                 turn_tools = []
@@ -1519,7 +1631,7 @@ class ToolExecutionMixin:
         """
         from ..tools.injected import with_injection_context
         from ..trace.context_events import get_context_emitter
-        from ..streaming.events import StreamEvent, StreamEventType, tool_progress_channel
+        from ..streaming.events import StreamEventType, tool_progress_channel
         import time as _time
         
         # Record the tool name for this turn so the self-improve review policy
@@ -1532,21 +1644,13 @@ class ToolExecutionMixin:
         _trace_emitter = get_context_emitter()
         _trace_emitter.tool_call_start(self.name, function_name, arguments)
         _tool_start_time = _time.time()
-        _tool_start_perf = _time.perf_counter()
-        
+
         # Emit TOOL_CALL_START to stream_emitter (for AIUI/AG-UI consumers)
         # Zero overhead when no callbacks registered
         _stream_emitter = self._get_existing_stream_emitter()
         if _stream_emitter is not None and _stream_emitter.has_callbacks:
-            _stream_emitter.emit(StreamEvent(
-                type=StreamEventType.TOOL_CALL_START,
-                timestamp=_tool_start_perf,
-                tool_call={
-                    "name": function_name,
-                    "arguments": arguments,  # PARSED DICT, not JSON string
-                    "id": tool_call_id,  # Now properly threaded through
-                },
-                agent_id=self.name,
+            _stream_emitter.emit(self._tool_stream_event(
+                StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
             ))
 
         # Build a progress sink so tools can stream incremental output while they
@@ -1918,6 +2022,10 @@ class ToolExecutionMixin:
                         )
                         time.sleep(delay)
             
+            # A tool can complete successfully without a return value. Capture
+            # that before a guardrail or hook can redact a result to None.
+            tool_returned_none = result is None
+
             # Tool-result guardrail gate (protocol-driven). Runs on the raw
             # result before any middleware/trust-wrapping/hooks so a guardrail
             # can inspect or redact unsafe tool output (a leaked secret, a
@@ -2021,32 +2129,10 @@ class ToolExecutionMixin:
             # Emit TOOL_CALL_RESULT to stream_emitter (for AIUI/AG-UI consumers)
             # Zero overhead when no callbacks registered
             if _stream_emitter is not None and _stream_emitter.has_callbacks:
-                # Truncate result for stream event (keep it reasonable for UI display)
-                result_summary = str(result)[:500] if result else None
-                _stream_emitter.emit(StreamEvent(
-                    type=StreamEventType.TOOL_CALL_RESULT,
-                    timestamp=_time.perf_counter(),
-                    tool_call={
-                        "name": function_name,
-                        "arguments": arguments,
-                        "result": result_summary,
-                        "id": tool_call_id,  # Now properly threaded through
-                    },
-                    agent_id=self.name,
-                    metadata={"duration_ms": _duration_ms},
-                ))
-                _stream_emitter.emit(StreamEvent(
-                    type=StreamEventType.TOOL_CALL_END,
-                    timestamp=_time.perf_counter(),
-                    tool_call={
-                        "name": function_name,
-                        "arguments": arguments,
-                        "result": result_summary,
-                        "id": tool_call_id,
-                    },
-                    agent_id=self.name,
-                    metadata={"duration_ms": _duration_ms},
-                ))
+                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                    _stream_emitter.emit(self._tool_stream_event(
+                        _event_type, function_name, arguments, tool_call_id, result, _duration_ms,
+                    ))
             
             # Trigger AFTER_TOOL hook
             from ..hooks import HookEvent, AfterToolInput
@@ -2137,7 +2223,9 @@ class ToolExecutionMixin:
             # Record tool execution in loop guard
             if hasattr(self, '_ensure_loop_guard'):
                 loop_guard = self._ensure_loop_guard()
-                is_success = result is not None and not (isinstance(result, dict) and result.get('error'))
+                is_success = (tool_returned_none or result is not None) and not (
+                    isinstance(result, dict) and result.get("error")
+                )
                 loop_guard.record(function_name, arguments, is_success, result=result)
                 # Surface the loop-guard decision back to the model on this same
                 # iteration. Previously only WARN was injected, so a post-exec
@@ -2438,6 +2526,9 @@ class ToolExecutionMixin:
     DEFAULT_OUTPUT_RESERVATION_TOKENS = 1024
 
     def _estimate_min_call_cost(self, messages, max_tokens=None) -> float:
+        return self._estimate_model_min_call_cost(messages, max_tokens)
+
+    def _estimate_model_min_call_cost(self, messages, max_tokens=None, *, model=None) -> float:
         """Estimate the minimum cost of an upcoming LLM call before dispatch.
 
         Uses the known input size (messages) plus an output-token reservation
@@ -2486,7 +2577,9 @@ class ToolExecutionMixin:
             completion_tokens = self.DEFAULT_OUTPUT_RESERVATION_TOKENS
         else:
             completion_tokens = 0
-        return self._calculate_llm_cost(prompt_tokens, completion_tokens)
+        if model is None:
+            return self._calculate_llm_cost(prompt_tokens, completion_tokens)
+        return self._calculate_llm_cost(prompt_tokens, completion_tokens, model=model)
 
     def _truncate_dict_fields(self, data: dict, tool_name: str, max_field_chars: int = None, tool_call_id: str = None) -> dict:
         """Truncate large string fields in a dict to prevent context overflow."""
@@ -2543,30 +2636,6 @@ class ToolExecutionMixin:
         head = text[:head_limit]
         tail = text[-tail_limit:] if tail_limit > 0 else ""
         return f"{head}\n...[{len(text):,} chars, showing first/last portions]...\n{tail}"
-
-    @staticmethod
-    def _approval_backend_accepts_timeout(backend) -> bool:
-        """Return True if ``backend.request_approval_sync`` accepts a ``timeout`` kwarg.
-
-        Determined by signature introspection so the caller can route the
-        per-call timeout without a call-and-catch that would re-invoke a
-        backend whose *own* body raised ``TypeError``. Backends that accept
-        ``**kwargs`` are treated as accepting ``timeout``. On any introspection
-        failure we conservatively return False (call without ``timeout``).
-        """
-        method = getattr(backend, 'request_approval_sync', None)
-        if method is None:
-            return False
-        try:
-            sig = inspect.signature(method)
-        except (TypeError, ValueError):
-            return False
-        params = sig.parameters
-        if 'timeout' in params:
-            return True
-        return any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
 
     def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False):
         """Shared approval logic for both sync and async paths.
@@ -2733,11 +2802,8 @@ class ToolExecutionMixin:
                         if cfg_timeout is None:
                             decision = await backend.request_approval(request)
                         elif cfg_timeout > 0:
-                            import asyncio
-                            decision = await asyncio.wait_for(
-                                backend.request_approval(request),
-                                timeout=cfg_timeout,
-                            )
+                            from ..approval.registry import _ask_with_timeout
+                            decision = await _ask_with_timeout(backend, request, cfg_timeout)
                         else:
                             decision = await backend.request_approval(request)
                         return _remember(decision)
@@ -2773,7 +2839,8 @@ class ToolExecutionMixin:
                         # inside it raised its own ``TypeError`` — duplicating
                         # side effects and masking the real error. Signature
                         # introspection is side-effect free.
-                        if self._approval_backend_accepts_timeout(backend):
+                        from ..approval.registry import _accepts_timeout
+                        if _accepts_timeout(backend):
                             return _remember(backend.request_approval_sync(
                                 request, timeout=effective_timeout
                             ))
@@ -2901,6 +2968,9 @@ class ToolExecutionMixin:
                 request_args,
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
+                interactive=self._doom_loop_interactive(),
+                **self._doom_loop_backend_kwargs(),
+                liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -2956,6 +3026,9 @@ class ToolExecutionMixin:
                 request_args,
                 force=True,
                 scope_id=getattr(self, "_approval_scope_id", None),
+                interactive=self._doom_loop_interactive(),
+                **self._doom_loop_backend_kwargs(),
+                liveness=self._current_turn_liveness(),
             )
             return bool(getattr(decision, "approved", False))
         except Exception as e:  # noqa: BLE001 — fail closed to the block path
@@ -2964,6 +3037,28 @@ class ToolExecutionMixin:
                 function_name, e,
             )
             return False
+
+    def _doom_loop_backend_kwargs(self) -> dict:
+        """Use the agent backend for this verdict only. Auto-approval does not cover loops."""
+        backend = getattr(self, "_approval_backend", None)
+        if backend is None:
+            return {}
+        from ..approval.backends import AutoApproveBackend
+        if isinstance(backend, AutoApproveBackend):
+            return {}
+        timeout = getattr(self, "_approval_timeout", 0)
+        if timeout is not None and timeout <= 0:
+            return {"backend": backend}  # Keep the backend or registry default.
+        return {"backend": backend, "backend_timeout": timeout}
+
+    def _doom_loop_interactive(self) -> bool:
+        """Whether a person at a terminal can answer a loop prompt.
+
+        Without one, the registry denies instead of a console prompt that would
+        block forever on a non-terminal stdin (pipes, services, CI).
+        """
+        interactive = getattr(self, "_is_interactive_session", None)
+        return True if interactive is None else bool(interactive())
 
     @staticmethod
     def _doom_loop_args_fingerprint(function_name, arguments) -> str:
@@ -4020,30 +4115,6 @@ class ToolExecutionMixin:
             bind_target = func
             bind_arguments = arguments
             try:
-                try:
-                    from .durable import get_durable_idempotency_key
-
-                    durable_key = get_durable_idempotency_key()
-                except ImportError:
-                    durable_key = None
-
-                def _with_durable_key(target, values):
-                    if not durable_key:
-                        return values
-                    try:
-                        parameters = inspect.signature(target).parameters.values()
-                    except (TypeError, ValueError):
-                        return values
-                    if not any(
-                        parameter.name == "idempotency_key"
-                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters
-                    ):
-                        return values
-                    scoped = dict(values)
-                    scoped["idempotency_key"] = durable_key
-                    return scoped
-
                 # Any of the callables below (BaseTool.run, LangChain .run,
                 # CrewAI ._run, or a plain function) may be `async def`. On this
                 # sync tool-calling path we must await it, otherwise a bare
@@ -4068,47 +4139,27 @@ class ToolExecutionMixin:
                 if isinstance(func, BaseTool):
                     bind_target = func.run
                     # Introspect the real parameters (e.g. the @tool-wrapped
-                    # function) so casting and durable-key injection match
+                    # function) so casting and key injection match
                     # plain functions instead of seeing run(**kwargs).
                     sig_target = func._signature_target()
-                    keyed_arguments = _with_durable_key(sig_target, arguments)
-                    casted_arguments = self._cast_arguments(sig_target, keyed_arguments)
+                    casted_arguments = self._cast_arguments(sig_target, arguments, bind_idempotency_key=True)
                     bind_arguments = casted_arguments
                     return _invoke_approved(func.run, casted_arguments)
                 
-                # Langchain: If it's a class with run but not _run, instantiate and call run
-                if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
-                    instance = func()
-                    bind_target = instance.run
-                    keyed_arguments = _with_durable_key(instance.run, arguments)
-                    run_params = {k: v for k, v in keyed_arguments.items()
-                                  if k in inspect.signature(instance.run).parameters 
-                                  and k != 'self'}
-                    casted_params = self._cast_arguments(instance.run, run_params)
+                method_name = _class_tool_method(func)
+                if method_name:
                     from ..tools.injected import inject_into_plain_callable
-                    casted_params = inject_into_plain_callable(instance.run, casted_params)
-                    bind_arguments = casted_params
-                    return _invoke_approved(instance.run, casted_params)
 
-                # CrewAI: If it's a class with an _run method, instantiate and call _run
-                elif inspect.isclass(func) and hasattr(func, '_run'):
-                    instance = func()
-                    bind_target = instance._run
-                    keyed_arguments = _with_durable_key(instance._run, arguments)
-                    run_params = {k: v for k, v in keyed_arguments.items()
-                                  if k in inspect.signature(instance._run).parameters 
-                                  and k != 'self'}
-                    casted_params = self._cast_arguments(instance._run, run_params)
-                    from ..tools.injected import inject_into_plain_callable
-                    casted_params = inject_into_plain_callable(instance._run, casted_params)
-                    bind_arguments = casted_params
-                    return _invoke_approved(instance._run, casted_params)
+                    bind_target = getattr(func(), method_name)
+                    run_params = _class_tool_arguments(bind_target, arguments)
+                    casted_params = self._cast_arguments(bind_target, run_params, bind_idempotency_key=True)
+                    bind_arguments = inject_into_plain_callable(bind_target, casted_params)
+                    return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function
                 elif callable(func):
                     bind_target = func
-                    keyed_arguments = _with_durable_key(func, arguments)
-                    casted_arguments = self._cast_arguments(func, keyed_arguments)
+                    casted_arguments = self._cast_arguments(func, arguments, bind_idempotency_key=True)
                     from ..tools.injected import inject_into_plain_callable
                     casted_arguments = inject_into_plain_callable(func, casted_arguments)
                     bind_arguments = casted_arguments

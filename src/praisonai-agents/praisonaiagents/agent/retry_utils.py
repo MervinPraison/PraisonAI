@@ -6,6 +6,7 @@ with configurable backoff strategies, jitter, and buffered status reporting.
 """
 
 import asyncio
+import math
 import random
 import time
 from dataclasses import dataclass
@@ -14,11 +15,22 @@ from typing import Callable, Optional
 
 @dataclass
 class RetryBackoffConfig:
-    """Configuration for jittered exponential backoff retry behavior."""
+    """Configuration for jittered exponential backoff retry behavior.
+
+    ``recovery_cycles`` enables the bounded final recovery tier used after the
+    ordinary retry budget and ``fallback_models`` chain are exhausted.  The
+    default ``0`` keeps that tier off, so existing agents behave exactly as
+    before.
+    """
     base_delay: float = 5.0      # Base delay in seconds
     max_delay: float = 120.0     # Maximum delay in seconds  
     jitter_ratio: float = 0.5    # Jitter as fraction of delay added on top of base (0.0-1.0)
     max_retries: int = 3         # Maximum retry attempts
+    recovery_cycles: int = 0     # Bounded post-exhaustion park-and-retry cycles (0 = off)
+    # Per-cycle wait; the last value repeats when cycles outnumber entries.
+    recovery_backoff: tuple = (15.0, 30.0, 60.0)
+    # Per-cycle wait ceiling. A longer provider Retry-After stops recovery.
+    recovery_max_wait: float = 120.0
     
     def __post_init__(self):
         """Validate configuration parameters."""
@@ -30,6 +42,16 @@ class RetryBackoffConfig:
             raise ValueError("jitter_ratio must be between 0 and 1")
         if self.max_retries < 0:
             raise ValueError("max_retries must be >= 0")
+        if not isinstance(self.recovery_cycles, int) or self.recovery_cycles < 0:
+            raise ValueError("recovery_cycles must be an integer >= 0")
+        if isinstance(self.recovery_backoff, list):
+            self.recovery_backoff = tuple(self.recovery_backoff)
+        if not self.recovery_backoff or any(
+            not math.isfinite(delay) or delay <= 0 for delay in self.recovery_backoff
+        ):
+            raise ValueError("recovery_backoff must contain finite positive delays")
+        if not math.isfinite(self.recovery_max_wait) or self.recovery_max_wait <= 0:
+            raise ValueError("recovery_max_wait must be finite and > 0")
 
 
 def jittered_backoff(

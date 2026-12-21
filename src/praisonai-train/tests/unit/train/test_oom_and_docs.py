@@ -105,6 +105,8 @@ def test_every_command_the_readme_shows_is_registered():
     from praisonai_train.cli.app import app
 
     registered = {c.name or c.callback.__name__ for c in app.registered_commands}
+    # Sub-apps such as `remote` (preflight/start/tail/...) are groups, not commands.
+    registered |= {g.name for g in app.registered_groups if g.name}
     for name in _documented_commands():
         assert name in registered, (
             f"README documents `praisonai-train {name}`, which is not a command. "

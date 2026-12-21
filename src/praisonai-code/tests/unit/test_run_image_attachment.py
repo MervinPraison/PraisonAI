@@ -236,3 +236,16 @@ def test_image_value_with_comma_is_rejected(monkeypatch):
     )
     assert result.exit_code == 1
     assert "must not contain a comma" in result.output
+
+
+@pytest.mark.parametrize("allow_local_tools", [True, False])
+def test_runtime_selection_for_run_options(monkeypatch, allow_local_tools):
+    monkeypatch.setattr(run_cmd, "get_output_controller", _RecordingOutput)
+    _install_fake_praisonai(monkeypatch)
+    calls = []
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **kw: calls.append("attach"))
+    monkeypatch.setattr(run_cmd, "_maybe_autostart_runtime", lambda *a, **kw: calls.append("start"))
+
+    run_cmd._run_prompt("just text", no_save=True, allow_local_tools=allow_local_tools)
+
+    assert calls == ([] if allow_local_tools else ["attach", "start"])

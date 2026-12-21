@@ -1360,7 +1360,10 @@ class Memory(MemoryCoreMixin):
                 # Over-fetch when a metadata_filter is present so post-filtering
                 # can still return up to `limit` scoped results.
                 adapter_limit = limit * 10 if (metadata_filter or min_trust is not None) else limit
-                adapter_results = self.memory_adapter.search_long_term(query, limit=adapter_limit, **kwargs)
+                search = self.memory_adapter.search_long_term
+                if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
+                    kwargs["user_id"] = user_id
+                adapter_results = search(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
                     adapter_results = [
@@ -1754,17 +1757,20 @@ class Memory(MemoryCoreMixin):
 
         Convenience wrapper over :meth:`delete_memory` /
         :meth:`delete_memories_matching`. Provide exactly one of
-        ``memory_id`` or ``query``.
+        ``memory_id`` or ``query``. Defaults to long-term memory, like
+        ``remember()`` and ``recall()``. Use ``memory_type`` to select another tier.
         """
         if (memory_id is None) == (query is None):
             raise ValueError("forget() requires exactly one of 'memory_id' or 'query'")
+        # Scope deletion to long-term memory to mirror remember()/recall(),
+        # which operate on long-term storage only. Short-term and long-term ids
+        # come from separate sequences, so an unscoped id delete would also
+        # remove an unrelated short-term row that happens to share the id.
+        kwargs.setdefault("memory_type", "long_term")
         if memory_id is not None:
             return 1 if self.delete_memory(memory_id, **kwargs) else 0
         if not query.strip():
             raise ValueError("forget() query must be a non-empty string")
-        # Scope query-based deletion to long-term memory to mirror
-        # remember()/recall(), which operate on long-term storage only.
-        kwargs.setdefault("memory_type", "long_term")
         return self.delete_memories_matching(query, **kwargs)
 
     # -------------------------------------------------------------------------
@@ -1863,13 +1869,19 @@ class Memory(MemoryCoreMixin):
                 self._log_verbose(f"Error searching MongoDB user memory: {e}", logging.ERROR)
                 return []
         else:
-            hits = self.search_long_term(query, limit=20)
-            filtered = []
-            for h in hits:
-                meta = h.get("metadata", {})
-                if meta.get("user_id") == user_id:
-                    filtered.append(h)
-            return filtered[:limit]
+            search = self.search_long_term
+            adapter_search = getattr(getattr(self, "memory_adapter", None), "search_long_term", None)
+            if (
+                getattr(search, "__func__", None) is Memory.search_long_term
+                and getattr(adapter_search, "__func__", None) is SqliteMemoryAdapter.search_long_term
+            ):
+                # SQLite can scope before ranking and limiting.
+                return search(query, limit=limit, user_id=user_id)
+            # Preserve the call signature of legacy overrides and adapters.
+            # Fetch a wider candidate set before applying the user filter.
+            return self._apply_metadata_filter(
+                search(query, limit=max(20, limit * 10)), {"user_id": user_id},
+            )[:limit]
 
     def search(self, query: str, user_id: Optional[str] = None, agent_id: Optional[str] = None, 
                run_id: Optional[str] = None, limit: int = 5, rerank: bool = False, **kwargs) -> List[Dict[str, Any]]:
@@ -2311,16 +2323,23 @@ class Memory(MemoryCoreMixin):
                     _endpoint_kwargs["api_base"] = _configured_base_url
                     _endpoint_kwargs["api_key"] = _configured_api_key
 
-                response = litellm.completion(
-                    model=model_name,
-                    messages=[{
+                from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
+                _call_kwargs = {
+                    "model": model_name,
+                    "messages": [{
                         "role": "user", 
                         "content": custom_prompt or default_prompt
                     }],
-                    response_format={"type": "json_object"},
-                    temperature=0.3,
-                    **_endpoint_kwargs
-                )
+                    "response_format": {"type": "json_object"},
+                    **_endpoint_kwargs,
+                }
+                if is_gpt6_luna_model(model_name):
+                    _call_kwargs["temperature"] = 0.3
+                    _call_kwargs["reasoning_effort"] = "none"
+                    _call_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                elif not is_reasoning_model(model_name):
+                    _call_kwargs["temperature"] = 0.3
+                response = litellm.completion(**_call_kwargs)
             elif openai_available:
                 # Fallback to OpenAI client
                 from openai import OpenAI
@@ -2337,15 +2356,20 @@ class Memory(MemoryCoreMixin):
                     _client_kwargs["api_key"] = _configured_api_key
                 client = OpenAI(**_client_kwargs)
                 
-                response = client.chat.completions.create(
-                    model=default_auxiliary_model(llm),
-                    messages=[{
-                        "role": "user", 
-                        "content": custom_prompt or default_prompt
-                    }],
-                    response_format={"type": "json_object"},
-                    temperature=0.3
+                from ..llm.openai_client import _normalize_chat_params
+                _aux_model = default_auxiliary_model(llm)
+                _req_kwargs = _normalize_chat_params(
+                    {
+                        "model": _aux_model,
+                        "messages": [{
+                            "role": "user", 
+                            "content": custom_prompt or default_prompt
+                        }],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.3,
+                    }
                 )
+                response = client.chat.completions.create(**_req_kwargs)
             else:
                 logger.error("Neither litellm nor openai available for quality calculation")
                 return {

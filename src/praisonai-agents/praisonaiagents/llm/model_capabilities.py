@@ -72,7 +72,7 @@ def _fallback_supports_structured_outputs(model_name: str) -> bool:
     name = _base_model_name(model_name)
     return any(
         p in name
-        for p in ("gpt-4o", "gpt-4.1", "gpt-5", "o1", "o3", "o4", "gemini", "claude-3", "claude-sonnet", "claude-opus", "claude-haiku")
+        for p in ("gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o1", "o3", "o4", "gemini", "claude-3", "claude-sonnet", "claude-opus", "claude-haiku")
     )
 
 
@@ -83,7 +83,7 @@ def _fallback_supports_function_calling(model_name: str) -> bool:
         return False
     return any(
         p in name
-        for p in ("gpt-4", "gpt-5", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude", "llama-3", "mistral", "mixtral", "grok")
+        for p in ("gpt-4", "gpt-5", "gpt-6", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude", "llama-3", "mistral", "mixtral", "grok")
     )
 
 
@@ -101,7 +101,7 @@ def _fallback_supports_parallel_function_calling(model_name: str) -> bool:
     name = _base_model_name(model_name)
     return any(
         p in name
-        for p in ("gpt-4", "gpt-5", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude")
+        for p in ("gpt-4", "gpt-5", "gpt-6", "gpt-3.5", "o1", "o3", "o4", "gemini", "claude")
     )
 
 
@@ -123,7 +123,7 @@ def _fallback_supports_web_search(model_name: str) -> bool:
 def _fallback_supports_prompt_caching(model_name: str) -> bool:
     """Static heuristic used only when litellm is unavailable."""
     name = _base_model_name(model_name)
-    return any(p in name for p in ("claude-3", "claude-sonnet", "claude-opus", "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "deepseek"))
+    return any(p in name for p in ("claude-3", "claude-sonnet", "claude-opus", "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "deepseek"))
 
 
 def _fallback_supports_vision(model_name: str) -> bool:
@@ -132,7 +132,7 @@ def _fallback_supports_vision(model_name: str) -> bool:
     return any(
         p in name
         for p in (
-            "gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5",
+            "gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-4-vision", "gpt-5", "gpt-6",
             "o1", "o3", "o4", "claude-3", "claude-sonnet", "claude-opus",
             "claude-haiku", "gemini", "llava", "pixtral", "grok-2", "grok-4",
             "qwen-vl", "qwen2-vl", "internvl", "vision",
@@ -145,14 +145,14 @@ def _fallback_supports_pdf_input(model_name: str) -> bool:
 
     Narrower than vision: a model may read images and still reject a raw PDF
     document part. Kept to the families that accept PDFs natively today
-    (Anthropic Claude 3.5+/4, OpenAI gpt-4o/4.1/5 file inputs, Gemini).
+    (Anthropic Claude 3.5+/4, OpenAI gpt-4o/4.1/5/6 file inputs, Gemini).
     """
     name = _base_model_name(model_name)
     return any(
         p in name
         for p in (
             "claude-3-5", "claude-3-7", "claude-sonnet", "claude-opus",
-            "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gemini",
+            "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "gemini",
         )
     )
 
@@ -523,15 +523,55 @@ def supports_web_fetch(model_name: str) -> bool:
     return False
 
 
+def is_gpt6_luna_model(model_name: str) -> bool:
+    """Check if a model is a GPT-6 Luna variant (with or without provider prefix)."""
+    if not model_name or not isinstance(model_name, str):
+        return False
+    model = model_name.split("/")[-1].lower()
+    return model == "gpt-6-luna" or model.startswith("gpt-6-luna-")
+
+
+def is_gpt6_model(model_name: str) -> bool:
+    """Check if a model belongs to the GPT-6 family (with or without provider prefix).
+
+    Matches ``gpt-6``, ``gpt-6-luna``, ``gpt-6.1-terra``, ``gpt-6.2-sol``,
+    ``gpt-6.2-astra``, and dated snapshots (e.g. ``gpt-6.2-sol-2026-11-01``).
+    Family membership does not imply support for the same reasoning effort
+    levels or tool-calling endpoints.
+    """
+    if not model_name or not isinstance(model_name, str):
+        return False
+    model = model_name.split("/")[-1].lower()
+    return model == "gpt-6" or model.startswith(("gpt-6-", "gpt-6."))
+
+
+def _normalize_gpt6_reasoning_effort(effort: str, model_name: str) -> str | None:
+    """Translate explicit GPT-6 aliases for Chat Completions and Responses."""
+    level = effort.strip().lower()
+    if level not in ("off", "minimal") or not is_gpt6_model(model_name):
+        return effort
+    if level == "minimal":
+        return "low"
+
+    model = model_name.rsplit("/", 1)[-1].lower()
+    if is_gpt6_luna_model(model) or model == "gpt-6.1-terra":
+        return "none"
+
+    logger.debug(
+        "Leaving reasoning effort unset for %s because off is unsupported or undocumented", model
+    )
+    return None
+
+
 @lru_cache(maxsize=256)
 def is_reasoning_model(model_name: str) -> bool:
     """
-    Check if a model is a reasoning model (OpenAI o1/o3/gpt-5.x class).
+    Check if a model is a reasoning model (OpenAI o1/o3/gpt-5.x/gpt-6.x class).
 
     Reasoning models require ``max_completion_tokens`` instead of ``max_tokens``
     and reject several sampling params (temperature, top_p, etc.).
 
-    Matches o1/o3/o4/gpt-5 by name, then trusts LiteLLM's
+    Matches o1/o3/o4/gpt-5/gpt-6 by name, then trusts LiteLLM's
     ``supports_reasoning()`` only for providers whose reasoning models reject
     sampling params. Hybrid-thinking models (Claude, Gemini, Mistral, ...) also
     report ``supports_reasoning`` but accept temperature/top_p, so they are
@@ -547,7 +587,7 @@ def is_reasoning_model(model_name: str) -> bool:
         return False
 
     model = model_name.split('/')[-1].lower()
-    if model.startswith(('o1', 'o3', 'o4', 'gpt-5')):
+    if model.startswith(('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')):
         return True
 
     try:

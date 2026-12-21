@@ -6,11 +6,13 @@ over HTTP Stream transport, implementing the Streamable HTTP transport protocol.
 
 import asyncio
 import atexit
+from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeoutError
 import os
 import sys
 from praisonaiagents._logging import get_logger
 import threading
 import json
+import logging
 import time
 import uuid
 import weakref
@@ -37,7 +39,8 @@ logger = get_logger("mcp-http-stream")
 
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
-from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error
+from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error, tool_result_output
+from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -65,6 +68,27 @@ def _cleanup_all_clients():
         except Exception:
             # Ignore exceptions during cleanup
             pass
+
+class _BenignSessionTerminationFilter(logging.Filter):
+    """Demote benign DELETE warnings only in this transport's closing task."""
+
+    _BENIGN = frozenset(f"Session termination failed: {code}" for code in (404, 405, 410))
+
+    def __init__(self):
+        super().__init__()
+        self._owner = asyncio.current_task()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.WARNING or record.exc_info is not None:
+            return True
+        if get_running_loop_or_none() is None or asyncio.current_task() is not self._owner:
+            return True
+        message = record.getMessage()
+        if message not in self._BENIGN:
+            return True
+        logger.debug("MCP session teardown skipped (%s)", message)
+        return False
+
 
 def _register_cleanup():
     """Register the cleanup function to run at program exit."""
@@ -251,15 +275,7 @@ class HTTPStreamMCPTool:
                 result = await self.session.call_tool(
                     self.name, kwargs, progress_callback=progress_callback
                 )
-            if getattr(result, 'isError', False):
-                raise RuntimeError(f"MCP tool {self.name} failed: {result.content}")
-            
-            # Extract text from result
-            if hasattr(result, 'content') and result.content:
-                if hasattr(result.content[0], 'text'):
-                    return result.content[0].text
-                return str(result.content[0])
-            return str(result)
+            return tool_result_output(self.name, result)
         except Exception as e:
             logger.error(f"Error in _async_call for {self.name}: {e}")
             raise
@@ -629,12 +645,13 @@ class HTTPStreamMCPClient:
         # Register this client for cleanup and setup exit handler
         _active_clients.add(self)
         _register_cleanup()
-        
+
         self._initialize()
         
     def _initialize(self):
         """Initialize the connection and tools."""
         loop = get_event_loop()
+        self._loop = loop
         self.loop_thread = None
         if not loop.is_running():
             def run_event_loop():
@@ -644,9 +661,43 @@ class HTTPStreamMCPClient:
             self.loop_thread = threading.Thread(target=run_event_loop, daemon=True)
             self.loop_thread.start()
 
-        # Run the initialization in the event loop
-        future = asyncio.run_coroutine_threadsafe(self._async_initialize(), loop)
-        self.tools = future.result(timeout=self.timeout)
+        ready = Future()
+        self._close_event = asyncio.Event()
+        self._lifecycle = asyncio.run_coroutine_threadsafe(
+            self._run_lifecycle(ready, self._close_event), loop
+        )
+        try:
+            self.tools = wait_for_mcp_startup(ready, self.timeout)
+        except BaseException:
+            if not ready.done() or ready.cancelled():
+                self._lifecycle.cancel()
+            else:
+                self._force_cleanup()
+            raise
+
+    async def _run_lifecycle(self, ready, close_event):
+        """Enter and exit MCP's AnyIO contexts in the same task."""
+        try:
+            tools = await self._async_initialize()
+        except BaseException as error:
+            await self._cleanup_contexts()
+            if ready.set_running_or_notify_cancel():
+                ready.set_exception(error)
+            return
+
+        client_ref = weakref.ref(self)
+        contexts = self._session_context, self._streams_context
+        del self  # The task must not keep the client alive until signalled.
+        try:
+            if ready.set_running_or_notify_cancel():
+                ready.set_result(tools)
+                await close_event.wait()
+        finally:
+            client = client_ref()
+            if client is None:
+                await HTTPStreamMCPClient._exit_contexts(*contexts)
+            else:
+                await client._cleanup_contexts()
     
     async def _async_initialize(self):
         """Asynchronously initialize the connection and tools."""
@@ -678,28 +729,16 @@ class HTTPStreamMCPClient:
             client_options["httpx_client_factory"] = _bounded_httpx_client_factory(
                 self.max_response_bytes
             )
-        self._streams_context = streamablehttp_client(**client_options)
+        streams_context = streamablehttp_client(**client_options)
+        read_stream, write_stream, _ = await streams_context.__aenter__()
+        self._streams_context = streams_context
 
-        # If any step of the handshake fails after a context has been entered,
-        # unwind the already-entered contexts so we don't leak the httpx/anyio
-        # connection or a half-open remote MCP session.
-        try:
-            read_stream, write_stream, _ = await self._streams_context.__aenter__()
-
-            # Create client session
-            self._session_context = ClientSession(read_stream, write_stream)
-            self.session = await self._session_context.__aenter__()
-
-            # Initialize
-            await self.session.initialize()
-        except BaseException:
-            await self._cleanup_contexts()
-            raise
-
-        # List available tools
+        session_context = ClientSession(read_stream, write_stream)
+        self.session = await session_context.__aenter__()
+        self._session_context = session_context
+        await self.session.initialize()
         logger.debug("Listing tools...")
-        response = await self.session.list_tools()
-        tools_data = response.tools
+        tools_data = await list_all_tools(self.session)
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
         
         # Create tool wrappers
@@ -736,84 +775,65 @@ class HTTPStreamMCPClient:
     
     async def _cleanup_contexts(self):
         """Exit any entered SDK contexts, tolerating partial initialization."""
-        session_context = getattr(self, '_session_context', None)
-        if session_context is not None:
-            try:
-                await session_context.__aexit__(None, None, None)
-            except Exception:
-                logger.debug("HTTP-stream MCP: session context exit failed", exc_info=True)
-            self._session_context = None
-            self.session = None
+        contexts = getattr(self, "_session_context", None), getattr(self, "_streams_context", None)
+        self._session_context = self._streams_context = self.session = None
+        await self._exit_contexts(*contexts)
 
-        streams_context = getattr(self, '_streams_context', None)
-        if streams_context is not None:
+    @staticmethod
+    async def _exit_contexts(session_context, streams_context):
+        async def exit_context(label, context):
+            if context is None:
+                return
             try:
-                await streams_context.__aexit__(None, None, None)
+                await context.__aexit__(None, None, None)
             except Exception:
-                logger.debug("HTTP-stream MCP: streams context exit failed", exc_info=True)
-            self._streams_context = None
+                logger.debug("HTTP-stream MCP: %s context exit failed", label, exc_info=True)
+
+        try:
+            await exit_context("session", session_context)
+        finally:
+            if streams_context is not None:
+                sdk_logger = logging.getLogger("mcp.client.streamable_http")
+                teardown_filter = _BenignSessionTerminationFilter()
+                sdk_logger.addFilter(teardown_filter)
+                try:
+                    await exit_context("streams", streams_context)
+                finally:
+                    sdk_logger.removeFilter(teardown_filter)
 
     async def aclose(self):
         """Async cleanup method to close all resources."""
-        if self._closed:
-            return
+        lifecycle = self._signal_close()
+        if lifecycle is not None:
+            await asyncio.shield(asyncio.wrap_future(lifecycle))
 
+    def _signal_close(self):
         self._closed = True
-        await self._cleanup_contexts()
-    
-    def close(self):
-        """Synchronous cleanup method to close all resources."""
-        if self._closed:
-            return
-            
+        loop = getattr(self, "_loop", None)
+        lifecycle = getattr(self, "_lifecycle", None)
+        if lifecycle is None or lifecycle.done() or loop is None or loop.is_closed() or sys.is_finalizing():
+            return None
         try:
-            # Use the global event loop for non-blocking cleanup
-            loop = get_event_loop()
-            if not loop.is_closed():
-                # Schedule cleanup without blocking - add callback for fallback
-                future = asyncio.run_coroutine_threadsafe(self.aclose(), loop)
-                
-                # Add a completion callback for fallback cleanup if async fails
-                def _cleanup_callback(fut):
-                    try:
-                        fut.result()  # This will raise if aclose() failed
-                    except Exception:
-                        # If async cleanup failed, try force cleanup
-                        try:
-                            self._force_cleanup()
-                        except Exception:
-                            pass
-                
-                future.add_done_callback(_cleanup_callback)
-            else:
-                # Event loop is closed, use force cleanup immediately
-                self._force_cleanup()
-        except Exception:
-            # If async scheduling fails, try force cleanup
-            self._force_cleanup()
-    
-    def _force_cleanup(self):
-        """Force cleanup of resources (for __del__ / process-exit paths).
+            loop.call_soon_threadsafe(self._close_event.set)
+        except RuntimeError:  # Loop closed concurrently.
+            return None
+        return lifecycle
 
-        The official streamablehttp_client owns its transport and must be closed
-        via its async context manager. We cannot await here, so make a
-        best-effort attempt to schedule the async teardown on the background
-        event loop; if that loop is gone we can only mark the client closed and
-        let the OS reclaim the socket at process exit.
-        """
-        if self._closed:
+    def close(self):
+        """Signal teardown and wait briefly when called from synchronous code."""
+        lifecycle = self._signal_close()
+        if lifecycle is None or get_running_loop_or_none() is not None or not self._loop.is_running():
             return
+        try:
+            lifecycle.result(timeout=5)
+        except CancelledError:
+            logger.debug("HTTP-stream MCP: teardown task was cancelled")
+        except FutureTimeoutError:
+            logger.debug("HTTP-stream MCP: teardown continues after close timed out")
 
-        if getattr(self, '_session_context', None) is not None or \
-                getattr(self, '_streams_context', None) is not None:
-            try:
-                loop = get_event_loop()
-                if not loop.is_closed() and loop.is_running():
-                    asyncio.run_coroutine_threadsafe(self._cleanup_contexts(), loop)
-            except Exception:
-                pass
-
-        self._closed = True
+    def _force_cleanup(self):
+        """Signal teardown without waiting from finalizers."""
+        self._signal_close()
     
     def __del__(self):
         """Cleanup when object is garbage collected."""

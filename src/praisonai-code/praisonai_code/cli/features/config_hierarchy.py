@@ -2,9 +2,17 @@
 Hierarchical Configuration System for PraisonAI CLI.
 
 Provides project → user → global config precedence with JSON schema validation.
+
+.. deprecated::
+    ``praison.json`` is a legacy config file family. The canonical project
+    config is ``.praisonai/config.yaml`` / ``praisonai.yaml``, read by
+    ``praisonai_code.cli.configuration.resolver.resolve_config()``. Only the
+    ``attribution`` key is still read from here, as a deprecated fallback.
+    ``get_config()`` and ``load_config()`` emit ``DeprecationWarning``.
 """
 
 import os
+import warnings
 import json
 import logging
 from typing import Dict, Any, Optional, List
@@ -173,7 +181,7 @@ class HierarchicalConfig:
         settings = config.load()
         
         # Access settings
-        model = settings.get("model", "gpt-4o-mini")
+        model = settings.get("model", "gpt-6-luna")
     """
     
     def __init__(
@@ -358,8 +366,16 @@ class HierarchicalConfig:
 _config: Optional[HierarchicalConfig] = None
 
 
+_DEPRECATION_MESSAGE = (
+    "praison.json config (config_hierarchy) is deprecated; use "
+    ".praisonai/config.yaml and praisonai_code.cli.configuration.resolver."
+    "resolve_config() instead."
+)
+
+
 def get_config() -> HierarchicalConfig:
-    """Get the global config instance."""
+    """Get the global config instance (deprecated; use ``resolve_config()``)."""
+    warnings.warn(_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=2)
     global _config
     if _config is None:
         _config = HierarchicalConfig()
@@ -367,5 +383,9 @@ def get_config() -> HierarchicalConfig:
 
 
 def load_config() -> Dict[str, Any]:
-    """Load and return the merged configuration."""
-    return get_config().load()
+    """Load the merged configuration (deprecated; use ``resolve_config()``)."""
+    warnings.warn(_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=2)
+    global _config
+    if _config is None:
+        _config = HierarchicalConfig()
+    return _config.load()

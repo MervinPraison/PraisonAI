@@ -93,8 +93,110 @@ def test_drain_waits_then_completes_when_turn_finishes():
     assert abandoned == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_drain_waits_for_admitted_scheduled_jobs(atomic, monkeypatch):
+    from types import SimpleNamespace
+
+    botos = BotOS(drain_timeout=5)
+    first = SimpleNamespace(id="j1", name="nightly")
+    second = SimpleNamespace(id="j2", name="morning")
+    release = asyncio.Event()
+    started = asyncio.Event()
+    executed = []
+    marked = []
+    claims = []
+
+    async def execute(job, **kwargs):
+        executed.append(job.id)
+        if job is first:
+            started.set()
+            await release.wait()
+        return ("done", False)
+
+    def claim(*args, **kwargs):
+        claims.append(1)
+        return [first, second]
+
+    monkeypatch.setattr(botos, "_execute_schedule_job", execute)
+    monkeypatch.setattr(botos, "_apply_schedule_quota_hold", lambda *a, **k: None)
+    runner = SimpleNamespace(
+        claim_due_jobs=claim,
+        complete_run=lambda *a: None,
+        mark_run=lambda job, **kwargs: marked.append(job.id),
+    )
+
+    scheduler = asyncio.create_task(botos._poll_due_schedules(runner, "owner", atomic, set()))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        draining = asyncio.create_task(botos.drain(timeout=2))
+        try:
+            await asyncio.sleep(0)
+            assert botos.is_draining
+            assert not draining.done()
+            assert botos._probe_activity()[0] == 1
+
+            release.set()
+            assert await draining == 0
+        finally:
+            draining.cancel()
+            await asyncio.gather(draining, return_exceptions=True)
+        assert executed == marked == (["j1", "j2"] if atomic else ["j1"])
+        assert botos._running_turns == 0
+    finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
+
+    scheduler = asyncio.create_task(botos._poll_due_schedules(runner, "owner", atomic, set()))
+    try:
+        await asyncio.sleep(0)
+        assert claims == [1]
+    finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_scheduled_job_keeps_lease_for_recovery(monkeypatch):
+    from types import SimpleNamespace
+
+    botos = BotOS()
+    started = asyncio.Event()
+    completed = []
+
+    async def execute(job, **kwargs):
+        started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(botos, "_execute_schedule_job", execute)
+    runner = SimpleNamespace(
+        claim_due_jobs=lambda *a, **k: [SimpleNamespace(id="j1", name="nightly")],
+        complete_run=lambda *a: completed.append("released"),
+        mark_run=lambda *a, **k: completed.append("marked"),
+    )
+    scheduler = asyncio.create_task(botos._poll_due_schedules(runner, "owner", True, set()))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+    finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
+
+    assert completed == []
+    assert botos._running_turns == 0
+
+
 def test_drain_timeout_from_constructor_used_by_default():
     botos = BotOS(drain_timeout=1)
     botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
     abandoned = asyncio.run(botos.drain())  # no explicit timeout -> use ctor value
     assert abandoned == 1
+
+
+@pytest.mark.asyncio
+async def test_drain_timeout_distinguishes_scheduled_and_session_work(caplog):
+    botos = BotOS()
+    botos._running_schedules = 1
+    botos._bots = {"fake": _FakeBot(_FakeSession(active_runs={"u1": object()}))}
+
+    assert await botos.drain(timeout=0.01) == 2
+    assert "agent_turns=1, scheduled_runs=1" in caplog.text

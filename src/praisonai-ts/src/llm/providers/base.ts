@@ -48,7 +48,7 @@ export abstract class BaseProvider implements LLMProvider {
    */
   protected async withRetry<T>(
     fn: () => Promise<T>,
-    maxRetries: number = this.config.maxRetries || 3
+    maxRetries: number = this.config.maxRetries ?? 3
   ): Promise<T> {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
