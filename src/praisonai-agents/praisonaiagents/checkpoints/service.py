@@ -601,7 +601,7 @@ class CheckpointService:
             async def oversized_conflict() -> Optional[CheckpointResult]:
                 try:
                     conflicts = await self._oversized_restore_conflicts(checkpoint_id)
-                except RuntimeError as e:
+                except (OSError, RuntimeError) as e:
                     return CheckpointResult.fail(str(e))
                 if conflicts:
                     return CheckpointResult.fail(
@@ -665,7 +665,7 @@ class CheckpointService:
 
         target = await tree_blobs(checkpoint_id)
         # A failed HEAD read must fail the restore (caller turns
-        # RuntimeError into a failed result): treating it as an empty
+        # errors into a failed result): treating it as an empty
         # tree would omit HEAD-only oversized files from preflight and
         # let the reset delete their only copy.
         head = await tree_blobs("HEAD")
@@ -707,9 +707,11 @@ class CheckpointService:
             ):
                 continue
             abs_path = os.path.join(self.config.workspace_dir, path)
-            if os.path.islink(abs_path) or not os.path.isfile(abs_path):
+            try:
+                entry = os.lstat(abs_path)
+            except (FileNotFoundError, NotADirectoryError):
                 continue
-            if os.lstat(abs_path).st_size <= max_size:
+            if not stat.S_ISREG(entry.st_mode) or entry.st_size <= max_size:
                 continue
             if not await self._checkpoint_contains_file(path, head, target):
                 conflicts.append(path)

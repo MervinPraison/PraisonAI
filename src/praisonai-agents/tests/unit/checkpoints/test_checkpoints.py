@@ -808,6 +808,39 @@ class TestCheckpointService:
         assert "*.txt" not in tree.splitlines()
 
     @pytest.mark.asyncio
+    async def test_service_restore_handles_file_removed_during_preflight(
+        self, temp_workspace, temp_storage, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from praisonaiagents.checkpoints import service as checkpoint_service
+
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=10
+        )
+        assert await service.initialize()
+        path = os.path.join(temp_workspace, "notes.txt")
+        with open(path, "w") as f:
+            f.write("saved")
+        saved = await service.save("notes")
+        assert saved.success
+
+        removed = False
+
+        def lstat(filename, *args, **kwargs):
+            nonlocal removed
+            if filename == path and not removed:
+                removed = True
+                os.remove(path)
+            return os.lstat(filename, *args, **kwargs)
+
+        monkeypatch.setattr(checkpoint_service, "os", SimpleNamespace(**vars(os)))
+        monkeypatch.setattr(checkpoint_service.os, "lstat", lstat)
+        assert (await service.restore(saved.checkpoint.id)).success
+        assert removed
+        with open(path) as f:
+            assert f.read() == "saved"
+
+    @pytest.mark.asyncio
     async def test_service_restore_fails_when_head_tree_unreadable(
         self, temp_workspace, temp_storage
     ):
