@@ -18,6 +18,7 @@ use praisonai_computer_core::audio::{
 use praisonai_computer_core::driver::{
     A11ySnapshot, AppWindowInfo, CaptureError, CapturedFrame, DisplayInfo, DriverError,
     InputAction, KeyModifier, MouseButton, NativeCaptureDriver, NativeInputDriver, NormalizedRect,
+    ScopedCapturedFrame,
 };
 #[cfg(any(target_os = "macos", test))]
 use praisonai_computer_core::driver::PermissionState;
@@ -443,6 +444,17 @@ fn mic_permission_to_str(state: MicrophonePermissionState) -> &'static str {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn os_permissions_snapshot_non_macos_json(mic: MicrophonePermissionState) -> serde_json::Value {
+    serde_json::json!({
+        "platform": std::env::consts::OS,
+        "screen_recording": "granted",
+        "accessibility": "granted",
+        "microphone": mic_permission_to_str(mic),
+        "needs_restart": false,
+    })
+}
+
 fn os_permissions_snapshot_json() -> serde_json::Value {
     #[cfg(target_os = "macos")]
     {
@@ -467,13 +479,7 @@ fn os_permissions_snapshot_json() -> serde_json::Value {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        serde_json::json!({
-            "platform": std::env::consts::OS,
-            "screen_recording": "granted",
-            "accessibility": "granted",
-            "microphone": "unavailable",
-            "needs_restart": false,
-        })
+        os_permissions_snapshot_non_macos_json(check_microphone_permission())
     }
 }
 
@@ -2039,10 +2045,20 @@ struct SecureMaskResult {
 trait BridgeRpcBackend {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError>;
     fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError>;
+    fn capture_app_scope(
+        &self,
+        _scopes: &[String],
+        _display_id: Option<&str>,
+    ) -> Result<ScopedCapturedFrame, CaptureError> {
+        Err(CaptureError::Unsupported(
+            "window-scoped capture is not available on this platform".into(),
+        ))
+    }
     fn mask_capture_secure_rects(
         &self,
         _frame: &mut CapturedFrame,
         _displays: &[DisplayInfo],
+        _scoped_window_handle: Option<isize>,
     ) -> SecureMaskResult {
         SecureMaskResult::default()
     }
@@ -2330,6 +2346,45 @@ fn resolve_input_action_logical_targets(
     }
 }
 
+/// Strictly parse the `app_scope` parameter for `capture_frame`.
+///
+/// Fails closed with a `-32602` invalid-params error if `app_scope` is neither `null`, a string,
+/// nor an array consisting exclusively of strings — preventing malformed scopes like `[42]` or
+/// `{"app": "Notepad"}` from silently degrading to a full-display capture.
+fn parse_app_scope(raw: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let mut scopes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            scopes.push(trimmed.to_string());
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "Invalid app_scope: expected string or array of strings".to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(scopes)
+        }
+        Some(_) => Err("Invalid app_scope: expected string or array of strings".to_string()),
+    }
+}
+
 /// Dispatch Computer Use driver & HUD-state bridge RPCs against `backend`.
 ///
 /// Unknown methods always fail closed with JSON-RPC `-32601` (`method not found`).
@@ -2348,39 +2403,45 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             Err(e) => JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string()),
         },
         "capture_frame" => {
-            // Fail closed when caller restricts capture to a specific app_scope:
-            // full-display capture cannot guarantee excluding unrelated windows.
-            let has_app_scope = match req.params.get("app_scope") {
-                Some(serde_json::Value::Array(items)) => items.iter().any(|v| match v {
-                    serde_json::Value::String(s) => !s.trim().is_empty(),
-                    serde_json::Value::Null => false,
-                    _ => true,
-                }),
-                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-                _ => false,
+            // Strictly validate app_scope: malformed values fail closed with -32602, and
+            // non-empty scopes must use window-scoped capture (never a full-display grab).
+            let app_scopes = match parse_app_scope(req.params.get("app_scope")) {
+                Ok(scopes) => scopes,
+                Err(msg) => return JsonRpcResponse::err(req.id, -32602, msg),
             };
-            if has_app_scope {
-                return JsonRpcResponse::err(
-                    req.id,
-                    -32004,
-                    "app_scope display capture is refused fail-closed until window-scoped capture is active; clear App Scope or use private window mode",
-                );
-            }
             let display_id = req
                 .params
                 .get("display_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let mut frame = match backend.capture_display(display_id) {
-                Ok(f) => f,
-                Err(e) => {
-                    return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+            let (mut frame, scoped_window, scoped_window_handle) = if !app_scopes.is_empty() {
+                match backend.capture_app_scope(&app_scopes, display_id) {
+                    Ok(scoped) => (scoped.frame, Some(scoped.window), scoped.window_handle),
+                    Err(e) => {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            if matches!(e, CaptureError::Unsupported(_)) {
+                                -32004
+                            } else {
+                                capture_error_code(&e)
+                            },
+                            e.to_string(),
+                        );
+                    }
+                }
+            } else {
+                match backend.capture_display(display_id) {
+                    Ok(f) => (f, None, None),
+                    Err(e) => {
+                        return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+                    }
                 }
             };
             let displays = backend.list_displays().unwrap_or_default();
             // Redact password/secure fields in the raw RGBA/BGRA buffer BEFORE downscale/JPEG.
-            let mask_res = backend.mask_capture_secure_rects(&mut frame, &displays);
+            let mask_res =
+                backend.mask_capture_secure_rects(&mut frame, &displays, scoped_window_handle);
             let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
                 Ok(s) => s,
                 Err(e) => {
@@ -2419,23 +2480,24 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     })
                 });
             let image_b64 = base64_encode(&jpeg);
-            JsonRpcResponse::ok(
-                req.id,
-                serde_json::json!({
-                    "geometry": geom_json,
-                    "image_b64": image_b64,
-                    "mime_type": "image/jpeg",
-                    "width": scaled.width,
-                    "height": scaled.height,
-                    "generation_id": generation_id,
-                    "capture_ntp_ms": frame.timestamp_ms,
-                    "display_id": frame.display_id,
-                    "secure_rects_masked": mask_res.masked,
-                    "secure_rects_count": mask_res.count,
-                    "secure_rects_truncated": mask_res.truncated,
-                    "masked_secure_rects": mask_res.masked_rects,
-                }),
-            )
+            let mut payload = serde_json::json!({
+                "geometry": geom_json,
+                "image_b64": image_b64,
+                "mime_type": "image/jpeg",
+                "width": scaled.width,
+                "height": scaled.height,
+                "generation_id": generation_id,
+                "capture_ntp_ms": frame.timestamp_ms,
+                "display_id": frame.display_id,
+                "secure_rects_masked": mask_res.masked,
+                "secure_rects_count": mask_res.count,
+                "secure_rects_truncated": mask_res.truncated,
+                "masked_secure_rects": mask_res.masked_rects,
+            });
+            if let (Some(win), Some(obj)) = (scoped_window, payload.as_object_mut()) {
+                obj.insert("scoped_window".to_string(), app_window_info_to_json(&win));
+            }
+            JsonRpcResponse::ok(req.id, payload)
         }
         "snapshot_a11y" => {
             let max_nodes = req
@@ -2888,9 +2950,28 @@ impl DesktopBridgeHandler {
 /// Any discovered secure rects are always redacted in-place, but if the scan was truncated
 /// (`truncated == true`), completeness cannot be guaranteed so `secure_rects_masked` must
 /// report `false` fail-closed.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const fn finalize_secure_rect_mask_status(truncated: bool, masked_count: usize) -> (bool, usize) {
     (!truncated, masked_count)
+}
+
+/// Finalize `(secure_rects_masked, masked_count, truncated)` for Windows UIA masking.
+///
+/// Scoped single-window captures scan the exact captured HWND, so completeness equals `!truncated`.
+/// Full-display captures only scan the foreground window and cannot guarantee coverage of other
+/// visible windows, so any discovered foreground rects are redacted while `masked` stays `false`.
+#[cfg(any(windows, test))]
+const fn finalize_windows_secure_mask_status(
+    is_scoped_window: bool,
+    scan_truncated: bool,
+    masked_count: usize,
+) -> (bool, usize, bool) {
+    if is_scoped_window {
+        let (masked, count) = finalize_secure_rect_mask_status(scan_truncated, masked_count);
+        (masked, count, scan_truncated)
+    } else {
+        (false, masked_count, scan_truncated)
+    }
 }
 
 impl BridgeRpcBackend for DesktopBridgeHandler {
@@ -2937,13 +3018,33 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         }
     }
 
+    fn capture_app_scope(
+        &self,
+        scopes: &[String],
+        display_id: Option<&str>,
+    ) -> Result<ScopedCapturedFrame, CaptureError> {
+        #[cfg(windows)]
+        {
+            self.capture.capture_app_scope(scopes, display_id)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (scopes, display_id);
+            Err(CaptureError::Unsupported(
+                "window-scoped capture is not available on this platform".into(),
+            ))
+        }
+    }
+
     fn mask_capture_secure_rects(
         &self,
         frame: &mut CapturedFrame,
         displays: &[DisplayInfo],
+        scoped_window_handle: Option<isize>,
     ) -> SecureMaskResult {
         #[cfg(target_os = "macos")]
         {
+            let _ = scoped_window_handle;
             use praisonai_computer_core::macos::permissions::check_accessibility_permission;
             use praisonai_computer_core::macos::security::{mask_frame_secure_rects, SecureRect};
 
@@ -3010,9 +3111,67 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 masked_rects,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         {
-            let _ = (frame, displays);
+            use praisonai_computer_core::windows::uia::{
+                mask_uia_password_rects, scan_window_password_nodes_windows,
+                uia_password_rects_to_norm1000,
+            };
+
+            let target_display = displays
+                .iter()
+                .find(|d| d.id == frame.display_id || d.numeric_id.to_string() == frame.display_id)
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first());
+            let (origin_x, origin_y) = target_display
+                .map(|d| (d.origin_x.round() as i32, d.origin_y.round() as i32))
+                .unwrap_or((0, 0));
+
+            let is_scoped = scoped_window_handle.is_some();
+            let scan = scan_window_password_nodes_windows(scoped_window_handle);
+            if scan.nodes.is_empty() {
+                let (masked, count, truncated) =
+                    finalize_windows_secure_mask_status(is_scoped, scan.truncated, 0);
+                return SecureMaskResult {
+                    masked,
+                    count,
+                    truncated,
+                    masked_rects: Vec::new(),
+                };
+            }
+            let _ = mask_uia_password_rects(frame, origin_x, origin_y, &scan.nodes);
+            let norm_rects = uia_password_rects_to_norm1000(
+                &scan.nodes,
+                target_display,
+                frame.width,
+                frame.height,
+            );
+            let masked_rects: Vec<serde_json::Value> = norm_rects
+                .into_iter()
+                .map(|nr| {
+                    serde_json::json!({
+                        "x": nr.x,
+                        "y": nr.y,
+                        "width": nr.width,
+                        "height": nr.height,
+                    })
+                })
+                .collect();
+            let (masked, count, truncated) = finalize_windows_secure_mask_status(
+                is_scoped,
+                scan.truncated,
+                masked_rects.len(),
+            );
+            SecureMaskResult {
+                masked,
+                count,
+                truncated,
+                masked_rects,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (frame, displays, scoped_window_handle);
             SecureMaskResult::default()
         }
     }
@@ -3022,7 +3181,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         {
             praisonai_computer_core::frontmost_app_macos()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::frontmost_app_windows()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             AppWindowInfo::default()
         }
@@ -3033,7 +3196,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         {
             praisonai_computer_core::window_at_macos(x, y)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::window_at_windows(x, y)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (x, y);
             AppWindowInfo::default()
@@ -3807,14 +3974,128 @@ fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
+/// Verify a candidate executable is a real file, executable and not
+/// world-writable on Unix, and not sitting inside a world-writable directory
+/// where another user could plant or overwrite a binary.
+fn is_trusted_executable(path: &Path) -> bool {
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !path.is_file() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 || mode & 0o002 != 0 {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = std::fs::metadata(parent) else {
+            return false;
+        };
+        parent_meta.permissions().mode() & 0o002 == 0
+    }
+}
+
+/// Strip inherited interpreter-poisoning variables and disable user-site
+/// packages so probes and pip repairs act strictly on the target venv.
+fn isolate_python_command(command: &mut std::process::Command) {
+    command
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONSTARTUP")
+        .env("PYTHONNOUSERSITE", "1");
+}
+
+/// Read installed `praisonai` / `praisonaiagents` versions from the engine venv.
+///
+/// Returns `None` when the probe subprocess itself failed to run or exited
+/// non-zero, distinguishing probe failure from a successful probe that found
+/// missing packages (`Some((None, None))`).
+fn probe_engine_package_versions(python: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut command = std::process::Command::new(python);
+    no_console(&mut command);
+    isolate_python_command(&mut command);
+    command.args([
+        "-c",
+        "import importlib.metadata as m\n\
+         for name in ('praisonai', 'praisonaiagents'):\n\
+         \ttry:\n\
+         \t\tprint(m.version(name))\n\
+         \texcept Exception:\n\
+         \t\tprint('')",
+    ]);
+    let out = command.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let praisonai = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let agents = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some((praisonai, agents))
+}
+
+/// Ensure `pip` is available in the engine venv before running the pip fallback.
+///
+/// Venvs created by `uv venv` omit `pip` by default, so bootstrap it via
+/// `python -m ensurepip --upgrade` when `python -m pip --version` fails.
+fn ensure_venv_pip(python: &Path) -> Result<(), String> {
+    let mut check = std::process::Command::new(python);
+    no_console(&mut check);
+    isolate_python_command(&mut check);
+    let has_pip = check
+        .args(["-m", "pip", "--version"])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if has_pip {
+        return Ok(());
+    }
+    let mut ensure = std::process::Command::new(python);
+    no_console(&mut ensure);
+    isolate_python_command(&mut ensure);
+    match ensure.args(["-m", "ensurepip", "--upgrade"]).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let err_line = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("ensurepip exited with an error")
+                .trim();
+            Err(format!("could not bootstrap pip via ensurepip: {err_line}"))
+        }
+        Err(e) => Err(format!("could not run ensurepip to bootstrap pip: {e}")),
+    }
+}
+
 /// Bring an existing venv up to the current `ENGINE_PACKAGES` if it drifted.
 ///
 /// Emits non-blocking `reconcile-status` events while running so the UI can
 /// surface package updates without stalling startup.
 fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle) -> bool {
     use praisonai_desktop_core::provision::{
-        deps_step, locate_uv, needs_reprovision, stamp_contents, stamp_path, uv_candidates, uv_env,
-        venv_python, Uv, ENGINE_PACKAGES,
+        deps_step, installed_below_engine_floors, locate_uv, needs_reprovision, pip_install_step,
+        stamp_contents, stamp_path, uv_candidates_with_path, uv_env, venv_python, Uv,
+        ENGINE_PACKAGES,
     };
     // Only reconcile the venv we own and provisioned. If startup picked some
     // other interpreter, its packages are not ours to rewrite.
@@ -3822,24 +4103,26 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
         return false;
     }
     let stamp = std::fs::read_to_string(stamp_path(data)).ok();
-    if !needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES) {
+    let stamp_drift = needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES);
+    let needs_update = stamp_drift
+        || match probe_engine_package_versions(python) {
+            Some((praisonai_ver, agents_ver)) => {
+                installed_below_engine_floors(praisonai_ver.as_deref(), agents_ver.as_deref())
+            }
+            // Probe subprocess failed; treat as unknown rather than forcing a
+            // network reinstall on every launch when the stamp already matches.
+            None => false,
+        };
+    if !needs_update {
         return false;
     }
     let Some(home) = home_dir() else { return false };
     let platform = Platform::current();
-    let uv = match locate_uv(&uv_candidates(&home, data, platform), |p| p.is_file()) {
-        Uv::Found(p) => p,
-        // No uv means no first-run provision has completed; there is nothing to
-        // reconcile, and fetching one here would turn a normal launch into a
-        // download.
-        Uv::Fetch => return false,
-    };
-    let step = deps_step(&uv, data, ENGINE_PACKAGES, platform);
-    let mut command = std::process::Command::new(&step.program);
-    no_console(&mut command);
-    for (k, v) in uv_env(data) {
-        command.env(k, v);
-    }
+    let path_var = std::env::var_os("PATH");
+    let uv = locate_uv(
+        &uv_candidates_with_path(&home, data, platform, path_var.as_deref()),
+        is_trusted_executable,
+    );
     let _ = app.emit(
         "reconcile-status",
         serde_json::json!({
@@ -3851,25 +4134,95 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
     // and "starting…" restored before returning -- so no path out of here
     // leaves the tray claiming an update that has finished or never ran.
     praisonai_desktop_core::tray::set_engine_label(app, "Engine: updating\u{2026}");
-    let installed = match command.args(&step.args).output() {
-        Ok(out) if out.status.success() => {
-            // Only stamp on success: a failed install must be retried next
-            // launch, not silently recorded as done.
-            let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
-            let _ = app.emit(
-                "reconcile-status",
-                serde_json::json!({
-                    "state": "updated",
-                    "detail": "Packages up to date",
-                }),
-            );
-            true
+    let mut command = match uv {
+        Uv::Found(uv_path) => {
+            let step = deps_step(&uv_path, data, ENGINE_PACKAGES, platform);
+            let mut cmd = std::process::Command::new(&step.program);
+            no_console(&mut cmd);
+            for (k, v) in uv_env(data) {
+                cmd.env(k, v);
+            }
+            cmd.args(&step.args);
+            cmd
         }
+        // Upgrade path: the venv already exists. Fall back to that interpreter's
+        // pip instead of skipping repair just because uv is not in the usual dirs.
+        Uv::Fetch => {
+            if let Err(detail) = ensure_venv_pip(python) {
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                praisonai_desktop_core::tray::set_engine_label(app, "Engine: starting\u{2026}");
+                return false;
+            }
+            let step = pip_install_step(python, ENGINE_PACKAGES);
+            let mut cmd = std::process::Command::new(&step.program);
+            no_console(&mut cmd);
+            isolate_python_command(&mut cmd);
+            cmd.args(&step.args);
+            cmd
+        }
+    };
+    let installed = match command.output() {
+        Ok(out) if out.status.success() => match probe_engine_package_versions(python) {
+            Some((after_praisonai, after_agents))
+                if !installed_below_engine_floors(
+                    after_praisonai.as_deref(),
+                    after_agents.as_deref(),
+                ) =>
+            {
+                // Stamp only after installed versions actually meet the floors.
+                let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "updated",
+                        "detail": "Packages up to date",
+                    }),
+                );
+                true
+            }
+            Some((after_praisonai, after_agents)) => {
+                let detail = format!(
+                    "packages still below floors after update (praisonai={}, praisonaiagents={})",
+                    after_praisonai.as_deref().unwrap_or("missing"),
+                    after_agents.as_deref().unwrap_or("missing")
+                );
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                false
+            }
+            None => {
+                let detail = "could not verify installed package versions after update";
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                false
+            }
+        },
         Ok(out) => {
             let err_line = String::from_utf8_lossy(&out.stderr)
                 .lines()
-                .last()
+                .rev()
+                .find(|l| !l.trim().is_empty())
                 .unwrap_or("")
+                .trim()
                 .to_string();
             eprintln!(
                 "[praisonai] package update failed, starting with what is installed: {err_line}"
@@ -3937,7 +4290,8 @@ async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightRe
     require_main_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         use praisonai_desktop_core::provision::{
-            free_disk_mb, locate_uv, probe_network_status, uv_candidates, Uv, MIN_FREE_DISK_MB,
+            free_disk_mb, locate_uv, probe_network_status, uv_candidates_with_path, Uv,
+            MIN_FREE_DISK_MB,
         };
 
         let platform = Platform::current();
@@ -3946,8 +4300,12 @@ async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightRe
 
         let free_mb = free_disk_mb(&data).unwrap_or(0);
         let disk_ok = free_mb >= MIN_FREE_DISK_MB;
+        let path_var = std::env::var_os("PATH");
         let has_uv = matches!(
-            locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()),
+            locate_uv(
+                &uv_candidates_with_path(&home, &data, platform, path_var.as_deref()),
+                is_trusted_executable,
+            ),
             Uv::Found(_)
         );
         let has_python = resolve_python(Some(&data)).is_ok();
@@ -4152,7 +4510,7 @@ async fn provision_engine(
 fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     use praisonai_desktop_core::provision::{
         load_checkpoint, locate_uv, plan_with_clear, save_checkpoint, should_clear_venv,
-        stamp_contents, stamp_path, step_pct_band, uv_candidates, uv_env, uv_installer,
+        stamp_contents, stamp_path, step_pct_band, uv_candidates_with_path, uv_env, uv_installer,
         venv_python, Uv, ENGINE_PACKAGES,
     };
 
@@ -4178,7 +4536,11 @@ fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     let mut checkpoint = load_checkpoint(&data);
     let mut current_pct: u8;
 
-    let uv = match locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()) {
+    let path_var = std::env::var_os("PATH");
+    let uv = match locate_uv(
+        &uv_candidates_with_path(&home, &data, platform, path_var.as_deref()),
+        is_trusted_executable,
+    ) {
         Uv::Found(p) => {
             checkpoint.uv_done = true;
             let _ = save_checkpoint(&data, &checkpoint);
@@ -6598,10 +6960,30 @@ mod hotkey_tests {
                 .unwrap_or(Err(CaptureError::PermissionDenied))
         }
 
+        fn capture_app_scope(
+            &self,
+            scopes: &[String],
+            display_id: Option<&str>,
+        ) -> Result<ScopedCapturedFrame, CaptureError> {
+            let frame = self.capture_display(display_id)?;
+            let app = scopes.first().cloned().unwrap_or_default();
+            Ok(ScopedCapturedFrame {
+                frame,
+                window: AppWindowInfo {
+                    pid: Some(4242),
+                    app_name: app.clone(),
+                    bundle_id: format!("{}.exe", app.to_ascii_lowercase()),
+                    window_title: format!("Untitled - {app}"),
+                },
+                window_handle: Some(0x1234),
+            })
+        }
+
         fn mask_capture_secure_rects(
             &self,
             _frame: &mut CapturedFrame,
             _displays: &[DisplayInfo],
+            _scoped_window_handle: Option<isize>,
         ) -> SecureMaskResult {
             self.secure_mask_result.lock().unwrap().clone()
         }
@@ -7058,8 +7440,9 @@ mod hotkey_tests {
         assert_eq!(err.code, -32601);
         assert!(err.message.contains("does_not_exist"));
 
-        // 9. capture_frame rejects non-empty app_scope fail-closed (-32004) for both array
-        // and string inputs, while empty/omitted app_scope succeeds with generation_id >= 1.
+        // 9. Non-empty app_scope uses window-scoped capture and returns scoped_window metadata.
+        // Empty/omitted scope still captures the display. Unsupported scoped capture fails closed
+        // with -32004, and malformed app_scope fails closed with -32602.
         let scoped_backend = MockBridgeBackend::sample();
         let scoped_arr = dispatch_bridge_rpc(
             &scoped_backend,
@@ -7069,12 +7452,15 @@ mod hotkey_tests {
                 serde_json::json!({ "app_scope": ["Safari"] }),
             ),
         );
-        assert!(scoped_arr.result.is_none());
-        let scoped_arr_err = scoped_arr
-            .error
-            .expect("non-empty array app_scope must fail closed");
-        assert_eq!(scoped_arr_err.code, -32004);
-        assert!(scoped_arr_err.message.contains("fail-closed"));
+        assert!(
+            scoped_arr.error.is_none(),
+            "window-scoped capture must succeed when the backend supports it: {:?}",
+            scoped_arr.error
+        );
+        let scoped_arr_res = scoped_arr.result.unwrap();
+        assert!(scoped_arr_res["generation_id"].as_u64().unwrap() >= 1);
+        assert_eq!(scoped_arr_res["scoped_window"]["app_name"], "Safari");
+        assert_eq!(scoped_arr_res["scoped_window"]["pid"], 4242);
 
         let scoped_str = dispatch_bridge_rpc(
             &scoped_backend,
@@ -7084,14 +7470,88 @@ mod hotkey_tests {
                 serde_json::json!({ "app_scope": "Safari" }),
             ),
         );
-        assert!(scoped_str.result.is_none());
+        assert!(
+            scoped_str.error.is_none(),
+            "string app_scope must use window-scoped capture: {:?}",
+            scoped_str.error
+        );
         assert_eq!(
-            scoped_str
+            scoped_str.result.unwrap()["scoped_window"]["app_name"],
+            "Safari"
+        );
+
+        struct UnsupportedScopeBackend;
+        impl BridgeRpcBackend for UnsupportedScopeBackend {
+            fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
+                MockBridgeBackend::sample().list_displays()
+            }
+            fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
+                MockBridgeBackend::sample().capture_display(display_id)
+            }
+            fn dispatch_input(
+                &self,
+                _: &InputAction,
+                _: &[DisplayInfo],
+                _: Option<u32>,
+            ) -> Result<(), DriverError> {
+                Ok(())
+            }
+            fn release_all_modifiers(&self) -> Result<(), DriverError> {
+                Ok(())
+            }
+            fn is_secure_input_active(&self) -> bool {
+                false
+            }
+            fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+                Err((-32000, "unused".into()))
+            }
+            fn overlay_status_update(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+                Err((-32000, "unused".into()))
+            }
+        }
+        let refused = dispatch_bridge_rpc(
+            &UnsupportedScopeBackend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(163)),
+                "capture_frame",
+                serde_json::json!({ "app_scope": ["Safari"] }),
+            ),
+        );
+        assert_eq!(
+            refused
                 .error
-                .expect("non-empty string app_scope must fail closed")
+                .expect("unsupported window-scoped capture must fail closed")
                 .code,
             -32004
         );
+
+        for invalid_scope in [
+            serde_json::json!([42]),
+            serde_json::json!([true]),
+            serde_json::json!([null]),
+            serde_json::json!(["Notepad", 42]),
+            serde_json::json!({ "app": "Notepad" }),
+            serde_json::json!(123),
+            serde_json::json!(true),
+        ] {
+            let bad = dispatch_bridge_rpc(
+                &scoped_backend,
+                JsonRpcRequest::new(
+                    Some(serde_json::json!(164)),
+                    "capture_frame",
+                    serde_json::json!({ "app_scope": invalid_scope }),
+                ),
+            );
+            assert!(bad.result.is_none());
+            let err = bad
+                .error
+                .expect("malformed app_scope must fail closed with -32602");
+            assert_eq!(err.code, -32602);
+            assert!(err.message.contains("Invalid app_scope"));
+        }
 
         let empty_scope = dispatch_bridge_rpc(
             &scoped_backend,
@@ -8692,5 +9152,180 @@ mod hotkey_tests {
         assert!(!b.is_null(), "Monitor 2 node bounds must not be wiped to null");
         assert!((b["x"].as_f64().unwrap() - 500.0).abs() < 1e-6);
         assert!((b["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn os_permissions_snapshot_reports_live_microphone_state() {
+        for (state, expected) in [
+            (MicrophonePermissionState::Granted, "granted"),
+            (MicrophonePermissionState::Denied, "denied"),
+            (MicrophonePermissionState::NotDetermined, "not_determined"),
+            (MicrophonePermissionState::Restricted, "restricted"),
+            (MicrophonePermissionState::Unavailable, "unavailable"),
+        ] {
+            let snap = os_permissions_snapshot_non_macos_json(state);
+            assert_eq!(snap["microphone"].as_str(), Some(expected));
+            assert_eq!(snap["platform"].as_str(), Some(std::env::consts::OS));
+            assert_eq!(snap["screen_recording"].as_str(), Some("granted"));
+            assert_eq!(snap["accessibility"].as_str(), Some("granted"));
+            assert_eq!(snap["needs_restart"].as_bool(), Some(false));
+        }
+
+        let live = os_permissions_snapshot_json();
+        let mic = live["microphone"]
+            .as_str()
+            .expect("os_permissions_snapshot_json must include microphone string");
+        assert!(
+            matches!(
+                mic,
+                "granted" | "denied" | "not_determined" | "restricted" | "unavailable"
+            ),
+            "unexpected microphone permission state: {mic}"
+        );
+    }
+
+    #[test]
+    fn parse_app_scope_validates_all_json_shapes_fail_closed() {
+        assert_eq!(parse_app_scope(None), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::Value::Null)), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::json!(""))), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::json!("   "))), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::json!([]))), Ok(Vec::new()));
+        assert_eq!(
+            parse_app_scope(Some(&serde_json::json!("Notepad"))),
+            Ok(vec!["Notepad".to_string()])
+        );
+        assert_eq!(
+            parse_app_scope(Some(&serde_json::json!(["Notepad"]))),
+            Ok(vec!["Notepad".to_string()])
+        );
+        assert_eq!(
+            parse_app_scope(Some(&serde_json::json!([" Notepad ", "Code"]))),
+            Ok(vec!["Notepad".to_string(), "Code".to_string()])
+        );
+
+        for invalid in [
+            serde_json::json!([42]),
+            serde_json::json!([true]),
+            serde_json::json!([null]),
+            serde_json::json!(["Notepad", 42]),
+            serde_json::json!({ "app": "Notepad" }),
+            serde_json::json!(123),
+            serde_json::json!(true),
+        ] {
+            let err = parse_app_scope(Some(&invalid))
+                .expect_err("malformed app_scope must return Err");
+            assert!(
+                err.contains("Invalid app_scope"),
+                "unexpected error for {invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_secure_mask_status_covers_scoped_hwnd_and_never_overclaims_full_display() {
+        // Scoped single-window capture: non-truncated scan covers the whole captured window.
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, false, 0),
+            (true, 0, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, false, 2),
+            (true, 2, false)
+        );
+        // Truncated scoped scan fails closed (`masked = false`).
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, true, 1),
+            (false, 1, true)
+        );
+        // Full-display capture: background windows are not scanned, so never claim `masked = true`
+        // even when foreground scan finished cleanly.
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, false, 0),
+            (false, 0, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, false, 2),
+            (false, 2, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, true, 1),
+            (false, 1, true)
+        );
+    }
+}
+
+#[cfg(test)]
+mod uv_trust_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn is_trusted_executable_rejects_non_executable_and_world_writable_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("praison-trust-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let safe_dir = base.join("safe");
+        let world_dir = base.join("world");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::create_dir_all(&world_dir).unwrap();
+        std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let good_bin = safe_dir.join("uv");
+        std::fs::write(&good_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec = safe_dir.join("uv-nonexec");
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let world_writable_file = safe_dir.join("uv-world-writable");
+        std::fs::write(&world_writable_file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            &world_writable_file,
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+
+        let untrusted_bin = world_dir.join("uv");
+        std::fs::write(&untrusted_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&untrusted_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            is_trusted_executable(&good_bin),
+            "executable in 0755 dir must be trusted"
+        );
+        assert!(
+            !is_trusted_executable(&non_exec),
+            "non-executable file must be rejected"
+        );
+        assert!(
+            !is_trusted_executable(&world_writable_file),
+            "world-writable executable file must be rejected"
+        );
+        assert!(
+            !is_trusted_executable(&untrusted_bin),
+            "executable in world-writable dir must be rejected"
+        );
+        assert!(
+            !is_trusted_executable(&safe_dir),
+            "directory itself must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_engine_package_versions_returns_none_when_subprocess_fails() {
+        let missing = std::env::temp_dir().join(format!(
+            "praison-nonexistent-python-{}",
+            std::process::id()
+        ));
+        assert!(
+            probe_engine_package_versions(&missing).is_none(),
+            "spawn failure must return None rather than Some((None, None))"
+        );
     }
 }

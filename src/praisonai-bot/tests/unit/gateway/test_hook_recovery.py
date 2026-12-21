@@ -78,12 +78,16 @@ async def _gateway(runs, *, hook=None, backend=None, gate=None, turn=None, bot=N
         serving.set()
         await shutdown.wait()
 
-    async def default_turn(agent, message):
+    async def default_turn(agent, message, *, session_id=None, settle_sync=False):
         runs.append(message)
         return "ok"
 
+    class RecoveryAgent:
+        async def arun(self, message, *, session_id=None):
+            raise AssertionError("fixture dispatch must be intercepted")
+
     gateway = WebSocketGateway(config=GatewayConfig(session_config=SessionConfig(persist=False)))
-    gateway._agents = {"triage": object()}
+    gateway._agents = {"triage": RecoveryAgent() if hook and hook.session_key else object()}
     gateway._dispatch_agent_turn = turn or default_turn
     gateway._admission_gate = gate
     if bot:

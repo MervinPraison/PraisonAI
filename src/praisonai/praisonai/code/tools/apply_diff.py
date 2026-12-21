@@ -113,7 +113,7 @@ def apply_diff(
     
     try:
         # Read original content
-        with open(abs_path, 'r', encoding=encoding, errors='replace') as f:
+        with open(abs_path, 'r', encoding=encoding, errors='replace', newline='') as f:
             original_content = f.read()
         
         # Apply the diff
@@ -139,11 +139,11 @@ def apply_diff(
             import time
             timestamp = int(time.time())
             backup_path = f"{abs_path}.backup.{timestamp}"
-            with open(backup_path, 'w', encoding=encoding) as f:
+            with open(backup_path, 'w', encoding=encoding, newline='') as f:
                 f.write(original_content)
         
         # Write the modified content
-        atomic_write(abs_path, result.content, encoding=encoding)
+        atomic_write(abs_path, result.content, encoding=encoding, newline='')
         
         return {
             'success': True,

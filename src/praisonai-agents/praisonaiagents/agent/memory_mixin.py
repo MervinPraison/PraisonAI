@@ -1063,6 +1063,16 @@ class MemoryMixin:
         except Exception as e:
             logger.debug(f"Session stats persist skipped: {e}")
 
+    def _bind_channel_session(self, session_id: str) -> None:
+        """Bind a fresh channel clone before it opens any conversation state."""
+        if self._session_store_initialized or self._db_initialized or self.chat_history:
+            raise RuntimeError("Cannot bind a channel session after the agent has started")
+        self._session_id = session_id
+        if self._history_enabled:
+            self._history_session_id = session_id
+        if self.auto_save:
+            self.auto_save = session_id
+
     def session_id(self) -> Optional[str]:
         """Get the current session ID."""
         return self._session_id
