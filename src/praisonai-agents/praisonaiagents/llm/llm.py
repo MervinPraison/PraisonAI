@@ -7713,9 +7713,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         copies ``_llm_instance`` per gateway channel, issue #5052) would raise
         ``TypeError: cannot pickle ContextVar``. Every other attribute is copied
         normally, brand-new ContextVars start the clone's attribution clean, and
-        thread locks on LLM subclasses (RateLimiter/FailoverManager) get fresh
-        locks so configured LLMs clone cleanly (issues #1746 / #5052 / #3933).
+        direct thread locks on LLM subclasses get fresh locks. The configured
+        built-in rate limiter remains shared so copies use the same quota.
         """
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None:
+            from .rate_limiter import RateLimiter
+
+            if type(limiter) is RateLimiter:
+                memo.setdefault(id(limiter), limiter)
+
         cls = self.__class__
         clone = cls.__new__(cls)
         memo[id(self)] = clone

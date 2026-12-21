@@ -2716,6 +2716,32 @@ Your Role: {self.role}
                 clone._plugin_tool_owners = current_owners
         return clone
 
+    def _clone_for_bound_channel(self, session_id: str, *, session_store_factory=None) -> "Agent":
+        """Clone a local Agent for a gateway conversation with an assigned ID."""
+        if self.backend is not None or self._runtime_config is not None:
+            raise ValueError("Agent backend does not support a bound channel session")
+        if self._message_steering is not None or self._policy is not None:
+            raise ValueError("Agent turn configuration does not support a bound channel session")
+        memory = self._memory_instance
+        if memory is not None and self._memory_config is None:
+            raise ValueError("Live agent memory does not support a bound channel session")
+
+        from copy import deepcopy
+
+        clone = self.clone_for_channel()
+        if clone is self or clone._rules_manager_initialized or clone.__hook_runner is not None:
+            raise ValueError("Agent did not create a fresh channel clone")
+        if clone._db is not self._db or (memory is not None and clone._memory_instance is memory):
+            raise ValueError("Agent clone did not preserve configured memory isolation")
+        clone._hooks_registry_param = self._hooks_registry_param
+        clone._rules_enabled = self._rules_enabled
+        clone._rules_config = deepcopy(self._rules_config)
+        clone._reasoning_effort = self._reasoning_effort
+        clone._bind_channel_session(session_id)
+        if session_store_factory is not None and clone._db is None:
+            clone._session_store = session_store_factory()
+        return clone
+
     @property
     def _telemetry(self):
         """Lazy-loaded telemetry instance for performance."""
