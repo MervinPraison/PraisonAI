@@ -248,6 +248,13 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 if not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
+        if container is dict and isinstance(value, dict) and len(args) == 2 and args[0] is str:
+            # JSON object keys are already strings. Apply the same recursive
+            # conversion and model validation as for list elements.
+            return {
+                key: _coerce_value(item, args[1], strict_model=strict_model)
+                for key, item in value.items()
+            }
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
             return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
