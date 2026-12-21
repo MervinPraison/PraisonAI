@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .catalog import ServerSpec
+from .stdio_launch import resolve_stdio_argv, stop_subprocess_tree
 
 PROBE_CLIENT = "praisonai-connect"
 PROTOCOL = "2025-06-18"
@@ -59,7 +60,10 @@ def verify(spec: ServerSpec, timeout: float = 30.0, headers: Optional[Dict[str, 
 def _verify_stdio(spec: ServerSpec, timeout: float) -> ProbeResult:
     errlog = tempfile.TemporaryFile()
     proc = subprocess.Popen(
-        spec.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
+        resolve_stdio_argv(spec.argv),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=errlog,
         env={**os.environ, "PRAISONAI_MCP_PROBE": "1"},
     )
     lines: "queue.Queue[Optional[bytes]]" = queue.Queue()
@@ -112,8 +116,7 @@ def _verify_stdio(spec: ServerSpec, timeout: float) -> ProbeResult:
                 break
         return ProbeResult(True, len(names), info.get("name", ""), names=names)
     finally:
-        proc.kill()
-        proc.wait(timeout=5)
+        stop_subprocess_tree(proc)
         errlog.close()
 
 

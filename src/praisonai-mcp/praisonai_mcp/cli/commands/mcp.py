@@ -664,7 +664,9 @@ def mcp_run(
     
     try:
         if transport == "stdio":
-            cmd = [server.command] + server.args
+            from praisonai_mcp.connect.stdio_launch import resolve_stdio_argv, stop_subprocess_tree
+
+            cmd = resolve_stdio_argv([server.command] + server.args)
             env = os.environ.copy()
             if server.env:
                 env.update(server.env)
@@ -681,12 +683,7 @@ def mcp_run(
             try:
                 proc.wait()
             except KeyboardInterrupt:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                stop_subprocess_tree(proc, wait_timeout=2)
                 raise
         else:
             # SSE mode - would need to wrap the server
