@@ -5,21 +5,7 @@
  */
 
 import type { Message } from './types';
-
-// Lazy load AI SDK
-let aiSdk: any = null;
-let aiSdkLoaded = false;
-
-async function loadAISDK() {
-  if (aiSdkLoaded) return aiSdk;
-  try {
-    aiSdk = await import('ai');
-    aiSdkLoaded = true;
-    return aiSdk;
-  } catch {
-    return null;
-  }
-}
+import { requireAISDK } from './load-ai-sdk';
 
 export interface GenerateObjectOptions<T = unknown> {
   /** Model to use */
@@ -165,10 +151,7 @@ async function resolveModel(modelString: string) {
 export async function generateObject<T = unknown>(
   options: GenerateObjectOptions<T>
 ): Promise<GenerateObjectResult<T>> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiGenerateObject');
 
   const model = await resolveModel(options.model);
 
@@ -224,10 +207,7 @@ export async function generateObject<T = unknown>(
 export async function streamObject<T = unknown>(
   options: StreamObjectOptions<T>
 ): Promise<StreamObjectResult<T>> {
-  const sdk = await loadAISDK();
-  if (!sdk) {
-    throw new Error('AI SDK not available. Install with: npm install ai @ai-sdk/openai');
-  }
+  const sdk = await requireAISDK('aiStreamObject');
 
   const model = await resolveModel(options.model);
 

@@ -7,6 +7,7 @@ twice and the caller received duplicated text. These tests drive the real
 ``start(stream=True)`` path with a scripted transport.
 """
 
+import json
 import types
 from unittest.mock import Mock
 
@@ -14,6 +15,8 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.llm.openai_client import OpenAIClient
+from praisonaiagents.streaming.events import StreamEventType
+from praisonaiagents.tools.injected import AgentState, Injected
 
 
 def _chunk(content=None, tool_calls=None):
@@ -39,9 +42,11 @@ class _Transport:
     def __init__(self, streams):
         self.streams = list(streams)
         self.requests = 0
+        self.messages = []
 
     def create(self, **kwargs):
         self.requests += 1
+        self.messages.append(list(kwargs["messages"]))
         stream = self.streams.pop(0)
         if isinstance(stream, Exception):
             raise stream
@@ -94,6 +99,86 @@ def test_followup_failure_after_tool_does_not_rerun_tool(monkeypatch):
     # The tool turn that really ran stays in history.
     roles = [m.get("role") for m in agent.chat_history]
     assert roles == ["user", "assistant", "tool"]
+
+
+def test_streamed_tool_sends_structured_result_as_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    result = {"item": "widget", "flags": [True, None]}
+
+    def lookup_order() -> dict:
+        """Return a structured order."""
+        return result
+
+    streams = [
+        iter([_chunk(tool_calls=[_tool_call_delta("call_1", "lookup_order", "{}")])]),
+        iter([_chunk(content="Found it.")]),
+    ]
+    agent, transport, _ = _agent(monkeypatch, streams, tools=[lookup_order])
+
+    list(agent.start("Find the order", stream=True))
+
+    tool_message = next(message for message in transport.messages[1] if message["role"] == "tool")
+    assert json.loads(tool_message["content"]) == result
+
+
+def test_streamed_tool_receives_turn_id_and_retry_key(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    seen = []
+
+    def lookup(idempotency_key: str = "", state: Injected[AgentState] = None) -> str:
+        """Look up a value."""
+        seen.append((state.run_id, idempotency_key))
+        return "42"
+
+    def tool_stream():
+        return iter([_chunk(tool_calls=[_tool_call_delta("call_1", "lookup", "{}")])])
+
+    streams = [tool_stream(), iter([_chunk(content="Found it.")]),
+               tool_stream(), iter([_chunk(content="Found it again.")])]
+    agent, _, _ = _agent(monkeypatch, streams, tools=[lookup])
+
+    stream = agent.iter_stream("Find the value")
+    assert next(stream) == "Found it."
+    assert agent.execute_tool("lookup", {"idempotency_key": "provided-key"}) == "42"
+    list(stream)
+    assert "".join(agent.iter_stream("Find it again")) == "Found it again."
+    first, outside_turn, second = seen
+    assert first[0] and second[0] and first[0] != second[0]
+    assert first[1] and second[1] and first[1] != second[1]
+    assert outside_turn == (None, "provided-key")
+
+
+def test_post_tool_stream_emits_answer_chunks(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+    def lookup() -> str:
+        """Look up a value."""
+        return "42"
+
+    streams = [
+        iter([_chunk(tool_calls=[_tool_call_delta("call_1", "lookup", "{}")])]),
+        iter([_chunk(content=""), _chunk(content="The answer is "), _chunk(content="42")]),
+    ]
+    agent, transport, fallback_calls = _agent(monkeypatch, streams, tools=[lookup])
+    events = []
+    agent.stream_emitter.add_callback(events.append)
+
+    chunks = list(agent.start("Look up the answer", stream=True))
+
+    assert chunks == ["The answer is ", "42"]
+    assert transport.requests == 2
+    assert fallback_calls == []
+    boundary = next(i for i, event in enumerate(events)
+                    if event.type == StreamEventType.REQUEST_START
+                    and event.metadata.get("phase") == "post_tool_answer")
+    assert [(event.type, event.content) for event in events[boundary:]
+            if event.type in {StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT}] == [
+        (StreamEventType.FIRST_TOKEN, chunks[0]),
+        (StreamEventType.DELTA_TEXT, chunks[1]),
+    ]
 
 
 def test_stream_dying_mid_answer_does_not_duplicate_text(monkeypatch):

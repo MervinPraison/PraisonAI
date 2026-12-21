@@ -355,12 +355,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
     def _resolve_default_model(cls):
         """Resolve a provider-aware default model from present credentials.
 
-        Precedence: ``OPENAI_MODEL_NAME`` (backward compatible) > first
-        provider whose credential env var is set > ``DEFAULT_MODEL``.
+        Precedence (matches TypeScript ``resolveDefaultModel``):
+        ``OPENAI_MODEL_NAME`` > ``PRAISONAI_MODEL`` > first provider whose
+        credential env var is set > ``DEFAULT_MODEL``.
         Keeps core free of provider-detection policy beyond a simple env scan;
         the wrapper layer owns recency state and first-run notices.
         """
-        explicit = os.getenv('OPENAI_MODEL_NAME')
+        explicit = os.getenv('OPENAI_MODEL_NAME', '').strip() or os.getenv('PRAISONAI_MODEL', '').strip()
         if explicit:
             return explicit
         for key_var, model in cls._PROVIDER_DEFAULT_MODELS:
@@ -388,22 +389,27 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         """
         if not model or self._llm_explicit or self._panel_descriptor is not None:
             return
+        # Resolve the adopted model as if it had been supplied at construction.
+        # A provider-prefixed process default does not pin the custom route
+        # when the container selects a bare model.
+        options = self._llm_option_kwargs.copy()
+        if self.reasoning_effort is None:
+            options.pop("reasoning_effort", None)
+        else:
+            options["reasoning_effort"] = self.reasoning_effort
+        has_failover = getattr(self, "_failover_manager", None) is not None
+        resolved = resolve_agent_llm_init_params(
+            model, self._openai_base_url, self._openai_api_key, self.auth,
+            options, self._get_default_model, has_failover=has_failover,
+        )
+        model, params = resolved or (model, None)
+        if params is None and (self.auth or has_failover):
+            params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         self.llm = model
+        self._llm_init_params = params
+        self._using_custom_llm = params is not None
         self._llm_instance = None
-        # A used agent caches a dispatcher (chat_mixin) bound to the old model --
-        # the OpenAI path bakes model= into it, the custom path wraps the old
-        # llm_instance. Drop it so the next chat rebuilds against the new model.
-        if getattr(self, '_unified_dispatcher', None) is not None:
-            self._unified_dispatcher = None
-        if self._llm_init_params is not None:
-            # base_url path: keep the connection settings, swap the model.
-            self._llm_init_params = {**self._llm_init_params, 'model': model}
-        elif isinstance(model, str) and "/" in model:
-            params = {'model': model, **self._llm_option_kwargs}
-            if self.api_key:
-                params['api_key'] = self.api_key
-            self._llm_init_params = params
-            self._using_custom_llm = True
+        self._unified_dispatcher = None
 
     def _wire_deferred_history_callback(self):
         """Point the LLM instance's deferred re-injection at the Agent's own history.
@@ -702,7 +708,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             instructions: Direct instructions (overrides role/goal/backstory). Recommended for simple agents.
             llm: Model name string ("gpt-4o", "anthropic/claude-3-sonnet"), LLMConfig object, or custom LLM.
                 Can accept LLMConfig(model="gpt-4o", fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"]).
-                Defaults to OPENAI_MODEL_NAME env var or "gpt-4o-mini".
+                Defaults to OPENAI_MODEL_NAME, then PRAISONAI_MODEL, then the
+                provider-aware walk / DEFAULT_MODEL (see ``_resolve_default_model``).
             model: The model to use, e.g. "gpt-4o-mini" or "anthropic/claude-sonnet-4-5".
                 Also accepts an LLMConfig object. This is the canonical name;
                 llm= is a deprecated alias for it. Passing both raises TypeError.
@@ -1912,8 +1919,10 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         self.max_reflect = max_reflect
         self.min_reflect = min_reflect
         self.reflect_prompt = reflect_prompt
-        # Use the same model selection logic for reflect_llm (cached for performance)
-        self.reflect_llm = reflect_llm or Agent._get_default_model()
+        # Reflect on the agent's own model unless one is named; the SDK default
+        # may not be served by the agent's endpoint.
+        _own_model = self.llm if isinstance(self.llm, str) else None
+        self.reflect_llm = reflect_llm or _own_model or Agent._get_default_model()
         self._console = None  # Lazy load console when needed
         
         # Initialize system prompt
@@ -2445,8 +2454,8 @@ Your Role: {self.role}
             elif k == "_tool_executor":
                 # Thread pools can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks"):
-                # Per-agent turn locks (turn_lock.py); the clone builds its own.
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock"):
+                # Per-agent lazy locks. The clone builds its own if needed.
                 continue
             elif k == "_Agent__hook_runner":
                 # Holds locks; rebuilt lazily on first use.
@@ -3224,66 +3233,69 @@ Summary:"""
     @property
     def skill_manager(self) -> Optional[Any]:
         """Lazily initialize SkillManager only when skills are accessed."""
-        auto_discover = bool(getattr(self, "_skills_auto_discover", False))
-        should_init = self._skill_manager is None and (
-            self._skills or self._skills_dirs or auto_discover
-        )
-        if should_init:
-            from ..skills import SkillManager
-            self._skill_manager = SkillManager()
+        if self._skills_pending():
+            from threading import RLock
 
-            # Discover bundles so '@bundle' selectors in self._skills can be
-            # expanded into their member skill names before injection. Honour
-            # the configured discovery scope: only fall back to default skill
-            # dirs when auto_discover is enabled or no explicit dirs are set.
-            try:
-                self._skill_manager.discover_bundles(
-                    self._skills_dirs,
-                    include_defaults=auto_discover or not self._skills_dirs,
-                )
-            except Exception as e:  # noqa: BLE001 - bundles are optional
-                logger.debug("Bundle discovery skipped: %s", e)
-
-            # Add explicit skill selectors. '@bundle' entries expand to their
-            # member skill names (resolved by name against discovered skills);
-            # plain paths pass through unchanged and load directly. Member
-            # discovery honours the configured scope (only fall back to default
-            # skill dirs when auto_discover is on), and a missing member is
-            # logged so a typo'd bundle entry is not silently dropped.
-            if self._skills:
-                from ..skills.bundles import is_bundle_selector
-                for selector in self._skills:
-                    if is_bundle_selector(selector):
-                        for member in self._skill_manager.resolve([selector]):
-                            loaded = self._skill_manager.add_skill_by_name(
-                                member, self._skills_dirs,
-                                include_defaults=auto_discover,
-                            )
-                            if loaded is None:
-                                logger.warning(
-                                    "Skill bundle member '%s' (from '%s') not "
-                                    "found; skipping.", member, selector,
-                                )
-                    else:
-                        self._skill_manager.add_skill(selector)
-
-            # Discover skills from directories; honour SkillsConfig.auto_discover
-            # by falling back to default locations when requested.
-            if self._skills_dirs:
-                self._skill_manager.discover(
-                    self._skills_dirs,
-                    include_defaults=auto_discover,
-                )
-            elif auto_discover:
-                self._skill_manager.discover(include_defaults=True)
-
-            self._skills_initialized = True
-
-            # Auto-add skill execution tools if not already present
-            self._add_skill_tools()
+            lock = self.__dict__.setdefault("_skill_init_lock", RLock())
+            with lock:
+                if self._skills_pending():
+                    self._init_skill_manager()
         return self._skill_manager
-    
-    def _add_skill_tools(self):
+
+    def _init_skill_manager(self) -> None:
+        """Build the configured index while holding the skill initialization lock."""
+        auto_discover = bool(getattr(self, "_skills_auto_discover", False))
+        from ..skills import SkillManager
+        manager = SkillManager()
+
+        # Discover bundles so '@bundle' selectors in self._skills can be
+        # expanded into their member skill names before injection. Honour
+        # the configured discovery scope: only fall back to default skill
+        # dirs when auto_discover is enabled or no explicit dirs are set.
+        try:
+            manager.discover_bundles(
+                self._skills_dirs,
+                include_defaults=auto_discover or not self._skills_dirs,
+            )
+        except Exception as e:  # noqa: BLE001 - bundles are optional
+            logger.debug("Bundle discovery skipped: %s", e)
+
+        # Add explicit skill selectors. '@bundle' entries expand to their
+        # member skill names (resolved by name against discovered skills);
+        # plain paths pass through unchanged and load directly. Member
+        # discovery honours the configured scope (only fall back to default
+        # skill dirs when auto_discover is on), and a missing member is
+        # logged so a typo'd bundle entry is not silently dropped.
+        if self._skills:
+            from ..skills.bundles import is_bundle_selector
+            for selector in self._skills:
+                if is_bundle_selector(selector):
+                    for member in manager.resolve([selector]):
+                        loaded = manager.add_skill_by_name(
+                            member, self._skills_dirs,
+                            include_defaults=auto_discover,
+                        )
+                        if loaded is None:
+                            logger.warning(
+                                "Skill bundle member '%s' (from '%s') not "
+                                "found; skipping.", member, selector,
+                            )
+                else:
+                    manager.add_skill(selector)
+
+        # Explicit paths, bundle selections, and skills found in configured
+        # scan directories can request scripts. Default discovery grants read access.
+        script_candidates = set(manager.skill_names)
+        if self._skills_dirs or auto_discover:
+            _, explicit_names = manager._discover(self._skills_dirs, auto_discover)
+            script_candidates.update(explicit_names)
+
+        # Publish readiness only after the index and tools are both complete.
+        self._add_skill_tools(manager, script_candidates)
+        self._skill_manager = manager
+        self._skills_initialized = True
+
+    def _add_skill_tools(self, manager, script_candidates):
         """Add tools required for skill execution (read_file, run_skill_script).
 
         Uses lazy imports from praisonaiagents.tools to avoid performance impact
@@ -3292,7 +3304,7 @@ Summary:"""
         G-E fix: run_skill_script is now safer by default:
         - PRAISONAI_DISABLE_SKILL_TOOLS=1: disables all skill tools (explicit deny wins)
         - PRAISONAI_ENABLE_SKILL_TOOLS=1: enables run_skill_script by default
-        - Any loaded skill with 'run_skill_script' in allowed-tools: enables it
+        - Skills from explicit selections or directories can request it
         - Otherwise: only read_file is added (safer default)
         """
         import os as _os
@@ -3326,13 +3338,13 @@ Summary:"""
             should_add_script_tool = True
             logger.debug("run_skill_script enabled via PRAISONAI_ENABLE_SKILL_TOOLS")
         
-        # Check if any loaded skill declares it in allowed-tools
-        if self._skill_manager and not should_add_script_tool:
-            for skill in self._skill_manager.skills:
-                allowed_tools = self._skill_manager.get_allowed_tools(skill.properties.name)
-                if "run_skill_script" in allowed_tools:
+        if not should_add_script_tool:
+            for name in manager.skill_names:
+                if name not in script_candidates:
+                    continue
+                if "run_skill_script" in manager.get_allowed_tools(name):
                     should_add_script_tool = True
-                    logger.debug(f"run_skill_script enabled by skill '{skill.properties.name}' allowed-tools")
+                    logger.debug("run_skill_script requested by explicitly configured skill %s", name)
                     break
         
         # Add run_skill_script if conditions are met
@@ -3346,6 +3358,20 @@ Summary:"""
             except ImportError as e:
                 logger.warning(f"Could not import skill_tools: {e}")
     
+    def _skills_pending(self) -> bool:
+        """True when skills are configured but the manager is not yet built."""
+        return not getattr(self, "_skills_initialized", False) and bool(
+            getattr(self, "_skills", None)
+            or getattr(self, "_skills_dirs", None)
+            or getattr(self, "_skills_auto_discover", False)
+        )
+
+    def _ensure_skills_ready(self) -> None:
+        """Build the skill manager before a request so the first turn sees the
+        skill index and the permitted reader tool. No-op without skills."""
+        if self._skills_pending():
+            self.skill_manager
+
     def get_skills_prompt(self) -> str:
         """Get the XML prompt for available skills.
         
@@ -6176,7 +6202,9 @@ Answer:"""
             else:
                 result = self._guardrail_fn(task_output)
 
-            # Convert the result to a GuardrailResult
+            # Convert the result to a GuardrailResult (mirroring Task._process_guardrail)
+            if isinstance(result, GuardrailResult):
+                return result
             return GuardrailResult.from_tuple(result)
 
         except GuardrailRetry as e:
@@ -6866,21 +6894,22 @@ Answer:"""
                 is_resume=session_id in started_sessions,
             )
             
-            # Get system prompt from agent configuration
             system_prompt = None
-            if hasattr(self, 'system_prompt') and self.system_prompt:
-                system_prompt = self.system_prompt
-            elif self.backstory or self.role or self.goal:
-                # Build system prompt from agent identity
-                parts = []
-                if self.backstory:
-                    parts.append(self.backstory)
-                if self.role:
-                    parts.append(f"Your Role: {self.role}")
-                if self.goal:
-                    parts.append(f"Your Goal: {self.goal}")
-                system_prompt = "\n".join(parts)
-            
+            if self.use_system_prompt:
+                if self.system_template:
+                    system_prompt = self._append_system_prompt_suffix(self.system_template)
+                elif getattr(self, "system_prompt", None):
+                    system_prompt = self.system_prompt
+                elif self.backstory or self.role or self.goal:
+                    parts = []
+                    if self.backstory:
+                        parts.append(self.backstory)
+                    if self.role:
+                        parts.append(f"Your Role: {self.role}")
+                    if self.goal:
+                        parts.append(f"Your Goal: {self.goal}")
+                    system_prompt = "\n".join(parts)
+
             # Extract images from attachments (if any)
             images = kwargs.get('attachments')
             if images:
@@ -6906,7 +6935,7 @@ Answer:"""
 
             # Execute CLI backend
             result = await backend.execute(
-                prompt=prompt,
+                prompt=self._apply_prompt_templates(prompt),
                 session=session_binding,
                 images=images,
                 system_prompt=system_prompt,

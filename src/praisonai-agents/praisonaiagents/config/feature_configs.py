@@ -1077,7 +1077,7 @@ class ExecutionConfig:
         LiteLLM tool loops count calls across model responses, not just calls
         in one parallel batch. Their counter starts fresh on durable resume,
         so an interrupted and resumed turn may exceed the configured budget
-        in total. The native OpenAI tool loop does not enforce this budget.
+        in total. The native OpenAI tool loop enforces the same budget.
         ``max_steps`` separately bounds loop iterations rather than tool calls,
         since one model response can request multiple tools.
         """
@@ -1362,7 +1362,11 @@ class TemplateConfig:
     """
     Configuration for prompt templates.
     
-    Consolidates: system_template, prompt_template, response_template, use_system_prompt
+    The system template replaces the default persona. Other system context,
+    such as rules and memory, is still included when use_system_prompt is true.
+    The prompt template substitutes literal {input} or prefixes the input if
+    that placeholder is absent. The response template adds a format instruction
+    to the model request.
     
     Usage:
         Agent(templates=TemplateConfig(

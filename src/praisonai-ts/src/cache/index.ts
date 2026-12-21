@@ -100,10 +100,9 @@ export class MemoryCache extends BaseCache {
   }
 
   async delete(key: string): Promise<boolean> {
-    const existed = this.cache.has(key);
-    this.cache.delete(key);
-    this.lists.delete(key);
-    return existed;
+    const deletedValue = this.cache.delete(key);
+    const deletedList = this.lists.delete(key);
+    return deletedValue || deletedList;
   }
 
   async clear(): Promise<void> {

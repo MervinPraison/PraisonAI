@@ -293,11 +293,7 @@ impl EmbeddingAgent {
             .ok_or_else(|| Error::Config("No API key provided for embeddings".to_string()))?;
 
         // Build API URL
-        let api_base = self
-            .config
-            .api_base
-            .clone()
-            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let api_base = crate::llm::resolve_base_url(self.config.api_base.as_deref());
         let url = format!("{}/embeddings", api_base);
 
         // Build request body
@@ -315,8 +311,8 @@ impl EmbeddingAgent {
         }
 
         // Make HTTP request
-        let client = reqwest::Client::new();
-        let response = client
+        let response = crate::llm::shared_http_client()
+            .map_err(|e| Error::Embedding(format!("HTTP client setup failed: {}", e)))?
             .post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
@@ -368,9 +364,7 @@ impl EmbeddingAgent {
             prompt_tokens: response_json["usage"]["prompt_tokens"]
                 .as_u64()
                 .unwrap_or(0) as u32,
-            total_tokens: response_json["usage"]["total_tokens"]
-                .as_u64()
-                .unwrap_or(0) as u32,
+            total_tokens: response_json["usage"]["total_tokens"].as_u64().unwrap_or(0) as u32,
         };
 
         Ok(EmbeddingResult {
@@ -397,7 +391,10 @@ impl EmbeddingAgent {
                 "Not enough embeddings returned".to_string(),
             ));
         }
-        Ok(cosine_similarity(&result.embeddings[0], &result.embeddings[1]))
+        Ok(cosine_similarity(
+            &result.embeddings[0],
+            &result.embeddings[1],
+        ))
     }
 
     /// Find the most similar texts to a query.
@@ -445,7 +442,11 @@ impl EmbeddingAgent {
             .collect();
 
         // Sort by score descending
-        scores.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        scores.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         // Return top_k
         scores.truncate(top_k);
@@ -455,7 +456,9 @@ impl EmbeddingAgent {
 
 impl Default for EmbeddingAgent {
     fn default() -> Self {
-        Self::new().build().expect("Failed to build default EmbeddingAgent")
+        Self::new()
+            .build()
+            .expect("Failed to build default EmbeddingAgent")
     }
 }
 

@@ -9,7 +9,7 @@ This example demonstrates how to:
 3. Make authenticated requests
 
 Prerequisites:
-- pip install praisonai[serve]
+- pip install praisonai[api]
 - Set OPENAI_API_KEY environment variable
 - Set PRAISONAI_API_KEY for authentication
 

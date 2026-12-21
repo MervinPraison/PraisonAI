@@ -11,6 +11,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from .._logging import get_logger
+from ..errors import PraisonAIError
 from .feature_configs import (
     CachingConfig, ExecutionConfig, GuardrailConfig, HooksConfig, KnowledgeConfig, LearnConfig, LLMConfig,
     MemoryConfig, OutputConfig, PlanningConfig, ReflectionConfig, SkillsConfig, TemplateConfig, WebConfig,
@@ -1127,6 +1128,34 @@ def resolve_agent_llm_init_params(
     return None
 
 
+class DuplicateToolNameError(ValueError, PraisonAIError):
+    """Raised when distinct Python callables share an advertised tool name."""
+
+
+def _deduplicate_python_tools(tools, agent_name):
+    """Check names that both the native and LiteLLM formatters advertise."""
+    from inspect import isfunction, ismethod
+
+    names = {}
+    unique = []
+    for tool in tools:
+        if isfunction(tool) or ismethod(tool):
+            name = tool.__name__
+            if getattr(tool, "name", None) in (None, "", name):
+                identity = (id(tool.__func__), id(tool.__self__)) if ismethod(tool) else (id(tool),)
+                previous = names.get(name)
+                if previous is not None:
+                    if previous != identity:
+                        raise DuplicateToolNameError(
+                            f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                            "Rename one of the tools before registering both."
+                        )
+                    continue
+                names[name] = identity
+        unique.append(tool)
+    return unique
+
+
 def resolve_agent_tools(
     tools: Any, toolsets: Optional[List[str]], llm: Any, agent_name: str,
     resolve_names: Any, resolve_list: Any,
@@ -1150,6 +1179,17 @@ def resolve_agent_tools(
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
         resolved = resolve_list(tools)
+        if len(resolved) > 1:
+            resolved = _deduplicate_python_tools(resolved, agent_name)
+    elif (
+        tools is not None
+        and not isinstance(tools, (bytes, dict, type))
+        and hasattr(tools, "as_tools")
+        and callable(tools.as_tools)
+    ):
+        resolved = resolve_list(list(tools.as_tools()))
+        if len(resolved) > 1:
+            resolved = _deduplicate_python_tools(resolved, agent_name)
     else:
         resolved = tools or []
 

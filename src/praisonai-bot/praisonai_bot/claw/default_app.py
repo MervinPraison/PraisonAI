@@ -1,6 +1,6 @@
 """PraisonAIUI — Default App (Dashboard with Agents + Feature Explorer).
 
-Loaded by ``praisonai claw`` → ``aiui run app.py``.
+Loaded by ``praisonai dashboard`` → ``aiui run app.py``.
 All built-in sidebar pages are enabled by default.
 
 Agents: Researcher, Writer, Coder

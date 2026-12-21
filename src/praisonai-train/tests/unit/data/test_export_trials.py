@@ -391,3 +391,22 @@ def test_loads_report_from_path(tmp_path):
     out = tmp_path / "train.jsonl"
     summary = export_trials(str(report_path), out, frontier_only=False)
     assert summary.written == 1
+
+
+def test_nonfinite_scores_never_enter_sft_or_change_frontier(tmp_path):
+    report = _report([{
+        "id": "frontier",
+        "attempts": [_attempt("verifier failed", 0.0), _attempt("verifier passed", 1.0),
+                     _attempt("invalid verifier score", float("inf"), passed=True),
+                     _attempt("invalid stored score", "NaN")],
+    }])
+    path = tmp_path / "out.jsonl"
+    summary = export_trials(report, path)
+
+    assert summary.written == 1
+    assert summary.skipped_unscored == 2
+    assert _read_jsonl(path)[0]["conversations"][-1]["content"] == "verifier passed"
+
+    summary = export_trials(report, path, only_passed=False, frontier_only=False)
+    assert summary.written == 2
+    assert summary.skipped_unscored == 2

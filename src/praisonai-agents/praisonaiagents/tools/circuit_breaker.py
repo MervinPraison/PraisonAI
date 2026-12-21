@@ -333,10 +333,13 @@ class CircuitBreaker:
             cutoff = current_time - self.config.monitor_window
             self._failure_times = [t for t in self._failure_times if t > cutoff]
             
-            # Check if should open circuit
-            if (self._stats.state in (CircuitState.CLOSED, CircuitState.HALF_OPEN) and 
-                len(self._failure_times) >= self.config.failure_threshold):
+            # Check if should open circuit (any failure in HALF_OPEN re-opens immediately)
+            if self._stats.state == CircuitState.HALF_OPEN or (
+                self._stats.state == CircuitState.CLOSED
+                and len(self._failure_times) >= self.config.failure_threshold
+            ):
                 self._stats.state = CircuitState.OPEN
+                self._stats.success_count = 0
                 just_opened = True
             else:
                 just_opened = False

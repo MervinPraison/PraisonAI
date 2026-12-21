@@ -23,6 +23,18 @@
       "group": "praisonai"
     },
     {
+      "id": "praisonaiagents-C",
+      "label": "PraisonAI Agents (C: this checkout, PRAISONAI_NATIVE=1 fast path)",
+      "install": ["{repo}/src/praisonai-agents"],
+      "primary": ["praisonaiagents"],
+      "adapter": "ad_praisonai.py",
+      "import_pkg": "import praisonaiagents",
+      "import_agent": "from praisonaiagents import Agent",
+      "env": {"PRAISONAI_NATIVE": "1"},
+      "opt_in": true,
+      "group": "praisonai"
+    },
+    {
       "id": "praisonai-A",
       "label": "PraisonAI wrapper 4.9.0 (A: PyPI baseline)",
       "install": ["praisonai==4.9.0"],

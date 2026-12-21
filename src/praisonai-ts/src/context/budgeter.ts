@@ -61,9 +61,11 @@ export class ContextBudgeter {
     }
 
     /**
-     * Request allocation
+     * Request allocation for a finite, positive number of tokens.
      */
     allocate(name: string, requested: number, priority: number = 5): BudgetAllocation | null {
+        if (!Number.isFinite(requested) || requested <= 0) return null;
+
         const available = this.getAvailable();
 
         if (requested > available) {
@@ -97,7 +99,8 @@ export class ContextBudgeter {
         const allocation = this.allocations.get(allocationId);
         if (!allocation) return false;
 
-        if (allocation.used + tokens > allocation.allocated) {
+        if (!Number.isFinite(tokens) || tokens < 0 ||
+            tokens > Math.min(allocation.allocated - allocation.used, this.getAvailable())) {
             return false;
         }
 
@@ -127,7 +130,7 @@ export class ContextBudgeter {
         if (!allocation) return false;
 
         const tokens = this.estimateTokens(text);
-        return allocation.used + tokens <= allocation.allocated;
+        return tokens <= Math.min(allocation.allocated - allocation.used, this.getAvailable());
     }
 
     /**
@@ -135,13 +138,13 @@ export class ContextBudgeter {
      */
     private evictLowerPriority(minPriority: number, needed: number): void {
         const sorted = Array.from(this.allocations.entries())
-            .filter(([_, a]) => a.priority < minPriority)
+            .filter(([_, a]) => a.priority < minPriority && a.used > 0)
             .sort((a, b) => a[1].priority - b[1].priority);
 
         let freed = 0;
         for (const [id, allocation] of sorted) {
             if (freed >= needed) break;
-            freed += allocation.allocated;
+            freed += allocation.used;
             this.allocations.delete(id);
         }
     }

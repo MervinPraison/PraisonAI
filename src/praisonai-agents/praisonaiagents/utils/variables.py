@@ -161,8 +161,10 @@ class VariableProviderRegistry:
             
             if isinstance(provider, DynamicVariableProvider):
                 self._providers[name] = provider
+                self._functions.pop(name, None)
             elif callable(provider):
                 self._functions[name] = provider
+                self._providers.pop(name, None)
             else:
                 raise TypeError(f"Expected DynamicVariableProvider or callable, got {type(provider)}")
     

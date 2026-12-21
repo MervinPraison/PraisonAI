@@ -428,3 +428,9 @@ def test_random_negative_eval_warns_that_it_is_not_a_real_rerank(monkeypatch, ca
         t.load_dataset()
     text = caplog.text
     assert "not a real rerank score" in text and "several relevant passages" in text
+
+
+def test_automatic_query_does_not_take_explicit_passage_column():
+    assert rr.resolve_columns(
+        ["query", "anchor", "label"], {"passage_column": "query"}
+    ) == {"query": "anchor", "passage": "query", "label": "label"}

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "../engine": "engine",
+      "bin/praisonai-desktop.cmd": "bin/praisonai-desktop.cmd"
+    }
+  }
+}

@@ -179,6 +179,29 @@ class SessionRunControl:
             self._sessions[user_id] = SessionRunState()
         return self._sessions[user_id]
 
+    def _start_run(self, session: SessionRunState) -> None:
+        session.is_running = True
+        session.run_generation += 1
+        session.start_time = time.time()
+        try:
+            from praisonaiagents.agent.interrupt import InterruptController
+            session.interrupt_controller = InterruptController()
+        except ImportError:
+            logger.warning("InterruptController not available")
+            session.interrupt_controller = None
+
+    async def _resume_pending(self, user_id: str) -> Optional[str]:
+        """Claim an older follow-up only when no other handler owns the slot."""
+        async with self._get_lock(user_id):
+            session = self._get_session(user_id)
+            if session.is_running or not session.pending_message:
+                return None
+            pending = session.pending_message
+            session.pending_message = None
+            session.last_activity = time.time()
+            self._start_run(session)
+            return pending
+
     async def submit(self, user_id: str, text: str) -> RunDecision:
         """Submit a message and get decision on how to handle it.
         
@@ -195,19 +218,7 @@ class SessionRunControl:
             session.last_activity = time.time()  # Update activity timestamp
             
             if not session.is_running:
-                # No active run, start immediately
-                session.is_running = True
-                session.run_generation += 1
-                session.start_time = time.time()
-                
-                # Create interrupt controller for this run
-                try:
-                    from praisonaiagents.agent.interrupt import InterruptController
-                    session.interrupt_controller = InterruptController()
-                except ImportError:
-                    logger.warning("InterruptController not available")
-                    session.interrupt_controller = None
-                    
+                self._start_run(session)
                 return RunDecision.RUN_NOW
             
             # There's an active run, handle based on busy mode

@@ -125,19 +125,24 @@ pip install --no-deps "transformers>=5.26"
 # Agent training and dataset tools only (lightweight, no GPU)
 pip install praisonai-train
 
-# + LLM fine-tuning (torch, unsloth, trl, peft, ...)
-pip install "praisonai-train[llm]"
+# + fine-tuning on an NVIDIA GPU (torch, unsloth, trl, peft, ...)
+pip install "praisonai-train[cuda]"
+
+# + fine-tuning on an Apple Silicon Mac (unsloth's MLX path)
+pip install "praisonai-train[mlx]"
 
 # Or as part of the full PraisonAI stack (same commands as `praisonai train ...`)
 pip install "praisonai[train]"
 ```
 
-Each kind of model has its own extra, so you install only what you train:
+Each kind of model has its own extra, so you install only what you train. `[llm]`, the old name for `[cuda]`, still works.
+
 
 | Extra | Installs | For `task:` |
 |---|---|---|
-| `[llm]` | torch, unsloth, trl, peft, bitsandbytes, datasets | text LLMs (default), `text-diffusion` |
-| `[vision]` | same as `[llm]` | image → text models |
+| `[cuda]` | torch, unsloth, trl, peft, bitsandbytes, datasets (NVIDIA GPU) | text LLMs (default), `text-diffusion` |
+| `[mlx]` | unsloth, unsloth_zoo[mlx], datasets (Apple Silicon) | text LLMs on a Mac |
+| `[vision]` | same as `[cuda]` | image → text models |
 | `[embedding]` | sentence-transformers, peft | `embedding` |
 | `[reranker]` | sentence-transformers 6.3+, datasets, peft 0.19.1+ | `reranker` |
 | `[classification]` | transformers with SentencePiece support, peft | `classification` |
@@ -169,13 +174,13 @@ setup-conda-env   # or: bash praisonai_train/setup/setup_conda_env.sh
 PRAISONAI_SETUP_DRY_RUN=1 bash praisonai_train/setup/setup_conda_env.sh
 ```
 
-With plain pip, `pip install "praisonai-train[llm]"` takes PyPI's newest torch, which may target a newer CUDA than
+With plain pip, `pip install "praisonai-train[cuda]"` takes PyPI's newest torch, which may target a newer CUDA than
 the driver (e.g. a cu130 wheel on a CUDA 12.x driver): `nvidia-smi` sees the GPU but `torch.cuda.is_available()` is
 False. When `llm`, `infer` or `export` detects that mismatch, it names a wheel index when the GPU and driver match
 a supported build. Use compatible PyTorch versions in the training environment, or run `setup-conda-env` to resolve
 the stack. The installer warns before selecting CPU wheels when the driver is too old for the detected Blackwell GPU.
 
-The `[llm]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train llm` checks them at start-up, so an
+The `[cuda]` floors are unsloth 2026.12.5's own minimums, and `praisonai-train llm` checks them at start-up, so an
 environment built with `--no-deps` or by hand fails with a message naming what to upgrade. There are no upper bounds:
 a newer transformers installed on purpose (Qwen 4 needs `>=5.26`) is not refused.
 
@@ -185,7 +190,7 @@ PyTorch package versions as pip constraints. This keeps the local CUDA version s
 
 ```bash
 python -m pip list --format=freeze | grep -Ei '^(torch|torchvision|torchaudio)==' > torch-pin.txt
-grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[llm]" -c torch-pin.txt
+grep -qi '^torch==' torch-pin.txt && python -m pip install -U "praisonai-train[cuda]" -c torch-pin.txt
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 

@@ -129,12 +129,72 @@ def test_eval_reports_training_overlap_for_explicit_split(data):
     assert "train" in source and "unverified" in warnings[0]
 
 
+@pytest.mark.parametrize("limit", [0, 1])
+def test_read_rows_streams_capped_local_jsonl(tmp_path, monkeypatch, limit):
+    import io
+
+    path = tmp_path / "records.jsonl"
+    path.touch()
+
+    class CappedJSONL(io.StringIO):
+        yielded = 0
+
+        def read(self, *args, **kwargs):
+            raise AssertionError("A line-oriented dataset must be streamed")
+
+        def __next__(self):
+            if self.yielded >= (2 if limit else 0):
+                raise AssertionError("Read beyond the requested nonblank rows")
+            self.yielded += 1
+            return super().__next__()
+
+    stream = CappedJSONL('\n{"x": 1}\n{"x": 2}\n')
+    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: stream)
+
+    assert ev.read_rows(path, limit=limit) == [{"x": 1}][:limit]
+    assert stream.closed
+
+
+def test_read_rows_keeps_legacy_array_in_jsonl(tmp_path):
+    path = tmp_path / "legacy.jsonl"
+    path.write_text('\n[\n{"x": 1},\n{"x": 2}\n]\n')
+
+    assert ev.read_rows(path, limit=1) == [{"x": 1}]
+
+
 def test_read_rows_json_list_and_jsonl(tmp_path):
     (tmp_path / "a.json").write_text(json.dumps([{"x": 1}, {"x": 2}]))
     (tmp_path / "b.jsonl").write_text('{"x": 1}\n\n{"x": 2}\n')
     (tmp_path / "c.json").write_text('{"x": 1}\n{"x": 2}\n')
     for name in ("a.json", "b.jsonl", "c.json"):
         assert ev.read_rows(str(tmp_path / name)) == [{"x": 1}, {"x": 2}]
+
+
+@pytest.mark.parametrize("data", [{"id": 1}, "context", None, [], [{"id": 1}]])
+def test_single_json_record_can_contain_a_data_field(tmp_path, data):
+    row = {"instruction": "Describe the data", "output": "answer", "data": data}
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(row))
+
+    assert ev.read_rows(path) == [row]
+
+
+def test_eval_examples_preserves_renamed_record_with_list_metadata(tmp_path):
+    path = tmp_path / "renamed.json"
+    path.write_text(json.dumps({"q": "Question", "a": "Answer", "data": [{"id": 1}]}))
+    config = {"dataset": [{"name": str(path), "rename": {"q": "prompt", "a": "response"}}]}
+
+    examples, _, _ = ev.eval_examples(config)
+
+    assert examples == [{"messages": [{"role": "user", "content": "Question"}],
+                         "reference": "Answer"}]
+
+
+def test_json_data_list_wrapper_is_preserved(tmp_path):
+    path = tmp_path / "wrapped.json"
+    path.write_text(json.dumps({"data": [{"x": 1}, {"x": 2}], "source": "fixture"}))
+
+    assert ev.read_rows(path, limit=1) == [{"x": 1}]
 
 
 # --- running and reporting ----------------------------------------------------

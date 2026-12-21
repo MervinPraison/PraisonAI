@@ -32,7 +32,8 @@ class CommandAccessPolicy:
     # backward-compatible. /learn reads host sources and authors skills that
     # alter future agent behaviour, /undo rolls back files on the host, and
     # /blueprint and /automations create scheduled jobs, so they belong here.
-    PRIVILEGED_COMMANDS = frozenset({"learn", "undo", "blueprint", "automations"})
+    # /handoff copies a transcript to another channel the gateway can reach.
+    PRIVILEGED_COMMANDS = frozenset({"learn", "undo", "blueprint", "automations", "handoff"})
     
     def __init__(
         self, 

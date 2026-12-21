@@ -1,5 +1,7 @@
 """Scheduled turns with ``idle_only`` skip while the target session is active."""
 
+import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -39,11 +41,12 @@ def isolated_project(monkeypatch, tmp_path):
 
 @pytest.fixture
 def run():
-    async def _run(job, probe):
+    async def _run(job, probe, *, delivery_activity=None):
         # Exercise scheduling and delivery without creating a provider client.
         agent = Mock(spec=["chat", "tools"])
         agent.chat.return_value = "digest ready"
         agent.tools = []
+        agent.session_id = job.session_id
         delivered = []
         runner = Mock(spec=["mark_run"])
         executor = ScheduledAgentExecutor(
@@ -51,6 +54,7 @@ def run():
             agent_resolver=lambda agent_id: agent,
             delivery_handler=lambda target, text: delivered.append(text),
             session_activity=probe,
+            _delivery_activity=delivery_activity,
         )
         result = await executor._execute_one(job)
         return result, agent, delivered, runner
@@ -223,3 +227,200 @@ async def test_gateway_heartbeat_refreshes_connection_without_delaying_digest():
     assert gateway.seconds_since_activity("live") >= 120
     session.add_message(GatewayMessage("new question", "test-client", "live"))
     assert gateway.seconds_since_activity("live") < 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("activity", ["running", "recent", "idle"])
+async def test_native_channel_gate_observes_only_the_delivery_route(run, activity):
+    from praisonaiagents.gateway import RouteBinding
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="telegram", session_scope="per_chat")
+    gateway._channel_bots["Work"] = SimpleNamespace(
+        config=SimpleNamespace(account="work"), bot_user=SimpleNamespace(user_id=17),
+        _session=manager,
+    )
+    gateway._channel_bots["Other"] = SimpleNamespace(
+        _session=BotSessionManager(platform="telegram", session_scope="per_chat")
+    )
+    gateway._routing_bindings["Work"] = [
+        RouteBinding(agent="first", profile="operations", role="admin", account="17",
+                     channel_id="-42", thread_id="7"),
+        RouteBinding(agent="second", profile="other-thread", channel_id="-42", thread_id="8"),
+    ]
+
+    def key(account, thread_id):
+        return manager._storage_key(
+            "user", chat_id="-42", account=account, thread_id=thread_id,
+        )
+
+    base = key("work", "7")
+    active_key = f"profile:operations:{base}"
+    manager._active_runs[f"profile:operations:{key('work', '8')}"] = object()
+    manager._active_runs[f"profile:operations:{key('other', '7')}"] = object()
+    manager._active_runs[f"profile:other-thread:{base}"] = object()
+    gateway._channel_bots["Other"]._session._active_runs[base] = object()
+    if activity == "running":
+        manager._active_runs[active_key] = object()
+    if activity == "recent":
+        manager._last_active[active_key] = time.monotonic()
+
+    target = DeliveryTarget(channel="WORK", channel_id="-42", thread_id="7", session_id="user")
+    result, agent, _, _ = await run(
+        make_job(delivery=target), gateway, delivery_activity=gateway._scheduled_delivery_activity
+    )
+    if activity == "idle":
+        assert result.status == "succeeded"
+        agent.chat.assert_called_once()
+    else:
+        assert (result.status, result.error) == ("skipped", "session_active")
+        agent.chat.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [True, False])
+async def test_explicit_session_never_asks_the_delivery_route_for_activity(run, observed):
+    from praisonai_bot.gateway.server import GatewaySession, WebSocketGateway
+
+    gateway = WebSocketGateway()
+    if observed:
+        execution = GatewaySession("execution", "a")
+        execution._created_at -= 120
+        gateway._sessions["execution"] = execution
+    active_delivery = Mock(side_effect=AssertionError("explicit binding used delivery activity"))
+    result, agent, _, _ = await run(
+        make_job(session_id="execution"), gateway, delivery_activity=active_delivery
+    )
+    active_delivery.assert_not_called()
+    if observed:
+        assert result.status == "succeeded"
+        agent.chat.assert_called_once()
+    else:
+        assert (result.status, result.error) == ("skipped", "session_active")
+        agent.chat.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_long_native_turn_starts_the_idle_window_when_it_finishes(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from praisonai_bot.bots import _session as session_module
+    from praisonai_bot.bots._session import BotSessionManager
+
+    clock = Mock(wraps=time)
+    clock.monotonic.side_effect = [1000.0, 1120.0, 1120.0]
+    monkeypatch.setattr(session_module, "time", clock)
+
+    manager = BotSessionManager(platform="telegram")
+    agent = MagicMock()
+    agent.chat_history = []
+    agent.chat.return_value = "ok"
+    monkeypatch.setattr(manager, "_load_history", lambda *args, **kwargs: [])
+    monkeypatch.setattr(manager, "_save_history", lambda *args, **kwargs: None)
+
+    await manager.chat(agent, "user", "hello")
+
+    agent.chat.assert_called_once()
+    assert manager._delivery_activity("user", "1", "", "default", set()) == (False, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_legacy_delivery_keeps_observing_the_native_user_session(run):
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="discord", session_scope="per_chat")
+    gateway._channel_bots["discord"] = SimpleNamespace(_session=manager)
+    # A Discord delivery ID does not tell the scheduler whether the inbound
+    # turn was a DM, so also read the user session named by this legacy job.
+    dm_key = manager._storage_key("user", chat_id="123", chat_type="dm")
+    manager._active_runs[dm_key] = object()
+    target = DeliveryTarget(channel="discord", channel_id="123", session_id="user")
+
+    result, agent, _, _ = await run(
+        make_job(delivery=target), gateway, delivery_activity=gateway._scheduled_delivery_activity
+    )
+
+    assert (result.status, result.error) == ("skipped", "session_active")
+    agent.chat.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding_account, skipped", [("work", False), (None, True)])
+async def test_missing_inbound_identity_matches_only_unqualified_route(run, binding_account, skipped):
+    from praisonaiagents.gateway import RouteBinding
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform="telegram", session_scope="per_chat")
+    gateway._channel_bots["telegram"] = SimpleNamespace(
+        config=SimpleNamespace(account="work"), _session=manager
+    )
+    gateway._routing_bindings["telegram"] = [
+        RouteBinding(agent="worker", account=binding_account, profile="operations"),
+    ]
+    key = manager._storage_key("writer", chat_id="-42", account="work")
+    manager._active_runs[f"profile:operations:{key}"] = object()
+    target = DeliveryTarget(channel="telegram", channel_id="-42", session_id="writer")
+
+    result, agent, _, _ = await run(
+        make_job(delivery=target), gateway, delivery_activity=gateway._scheduled_delivery_activity
+    )
+    assert result.status == ("skipped" if skipped else "succeeded")
+    assert agent.chat.call_count == (0 if skipped else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "discord", "slack"])
+@pytest.mark.parametrize("active_target", [True, False])
+async def test_threaded_delivery_observes_the_native_ingress_key(run, platform, active_target):
+    from praisonaiagents.gateway import RouteBinding
+    from praisonai_bot.bots._session import BotSessionManager
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    # Gateway-managed Telegram polling stores a chat-wide key. Discord
+    # stores the thread as a channel. Slack stores a separate thread ID.
+    class TelegramBot(SimpleNamespace):
+        pass
+
+    class DiscordBot(SimpleNamespace):
+        pass
+
+    adapter = {"telegram": TelegramBot, "discord": DiscordBot, "slack": SimpleNamespace}[platform]
+    parent_id = "C42" if platform == "slack" else "-42"
+    thread_id = "7"
+    ingress_chat_id = thread_id if platform == "discord" else parent_id
+    ingress_thread_id = thread_id if platform == "slack" else ""
+    gateway = WebSocketGateway()
+    manager = BotSessionManager(platform=platform, session_scope="per_chat")
+    gateway._channel_bots[platform] = adapter(
+        config=SimpleNamespace(account="work"), bot_user=SimpleNamespace(user_id=17),
+        _session=manager,
+    )
+    gateway._routing_bindings[platform] = [
+        RouteBinding(agent="worker", profile="operations", account="17",
+                     channel_id=ingress_chat_id, thread_id=None if platform == "discord" else thread_id),
+    ]
+    if not active_target:
+        if platform == "slack":
+            ingress_thread_id = "8"
+        else:
+            ingress_chat_id = parent_id if platform == "discord" else "-43"
+    key = manager._storage_key(
+        "writer", chat_id=ingress_chat_id, thread_id=ingress_thread_id, account="work",
+    )
+    manager._active_runs[f"profile:operations:{key}"] = object()
+    target = DeliveryTarget.from_dict({
+        "channel": platform, "channel_id": -42 if platform != "slack" else parent_id,
+        "thread_id": 7, "session_id": "writer",
+    })
+
+    result, agent, _, _ = await run(
+        make_job(delivery=target), gateway, delivery_activity=gateway._scheduled_delivery_activity
+    )
+    assert result.status == ("skipped" if active_target else "succeeded")
+    assert agent.chat.call_count == (0 if active_target else 1)

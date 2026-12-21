@@ -1192,8 +1192,13 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                     _run_metrics.print_json(report)
 
             if failure:
-                # Surface failed runs as errors so the CLI exits non-zero
-                # instead of printing the status dict and exiting 0.
+                # Keep the aggregate error for CLI callers. An unambiguous
+                # task failure also retains its cause for API callers.
+                failed_tasks = [task for task in tasks if task.status == "failed"]
+                if len(failed_tasks) == 1:
+                    cause = getattr(failed_tasks[0], "_last_agent_error", None)
+                    if isinstance(cause, Exception):
+                        raise RuntimeError(failure) from cause
                 raise RuntimeError(failure)
 
             logger.info("PraisonAI async execution completed")

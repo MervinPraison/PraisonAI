@@ -292,3 +292,41 @@ def test_asr_eval_saves_each_clip_for_base_and_tuned(tmp_path):
         assert index[1]["cer"] == pytest.approx(10 / 8)  # 10 edits over "good day"
         with wave.open(str(folder / index[1]["file"])) as w:
             assert w.getframerate() == 8000 and w.getnframes() == 800 and w.getsampwidth() == 2
+
+
+@pytest.mark.parametrize("stage", ["synthesis", "transcription"])
+def test_asr_eval_restores_fast_training_mode_on_failure(tmp_path, stage):
+    from types import SimpleNamespace
+
+    trainer = tts.TTSTrainer(config={
+        "model": "m",
+        "dataset": "d",
+        "tts_format": "orpheus",
+        "output_dir": str(tmp_path),
+        "eval_asr_model": "asr",
+    })
+    modes = []
+    trainer.model = SimpleNamespace(eval=lambda: modes.append("eval"))
+    trainer._fast = SimpleNamespace(
+        for_inference=lambda model: modes.append("inference"),
+        for_training=lambda model: modes.append("training"),
+    )
+    trainer.eval_rows = [("hello", None)]
+    trainer._context = lambda: formats.TTSContext(None, None, 8000)
+
+    def synthesize(*args, **kwargs):
+        if stage == "synthesis":
+            raise RuntimeError("synthesis failed")
+        return [0.25]
+
+    def transcribe(audio):
+        raise RuntimeError("transcription failed")
+
+    trainer.format = SimpleNamespace(family="orpheus", synthesize=synthesize)
+    trainer._asr = transcribe
+    scorer = SimpleNamespace(evaluate=lambda examples: {"eval_loss": 1.0})
+
+    with pytest.raises(RuntimeError, match=f"{stage} failed"):
+        trainer.evaluate(scorer, [])
+
+    assert modes == ["inference", "eval", "training"]

@@ -28,6 +28,7 @@ _CREDENTIAL_VARS = (
     "COHERE_API_KEY",
     "OLLAMA_HOST",
     "OPENAI_MODEL_NAME",
+    "PRAISONAI_MODEL",
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
 )
@@ -146,3 +147,94 @@ def test_non_string_llm_argument_does_not_raise(clean_env, monkeypatch):
     agent = Agent(instructions="test", llm={"temperature": 0.5})
 
     assert agent._using_custom_llm is False
+
+
+@pytest.mark.parametrize("container", ["team", "flow"])
+def test_bare_container_model_replaces_custom_env_route(clean_env, monkeypatch, container):
+    from types import SimpleNamespace
+
+    from praisonaiagents import AgentTeam, Task
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.workflows import AgentFlow
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_MODEL", "ollama/llama3.2")
+    models = []
+    completion = SimpleNamespace(
+        id="chatcmpl-test", usage=None,
+        choices=[SimpleNamespace(
+            index=0, finish_reason="stop",
+            message=SimpleNamespace(role="assistant", content="ok", tool_calls=None),
+        )],
+    )
+
+    async def respond(_client, messages, *, model, **kwargs):
+        models.append(model)
+        return completion
+
+    ensure_llm = Agent._ensure_llm_instance
+
+    def require_native(agent):
+        if agent._using_custom_llm:
+            pytest.fail("A bare container model unexpectedly used the custom LLM route")
+        return ensure_llm(agent)
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", respond)
+    monkeypatch.setattr(Agent, "_ensure_llm_instance", require_native)
+    member = Agent(name="member", instructions="Reply ok.", output="silent")
+    assert member.llm == "ollama/llama3.2"
+    assert member._using_custom_llm
+
+    if container == "team":
+        task = Task(description="Reply ok.", expected_output="ok", agent=member)
+        AgentTeam(agents=[member], tasks=[task], model="gpt-4o-mini", output="silent").start()
+        assert task.result.raw == "ok"
+    else:
+        flow = AgentFlow(steps=[member], model="gpt-4o-mini")
+        result = flow.run("Reply ok.", stream=False)
+        assert result["output"] == "ok"
+
+    assert models == ["gpt-4o-mini"]
+    assert member._llm_init_params is None
+
+
+def test_default_adoption_preserves_native_endpoint_without_litellm(clean_env, monkeypatch):
+    import importlib.util
+
+    from praisonaiagents import AgentTeam
+
+    monkeypatch.setenv("PRAISONAI_MODEL", "ollama/llama3.2")
+    find_spec = importlib.util.find_spec
+    def without_litellm(name, *args, **kwargs):
+        return None if name == "litellm" else find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", without_litellm)
+    member = Agent(instructions="Reply ok.", base_url="http://127.0.0.1:8123/v1", api_key="test-key")
+    assert member._using_custom_llm
+    AgentTeam(agents=[member], model="gpt-4o-mini")
+
+    assert not member._using_custom_llm
+    assert member._openai_client.base_url == "http://127.0.0.1:8123/v1"
+    assert member._openai_client.api_key == "test-key"
+
+
+
+def test_api_bare_model_override_keeps_subscription_route(clean_env, monkeypatch):
+    from praisonai.api.agent_invoke import _apply_agent_config
+    from praisonaiagents import auth
+    from praisonaiagents.auth.subscription.protocols import SubscriptionCredentials
+
+    credentials = SubscriptionCredentials(
+        api_key="test-token", base_url="https://api.anthropic.com", headers={},
+        auth_scheme="bearer", source="unit-test",
+    )
+    monkeypatch.setattr(auth, "resolve_subscription_credentials", lambda provider: credentials)
+    member = Agent(auth="claude-code", instructions="Reply ok.")
+    assert member._using_custom_llm
+    assert member.base_url is None
+
+    _apply_agent_config(member, {"llm": "claude-sonnet-5-5"})
+
+    assert member.llm == "claude-sonnet-5-5"
+    assert member._using_custom_llm
+    assert member.llm_instance._auth_provider_id == "claude-code"
