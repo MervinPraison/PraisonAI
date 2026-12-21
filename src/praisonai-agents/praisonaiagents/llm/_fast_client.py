@@ -578,6 +578,7 @@ async def _in_thread(fn, *args):
 
     def work():
         try:
+            # future.cancelled() from this thread is a best-effort read (safe under the GIL)
             if gone.is_set() or future.cancelled():  # cancelled before sending: don't send
                 return
             try:
