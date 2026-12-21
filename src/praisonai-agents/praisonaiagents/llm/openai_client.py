@@ -335,7 +335,10 @@ def _serialize_tool_result(value: Any) -> str:
         value = _encode_structured_tool_result(value, media=True)
     from ..tools.result_encoding import serialize_tool_result
 
-    return serialize_tool_result(value)
+    # Strict: a text fallback here would leave ``_serialized_ok`` true and
+    # make ``_with_media_metadata`` json.loads plain text (review). Let the
+    # TypeError/ValueError reach the existing fallback block instead.
+    return serialize_tool_result(value, strict=True)
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""
@@ -2937,7 +2940,7 @@ class OpenAIClient:
                             _serialize_tool_result(tool_result)
                             if tool_result is not None else "Function returned an empty output"
                         )
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         _serialized_ok = False
                         if not _has_multimodal_tool_content(tool_result):
                             tool_result = {"result": str(tool_result)}
@@ -3231,7 +3234,7 @@ class OpenAIClient:
                                 _serialize_tool_result(tool_result)
                                 if tool_result is not None else "Function returned an empty output"
                             )
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, RecursionError):
                             _serialized_ok = False
                             if not _has_multimodal_tool_content(tool_result):
                                 tool_result = {"result": str(tool_result)}

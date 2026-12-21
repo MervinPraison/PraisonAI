@@ -16,6 +16,7 @@ shared result serialiser (``tools/result_encoding.serialize_tool_result``).
 import dataclasses
 import datetime
 import functools
+import json
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -219,6 +220,19 @@ class TestDispatchScopePrecedence:
         agent = self._agent([part])
         assert agent._find_declared_tool("search_inventory") is part
 
+    def test_nested_group_tool_metadata_and_turn_restriction(self):
+        # A tool inside a nested list group is dispatched (index_tools
+        # flattens), so its guardrail metadata and turn restriction must
+        # resolve through the same flattened view (review).
+        agent = self._agent([[search_inventory]])
+        assert agent._find_declared_tool("search_inventory") is search_inventory
+        token = agent._enter_turn_tool_scope([])
+        try:
+            denial = agent._turn_tool_denial("search_inventory")
+            assert denial is not None and denial["permission_denied"] is True
+        finally:
+            agent._exit_turn_tool_scope(token)
+
 
 # ── Section 2: the shared result serialiser ──────────────────────────────────
 
@@ -266,9 +280,21 @@ class TestSerializeToolResult:
         ) == '{"at": "2026-01-02T03:04:00", "price": "1.50"}'
 
     def test_set_bytes_and_enum_leaves(self):
-        assert serialize_tool_result({"tags": {"b", "a"}, "data": b"x\xff", "c": Color.RED}) == (
-            '{"tags": ["a", "b"], "data": "x\ufffd", "c": "red"}'
-        )
+        # bytes keep their lossless repr (``b'x\\xff'``) instead of a lossy
+        # decode, so distinct binary receipts stay distinguishable (review).
+        expected = json.dumps({"tags": ["a", "b"], "data": str(b"x\xff"), "c": "red"})
+        assert serialize_tool_result({"tags": {"b", "a"}, "data": b"x\xff", "c": Color.RED}) == expected
+
+    def test_non_ascii_keeps_prior_json_escaping(self):
+        # The pre-change json.dumps default escaped non-ASCII; a serialisable
+        # result must keep the same JSON bytes (review).
+        assert serialize_tool_result({"word": "\u00e9"}) == '{"word": "\\u00e9"}'
+
+    def test_strict_mode_reraises_encoding_errors(self):
+        # Callers that must distinguish a JSON receipt from a text fallback
+        # (native OpenAI media handoff) use strict=True.
+        with pytest.raises(TypeError):
+            serialize_tool_result({("k", 1): "v"}, strict=True)
 
     def test_nested_dataclass_omits_unset_fields(self):
         @dataclass

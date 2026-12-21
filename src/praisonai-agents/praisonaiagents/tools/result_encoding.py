@@ -71,13 +71,15 @@ def _default(o: Any) -> Any:
     if isinstance(o, (set, frozenset)):
         return sorted(o, key=repr)
     if isinstance(o, (bytes, bytearray)):
-        return bytes(o).decode("utf-8", "replace")
+        # Lossless repr (``b'...'`` with escapes): decoding with replacement
+        # made distinct binary receipts indistinguishable (review).
+        return str(o)
     if isinstance(o, enum.Enum):
         return o.value
     return str(o)
 
 
-def serialize_tool_result(result: Any) -> str:
+def serialize_tool_result(result: Any, *, strict: bool = False) -> str:
     """Return the model-facing content for a tool result.
 
     ``None`` becomes :data:`EMPTY_TOOL_RESULT`; every other value is JSON with
@@ -86,12 +88,18 @@ def serialize_tool_result(result: Any) -> str:
     represent the value at all (for example a dict with tuple keys), the text
     fallback keeps the result deliverable instead of turning a completed tool
     call into a delivery failure.
+
+    ``strict=True`` re-raises the encoding error instead of falling back to
+    text, for callers that need to tell a JSON receipt from a text fallback
+    (the native OpenAI media handoff, review).
     """
     if result is None:
         return EMPTY_TOOL_RESULT
     try:
-        return json.dumps(result, default=_default, ensure_ascii=False)
+        return json.dumps(result, default=_default)
     except (TypeError, ValueError, RecursionError) as exc:
+        if strict:
+            raise
         # ``RecursionError`` covers recursive dataclasses / self-referential
         # containers the encoder cannot represent as JSON.
         logger.warning("Tool result is not JSON-encodable, falling back to text: %s", exc)

@@ -609,6 +609,26 @@ def _is_provider_descriptor(tool: Any) -> bool:
     return is_hosted_tool(tool)
 
 
+def flatten_tool_groups(tools):
+    """Return a flat sequence of tools, expanding nested-list tool groups.
+
+    ``tools=[[a, b], c]`` is the documented way to pass grouped tools. Every
+    consumer (validation, dispatch, metadata lookup, turn inventory) must see
+    the same flattened sequence: otherwise a nested tool is validated as an
+    unnamed list in one place and executed or dispatched in another, skipping
+    its guardrails or a turn's restriction (Issue #7570 review).
+    """
+    output = []
+    pending = list(tools or ())
+    while pending:
+        item = pending.pop(0)
+        if isinstance(item, list):
+            pending = list(item) + pending
+        else:
+            output.append(item)
+    return output
+
+
 def index_tools(tools, *, allow_unnamed: bool = False) -> Dict[str, Any]:
     """Return a ``{name: tool}`` table, raising on duplicate or invalid names.
 
@@ -632,10 +652,9 @@ def index_tools(tools, *, allow_unnamed: bool = False) -> Dict[str, Any]:
     """
     table: Dict[str, Any] = {}
     # A nested list is a tool group (documented "lists of pre-formatted
-    # tools"): flatten one level so its entries are validated as tools rather
-    # than as an unnamed list object.
-    flat = [item for tool in tools for item in (tool if isinstance(tool, list) else (tool,))]
-    for tool in flat:
+    # tools"): flatten it so its entries are validated as tools rather than
+    # as an unnamed list object.
+    for tool in flatten_tool_groups(tools):
         if _is_tool_container(tool) or _is_provider_descriptor(tool):
             continue
         name = tool_name(tool)

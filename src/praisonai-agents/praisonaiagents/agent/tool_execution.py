@@ -3786,9 +3786,9 @@ class ToolExecutionMixin:
         candidates = tools if tools is not None else self._dispatch_tools()
         if not isinstance(candidates, (list, tuple)):
             return None
-        from ..tools.base import tool_name
+        from ..tools.base import flatten_tool_groups, tool_name
 
-        for tool_obj in candidates:
+        for tool_obj in flatten_tool_groups(candidates):
             if not self._is_plugin_tool_active(tool_obj):
                 continue
             # OpenAI-shaped specs and name strings carry no guardrail metadata.
@@ -4306,7 +4306,9 @@ class ToolExecutionMixin:
             if name:
                 yield name, tool
 
-        turn = self._turn_scope_tools()
+        from ..tools.base import flatten_tool_groups
+
+        turn = flatten_tool_groups(self._turn_scope_tools())
         for tool in turn:
             if self._is_plugin_tool_active(tool):
                 yield from _expand(tool)
@@ -4315,7 +4317,7 @@ class ToolExecutionMixin:
             if not any(tools is t for t in turn):
                 yield from _expand(tools)
             return
-        for tool in tools if isinstance(tools, (list, tuple)) else []:
+        for tool in flatten_tool_groups(tools if isinstance(tools, (list, tuple)) else []):
             if not self._is_plugin_tool_active(tool) or any(tool is t for t in turn):
                 continue
             yield from _expand(tool)
@@ -4499,8 +4501,10 @@ class ToolExecutionMixin:
         """Bind the per-turn ``tools=`` allow-set for dispatch; ``None`` = inherit."""
         if tools is None:
             return None
+        from ..tools.base import flatten_tool_groups
+
         objs = tuple(
-            t for t in (tools if isinstance(tools, (list, tuple)) else [tools])
+            t for t in flatten_tool_groups(tools if isinstance(tools, (list, tuple)) else [tools])
             if not isinstance(t, (str, dict))
         )
         return _turn_tool_scope.set((self, self._turn_tool_names(tools), objs))
@@ -4541,12 +4545,14 @@ class ToolExecutionMixin:
         def active(tool):
             return not (plugin_owners and not self._is_plugin_tool_active(tool))
 
+        from ..tools.base import flatten_tool_groups
+
         if tools_override is not None:
-            return index_tools([tool for tool in tools_override if active(tool)], allow_unnamed=True)
-        turn = [tool for tool in (self._turn_scope_tools() or ()) if active(tool)]
+            return index_tools([tool for tool in flatten_tool_groups(tools_override) if active(tool)], allow_unnamed=True)
+        turn = [tool for tool in flatten_tool_groups(self._turn_scope_tools() or ()) if active(tool)]
         own_source = self.tools if isinstance(self.tools, (list, tuple)) else []
         own = [
-            tool for tool in own_source
+            tool for tool in flatten_tool_groups(own_source)
             if active(tool) and not any(tool is x for x in turn)
         ]
         table = index_tools(turn, allow_unnamed=True)
@@ -4560,10 +4566,12 @@ class ToolExecutionMixin:
             _turn_tool_scope.reset(token)
 
     def _turn_tool_names(self, tools):
-        """Names of every tool in a per-turn ``tools=`` list (MCP containers expanded)."""
+        """Names of every tool in a per-turn ``tools=`` list (groups/MCP containers expanded)."""
+        from ..tools.base import flatten_tool_groups
+
         MCP = _loaded_mcp_class()
         names = set()
-        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+        for tool in flatten_tool_groups(tools if isinstance(tools, (list, tuple)) else [tools]):
             if isinstance(tool, str):
                 names.add(tool)
             elif isinstance(tool, dict):
