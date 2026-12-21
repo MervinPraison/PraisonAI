@@ -293,7 +293,13 @@ class ContextComposer:
             # Match by identity so equal messages from older turns stay evicted.
             restored = {id(msg) for msg in result[initial_size:]}
             prefix = full_history[:len(full_history) - initial_size]
-            return [msg for msg in prefix if id(msg) in restored] + result[:initial_size]
+            restored_messages = []
+            for msg in prefix:
+                message_id = id(msg)
+                if message_id in restored:
+                    restored_messages.append(msg)
+                    restored.remove(message_id)
+            return restored_messages + result[:initial_size]
         return result
     
     def get_ledger(self) -> ContextLedger:
