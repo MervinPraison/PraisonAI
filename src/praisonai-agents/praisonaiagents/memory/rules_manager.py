@@ -38,6 +38,7 @@ Rule File Format (YAML frontmatter + Markdown):
 """
 
 import os
+import posixpath
 import re
 import fnmatch
 import logging
@@ -114,8 +115,8 @@ def _segment_regex(segment: str) -> "re.Pattern[str]":
     return re.compile("".join(out), re.DOTALL)
 
 
-def _glob_matches_path(pattern: List[str], path: str) -> bool:
-    """Match a recursive rule glob against a path or any trailing part of it.
+def _glob_matches_path(pattern: List[str], path: str, *, allow_suffix: bool) -> bool:
+    """Match a recursive rule glob against a path.
 
     A ``**`` segment spans zero or more directories (one or more when it ends
     the pattern); every other segment matches exactly one path segment. The
@@ -144,9 +145,11 @@ def _glob_matches_path(pattern: List[str], path: str) -> bool:
             else:
                 row[j] = j < m and tail[j + 1] and bool(segment.fullmatch(parts[j]))
         tail = row
-    # Try every suffix that starts at a path segment, so absolute or prefixed
-    # references ("/repo/src/main.py") still match "src/**/*.py".
-    return any(tail)
+    return any(tail) if allow_suffix else tail[0]
+
+
+def _is_absolute_glob_path(path: str) -> bool:
+    return path.startswith("/") or bool(re.match(r"^[A-Za-z]:/", path))
 
 @dataclass
 class Rule:
@@ -160,6 +163,12 @@ class Rule:
     file_path: Optional[str] = None
     
     def matches_file(self, file_path: str) -> bool:
+        """Check if this rule applies to a file path."""
+        return self._matches_file(file_path)
+
+    def _matches_file(
+        self, file_path: str, workspace_path: Optional[Path] = None
+    ) -> bool:
         """Check if this rule matches a given file path."""
         if self.activation == "always":
             return True
@@ -167,7 +176,6 @@ class Rule:
             return False  # Only activated via @mention
         if self.activation == "glob" and self.globs:
             normalized = file_path.replace("\\", "/")
-            basename = os.path.basename(normalized)
             for pattern in self.globs:
                 if "**" not in pattern:
                     if fnmatch.fnmatch(file_path, pattern):
@@ -177,6 +185,15 @@ class Rule:
                 # so Windows-style rules keep matching Windows paths.
                 recursive = pattern.replace("\\", "/")
                 candidate = normalized
+                absolute_pattern = _is_absolute_glob_path(recursive)
+                absolute_path = _is_absolute_glob_path(candidate)
+                if absolute_path and workspace_path is not None and not absolute_pattern:
+                    try:
+                        candidate = os.path.relpath(file_path, workspace_path).replace("\\", "/")
+                    except ValueError:
+                        # A Windows file on another drive has no workspace-relative path.
+                        continue
+                candidate = posixpath.normpath(candidate)
                 if os.path.normcase("A") == "a":
                     recursive, candidate = recursive.lower(), candidate.lower()
                 # A recursive pattern like "**/*.py" should also match a bare
@@ -185,16 +202,22 @@ class Rule:
                 # with directories must match the directories in the pattern.
                 if "**/" in recursive and "/" not in candidate:
                     tail = recursive.split("**/", 1)[1]
-                    if fnmatch.fnmatch(basename, tail):
+                    if fnmatch.fnmatch(candidate, tail):
                         return True
                 segments = _split_glob(recursive)
                 # "**" inside a segment ("src/**.py") is not a directory
                 # wildcard; keep fnmatch's matching for it as before, and
                 # still match any standalone "**" segments below.
                 if any("**" in part and part != "**" for part in segments):
-                    if fnmatch.fnmatch(file_path, pattern):
+                    if fnmatch.fnmatch(candidate, recursive):
                         return True
-                if _glob_matches_path(segments, candidate):
+                # Without a workspace, preserve direct matching of absolute
+                # references by suffix. Relative paths always have a root.
+                if _glob_matches_path(
+                    segments,
+                    candidate,
+                    allow_suffix=absolute_path and workspace_path is None and not absolute_pattern,
+                ):
                     return True
         return False
     
@@ -798,7 +821,7 @@ class RulesManager:
             if rule.activation == "always":
                 active.append(rule)
             elif rule.activation == "glob" and file_path:
-                if rule.matches_file(file_path):
+                if rule._matches_file(file_path, self.workspace_path):
                     active.append(rule)
             elif rule.activation == "ai_decision":
                 # AI will decide - include for context
@@ -946,7 +969,7 @@ class RulesManager:
             )
             if rule.name in exclude or identity in seen:
                 continue
-            if any(rule.matches_file(fp) for fp in file_paths):
+            if any(rule._matches_file(fp, self.workspace_path) for fp in file_paths):
                 matched.append(rule)
                 seen.add(identity)
         matched.sort(key=lambda r: r.priority, reverse=True)

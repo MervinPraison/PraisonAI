@@ -34,6 +34,7 @@ class TestMatchesFile:
         assert not rule.matches_file("tests/test_x.py")
         assert not rule.matches_file("docs/conf.py")
         assert not rule.matches_file("lib/src_utils.py")
+        assert not rule.matches_file("docs/src/example.py")
 
     def test_directory_scoped_glob_matches_its_directory(self):
         rule = Rule(name="src", content="x", activation="glob", globs=["src/**/*.py"])
@@ -145,6 +146,26 @@ class TestGlobRulesForPaths:
         assert [r.name for r in matched] == ["python"]
 
         assert mgr.get_glob_rules_for_paths(["foo.js"]) == []
+
+    def test_scoped_globs_know_the_workspace_root(self, tmp_path):
+        rules_dir = tmp_path / ".praisonai" / "rules"
+        rules_dir.mkdir(parents=True)
+        _write_rule(rules_dir, "src", "glob", "Use type hints.", globs=["src/**/*.py"])
+        mgr = RulesManager(
+            workspace_path=str(tmp_path), global_rules_path=str(tmp_path / "global")
+        )
+
+        for matching in ("src/main.py", "./src/main.py", str(tmp_path / "src/main.py"), "main.py"):
+            assert [r.name for r in mgr.get_glob_rules_for_paths([matching])] == ["src"]
+            assert [r.name for r in mgr.get_active_rules(matching)] == ["src"]
+
+        for other in (
+            "docs/src/example.py",
+            str(tmp_path / "docs/src/example.py"),
+            str(tmp_path / "src/../docs/example.py"),
+        ):
+            assert mgr.get_glob_rules_for_paths([other]) == []
+            assert mgr.get_active_rules(other) == []
 
     def test_exclude_names_dedupes(self, tmp_path):
         mgr = self._manager(tmp_path)
