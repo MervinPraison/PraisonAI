@@ -92,17 +92,17 @@ def _mark_expanded(prompt):
 
 
 def _expand_runtime_prompt(self, prompt):
-    """Expand dynamic variables in a runtime user prompt when opted in.
+    """Expand dynamic variables in a runtime user prompt unless opted out.
 
-    The user's prompt is their own text: expanding ``{{date}}``/``{{uuid}}``
-    and friends silently rewrote questions about templates (Helm, Jinja,
-    Handlebars) before the model saw them, while ``chat()`` left the same
-    text alone. Runtime prompts are therefore left untouched unless the
-    agent was constructed with ``expand_prompt_variables=True`` (the opt-in
-    that keeps the historical behaviour for one deprecation cycle).
+    All entry points (``start``/``astart``/``run``/``arun``/``chat``/``achat``/
+    ``iter_stream``) share this one decision so they no longer disagree: the
+    historical behaviour (prompt variables are expanded before the model sees
+    the text) stays the default, and ``Agent(expand_prompt_variables=False)``
+    opts out to keep the prompt literal — e.g. a question about Helm/Jinja/
+    Handlebars templates containing ``{{...}}`` (Issue #7570).
     Developer-authored text (instructions, YAML actions) keeps expanding.
     """
-    if getattr(self, "_expand_prompt_variables", False):
+    if getattr(self, "_expand_prompt_variables", True):
         return _mark_expanded(_expand_prompt_variables(prompt))
     return prompt
 
@@ -116,7 +116,7 @@ async def _expand_prompt_variables_async(prompt):
 
 async def _expand_runtime_prompt_async(self, prompt):
     """Async counterpart of :func:`_expand_runtime_prompt`."""
-    if getattr(self, "_expand_prompt_variables", False):
+    if getattr(self, "_expand_prompt_variables", True):
         return _mark_expanded(await _expand_prompt_variables_async(prompt))
     return prompt
 
@@ -2353,8 +2353,16 @@ Write the complete compiled report:"""
             # Resolve through the shared name table (Issue #7570): per-turn
             # tools shadow agent tools of the same name, and validation stays
             # within each scope so a deliberate override is not rejected.
-            from ..tools.base import BaseTool
-            func = self._dispatch_tool_index(tools_override).get(function_name)
+            from ..tools.base import BaseTool, index_tools
+
+            dispatch_index = getattr(self, "_dispatch_tool_index", None)
+            if dispatch_index is not None:
+                func = dispatch_index(tools_override).get(function_name)
+            else:
+                # Stub agents that mix in only ExecutionMixin (tests) still
+                # resolve through the shared name table over their own tools.
+                candidates = tools_override if tools_override is not None else (getattr(self, "tools", None) or [])
+                func = index_tools(candidates, allow_unnamed=True).get(function_name)
 
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of

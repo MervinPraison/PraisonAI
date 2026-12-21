@@ -717,7 +717,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         sandbox: Optional[Union[bool, 'SandboxConfig']] = None,  # Sandbox for safe code execution
         retry: Optional[Union[bool, Dict[str, Any], 'RetryBackoffConfig']] = None,  # Retry configuration with exponential backoff
         reasoning_effort: Optional[str] = None,  # Provider-portable reasoning effort: off|minimal|low|medium|high (Issue #4452)
-        expand_prompt_variables: bool = False,  # Opt-in: expand {{date}}/{{uuid}} etc. in runtime user prompts (Issue #7570)
+        expand_prompt_variables: bool = True,  # Expand {{date}}/{{uuid}} etc. in runtime user prompts (False keeps them literal; Issue #7570)
         **legacy_kwargs: Any,  # Deprecated params (see _LEGACY_AGENT_PARAMS) consolidated into config objects
     ):
         """Initialize an Agent instance.
@@ -1865,8 +1865,9 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # on a name collision (reported, not silently shadowed).
         self._merge_plugin_tools()
 
-        # Runtime user prompts keep their literal {{...}} text unless this is
-        # opted in; developer-authored text keeps expanding (Issue #7570).
+        # Runtime user prompts expand {{...}} variables by default (the
+        # historical behaviour every entry point now shares); pass False to
+        # keep them literal. Developer-authored text always expands.
         self._expand_prompt_variables = expand_prompt_variables
 
         self.max_iter = max_iter
@@ -2669,10 +2670,9 @@ Your Role: {self.role}
                 )
             ),
             'tool_search': getattr(self, '_tool_search_config', None),
-            # Prompt-expansion opt-in must survive cloning, or a channel
-            # clone silently changes which prompts get {{...}} expanded
-            # (Issue #7570 review).
-            'expand_prompt_variables': getattr(self, '_expand_prompt_variables', False),
+            # Prompt-expansion flag must survive cloning, or a channel clone
+            # silently changes which prompts get {{...}} expanded (Issue #7570).
+            'expand_prompt_variables': getattr(self, '_expand_prompt_variables', True),
             # Tool configuration - use consolidated config when available  
             'tool_config': getattr(self, '_tool_config', None),
             
