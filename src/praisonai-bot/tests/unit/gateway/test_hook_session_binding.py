@@ -137,6 +137,96 @@ async def test_hook_real_agent_isolates_sessions_without_mutating_shared_agent(
 
 
 @pytest.mark.asyncio
+async def test_hook_resumes_configured_history_after_gateway_recreation(monkeypatch, tmp_path):
+    from praisonaiagents.config.feature_configs import ExecutionConfig, MemoryConfig, RulesConfig
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
+    monkeypatch.chdir(tmp_path)
+    config = MemoryConfig(history=True, session_id="catalog", auto_save="catalog-archive")
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("Use metric measurements.", encoding="utf-8")
+    rules = RulesConfig(workspace_path=str(workspace))
+    hooks = HookRegistry()
+    prompts = []
+
+    def before_agent(data):
+        prompts.append(data.prompt)
+        return HookResult(decision="allow")
+
+    hooks.register_function(HookEvent.BEFORE_AGENT, before_agent)
+
+    def new_gateway():
+        agent = Agent(
+            name="sandbox", instructions="Remember the catalog entry.",
+            llm=ScriptedModel(["recorded"]), output="silent", memory=config,
+            rules=rules, hooks=hooks, execution=ExecutionConfig(max_iter=2),
+        )
+        return _make_gateway("sandbox", agent)
+
+    hook = _make_hook()
+    gateway = new_gateway()
+    initial = await gateway._run_hook(hook, {"item": "A", "text": "Blue maple chair"})
+    assert initial["ok"] is True
+
+    gateway = new_gateway()
+    resumed = await gateway._run_hook(hook, {"item": "A", "text": "Which chair?"})
+    assert resumed["ok"] is True
+    assert resumed["execution_session"] == initial["execution_session"]
+    clone = next(iter(gateway._hook_session_agents.values()))[1]
+    request = str(clone.llm_instance.requests[0])
+    assert "Blue maple chair" in request
+    assert "Use metric measurements." in request
+    assert clone.session_id() == clone.auto_save == resumed["execution_session"]
+    assert config.session_id == "catalog"
+    assert config.auto_save == "catalog-archive"
+    assert clone.max_iter == 2
+    assert len(prompts) == 2
+    assert "Blue maple chair" in prompts[0]
+    assert "Which chair?" in prompts[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live_config", ["managed", "memory"])
+async def test_hook_declines_unsupported_bound_turn_without_changing_default_dispatch(live_config):
+    class ManagedBackend:
+        async def execute(self, prompt):
+            return "managed reply"
+
+    class UncopyableMemory:
+        def __deepcopy__(self, memo):
+            raise TypeError("cannot copy live memory")
+
+        def search(self, query):
+            return []
+
+        def add(self, record):
+            pass
+
+    kwargs = {"backend": ManagedBackend()} if live_config == "managed" else {"memory": UncopyableMemory()}
+    agent = Agent(name="sandbox", output="silent", **kwargs)
+    gateway = _make_gateway("sandbox", agent)
+    invoked = []
+
+    async def dispatch(target, message):
+        invoked.append(target)
+        return "managed reply"
+
+    gateway._dispatch_agent_turn = dispatch
+    hook = _make_hook()
+    explicit = await gateway._run_hook(hook, {"item": "A", "text": "hello"})
+    assert explicit["ok"] is False
+    assert explicit["error"] == "configured agent could not be bound to the hook session"
+    assert invoked == []
+
+    default = await gateway._run_hook(replace(hook, session_key=None), {"text": "hello"})
+    assert default["ok"] is True
+    assert invoked == [agent]
+
+
+@pytest.mark.asyncio
 async def test_hook_replaces_cached_clone_when_agent_registration_changes(
     monkeypatch, tmp_path
 ):

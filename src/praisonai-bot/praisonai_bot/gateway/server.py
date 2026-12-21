@@ -7677,9 +7677,14 @@ class WebSocketGateway:
                 return cached[1], None
 
             try:
-                cloned = clone_fn()
+                clone_bound = getattr(agent, "_clone_for_bound_channel", None)
+                cloned = clone_bound(execution_session) if callable(clone_bound) else clone_fn()
                 if cloned is agent or not hasattr(cloned, "_session_id"):
                     raise TypeError("agent cannot be cloned for a hook session")
+                if not callable(clone_bound):
+                    if getattr(cloned, "_history_enabled", False) or getattr(cloned, "auto_save", None):
+                        raise TypeError("agent history cannot be bound to the hook session")
+                    cloned._session_id = execution_session
                 backend = getattr(agent, "llm_instance", None)
                 if backend is not None:
                     # Keep endpoint and provider settings while preventing a
@@ -7688,7 +7693,6 @@ class WebSocketGateway:
                     if configured is backend:
                         raise TypeError("agent backend cannot be cloned")
                     cloned.llm_instance = configured
-                cloned._session_id = execution_session
             except Exception as exc:
                 if hook.session_key:
                     raise _HookSessionBindingError(
