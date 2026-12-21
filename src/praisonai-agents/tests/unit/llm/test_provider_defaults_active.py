@@ -353,6 +353,7 @@ def test_model_router_includes_gpt6_luna_and_router_agent_initializes_fallback(m
         raise RuntimeError("503 Service Unavailable")
 
     def _fallback_response(**kwargs):
+        agent._record_model_llm_usage(3, 1, 0.0, model=DEFAULT_MODEL)
         return "fallback ok"
 
     agent._llm_instances["claude-sonnet-5-5"] = types.SimpleNamespace(

@@ -350,13 +350,14 @@ class RouterAgent(Agent):
         """Scope model selection to the current turn without mutating shared agent state."""
         prev = _TURN_MODEL_STATE.get()
         state = self._build_turn_model_state(model_name)
-        state.update(original_model=model_name, llm_calls=0, tokens_used=0, cost_usd=0.0)
+        state.update(original_model=model_name, usage_by_model={})
         updated = {**(prev or {}), id(self): state}
         token = _TURN_MODEL_STATE.set(updated)
         try:
             yield state
         finally:
             _TURN_MODEL_STATE.reset(token)
+            self._record_usage(state)
 
     def _select_model_for_task(
         self,
@@ -439,30 +440,45 @@ class RouterAgent(Agent):
         logger.info(f"RouterAgent '{self.name}' selected model: {selected_model} for task")
         return selected_model
 
-    def _record_llm_usage(self, prompt_tokens, completion_tokens, cost_usd):
+    def _record_model_llm_usage(self, prompt_tokens, completion_tokens, cost_usd, *, model=None):
         state = self._active_turn_state()
         if state is not None:
-            state["llm_calls"] += 1
-            state["tokens_used"] += prompt_tokens + completion_tokens
-            state["cost_usd"] += cost_usd
-        super()._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
+            model_name = model or self.llm
+            usage = state["usage_by_model"].setdefault(
+                model_name, {"calls": 0, "tokens": 0, "cost": 0.0, "unpriced_tokens": 0}
+            )
+            tokens = prompt_tokens + completion_tokens
+            usage["calls"] += 1
+            usage["tokens"] += tokens
+            usage["cost"] += cost_usd
+            if not cost_usd:
+                usage["unpriced_tokens"] += tokens
+        super()._record_model_llm_usage(prompt_tokens, completion_tokens, cost_usd, model=model)
 
     def _record_usage(self, turn_state: Dict[str, Any]) -> None:
-        """Record the completed turn without sampling other turns' usage."""
-        model_name = turn_state.get("effective_model") or turn_state["original_model"]
-        tokens = max(0, turn_state["tokens_used"])
-        cost = max(0.0, turn_state["cost_usd"])
-        if cost == 0 and tokens and self.model_router.get_model_info(model_name):
-            cost = self.model_router.estimate_cost(model_name, tokens)
+        """Publish the usage that each model recorded in this turn."""
+        usage_by_model = turn_state["usage_by_model"]
+        if not usage_by_model:
+            return
 
+        for name, usage in usage_by_model.items():
+            if usage["unpriced_tokens"]:
+                try:
+                    if self.model_router.get_model_info(name):
+                        usage["cost"] += self.model_router.estimate_cost(name, usage["unpriced_tokens"])
+                except Exception:
+                    logger.debug("Could not estimate routed usage cost for model %s", name)
+
+        model_name = turn_state.get("effective_model") or turn_state["original_model"]
         with self._cost_lock:
-            stats = self.model_usage_stats.setdefault(
-                model_name, {'calls': 0, 'tokens': 0, 'cost': 0.0}
-            )
-            stats['calls'] += 1
-            stats['tokens'] += tokens
-            stats['cost'] += cost
-            calls, total_cost = stats['calls'], stats['cost']
+            for name, usage in usage_by_model.items():
+                stats = self.model_usage_stats.setdefault(name, {"calls": 0, "tokens": 0, "cost": 0.0})
+                stats["calls"] += usage["calls"]
+                stats["tokens"] += usage["tokens"]
+                stats["cost"] += usage["cost"]
+            model_stats = self.model_usage_stats.get(model_name, {})
+            calls, total_cost = model_stats.get("calls", 0), model_stats.get("cost", 0.0)
+        tokens = sum(usage["tokens"] for usage in usage_by_model.values())
 
         try:
             trace_emitter = get_default_emitter()
@@ -484,19 +500,15 @@ class RouterAgent(Agent):
     def chat(self, prompt: str, *args, **kwargs):
         """Route to the best configured model for this turn, then run Agent.chat()."""
         selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
-        with self._turn_model(selected_model) as turn_state:
-            result = super().chat(prompt, *args, **kwargs)
-        self._record_usage(turn_state)
-        return result
+        with self._turn_model(selected_model):
+            return super().chat(prompt, *args, **kwargs)
 
     @serial_aturn
     async def achat(self, prompt: str, *args, **kwargs):
         """Async variant of routed chat() with turn-scoped model isolation."""
         selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
-        with self._turn_model(selected_model) as turn_state:
-            result = await super().achat(prompt, *args, **kwargs)
-        self._record_usage(turn_state)
-        return result
+        with self._turn_model(selected_model):
+            return await super().achat(prompt, *args, **kwargs)
 
     def _start_stream_turn(self, prompt: str, **kwargs):
         """Route the streamed turn inside its own context across generator yields."""
@@ -507,16 +519,8 @@ class RouterAgent(Agent):
             if isinstance(tools, list) and not tools:
                 tools = None  # Keep Agent streaming's default-tool fallback.
             selected_model = self._route(prompt, tools)
-            turn_state = None
-            completed = False
-            try:
-                with self._turn_model(selected_model) as turn_state:
-                    status = yield from base_stream(prompt, **kwargs)
-                completed = True
-                return status
-            finally:
-                if turn_state is not None and (completed or turn_state["llm_calls"]):
-                    self._record_usage(turn_state)
+            with self._turn_model(selected_model):
+                return (yield from base_stream(prompt, **kwargs))
 
         context = copy_context()
         stream = routed_stream()

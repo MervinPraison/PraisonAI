@@ -3,20 +3,35 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from praisonaiagents.agent.router_agent import RouterAgent
-from praisonaiagents.errors import PraisonAIError
+from praisonaiagents.config import ReflectionConfig
+from praisonaiagents.errors import BudgetExceededError, PraisonAIError
+from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.llm.model_router import ModelProfile, ModelRouter, TaskComplexity
 
 
-def _make_completion(text: str):
+def _make_completion(text: str, prompt_tokens=10, completion_tokens=5):
     """Build a minimal OpenAI-style chat completion response object."""
     return SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=None), finish_reason="stop")],
-        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        usage=SimpleNamespace(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        ),
     )
+
+
+def _track_fixture_backend_call(model, response):
+    from praisonaiagents.llm.llm import LLM, _usage_sink
+
+    backend, _ = _usage_sink.get()
+    backend._collect_token_metrics = lambda response, model: None
+    LLM._track_token_usage(backend, response, model)
 
 
 def test_default_models_has_no_duplicate_names_and_correct_gpt4o_mini_cost():
@@ -104,6 +119,7 @@ def test_router_agent_routes_across_start_chat_run_and_execute(monkeypatch):
     def fake_claude_response(**kwargs):
         seen_models.append(agent.llm)
         seen_backends.append("custom_llm")
+        _track_fixture_backend_call(agent.llm, _make_completion("custom fixture"))
         return f"answered-by:{agent.llm}"
 
     monkeypatch.setattr(agent, "_chat_completion_with_retry", fake_openai_completion)
@@ -299,30 +315,44 @@ def test_router_agent_routes_bare_non_openai_model_to_custom_llm_backend(monkeyp
 def test_router_agent_fallback_model_runs_on_outage_sync_and_async(monkeypatch):
     """P1-2: Configured fallback_model must recover when the selected model hits a provider outage."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    primary = "anthropic/claude-sonnet-5-5"
+    reported_primary = "claude-sonnet-5-5-version"
+    backup = "gpt-6-luna"
     agent = RouterAgent(
         name="r-fallback",
         instructions="You are helpful.",
         rules=False,
         output="silent",
-        models=["claude-sonnet-5-5"],
-        fallback_model="gpt-6-luna",
+        models=[primary],
+        fallback_model=backup,
     )
     assert "gpt-6-luna" in agent.fallback_models
 
+    priced = []
+
+    def price(*args, model=None, **kwargs):
+        priced.append(model)
+        return 0.009 if model == reported_primary else 0.004
+
+    monkeypatch.setattr(agent, "_calculate_llm_cost", price)
+
     def _failing_sync(**kwargs):
+        _track_fixture_backend_call(reported_primary, _make_completion("earlier model response", 9, 0))
         raise RuntimeError("503 Service Unavailable")
 
     async def _failing_async(**kwargs):
-        raise RuntimeError("503 Service Unavailable")
+        return _failing_sync(**kwargs)
 
     def _working_sync(**kwargs):
+        _track_fixture_backend_call(backup, _make_completion("backup model response", 4, 0))
         return "recovered-sync"
 
     async def _working_async(**kwargs):
+        _working_sync(**kwargs)
         return "recovered-async"
 
-    agent._llm_instances["claude-sonnet-5-5"] = SimpleNamespace(
-        model="claude-sonnet-5-5",
+    agent._llm_instances[primary] = SimpleNamespace(
+        model=primary,
         get_response=_failing_sync,
         get_response_async=_failing_async,
     )
@@ -339,6 +369,12 @@ def test_router_agent_fallback_model_runs_on_outage_sync_and_async(monkeypatch):
     async_res = asyncio.run(agent.achat("Implement and debug a parser"))
     assert async_res == "recovered-async"
     assert agent.model_usage_stats["gpt-6-luna"]["calls"] == 2
+    assert priced == [reported_primary, backup, reported_primary, backup]
+    report = agent.get_usage_report()
+    assert report["model_usage"][primary] == {"calls": 2, "tokens": 18, "cost": pytest.approx(0.018)}
+    assert report["model_usage"][backup] == {"calls": 2, "tokens": 8, "cost": pytest.approx(0.008)}
+    assert reported_primary not in report["model_usage"]
+    assert agent._run_spend() == (pytest.approx(0.026), 26)
 
 
 def test_router_agent_preserves_inherited_auth_for_same_provider_only(monkeypatch):
@@ -412,7 +448,7 @@ def test_router_agent_concurrent_async_turns_do_not_overcount_usage(monkeypatch)
         model = agent.llm
         tokens = 15 if model == "gpt-6-luna" else 30
         await asyncio.sleep(0)
-        agent._record_llm_usage(tokens, 0, tokens * 0.001)
+        agent._record_model_llm_usage(tokens, 0, tokens * 0.001)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=f"ok:{model}", tool_calls=None), finish_reason="stop")],
             usage=None,
@@ -531,13 +567,13 @@ def test_router_accounts_for_overlapping_stream_and_async_turns(monkeypatch):
     monkeypatch.setattr(agent, "_route", lambda prompt, tools=None: models[prompt])
 
     def stream(self, prompt, **kwargs):
-        self._record_llm_usage(10, 5, 0.02)
+        self._record_model_llm_usage(10, 5, 0.02)
         yield "first chunk"
-        self._record_llm_usage(3, 4, 0.01)
+        self._record_model_llm_usage(3, 4, 0.01)
         yield "second chunk"
 
     async def respond(self, prompt, *args, **kwargs):
-        self._record_llm_usage(20, 10, 0.05)
+        self._record_model_llm_usage(20, 10, 0.05)
         return "async reply"
 
     monkeypatch.setattr(Agent, "_start_stream_impl", stream)
@@ -555,7 +591,7 @@ def test_router_accounts_for_overlapping_stream_and_async_turns(monkeypatch):
     report = agent.get_usage_report()
     stream_stats = report["model_usage"]["gpt-4o-mini"]
     async_stats = report["model_usage"]["gpt-6-luna"]
-    assert stream_stats == {"calls": 1, "tokens": 22, "cost": pytest.approx(0.03)}
+    assert stream_stats == {"calls": 2, "tokens": 22, "cost": pytest.approx(0.03)}
     assert async_stats == {"calls": 1, "tokens": 30, "cost": pytest.approx(0.05)}
     assert agent._run_spend() == (pytest.approx(0.08), 52)
 
@@ -569,7 +605,7 @@ def test_router_keeps_recorded_usage_when_stream_is_closed(monkeypatch, record_u
 
     def stream(self, prompt, **kwargs):
         if record_usage:
-            self._record_llm_usage(5, 4, 0.01)
+            self._record_model_llm_usage(5, 4, 0.01)
         yield "first chunk"
         yield "second chunk"
 
@@ -764,3 +800,175 @@ def test_router_matches_provider_qualified_profiles_during_chat():
     assert agent.start("Implement and debug a parser") == f"answered by {reasoning_model}"
     assert agent.model_router.estimate_cost(cheaper_model, 1000) == pytest.approx(0.000375)
     assert agent.model_router.get_model_info("openai/claude-sonnet-5-5") is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("enforce_budget", [False, True])
+def test_router_accounts_for_native_reflection_by_model(monkeypatch, asynchronous, enforce_budget):
+    answer_model = "gpt-4o"
+    reflect_model = "gpt-4o-mini"
+    charged = []
+
+    class LegacyAccountingRouter(RouterAgent):
+        def _record_llm_usage(self, prompt_tokens, completion_tokens, cost_usd):
+            charged.append((prompt_tokens, completion_tokens, cost_usd))
+            return super()._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
+
+    agent = LegacyAccountingRouter(
+        instructions="Help", rules=False, output="silent", models=[answer_model],
+        reflection=ReflectionConfig(llm=reflect_model, min_iterations=1, max_iterations=1),
+    )
+    if enforce_budget:
+        monkeypatch.setattr(agent, "_max_budget", 0.014)
+        monkeypatch.setattr(agent, "_on_budget_exceeded", "stop")
+
+    prices = {answer_model: 0.012, reflect_model: 0.003}
+    monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *args, model=None, **kwargs: prices[model or agent.llm])
+    reflection = _make_completion("", 5, 0)
+    reflection.choices[0].message.parsed = SimpleNamespace(reflection="checked", satisfactory="yes")
+    answer = _make_completion("ordinary answer", 12, 0)
+
+    client = OpenAIClient(api_key="fixture", base_url="http://127.0.0.1:9/v1")
+    if asynchronous:
+        client._async_client = MagicMock()
+        client._async_client.chat.completions.create = AsyncMock(return_value=answer)
+        parse = AsyncMock(return_value=reflection)
+        client._async_client.beta.chat.completions.parse = parse
+        def turn():
+            return asyncio.run(agent.achat("Check the fixture", stream=False))
+    else:
+        client._sync_client = MagicMock()
+        parse = MagicMock(return_value=reflection)
+        client._sync_client.beta.chat.completions.parse = parse
+        monkeypatch.setattr(agent, "_chat_completion_with_retry", lambda *args, **kwargs: answer)
+        def turn():
+            return agent.chat("Check the fixture", stream=False)
+
+    monkeypatch.setattr(agent, "_Agent__openai_client", client)
+    if enforce_budget and asynchronous:
+        assert turn() is None
+        assert isinstance(agent._last_error, BudgetExceededError)
+    elif enforce_budget:
+        with pytest.raises(BudgetExceededError):
+            turn()
+    else:
+        assert turn() == "ordinary answer"
+
+    assert parse.call_args.kwargs["model"] == reflect_model
+    assert charged == [(12, 0, 0.012), (5, 0, 0.003)]
+    assert agent._run_spend() == (pytest.approx(0.015), 17)
+    report = agent.get_usage_report()
+    assert report["model_usage"][answer_model] == {"calls": 1, "tokens": 12, "cost": pytest.approx(0.012)}
+    assert report["model_usage"][reflect_model] == {"calls": 1, "tokens": 5, "cost": pytest.approx(0.003)}
+    assert report["total_calls"] == 2
+
+
+def test_router_prices_native_async_fallback_and_tool_rounds_by_dispatcher(monkeypatch):
+    primary = "gpt-4o"
+    fallback = "gpt-4o-mini"
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent", models=[primary],
+        primary_model=primary, fallback_model=fallback, retry=False,
+    )
+    priced = []
+    admissions = []
+    monkeypatch.setattr(agent, "_max_budget", 0.020)
+    monkeypatch.setattr(agent, "_on_budget_exceeded", "stop")
+
+    def price(prompt_tokens, completion_tokens, *, model=None, **kwargs):
+        model = model or agent.llm
+        if completion_tokens:
+            admissions.append(model)
+            return 0.014 if model == primary else 0.003
+        priced.append(model)
+        return 0.012 if model == primary else 0.003
+
+    legacy_calls = []
+    original_estimate = agent._estimate_min_call_cost
+
+    def legacy_estimate(messages, max_tokens):
+        legacy_calls.append(agent.llm)
+        return original_estimate(messages, max_tokens)
+
+    async def no_backoff(*args, **kwargs):
+        return True
+
+    class Dispatcher:
+        def __init__(self, model):
+            self.model = model
+
+        async def achat_completion(self, **kwargs):
+            kwargs["usage_callback"](_make_completion("earlier response", 5, 0))
+            if self.model == primary:
+                raise RuntimeError("503 Service Unavailable")
+            return _make_completion("backup answer", 4, 0)
+
+    monkeypatch.setattr(agent, "_calculate_llm_cost", price)
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", legacy_estimate)
+    monkeypatch.setattr("praisonaiagents.agent.chat_mixin._abackoff", no_backoff)
+    monkeypatch.setattr("praisonaiagents.llm.create_llm_dispatcher", lambda **kwargs: Dispatcher(kwargs["model"]))
+
+    assert asyncio.run(agent.achat("Read the fixture", stream=False)) == "backup answer"
+    assert admissions == [primary, fallback]
+    assert legacy_calls == [primary]
+    assert priced == [primary, fallback, fallback]
+    report = agent.get_usage_report()
+    assert report["model_usage"][primary] == {"calls": 1, "tokens": 5, "cost": pytest.approx(0.012)}
+    assert report["model_usage"][fallback] == {"calls": 2, "tokens": 9, "cost": pytest.approx(0.006)}
+    assert agent._run_spend() == (pytest.approx(0.018), 14)
+
+
+@pytest.mark.parametrize(("asynchronous", "stream"), [(False, False), (True, False), (True, True)])
+def test_router_native_fallback_returns_custom_answer_and_charges_once(monkeypatch, asynchronous, stream):
+    from praisonaiagents.hooks import HookEvent, HookResult
+
+    primary = "gpt-4o"
+    backup = "anthropic/claude-sonnet-5-5"
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent", models=[primary],
+        primary_model=primary, fallback_model=backup, retry=False,
+    )
+    client = OpenAIClient(api_key="fixture", base_url="http://127.0.0.1:9/v1")
+    outage = AsyncMock(side_effect=RuntimeError("503 Service Unavailable"))
+    client.achat_completion_with_tools = outage
+    agent._Agent__openai_client = client
+    agent.max_tokens = 64
+    hook_inputs = []
+
+    def record_after_llm(data):
+        hook_inputs.append((data.model, data.tokens_used))
+        return HookResult.allow()
+
+    agent._hook_runner.registry.register_function(HookEvent.AFTER_LLM, record_after_llm)
+
+    async def no_backoff(*args, **kwargs):
+        return True
+
+    def answer(**kwargs):
+        assert kwargs["max_tokens"] == 64
+        _track_fixture_backend_call("claude-sonnet-5-5", _make_completion("fixture answer", 8, 2))
+        return "fixture answer"
+
+    async def answer_async(**kwargs):
+        return answer(**kwargs)
+
+    agent._llm_instances[backup] = SimpleNamespace(
+        model=backup, get_response=MagicMock(side_effect=answer),
+        get_response_async=AsyncMock(side_effect=answer_async),
+    )
+    monkeypatch.setattr("praisonaiagents.agent.chat_mixin._abackoff", no_backoff)
+    monkeypatch.setattr("praisonaiagents.agent.chat_mixin._sleep_unless_cancelled", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *args, **kwargs: 0.015)
+
+    if asynchronous:
+        assert asyncio.run(agent.achat("Read the fixture", stream=stream)) == "fixture answer"
+        assert agent._llm_instances[backup].get_response_async.await_count == 1
+    else:
+        assert agent.chat("Read the fixture", stream=stream) == "fixture answer"
+        assert agent._llm_instances[backup].get_response.call_count == 1
+    assert outage.call_count == 1
+    assert hook_inputs == [(backup, 10)]
+    assert agent._run_spend() == (pytest.approx(0.015), 10)
+    report = agent.get_usage_report()
+    assert report["total_calls"] == 1
+    assert report["model_usage"][backup] == {"calls": 1, "tokens": 10, "cost": pytest.approx(0.015)}

@@ -20,6 +20,7 @@ import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
 from ..llm._helpers import (
+    usage_value,
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns, _rebind_tool_turns,
     _tool_turns_for_response,
 )
@@ -407,7 +408,7 @@ class ChatMixin:
 
     def _emit_after_llm_hook(self, messages, response, start_time,
                              prompt_tokens=0, completion_tokens=0,
-                             latency_ms=None, model=None):
+                             latency_ms=None, model=None, *, tokens_used=None):
         """Fire AFTER_LLM with the payload shape used by ``_chat_completion``."""
         from ..hooks import HookEvent, AfterLLMInput
         if not self._hook_runner.registry.has_hooks(HookEvent.AFTER_LLM):
@@ -424,7 +425,7 @@ class ChatMixin:
                 model if model is not None
                 else (self.llm if isinstance(self.llm, str) else str(self.llm))
             ),
-            tokens_used=prompt_tokens + completion_tokens,
+            tokens_used=prompt_tokens + completion_tokens if tokens_used is None else tokens_used,
             latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
         )
         self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after_llm_input)
@@ -3100,7 +3101,7 @@ class ChatMixin:
             raise LLMError(str(error) + self._endpoint_not_found_hint(error),
                            model_name=self.llm, is_retryable=False) from error
 
-    def _loop_usage_kwargs(self, *, sync_rate_limit=False):
+    def _loop_usage_kwargs(self, *, sync_rate_limit=False, model=None):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
 
         The loop makes one billed request per tool round; the agent records the
@@ -3109,7 +3110,10 @@ class ChatMixin:
         """
         if getattr(self, "_using_custom_llm", False):
             return {}
-        kwargs = {"usage_callback": lambda response: self._record_llm_usage(*self._extract_llm_usage(response))}
+        model = model or self.llm
+        kwargs = {"usage_callback": lambda response: self._record_model_llm_usage(
+            *self._extract_llm_usage(response, model=model), model=model
+        )}
         if self._native_endpoint_retries() is not None:
             kwargs["_followup_backoff"] = self._wait_for_followup
         # The native loop accounts for each OpenAI request, including fallbacks.
@@ -3122,12 +3126,12 @@ class ChatMixin:
 
     def _extract_llm_usage(self, response, model=None):
         """Return ``(prompt_tokens, completion_tokens, cost_usd)`` for one LLM response priced as ``model``."""
-        usage = getattr(response, 'usage', None) if response else None
+        usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
         if not usage:
             return 0, 0, 0.0
         # Chat Completions names, then the Responses API names.
-        prompt_tokens = getattr(usage, 'prompt_tokens', 0) or getattr(usage, 'input_tokens', 0) or 0
-        completion_tokens = getattr(usage, 'completion_tokens', 0) or getattr(usage, 'output_tokens', 0) or 0
+        prompt_tokens = usage_value(usage, "prompt_tokens") or usage_value(usage, "input_tokens")
+        completion_tokens = usage_value(usage, "completion_tokens") or usage_value(usage, "output_tokens")
         # Calculate cost using litellm (if available) or fallback pricing
         cost_usd = self._calculate_llm_cost(prompt_tokens, completion_tokens, response=response, model=model)
         return prompt_tokens, completion_tokens, cost_usd
@@ -3170,6 +3174,10 @@ class ChatMixin:
             elif callable(self._on_budget_exceeded):
                 self._on_budget_exceeded(current_cost, self._max_budget)
 
+    def _record_model_llm_usage(self, prompt_tokens, completion_tokens, cost_usd, *, model=None):
+        """Preserve model identity for accounting extensions and charge the agent once."""
+        self._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
+
     def _budget_cost(self):
         with self._cost_lock:
             return self._total_cost
@@ -3194,13 +3202,12 @@ class ChatMixin:
                 )
         from ..llm.llm import _bind_deferred_tool_history, _usage_sink
         llm = llm if llm is not None else self.llm_instance
-        # A fallback model is priced as itself, not as the primary ``self.llm``.
-        model = None if llm is self.llm_instance else getattr(llm, 'model', None)
-        def record(response):
-            usage = self._extract_llm_usage(response, model)
+        def record(response, priced_model=None):
+            model = getattr(llm, "model", None) or self.llm
+            usage = self._extract_llm_usage(response, model=priced_model or model)
             if tally is not None:
                 tally.append(usage[0] + usage[1])
-            self._record_llm_usage(*usage)
+            self._record_model_llm_usage(*usage, model=model)
         token = _usage_sink.set((llm, record))
         try:
             with _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
@@ -3589,6 +3596,30 @@ class ChatMixin:
         # Let hooks/plugins inspect or rewrite advertised tool definitions
         formatted_tools = self._apply_before_tool_definitions_hook(formatted_tools)
 
+        run_completion = self._chat_completion_with_retry
+        custom_usage = None
+        if self._using_custom_llm:
+            from ..llm.llm import _bind_agent_request_limiter
+
+            custom_usage = []
+            llm = self.llm_instance
+            limiter = self._rate_limiter
+            request_limiter = limiter if limiter is not None and _uses_builtin_llm_request_limits(
+                llm, asynchronous=False
+            ) else None
+            if stream is not False:
+                self._emit_stream_unavailable()
+                stream = False
+
+            def run_completion(**kwargs):
+                with self._llm_usage_sink(llm, custom_usage), _bind_agent_request_limiter(
+                    llm, request_limiter, cancel_token
+                ):
+                    if limiter is not None and request_limiter is None:
+                        limiter.acquire()
+                        _check_chat_cancelled(cancel_token)
+                    return self._chat_completion_with_retry(**kwargs)
+
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
         streaming_response = None
         if stream is None or stream is True:
@@ -3598,7 +3629,7 @@ class ChatMixin:
             try:
                 # First attempt: try with streaming enabled for better user experience
                 stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
-                streaming_response = self._chat_completion_with_retry(
+                streaming_response = run_completion(
                     cancel_token=cancel_token,
                     messages=messages,
                     temperature=temperature,
@@ -3649,7 +3680,7 @@ class ChatMixin:
                 final_response = streaming_response
             else:
                 try:
-                    final_response = self._chat_completion_with_retry(
+                    final_response = run_completion(
                         cancel_token=cancel_token,
                         messages=messages,
                         temperature=temperature,
@@ -3674,7 +3705,7 @@ class ChatMixin:
                     if stream and "Streaming is not supported" in str(e):
                         logger.debug(f"{self.name}: Streaming not supported by adapter, falling back to non-streaming")
                         self._emit_stream_unavailable()
-                        final_response = self._chat_completion_with_retry(
+                        final_response = run_completion(
                             cancel_token=cancel_token,
                             messages=messages,
                             temperature=temperature,
@@ -3718,10 +3749,14 @@ class ChatMixin:
                     completion_tokens=_completion_tokens,
                     cost_usd=_cost_usd,
                 )
-                self._record_llm_usage(_prompt_tokens, _completion_tokens, _cost_usd)
+                if not custom_usage:
+                    self._record_model_llm_usage(
+                        _prompt_tokens, _completion_tokens, _cost_usd, model=_answer_model or self.llm
+                    )
+                hook_usage = {"tokens_used": sum(custom_usage)} if custom_usage else {}
                 self._emit_after_llm_hook(
                     messages, final_response, start_time, _prompt_tokens, _completion_tokens,
-                    model=_answer_model,
+                    model=_answer_model, **hook_usage,
                 )
 
             return final_response
@@ -4193,6 +4228,7 @@ class ChatMixin:
         composition for safety and maintainability.
         """
         from ..llm import create_llm_dispatcher
+        from ..llm.unified_adapters import LiteLLMAdapter
         
         # Get or create unified dispatcher
         if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
@@ -4209,6 +4245,8 @@ class ChatMixin:
             # Cache the dispatcher
             self._unified_dispatcher = dispatcher
         
+        adapter = getattr(self._unified_dispatcher, "adapter", None)
+        adapter_kwargs = {"_return_raw_answer": True} if isinstance(adapter, LiteLLMAdapter) else {}
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
         if stream is None or stream is True:
             # Auto-detect (stream=None) and explicit stream=True both attempt streaming
@@ -4218,6 +4256,7 @@ class ChatMixin:
                 if stream_callback is None and hasattr(self, 'stream_emitter'):
                     stream_callback = getattr(self.stream_emitter, 'emit', None)
                 final_response = self._unified_dispatcher.chat_completion(
+                    **adapter_kwargs,
                     **self._loop_usage_kwargs(),
                     cancel_token=cancel_token,
                     messages=messages,
@@ -4274,6 +4313,7 @@ class ChatMixin:
             if stream_callback is None and hasattr(self, 'stream_emitter'):
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             final_response = self._unified_dispatcher.chat_completion(
+                **adapter_kwargs,
                 **self._loop_usage_kwargs(),
                 cancel_token=cancel_token,
                 messages=messages,
@@ -4354,6 +4394,7 @@ class ChatMixin:
         the same Agent never observe another turn's fallback model.
         """
         from ..llm import create_llm_dispatcher
+        from ..llm.unified_adapters import LiteLLMAdapter
         _tool_runs_at_start = self._turn_tool_count()
         messages = self._fit_overflow_ceiling(messages, tools)
         
@@ -4380,12 +4421,15 @@ class ChatMixin:
             else:
                 dispatcher = self._unified_dispatcher
 
-        # Pre-call budget guard (parity with sync _chat_completion). Bots and
-        # other async callers route through here, not _chat_completion.
+        dispatched_model = getattr(dispatcher, "model", None) or self.llm
+        # Pre-call budget guard (parity with sync _chat_completion). Price a
+        # fallback dispatcher without mutating the agent's primary model.
         if self._max_budget and self._on_budget_exceeded == "stop":
-            _est_min_cost = self._estimate_min_call_cost(
-                messages, getattr(self, 'max_tokens', None)
-            )
+            max_tokens = getattr(self, "max_tokens", None)
+            if dispatched_model == self.llm:
+                _est_min_cost = self._estimate_min_call_cost(messages, max_tokens)
+            else:
+                _est_min_cost = self._estimate_model_min_call_cost(messages, max_tokens, model=dispatched_model)
             _current_cost = self._budget_cost()
             _projected_cost = _current_cost + _est_min_cost
             if _projected_cost >= self._max_budget:
@@ -4434,8 +4478,13 @@ class ChatMixin:
         try:
             if stream_callback is None and hasattr(self, 'stream_emitter'):
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
-            final_response = await dispatcher.achat_completion(
-                **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit),
+            adapter = getattr(dispatcher, "adapter", None)
+            dispatched_llm = adapter.llm if isinstance(adapter, LiteLLMAdapter) else None
+            usage_kwargs = {"_return_raw_answer": True} if dispatched_llm is not None else self._loop_usage_kwargs(
+                sync_rate_limit=_sync_rate_limit, model=dispatched_model
+            )
+            dispatch_kwargs = dict(
+                **usage_kwargs,
                 cancel_token=cancel_token,
                 messages=messages,
                 tools=tools,
@@ -4478,9 +4527,34 @@ class ChatMixin:
                 ),
             )
 
-            # Post-call budget accounting (parity with sync _chat_completion).
-            _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(final_response)
-            self._record_llm_usage(_prompt_tokens, _completion_tokens, _cost_usd)
+            usage_tally = []
+            if dispatched_llm is None:
+                final_response = await dispatcher.achat_completion(**dispatch_kwargs)
+            else:
+                from ..llm.llm import _bind_agent_request_limiter
+
+                limiter = self._rate_limiter
+                request_limiter = limiter if limiter is not None and _uses_builtin_llm_request_limits(
+                    dispatched_llm, asynchronous=True
+                ) else None
+                with self._llm_usage_sink(dispatched_llm, usage_tally), _bind_agent_request_limiter(
+                    dispatched_llm, request_limiter, cancel_token
+                ):
+                    if limiter is not None and request_limiter is None:
+                        if _sync_rate_limit:
+                            await asyncio.to_thread(limiter.acquire)
+                        else:
+                            await limiter.acquire_async()
+                        _check_chat_cancelled(cancel_token)
+                    final_response = await dispatcher.achat_completion(**dispatch_kwargs)
+
+            _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
+                final_response, model=dispatched_model
+            )
+            if not usage_tally:
+                self._record_model_llm_usage(
+                    _prompt_tokens, _completion_tokens, _cost_usd, model=dispatched_model
+                )
 
             # Trigger AFTER_LLM hook (parity with sync _chat_completion).
             from ..hooks import AfterLLMInput
@@ -4493,8 +4567,8 @@ class ChatMixin:
                     agent_name=self.name,
                     messages=messages,
                     response=str(final_response),
-                    model=self.llm if isinstance(self.llm, str) else str(self.llm),
-                    tokens_used=_prompt_tokens + _completion_tokens,
+                    model=dispatched_model if isinstance(dispatched_model, str) else str(dispatched_model),
+                    tokens_used=sum(usage_tally) if usage_tally else _prompt_tokens + _completion_tokens,
                     latency_ms=(time.time() - _achat_start_time) * 1000
                 )
                 await self._hook_runner.execute(HookEvent.AFTER_LLM, after_llm_input)
@@ -5556,7 +5630,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     **_reflection_kwargs
                                 )
                                 # A paid call like any other: count it toward cost_summary / max_budget.
-                                self._record_llm_usage(*self._extract_llm_usage(reflection_response, model=_reflect_model))
+                                self._record_model_llm_usage(
+                                    *self._extract_llm_usage(reflection_response, model=_reflect_model), model=_reflect_model
+                                )
 
                                 reflection_output = reflection_response.choices[0].message.parsed
 
@@ -6431,7 +6507,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
                                     )
-                                    self._record_llm_usage(*self._extract_llm_usage(reflection_response, model=_reflect_model))
+                                    self._record_model_llm_usage(
+                                        *self._extract_llm_usage(reflection_response, model=_reflect_model), model=_reflect_model
+                                    )
 
                                     reflection_output = reflection_response.choices[0].message.parsed
                                     
@@ -6631,7 +6709,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         response_format=_get_display_functions()['ReflectionOutput'],
                                         **_areflection_kwargs
                                     )
-                                    self._record_llm_usage(*self._extract_llm_usage(reflection_response, model=_reflect_model))
+                                    self._record_model_llm_usage(
+                                        *self._extract_llm_usage(reflection_response, model=_reflect_model), model=_reflect_model
+                                    )
 
                                     reflection_output = reflection_response.choices[0].message.parsed
                                     
@@ -6664,7 +6744,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         messages=regenerate_messages,
                                         **_regen_kwargs
                                     )
-                                    self._record_llm_usage(*self._extract_llm_usage(new_response, model=self.llm))
+                                    self._record_model_llm_usage(
+                                        *self._extract_llm_usage(new_response, model=self.llm), model=self.llm
+                                    )
                                     response_text = new_response.choices[0].message.content
                                     reflection_count += 1
                                     
@@ -7527,8 +7609,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._extract_llm_usage(_stream_usage)
                         )
                         try:
-                            self._record_llm_usage(
-                                _stream_prompt_tokens, _stream_completion_tokens, _stream_cost
+                            self._record_model_llm_usage(
+                                _stream_prompt_tokens, _stream_completion_tokens, _stream_cost, model=self.llm
                             )
                         except BudgetExceededError as exc:
                             _stream_budget_error = exc
@@ -7874,8 +7956,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     self._extract_llm_usage(_followup_usage)
                                 )
                                 try:
-                                    self._record_llm_usage(
-                                        _followup_prompt_tokens, _followup_completion_tokens, _followup_cost
+                                    self._record_model_llm_usage(
+                                        _followup_prompt_tokens, _followup_completion_tokens, _followup_cost, model=self.llm
                                     )
                                 except BudgetExceededError as exc:
                                     _followup_budget_error = exc
@@ -8125,31 +8207,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 ]
                 turn = _active_turn_cancel.get()
                 cancel_token = turn[1] if turn is not None and turn[0] is self else None
-                request_limit = contextlib.nullcontext()
-                limiter = self._rate_limiter
-                if limiter is not None and self._using_custom_llm:
-                    from ..llm.llm import _bind_agent_request_limiter
-
-                    llm = self.llm_instance
-                    if _uses_builtin_llm_request_limits(llm, asynchronous=True):
-                        request_limit = _bind_agent_request_limiter(llm, limiter, cancel_token)
-                    else:
-                        if sync_rate_limit:
-                            await asyncio.to_thread(limiter.acquire)
-                        else:
-                            await limiter.acquire_async()
-                        _check_chat_cancelled(cancel_token)
-
-                with request_limit:
-                    response = await self._execute_unified_achat_completion(
-                        messages=summary_messages,
-                        cancel_token=cancel_token if not self._using_custom_llm else None,
-                        temperature=0.3,
-                        tools=None,
-                        stream=False,
-                        emit_events=False,
-                        _sync_rate_limit=sync_rate_limit,
-                    )
+                response = await self._execute_unified_achat_completion(
+                    messages=summary_messages,
+                    cancel_token=cancel_token,
+                    temperature=0.3,
+                    tools=None,
+                    stream=False,
+                    emit_events=False,
+                    _sync_rate_limit=sync_rate_limit,
+                )
                 _check_chat_cancelled(cancel_token)
 
                 # Extract the content from response using existing method
