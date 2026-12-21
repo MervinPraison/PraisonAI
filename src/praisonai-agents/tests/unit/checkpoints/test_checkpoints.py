@@ -169,20 +169,14 @@ class TestCheckpointService:
     @pytest.fixture
     def temp_workspace(self):
         """Create a temporary workspace directory."""
-        workspace = tempfile.mkdtemp(prefix="praison_test_")
-        yield workspace
-        # Cleanup
-        if os.path.exists(workspace):
-            shutil.rmtree(workspace)
+        with tempfile.TemporaryDirectory(prefix="praison_test_") as workspace:
+            yield workspace
     
     @pytest.fixture
     def temp_storage(self):
         """Create a temporary storage directory."""
-        storage = tempfile.mkdtemp(prefix="praison_checkpoints_")
-        yield storage
-        # Cleanup
-        if os.path.exists(storage):
-            shutil.rmtree(storage)
+        with tempfile.TemporaryDirectory(prefix="praison_checkpoints_") as storage:
+            yield storage
     
     def test_service_creation(self, temp_workspace, temp_storage):
         """Test creating a checkpoint service."""
@@ -745,7 +739,7 @@ class TestCheckpointService:
 
         rejected = await service.restore(base.checkpoint.id)
         assert not rejected.success
-        assert os.path.join("data", "big") in rejected.error
+        assert "data/big" in rejected.error
         with open(big) as f:
             assert f.read() == "x" * 100
 

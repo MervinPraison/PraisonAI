@@ -21,6 +21,24 @@ from .types import (
 
 logger = get_logger(__name__)
 
+def _retry_readonly_unlink(remove, path: str, exc_info) -> None:
+    """Retry deleting a Windows read-only file in the checkpoint store."""
+    error = exc_info[1]
+    if remove is not os.unlink or not isinstance(error, PermissionError):
+        raise error
+    entry = os.lstat(path)
+    attributes = entry.st_file_attributes
+    if (
+        not stat.S_ISREG(entry.st_mode)
+        or not attributes & stat.FILE_ATTRIBUTE_READONLY
+        or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise error
+
+    os.chmod(path, entry.st_mode | stat.S_IWRITE)
+    remove(path)
+
+
 def _parse_iso_timestamp(timestamp: str) -> datetime:
     """Parse ISO format timestamp, handling 'Z' suffix for Python 3.9 compatibility."""
     # Python 3.9's fromisoformat() doesn't support 'Z' suffix
@@ -1032,7 +1050,10 @@ class CheckpointService:
         """Delete all checkpoint data for this workspace."""
         try:
             if os.path.exists(self.checkpoint_dir):
-                shutil.rmtree(self.checkpoint_dir)
+                if os.name == "nt":
+                    shutil.rmtree(self.checkpoint_dir, onerror=_retry_readonly_unlink)
+                else:
+                    shutil.rmtree(self.checkpoint_dir)
             self._checkpoints = []
             self._initialized = False
             return True
