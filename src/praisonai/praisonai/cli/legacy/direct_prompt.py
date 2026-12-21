@@ -360,7 +360,7 @@ def _run_direct_prompt_via_adapter(self, prompt):
         adapter = adapter.resolve(config={})
 
     llm = getattr(getattr(self, "args", None), "llm", None)
-    config_list = getattr(self, "config_list", None) or [{"model": llm or _sdk_default_model()}]
+    config_list = getattr(self, "config_list", None) or [{}]
     # Preserve the full first config entry so credentials/endpoint fields
     # (base_url, api_key, api_type, ...) that the adapter's _resolve_llm and the
     # AutoGen config_list depend on survive. Only the explicit --llm override
@@ -368,7 +368,8 @@ def _run_direct_prompt_via_adapter(self, prompt):
     llm_config = [dict(config_list[0])]
     if llm:
         llm_config[0]["model"] = llm
-    llm_config[0].setdefault("model", _sdk_default_model())
+    elif "model" not in llm_config[0]:
+        llm_config[0]["model"] = _sdk_default_model()
 
     # Canonical one-shot config shape shared with the YAML path; the adapter's
     # spec builder turns this into agents/tasks with a proper expected_output.

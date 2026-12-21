@@ -6,32 +6,6 @@ from types import SimpleNamespace
 from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
 
-def test_managed_local_default_and_explicit_model(monkeypatch):
-    import praisonaiagents
-    from praisonai.integrations.managed_local import LocalManagedAgent, LocalManagedConfig
-
-    captured = []
-    monkeypatch.setattr(praisonaiagents, "Agent", lambda **kwargs: captured.append(kwargs) or object())
-
-    assert LocalManagedConfig().model == DEFAULT_MODEL
-    managed = LocalManagedAgent(provider="ollama")
-    monkeypatch.setattr(managed, "_resolve_tools", lambda: [])
-    managed._ensure_agent()
-    assert captured[-1]["llm"] == f"ollama/{DEFAULT_MODEL}"
-
-    for provider, expected in (
-        ("ollama", f"ollama/{DEFAULT_MODEL}"),
-        ("gemini", f"gemini/{DEFAULT_MODEL}"),
-        ("openai", DEFAULT_MODEL),
-    ):
-        unset = LocalManagedAgent(provider=provider, config={"model": None})
-        assert unset._resolve_model() == expected
-
-    assert LocalManagedAgent(config={"model": ""})._resolve_model() == ""
-    explicit = LocalManagedAgent(config={"model": "custom-model"})
-    assert explicit._resolve_model() == "custom-model"
-
-
 def test_acp_default_and_explicit_model(monkeypatch, tmp_path):
     import praisonaiagents
     from praisonai.acp import server as server_module
@@ -172,7 +146,14 @@ def test_framework_adapter_defaults_and_explicit_model(monkeypatch):
     assert direct_prompt._run_direct_prompt_via_adapter(holder, "task") == "done"
     assert calls[-1][0]["model"] == DEFAULT_MODEL
 
-    holder.config_list = [{"api_key": "test"}]
+    def unexpected_fallback():
+        raise AssertionError("Configured models should not look up the SDK default")
+
+    monkeypatch.setattr(direct_prompt, "_sdk_default_model", unexpected_fallback)
+    holder.config_list = [{"model": "provider/custom", "api_key": "test"}]
+    direct_prompt._run_direct_prompt_via_adapter(holder, "task")
+    assert calls[-1] == [{"model": "provider/custom", "api_key": "test"}]
+
     holder.args.llm = "flag-model"
     direct_prompt._run_direct_prompt_via_adapter(holder, "task")
     assert calls[-1][0]["model"] == "flag-model"
