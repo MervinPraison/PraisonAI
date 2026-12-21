@@ -1258,7 +1258,10 @@ class TelegramBot(ChatCommandMixin, MessageHookMixin):
             # Extract model name from command
             parts = update.message.text.split(maxsplit=1)
             model_name = parts[1] if len(parts) > 1 else None
-            response = handle_model_command(self._session, user_id, model_name, self._agent)
+            response = handle_model_command(
+                self._session, user_id, model_name, self._agent,
+                trusted_operator=user_id in self._command_policy.admin_users,
+            )
             await update.message.reply_text(response)
         
         async def handle_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
