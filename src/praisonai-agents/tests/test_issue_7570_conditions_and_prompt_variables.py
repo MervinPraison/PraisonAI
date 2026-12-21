@@ -164,3 +164,53 @@ class TestRuntimePromptExpansion:
         from praisonaiagents.utils.variables import substitute_variables
 
         assert recorder.seen == [substitute_variables("Task with {{date}}", {})]
+
+    @pytest.mark.asyncio
+    async def test_direct_achat_expands_when_opted_in(self, monkeypatch):
+        seen = []
+
+        async def fake_impl(prompt, **kwargs):
+            seen.append(prompt)
+            return "ok"
+
+        agent = self._agent(expand_prompt_variables=True)
+        monkeypatch.setattr(agent, "_achat_impl", fake_impl)
+        await agent.achat(PROMPT)
+        assert len(seen) == 1 and "{{uuid}}" not in seen[0]
+
+    @pytest.mark.asyncio
+    async def test_direct_achat_keeps_literal_by_default(self, monkeypatch):
+        seen = []
+
+        async def fake_impl(prompt, **kwargs):
+            seen.append(prompt)
+            return "ok"
+
+        agent = self._agent()
+        monkeypatch.setattr(agent, "_achat_impl", fake_impl)
+        await agent.achat(PROMPT)
+        assert seen == [PROMPT]
+
+    def test_iter_stream_expands_when_opted_in(self, monkeypatch):
+        seen = []
+
+        def fake_start_stream(prompt, **kwargs):
+            seen.append(prompt)
+            return iter(())
+
+        agent = self._agent(expand_prompt_variables=True)
+        monkeypatch.setattr(agent, "_start_stream", fake_start_stream)
+        list(agent.iter_stream(PROMPT))
+        assert len(seen) == 1 and "{{uuid}}" not in seen[0]
+
+    def test_iter_stream_keeps_literal_by_default(self, monkeypatch):
+        seen = []
+
+        def fake_start_stream(prompt, **kwargs):
+            seen.append(prompt)
+            return iter(())
+
+        agent = self._agent()
+        monkeypatch.setattr(agent, "_start_stream", fake_start_stream)
+        list(agent.iter_stream(PROMPT))
+        assert seen == [PROMPT]

@@ -5796,6 +5796,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # Slash-command invocation: /skill-name [args] renders the skill body.
         prompt = self._resolve_skill_invocation(prompt)
+        # Same shared decision as chat(): opt-in expansion, literal by default,
+        # and prompts already expanded by an outer entry point are marked
+        # (Issue #7570 review).
+        from .execution_mixin import _ExpandedPrompt, _expand_runtime_prompt
+
+        if not isinstance(prompt, _ExpandedPrompt):
+            prompt = _expand_runtime_prompt(self, prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
