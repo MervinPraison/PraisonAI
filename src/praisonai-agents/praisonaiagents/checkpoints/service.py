@@ -387,7 +387,10 @@ class CheckpointService:
         # Remove git environment variables that could interfere
         git_vars = [
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            # Checkpoint operations use explicit Git pathspec semantics.
+            "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
         ]
         for var in git_vars:
             env.pop(var, None)
@@ -404,7 +407,9 @@ class CheckpointService:
             abs_path = os.path.join(self.config.workspace_dir, path)
             try:
                 entry = os.lstat(abs_path)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
+                # A deleted child can still appear in the staged names after
+                # its parent directory was replaced by a regular file.
                 continue
             if not stat.S_ISREG(entry.st_mode) or entry.st_size <= max_size:
                 continue
@@ -664,9 +669,11 @@ class CheckpointService:
                         if not os.path.islink(os.path.join(root, d))
                     ]
                     for name in files:
-                        candidates.add(os.path.relpath(
+                        relative = os.path.relpath(
                             os.path.join(root, name), self.config.workspace_dir
-                        ))
+                        )
+                        # ls-tree names always use Git's slash-separated form.
+                        candidates.add(Path(relative).as_posix())
 
         conflicts = []
         for path in sorted(candidates):

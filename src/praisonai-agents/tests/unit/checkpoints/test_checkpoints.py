@@ -403,6 +403,72 @@ class TestCheckpointService:
         assert await original_run("show", "HEAD:data.txt") == "small"
 
     @pytest.mark.asyncio
+    async def test_service_saves_directory_replaced_by_file(
+        self, temp_workspace, temp_storage
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=10
+        )
+        assert await service.initialize()
+        path = os.path.join(temp_workspace, "notes")
+        os.mkdir(path)
+        child = os.path.join(path, "draft.txt")
+        with open(child, "wb") as f:
+            f.write(b"draft")
+        assert (await service.save("directory")).success
+
+        os.remove(child)
+        os.rmdir(path)
+        with open(path, "wb") as f:
+            f.write(b"final")
+        assert (await service.save("file")).success
+        assert await service._run_git("show", "HEAD:notes") == "final"
+
+    @pytest.mark.asyncio
+    async def test_service_honors_size_limit_with_shell_git_options(
+        self, temp_workspace, temp_storage, monkeypatch
+    ):
+        monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=10
+        )
+        assert await service.initialize()
+        path = os.path.join(temp_workspace, "notes.txt")
+        with open(path, "wb") as f:
+            f.write(b"short")
+        assert (await service.save("initial")).success
+
+        with open(path, "wb") as f:
+            f.write(b"note " * 30)
+        assert (await service.save("later", allow_empty=True)).success
+        assert await service._run_git("show", "HEAD:notes.txt") == "short"
+
+    @pytest.mark.asyncio
+    async def test_service_restores_replacement_when_nested_file_is_saved(
+        self, temp_workspace, temp_storage
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=1000
+        )
+        assert await service.initialize()
+        path = os.path.join(temp_workspace, "notes")
+        with open(path, "wb") as f:
+            f.write(b"draft")
+        older = await service.save("file")
+        assert older.success
+
+        os.remove(path)
+        os.mkdir(path)
+        with open(os.path.join(path, "draft.txt"), "wb") as f:
+            f.write(b"saved draft " * 20)
+        assert (await service.save("directory")).success
+        service.config.max_file_size = 10
+
+        assert (await service.restore(older.checkpoint.id)).success
+        with open(path, "rb") as f:
+            assert f.read() == b"draft"
+
+    @pytest.mark.asyncio
     async def test_service_oversized_tracked_file_not_recorded_as_deleted(
         self, temp_workspace, temp_storage
     ):
