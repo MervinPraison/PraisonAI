@@ -143,11 +143,43 @@ def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_model
 
     assert out == "8"
     assert len(recorder.requests) == 2
+    from praisonaiagents.llm.model_capabilities import is_gpt6_model
+
     for req in recorder.requests:
-        assert "temperature" not in req
-        assert "top_p" not in req
         assert "max_tokens" not in req
         assert req.get("max_completion_tokens") == 256
+        if is_gpt6_model(model_name):
+            # GPT-6 Chat Completions requires reasoning_effort="none" when tools or
+            # custom sampling are passed without an explicit non-none effort.
+            assert req.get("reasoning_effort") == "none"
+        else:
+            assert "temperature" not in req
+            assert "top_p" not in req
+
+
+def test_start_stream_strips_sampling_for_gpt6_with_explicit_high_reasoning():
+    streams = [[_chunk(content="ok"), _chunk(finish_reason="stop")]]
+    agent, recorder = _make_streaming_agent("gpt-6.2-sol", streams)
+
+    out = "".join(
+        agent.start(
+            "think hard",
+            stream=True,
+            reasoning_effort="high",
+            temperature=0.7,
+            top_p=0.8,
+            max_tokens=128,
+        )
+    )
+
+    assert out == "ok"
+    assert len(recorder.requests) == 1
+    req = recorder.requests[0]
+    assert req.get("reasoning_effort") == "high"
+    assert "temperature" not in req
+    assert "top_p" not in req
+    assert "max_tokens" not in req
+    assert req.get("max_completion_tokens") == 128
 
 
 # 3. Reasoning deltas emitted to self.stream_emitter on initial + post-tool streams

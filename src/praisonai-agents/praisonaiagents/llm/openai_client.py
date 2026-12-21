@@ -408,8 +408,8 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
     if has_reasoning_params or bool(params.get("tools")) or "reasoning_effort" in params:
-        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
-        if is_gpt6_luna_model(model):
+        from .model_capabilities import is_gpt6_model, is_reasoning_model
+        if is_gpt6_model(model):
             effort = params.get("reasoning_effort")
             if isinstance(effort, str):
                 effort_lower = effort.strip().lower()
@@ -1305,8 +1305,8 @@ class OpenAIClient:
         reasoning_effort = kwargs.get("reasoning_effort")
         if reasoning_effort:
             if isinstance(reasoning_effort, str):
-                from .model_capabilities import is_gpt6_luna_model
-                if is_gpt6_luna_model(model):
+                from .model_capabilities import is_gpt6_model
+                if is_gpt6_model(model):
                     effort_lower = reasoning_effort.strip().lower()
                     if effort_lower == "off":
                         reasoning_effort = "none"

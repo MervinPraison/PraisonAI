@@ -73,6 +73,27 @@ class TestModelCapabilitiesGpt6Luna:
     def test_is_gpt6_luna_model_non_luna(self, model):
         assert mc.is_gpt6_luna_model(model) is False
 
+    @pytest.mark.parametrize(
+        "model",
+        LUNA_VARIANTS
+        + [
+            "gpt-6",
+            "openai/gpt-6",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "openai/gpt-6.2-sol",
+            "azure/gpt-6.2-sol",
+            "gpt-6.2-sol-2026-11-01",
+            "gpt-6.2-astra",
+        ],
+    )
+    def test_is_gpt6_model_variants(self, model):
+        assert mc.is_gpt6_model(model) is True
+
+    @pytest.mark.parametrize("model", ["gpt-5", "gpt-4o", "gpt-60", "o3", "", None])
+    def test_is_gpt6_model_non_gpt6(self, model):
+        assert mc.is_gpt6_model(model) is False
+
     @pytest.mark.parametrize("model", LUNA_VARIANTS + ["gpt-6", "openai/gpt-6"])
     def test_is_reasoning_model_and_fallbacks_without_litellm(self, model, no_litellm):
         assert mc.is_reasoning_model(model) is True
@@ -143,7 +164,13 @@ class TestResponsesApiSupport:
         p_min = client._build_responses_input(msgs, "openai/gpt-6-luna", reasoning_effort="minimal")
         assert p_min["reasoning"] == {"effort": "low"}
 
-        # Non-Luna reasoning models pass through untouched
+        p_sol_off = client._build_responses_input(msgs, "gpt-6.2-sol", reasoning_effort="off")
+        assert p_sol_off["reasoning"] == {"effort": "none"}
+
+        p_sol_min = client._build_responses_input(msgs, "openai/gpt-6.2-sol", reasoning_effort="minimal")
+        assert p_sol_min["reasoning"] == {"effort": "low"}
+
+        # Non-GPT-6 reasoning models pass through untouched
         p_other = client._build_responses_input(msgs, "gpt-5", reasoning_effort="minimal")
         assert p_other["reasoning"] == {"effort": "minimal"}
 
@@ -219,10 +246,11 @@ class TestNormalizeChatParamsGpt6Luna:
         assert params["max_completion_tokens"] == 200
         assert "reasoning_effort" not in params
 
-    def test_tools_inject_reasoning_effort_none(self):
+    @pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"])
+    def test_tools_inject_reasoning_effort_none(self, model):
         params = _normalize_chat_params(
             {
-                "model": "gpt-6-luna",
+                "model": model,
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [SAMPLE_TOOL],
             }
@@ -348,11 +376,12 @@ class TestStructuredOutputParse:
 class TestLLMChatCompletionsGpt6Luna:
     """LLM._build_completion_params for gpt-6-luna and gpt-6* via LiteLLM."""
 
-    def test_gpt6_luna_with_tools_sets_reasoning_effort_none_and_allowed_params(self):
+    @pytest.mark.parametrize("model", ["openai/gpt-6-luna", "openai/gpt-6.2-sol", "openai/gpt-6.1-terra"])
+    def test_gpt6_luna_with_tools_sets_reasoning_effort_none_and_allowed_params(self, model):
         pytest.importorskip("litellm")
         from praisonaiagents.llm.llm import LLM
 
-        llm = LLM(model="openai/gpt-6-luna")
+        llm = LLM(model=model)
         params = llm._build_completion_params(
             messages=[{"role": "user", "content": "hi"}],
             tools=[SAMPLE_TOOL],
@@ -419,10 +448,12 @@ class TestThinkingEffortGpt6Luna:
 
     def test_gpt6_luna_never_sends_minimal(self):
         assert resolve_reasoning_params("minimal", "gpt-6-luna") == {"reasoning_effort": "low"}
+        assert resolve_reasoning_params("minimal", "gpt-6.2-sol") == {"reasoning_effort": "low"}
         assert resolve_reasoning_params(2000, "openai/gpt-6-luna") == {"reasoning_effort": "low"}
 
     def test_gpt6_luna_off_maps_to_none(self):
         assert resolve_reasoning_params("off", "gpt-6-luna") == {"reasoning_effort": "none"}
+        assert resolve_reasoning_params("off", "gpt-6.2-sol") == {"reasoning_effort": "none"}
         assert resolve_reasoning_params("off", "azure/gpt-6-luna") == {"reasoning_effort": "none"}
         # Existing models remain no-ops for "off"
         assert resolve_reasoning_params("off", "gpt-5") == {}
