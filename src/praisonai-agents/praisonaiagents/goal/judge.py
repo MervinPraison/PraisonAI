@@ -140,8 +140,25 @@ def _verdict_from_data(data: dict) -> Optional[Tuple[str, str]]:
             return None
         return verdict, str(data.get("reason", "")).strip()
     if "done" in data:
-        verdict = "done" if bool(data.get("done")) else "continue"
-        return verdict, str(data.get("reason", "")).strip()
+        done = _parse_done(data.get("done"))
+        if done is None:
+            return None  # ambiguous -> treated as unparseable
+        return ("done" if done else "continue"), str(data.get("reason", "")).strip()
+    return None
+
+
+def _parse_done(raw) -> Optional[bool]:
+    """Read the legacy ``done`` flag; only an unambiguous value counts."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in ("true", "yes", "done"):
+            return True
+        if word in ("false", "no", "continue"):
+            return False
     return None
 
 

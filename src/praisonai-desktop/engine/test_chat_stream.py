@@ -11,13 +11,17 @@ The agent is stubbed. These tests never reach a provider and never need a key:
 the point is what the engine does with a given stream, not what a model says.
 """
 
+import concurrent.futures
+import contextvars
 import json
+import logging
 import os
 import pathlib
 import shutil
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -534,6 +538,425 @@ class ImageAttachmentsReachTheModel(unittest.TestCase):
                       "a text attachment stopped reaching the prompt")
         self.assertIsNone(agent.seen_attachments,
                           "a text file was mis-routed to the multimodal path")
+
+
+class ContextVarEmitterPropagation(unittest.TestCase):
+    """Worker threads spawned with copy_context must inherit the SSE emitter."""
+
+    def setUp(self):
+        self._orig_settings = server.load_settings
+        server.load_settings = lambda: dict(self._orig_settings(), approval_mode="ask")
+        server._clear_emitter()
+        server._tool_queue().clear()
+
+    def tearDown(self):
+        server.load_settings = self._orig_settings
+        server._clear_emitter()
+        server._tool_queue().clear()
+
+    def _builtin(self, name):
+        for fn in server._builtin_tools():
+            if fn.__name__ == name:
+                return fn
+        self.fail(f"missing builtin tool: {name}")
+
+    def test_gate_emits_approval_request_from_executor_worker_thread(self):
+        emitted = []
+        lock = threading.Lock()
+
+        def fake_emit(event, payload):
+            with lock:
+                emitted.append((event, payload))
+            if event == "approval_request":
+                threading.Thread(
+                    target=lambda: server.resolve_approval(payload["approval_id"], "allow"),
+                    daemon=True,
+                ).start()
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+            fh.write("worker-thread-ok")
+            file_path = fh.name
+        self.addCleanup(lambda: os.unlink(file_path))
+
+        server._set_emitter(fake_emit)
+        ctx = contextvars.copy_context()
+        read_file = self._builtin("read_file")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(ctx.run, read_file, file_path).result(timeout=10)
+
+        self.assertEqual(result, "worker-thread-ok")
+        approvals = [p for e, p in emitted if e == "approval_request"]
+        self.assertEqual(len(approvals), 1, f"expected approval_request from worker thread, got {emitted}")
+        self.assertEqual(approvals[0]["name"], "read_file")
+
+
+class OnToolCallHardening(unittest.TestCase):
+    """Fallback _on_tool_call parses legacy messages, skips pre-calls, and flags errors."""
+
+    def setUp(self):
+        server._reset_tool_queue()
+        self._live_tok = server._current_live_tools.set({"seen": False, "count": 0})
+
+    def tearDown(self):
+        server._current_live_tools.reset(self._live_tok)
+        server._tool_queue().clear()
+
+    def test_ignores_pre_call_notice_without_output(self):
+        server._on_tool_call(message="Calling function: list_directory", tool_name=None, tool_output=None)
+        self.assertEqual(server._tool_queue(), [])
+
+    def test_extracts_name_and_output_from_returned_message(self):
+        server._on_tool_call(
+            message="Function list_directory returned: f README.md",
+            tool_name=None,
+            tool_output=None,
+        )
+        q = server._tool_queue()
+        self.assertEqual(len(q), 1)
+        self.assertEqual(q[0]["name"], "list_directory")
+        self.assertEqual(q[0]["output"], "f README.md")
+        self.assertTrue(q[0]["ok"])
+
+    def test_marks_declined_and_error_outputs_not_ok(self):
+        for err_text in (
+            "The user declined this tool call.",
+            "No such file: /tmp/missing.txt",
+            "Not a directory: /tmp/notadir",
+            "No workspace folder is open. Ask the user to open a folder in the Workspace pane or provide an absolute path.",
+            "Fetch failed: URLError: refused",
+            "Web search failed: TimeoutError: timed out",
+            "File too large (999999 bytes); read a smaller file.",
+        ):
+            server._tool_queue().clear()
+            server._on_tool_call(
+                message=f"Function read_file returned: {err_text}",
+                tool_name=None,
+                tool_output=None,
+            )
+            q = server._tool_queue()
+            self.assertEqual(len(q), 1)
+            self.assertFalse(q[0]["ok"], f"expected ok=False for {err_text!r}")
+
+
+class LiveStreamEmitterIntegration(unittest.TestCase):
+    """agent.stream_emitter streams reasoning & tool events live without duplicating _on_tool_call."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        server._agents.clear()
+        server._tool_queue().clear()
+        self.chat_id = f"live-{self._testMethodName}"
+
+    def _chat(self, prompt="list files"):
+        body = json.dumps({"prompt": prompt, "chat_id": self.chat_id, "session": self.chat_id}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/chat", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        frames, kind = [], None
+        with urllib.request.urlopen(req, timeout=30) as response:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                if line.startswith("event: "):
+                    kind = line[7:]
+                elif line.startswith("data: ") and kind:
+                    frames.append((kind, json.loads(line[6:] or "{}")))
+                    kind = None
+        return frames
+
+    def test_live_stream_emitter_emits_reasoning_and_tools_once(self):
+        class FakeEmitter:
+            def __init__(self):
+                self.callbacks = []
+
+            def add_callback(self, cb):
+                self.callbacks.append(cb)
+
+            def remove_callback(self, cb):
+                if cb in self.callbacks:
+                    self.callbacks.remove(cb)
+
+            def fire(self, ev):
+                for cb in list(self.callbacks):
+                    cb(ev)
+
+        def _ev(name, **kwargs):
+            return types.SimpleNamespace(type=types.SimpleNamespace(name=name), **kwargs)
+
+        emitter = FakeEmitter()
+
+        class LiveStubAgent:
+            def __init__(self):
+                self.stream_emitter = emitter
+                self.chat_history = []
+
+            def _append_to_chat_history(self, m):
+                self.chat_history.append(m)
+
+            def start(self, prompt, stream=True, **kwargs):
+                # Emit reasoning deltas
+                emitter.fire(_ev("DELTA_TEXT", content="Step 1. ", is_reasoning=True))
+                emitter.fire(_ev("DELTA_TEXT", content="Step 2.", is_reasoning=True))
+                # Emit two drafting deltas for the same call (must emit tool_drafting once)
+                emitter.fire(_ev("DELTA_TOOL_CALL", tool_call={"index": 0, "id": "call_1", "name": "list_directory", "arguments": ""}))
+                emitter.fire(_ev("DELTA_TOOL_CALL", tool_call={"index": 0, "id": "call_1", "name": "list_directory", "arguments": "{\"path\":\".\"}"}))
+                # Simulate pre-call display_tool_call + live TOOL_CALL_START + TOOL_CALL_RESULT + post-call display_tool_call
+                server._on_tool_call(message="Calling function: list_directory", tool_name=None, tool_output=None)
+                emitter.fire(_ev("TOOL_CALL_START", tool_call={"id": "call_1", "name": "list_directory", "arguments": {"path": "."}}))
+                emitter.fire(_ev(
+                    "TOOL_CALL_RESULT",
+                    tool_call={"id": "call_1", "name": "list_directory", "arguments": {"path": "."}, "result": "/proj:\nf README.md"},
+                    metadata={"duration_ms": 40.0},
+                ))
+                server._on_tool_call(message="Function list_directory returned: /proj:\nf README.md", tool_name=None, tool_output=None)
+                yield "Found:\n"
+                yield "- README.md"
+
+        server._agents[self.chat_id] = LiveStubAgent()
+        frames = self._chat("what files exist?")
+
+        # Callback must be detached after the turn
+        self.assertEqual(emitter.callbacks, [], "stream_emitter callback leaked after turn")
+
+        reasoning_frames = [d["text"] for k, d in frames if k == "reasoning"]
+        drafting_frames = [d for k, d in frames if k == "tool_drafting"]
+        call_frames = [d for k, d in frames if k == "tool_call"]
+        result_frames = [d for k, d in frames if k == "tool_result"]
+
+        self.assertEqual("".join(reasoning_frames), "Step 1. Step 2.")
+        self.assertEqual(len(drafting_frames), 1)
+        self.assertEqual(drafting_frames[0]["name"], "list_directory")
+        self.assertEqual(len(call_frames), 1, f"duplicate tool_call frames: {call_frames}")
+        self.assertEqual(call_frames[0]["call_id"], "call_1")
+        self.assertEqual(call_frames[0]["args"], {"path": "."})
+        self.assertEqual(len(result_frames), 1, f"duplicate tool_result frames: {result_frames}")
+        self.assertEqual(result_frames[0]["call_id"], "call_1")
+        self.assertTrue(result_frames[0]["ok"])
+        self.assertEqual(result_frames[0]["seconds"], 0.04)
+
+        # Verify persisted chat carries multiline content, reasoning, tools, and usage
+        stored = server.load_chat(self.chat_id)
+        assistant = stored["messages"][-1]
+        self.assertEqual(assistant["content"], "Found:\n- README.md")
+        self.assertEqual(assistant["reasoning"], "Step 1. Step 2.")
+        self.assertEqual(len(assistant["tools"]), 1)
+        self.assertEqual(assistant["tools"][0]["call_id"], "call_1")
+        self.assertEqual(assistant["tools"][0]["name"], "list_directory")
+        self.assertIn("chars", assistant["usage"])
+        self.assertIn("seconds", assistant["usage"])
+        self.assertIn("ttft", assistant["usage"])
+
+
+class WorkspaceBuiltinToolsAndPrompt(unittest.TestCase):
+    """list_directory / read_file resolve relative paths against the open workspace."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self._orig_settings = server.load_settings
+        server.load_settings = lambda: dict(self._orig_settings(), approval_mode="never")
+        self._ws_dir = pathlib.Path(tempfile.mkdtemp(prefix="praison-ws-tools-")).resolve()
+        (self._ws_dir / "README.md").write_text("hello workspace\nline 2", encoding="utf-8")
+        (self._ws_dir / "sub").mkdir()
+        (self._ws_dir / "bin.dat").write_bytes(b"\x89PNG\x00\x01\x02")
+        server.save_workspace("")
+        server._agents.clear()
+        server._tool_queue().clear()
+
+    def tearDown(self):
+        server.save_workspace("")
+        server.load_settings = self._orig_settings
+        shutil.rmtree(self._ws_dir, ignore_errors=True)
+
+    def _builtin(self, name):
+        for fn in server._builtin_tools():
+            if fn.__name__ == name:
+                return fn
+        self.fail(f"missing builtin tool: {name}")
+
+    def test_list_directory_dot_requires_open_workspace(self):
+        out = self._builtin("list_directory")(".")
+        self.assertIn("No workspace folder is open", out)
+
+    def test_list_directory_dot_lists_open_workspace_root(self):
+        server.save_workspace(str(self._ws_dir))
+        out = self._builtin("list_directory")(".")
+        self.assertTrue(out.startswith(f"{self._ws_dir}:\n"), f"missing header: {out!r}")
+        self.assertIn("d sub", out)
+        self.assertIn("f README.md", out)
+
+    def test_read_file_relative_uses_open_workspace_and_guards_binary(self):
+        self.assertIn("No workspace folder is open", self._builtin("read_file")("README.md"))
+        server.save_workspace(str(self._ws_dir))
+        self.assertEqual(self._builtin("read_file")("README.md"), "hello workspace\nline 2")
+        self.assertIn("Binary file:", self._builtin("read_file")("bin.dat"))
+
+    def test_chat_injects_workspace_into_turn_prompt_only(self):
+        server.save_workspace(str(self._ws_dir))
+        agent = StubAgent(chunks=["ok"])
+        cid = "ws-prompt-test"
+        server._agents[cid] = agent
+        body = json.dumps({"prompt": "summarize readme", "chat_id": cid, "session": cid}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/chat", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+        self.assertIn(f"[Open workspace folder: {self._ws_dir}]", agent.seen_prompt)
+        self.assertIn("summarize readme", agent.seen_prompt)
+        # Persisted user prompt must stay clean
+        stored = server.load_chat(cid)
+        self.assertEqual(stored["messages"][0]["content"], "summarize readme")
+
+
+class PersistenceAndEngineLog(unittest.TestCase):
+    """_persist round-trips rich metadata, list_chats handles bad updated, and log() writes engine.log."""
+
+    def test_persist_and_load_chat_round_trip_rich_fields(self):
+        cid = "persist-rich-test"
+        tools = [{
+            "call_id": "c1",
+            "name": "read_file",
+            "args": {"path": "a.txt"},
+            "ok": True,
+            "output": "line1\nline2",
+            "seconds": 0.12,
+        }]
+        usage = {"chars": 15, "seconds": 0.45, "ttft": 0.1}
+        idx = server._persist(
+            cid,
+            "show a.txt",
+            ["Line A\n", "Line B\n", "Line C"],
+            reasoning="Let me read a.txt first.",
+            tools=tools,
+            usage=usage,
+        )
+        self.assertEqual(idx, 0)
+        chat = server.load_chat(cid)
+        msg = chat["messages"][1]
+        self.assertEqual(msg["content"], "Line A\nLine B\nLine C")
+        self.assertEqual(msg["reasoning"], "Let me read a.txt first.")
+        self.assertEqual(msg["tools"], tools)
+        self.assertEqual(msg["usage"], usage)
+        self.addCleanup(lambda: (server.CHATS_DIR / f"{cid}.json").unlink(missing_ok=True))
+
+    def test_persist_truncates_oversized_tool_output_and_blocks_workspace_escape(self):
+        cid = "persist-cap-test"
+        self.addCleanup(lambda: (server.CHATS_DIR / f"{cid}.json").unlink(missing_ok=True))
+        huge = "X" * 35_000 + "TAIL-MARKER"
+        server._persist(
+            cid,
+            "read huge",
+            ["done"],
+            tools=[{"call_id": "c1", "name": "read_file", "args": {"path": "big.log"}, "ok": True, "output": huge, "seconds": 0.1}],
+        )
+        saved_out = server.load_chat(cid)["messages"][1]["tools"][0]["output"]
+        self.assertTrue(saved_out.startswith("... [truncated]\n"))
+        self.assertTrue(saved_out.endswith("TAIL-MARKER"))
+        self.assertLessEqual(len(saved_out), server._MAX_PERSISTED_TOOL_OUTPUT + 32)
+
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="praison-ws-escape-"))
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        server.save_workspace(str(ws))
+        self.addCleanup(lambda: server.save_workspace(""))
+        tools = {fn.__name__: fn for fn in server._builtin_tools()}
+        esc_read = tools["read_file"]("../outside.txt")
+        esc_list = tools["list_directory"]("..")
+        self.assertIn("Path escapes open workspace folder", esc_read)
+        self.assertIn("Path escapes open workspace folder", esc_list)
+        self.assertTrue(server._tool_output_is_error(esc_read))
+        self.assertTrue(server._tool_output_is_error(esc_list))
+
+    def test_list_chats_tolerates_non_numeric_updated(self):
+        bad_path = server.CHATS_DIR / "bad-updated.json"
+        server.CHATS_DIR.mkdir(parents=True, exist_ok=True)
+        bad_path.write_text(
+            json.dumps({"id": "bad-updated", "title": "Odd", "updated": None, "messages": []}),
+            encoding="utf-8",
+        )
+        self.addCleanup(lambda: bad_path.unlink(missing_ok=True))
+        chats = server.list_chats()
+        ids = [c["id"] for c in chats]
+        self.assertIn("bad-updated", ids)
+
+    def test_engine_log_receives_log_output(self):
+        marker = "engine-log-regression-marker-9281"
+        server.log(marker)
+        log_file = pathlib.Path(server.DATA_DIR) / "engine.log"
+        self.assertTrue(log_file.is_file(), "DATA_DIR/engine.log was not created")
+        self.assertIn(marker, log_file.read_text(encoding="utf-8"))
+
+    def test_capture_is_scoped_to_request_thread(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        other_done = threading.Event()
+        entered = threading.Event()
+
+        class EmptyAgent:
+            chat_history = []
+
+            def _append_to_chat_history(self, m):
+                self.chat_history.append(m)
+
+            def start(self, prompt, stream=True, **kwargs):
+                entered.set()
+                other_done.wait(timeout=5)
+                if False:
+                    yield ""
+
+        cid = "capture-thread-scope"
+        server._agents[cid] = EmptyAgent()
+        self.addCleanup(lambda: server._agents.pop(cid, None))
+
+        def noisy_other_thread():
+            entered.wait(timeout=5)
+            logging.getLogger("other.thread").error("UNRELATED-THREAD-401-API-KEY")
+            other_done.set()
+
+        bg = threading.Thread(target=noisy_other_thread, daemon=True)
+        bg.start()
+
+        body = json.dumps({"prompt": "hi", "chat_id": cid, "session": cid}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/chat", data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        frames, kind = [], None
+        with urllib.request.urlopen(req, timeout=30) as response:
+            for raw in response:
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                if line.startswith("event: "):
+                    kind = line[7:]
+                elif line.startswith("data: ") and kind:
+                    frames.append((kind, json.loads(line[6:] or "{}")))
+                    kind = None
+        bg.join(timeout=5)
+        errors = [d for k, d in frames if k == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].get("kind"), "empty", f"leaked other-thread error: {errors}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Browser team chat: run a gateway config's room in the dashboard chat.
 
-``praisonai-bot claw --config team-chat.yaml`` loads the same file that
+``praisonai-bot dashboard --config team-chat.yaml`` loads the same file that
 ``praisonai-bot gateway start --config`` uses, builds its agents and its first
 ``rooms:`` entry, and shows each member's turn in the chat under that member's
 name. No channel tokens are needed: the room runs on its own, without Telegram.

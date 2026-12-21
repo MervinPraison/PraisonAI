@@ -1,0 +1,19 @@
+{
+  "request_id": "req-confirm-001",
+  "reason": "Click Submit Payment in Safari",
+  "app_name": "Safari",
+  "anchor_norm": {
+    "x": 500.0,
+    "y": 400.0
+  },
+  "timeout_s": 30.0,
+  "display_id": "display-main",
+  "action_id": "req-confirm-001",
+  "summary": "Click Submit Payment in Safari",
+  "target_app": "Safari",
+  "x": 720.0,
+  "y": 360.0,
+  "grace_ms": 300,
+  "locale": "en-US",
+  "session_sigil": "A7F2"
+}

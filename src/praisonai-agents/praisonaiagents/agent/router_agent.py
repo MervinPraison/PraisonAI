@@ -7,7 +7,7 @@ model selection based on task characteristics.
 
 import os
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, Any, Union
 from .agent import Agent
@@ -244,8 +244,12 @@ class RouterAgent(Agent):
         config = self.available_models.get(model_name) or {}
         base_params = dict(getattr(self, '_llm_init_params', None) or {})
         primary = base_params.get('model') or self._base_llm
-        same_provider = self._is_same_provider(primary, model_name)
-        if not same_provider:
+        primary_endpoint = base_params.get("base_url") or self._base_url
+        inherits_provider_settings = (
+            self._is_same_provider(primary, model_name)
+            and config.get("base_url", primary_endpoint) == primary_endpoint
+        )
+        if not inherits_provider_settings:
             for key in ('base_url', 'api_key', 'auth'):
                 base_params.pop(key, None)
 
@@ -255,7 +259,12 @@ class RouterAgent(Agent):
             'stream': self.stream,
         }
         llm_config.update(base_params)
-        if same_provider:
+        # An explicit router endpoint is shared across its configured models.
+        # Inherited authentication stays with its provider and endpoint.
+        uses_shared_endpoint = (
+            self._base_url is not None and config.get("base_url", self._base_url) == self._base_url
+        )
+        if inherits_provider_settings or uses_shared_endpoint:
             if self._base_url is not None and 'base_url' not in llm_config:
                 llm_config['base_url'] = self._base_url
             if self._api_key is not None and 'api_key' not in llm_config:
@@ -307,8 +316,10 @@ class RouterAgent(Agent):
         }
 
     def _get_next_fallback_model(self, fallback_index):
-        """Return the next fallback model excluding the currently active model."""
-        candidates = [m for m in (getattr(self, 'fallback_models', None) or []) if m != self.llm]
+        """Return the indexed fallback, excluding the original model for the turn."""
+        state = self._active_turn_state()
+        original_model = state["original_model"] if state is not None else self.llm
+        candidates = [m for m in (getattr(self, 'fallback_models', None) or []) if m != original_model]
         if fallback_index >= len(candidates):
             return None
         return candidates[fallback_index]
@@ -343,6 +354,7 @@ class RouterAgent(Agent):
         """Scope model selection to the current turn without mutating shared agent state."""
         prev = _TURN_MODEL_STATE.get()
         state = self._build_turn_model_state(model_name)
+        state["original_model"] = model_name
         updated = {**(prev or {}), id(self): state}
         token = _TURN_MODEL_STATE.set(updated)
         try:
@@ -389,17 +401,27 @@ class RouterAgent(Agent):
         if tools:
             tool_names = [t.__name__ if hasattr(t, '__name__') else str(t) for t in tools]
 
-        allowed_models = list(self.available_models.keys()) if self.available_models else None
-
-        # Use router to select model within the configured models
-        selected_model = self.model_router.select_model(
-            task_description=task_description,
-            required_capabilities=required_capabilities,
-            tools_required=tool_names,
-            context_size=context_size,
-            budget_conscious=budget_conscious,
-            allowed_models=allowed_models,
-        )
+        selection = {
+            "required_capabilities": required_capabilities,
+            "tools_required": tool_names,
+            "context_size": context_size,
+            "budget_conscious": budget_conscious,
+        }
+        select_model = self.model_router.select_model
+        if getattr(select_model, "__func__", None) is ModelRouter.select_model:
+            # Limit the built-in policy to declared profiles. Injected selectors
+            # own their policy and keep the established select_model signature.
+            configured_models = list(self.available_models)
+            if len(configured_models) == 1 and self.model_router.cost_threshold is None:
+                model = configured_models[0]
+                if self.model_router.get_model_info(model) is None:
+                    # A single explicit model needs no profile to rank it.
+                    return model
+            selected_model = self.model_router._select_model(
+                task_description, allowed_models=configured_models, **selection
+            )
+        else:
+            selected_model = select_model(task_description=task_description, **selection)
 
         if self.available_models and selected_model not in self.available_models:
             logger.warning(f"Selected model {selected_model} not available, using fallback")
@@ -456,7 +478,7 @@ class RouterAgent(Agent):
     @serial_turn
     def chat(self, prompt: str, *args, **kwargs):
         """Route to the best configured model for this turn, then run Agent.chat()."""
-        selected_model = self._route(prompt, kwargs.get("tools"))
+        selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
         before_cost, before_tokens = self._run_spend()
         with self._turn_model(selected_model) as turn_state:
             result = super().chat(prompt, *args, **kwargs)
@@ -467,13 +489,40 @@ class RouterAgent(Agent):
     @serial_aturn
     async def achat(self, prompt: str, *args, **kwargs):
         """Async variant of routed chat() with turn-scoped model isolation."""
-        selected_model = self._route(prompt, kwargs.get("tools"))
+        selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
         before_cost, before_tokens = self._run_spend()
         with self._turn_model(selected_model) as turn_state:
             result = await super().achat(prompt, *args, **kwargs)
             effective_model = turn_state.get("effective_model") or selected_model
         self._record_usage(effective_model, before_cost, before_tokens)
         return result
+
+    def _start_stream_turn(self, prompt: str, **kwargs):
+        """Route the streamed turn inside its own context across generator yields."""
+        base_stream = super()._start_stream_turn
+
+        def routed_stream():
+            tools = kwargs.get("tools")
+            if isinstance(tools, list) and not tools:
+                tools = None  # Keep Agent streaming's default-tool fallback.
+            selected_model = self._route(prompt, tools)
+            before_cost, before_tokens = self._run_spend()
+            with self._turn_model(selected_model) as turn_state:
+                status = yield from base_stream(prompt, **kwargs)
+                effective_model = turn_state.get("effective_model") or selected_model
+            self._record_usage(effective_model, before_cost, before_tokens)
+            return status
+
+        context = copy_context()
+        stream = routed_stream()
+        sent = None
+        try:
+            while True:
+                sent = yield context.run(stream.send, sent)
+        except StopIteration as stop:
+            return stop.value
+        finally:
+            context.run(stream.close)
 
     def execute(
         self,
@@ -504,26 +553,14 @@ class RouterAgent(Agent):
         Returns:
             Dictionary containing usage statistics and cost estimates
         """
-        total_cost = 0.0
-        report = {
+        model_usage = {model: dict(stats) for model, stats in self.model_usage_stats.items()}
+        return {
             'agent_name': self.name,
             'routing_strategy': self.routing_strategy,
-            'model_usage': {}
+            'model_usage': model_usage,
+            'total_cost_estimate': sum(stats['cost'] for stats in model_usage.values()),
+            'total_calls': sum(stats['calls'] for stats in model_usage.values()),
         }
-        
-        for model, stats in self.model_usage_stats.items():
-            model_info = self.model_router.get_model_info(model)
-            if model_info and stats['tokens'] > 0:
-                cost = self.model_router.estimate_cost(model, stats['tokens'])
-                stats['cost'] = cost
-                total_cost += cost
-            
-            report['model_usage'][model] = stats
-        
-        report['total_cost_estimate'] = total_cost
-        report['total_calls'] = sum(s['calls'] for s in self.model_usage_stats.values())
-        
-        return report
     
     def _build_system_prompt(self, tools=None, **kwargs) -> str:
         """Build system prompt (inherited from parent but can be customized)."""

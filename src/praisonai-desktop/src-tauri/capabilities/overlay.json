@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Least-privilege capabilities for computer-use overlay webviews. Explicitly excludes opener:allow-open-url.",
+  "windows": ["computer-canvas", "computer-canvas-*", "computer-hud", "computer-confirm"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-set-content-protected"
+  ]
+}

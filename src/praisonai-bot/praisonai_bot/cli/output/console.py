@@ -20,7 +20,7 @@ from typing import Any
 class _FallbackOutputController:
     """Minimal stdout/stderr controller used when praisonai-code is absent."""
 
-    def print(self, message: str = "") -> None:
+    def print(self, message: str = "", *, markup: bool = False, emoji: bool = False) -> None:
         print(message)
 
     def print_info(self, message: str) -> None:

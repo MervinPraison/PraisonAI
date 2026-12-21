@@ -10,7 +10,8 @@ from praisonaiagents._logging import get_logger
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import IntEnum
-from .model_providers import DEFAULT_MODEL, resolve_provider
+from ..errors import PraisonAIError
+from .model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent import Agent
@@ -36,6 +37,10 @@ class ModelProfile:
     context_window: int
     supports_tools: bool = True
     supports_streaming: bool = True
+
+class _ModelSelectionError(ValueError, PraisonAIError):
+    """No configured profile supports a requested route."""
+
 
 class ModelRouter:
     """
@@ -89,6 +94,15 @@ class ModelRouter:
         ),
         
         # Mid-tier models for moderate complexity
+        ModelProfile(
+            name="gpt-4o",
+            provider="openai",
+            complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
+            cost_per_1k_tokens=0.00625,  # Average of $0.0025 input, $0.01 output
+            strengths=["reasoning", "code-generation", "general-purpose"],
+            capabilities=["text", "vision", "function-calling"],
+            context_window=128000
+        ),
         ModelProfile(
             name="claude-sonnet-5-5",
             provider="anthropic",
@@ -222,22 +236,6 @@ class ModelRouter:
         # Default to moderate
         return TaskComplexity.MODERATE
     
-    @staticmethod
-    def _neutral_profile(model_name: str) -> ModelProfile:
-        """Build a neutral default profile for a configured model not in the catalogue."""
-        provider = resolve_provider(model_name) or (
-            model_name.split("/", 1)[0] if "/" in model_name else "openai"
-        )
-        return ModelProfile(
-            name=model_name,
-            provider=provider,
-            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.VERY_COMPLEX),
-            cost_per_1k_tokens=0.003,
-            strengths=["general-purpose"],
-            capabilities=["text", "function-calling"],
-            context_window=128000,
-        )
-
     def _filter_candidates(
         self,
         pool: List[ModelProfile],
@@ -255,7 +253,7 @@ class ModelRouter:
             candidates = [m for m in candidates if m.supports_tools]
         if context_size:
             candidates = [m for m in candidates if m.context_window >= context_size]
-        if self.cost_threshold:
+        if self.cost_threshold is not None:
             candidates = [m for m in candidates if m.cost_per_1k_tokens <= self.cost_threshold]
         return candidates
 
@@ -266,7 +264,6 @@ class ModelRouter:
         tools_required: Optional[List[str]] = None,
         context_size: Optional[int] = None,
         budget_conscious: bool = True,
-        allowed_models: Optional[List[str]] = None,
     ) -> str:
         """
         Select the most appropriate model for a given task.
@@ -277,23 +274,32 @@ class ModelRouter:
             tools_required: List of tools that will be used
             context_size: Estimated context size needed
             budget_conscious: Whether to optimize for cost
-            allowed_models: Optional list of model names to restrict selection to
             
         Returns:
             Model name string to use
         """
+        return self._select_model(
+            task_description, required_capabilities, tools_required, context_size, budget_conscious
+        )
+
+    def _select_model(
+        self,
+        task_description: str,
+        required_capabilities: Optional[List[str]] = None,
+        tools_required: Optional[List[str]] = None,
+        context_size: Optional[int] = None,
+        budget_conscious: bool = True,
+        *,
+        allowed_models: Optional[List[str]] = None,
+    ) -> str:
+        """Select among declared profiles when RouterAgent limits the model pool."""
         # Analyze task complexity
         complexity = self.analyze_task_complexity(task_description, tools_required, context_size)
 
         if allowed_models is not None:
             allowed_names = list(dict.fromkeys(allowed_models))
-            if not allowed_names:
-                logger.warning("No allowed models configured, using default")
-                return self.default_model
-
             allowed_profiles = [
-                self._model_by_name.get(name) or self._neutral_profile(name)
-                for name in allowed_names
+                self._model_by_name[name] for name in allowed_names if name in self._model_by_name
             ]
             tier_matches = [
                 m for m in allowed_profiles
@@ -310,7 +316,7 @@ class ModelRouter:
                     allowed_profiles, required_capabilities, tools_required, context_size
                 )
                 if not fallback_pool:
-                    raise ValueError(
+                    raise _ModelSelectionError(
                         f"No allowed model in {allowed_names} satisfies the required constraints "
                         f"(capabilities={required_capabilities}, tools={bool(tools_required)}, "
                         f"context_size={context_size}, cost_threshold={self.cost_threshold})"

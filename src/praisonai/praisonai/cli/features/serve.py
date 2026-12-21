@@ -61,6 +61,95 @@ def _internal_error():
     )
 
 
+def _classify_agents_exception(exc: Exception) -> Optional[Dict[str, Any]]:
+    """Map provider failures to fixed HTTP payloads without internal details."""
+    from praisonaiagents.errors import LLMError
+    from praisonaiagents.llm.error_classifier import ErrorCategory, classify_error
+
+    seen = set()
+    current = exc
+    while isinstance(current, Exception) and id(current) not in seen:
+        seen.add(id(current))
+        # Only consider explicit causes. A local error can have a provider
+        # exception as implicit context simply because it was raised later.
+        provider_error = (
+            isinstance(current, LLMError)
+            or (getattr(current, "status_code", None) is not None and hasattr(current, "response"))
+            or any(
+                cls.__name__ in {"AuthenticationError", "PermissionDeniedError", "RateLimitError", "NotFoundError"}
+                for cls in type(current).__mro__
+            )
+        )
+        if not provider_error:
+            current = current.__cause__
+            continue
+
+        message = str(current).lower()
+        context = current.__context__
+        if (
+            type(current).__module__.startswith("litellm.")
+            and type(context).__module__.startswith("litellm.")
+            and getattr(current, "status_code", None) == 404
+            and getattr(context, "status_code", None) == 404
+        ):
+            # LiteLLM can drop the provider code while wrapping a 404. Use the
+            # underlying 404 only to recover model-specific details, so a
+            # missing endpoint or other resource does not imply model gating.
+            message += " " + str(context).lower()
+        if (
+            getattr(current, "code", None) == "model_not_found"
+            or getattr(current, "error_category", None) == "model_not_found"
+            or "model_not_found" in message
+            or "does not have access to model" in message
+            or ("the model `" in message and "does not exist" in message)
+        ):
+            return {
+                "status": 502,
+                "code": "model_not_entitled",
+                "error": (
+                    "Configured LLM model is unavailable for this API key. "
+                    "Set llm: in agents.yaml or PRAISONAI_MODEL to a model your project can use."
+                ),
+            }
+
+        category = classify_error(current)
+        if category == ErrorCategory.AUTH:
+            return {
+                "status": 502,
+                "code": "auth",
+                "error": "Authentication failed for the configured LLM provider",
+            }
+        if category == ErrorCategory.RATE_LIMIT:
+            return {
+                "status": 503,
+                "code": "rate_limit",
+                "error": "LLM provider rate limit exceeded",
+            }
+        current = current.__cause__
+
+    return None
+
+
+def _agents_invoke_error(exc: Exception):
+    """HTTP response for ``POST /agents`` failures: classified when possible,
+    otherwise opaque 500. Always logs the real cause under ``error_id``."""
+    from fastapi.responses import JSONResponse
+
+    classified = _classify_agents_exception(exc)
+    if classified is None:
+        return _internal_error()
+
+    error_id = _log_error_id()
+    return JSONResponse(
+        {
+            "error": classified["error"],
+            "code": classified["code"],
+            "error_id": error_id,
+        },
+        status_code=classified["status"],
+    )
+
+
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Env var carrying the JSON-serialised {"builder": name, "config": {...}} used by
@@ -362,7 +451,7 @@ Launch PraisonAI servers with unified discovery support.
 
         from fastapi import FastAPI, HTTPException, Request
         from fastapi.responses import JSONResponse
-        from pydantic import BaseModel, Field
+        from pydantic import BaseModel, Field, model_validator
         
         from praisonai.endpoints.discovery import (
             create_discovery_document,
@@ -459,12 +548,39 @@ Launch PraisonAI servers with unified discovery support.
         except ImportError as e:
             logging.getLogger(__name__).warning(f"Could not load agent invoke router: {e}")
         
-        # Request model. ``agent`` is accepted for backward/n8n compatibility but
-        # is not used to select a single role: POST /agents runs the full YAML
-        # workflow through the cached generator (see invoke_agents).
+        # Request model. ``message`` is an alias for ``query`` (same as
+        # ``_query_from_body`` / POST /agents/{name}). ``agent`` is accepted for
+        # backward/n8n compatibility but is not used to select a single role:
+        # POST /agents runs the full YAML workflow through the cached generator
+        # (see invoke_agents).
         class AgentQuery(BaseModel):
-            query: str = Field(..., max_length=_MAX_QUERY_CHARS)
+            query: str = Field("", max_length=_MAX_QUERY_CHARS)
+            message: Optional[str] = Field(None, max_length=_MAX_QUERY_CHARS)
             agent: Optional[str] = Field(None, max_length=256)  # Accepted for compatibility; ignored
+
+            @model_validator(mode="before")
+            @classmethod
+            def _ignore_unused_message(cls, data: Any) -> Any:
+                if isinstance(data, dict) and "message" in data:
+                    query, message = data.get("query"), data["message"]
+                    # A legacy request with an explicit blank query runs the YAML
+                    # default unless message is valid alias text.
+                    if isinstance(query, str) and (
+                        query or not isinstance(message, str) or len(message) > _MAX_QUERY_CHARS
+                    ):
+                        data = data.copy()
+                        data.pop("message")
+                return data
+
+            @model_validator(mode="after")
+            def _require_query_or_message(self):
+                if "query" not in self.model_fields_set and self.message is None:
+                    raise ValueError("Either 'query' or 'message' is required")
+                return self
+
+            @property
+            def resolved_query(self) -> str:
+                return self.query or self.message or ""
         
         # Create endpoint for agents
         path = config["path"]
@@ -521,13 +637,13 @@ Launch PraisonAI servers with unified discovery support.
                     raise HTTPException(status_code=400, detail="Invalid request")
                 query = _query_from_body(body)
             else:
-                query = query_data.query
+                query = query_data.resolved_query
 
             try:
                 result = await _run_query(request, query)
                 return {"response": result}
-            except Exception:
-                return _internal_error()
+            except Exception as exc:
+                return _agents_invoke_error(exc)
 
         # Add simple /agents/{agent_name} endpoint for n8n compatibility. The
         # path segment is accepted as a compatibility alias only: it runs the
@@ -554,15 +670,22 @@ Launch PraisonAI servers with unified discovery support.
             try:
                 result = await _run_query(request, query)
                 return {"response": str(result)}
-            except Exception:
-                return _internal_error()
+            except Exception as exc:
+                return _agents_invoke_error(exc)
         
         # Add endpoint to discovery
         discovery.add_endpoint(EndpointInfo(
             name=path.lstrip("/"),
             description="Invoke agents workflow",
             provider_type="agents-api",
-            input_schema={"type": "object", "properties": {"query": {"type": "string"}, "agent": {"type": "string", "description": "Accepted for compatibility; ignored"}}},
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "message": {"type": "string", "description": "Alias for query"},
+                    "agent": {"type": "string", "description": "Accepted for compatibility; ignored"},
+                },
+            },
             streaming=["none"],
         ))
         
@@ -573,7 +696,13 @@ Launch PraisonAI servers with unified discovery support.
                 "agent_name does not select an individual role"
             ),
             provider_type="agents-api",
-            input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "message": {"type": "string", "description": "Alias for query"},
+                },
+            },
             streaming=["none"],
         ))
         
@@ -1089,8 +1218,8 @@ Launch PraisonAI servers with unified discovery support.
                 query = _query_from_body(body)
                 try:
                     return {"response": await run_query(query)}
-                except Exception:
-                    return _internal_error()
+                except Exception as exc:
+                    return _agents_invoke_error(exc)
 
             self._add_a2a_route(app, run_query)
             discovery.add_provider(ProviderInfo(

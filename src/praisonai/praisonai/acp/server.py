@@ -80,6 +80,7 @@ class ACPServer:
         # Create a workspace-scoped default agent.
         try:
             from praisonaiagents import Agent
+            from praisonaiagents.llm.model_providers import DEFAULT_MODEL
             tools = self._filter_workspace_tools(
                 self._load_workspace_tools(workspace)
             )
@@ -90,7 +91,7 @@ class ACPServer:
                     "provided tools to inspect and modify files when permitted. "
                     "Keep all file operations inside the workspace."
                 ),
-                model=self.config.model or "gpt-4o-mini",
+                model=self.config.model or DEFAULT_MODEL,
                 tools=tools,
                 output="minimal",
                 approval=True if self.config.approval_mode == "auto" else False,

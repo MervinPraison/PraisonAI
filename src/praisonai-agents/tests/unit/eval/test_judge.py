@@ -78,6 +78,31 @@ class TestJudgeClass:
         judge = Judge(criteria="Response is helpful")
         assert judge.criteria == "Response is helpful"
     
+    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
+    def test_missing_score_does_not_use_the_scale(self, mock_litellm):
+        from praisonaiagents.eval import Judge
+
+        message = mock_litellm.return_value.completion.return_value.choices[0].message
+        judge = Judge(threshold=1.0)
+        for value in (
+            "N/A (out of 10)", "/10", "[**N/A** / 10]", "[\u00a0/10]",
+            "[1-10]", "10-12", "8.5-9", "[**8.5** – 9]", "[8.5 - **9**]",
+            "[8.5] – [9]", "(8.5)-(9)",
+        ):
+            message.content = f"SCORE: {value}\nREASONING: Insufficient evidence"
+            result = judge.run(output="unknown", expected="4")
+            assert result.passed is False
+            assert result.reasoning == "Insufficient evidence"
+
+        for value in (
+            "8.5/10", "[8.5]", "[**8.5**]", "(`8.5`/10)", "[\u00a08.5]",
+            "8.5 - clear", '"8.5"', "'8.5'", "8.5 (-1 penalty)", "[8.5] [-1 penalty]",
+        ):
+            message.content = f"**SCORE:** {value}\nREASONING: Good match"
+            result = judge.run(output="4", expected="4")
+            assert result.passed is True
+            assert result.score == 8.5
+
     def test_judge_with_model(self):
         """Judge should accept model parameter."""
         from praisonaiagents.eval import Judge

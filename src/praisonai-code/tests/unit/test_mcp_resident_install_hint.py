@@ -2,7 +2,7 @@
 
 praisonai-code does not depend on praisonai-mcp. Typed by name, an MCP
 command must print a one-line install hint and exit 1: no traceback, no
-"No such command", and it stays out of ``--help``.
+"No such command". It is still listed in ``--help`` with the hint.
 """
 
 import pytest
@@ -21,9 +21,12 @@ def test_missing_praisonai_mcp_prints_an_install_hint(monkeypatch, name):
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
-def test_mcp_commands_stay_out_of_help_without_the_package(monkeypatch):
+def test_mcp_commands_listed_with_hint_without_the_package(monkeypatch):
     import typer.main
 
     monkeypatch.setattr(cli_app, "mcp_package_available", lambda: False)
-    names = typer.main.get_command(cli_app.app).list_commands(None)
-    assert not set(cli_app._MCP_RESIDENT_COMMANDS) & set(names)
+    group = typer.main.get_command(cli_app.app)
+    names = group.list_commands(None)
+    assert set(cli_app._MCP_RESIDENT_COMMANDS) <= set(names)
+    for name in cli_app._MCP_RESIDENT_COMMANDS:
+        assert "pip install praisonai-mcp" in group.get_command(None, name).help

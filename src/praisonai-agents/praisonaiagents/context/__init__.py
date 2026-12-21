@@ -78,6 +78,7 @@ __all__ = [
     "ContextConfig",
     # Token estimation
     "estimate_tokens_heuristic",
+    "estimate_image_tokens",
     "estimate_messages_tokens",
     "estimate_tool_schema_tokens",
     "TokenEstimatorImpl",
@@ -106,6 +107,7 @@ __all__ = [
     "LLMSummarizeOptimizer",
     "ConversationOptimizer",
     "SmartOptimizer",
+    "evict_old_images",
     "get_optimizer",
     "get_effective_history",
     # Monitoring
@@ -210,7 +212,8 @@ def __getattr__(name: str):
         return getattr(models, name)
     
     # Token estimation
-    if name in ("estimate_tokens_heuristic", "estimate_messages_tokens",
+    if name in ("estimate_tokens_heuristic", "estimate_image_tokens",
+                "estimate_messages_tokens",
                 "estimate_tool_schema_tokens", "TokenEstimatorImpl", "get_estimator"):
         from . import tokens
         return getattr(tokens, name)
@@ -235,7 +238,8 @@ def __getattr__(name: str):
     # Optimization
     if name in ("BaseOptimizer", "TruncateOptimizer", "SlidingWindowOptimizer",
                 "PruneToolsOptimizer", "NonDestructiveOptimizer", "SummarizeOptimizer",
-                "LLMSummarizeOptimizer", "ConversationOptimizer", "SmartOptimizer", "get_optimizer"):
+                "LLMSummarizeOptimizer", "ConversationOptimizer", "SmartOptimizer",
+                "evict_old_images", "get_optimizer"):
         from . import optimizer
         return getattr(optimizer, name)
     

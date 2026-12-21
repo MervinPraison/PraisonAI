@@ -227,3 +227,92 @@ class TestMultieditValidation:
             assert result["success"] is False
         finally:
             os.unlink(filepath)
+
+
+class TestMultieditLineEndings:
+    """multiedit must not rewrite a file's line endings."""
+
+    def test_multiedit_keeps_crlf_line_endings(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "run.bat"
+        target.write_bytes(b"@echo off\r\necho one\r\necho keep\r\n")
+
+        result = multiedit("run.bat", [{"old": "echo one", "new": "echo two"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"@echo off\r\necho two\r\necho keep\r\n"
+
+    def test_multiedit_matches_multiline_old_text_in_crlf_file(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "a.py"
+        target.write_bytes(b"x = 1\r\ny = 2\r\nz = 3\r\n")
+
+        result = multiedit("a.py", [{"old": "x = 1\ny = 2", "new": "x = 10\ny = 20"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"x = 10\r\ny = 20\r\nz = 3\r\n"
+        assert "\r" not in result["diff"]
+
+    def test_multiedit_normalizes_replacement_before_later_edits(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "example.txt"
+        target.write_bytes(b"one\ntwo\nthree\n")
+
+        result = multiedit(
+            "example.txt",
+            [
+                {"old": "one", "new": "before\r\nafter"},
+                {"old": "after\r\ntwo", "new": "replacement"},
+            ],
+        )
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"before\nreplacement\nthree\n"
+        assert "\r" not in result["diff"]
+
+    def test_multiedit_normalizes_replacement_in_diff(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "example.txt"
+        target.write_bytes(b"one\ntwo\n")
+
+        result = multiedit("example.txt", [{"old": "one", "new": "first\r\nsecond"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"first\nsecond\ntwo\n"
+        assert "+first\n+second\n" in result["diff"]
+        assert "\r" not in result["diff"]
+
+    def test_multiedit_keeps_cr_line_endings(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "legacy.txt"
+        target.write_bytes(b"one\rtwo\r")
+
+        result = multiedit("legacy.txt", [{"old": "one", "new": "new\rtext"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"new\rtext\rtwo\r"
+        assert "+new\n+text\n" in result["diff"]
+        assert "\r" not in result["diff"]
+
+    def test_multiedit_keeps_native_write_behavior_for_mixed_endings(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "mixed.txt"
+        target.write_bytes(b"one\ntwo\r\nthree\n")
+
+        result = multiedit("mixed.txt", [{"old": "two", "new": "updated"}])
+
+        assert result["success"] is True
+        expected = os.linesep.join(("one", "updated", "three", "")).encode()
+        assert target.read_bytes() == expected

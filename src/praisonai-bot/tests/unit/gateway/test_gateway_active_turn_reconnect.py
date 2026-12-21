@@ -869,10 +869,90 @@ async def test_late_disconnect_of_previous_client_does_not_close_rebound_session
 
 
 @pytest.mark.asyncio
-async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
-    """When the owner's bounded outbound queue fills and triggers slow-consumer
+async def test_slow_owner_eviction_on_reliable_frames_keeps_observer_order():
+    """Reliable frames (here tool-call deltas) still evict a full owner. When the owner's bounded outbound queue fills and triggers slow-consumer
     eviction, healthy observers still receive stream chunks in strict order
     without waiting for the owner's eviction to finish."""
+    gw = WebSocketGateway(
+        config=GatewayConfig(
+            session_config=SessionConfig(persist=False, resume_window=60),
+            max_queued_frames=1,
+        )
+    )
+    gw._agents["a1"] = object()
+
+    eviction_close_started = asyncio.Event()
+    release_eviction_close = asyncio.Event()
+
+    class _SlowOwnerWS:
+        def __init__(self) -> None:
+            self.send_gate = asyncio.Event()
+
+        async def send_json(self, data: Dict[str, Any]) -> None:
+            await self.send_gate.wait()
+
+        async def close(self, code: int | None = None, reason: str | None = None) -> None:
+            eviction_close_started.set()
+            await release_eviction_close.wait()
+
+    owner_ws = _SlowOwnerWS()
+    observer_ws = _CaptureWS()
+    gw._clients["owner"] = owner_ws
+    gw._clients["viewer"] = observer_ws
+    gw._client_scopes["viewer"] = ["read"]
+    gw._register_client_conn("owner", owner_ws)
+    gw._register_client_conn("viewer", observer_ws)
+
+    try:
+        session = gw.create_session("a1", client_id="owner", visibility="shared")
+        gw._client_sessions["owner"] = session.session_id
+        session.mark_executing(True)
+        gw.attach(session.session_id, "viewer", role="viewer")
+
+        owner_conn = gw._client_conns["owner"]
+        assert owner_conn.offer({"type": "status", "message": "in-flight"}) is True
+        await asyncio.sleep(0)
+        assert owner_conn.offer({"type": "status", "message": "queued-full"}) is True
+
+        ev1 = GatewayEvent(
+            type=EventType.TOOL_CALL_STREAM,
+            data={"content": "tok-1", "session_id": session.session_id},
+            source="a1",
+            target="owner",
+        )
+        ev2 = GatewayEvent(
+            type=EventType.TOOL_CALL_STREAM,
+            data={"content": "tok-2", "session_id": session.session_id},
+            source="a1",
+            target="owner",
+        )
+
+        t1 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev1))
+        await asyncio.wait_for(eviction_close_started.wait(), timeout=2.0)
+
+        t2 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev2))
+        await asyncio.wait_for(t2, timeout=2.0)
+
+        f1 = await observer_ws.next_frame()
+        f2 = await observer_ws.next_frame()
+        assert [f["data"]["content"] for f in (f1, f2)] == ["tok-1", "tok-2"]
+        assert f1["seq"] < f2["seq"]
+
+        release_eviction_close.set()
+        owner_ws.send_gate.set()
+        await asyncio.wait_for(t1, timeout=2.0)
+    finally:
+        release_eviction_close.set()
+        owner_ws.send_gate.set()
+        for cid in ("owner", "viewer"):
+            await gw._teardown_client_conn(cid)
+
+
+@pytest.mark.asyncio
+async def test_full_owner_sheds_token_deltas_without_reordering_observer_chunks():
+    """When the owner's bounded outbound queue is full, its sequenced token
+    deltas are shed rather than evicting it, and observers still receive
+    the chunks in strict order."""
     gw = WebSocketGateway(
         config=GatewayConfig(
             session_config=SessionConfig(persist=False, resume_window=60),
@@ -927,20 +1007,16 @@ async def test_slow_owner_eviction_does_not_reorder_observer_stream_chunks():
             target="owner",
         )
 
-        t1 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev1))
-        await asyncio.wait_for(eviction_close_started.wait(), timeout=2.0)
-
-        t2 = asyncio.create_task(gw._deliver_stream_event(session, "owner", ev2))
-        await asyncio.wait_for(t2, timeout=2.0)
-
+        # Issue #7727: token deltas are shed for the full owner, not evicted.
+        await asyncio.wait_for(gw._deliver_stream_event(session, "owner", ev1), timeout=2.0)
         f1 = await observer_ws.next_frame()
+        await asyncio.wait_for(gw._deliver_stream_event(session, "owner", ev2), timeout=2.0)
         f2 = await observer_ws.next_frame()
+        assert owner_conn.shed_frames == 2 and "owner" in gw._clients
+        assert not eviction_close_started.is_set()
         assert [_extract_token(f1), _extract_token(f2)] == ["tok-1", "tok-2"]
         assert f1["seq"] < f2["seq"]
 
-        release_eviction_close.set()
-        owner_ws.send_gate.set()
-        await asyncio.wait_for(t1, timeout=2.0)
     finally:
         release_eviction_close.set()
         owner_ws.send_gate.set()

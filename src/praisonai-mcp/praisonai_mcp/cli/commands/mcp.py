@@ -953,6 +953,7 @@ def mcp_logout(
 
 
 _HOST_EXTRA = {"allow_extra_args": True, "ignore_unknown_options": True}
+_HOST_PASSTHROUGH_HELP = {**_HOST_EXTRA, "help_option_names": []}
 
 
 def _run_host_command(command: str, ctx: typer.Context) -> None:
@@ -961,13 +962,13 @@ def _run_host_command(command: str, ctx: typer.Context) -> None:
     raise typer.Exit(handle_mcp_command([command, *ctx.args]))
 
 
-@app.command("serve", context_settings=_HOST_EXTRA)
+@app.command("serve", context_settings=_HOST_PASSTHROUGH_HELP)
 def mcp_serve_host(ctx: typer.Context) -> None:
     """Start the PraisonAI MCP server host (stdio or http-stream)."""
     _run_host_command("serve", ctx)
 
 
-@app.command("list-tools", context_settings=_HOST_EXTRA)
+@app.command("list-tools", context_settings=_HOST_PASSTHROUGH_HELP)
 def mcp_list_tools_host(ctx: typer.Context) -> None:
     """List tools exposed by the MCP server host."""
     _run_host_command("list-tools", ctx)

@@ -6,6 +6,7 @@ Provides attribution trailers for AI-assisted commits.
 
 import os
 import logging
+import warnings
 from enum import Enum
 from typing import Optional
 from dataclasses import dataclass
@@ -135,12 +136,29 @@ class AttributionManager:
 
 
 def get_attribution_from_config() -> AttributionManager:
-    """Get attribution manager from config."""
+    """Get attribution manager from the canonical project config.
+
+    Reads ``attribution`` from ``resolve_config()`` (``.praisonai/config.yaml``,
+    ``praisonai.yaml``, ...). A legacy ``praison.json`` is still honoured, with a
+    ``DeprecationWarning``, when the canonical config sets no ``attribution``.
+    """
+    legacy_used = False
     try:
-        from .config_hierarchy import load_config
-        config = load_config()
-        
-        attr_config = config.get("attribution", {})
+        from ..configuration.resolver import resolve_config
+        resolved = resolve_config()
+        attr_config = resolved.extra.get("attribution")
+        model = resolved.agent.model or resolved.extra.get("model")
+
+        if not isinstance(attr_config, dict):
+            from .config_hierarchy import HierarchicalConfig
+            legacy = HierarchicalConfig().load()
+            model = model or legacy.get("model")
+            attr_config = legacy.get("attribution")
+            if isinstance(attr_config, dict):
+                legacy_used = True
+            else:
+                attr_config = {}
+
         style_str = attr_config.get("style", "assisted-by")
         
         try:
@@ -148,12 +166,22 @@ def get_attribution_from_config() -> AttributionManager:
         except ValueError:
             style = AttributionStyle.ASSISTED_BY
         
-        return AttributionManager(
-            model=config.get("model"),
+        manager = AttributionManager(
+            model=model,
             config=AttributionConfig(
                 style=style,
                 include_model=attr_config.get("include_model", True),
             )
         )
-    except Exception:
+    except Exception as e:
+        logger.debug("Falling back to default attribution: %s", e)
         return AttributionManager()
+    # Warn outside the try, so strict warning filters can't drop the legacy settings.
+    if legacy_used:
+        warnings.warn(
+            "Reading 'attribution' from praison.json is deprecated; "
+            "move it to .praisonai/config.yaml.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    return manager

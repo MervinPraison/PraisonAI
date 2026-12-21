@@ -34,6 +34,8 @@ REQUIRES_APPROVAL = {
     # scheduled future runs
     "schedule_add", "schedule_update", "schedule_remove", "schedule_pause",
     "schedule_resume",
+    # computer control
+    "computer_click", "computer_key", "computer_move", "computer_scroll", "computer_type",
     # already gated web fetchers
     "crawl", "scrape_page",
     # already gated (low) reader
@@ -72,9 +74,6 @@ EXEMPT = {
     "store_memory": "the agent's own memory store",
     "store_learning": "the agent's own learning store",
     "stop_command": "stops a background command this agent started",
-    **{n: "own fail-closed gate: refused unless set_computer_approval is set"
-       for n in ("computer_click", "computer_key", "computer_move",
-                 "computer_scroll", "computer_type")},
     **{n: _HELPER for n in (
         "is_ast_grep_available", "get_ast_grep_tools", "set_clarify_handler",
         "reset_clarify_handler", "create_cli_clarify_handler",

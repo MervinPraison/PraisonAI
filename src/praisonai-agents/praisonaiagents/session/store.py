@@ -482,10 +482,11 @@ class SessionData:
         ``message_index`` is shifted by the same amount so the retained tail
         continues to line up on resume.
         """
-        overflow = len(self.messages) - max_messages
-        if overflow <= 0:
+        retained = self._trim_preserving_tool_exchanges(self.messages, max_messages)
+        overflow = len(self.messages) - len(retained)
+        if not overflow:
             return
-        self.messages = self.messages[-max_messages:]
+        self.messages = retained
         if self.last_compaction is not None:
             self.last_compaction.message_index = max(
                 0, self.last_compaction.message_index - overflow

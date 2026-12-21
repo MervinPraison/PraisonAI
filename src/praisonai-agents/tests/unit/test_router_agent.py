@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from praisonaiagents.agent.router_agent import RouterAgent
-from praisonaiagents.llm.model_router import ModelRouter
+from praisonaiagents.errors import PraisonAIError
+from praisonaiagents.llm.model_router import ModelProfile, ModelRouter, TaskComplexity
 
 
 def _make_completion(text: str):
@@ -31,27 +32,42 @@ def test_select_model_respects_allowed_models_across_complexities():
     router = ModelRouter()
     allowed = ["gpt-4o-mini", "claude-sonnet-5-5"]
 
-    assert router.select_model("What is 2+2?", allowed_models=allowed) == "gpt-4o-mini"
-    assert router.select_model("Summarize this article", budget_conscious=True, allowed_models=allowed) == "gpt-4o-mini"
+    assert router._select_model("What is 2+2?", allowed_models=allowed) == "gpt-4o-mini"
+    assert router._select_model("Summarize this article", budget_conscious=True, allowed_models=allowed) == "gpt-4o-mini"
     assert (
-        router.select_model("Summarize this article", budget_conscious=False, allowed_models=allowed)
+        router._select_model("Summarize this article", budget_conscious=False, allowed_models=allowed)
         == "claude-sonnet-5-5"
     )
-    assert router.select_model("Implement and debug a parser", allowed_models=allowed) == "claude-sonnet-5-5"
-    assert router.select_model("Deep dive research and system design", allowed_models=allowed) == "claude-sonnet-5-5"
+    assert router._select_model("Implement and debug a parser", allowed_models=allowed) == "claude-sonnet-5-5"
+    assert router._select_model("Deep dive research and system design", allowed_models=allowed) == "claude-sonnet-5-5"
 
 
-def test_select_model_unknown_allowed_models_use_neutral_profile():
-    router = ModelRouter()
-    allowed = ["custom-fast-v1", "custom-pro-v1"]
-    selected = router.select_model("Deep dive research and system design", allowed_models=allowed)
-    assert selected in allowed
+@pytest.mark.parametrize("allowed", [[], ["custom-fast-v1"]])
+def test_select_model_requires_declared_profiles(allowed):
+    router = ModelRouter(cost_threshold=0.003)
+
+    with pytest.raises(PraisonAIError, match="No allowed model") as exc:
+        router._select_model(
+            "Analyze the report",
+            required_capabilities=["function-calling"],
+            tools_required=["read_fixture"],
+            context_size=100000,
+            allowed_models=allowed,
+        )
+    assert isinstance(exc.value, ValueError)
+
+
+def test_select_model_enforces_zero_cost_ceiling():
+    router = ModelRouter(cost_threshold=0)
+
+    with pytest.raises(PraisonAIError, match="No allowed model"):
+        router._select_model("Read the report", allowed_models=["gpt-4o-mini"])
 
 
 def test_select_model_nearest_tier_fallback_stays_within_allowed_models():
     router = ModelRouter()
     allowed = ["gpt-6-luna", "gpt-4o-mini"]
-    selected = router.select_model("Deep dive research and system design", allowed_models=allowed)
+    selected = router._select_model("Deep dive research and system design", allowed_models=allowed)
     assert selected in allowed
 
 
@@ -423,14 +439,14 @@ def test_select_model_raises_when_no_allowed_model_meets_hard_requirements():
     router = ModelRouter()
 
     with pytest.raises(ValueError, match="allowed model"):
-        router.select_model(
+        router._select_model(
             "Analyze this image",
             required_capabilities=["vision"],
             allowed_models=["gpt-4o-mini"],
         )
 
     with pytest.raises(ValueError, match="allowed model"):
-        router.select_model(
+        router._select_model(
             "Summarize this long document",
             context_size=200000,
             allowed_models=["gpt-4o-mini"],
@@ -438,8 +454,221 @@ def test_select_model_raises_when_no_allowed_model_meets_hard_requirements():
 
     budget_router = ModelRouter(cost_threshold=0.0001)
     with pytest.raises(ValueError, match="allowed model"):
-        budget_router.select_model(
+        budget_router._select_model(
             "What is 2+2?",
             allowed_models=["gpt-4o-mini"],
         )
 
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_router_routes_with_positional_chat_tools(monkeypatch, asynchronous):
+    from praisonaiagents import Agent
+
+    agent = RouterAgent(instructions="Help", rules=False, models=["gpt-4o-mini"])
+    tools = [lambda: "tool result"]
+    routed = []
+
+    def select(task_description, tools=None, context_size=None):
+        routed.append(tools)
+        return "gpt-4o-mini"
+
+    monkeypatch.setattr(agent, "_select_model_for_task", select)
+    if asynchronous:
+        async def respond(self, prompt, temperature=None, tools=None):
+            return "done"
+
+        monkeypatch.setattr(Agent, "achat", respond)
+        result = asyncio.run(agent.achat("task", None, tools))
+    else:
+        def respond(self, prompt, temperature=None, tools=None):
+            return "done"
+
+        monkeypatch.setattr(Agent, "chat", respond)
+        result = agent.chat("task", None, tools)
+
+    assert result == "done"
+    assert routed == [tools]
+
+
+@pytest.mark.parametrize("entry_point", ["start", "iter_stream"])
+def test_router_routes_stream_without_exposing_selected_model(monkeypatch, entry_point):
+    from praisonaiagents import Agent
+
+    agent = RouterAgent(instructions="Help", rules=False, output="silent", models=["gpt-4o-mini", "claude-sonnet-5-5"])
+    agent._llm_instances["claude-sonnet-5-5"] = SimpleNamespace(model="claude-sonnet-5-5")
+    monkeypatch.setattr(agent, "_select_model_for_task", lambda *args, **kwargs: "claude-sonnet-5-5")
+
+    def stream(self, prompt, **kwargs):
+        yield self.llm
+        yield self.llm
+
+    monkeypatch.setattr(Agent, "_start_stream_impl", stream)
+    result = getattr(agent, entry_point)("task", stream=True)
+    try:
+        assert next(result) == "claude-sonnet-5-5"
+        assert agent.llm == "gpt-4o-mini"
+        assert list(result) == ["claude-sonnet-5-5"]
+    finally:
+        result.close()
+    assert agent.llm == "gpt-4o-mini"
+
+
+def test_router_fallback_chain_uses_one_order_for_the_entire_turn():
+    agent = RouterAgent(
+        instructions="Help",
+        rules=False,
+        models=["gpt-4o-mini"],
+        fallback_models=["gpt-6-luna", "gpt-4o"],
+        fallback_model="gpt-4o",
+    )
+    with agent._turn_model("gpt-4o-mini"):
+        assert agent._get_next_fallback_model(0) == "gpt-6-luna"
+        agent.llm = "gpt-6-luna"
+        assert agent._get_next_fallback_model(1) == "gpt-4o"
+
+
+@pytest.mark.parametrize("model_config", [{}, {"base_url": "https://other.example.invalid/v1"}])
+def test_router_preserves_explicit_shared_gateway(monkeypatch, model_config):
+    import praisonaiagents.agent.router_agent as router_module
+
+    captured = {}
+    monkeypatch.setattr(router_module, "LLM", lambda **params: captured.update(params) or object())
+    shared_endpoint = "https://gateway.example.invalid/v1"
+    agent = RouterAgent(
+        instructions="Help",
+        rules=False,
+        models={"gpt-4o-mini": {}, "claude-sonnet-5-5": model_config},
+        primary_model="gpt-4o-mini",
+        base_url=shared_endpoint,
+        api_key="fixture-key",
+    )
+
+    agent._get_or_create_llm_instance("claude-sonnet-5-5")
+
+    assert captured["base_url"] == model_config.get("base_url", shared_endpoint)
+    assert captured.get("api_key") == (None if model_config else "fixture-key")
+
+
+@pytest.mark.parametrize("binding", ["shared", "separate", "explicit"])
+def test_router_keeps_inherited_settings_with_their_endpoint(monkeypatch, binding):
+    import praisonaiagents.agent.router_agent as router_module
+
+    primary = "openai/gpt-4o-mini"
+    secondary = "openai/gpt-4o"
+    shared_endpoint = "https://shared.example.invalid/v1"
+    other_endpoint = "https://other.example.invalid/v1"
+    inherited_key, inherited_auth = object(), object()
+    explicit_key, explicit_auth = object(), object()
+    config = {"base_url": shared_endpoint if binding == "shared" else other_endpoint}
+    if binding == "explicit":
+        config.update(api_key=explicit_key, auth=explicit_auth)
+
+    agent = RouterAgent(
+        instructions="Help", rules=False, primary_model=primary,
+        models={primary: {}, secondary: config},
+    )
+    monkeypatch.setattr(agent, "_base_url", shared_endpoint)
+    monkeypatch.setattr(agent, "_api_key", inherited_key)
+    monkeypatch.setattr(agent, "_llm_init_params", {
+        "model": primary, "base_url": shared_endpoint,
+        "api_key": inherited_key, "auth": inherited_auth,
+    })
+    captured = {}
+    monkeypatch.setattr(router_module, "LLM", lambda **params: captured.update(params) or object())
+
+    agent._get_or_create_llm_instance(secondary)
+
+    assert captured["base_url"] == config["base_url"]
+    expected = {
+        "shared": (inherited_key, inherited_auth),
+        "separate": (None, None),
+        "explicit": (explicit_key, explicit_auth),
+    }
+    assert (captured.get("api_key"), captured.get("auth")) == expected[binding]
+
+
+def test_router_usage_report_preserves_recorded_spend():
+    agent = RouterAgent(instructions="Help", rules=False, models=["gpt-4o-mini"])
+    agent.model_usage_stats["gpt-4o-mini"] = {"calls": 1, "tokens": 700, "cost": 0.1}
+
+    report = agent.get_usage_report()
+
+    assert report["total_cost_estimate"] == 0.1
+    assert report["model_usage"]["gpt-4o-mini"]["cost"] == 0.1
+    assert agent.model_usage_stats["gpt-4o-mini"]["cost"] == 0.1
+
+
+def test_router_calls_custom_select_model_with_existing_keywords(monkeypatch):
+    calls = []
+
+    class CustomRouter(ModelRouter):
+        def select_model(self, *, task_description, required_capabilities=None,
+                         tools_required=None, context_size=None, budget_conscious=True):
+            calls.append((task_description, required_capabilities, context_size))
+            return "gpt-4o-mini"
+
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        models=["gpt-4o-mini", "gpt-6-luna"], model_router=CustomRouter(),
+    )
+    monkeypatch.setattr(
+        agent, "_chat_completion_with_retry",
+        lambda *args, **kwargs: _make_completion(f"answered by {agent.llm}"),
+    )
+
+    assert agent.chat("Read the fixture") == "answered by gpt-4o-mini"
+    assert len(calls) == 1
+    prompt, required_capabilities, context_size = calls[0]
+    assert prompt == "Read the fixture"
+    assert required_capabilities == []
+    assert context_size > 0
+
+
+def test_router_uses_caller_supplied_model_profile():
+    name = "local/fixture-model"
+    profile = ModelProfile(
+        name=name,
+        provider="local",
+        complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.COMPLEX),
+        cost_per_1k_tokens=0,
+        strengths=["local"],
+        capabilities=["text", "function-calling"],
+        context_window=2048,
+    )
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        primary_model="gpt-4o-mini", models=[name],
+        model_router=ModelRouter(models=[profile], cost_threshold=0),
+    )
+    agent._llm_instances[name] = SimpleNamespace(
+        model=name, get_response=lambda **kwargs: f"answered by {agent.llm}"
+    )
+
+    assert agent.start("Read the fixture") == f"answered by {name}"
+
+
+@pytest.mark.parametrize("routing_strategy", ["manual", "auto"])
+def test_router_keeps_explicit_single_unregistered_model(routing_strategy):
+    name = "local/fixture-model"
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        primary_model=name, models=[name], routing_strategy=routing_strategy,
+    )
+    agent._llm_instances[name] = SimpleNamespace(
+        model=name, get_response=lambda **kwargs: f"answered by {agent.llm}"
+    )
+
+    assert agent.start("Read the fixture") == f"answered by {name}"
+
+
+def test_router_rejects_unregistered_model_with_explicit_price_ceiling():
+    name = "local/fixture-model"
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        primary_model="gpt-4o-mini", models=[name],
+        model_router=ModelRouter(cost_threshold=0),
+    )
+
+    with pytest.raises(PraisonAIError, match="No allowed model"):
+        agent.chat("Read the fixture")

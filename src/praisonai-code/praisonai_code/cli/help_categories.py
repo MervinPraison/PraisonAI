@@ -100,6 +100,7 @@ COMMAND_CATEGORIES: dict[str, str] = {
     "connect": CATEGORY_TOOLS,
     "browser": CATEGORY_TOOLS,
     "browser-tool": CATEGORY_TOOLS,
+    "computer": CATEGORY_TOOLS,
     "commit": CATEGORY_TOOLS,
     "ship": CATEGORY_TOOLS,
     "steward": CATEGORY_TOOLS,

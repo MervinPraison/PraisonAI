@@ -25,6 +25,23 @@ class RuntimeUnavailable(Exception):
     """Raised when the warm runtime cannot be reached or returns an error."""
 
 
+class RuntimeResult(str):
+    """Result text from a warm run, carrying the agent's ``last_stop_reason``.
+
+    A ``str`` subclass so existing callers that treat the result as text are
+    unchanged; ``stop_reason`` lets ``run`` apply the same blocked/truncated
+    outcome contract as the in-process path. ``None`` when not reported (e.g.
+    an older runtime).
+    """
+
+    stop_reason: Optional[str] = None
+
+    def __new__(cls, text: str = "", stop_reason: Optional[str] = None) -> "RuntimeResult":
+        obj = super().__new__(cls, text)
+        obj.stop_reason = stop_reason
+        return obj
+
+
 class RuntimeClient:
     """Minimal HTTP client for a warm PraisonAI runtime."""
 
@@ -63,6 +80,10 @@ class RuntimeClient:
             return False
         return bool(result.get("ok"))
 
+    def supports_stop_reason(self) -> bool:
+        """Check that a warm runtime can preserve structured outcomes."""
+        return self._post("/healthz", {}).get("run_stop_reason") is True
+
     def run(
         self,
         prompt: str,
@@ -70,7 +91,7 @@ class RuntimeClient:
         model: Optional[str] = None,
         session_id: Optional[str] = None,
         event_id: Optional[str] = None,
-    ) -> str:
+    ) -> "RuntimeResult":
         """Forward a prompt to the warm runtime and return the result text.
 
         ``session_id`` is the persistence/conversation identity (drives the warm
@@ -92,7 +113,11 @@ class RuntimeClient:
         result = self._post("/run", payload)
         if not result.get("ok", False):
             raise RuntimeUnavailable(result.get("error", "runtime run failed"))
-        return str(result.get("result", ""))
+        stop_reason = result.get("stop_reason")
+        return RuntimeResult(
+            str(result.get("result", "")),
+            stop_reason if isinstance(stop_reason, str) else None,
+        )
 
     def _control(self, session_id: str, action: str, payload: Dict[str, Any]) -> None:
         path = f"/sessions/{_urlquote(session_id, safe='')}/{action}"

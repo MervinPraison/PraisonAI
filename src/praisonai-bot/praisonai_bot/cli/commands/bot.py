@@ -884,11 +884,22 @@ def dlq_replay(
 
     async def replayer(entry):
         try:
+            # Re-apply the toolset scope frozen at admission (Issue #7159);
+            # legacy entries without one keep the agent's full toolset.
+            raw = getattr(entry, "authority", "")
+            grant = None
+            if raw:
+                import json
+
+                from praisonai_bot.bots._ingress import _AdmittedTurn
+
+                grant = _AdmittedTurn.from_dict(json.loads(raw))
             await mgr.chat(
                 agent, entry.user_id, entry.prompt,
                 chat_id=entry.chat_id,
                 thread_id=entry.thread_id,
                 user_name=entry.user_name,
+                tool_policy=grant.tool_policy if grant else None,
             )
             return True
         except Exception as e:

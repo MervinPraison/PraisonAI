@@ -254,6 +254,18 @@ export function extractToolCallsFromContent(content: unknown[]): ToolCall[] {
 }
 
 /**
+ * Normalize AI SDK usage to praisonai-ts token counts. AI SDK v5+ reports
+ * `inputTokens`/`outputTokens`; v4 reported `promptTokens`/`completionTokens`.
+ */
+export function toPraisonUsage(usage: any): PraisonTokenUsage | undefined {
+  if (!usage) return undefined;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const promptTokens = num(usage.inputTokens ?? usage.promptTokens);
+  const completionTokens = num(usage.outputTokens ?? usage.completionTokens);
+  return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+}
+
+/**
  * Convert AI SDK generate result to praisonai-ts format
  */
 export function fromAISDKResult(result: {
@@ -278,11 +290,7 @@ export function fromAISDKResult(result: {
   }
   
   // Map usage - provide defaults if not available
-  const usage: PraisonTokenUsage = result.usage ? {
-    promptTokens: result.usage.promptTokens,
-    completionTokens: result.usage.completionTokens,
-    totalTokens: result.usage.promptTokens + result.usage.completionTokens
-  } : {
+  const usage: PraisonTokenUsage = toPraisonUsage(result.usage) ?? {
     promptTokens: 0,
     completionTokens: 0,
     totalTokens: 0
@@ -416,11 +424,7 @@ export function fromAISDKStreamChunk(chunk: {
       return {
         type: 'finish',
         finishReason: mapFinishReason(chunk.finishReason),
-        usage: chunk.usage ? {
-          promptTokens: chunk.usage.promptTokens,
-          completionTokens: chunk.usage.completionTokens,
-          totalTokens: chunk.usage.promptTokens + chunk.usage.completionTokens
-        } : undefined
+        usage: toPraisonUsage(chunk.usage)
       };
       
     default:

@@ -274,7 +274,7 @@ def build_argument_parser(in_test_env: bool):
 
 
     # P8/G11: Tool timeout - prevent slow tools from blocking
-    parser.add_argument("--tool-timeout", type=int, default=60,
+    parser.add_argument("--tool-timeout", type=int, default=None,
                       help="Timeout in seconds for each tool call (default: 60)")
 
     # Tool retry policy - handle transient failures with exponential backoff
@@ -392,6 +392,9 @@ def build_argument_parser(in_test_env: bool):
     else:
         args, unknown_args = parser.parse_known_args()
     _normalize_max_tokens(args)
+    args._tool_timeout_explicit = getattr(args, "tool_timeout", None) is not None
+    if not args._tool_timeout_explicit:
+        args.tool_timeout = 60
     return args, unknown_args, special_commands
 
 

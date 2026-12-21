@@ -20,6 +20,7 @@ import contextvars
 import concurrent.futures
 import threading
 import random
+from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
 from ..errors import PraisonAIError, ToolExecutionError
 from ..config.feature_configs import DEFAULT_TOOL_OUTPUT_LIMIT
@@ -47,6 +48,22 @@ def _class_tool_arguments(method, arguments):
         for key, value in arguments.items()
         if key != "self" and (accepts_extra_keywords or key in parameters)
     }
+
+
+def _with_tool_idempotency_key(target, arguments, state):
+    """Use the journal key, or fill a tool's explicit retry key parameter."""
+    try:
+        from .durable import _accepts_idempotency_key, get_durable_idempotency_key
+    except ImportError:
+        return arguments
+
+    durable_key = get_durable_idempotency_key()
+    key = durable_key or (state.metadata.get("idempotency_key") if state is not None else None)
+    if not key or (not durable_key and arguments.get("idempotency_key") not in (None, "")):
+        return arguments
+    if not _accepts_idempotency_key(target, allow_kwargs=bool(durable_key)):
+        return arguments
+    return {**arguments, "idempotency_key": key}
 
 
 def _loaded_mcp_class():
@@ -231,6 +248,13 @@ def _coerce_value(value, annotation, *, strict_model=False):
                 if not strict_model:
                     return original
                 raise _ToolArgumentError(f"Invalid {container.__name__} argument: {e}") from e
+        if container is dict and isinstance(value, dict) and len(args) == 2 and args[0] is str:
+            # JSON object keys are already strings. Apply the same recursive
+            # conversion and model validation as for list elements.
+            return {
+                key: _coerce_value(item, args[1], strict_model=strict_model)
+                for key, item in value.items()
+            }
         if isinstance(value, dict) and dataclasses.is_dataclass(container):
             hints = typing.get_type_hints(container)
             return container(**{k: _coerce_value(v, hints[k], strict_model=strict_model) if k in hints else v
@@ -669,6 +693,21 @@ class ToolExecutionMixin:
                     return emitter
         return None
 
+    def _tool_stream_event(self, event_type, function_name, arguments,
+                           tool_call_id, result=None, duration_ms=None):
+        """Build the same tool lifecycle event for sync and async consumers."""
+        from ..streaming.events import StreamEvent, StreamEventType
+        tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
+        if event_type is not StreamEventType.TOOL_CALL_START:
+            # Truncate result for stream event (keep it reasonable for UI display)
+            tool_call["result"] = str(result)[:500] if result else None
+        return StreamEvent(
+            type=event_type,
+            tool_call=tool_call,
+            agent_id=self.name,
+            metadata={"duration_ms": duration_ms} if duration_ms is not None else None,
+        )
+
     def _resolve_tool_names(self, tool_names):
         """Resolve tool names via the canonical resolver chain."""
         from ..tools.resolver import resolve_tool_names
@@ -1059,9 +1098,9 @@ class ToolExecutionMixin:
                         current.append(skill)
                 self._skills = current
 
-    def _cast_arguments(self, func, arguments):
-        """Cast arguments to their expected types based on function signature."""
-        if not callable(func) or not arguments:
+    def _cast_arguments(self, func, arguments, *, bind_idempotency_key=False):
+        """Normalize argument names, optionally bind a tool key, and cast values."""
+        if not callable(func) or (not arguments and not bind_idempotency_key):
             return arguments
         
         try:
@@ -1095,6 +1134,10 @@ class ToolExecutionMixin:
                 else:
                     sanitized[clean] = arg_value
             arguments = sanitized
+            if bind_idempotency_key:
+                from ..tools.injected import get_current_state
+
+                arguments = _with_tool_idempotency_key(func, arguments, get_current_state())
             
             for param_name, arg_value in arguments.items():
                 if param_name in sig.parameters:
@@ -1165,7 +1208,7 @@ class ToolExecutionMixin:
             return None
         return lambda: not event.is_set()
 
-    def _build_agent_state(self):
+    def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
         Shared by the sync (``execute_tool``) and async
@@ -1174,23 +1217,27 @@ class ToolExecutionMixin:
         drift where one path silently omits injected state.
         """
         from ..tools.injected import AgentState
+        from .turn_lock import _current_turn_id
+
+        run_id = getattr(self, '_current_run_id', None)
         try:
-            from .durable import get_durable_idempotency_key
+            from .durable import get_durable_idempotency_key, get_durable_run
 
             idempotency_key = get_durable_idempotency_key()
+            durable_run = get_durable_run()
+            if durable_run is not None:
+                run_id = run_id or durable_run.run_id
         except ImportError:
             idempotency_key = None
-        state_metadata = {'agent_name': self.name}
-        if idempotency_key:
-            state_metadata['idempotency_key'] = idempotency_key
+        run_id = run_id or _current_turn_id(self)
         return AgentState(
             agent_id=self.name,
-            run_id=getattr(self, '_current_run_id', 'unknown'),
+            run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
             session_id=getattr(self, '_session_id', None) or 'default',
             last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata=state_metadata,
+            metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
         )
 
@@ -1584,7 +1631,7 @@ class ToolExecutionMixin:
         """
         from ..tools.injected import with_injection_context
         from ..trace.context_events import get_context_emitter
-        from ..streaming.events import StreamEvent, StreamEventType, tool_progress_channel
+        from ..streaming.events import StreamEventType, tool_progress_channel
         import time as _time
         
         # Record the tool name for this turn so the self-improve review policy
@@ -1597,21 +1644,13 @@ class ToolExecutionMixin:
         _trace_emitter = get_context_emitter()
         _trace_emitter.tool_call_start(self.name, function_name, arguments)
         _tool_start_time = _time.time()
-        _tool_start_perf = _time.perf_counter()
-        
+
         # Emit TOOL_CALL_START to stream_emitter (for AIUI/AG-UI consumers)
         # Zero overhead when no callbacks registered
         _stream_emitter = self._get_existing_stream_emitter()
         if _stream_emitter is not None and _stream_emitter.has_callbacks:
-            _stream_emitter.emit(StreamEvent(
-                type=StreamEventType.TOOL_CALL_START,
-                timestamp=_tool_start_perf,
-                tool_call={
-                    "name": function_name,
-                    "arguments": arguments,  # PARSED DICT, not JSON string
-                    "id": tool_call_id,  # Now properly threaded through
-                },
-                agent_id=self.name,
+            _stream_emitter.emit(self._tool_stream_event(
+                StreamEventType.TOOL_CALL_START, function_name, arguments, tool_call_id,
             ))
 
         # Build a progress sink so tools can stream incremental output while they
@@ -2090,32 +2129,10 @@ class ToolExecutionMixin:
             # Emit TOOL_CALL_RESULT to stream_emitter (for AIUI/AG-UI consumers)
             # Zero overhead when no callbacks registered
             if _stream_emitter is not None and _stream_emitter.has_callbacks:
-                # Truncate result for stream event (keep it reasonable for UI display)
-                result_summary = str(result)[:500] if result else None
-                _stream_emitter.emit(StreamEvent(
-                    type=StreamEventType.TOOL_CALL_RESULT,
-                    timestamp=_time.perf_counter(),
-                    tool_call={
-                        "name": function_name,
-                        "arguments": arguments,
-                        "result": result_summary,
-                        "id": tool_call_id,  # Now properly threaded through
-                    },
-                    agent_id=self.name,
-                    metadata={"duration_ms": _duration_ms},
-                ))
-                _stream_emitter.emit(StreamEvent(
-                    type=StreamEventType.TOOL_CALL_END,
-                    timestamp=_time.perf_counter(),
-                    tool_call={
-                        "name": function_name,
-                        "arguments": arguments,
-                        "result": result_summary,
-                        "id": tool_call_id,
-                    },
-                    agent_id=self.name,
-                    metadata={"duration_ms": _duration_ms},
-                ))
+                for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
+                    _stream_emitter.emit(self._tool_stream_event(
+                        _event_type, function_name, arguments, tool_call_id, result, _duration_ms,
+                    ))
             
             # Trigger AFTER_TOOL hook
             from ..hooks import HookEvent, AfterToolInput
@@ -4093,20 +4110,6 @@ class ToolExecutionMixin:
             bind_target = func
             bind_arguments = arguments
             try:
-                try:
-                    from .durable import _accepts_idempotency_key, get_durable_idempotency_key
-
-                    durable_key = get_durable_idempotency_key()
-                except ImportError:
-                    durable_key = None
-
-                def _with_durable_key(target, values):
-                    if not durable_key or not _accepts_idempotency_key(target):
-                        return values
-                    scoped = dict(values)
-                    scoped["idempotency_key"] = durable_key
-                    return scoped
-
                 # Any of the callables below (BaseTool.run, LangChain .run,
                 # CrewAI ._run, or a plain function) may be `async def`. On this
                 # sync tool-calling path we must await it, otherwise a bare
@@ -4131,29 +4134,27 @@ class ToolExecutionMixin:
                 if isinstance(func, BaseTool):
                     bind_target = func.run
                     # Introspect the real parameters (e.g. the @tool-wrapped
-                    # function) so casting and durable-key injection match
+                    # function) so casting and key injection match
                     # plain functions instead of seeing run(**kwargs).
                     sig_target = func._signature_target()
-                    keyed_arguments = _with_durable_key(sig_target, arguments)
-                    casted_arguments = self._cast_arguments(sig_target, keyed_arguments)
+                    casted_arguments = self._cast_arguments(sig_target, arguments, bind_idempotency_key=True)
                     bind_arguments = casted_arguments
                     return _invoke_approved(func.run, casted_arguments)
                 
                 method_name = _class_tool_method(func)
                 if method_name:
+                    from ..tools.injected import inject_into_plain_callable
+
                     bind_target = getattr(func(), method_name)
                     run_params = _class_tool_arguments(bind_target, arguments)
-                    casted_params = self._cast_arguments(bind_target, run_params)
-                    keyed_params = _with_durable_key(bind_target, casted_params)
-                    from ..tools.injected import inject_into_plain_callable
-                    bind_arguments = inject_into_plain_callable(bind_target, keyed_params)
+                    casted_params = self._cast_arguments(bind_target, run_params, bind_idempotency_key=True)
+                    bind_arguments = inject_into_plain_callable(bind_target, casted_params)
                     return _invoke_approved(bind_target, bind_arguments)
 
                 # Otherwise treat as regular function
                 elif callable(func):
                     bind_target = func
-                    keyed_arguments = _with_durable_key(func, arguments)
-                    casted_arguments = self._cast_arguments(func, keyed_arguments)
+                    casted_arguments = self._cast_arguments(func, arguments, bind_idempotency_key=True)
                     from ..tools.injected import inject_into_plain_callable
                     casted_arguments = inject_into_plain_callable(func, casted_arguments)
                     bind_arguments = casted_arguments

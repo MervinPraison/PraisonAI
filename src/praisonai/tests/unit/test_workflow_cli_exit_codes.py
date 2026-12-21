@@ -220,3 +220,38 @@ class TestDispatcherPropagatesTheCode:
             "self.handle_workflow_command(action, action_args, workflow_vars, args)\n"
             "                sys.exit(0)"
         ) not in src, "the dispatcher still hard-codes sys.exit(0) after a workflow run"
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_run_yaml_uses_workflow_status_even_when_the_text_is_identical(
+    tmp_path, monkeypatch, profiled
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import typer
+
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.cli.commands import run
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["praisonai"])
+    yaml_file = tmp_path / "agents.yaml"
+    yaml_file.write_text("process: workflow\n" + _GOOD_YAML)
+    outcome = {"status": "failed", "error": "step error"}
+    workflow = SimpleNamespace(name="test", start=lambda _: outcome)
+    monkeypatch.setattr(AgentsGenerator, "_build_yaml_workflow", lambda self, config: (workflow, ""))
+    output = Mock(is_json_mode=False)
+    monkeypatch.setattr(run, "get_output_controller", lambda: output)
+    runner = run._run_from_file_profiled if profiled else run._run_from_file
+
+    with pytest.raises(typer.Exit) as exc:
+        runner(str(yaml_file), no_save=True)
+    assert exc.value.exit_code == 1
+    assert output.emit_result.call_args.kwargs["data"]["status"] == "failed"
+    output.print_success.assert_not_called()
+
+    text = AgentsGenerator._finalise_workflow_result(outcome)
+    assert isinstance(text, str)
+    outcome = {"status": "completed", "output": str(text)}
+    assert runner(str(yaml_file), no_save=True) == text
