@@ -27,9 +27,9 @@ import threading
 import time
 
 from .._logging import get_logger
+from ..utils.async_bridge import sync_caller_owns_loop
 from ._fast_views import FastView, parse_completion, to_sdk
 from .protocols import LLMTransportError
-from ..utils.async_bridge import sync_caller_owns_loop
 
 logger = get_logger(__name__)
 
@@ -496,10 +496,10 @@ class AsyncFastOpenAIClient(_FastClientBase):
             return await client.chat.completions.create(**to_sdk(kwargs))
         # A sync agent.start() runs this on its own thread loop: when nothing else is on it,
         # a transport that allows it does the blocking send() and skips its async stack (aiohttp).
-        blocking = getattr(transport, "send_in_running_loop", False) and sync_caller_owns_loop()
+        blocking = getattr(transport, "send_in_running_loop", False)
         for attempt in range(max_retries + 1):
             try:
-                if blocking:
+                if blocking and sync_caller_owns_loop():
                     outcome = transport.send("POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)

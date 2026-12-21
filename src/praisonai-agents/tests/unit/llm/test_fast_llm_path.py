@@ -563,7 +563,7 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
     _set_mode(monkeypatch, True)
     which = Which()
     monkeypatch.setattr(_fast_client, "_transport", which)
-    server = ScriptedServer([(200, {}, completion())] * 5)
+    server = ScriptedServer([(200, {}, completion())] * 6)
     try:
         client = OpenAIClient(base_url=server.url)
 
@@ -580,9 +580,11 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         assert which.used[1:] == ["asend", "asend"]
         asyncio.run(create())  # an async caller's own loop is never blocked
         assert which.used[3:] == ["asend"]
+        run_coroutine_on_thread_loop(create(), timeout=30)  # a caller's deadline must stay able to fire
+        assert which.used[4:] == ["asend"]
         del Which.send_in_running_loop  # a transport that doesn't say so is never called blocking
         run_coroutine_on_thread_loop(create(), timeout=None)
-        assert which.used[4:] == ["asend"]
+        assert which.used[5:] == ["asend"]
     finally:
         server.close()
 
