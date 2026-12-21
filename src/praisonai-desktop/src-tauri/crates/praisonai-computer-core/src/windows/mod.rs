@@ -24,11 +24,9 @@ pub mod uia;
 
 pub use canvas_d2d::WinOverlayCanvas;
 pub use capture::{
-    app_window_info_from_identity, composite_scoped_window, exe_basename_lower, exe_stem_from_path,
-    frontmost_app_windows, is_self_app_window, select_adapter_for_output,
-    select_target_display_for_window, window_at_windows, window_matches_app_scope,
-    AdapterOutputBinding, WinCaptureConfig, WinCaptureDriver, WinCaptureStateMachine,
-    WinPrivateWgcConfig, WinProcessIdentity,
+    frontmost_app_windows, select_adapter_for_output, window_at_windows, AdapterOutputBinding,
+    WinCaptureConfig, WinCaptureDriver, WinCaptureStateMachine, WinPrivateWgcConfig,
+    WinProcessIdentity,
 };
 pub use dpi::{virtual_desk_normalized_coord, PerMonitorDpiGuard, VirtualDesktopBounds};
 pub use hooks::{should_rotate_hook, WinHookMonitor, WinHookStateMachine};
@@ -37,8 +35,8 @@ pub use input::{
     WinInputDriver,
 };
 pub use uia::{
-    is_password_uia_node, mask_uia_password_rects, scan_foreground_password_nodes_windows,
-    UiaAutomationDescriptor, UiaPasswordScanResult,
+    is_password_uia_node, mask_uia_password_rects, scan_window_password_nodes_windows,
+    uia_password_rects_to_norm1000, UiaAutomationDescriptor, UiaPasswordScanResult,
 };
 
 use crate::driver::{

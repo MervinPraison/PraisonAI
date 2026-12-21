@@ -2058,6 +2058,7 @@ trait BridgeRpcBackend {
         &self,
         _frame: &mut CapturedFrame,
         _displays: &[DisplayInfo],
+        _scoped_window_handle: Option<isize>,
     ) -> SecureMaskResult {
         SecureMaskResult::default()
     }
@@ -2414,9 +2415,9 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let (mut frame, scoped_window) = if !app_scopes.is_empty() {
+            let (mut frame, scoped_window, scoped_window_handle) = if !app_scopes.is_empty() {
                 match backend.capture_app_scope(&app_scopes, display_id) {
-                    Ok(scoped) => (scoped.frame, Some(scoped.window)),
+                    Ok(scoped) => (scoped.frame, Some(scoped.window), scoped.window_handle),
                     Err(e) => {
                         return JsonRpcResponse::err(
                             req.id,
@@ -2431,7 +2432,7 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                 }
             } else {
                 match backend.capture_display(display_id) {
-                    Ok(f) => (f, None),
+                    Ok(f) => (f, None, None),
                     Err(e) => {
                         return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
                     }
@@ -2439,7 +2440,8 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             };
             let displays = backend.list_displays().unwrap_or_default();
             // Redact password/secure fields in the raw RGBA/BGRA buffer BEFORE downscale/JPEG.
-            let mask_res = backend.mask_capture_secure_rects(&mut frame, &displays);
+            let mask_res =
+                backend.mask_capture_secure_rects(&mut frame, &displays, scoped_window_handle);
             let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
                 Ok(s) => s,
                 Err(e) => {
@@ -2953,6 +2955,25 @@ const fn finalize_secure_rect_mask_status(truncated: bool, masked_count: usize) 
     (!truncated, masked_count)
 }
 
+/// Finalize `(secure_rects_masked, masked_count, truncated)` for Windows UIA masking.
+///
+/// Scoped single-window captures scan the exact captured HWND, so completeness equals `!truncated`.
+/// Full-display captures only scan the foreground window and cannot guarantee coverage of other
+/// visible windows, so any discovered foreground rects are redacted while `masked` stays `false`.
+#[cfg(any(windows, test))]
+const fn finalize_windows_secure_mask_status(
+    is_scoped_window: bool,
+    scan_truncated: bool,
+    masked_count: usize,
+) -> (bool, usize, bool) {
+    if is_scoped_window {
+        let (masked, count) = finalize_secure_rect_mask_status(scan_truncated, masked_count);
+        (masked, count, scan_truncated)
+    } else {
+        (false, masked_count, scan_truncated)
+    }
+}
+
 impl BridgeRpcBackend for DesktopBridgeHandler {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
         #[cfg(target_os = "macos")]
@@ -3019,9 +3040,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         &self,
         frame: &mut CapturedFrame,
         displays: &[DisplayInfo],
+        scoped_window_handle: Option<isize>,
     ) -> SecureMaskResult {
         #[cfg(target_os = "macos")]
         {
+            let _ = scoped_window_handle;
             use praisonai_computer_core::macos::permissions::check_accessibility_permission;
             use praisonai_computer_core::macos::security::{mask_frame_secure_rects, SecureRect};
 
@@ -3091,28 +3114,24 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         #[cfg(windows)]
         {
             use praisonai_computer_core::windows::uia::{
-                is_password_uia_node, mask_uia_password_rects,
-                scan_foreground_password_nodes_windows,
+                mask_uia_password_rects, scan_window_password_nodes_windows,
+                uia_password_rects_to_norm1000,
             };
 
-            let (origin_x, origin_y, disp_w, disp_h) = displays
+            let target_display = displays
                 .iter()
                 .find(|d| d.id == frame.display_id || d.numeric_id.to_string() == frame.display_id)
                 .or_else(|| displays.iter().find(|d| d.is_primary))
-                .or_else(|| displays.first())
-                .map(|d| (d.origin_x, d.origin_y, d.width_pt, d.height_pt))
-                .unwrap_or_else(|| {
-                    (
-                        0.0,
-                        0.0,
-                        f64::from(frame.width),
-                        f64::from(frame.height),
-                    )
-                });
-            let scan = scan_foreground_password_nodes_windows();
-            let truncated = scan.truncated;
+                .or_else(|| displays.first());
+            let (origin_x, origin_y) = target_display
+                .map(|d| (d.origin_x.round() as i32, d.origin_y.round() as i32))
+                .unwrap_or((0, 0));
+
+            let is_scoped = scoped_window_handle.is_some();
+            let scan = scan_window_password_nodes_windows(scoped_window_handle);
             if scan.nodes.is_empty() {
-                let (masked, count) = finalize_secure_rect_mask_status(truncated, 0);
+                let (masked, count, truncated) =
+                    finalize_windows_secure_mask_status(is_scoped, scan.truncated, 0);
                 return SecureMaskResult {
                     masked,
                     count,
@@ -3120,37 +3139,29 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                     masked_rects: Vec::new(),
                 };
             }
-            let _ = mask_uia_password_rects(
-                frame,
-                origin_x.round() as i32,
-                origin_y.round() as i32,
+            let _ = mask_uia_password_rects(frame, origin_x, origin_y, &scan.nodes);
+            let norm_rects = uia_password_rects_to_norm1000(
                 &scan.nodes,
+                target_display,
+                frame.width,
+                frame.height,
             );
-            let mut masked_rects = Vec::new();
-            for node in &scan.nodes {
-                if !is_password_uia_node(node) {
-                    continue;
-                }
-                let Some(r) = node.bounding_rect else {
-                    continue;
-                };
-                if let Some(nr) = NormalizedRect::from_logical_bounds(
-                    f64::from(r.x) - origin_x,
-                    f64::from(r.y) - origin_y,
-                    f64::from(r.width),
-                    f64::from(r.height),
-                    disp_w,
-                    disp_h,
-                ) {
-                    masked_rects.push(serde_json::json!({
+            let masked_rects: Vec<serde_json::Value> = norm_rects
+                .into_iter()
+                .map(|nr| {
+                    serde_json::json!({
                         "x": nr.x,
                         "y": nr.y,
                         "width": nr.width,
                         "height": nr.height,
-                    }));
-                }
-            }
-            let (masked, count) = finalize_secure_rect_mask_status(truncated, masked_rects.len());
+                    })
+                })
+                .collect();
+            let (masked, count, truncated) = finalize_windows_secure_mask_status(
+                is_scoped,
+                scan.truncated,
+                masked_rects.len(),
+            );
             SecureMaskResult {
                 masked,
                 count,
@@ -3160,7 +3171,7 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            let _ = (frame, displays);
+            let _ = (frame, displays, scoped_window_handle);
             SecureMaskResult::default()
         }
     }
@@ -6964,6 +6975,7 @@ mod hotkey_tests {
                     bundle_id: format!("{}.exe", app.to_ascii_lowercase()),
                     window_title: format!("Untitled - {app}"),
                 },
+                window_handle: Some(0x1234),
             })
         }
 
@@ -6971,6 +6983,7 @@ mod hotkey_tests {
             &self,
             _frame: &mut CapturedFrame,
             _displays: &[DisplayInfo],
+            _scoped_window_handle: Option<isize>,
         ) -> SecureMaskResult {
             self.secure_mask_result.lock().unwrap().clone()
         }
@@ -9207,6 +9220,38 @@ mod hotkey_tests {
                 "unexpected error for {invalid}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn windows_secure_mask_status_covers_scoped_hwnd_and_never_overclaims_full_display() {
+        // Scoped single-window capture: non-truncated scan covers the whole captured window.
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, false, 0),
+            (true, 0, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, false, 2),
+            (true, 2, false)
+        );
+        // Truncated scoped scan fails closed (`masked = false`).
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, true, 1),
+            (false, 1, true)
+        );
+        // Full-display capture: background windows are not scanned, so never claim `masked = true`
+        // even when foreground scan finished cleanly.
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, false, 0),
+            (false, 0, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, false, 2),
+            (false, 2, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, true, 1),
+            (false, 1, true)
+        );
     }
 }
 

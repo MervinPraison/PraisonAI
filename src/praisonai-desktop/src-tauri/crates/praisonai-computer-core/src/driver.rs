@@ -417,6 +417,9 @@ pub struct CapturedFrame {
 pub struct ScopedCapturedFrame {
     pub frame: CapturedFrame,
     pub window: AppWindowInfo,
+    /// Optional OS-native window handle (e.g. Win32 `HWND` as `isize`) of the captured
+    /// window so post-capture password masking inspects the exact captured window.
+    pub window_handle: Option<isize>,
 }
 
 impl CapturedFrame {

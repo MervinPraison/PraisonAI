@@ -23,8 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::driver::{
     AppWindowInfo, CaptureError, CapturedFrame, DisplayInfo, NativeCaptureDriver, PermissionState,
-    PixelFormat, RuntimeFeatureFlags, ScopedCapturedFrame, ENV_NATIVE_DRIVER,
+    RuntimeFeatureFlags, ScopedCapturedFrame, ENV_NATIVE_DRIVER,
 };
+#[cfg(any(windows, test))]
+use crate::driver::PixelFormat;
 
 /// `DXGI_ERROR_UNSUPPORTED` (`0x887A0004`).
 pub const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004_u32 as i32;
@@ -533,6 +535,7 @@ impl WinCaptureDriver {
             Ok(ScopedCapturedFrame {
                 frame,
                 window: hit.window,
+                window_handle: Some(hit.hwnd as isize),
             })
         }
 
@@ -792,7 +795,8 @@ fn capture_display_gdi(display: &DisplayInfo) -> Result<CapturedFrame, CaptureEr
 }
 
 /// Extract the lowercase executable filename (e.g. `"notepad.exe"`) from a Windows or POSIX path.
-pub fn exe_basename_lower(exe_path: &str) -> String {
+#[cfg(any(windows, test))]
+pub(crate) fn exe_basename_lower(exe_path: &str) -> String {
     exe_path
         .trim()
         .rsplit(['\\', '/'])
@@ -803,7 +807,8 @@ pub fn exe_basename_lower(exe_path: &str) -> String {
 }
 
 /// Extract the executable stem preserving original casing (e.g. `C:\...\Code.exe` -> `"Code"`).
-pub fn exe_stem_from_path(exe_path: &str) -> String {
+#[cfg(any(windows, test))]
+pub(crate) fn exe_stem_from_path(exe_path: &str) -> String {
     let base = exe_path
         .trim()
         .rsplit(['\\', '/'])
@@ -821,6 +826,7 @@ pub fn exe_stem_from_path(exe_path: &str) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 fn normalize_app_token(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stripped = lower
@@ -830,10 +836,12 @@ fn normalize_app_token(raw: &str) -> String {
     stripped.trim().to_string()
 }
 
+#[cfg(any(windows, test))]
 fn collapse_alnum(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+#[cfg(any(windows, test))]
 fn matches_known_windows_exe_alias(scope_alnum: &str, exe_alnum: &str) -> bool {
     matches!(
         (scope_alnum, exe_alnum),
@@ -867,7 +875,12 @@ fn matches_known_windows_exe_alias(scope_alnum: &str, exe_alnum: &str) -> bool {
 }
 
 /// Build an [`AppWindowInfo`] from a Windows `(pid, title, exe_path)` tuple.
-pub fn app_window_info_from_identity(pid: u32, title: String, exe_path: String) -> AppWindowInfo {
+#[cfg(any(windows, test))]
+pub(crate) fn app_window_info_from_identity(
+    pid: u32,
+    title: String,
+    exe_path: String,
+) -> AppWindowInfo {
     AppWindowInfo {
         pid: (pid > 0).then_some(pid),
         app_name: exe_stem_from_path(&exe_path),
@@ -876,12 +889,25 @@ pub fn app_window_info_from_identity(pid: u32, title: String, exe_path: String) 
     }
 }
 
+/// True when a Win32 window class belongs to the Windows desktop/taskbar shell (`explorer.exe`)
+/// rather than a user application window such as File Explorer (`CabinetWClass`).
+#[cfg(any(windows, test))]
+pub(crate) fn is_excluded_shell_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("Progman")
+        || cls.eq_ignore_ascii_case("WorkerW")
+        || cls.eq_ignore_ascii_case("Shell_TrayWnd")
+        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+        || cls.eq_ignore_ascii_case("DV2ControlHost")
+}
+
 /// True when `(pid, exe_path)` identifies the PraisonAI Desktop shell itself and must be
 /// excluded from App Scope window selection.
 ///
 /// Matches strictly by `pid == self_pid` or the PraisonAI executable basename — never by a
 /// substring check on the full path (which would falsely exclude user apps under `C:\Users\praisonai\...`).
-pub fn is_self_app_window(pid: u32, self_pid: u32, exe_path: &str) -> bool {
+#[cfg(any(windows, test))]
+pub(crate) fn is_self_app_window(pid: u32, self_pid: u32, exe_path: &str) -> bool {
     if pid != 0 && pid == self_pid {
         return true;
     }
@@ -896,7 +922,8 @@ pub fn is_self_app_window(pid: u32, self_pid: u32, exe_path: &str) -> bool {
 ///
 /// Fails closed when `exe_path` is empty (for example when `OpenProcess` fails on an elevated
 /// or Protected Process Light process). Aligned with `safety.py::matches_app_name`.
-pub fn window_matches_app_scope(scope: &str, _title: &str, exe_path: &str) -> bool {
+#[cfg(any(windows, test))]
+pub(crate) fn window_matches_app_scope(scope: &str, _title: &str, exe_path: &str) -> bool {
     let norm_scope = normalize_app_token(scope);
     if norm_scope.is_empty() {
         return false;
@@ -941,7 +968,8 @@ pub fn window_matches_app_scope(scope: &str, _title: &str, exe_path: &str) -> bo
 ///
 /// Honors an explicit `requested_display_id` when provided; otherwise chooses the display
 /// containing the window center, or the display with the largest intersection area.
-pub fn select_target_display_for_window(
+#[cfg(any(windows, test))]
+pub(crate) fn select_target_display_for_window(
     displays: &[DisplayInfo],
     requested_display_id: Option<&str>,
     win_x: i32,
@@ -1018,7 +1046,8 @@ pub fn select_target_display_for_window(
 ///
 /// Unrelated areas stay opaque black while keeping `NORM1000` click coordinates aligned with
 /// the underlying display. Fails closed if zero window pixels intersect `display`.
-pub fn composite_scoped_window(
+#[cfg(any(windows, test))]
+pub(crate) fn composite_scoped_window(
     display: &DisplayInfo,
     win_x: i32,
     win_y: i32,
@@ -1215,8 +1244,9 @@ struct ScopeWindowHit {
 fn find_window_for_app_scope(scopes: &[String]) -> Result<ScopeWindowHit, CaptureError> {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
     };
 
     struct EnumState {
@@ -1230,6 +1260,29 @@ fn find_window_for_app_scope(scopes: &[String]) -> Result<ScopeWindowHit, Captur
         let state = unsafe { &mut *(lparam as *mut EnumState) };
         if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
             return TRUE;
+        }
+        // Skip DWM-cloaked windows (inactive virtual desktops, suspended UWP frames, hidden shells).
+        let mut cloaked: u32 = 0;
+        let dwm_hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if dwm_hr >= 0 && cloaked != 0 {
+            return TRUE;
+        }
+        // Skip Windows desktop/taskbar shell surfaces owned by explorer.exe.
+        let mut class_buf = [0u16; 256];
+        let class_len =
+            unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if is_excluded_shell_window_class(&class_name) {
+                return TRUE;
+            }
         }
         let (pid, title, exe) = query_window_identity(hwnd);
         if pid == 0 || is_self_app_window(pid, state.self_pid, &exe) {
@@ -1806,6 +1859,47 @@ mod tests {
             self_pid,
             r"C:\Users\praisonai\AppData\Local\Programs\Microsoft VS Code\Code.exe"
         ));
+    }
+
+    #[test]
+    fn excluded_shell_window_classes_reject_desktop_and_taskbar_not_file_explorer() {
+        for cls in [
+            "Progman",
+            "progman",
+            "WorkerW",
+            "  WorkerW  ",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "DV2ControlHost",
+        ] {
+            assert!(
+                is_excluded_shell_window_class(cls),
+                "shell class '{cls}' must be excluded"
+            );
+        }
+        for allowed in ["CabinetWClass", "ExploreWClass", "Notepad", "Chrome_WidgetWin_1", ""] {
+            assert!(
+                !is_excluded_shell_window_class(allowed),
+                "user window class '{allowed}' must not be excluded"
+            );
+        }
+    }
+
+    #[test]
+    fn app_window_info_and_exe_stem_handle_windows_paths_and_unicode() {
+        let info = app_window_info_from_identity(
+            777,
+            "main.rs - Visual Studio Code".to_string(),
+            r"C:\Users\praisonai\AppData\Local\Programs\Microsoft VS Code\Code.exe".to_string(),
+        );
+        assert_eq!(info.pid, Some(777));
+        assert_eq!(info.app_name, "Code");
+        assert_eq!(info.bundle_id, "code.exe");
+        assert_eq!(info.window_title, "main.rs - Visual Studio Code");
+
+        // Multi-byte Unicode filename must never panic when checking 4-byte ASCII suffixes.
+        assert_eq!(exe_stem_from_path(r"C:\Apps\日本語.a"), "日本語.a");
+        assert_eq!(exe_stem_from_path(r"C:\Apps\日本語.EXE"), "日本語");
     }
 
     fn test_display(id: &str, numeric_id: u32, ox: f64, oy: f64, w: u32, h: u32, primary: bool) -> DisplayInfo {
