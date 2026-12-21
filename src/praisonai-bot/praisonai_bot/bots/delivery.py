@@ -586,14 +586,14 @@ class DeliveryRouter:
         self._notification_gate = gate
 
     def _lookup_bot(
-        self, platform: str, account: Optional[str] = None
+        self, platform: str, account: Optional[str] = None, *, receiving: bool = False,
     ) -> Optional[Any]:
         """Resolve the live bot for ``(platform, account)`` (Issue #7863).
 
         When ``account`` is specified, resolves that exact account and fails
         closed (returns ``None``) rather than falling back to a sibling account
-        on the same platform. When ``account`` is ``None``, preserves single-
-        account platform lookup.
+        on the same platform. An unnamed receiving account can use its exact
+        registration without making a bare platform target unambiguous.
         """
         if account:
             # Prefer registries whose get_bot accepts ``account=`` (BotOS, _ChannelBotOS).
@@ -610,16 +610,20 @@ class DeliveryRouter:
                 if not bot_plat or str(bot_plat).lower() == platform.lower():
                     return bot
             return None
+        if receiving:
+            get_default_origin = getattr(self._botos, "_get_default_origin_bot", None)
+            if callable(get_default_origin):
+                return get_default_origin(platform)
         return self._botos.get_bot(platform)
 
     def adapter_for(self, source: SessionSource) -> Optional[Any]:
         """Return the exact bot/adapter that received ``source`` (Issue #7863)."""
         platform, parsed_account = _split_platform_account(source.platform)
         account = getattr(source, "account", None) or parsed_account
-        return self._lookup_bot(platform, account)
+        return self._lookup_bot(platform, account, receiving=True)
 
     def _rate_limiter_for(
-        self, platform: str, account: Optional[str] = None
+        self, platform: str, account: Optional[str] = None, *, bot: Any = None,
     ) -> Optional[Any]:
         """Return a rate limiter for ``platform`` (scoped by ``account`` when set).
 
@@ -628,7 +632,8 @@ class DeliveryRouter:
         limiter. Returns None only if the rate-limit helper cannot be imported,
         in which case delivery proceeds unthrottled exactly as before.
         """
-        bot = self._lookup_bot(platform, account)
+        if bot is None:
+            bot = self._lookup_bot(platform, account)
         adapter = getattr(bot, "adapter", None) or bot
         existing = getattr(adapter, "_rate_limiter", None)
         if existing is not None:
@@ -934,7 +939,7 @@ class DeliveryRouter:
         try:
             platform, account, channel_id, thread_id = self._resolve_target(target, origin)
             route_key = _format_route_key(platform, account)
-            bot = self._lookup_bot(platform, account)
+            bot = self._lookup_bot(platform, account, receiving=target == "origin")
             
             if not bot:
                 logger.warning(f"DeliveryRouter: platform '{route_key}' not available")
@@ -1031,11 +1036,12 @@ class DeliveryRouter:
             # token-bucket the reply/streaming path uses so it cannot trip
             # platform 429s. Best-effort — if no limiter is available delivery
             # proceeds unthrottled exactly as before.
-            limiter = (
-                self._rate_limiter_for(platform, account)
-                if account is not None
-                else self._rate_limiter_for(platform)
-            )
+            if target == "origin":
+                limiter = self._rate_limiter_for(platform, account, bot=bot)
+            elif account is not None:
+                limiter = self._rate_limiter_for(platform, account)
+            else:
+                limiter = self._rate_limiter_for(platform)
             if limiter is not None:
                 try:
                     await limiter.acquire(channel_id)
@@ -1284,7 +1290,7 @@ class DeliveryRouter:
         try:
             platform, account, channel_id, thread_id = self._resolve_target(target, origin)
             route_key = _format_route_key(platform, account)
-            bot = self._lookup_bot(platform, account)
+            bot = self._lookup_bot(platform, account, receiving=target == "origin")
             if not bot:
                 logger.warning(
                     "DeliveryRouter: platform '%s' not available for media", route_key
@@ -1378,7 +1384,7 @@ class DeliveryRouter:
 
         resolved = f"{_format_route_key(platform, account)}:{channel_id}"
 
-        bot = self._lookup_bot(platform, account)
+        bot = self._lookup_bot(platform, account, receiving=target == "origin")
         if not bot:
             return ("no_route", resolved)
 
@@ -1435,7 +1441,7 @@ class DeliveryRouter:
 
         resolved = f"{_format_route_key(platform, account)}:{channel_id}"
 
-        bot = self._lookup_bot(platform, account)
+        bot = self._lookup_bot(platform, account, receiving=target == "origin")
         if not bot:
             return ("no_route", resolved, "")
 
@@ -1576,7 +1582,7 @@ class DeliveryRouter:
             return (None, "", target, "no_route")
 
         resolved = f"{_format_route_key(platform, account)}:{channel_id}"
-        bot = self._lookup_bot(platform, account)
+        bot = self._lookup_bot(platform, account, receiving=target == "origin")
         if not bot:
             return (None, channel_id, resolved, "no_route")
 

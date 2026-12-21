@@ -264,14 +264,21 @@ class _ChannelBotOS:
             return self.get_bot(plat.strip(), account=acct.strip() or None)
 
         if account:
-            acct_low = account.strip().lower()
+            account = account.strip()
             plat_low = platform.strip().lower()
-            bot = self._channel_bots.get(account)
-            if bot is None:
-                for name, candidate in self._channel_bots.items():
-                    if name.lower() == acct_low:
-                        bot = candidate
-                        break
+            names = (account,) if "/" in account else (f"{plat_low}/{account}", account)
+            bot = None
+            for key in names:
+                bot = self._channel_bots.get(key)
+                if bot is None:
+                    key_low = key.lower()
+                    bot = next(
+                        (candidate for name, candidate in self._channel_bots.items()
+                         if name.lower() == key_low),
+                        None,
+                    )
+                if bot is not None:
+                    break
             if bot is None:
                 return None
             bot_plat = getattr(bot, "platform", None)
@@ -11078,7 +11085,11 @@ class WebSocketGateway:
         )
         if sess is not None:
             try:
-                sess._account = channel_name
+                from praisonai_bot.bots.delivery import _split_platform_account
+
+                platform, account = _split_platform_account(channel_name)
+                bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
+                sess._account = account if account and platform == bot_platform else channel_name
             except Exception:  # pragma: no cover - defensive
                 pass
 

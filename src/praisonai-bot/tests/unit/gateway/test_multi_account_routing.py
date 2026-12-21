@@ -145,6 +145,26 @@ class TestSessionSourceAndBotOSMultiAccount:
         assert solo.sends == [("c1", "hello", None), ("c2", "direct", None)]
 
     @pytest.mark.asyncio
+    async def test_default_origin_is_distinct_from_bare_platform_lookup(self):
+        default = _AccountBot("telegram", "default")
+        named = _AccountBot("telegram", "named")
+        botos = BotOS()
+        botos.add_bot(default)
+        botos.add_bot(named, account="telegram")
+        router = botos.delivery_router
+        origin = SessionSource(platform="telegram", channel_id="c1")
+
+        assert router.adapter_for(origin) is default
+        assert await router.deliver("origin", "origin reply", origin) is True
+        assert await router.deliver("telegram:c1", "ambiguous") is False
+        assert await router.deliver("telegram/telegram:c1", "named reply") is True
+        assert await router.react("origin", "👍", "m1", origin) == ("ok", "telegram:c1")
+        assert default.sends == [("c1", "origin reply", None)]
+        assert named.sends == [("c1", "named reply", None)]
+        assert default.reactions
+        assert named.reactions == []
+
+    @pytest.mark.asyncio
     async def test_named_account_home_channel_delivery(self):
         work = _AccountBot("telegram", "work")
         personal = _AccountBot("telegram", "personal")
@@ -234,8 +254,9 @@ class TestGatewayMultiAccountRouting:
         assert solo_view.get_bot("telegram") is work
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("qualified_registry", [False, True])
     async def test_gateway_scheduled_and_hook_delivery_target_exact_account(
-        self, tmp_path
+        self, tmp_path, qualified_registry
     ):
         from praisonai_bot.bots import OutboundQueue
         from praisonai_bot.bots._resilience import BackoffPolicy
@@ -244,8 +265,9 @@ class TestGatewayMultiAccountRouting:
         personal = _AccountBot("telegram", "personal")
 
         gw = WebSocketGateway()
-        gw._channel_bots["tg_work"] = work
-        gw._channel_bots["tg_personal"] = personal
+        prefix = "telegram/" if qualified_registry else ""
+        gw._channel_bots[f"{prefix}tg_work"] = work
+        gw._channel_bots[f"{prefix}tg_personal"] = personal
         gw._scheduled_outbox = OutboundQueue(
             tmp_path / "outbox.sqlite", backoff=BackoffPolicy(initial_ms=0)
         )
@@ -293,14 +315,15 @@ class TestGatewayMultiAccountRouting:
             ("-100300", "hook msg", None),
         ]
 
-    def test_gateway_stamps_channel_account_onto_bot_and_session(self):
+    @pytest.mark.parametrize("channel_name", ["tg_work", "Telegram/tg_work"])
+    def test_gateway_stamps_channel_account_onto_bot_and_session(self, channel_name):
         gw = WebSocketGateway()
         sess = BotSessionManager(platform="telegram")
         bot = SimpleNamespace(platform="telegram", _session=sess)
 
-        gw._stamp_channel_account(bot, "tg_work")
+        gw._stamp_channel_account(bot, channel_name)
 
-        assert bot._channel_name == "tg_work"
+        assert bot._channel_name == channel_name
         assert sess._account == "tg_work"
 
 

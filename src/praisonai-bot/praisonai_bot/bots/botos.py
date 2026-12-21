@@ -408,6 +408,10 @@ class BotOS:
             return matches[0]
         return None
 
+    def _get_default_origin_bot(self, platform: str) -> Optional[Bot]:
+        """Resolve an unnamed receiving account by its exact registration."""
+        return self._bots.get(platform.lower())
+
     def _get_hook_runner(self) -> Any:
         """Resolve a HookRunner from the first registered bot's agent.
 
