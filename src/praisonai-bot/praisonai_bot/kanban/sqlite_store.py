@@ -1267,11 +1267,16 @@ class SQLiteKanbanStore:
                 "WHERE id = ? AND current_run_id = ?",
                 (now, run.task_id, run_id)
             )
-            # Successful completion resets the failure counter
+            # Successful completion resets the failure counter, but only when
+            # no newer attempt exists so a delayed close replay cannot erase
+            # failures accumulated by later runs.
             if outcome_value == RunOutcome.COMPLETED.value:
                 conn.execute(
-                    "UPDATE tasks SET consecutive_failures = 0, updated_at = ? WHERE id = ?",
-                    (now, run.task_id)
+                    "UPDATE tasks SET consecutive_failures = 0, updated_at = ? "
+                    "WHERE id = ? AND NOT EXISTS ("
+                    "SELECT 1 FROM task_runs WHERE task_id = ? AND id > ?"
+                    ")",
+                    (now, run.task_id, run.task_id, run_id)
                 )
             self._log_event(conn, run.task_id, 'run_closed', {
                 'run_id': run_id,

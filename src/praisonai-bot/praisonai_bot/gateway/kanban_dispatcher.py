@@ -1075,6 +1075,13 @@ class KanbanDispatcher:
                 
                 except Exception as e:
                     logger.error(f"Error processing completed task {task_id}: {e}")
+                    run_id = self._task_runs.get(task_id)
+                    if run_id is not None and run_id not in self._pending_run_closes:
+                        if self._close_run_safe(
+                            store, run_id, 'failed',
+                            error=f"Cleanup failed before closing run: {e}",
+                        ):
+                            self._task_runs.pop(task_id, None)
                     # Release claim as fallback
                     try:
                         store.release_claim(task_id, self.worker_id)
