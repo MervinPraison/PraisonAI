@@ -199,8 +199,8 @@ class MentionsParser:
     def _mention_name(self, mention_type: str, value: str) -> str:
         """The name a ``@file:``/``@doc:``/``@rule:`` mention refers to.
 
-        Trailing sentence punctuation is dropped, except when a workspace file
-        or a doc is named exactly as written (``@file:report)`` for a file
+        Trailing sentence punctuation is dropped, except when a file, doc, or
+        rule is named exactly as written (``@file:report)`` for a file
         ``report)``).
         """
         trimmed = value.rstrip(self._TRAILING_PUNCT)
@@ -209,6 +209,10 @@ class MentionsParser:
                 return value
             if mention_type == "doc" and self._doc_exists(value):
                 return value
+            if mention_type == "rule":
+                rules = self._get_rules_manager()
+                if rules and rules.get_rule_by_name(value):
+                    return value
         return trimmed
 
     def _doc_exists(self, name: str) -> bool:
@@ -396,7 +400,7 @@ class MentionsParser:
         if not rules:
             return f"# Rule: {rule_name}\n[RulesManager not available]"
         
-        rule = rules.get_rule(rule_name)
+        rule = rules.get_rule_by_name(rule_name)
         if rule:
             return f"# Rule: {rule.name}\n{rule.content}"
         else:

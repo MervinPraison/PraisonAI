@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+from praisonaiagents.memory.rules_manager import RulesManager
 from praisonaiagents.tools.mentions import MentionsParser
 
 
@@ -120,3 +121,23 @@ def test_symlink_loop_does_not_stop_the_other_mentions(tmp_path):
     context, cleaned = parser.process("Check @file:loop/app.py. and @file:a.py")
     assert "x = 1" in context
     assert cleaned == "Check . and"
+
+
+def test_rule_names_with_punctuation_prefer_the_exact_rule(tmp_path):
+    parser = MentionsParser(workspace_path=str(tmp_path), max_file_chars=0)
+    rules = RulesManager(
+        workspace_path=str(tmp_path), global_rules_path=str(tmp_path / "global")
+    )
+    rules.create_rule(name="style", content="Use the plain rule.", activation="manual")
+    rules.create_rule(
+        name="style)", content="Use the exact rule.", activation="manual"
+    )
+    parser._rules_manager = rules
+
+    exact_context, exact_cleaned = parser.process("Follow @rule:style)")
+    assert "Use the exact rule." in exact_context
+    assert exact_cleaned == "Follow"
+
+    plain_context, plain_cleaned = parser.process("Follow @rule:style, please")
+    assert "Use the plain rule." in plain_context
+    assert plain_cleaned == "Follow , please"
