@@ -51,6 +51,21 @@ pub fn locate_uv(candidates: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Uv {
 
 /// The standard places `uv` lands, in the order they should be tried.
 pub fn uv_candidates(home: &Path, data_dir: &Path, platform: Platform) -> Vec<PathBuf> {
+    uv_candidates_with_path(home, data_dir, platform, None)
+}
+
+/// Same as [`uv_candidates`], plus every directory on `PATH`.
+///
+/// Upgrade reconcile used to skip PATH, so a `uv` the user installed with
+/// pip/winget was invisible after the desktop app launched from a Start Menu
+/// shortcut. That made `reconcile_engine_packages` return early and left the
+/// engine venv on the previous release's wheels.
+pub fn uv_candidates_with_path(
+    home: &Path,
+    data_dir: &Path,
+    platform: Platform,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
     let exe = platform.uv_exe();
     let bin = platform.venv_bin_rel();
     let mut out = vec![
@@ -71,6 +86,14 @@ pub fn uv_candidates(home: &Path, data_dir: &Path, platform: Platform) -> Vec<Pa
         Platform::Linux => {
             out.push(PathBuf::from("/usr/local/bin/uv"));
             out.push(PathBuf::from("/usr/bin/uv"));
+        }
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            out.push(dir.join(exe));
         }
     }
     out
@@ -559,12 +582,69 @@ pub fn needs_reprovision(existing_stamp: Option<&str>, packages: &[&str]) -> boo
 // app's venv has no `praisonai` binary, so that entire surface is unreachable
 // from inside the bundle even though the docs point users straight at it.
 // Computer-use live voice, multimodal tool results, VLM planner, and image
-// processing ship in praisonaiagents>=1.9.8, praisonai>=4.9.8, and pillow>=10.0.0.
+// processing ship in praisonaiagents>=1.9.9, praisonai>=4.9.9, and pillow>=10.0.0.
 pub const ENGINE_PACKAGES: &[&str] = &[
-    "praisonaiagents>=1.9.8",
-    "praisonai>=4.9.8",
+    "praisonaiagents>=1.9.9",
+    "praisonai>=4.9.9",
     "pillow>=10.0.0",
 ];
+
+/// Fallback installer used when `uv` cannot be located after an app upgrade.
+///
+/// The engine venv already exists at this point, so `python -m pip install
+/// --upgrade` is enough to pull the current floors without downloading `uv`.
+pub fn pip_install_step(python: &Path, packages: &[&str]) -> Step {
+    let mut args = vec![
+        "-m".to_string(),
+        "pip".to_string(),
+        "install".to_string(),
+        "--upgrade".to_string(),
+    ];
+    args.extend(packages.iter().map(|p| (*p).to_string()));
+    Step {
+        id: "deps",
+        label: "Updating engine packages",
+        program: python.to_string_lossy().into_owned(),
+        args,
+    }
+}
+
+/// True when installed package versions are strictly below `ENGINE_PACKAGES`.
+pub fn installed_below_engine_floors(praisonai: Option<&str>, agents: Option<&str>) -> bool {
+    fn below(installed: Option<&str>, spec: &str) -> bool {
+        let Some(floor) = spec.split_once(">=").map(|(_, v)| v) else {
+            return false;
+        };
+        match installed {
+            Some(ver) => version_is_below(ver, floor),
+            None => true,
+        }
+    }
+    below(praisonai, "praisonai>=4.9.9") || below(agents, "praisonaiagents>=1.9.9")
+}
+
+fn version_is_below(installed: &str, floor: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    };
+    let a = parse(installed);
+    let b = parse(floor);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av < bv {
+            return true;
+        }
+        if av > bv {
+            return false;
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -879,8 +959,42 @@ mod tests {
             "deps_step must pass --upgrade so existing venvs pull newer releases: {:?}",
             step.args
         );
-        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.8"));
-        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.8"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonaiagents>=1.9.9"));
+        assert!(ENGINE_PACKAGES.contains(&"praisonai>=4.9.9"));
         assert!(ENGINE_PACKAGES.contains(&"pillow>=10.0.0"));
+    }
+
+    #[test]
+    fn path_directories_are_searched_for_uv() {
+        let path = std::env::join_paths([Path::new(r"C:\tools\uv"), Path::new(r"C:\Windows\System32")])
+            .unwrap();
+        let c = uv_candidates_with_path(
+            Path::new(r"C:\Users\me"),
+            Path::new(r"C:\data"),
+            Platform::Windows,
+            Some(path.as_os_str()),
+        );
+        let shown: Vec<String> = c.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        assert!(
+            shown.iter().any(|p| p.contains("tools") && p.ends_with("uv.exe")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn pip_fallback_upgrades_the_engine_venv() {
+        let step = pip_install_step(Path::new(r"C:\data\venv\Scripts\python.exe"), ENGINE_PACKAGES);
+        assert!(step.program.ends_with("python.exe"), "{}", step.program);
+        assert!(step.args.iter().any(|a| a == "pip"));
+        assert!(step.args.iter().any(|a| a == "--upgrade"));
+        assert!(step.args.iter().any(|a| a == "praisonai>=4.9.9"));
+    }
+
+    #[test]
+    fn leftover_4_9_7_engine_is_below_the_current_floors() {
+        assert!(installed_below_engine_floors(Some("4.9.7"), Some("1.9.8")));
+        assert!(installed_below_engine_floors(Some("4.9.9"), Some("1.9.8")));
+        assert!(!installed_below_engine_floors(Some("4.9.9"), Some("1.9.9")));
+        assert!(installed_below_engine_floors(None, Some("1.9.9")));
     }
 }

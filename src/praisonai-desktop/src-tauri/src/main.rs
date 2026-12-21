@@ -3807,14 +3807,49 @@ fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
+/// Read installed `praisonai` / `praisonaiagents` versions from the engine venv.
+fn probe_engine_package_versions(python: &Path) -> (Option<String>, Option<String>) {
+    let mut command = std::process::Command::new(python);
+    no_console(&mut command);
+    command.args([
+        "-c",
+        "import importlib.metadata as m\n\
+         for name in ('praisonai', 'praisonaiagents'):\n\
+         \ttry:\n\
+         \t\tprint(m.version(name))\n\
+         \texcept Exception:\n\
+         \t\tprint('')",
+    ]);
+    let Ok(out) = command.output() else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let praisonai = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let agents = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    (praisonai, agents)
+}
+
 /// Bring an existing venv up to the current `ENGINE_PACKAGES` if it drifted.
 ///
 /// Emits non-blocking `reconcile-status` events while running so the UI can
 /// surface package updates without stalling startup.
 fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle) -> bool {
     use praisonai_desktop_core::provision::{
-        deps_step, locate_uv, needs_reprovision, stamp_contents, stamp_path, uv_candidates, uv_env,
-        venv_python, Uv, ENGINE_PACKAGES,
+        deps_step, installed_below_engine_floors, locate_uv, needs_reprovision, pip_install_step,
+        stamp_contents, stamp_path, uv_candidates_with_path, uv_env, venv_python, Uv,
+        ENGINE_PACKAGES,
     };
     // Only reconcile the venv we own and provisioned. If startup picked some
     // other interpreter, its packages are not ours to rewrite.
@@ -3822,19 +3857,25 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
         return false;
     }
     let stamp = std::fs::read_to_string(stamp_path(data)).ok();
-    if !needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES) {
+    let (praisonai_ver, agents_ver) = probe_engine_package_versions(python);
+    let stamp_drift = needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES);
+    let version_drift =
+        installed_below_engine_floors(praisonai_ver.as_deref(), agents_ver.as_deref());
+    if !stamp_drift && !version_drift {
         return false;
     }
     let Some(home) = home_dir() else { return false };
     let platform = Platform::current();
-    let uv = match locate_uv(&uv_candidates(&home, data, platform), |p| p.is_file()) {
-        Uv::Found(p) => p,
-        // No uv means no first-run provision has completed; there is nothing to
-        // reconcile, and fetching one here would turn a normal launch into a
-        // download.
-        Uv::Fetch => return false,
+    let path_var = std::env::var_os("PATH");
+    let step = match locate_uv(
+        &uv_candidates_with_path(&home, data, platform, path_var.as_deref()),
+        |p| p.is_file(),
+    ) {
+        Uv::Found(uv) => deps_step(&uv, data, ENGINE_PACKAGES, platform),
+        // Upgrade path: the venv already exists. Fall back to that interpreter's
+        // pip instead of skipping repair just because uv is not in the usual dirs.
+        Uv::Fetch => pip_install_step(python, ENGINE_PACKAGES),
     };
-    let step = deps_step(&uv, data, ENGINE_PACKAGES, platform);
     let mut command = std::process::Command::new(&step.program);
     no_console(&mut command);
     for (k, v) in uv_env(data) {
@@ -3853,17 +3894,34 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
     praisonai_desktop_core::tray::set_engine_label(app, "Engine: updating\u{2026}");
     let installed = match command.args(&step.args).output() {
         Ok(out) if out.status.success() => {
-            // Only stamp on success: a failed install must be retried next
-            // launch, not silently recorded as done.
-            let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
-            let _ = app.emit(
-                "reconcile-status",
-                serde_json::json!({
-                    "state": "updated",
-                    "detail": "Packages up to date",
-                }),
-            );
-            true
+            let (after_praisonai, after_agents) = probe_engine_package_versions(python);
+            if installed_below_engine_floors(after_praisonai.as_deref(), after_agents.as_deref()) {
+                let detail = format!(
+                    "packages still below floors after update (praisonai={}, praisonaiagents={})",
+                    after_praisonai.as_deref().unwrap_or("missing"),
+                    after_agents.as_deref().unwrap_or("missing")
+                );
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                false
+            } else {
+                // Stamp only after installed versions actually meet the floors.
+                let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "updated",
+                        "detail": "Packages up to date",
+                    }),
+                );
+                true
+            }
         }
         Ok(out) => {
             let err_line = String::from_utf8_lossy(&out.stderr)
@@ -3937,7 +3995,8 @@ async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightRe
     require_main_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         use praisonai_desktop_core::provision::{
-            free_disk_mb, locate_uv, probe_network_status, uv_candidates, Uv, MIN_FREE_DISK_MB,
+            free_disk_mb, locate_uv, probe_network_status, uv_candidates_with_path, Uv,
+            MIN_FREE_DISK_MB,
         };
 
         let platform = Platform::current();
@@ -3946,8 +4005,12 @@ async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightRe
 
         let free_mb = free_disk_mb(&data).unwrap_or(0);
         let disk_ok = free_mb >= MIN_FREE_DISK_MB;
+        let path_var = std::env::var_os("PATH");
         let has_uv = matches!(
-            locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()),
+            locate_uv(
+                &uv_candidates_with_path(&home, &data, platform, path_var.as_deref()),
+                |p| p.is_file()
+            ),
             Uv::Found(_)
         );
         let has_python = resolve_python(Some(&data)).is_ok();
@@ -4152,7 +4215,7 @@ async fn provision_engine(
 fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     use praisonai_desktop_core::provision::{
         load_checkpoint, locate_uv, plan_with_clear, save_checkpoint, should_clear_venv,
-        stamp_contents, stamp_path, step_pct_band, uv_candidates, uv_env, uv_installer,
+        stamp_contents, stamp_path, step_pct_band, uv_candidates_with_path, uv_env, uv_installer,
         venv_python, Uv, ENGINE_PACKAGES,
     };
 
@@ -4178,7 +4241,11 @@ fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     let mut checkpoint = load_checkpoint(&data);
     let mut current_pct: u8;
 
-    let uv = match locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()) {
+    let path_var = std::env::var_os("PATH");
+    let uv = match locate_uv(
+        &uv_candidates_with_path(&home, &data, platform, path_var.as_deref()),
+        |p| p.is_file(),
+    ) {
         Uv::Found(p) => {
             checkpoint.uv_done = true;
             let _ = save_checkpoint(&data, &checkpoint);
