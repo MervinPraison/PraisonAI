@@ -580,6 +580,21 @@ def _is_tool_container(tool: Any) -> bool:
     return isinstance(tool, MCP)
 
 
+def _is_provider_descriptor(tool: Any) -> bool:
+    """Whether ``tool`` is a provider-hosted spec forwarded to the provider.
+
+    ``WebSearchTool()``/``FileSearchTool()`` return type-based spec dicts with
+    no function name: the provider executes them, so they have no local
+    name to validate. They are forwarded by the formatting layer instead of
+    being dispatched locally (Issue #7570 review).
+    """
+    try:
+        from .hosted import is_hosted_tool
+    except ImportError:
+        return False
+    return is_hosted_tool(tool)
+
+
 def index_tools(tools) -> Dict[str, Any]:
     """Return a ``{name: tool}`` table, raising on duplicate or invalid names.
 
@@ -589,16 +604,17 @@ def index_tools(tools) -> Dict[str, Any]:
     ``functools.partial`` / callable objects were dropped with only a warning.
     Build this table once and use it for schema generation and dispatch alike:
     a duplicate or provider-invalid name fails loudly instead of shadowing.
-    
-    Container objects (MCP servers) are skipped: they carry no model-facing
-    name and are expanded by the dispatch path itself.
+
+    Container objects (MCP servers) and provider-hosted specs are skipped:
+    they carry no model-facing name and are expanded or forwarded by their
+    own paths.
     """
     table: Dict[str, Any] = {}
     for tool in tools:
-        if _is_tool_container(tool):
+        if _is_tool_container(tool) or _is_provider_descriptor(tool):
             continue
         name = tool_name(tool)
-        if not name or not _TOOL_NAME_RE.match(name):
+        if not name or not _TOOL_NAME_RE.fullmatch(name):
             raise ToolValidationError(
                 f"Tool {tool!r} has no valid name; wrap it with @tool(name='...')"
             )

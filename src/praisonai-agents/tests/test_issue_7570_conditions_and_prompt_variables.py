@@ -80,13 +80,19 @@ class TestRuntimePromptExpansion:
     """3c — one shared decision for every entry point."""
 
     @pytest.fixture(autouse=True)
-    def _api_key(self, monkeypatch):
+    def _api_key(self, monkeypatch, tmp_path):
+        # Isolate runtime state before tests construct an Agent: a scratch
+        # PRAISONAI_HOME and working directory keep cached config and any
+        # files the agent touches out of the real home (Issue #7570 review).
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
 
     def _agent(self, **kwargs):
         from praisonaiagents import Agent
 
-        return Agent(name="a", instructions="x", model="gpt-4o-mini", output="silent", **kwargs)
+        kwargs.setdefault("instructions", "x")
+        return Agent(name="a", model="gpt-4o-mini", output="silent", **kwargs)
 
     def test_start_keeps_literal_prompt_by_default(self, monkeypatch):
         recorder = _Recorder()
@@ -126,3 +132,35 @@ class TestRuntimePromptExpansion:
         monkeypatch.setattr(agent, "_chat_completion", chat_recorder)
         agent.chat(PROMPT)
         assert start_recorder.seen == chat_recorder.seen == [PROMPT]
+
+    def test_opted_in_run_expands_exactly_once(self, monkeypatch):
+        # run() expands the entry prompt and delegates to chat(); the marked
+        # prompt must not be expanded a second time (Issue #7570 review).
+        import praisonaiagents.utils.variables as variables_module
+
+        calls = []
+        real_substitute = variables_module.substitute_variables
+
+        def counting_substitute(text, vars):
+            calls.append(text)
+            return real_substitute(text, vars)
+
+        monkeypatch.setattr(variables_module, "substitute_variables", counting_substitute)
+
+        recorder = _Recorder()
+        agent = self._agent(expand_prompt_variables=True)
+        monkeypatch.setattr(agent, "_chat_completion", recorder)
+        agent.run(PROMPT)
+        assert len(calls) == 1, f"expected one expansion pass, got {len(calls)}: {calls}"
+        assert "{{uuid}}" not in recorder.seen[0]
+
+    def test_instructions_fallback_expands_without_opt_in(self, monkeypatch):
+        # The instructions fallback is developer-authored text: it keeps
+        # expanding even when the runtime option is off (Issue #7570 review).
+        recorder = _Recorder()
+        agent = self._agent(instructions="Task with {{date}}")
+        monkeypatch.setattr(agent, "_chat_completion", recorder)
+        agent.start()
+        from praisonaiagents.utils.variables import substitute_variables
+
+        assert recorder.seen == [substitute_variables("Task with {{date}}", {})]

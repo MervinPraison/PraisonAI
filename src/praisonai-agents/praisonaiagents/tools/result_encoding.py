@@ -8,9 +8,12 @@ drifted: the same result was sent as JSON, as a Python ``repr``, or wrapped in
 Pydantic model, a ``datetime``, a ``set``) collapsed the whole value into a
 Python ``repr`` on the paths that fell back to ``str()``.
 
-``serialize_tool_result`` is the single encoding every path calls: JSON where
-the value is JSON, a ``default`` hook for the common non-JSON leaves, and a
-fixed sentence for ``None`` so an empty result reads the same everywhere.
+``serialize_tool_result`` is the single encoding every path calls: JSON for
+every value, a ``default`` hook for the common non-JSON leaves, and a fixed
+sentence for ``None`` so an empty result reads the same everywhere. A result
+that already serialises is byte-for-byte unchanged on the sync path; when the
+JSON encoding cannot represent a value at all, the text fallback keeps the
+result deliverable instead of failing the turn.
 """
 
 from __future__ import annotations
@@ -19,10 +22,36 @@ import dataclasses
 import datetime
 import enum
 import json
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 #: Content sent for a tool that returned ``None``. One sentence, one place.
 EMPTY_TOOL_RESULT = "Function returned an empty output"
+
+
+def _encode_dataclass(o: Any) -> Any:
+    """Encode a dataclass instance, omitting fields that were never set.
+
+    ``dataclasses.asdict`` raises ``AttributeError`` on ``init=False`` fields
+    that were not assigned (e.g. a ``later`` field populated lazily), which
+    would fail the whole encoding. Unset fields carry no value to send, so
+    they are omitted. JSON-native field values stay as they are; nested
+    dataclasses are encoded recursively and other leaves go through
+    :func:`_default`.
+    """
+    encoded: dict[str, Any] = {}
+    for field in dataclasses.fields(o):
+        if not field.init or not hasattr(o, field.name):
+            continue
+        value = getattr(o, field.name)
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            value = _encode_dataclass(value)
+        elif not isinstance(value, (str, int, float, bool, type(None), list, tuple, dict)):
+            value = _default(value)
+        encoded[field.name] = value
+    return encoded
 
 
 def _default(o: Any) -> Any:
@@ -35,7 +64,7 @@ def _default(o: Any) -> Any:
         except (TypeError, ValueError):
             return str(o)
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
-        return dataclasses.asdict(o)
+        return _encode_dataclass(o)
     if isinstance(o, (datetime.datetime, datetime.date, datetime.time)):
         return o.isoformat()
     if isinstance(o, (set, frozenset)):
@@ -50,13 +79,17 @@ def _default(o: Any) -> Any:
 def serialize_tool_result(result: Any) -> str:
     """Return the model-facing content for a tool result.
 
-    ``None`` becomes :data:`EMPTY_TOOL_RESULT`, strings pass through unchanged,
-    and everything else is JSON with :func:`_default` for non-JSON leaves. The
-    ``default`` hook only fires for leaves that are not already JSON, so a
-    result that serialises cleanly is byte-for-byte unchanged.
+    ``None`` becomes :data:`EMPTY_TOOL_RESULT`; every other value is JSON with
+    :func:`_default` for non-JSON leaves, so a result that serialises cleanly
+    is byte-for-byte unchanged on the sync path. If the JSON encoding cannot
+    represent the value at all (for example a dict with tuple keys), the text
+    fallback keeps the result deliverable instead of turning a completed tool
+    call into a delivery failure.
     """
     if result is None:
         return EMPTY_TOOL_RESULT
-    if isinstance(result, str):
-        return result
-    return json.dumps(result, default=_default, ensure_ascii=False)
+    try:
+        return json.dumps(result, default=_default, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        logger.warning("Tool result is not JSON-encodable, falling back to text: %s", exc)
+        return str(result)

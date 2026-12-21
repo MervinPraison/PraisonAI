@@ -601,6 +601,13 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
             logger.debug(f"Function {function_name} not found or not callable")
             return None
 
+        # A BaseTool owns its schema (parameters, overrides): use it instead
+        # of introspecting ``__call__``, which would lose the tool's required
+        # parameters and custom schema (Issue #7570 review).
+        from ..tools.base import BaseTool
+        if isinstance(func, BaseTool):
+            return func.get_schema()
+
         # Delegate signature introspection + schema generation to the shared
         # core helper so all layers produce identical, provider-safe schemas
         # (including array 'items' normalisation).
@@ -1856,13 +1863,6 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # on a name collision (reported, not silently shadowed).
         self._merge_plugin_tools()
 
-        # Fail fast on duplicate or provider-invalid tool names: the same name
-        # used to collapse silently into the first tool at request time
-        # (Issue #7570). The table itself is rebuilt on demand by
-        # ``_tool_index()`` because tools are still appended after construction.
-        from ..tools.base import index_tools
-        self._tool_index()
-
         # Runtime user prompts keep their literal {{...}} text unless this is
         # opted in; developer-authored text keeps expanding (Issue #7570).
         self._expand_prompt_variables = expand_prompt_variables
@@ -2170,6 +2170,14 @@ Your Role: {self.role}
         # Process handoffs and convert them to tools
         self.handoffs = handoffs if handoffs else []
         self._process_handoffs()
+
+        # Fail fast on duplicate or provider-invalid tool names, including the
+        # callables ``_process_handoffs()`` just converted: the same name used
+        # to collapse silently into the first tool at request time
+        # (Issue #7570). The table itself is rebuilt on demand by
+        # ``_tool_index()`` because tools are still appended after construction.
+        from ..tools.base import index_tools
+        self._tool_index()
 
         # Initialize unified retrieval configuration
         # retrieval_config is the SINGLE configuration surface (extracted from knowledge= param)
@@ -2657,6 +2665,10 @@ Your Role: {self.role}
                 )
             ),
             'tool_search': getattr(self, '_tool_search_config', None),
+            # Prompt-expansion opt-in must survive cloning, or a channel
+            # clone silently changes which prompts get {{...}} expanded
+            # (Issue #7570 review).
+            'expand_prompt_variables': getattr(self, '_expand_prompt_variables', False),
             # Tool configuration - use consolidated config when available  
             'tool_config': getattr(self, '_tool_config', None),
             

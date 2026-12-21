@@ -4069,15 +4069,9 @@ class ToolExecutionMixin:
         # Try to find the function in the agent's tools list first. Resolve
         # through the shared name table (Issue #7570): the same table that
         # built the schemas, so dispatch runs the tool the model was told
-        # about instead of silently the first same-named one.
-        plugin_owners = getattr(self, "_plugin_tool_owners", None)
-        search_tools = [
-            tool
-            for tool in self._dispatch_tools()
-            if not (plugin_owners and not self._is_plugin_tool_active(tool))
-        ]
-        from ..tools.base import index_tools
-        func = index_tools(search_tools).get(function_name)
+        # about instead of silently the first same-named one. Per-turn tools
+        # shadow agent tools of the same name; validation stays per scope.
+        func = self._dispatch_tool_index().get(function_name)
         
         if func is None and getattr(self, '_allow_global_tools', False):
             # Check the process-global tool registry for plugins. Gated behind
@@ -4503,6 +4497,36 @@ class ToolExecutionMixin:
         if not turn:
             return own
         return list(turn) + [t for t in own if not any(t is x for x in turn)]
+
+    def _dispatch_tool_index(self, tools_override=None):
+        """``{name: tool}`` for dispatch, with per-turn tools shadowing agent tools.
+
+        Duplicate and invalid-name validation runs within each scope, so a
+        turn-supplied callable that intentionally shadows an agent tool of
+        the same name is dispatched instead of being rejected, and a
+        collision in one scope cannot interrupt a call in the other
+        (Issue #7570 review). An explicit ``tools_override`` replaces the
+        turn scope entirely, matching the historical dispatch scope.
+        """
+        from ..tools.base import index_tools
+
+        plugin_owners = getattr(self, "_plugin_tool_owners", None)
+
+        def active(tool):
+            return not (plugin_owners and not self._is_plugin_tool_active(tool))
+
+        if tools_override is not None:
+            return index_tools([tool for tool in tools_override if active(tool)])
+        turn = [tool for tool in (self._turn_scope_tools() or ()) if active(tool)]
+        own_source = self.tools if isinstance(self.tools, (list, tuple)) else []
+        own = [
+            tool for tool in own_source
+            if active(tool) and not any(tool is x for x in turn)
+        ]
+        table = index_tools(turn)
+        for name, tool in index_tools(own).items():
+            table.setdefault(name, tool)
+        return table
 
     @staticmethod
     def _exit_turn_tool_scope(token):

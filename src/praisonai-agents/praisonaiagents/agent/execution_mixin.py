@@ -60,6 +60,15 @@ def _swap_in_model_facing(result, holder):
 from typing import List, Optional, Any, Dict, Union, Generator, Literal, Type, TypeVar, overload, TYPE_CHECKING
 
 
+class _ExpandedPrompt(str):
+    """A runtime prompt already expanded by its entry point.
+
+    Entry points expand (when opted in) and mark the prompt, so an internal
+    delegation (run() → chat()) expands each runtime prompt exactly once
+    instead of applying the substitution twice (Issue #7570 review).
+    """
+
+
 def _expand_prompt_variables(prompt):
     """Expand dynamic variables in a text prompt."""
     if isinstance(prompt, str) and "{{" in prompt:
@@ -81,7 +90,7 @@ def _expand_runtime_prompt(self, prompt):
     Developer-authored text (instructions, YAML actions) keeps expanding.
     """
     if getattr(self, "_expand_prompt_variables", False):
-        return _expand_prompt_variables(prompt)
+        return _ExpandedPrompt(_expand_prompt_variables(prompt))
     return prompt
 
 
@@ -95,7 +104,7 @@ async def _expand_prompt_variables_async(prompt):
 async def _expand_runtime_prompt_async(self, prompt):
     """Async counterpart of :func:`_expand_runtime_prompt`."""
     if getattr(self, "_expand_prompt_variables", False):
-        return await _expand_prompt_variables_async(prompt)
+        return _ExpandedPrompt(await _expand_prompt_variables_async(prompt))
     return prompt
 
 
@@ -276,8 +285,11 @@ class ExecutionMixin:
             )
 
         if prompt is None:
-            prompt = self.instructions or "Hello"
-        prompt = await _expand_runtime_prompt_async(self, prompt)
+            # The instructions fallback is developer-authored text: it keeps
+            # expanding regardless of the runtime option (Issue #7570 review).
+            prompt = _ExpandedPrompt(_expand_prompt_variables(self.instructions or "Hello"))
+        else:
+            prompt = await _expand_runtime_prompt_async(self, prompt)
         
         # ─────────────────────────────────────────────────────────────────────
         # UNIFIED AUTONOMY API: If autonomy is enabled, route to run_autonomous_async
@@ -1197,9 +1209,11 @@ Write the complete compiled report:"""
         
         # If no prompt provided, use instructions as the task
         if prompt is None:
-            prompt = self.instructions or "Hello"
-        
-        prompt = _expand_runtime_prompt(self, prompt)
+            # Developer-authored fallback: expand regardless of the runtime
+            # option (Issue #7570 review).
+            prompt = _ExpandedPrompt(_expand_prompt_variables(self.instructions or "Hello"))
+        else:
+            prompt = _expand_runtime_prompt(self, prompt)
         
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
@@ -2323,29 +2337,11 @@ Write the complete compiled report:"""
                         return mcp_result
 
             # Try to find the function in the override tools list first, then agent's tools list.
-            # Resolve by BaseTool/FunctionTool ``.name`` (instances like BrowserBaseTool or
-            # aliased decorated tools), plain callable ``__name__``, or class name so async
-            # dispatch matches the robust sync resolution in _execute_tool_impl.
-            func = None
-            if tools_override is not None:
-                tools_to_search = tools_override
-            elif getattr(self, "_turn_scope_tools", None) and self._turn_scope_tools():
-                # Per-turn ``tools=`` (e.g. ``Task(tools=...)``) are advertised,
-                # so they must be dispatchable too (parity with the sync path).
-                tools_to_search = self._dispatch_tools()
-            else:
-                tools_to_search = self.tools
-            # Resolve through the shared name table (Issue #7570) so async
-            # dispatch runs the tool the model was told about, matching the
-            # sync path and the schema generation.
-            plugin_owners = getattr(self, "_plugin_tool_owners", None)
-            search_tools = [
-                tool
-                for tool in tools_to_search
-                if not (plugin_owners and not self._is_plugin_tool_active(tool))
-            ]
-            from ..tools.base import BaseTool, index_tools
-            func = index_tools(search_tools).get(function_name)
+            # Resolve through the shared name table (Issue #7570): per-turn
+            # tools shadow agent tools of the same name, and validation stays
+            # within each scope so a deliberate override is not rejected.
+            from ..tools.base import BaseTool
+            func = self._dispatch_tool_index(tools_override).get(function_name)
 
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of

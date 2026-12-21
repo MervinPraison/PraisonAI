@@ -13,11 +13,13 @@ These tests pin the shared name table (``tools/base.index_tools``) and the
 shared result serialiser (``tools/result_encoding.serialize_tool_result``).
 """
 
+import dataclasses
 import datetime
 import functools
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+from typing import ClassVar
 
 import pytest
 from pydantic import BaseModel
@@ -96,6 +98,12 @@ class TestIndexTools:
         spec = {"type": "function", "function": {"name": "remote_tool"}}
         assert tool_name(spec) == "remote_tool"
 
+    def test_hosted_provider_descriptors_are_skipped(self):
+        from praisonaiagents.tools.hosted import FileSearchTool, WebSearchTool
+
+        table = index_tools([search_crm, WebSearchTool(), FileSearchTool(vector_store_ids=["vs_1"])])
+        assert table == {"search_crm": search_crm}
+
 
 def search_crm_alias(query: str) -> str:
     """Alias registered under the same name as search_crm."""
@@ -126,6 +134,47 @@ class TestAgentConstructionValidation:
         table = agent._tool_index()
         assert set(table) == {"search_crm", "search_inventory"}
 
+    def test_basetool_schema_is_preserved(self):
+        from praisonaiagents.tools.base import BaseTool
+
+        class ReceiptTool(BaseTool):
+            name: ClassVar[str] = "get_receipt"
+            description: ClassVar[str] = "Fetch the receipt"
+            parameters: ClassVar[dict] = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+
+            def run(self, id: str) -> str:
+                return f"receipt {id}"
+
+        agent = self._agent([ReceiptTool()])
+        schema = agent._generate_tool_definition("get_receipt")
+        assert schema["function"]["name"] == "get_receipt"
+        assert schema["function"]["parameters"]["required"] == ["id"]
+
+
+class TestDispatchScopePrecedence:
+    """A turn-supplied callable shadows the agent tool of the same name."""
+
+    def _agent(self, tools):
+        from praisonaiagents import Agent
+
+        return Agent(name="a", instructions="x", tools=tools, output="silent")
+
+    def test_turn_tool_shadows_agent_tool(self):
+        agent = self._agent([search_crm])
+        turn_search = search_crm_alias
+        table = agent._dispatch_tool_index()
+        # No turn scope active: the agent tool wins.
+        assert table["search_crm"] is search_crm
+
+        agent._turn_scope_tools = lambda: (turn_search,)
+        table = agent._dispatch_tool_index()
+        assert table["search_crm"] is turn_search
+
+    def test_override_list_replaces_scope(self):
+        agent = self._agent([search_crm])
+        table = agent._dispatch_tool_index(tools_override=[search_inventory])
+        assert table == {"search_inventory": search_inventory}
+
 
 # ── Section 2: the shared result serialiser ──────────────────────────────────
 
@@ -148,8 +197,11 @@ class TestSerializeToolResult:
     def test_none_becomes_the_empty_sentence(self):
         assert serialize_tool_result(None) == EMPTY_TOOL_RESULT
 
-    def test_strings_pass_through_unchanged(self):
-        assert serialize_tool_result("plain") == "plain"
+    def test_strings_are_json_encoded(self):
+        # The native loop contract (test_native_falsey_tool_results) pins
+        # string results as JSON, so the shared serialiser keeps it.
+        assert serialize_tool_result("plain") == '"plain"'
+        assert serialize_tool_result("") == '""'
 
     def test_json_values_are_unchanged(self):
         assert serialize_tool_result({"ok": True, "items": [1, 2], "none": None}) == (
@@ -173,6 +225,25 @@ class TestSerializeToolResult:
         assert serialize_tool_result({"tags": {"b", "a"}, "data": b"x\xff", "c": Color.RED}) == (
             '{"tags": ["a", "b"], "data": "x\ufffd", "c": "red"}'
         )
+
+    def test_nested_dataclass_omits_unset_fields(self):
+        @dataclass
+        class Partial:
+            count: int
+            later: str = dataclasses.field(init=False, repr=False)
+
+        @dataclass
+        class Outer:
+            name: str
+            inner: "Point"
+
+        assert serialize_tool_result({"receipt": Partial(0)}) == '{"receipt": {"count": 0}}'
+        assert serialize_tool_result(Outer("a", Point(1, 2))) == '{"name": "a", "inner": {"x": 1, "y": 2}}'
+
+    def test_unencodable_value_falls_back_to_text(self):
+        # A dict with tuple keys cannot be JSON-encoded; the text fallback
+        # keeps the completed tool's result deliverable (Issue #7570 review).
+        assert serialize_tool_result({("k", 1): "v"}) == str({("k", 1): "v"})
 
     def test_list_of_models(self):
         assert serialize_tool_result([Order(name="a", when=datetime.date(2026, 1, 2))]) == (

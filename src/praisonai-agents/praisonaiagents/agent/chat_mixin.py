@@ -4885,10 +4885,12 @@ class ChatMixin:
         # Runtime prompts keep their literal text unless the agent opted in
         # (Issue #7570): start() used to rewrite {{date}}/{{uuid}} in the
         # user's question while chat() did not. One shared decision for every
-        # entry point.
-        from .execution_mixin import _expand_runtime_prompt
+        # entry point; prompts already expanded by an outer entry point
+        # (run() → chat()) are marked and expanded exactly once.
+        from .execution_mixin import _ExpandedPrompt, _expand_runtime_prompt
 
-        prompt = _expand_runtime_prompt(self, prompt)
+        if not isinstance(prompt, _ExpandedPrompt):
+            prompt = _expand_runtime_prompt(self, prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
@@ -6937,6 +6939,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             response = "".join(agent.iter_stream("Hello"))
             ```
         """
+        # Runtime prompts keep their literal text unless the agent opted in
+        # (Issue #7570 review): apply the same shared decision as chat().
+        from .execution_mixin import _expand_runtime_prompt
+
+        prompt = _expand_runtime_prompt(self, prompt)
+
         # Load history context
         self._load_history_context()
         
