@@ -462,3 +462,16 @@ b = 3
         assert result["success"] is True
         assert path.read_text() == "a = 1\n\nc = 3"
         assert path.read_bytes() == b"a = 1\r\r\nc = 3"
+
+    def test_expanding_unterminated_final_line_uses_native_ending_for_mixed_file(self, tmp_path):
+        from praisonai.code.tools.apply_diff import apply_diff, create_diff_block
+
+        path = tmp_path / "mixed.py"
+        patch = create_diff_block("c = 3", "c = 4\nd = 5", start_line=3)
+        for prefix in (b"a = 1\r\nb = 2\n", b"a = 1\rb = 2\n"):
+            path.write_bytes(prefix + b"c = 3")
+
+            result = apply_diff("mixed.py", patch, workspace=str(tmp_path))
+
+            assert result["success"] is True
+            assert path.read_bytes() == prefix + b"c = 4" + os.linesep.encode() + b"d = 5"

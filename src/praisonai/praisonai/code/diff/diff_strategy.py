@@ -14,6 +14,7 @@ Diff Format:
     >>>>>>> REPLACE
 """
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -250,8 +251,10 @@ def apply_search_replace_diff(
         )
     
     # Match on normalized text and keep each original separator alongside its line.
-    line_ending = detect_line_ending(original_content)
     result_endings = re.findall(r'\r\n|\r|\n', original_content)
+    # A mixed file has no single style for new lines without a local separator.
+    # The public tool historically used the native text-write separator there.
+    line_ending = os.linesep if len(set(result_endings)) > 1 else detect_line_ending(original_content)
     normalized_content = normalize_line_endings(original_content)
     has_trailing_newline = normalized_content.endswith('\n')
     result_lines = normalized_content.split('\n')
