@@ -501,9 +501,10 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # A finite timeout bounds how long a cancelled call's thread can outlive its caller.
         threaded = getattr(transport, "send_in_thread", False) and None not in timeout
         if threaded and not _thread_send_ok():
+            if _sync_caller_alone():  # only the throttle stopped it: worth saying
+                logger.debug("LLM call takes the async path: an abandoned threaded send "
+                             "is still running")
             threaded = False
-            logger.debug("LLM call takes the async path: not a lone sync call, or an "
-                         "abandoned threaded send is still running")
         for attempt in range(max_retries + 1):
             try:
                 if threaded and (attempt == 0 or _thread_send_ok()):

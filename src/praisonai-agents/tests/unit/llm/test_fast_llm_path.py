@@ -1182,12 +1182,14 @@ def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
+def test_forked_child_starts_with_no_abandoned_sends():
     """A child forked while a send is abandoned must not inherit the throttle."""
-    monkeypatch.setattr(_fast_client, "_abandoned_sends", _fast_client._abandoned_sends)
     _fast_client._abandoned_sends.add(object())
     try:
-        pid = os.fork()
+        import warnings
+        with warnings.catch_warnings():  # 3.12+ warns when forking with threads alive
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
         if pid == 0:  # child
             os._exit(0 if not _fast_client._abandoned_sends else 1)
         _, status = os.waitpid(pid, 0)
