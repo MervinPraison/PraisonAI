@@ -567,15 +567,13 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
 
         async def asend(self, *args):
             self.used.append(("asend", None, trace.get()))
-            while not release.is_set():
-                await asyncio.sleep(0.01)
             return await asyncio.to_thread(FakeLLMTransport.send, self, *args)
 
     _set_mode(monkeypatch, True)
     monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
     which = Which()
     monkeypatch.setattr(_fast_client, "_transport", which)
-    server = ScriptedServer([(200, {}, completion())] * 9)
+    server = ScriptedServer([(200, {}, completion())] * 10)
     try:
         client = OpenAIClient(base_url=server.url)
 
@@ -617,6 +615,8 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         assert which.used[-1][0] == "send"
         # while that abandoned send still runs, new calls take the async path
         assert _fast_client._abandoned_sends
+        run_coroutine_on_thread_loop(create(), timeout=5)
+        assert which.used[-1][0] == "asend"
         release.set()
         for thread in which.threads:
             thread.join(5)

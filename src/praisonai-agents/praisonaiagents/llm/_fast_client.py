@@ -499,7 +499,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # transport that allows it runs the blocking send() in a thread instead of loading its
         # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
         # A finite timeout bounds how long a cancelled call's thread can outlive its caller.
-        threaded = getattr(transport, "send_in_thread", False) and None not in timeout
+        threaded = getattr(transport, "send_in_thread", False) and all(
+            t is not None and math.isfinite(t) for t in timeout)
         if threaded and not _thread_send_ok():
             if _sync_caller_alone():  # only the throttle stopped it: worth saying
                 logger.debug("LLM call takes the async path: an abandoned threaded send "
@@ -577,7 +578,7 @@ async def _in_thread(fn, *args):
 
     def work():
         try:
-            if gone.is_set():  # cancelled before the request was sent: don't send it
+            if gone.is_set() or future.cancelled():  # cancelled before sending: don't send
                 return
             try:
                 outcome = (True, ctx.run(fn, *args))
