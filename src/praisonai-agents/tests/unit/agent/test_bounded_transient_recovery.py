@@ -264,13 +264,42 @@ def test_recovery_failure_is_reclassified():
     assert "401" in str(exc_info.value)
 
 
-def test_recovery_delay_honours_long_retry_after():
+def test_recovery_delay_honours_retry_after_within_budget():
     agent = _agent()
+    error = _transient()
+    error.retry_after = 0.005
+
+    assert agent._recovery_delay(0, error) == 0.005
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_recovery_skips_retry_after_exceeding_budget(monkeypatch, use_async):
+    from praisonaiagents.agent import chat_mixin, retry_utils
+
+    agent = _agent(_fast_config(max_retries=0, recovery_cycles=1))
     error = _transient()
     error.retry_after = 600.0
 
-    # The old default 300s cap would have retried too early.
-    assert agent._recovery_delay(0, error) >= 600.0
+    def fail(*args, **kwargs):
+        raise error
+
+    async def afail(*args, **kwargs):
+        raise error
+
+    def unexpected_wait(*args, **kwargs):
+        pytest.fail("The live turn must not park beyond its wait budget")
+
+    agent._execute_unified_chat_completion = fail
+    agent._execute_unified_achat_completion = afail
+    monkeypatch.setattr(chat_mixin, "_sleep_unless_cancelled", unexpected_wait)
+    monkeypatch.setattr(retry_utils, "interruptible_sleep", unexpected_wait)
+    messages = [{"role": "user", "content": "hi"}]
+
+    with pytest.raises(LLMError):
+        if use_async:
+            asyncio.run(agent._achat_completion_with_retry(messages))
+        else:
+            agent._chat_completion_with_retry(messages)
 
 
 def test_retry_dict_carries_recovery_fields():
@@ -296,6 +325,12 @@ def test_recovery_config_validation_and_defaults():
         RetryBackoffConfig(recovery_backoff=())
     with pytest.raises(ValueError, match="recovery_max_wait"):
         RetryBackoffConfig(recovery_max_wait=0)
+    with pytest.raises(ValueError, match="recovery_cycles"):
+        RetryBackoffConfig(recovery_cycles=float("inf"))
+    with pytest.raises(ValueError, match="recovery_max_wait"):
+        RetryBackoffConfig(recovery_max_wait=float("nan"))
+    with pytest.raises(ValueError, match="recovery_backoff"):
+        RetryBackoffConfig(recovery_backoff=(float("inf"),))
 
 
 def test_async_transient_recovery_reenters_and_returns_answer():
@@ -429,7 +464,16 @@ def test_direct_retry_call_records_recovered_usage_and_after_llm_once():
     assert len(after_llm) == 1
 
 
-def test_recovery_records_usage_and_after_llm_once():
+def test_recovery_records_usage_hook_and_trace_once(monkeypatch):
+    from praisonaiagents.trace.context_events import ContextTraceEmitter
+
+    successful_responses = []
+
+    def record_response(self, *args, **kwargs):
+        if kwargs.get("finish_reason") != "error":
+            successful_responses.append(kwargs)
+
+    monkeypatch.setattr(ContextTraceEmitter, "llm_response", record_response)
     agent = _agent(_fast_config(max_retries=0, recovery_cycles=1))
     calls = {"n": 0}
     usage_records = []
@@ -450,6 +494,7 @@ def test_recovery_records_usage_and_after_llm_once():
     assert result == "ok"
     assert len(usage_records) == 1
     assert len(after_llm) == 1
+    assert len(successful_responses) == 1
 
 
 def test_fallback_recovery_prices_usage_with_the_answering_model():

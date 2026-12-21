@@ -3309,27 +3309,28 @@ class ChatMixin:
         return classify_error(error) is ErrorCategory.TRANSIENT
 
     def _recovery_delay(self, cycle, error):
-        """Wait before recovery cycle ``cycle`` (0-based), honouring Retry-After."""
+        """Return the next wait, or None when Retry-After exceeds the budget."""
         from ..llm.error_classifier import extract_retry_after
         from .retry_utils import jittered_backoff
 
         cfg = self._retry_config
         schedule = tuple(getattr(cfg, "recovery_backoff", ()) or (15.0,))
         base = schedule[min(cycle, len(schedule) - 1)]
-        # Retry-After is a provider floor here, so do not use the helper's
-        # 300s default cap: a longer reset window must be honoured before the
-        # next recovery cycle is attempted.
+        # An out-of-budget hint must stop recovery rather than be shortened,
+        # which would retry before the provider allows another attempt.
         retry_after = extract_retry_after(
             getattr(error, "__cause__", None) or error,
             cap_seconds=float("inf"),
         ) or 0.0
+        if retry_after > cfg.recovery_max_wait:
+            return None
         delay = jittered_backoff(
             0,
             base_delay=base,
             max_delay=cfg.recovery_max_wait,
             jitter_ratio=cfg.jitter_ratio,
         )
-        return max(delay, retry_after)
+        return max(min(delay, cfg.recovery_max_wait), retry_after)
 
     def _recovery_hook_input(self, error, cycle, delay):
         """``ON_RETRY`` payload for one recovery park cycle."""
@@ -3378,6 +3379,8 @@ class ChatMixin:
         while state["recovery_cycle"] < cycles:
             cycle = state["recovery_cycle"] + 1
             delay = self._recovery_delay(cycle - 1, current)
+            if delay is None:
+                raise current
             logger.info(
                 "[%s] Transient provider outage: recovery cycle %s/%s in %.1fs",
                 self.name, cycle, cycles, delay,
@@ -3435,6 +3438,8 @@ class ChatMixin:
         while state["recovery_cycle"] < cycles:
             cycle = state["recovery_cycle"] + 1
             delay = self._recovery_delay(cycle - 1, current)
+            if delay is None:
+                raise current
             logger.info(
                 "[%s] Transient provider outage: recovery cycle %s/%s in %.1fs",
                 self.name, cycle, cycles, delay,
@@ -3689,38 +3694,36 @@ class ChatMixin:
                     else:
                         raise
 
-            # Emit LLM response trace event with token usage
-            _duration_ms = (time.time() - start_time) * 1000
-            _provider_usage = None
-            _answer_model = None
-            if not _skip_accounting and _recovery_state is not None:
-                _provider_usage = _recovery_state.pop("provider_usage", None)
-                _answer_model = _recovery_state.get("answering_model")
-            if _provider_usage is not None:
-                _prompt_tokens, _completion_tokens, _cost_usd = _provider_usage
-            else:
-                _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
-                    final_response, model=_answer_model
-                )
-
-            _trace_emitter.llm_response(
-                self.name,
-                duration_ms=_duration_ms,
-                response_content=self._extract_llm_response_content(final_response),
-                prompt_tokens=_prompt_tokens,
-                completion_tokens=_completion_tokens,
-                cost_usd=_cost_usd,
-            )
-
             if not _skip_accounting:
-                self._record_llm_usage(_prompt_tokens, _completion_tokens, _cost_usd)
+                # The outer recovery frame owns successful response tracing,
+                # accounting and AFTER_LLM for the final returned answer.
+                _duration_ms = (time.time() - start_time) * 1000
+                _provider_usage = None
+                _answer_model = None
+                if _recovery_state is not None:
+                    _provider_usage = _recovery_state.pop("provider_usage", None)
+                    _answer_model = _recovery_state.get("answering_model")
+                if _provider_usage is not None:
+                    _prompt_tokens, _completion_tokens, _cost_usd = _provider_usage
+                else:
+                    _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
+                        final_response, model=_answer_model
+                    )
 
-                # Trigger AFTER_LLM hook (shared with the streaming path).
+                _trace_emitter.llm_response(
+                    self.name,
+                    duration_ms=_duration_ms,
+                    response_content=self._extract_llm_response_content(final_response),
+                    prompt_tokens=_prompt_tokens,
+                    completion_tokens=_completion_tokens,
+                    cost_usd=_cost_usd,
+                )
+                self._record_llm_usage(_prompt_tokens, _completion_tokens, _cost_usd)
                 self._emit_after_llm_hook(
                     messages, final_response, start_time, _prompt_tokens, _completion_tokens,
                     model=_answer_model,
                 )
-            
+
             return final_response
 
         except (BudgetExceededError, InterruptedError):
