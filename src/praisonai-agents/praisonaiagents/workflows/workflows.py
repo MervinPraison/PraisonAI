@@ -2721,13 +2721,15 @@ class AgentFlow:
         
         for i, step in enumerate(normalized_steps):
             step_name = getattr(step, 'name', f'step_{i}')
-            
-            if self.on_step_start:
-                try:
-                    self.on_step_start(self, step, i)
-                except Exception as e:
-                    logger.error(f"on_step_start callback failed: {e}")
-            
+
+            context = WorkflowContext(
+                input=input,
+                previous_result=str(previous_output) if previous_output else None,
+                current_step=step_name,
+                variables=all_variables.copy(),
+            )
+            _replay = self._notify_step_start(step, step, context, i)
+
             if hasattr(step, 'status'):
                 step.status = "running"
             self.step_statuses[step_name] = "running"
@@ -2739,6 +2741,9 @@ class AgentFlow:
                 )
                 if step_result_internal.get("skipped"):
                     results.append({"step": step_name, "output": None, "status": "skipped"})
+                    self._notify_step_complete(
+                        _replay, step_name, StepResult(output="", skipped=True), "skipped",
+                    )
                     continue
                 output = step_result_internal.get("output", "")
                 stop = step_result_internal.get("stop", False)
@@ -2777,7 +2782,7 @@ class AgentFlow:
                     step_result["failure_reason"] = failure_reason
                     if self.on_step_error:
                         try:
-                            self.on_step_error(self, step, Exception(failure_reason))
+                            self.on_step_error(step_name, Exception(failure_reason))
                         except Exception as callback_e:
                             logger.error(f"on_step_error callback failed: {callback_e}")
                     break
@@ -2785,12 +2790,22 @@ class AgentFlow:
                 if hasattr(step, 'status'):
                     step.status = "completed"
                 self.step_statuses[step_name] = "completed"
-                
-                if self.on_step_complete:
-                    try:
-                        self.on_step_complete(self, step, step_result)
-                    except Exception as e:
-                        logger.error(f"on_step_complete callback failed: {e}")
+
+                self._notify_step_complete(
+                    _replay,
+                    step_name,
+                    StepResult(
+                        output=output or "",
+                        stop_workflow=bool(stop),
+                        variables=step_vars or {},
+                    ),
+                    step_result["status"],
+                    output,
+                    variables={
+                        k: v for k, v in (step_vars or {}).items()
+                        if k != f"{step_name}_output"
+                    },
+                )
                 
                 if stop:
                     if verbose:
@@ -2879,7 +2894,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                         
                         if self.on_step_error:
                             try:
-                                self.on_step_error(self, step, Exception(failure_reason))
+                                self.on_step_error(step_name, Exception(failure_reason))
                             except Exception as e:
                                 logger.error(f"on_step_error callback failed: {e}")
                         break
@@ -2905,7 +2920,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                     step_result["failure_reason"] = failure_reason
                     if self.on_step_error:
                         try:
-                            self.on_step_error(self, step, e)
+                            self.on_step_error(step_name, e)
                         except Exception as callback_e:
                             logger.error(f"on_step_error callback failed: {callback_e}")
                     break
@@ -2932,7 +2947,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 
                 if self.on_step_error:
                     try:
-                        self.on_step_error(self, step, e)
+                        self.on_step_error(step_name, e)
                     except Exception as callback_e:
                         logger.error(f"on_step_error callback failed: {callback_e}")
                 
