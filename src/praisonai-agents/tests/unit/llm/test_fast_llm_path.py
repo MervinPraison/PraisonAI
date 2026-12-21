@@ -575,7 +575,7 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
     monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
     which = Which()
     monkeypatch.setattr(_fast_client, "_transport", which)
-    server = ScriptedServer([(200, {}, completion())] * 8)
+    server = ScriptedServer([(200, {}, completion())] * 9)
     try:
         client = OpenAIClient(base_url=server.url)
 
@@ -600,6 +600,10 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
             model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], timeout=None),
             timeout=None)
         assert which.used[-1][0] == "asend"  # no timeout: a cancelled thread could live forever
+        run_coroutine_on_thread_loop(client.async_client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], timeout=30.0),
+            timeout=None)
+        assert which.used[-1][0] == "send"  # a finite per-call timeout keeps the thread
         release.clear()  # the call now blocks; the loop stays free, so a deadline still fires
 
         async def deadline():
@@ -1182,17 +1186,15 @@ def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_forked_child_starts_with_no_abandoned_sends():
+def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
     """A child forked while a send is abandoned must not inherit the throttle."""
-    _fast_client._abandoned_sends.add(object())
-    try:
-        import warnings
-        with warnings.catch_warnings():  # 3.12+ warns when forking with threads alive
-            warnings.simplefilter("ignore", DeprecationWarning)
-            pid = os.fork()
-        if pid == 0:  # child
-            os._exit(0 if not _fast_client._abandoned_sends else 1)
-        _, status = os.waitpid(pid, 0)
-        assert os.waitstatus_to_exitcode(status) == 0
-    finally:
-        _fast_client._abandoned_sends.clear()
+    monkeypatch.setattr(_fast_client, "_abandoned_sends", {object()})
+    monkeypatch.setattr(_fast_client, "_abandoned_lock", _fast_client._abandoned_lock)
+    import warnings
+    with warnings.catch_warnings():  # 3.12+ warns when forking with threads alive
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:  # child
+        os._exit(0 if not _fast_client._abandoned_sends else 1)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
