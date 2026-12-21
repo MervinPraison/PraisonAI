@@ -153,8 +153,11 @@ def to_litellm_nvidia_nim(model: str) -> Optional[str]:
     return f"nvidia_nim/nvidia/{rest}"
 
 
-def _entry_point_matchers():
-    """Yield (provider_id, matcher) pairs registered by third-party plugins.
+_entry_point_matchers_cache: Optional[tuple] = None
+
+
+def _scan_entry_point_matchers() -> tuple:
+    """Scan installed metadata for (provider_id, matcher) plugin pairs.
 
     Isolated so a broken plugin cannot take down provider resolution: any
     import/metadata failure yields nothing and falls back to built-ins.
@@ -162,7 +165,7 @@ def _entry_point_matchers():
     try:
         from importlib.metadata import entry_points
     except Exception:  # pragma: no cover - importlib.metadata always present on 3.8+
-        return
+        return ()
 
     try:
         eps = entry_points(group="praisonaiagents.model_providers")
@@ -170,14 +173,28 @@ def _entry_point_matchers():
         # Python 3.9 returns a dict-like object without the group kwarg.
         eps = entry_points().get("praisonaiagents.model_providers", [])
     except Exception:
-        return
+        return ()
 
+    matchers = []
     for ep in eps:
         try:
             matcher = ep.load()
         except Exception:
             continue
-        yield ep.name, matcher
+        matchers.append((ep.name, matcher))
+    return tuple(matchers)
+
+
+def _entry_point_matchers() -> tuple:
+    """Return (provider_id, matcher) pairs registered by third-party plugins.
+
+    Installed entry points are fixed for the life of the process, so the scan
+    runs at most once (mirroring ``adapters.load_provider_entry_points()``).
+    """
+    global _entry_point_matchers_cache
+    if _entry_point_matchers_cache is None:
+        _entry_point_matchers_cache = _scan_entry_point_matchers()
+    return _entry_point_matchers_cache
 
 
 def resolve_provider(model_name: str) -> Optional[str]:
