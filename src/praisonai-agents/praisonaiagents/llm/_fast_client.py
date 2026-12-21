@@ -29,6 +29,7 @@ import time
 from .._logging import get_logger
 from ._fast_views import FastView, parse_completion, to_sdk
 from .protocols import LLMTransportError
+from ..utils.async_bridge import sync_caller_owns_loop
 
 logger = get_logger(__name__)
 
@@ -495,7 +496,10 @@ class AsyncFastOpenAIClient(_FastClientBase):
             return await client.chat.completions.create(**to_sdk(kwargs))
         for attempt in range(max_retries + 1):
             try:
-                outcome = await transport.asend("POST", url, headers, data, timeout)
+                if sync_caller_owns_loop():  # a sync agent.start(): skip the async stack (aiohttp)
+                    outcome = transport.send("POST", url, headers, data, timeout)
+                else:
+                    outcome = await transport.asend("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
             result = self._step(attempt, url, max_retries, outcome)

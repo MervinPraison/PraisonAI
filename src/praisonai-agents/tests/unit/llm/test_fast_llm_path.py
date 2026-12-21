@@ -539,6 +539,48 @@ def test_custom_tool_calls_stay_sdk_objects(monkeypatch, transport):
     assert fast.model_dump()["choices"][0]["message"]["tool_calls"][0]["type"] == "custom"
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
+def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, transport):
+    """A sync agent.start() runs the async path on the thread's own loop: with nothing
+    else on that loop, the blocking send() is used (no aiohttp import, no thread hop)."""
+    from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
+
+    class Which(FakeLLMTransport):
+        def __init__(self):
+            super().__init__()
+            self.used = []
+
+        def send(self, *args):
+            self.used.append("send")
+            return FakeLLMTransport.send(self, *args)
+
+        async def asend(self, *args):
+            self.used.append("asend")
+            return await asyncio.to_thread(FakeLLMTransport.send, self, *args)
+
+    _set_mode(monkeypatch, True)
+    which = Which()
+    monkeypatch.setattr(_fast_client, "_transport", which)
+    server = ScriptedServer([(200, {}, completion())] * 4)
+    try:
+        client = OpenAIClient(base_url=server.url)
+
+        def create():
+            return client.async_client.chat.completions.create(
+                model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
+
+        async def overlapping():
+            return await asyncio.gather(create(), create())
+        assert run_coroutine_on_thread_loop(create()).choices[0].message.content == "hello"
+        assert which.used == ["send"]
+        run_coroutine_on_thread_loop(overlapping())  # two calls at once: neither may block the other
+        assert which.used[1:] == ["asend", "asend"]
+        asyncio.run(create())  # an async caller's own loop is never blocked
+        assert which.used[3:] == ["asend"]
+    finally:
+        server.close()
+
+
 # -- the point of the fast path -----------------------------------------------
 
 @pytest.mark.parametrize("tools", [False, True])
@@ -564,7 +606,7 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
         os.environ["OPENAI_BASE_URL"] = server.url
         agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent",
                       tools=[get_weather] if {tools!r} else None)
-        print({run}, "openai" in sys.modules)
+        print({run}, "openai" in sys.modules, "aiohttp" in sys.modules)
     """)
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith("OPENAI_") and k.upper() not in _fast_client._SDK_ONLY_ENV}
@@ -572,7 +614,9 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
                PRAISONAI_TELEMETRY_DISABLED="true")
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path, capture_output=True,
                           text=True, timeout=120)
-    assert done.stdout.strip().splitlines()[-1] == "pong False", done.stderr[-2000:]
+    # aiohttp is the built-in transport's async client; a sync call on 3.11+ never needs it
+    aiohttp = "built-in" in register and ("asyncio" in run or sys.version_info < (3, 11))
+    assert done.stdout.strip().splitlines()[-1] == f"pong False {aiohttp}", done.stderr[-2000:]
 
 
 # -- drift guards against the installed SDK -----------------------------------
