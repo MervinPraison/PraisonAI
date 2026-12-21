@@ -35,7 +35,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Configuration | 3 | 8 | 3446 |
 | ✅ Context Management | 16 | 37 | 15082 |
 | ✅ Deep Research | 8 | 2 | 591 |
-| ✅ Display | 6 | 3 | 848 |
+| ✅ Display | 6 | 3 | 852 |
 | ✅ Embeddings | 6 | 23 | 2078 |
 | ✅ Evaluation | 1 | 9 | 3799 |
 | ✅ Events | 1 | 2 | 795 |
@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5438 |
 | ✅ Image | 1 | 12 | 1850 |
 | ✅ Knowledge | 4 | 17 | 5494 |
-| ✅ LLM | 3 | 19 | 7453 |
+| ✅ LLM | 3 | 19 | 7500 |
 | ✅ Loops | 4 | 5 | 1616 |
 | ✅ MCP | 1 | 70 | 18148 |
 | ✅ Memory | 6 | 17 | 6823 |
