@@ -498,7 +498,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # A sync agent.start() runs this on its own thread loop. For one call alone there, a
         # transport that allows it runs the blocking send() in a thread instead of loading its
         # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
-        threaded = getattr(transport, "send_in_thread", False)
+        # A finite timeout bounds how long a cancelled call's thread can outlive its caller.
+        threaded = getattr(transport, "send_in_thread", False) and None not in timeout
         if threaded and not (_sync_caller_alone() and not _abandoned_sends):
             threaded = False
             logger.debug("LLM call takes the async path: not a lone sync call, or an "

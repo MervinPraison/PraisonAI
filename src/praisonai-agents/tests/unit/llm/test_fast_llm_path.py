@@ -575,7 +575,7 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
     monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
     which = Which()
     monkeypatch.setattr(_fast_client, "_transport", which)
-    server = ScriptedServer([(200, {}, completion())] * 6)
+    server = ScriptedServer([(200, {}, completion())] * 8)
     try:
         client = OpenAIClient(base_url=server.url)
 
@@ -596,6 +596,10 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         assert [u[0] for u in which.used[1:]] == ["asend"] * 2
         asyncio.run(create())  # an async caller's own loop: always the async stack
         assert which.used[3][0] == "asend"
+        run_coroutine_on_thread_loop(client.async_client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], timeout=None),
+            timeout=None)
+        assert which.used[-1][0] == "asend"  # no timeout: a cancelled thread could live forever
         release.clear()  # the call now blocks; the loop stays free, so a deadline still fires
 
         async def deadline():
