@@ -350,6 +350,8 @@ class YAMLWorkflowParser:
             try:
                 from ..context.models import ContextConfig
                 context_value = ContextConfig(**normalized_config)
+            except ValueError:
+                raise
             except Exception:
                 # Fallback: just enable with True if ContextConfig fails
                 context_value = True

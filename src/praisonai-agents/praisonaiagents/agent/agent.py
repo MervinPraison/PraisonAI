@@ -3042,7 +3042,7 @@ Your Role: {self.role}
         
         # Lazy import to avoid overhead when not used
         try:
-            from ..context import ContextManager, ManagerConfig
+            from ..context import ContextConfig, ContextManager
         except ImportError:
             # Context module not available
             self._context_manager = None
@@ -3057,34 +3057,15 @@ Your Role: {self.role}
                 session_cache=self._session_dedup_cache,  # Share session cache from workflow
                 llm_summarize_fn=self._create_llm_summarize_fn(),  # Auto-wire LLM summarization
             )
-        elif isinstance(self._context_param, ManagerConfig):
-            # Use provided ManagerConfig
+        elif isinstance(self._context_param, ContextConfig):
+            manager_config = self._manager_config_from_context_config(self._context_param)
             self._context_manager = ContextManager(
                 model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
-                config=self._context_param,
+                config=manager_config,
                 agent_name=self.name or "Agent",
-                session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                llm_summarize_fn=self._create_llm_summarize_fn() if self._context_param.llm_summarize else None,
+                session_cache=self._session_dedup_cache,
+                llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
             )
-        elif hasattr(self._context_param, 'auto_compact') and hasattr(self._context_param, 'tool_output_max'):
-            # ContextConfig from YAML - convert to ManagerConfig
-            try:
-                from ..context.models import ContextConfig as _ContextConfig
-                if isinstance(self._context_param, _ContextConfig):
-                    # Build ManagerConfig from ContextConfig fields
-                    manager_config = self._manager_config_from_context_config(self._context_param)
-                    self._context_manager = ContextManager(
-                        model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
-                        config=manager_config,
-                        agent_name=self.name or "Agent",
-                        session_cache=self._session_dedup_cache,  # Share session cache from workflow
-                        llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
-                    )
-                else:
-                    self._context_manager = None
-            except Exception as e:
-                logger.debug(f"ContextConfig conversion failed: {e}")
-                self._context_manager = None
         elif hasattr(self._context_param, 'process'):
             # Already a ContextManager instance
             self._context_manager = self._context_param
@@ -3096,8 +3077,7 @@ Your Role: {self.role}
             if preset_config is not None:
                 # Convert preset to ContextConfig, then to ManagerConfig
                 try:
-                    from ..context.models import ContextConfig as _ContextConfig
-                    context_config = _ContextConfig(**preset_config)
+                    context_config = ContextConfig(**preset_config)
                     manager_config = self._manager_config_from_context_config(context_config)
                     self._context_manager = ContextManager(
                         model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
@@ -3115,8 +3095,7 @@ Your Role: {self.role}
         elif isinstance(self._context_param, dict):
             # Dict config: convert to ContextConfig, then to ManagerConfig
             try:
-                from ..context.models import ContextConfig as _ContextConfig
-                context_config = _ContextConfig(**self._context_param)
+                context_config = ContextConfig(**self._context_param)
                 manager_config = self._manager_config_from_context_config(context_config)
                 self._context_manager = ContextManager(
                     model=self.llm if isinstance(self.llm, str) else DEFAULT_MODEL,
@@ -3125,6 +3104,8 @@ Your Role: {self.role}
                     session_cache=self._session_dedup_cache,
                     llm_summarize_fn=self._create_llm_summarize_fn() if manager_config.llm_summarize else None,
                 )
+            except ValueError:
+                raise
             except Exception as e:
                 logger.debug(f"Context dict conversion failed: {e}")
                 self._context_manager = None
@@ -3145,18 +3126,19 @@ Your Role: {self.role}
         self._context_manager_initialized = True
 
     def _manager_config_from_context_config(self, cc: Any) -> Any:
-        """Build a ManagerConfig from a ContextConfig (single source of truth).
+        """Copy the agent's context configuration before resolving manager aliases."""
+        from copy import deepcopy
+        from dataclasses import replace
 
-        ManagerConfig is ContextConfig, so copy every field and only map the
-        aliases the manager reads.
-        """
-        import dataclasses
-        monitor = getattr(cc, "monitor", None)
-        return dataclasses.replace(
-            cc,
-            default_tool_output_max=cc.tool_output_max,  # Map field name
-            protected_tools=list(cc.protected_tools),
-            monitor_enabled=bool(cc.monitor_enabled or getattr(monitor, "enabled", False)),
+        from ..context.models import ContextConfig
+
+        output_max = cc.default_tool_output_max
+        if output_max == ContextConfig.default_tool_output_max:
+            output_max = cc.tool_output_max
+        return replace(
+            deepcopy(cc),
+            default_tool_output_max=output_max,
+            monitor_enabled=bool(cc.monitor_enabled or getattr(cc.monitor, "enabled", False)),
         )
 
     def _create_llm_summarize_fn(self) -> Optional[Callable]:
