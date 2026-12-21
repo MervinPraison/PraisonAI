@@ -500,13 +500,13 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
         # A finite timeout bounds how long a cancelled call's thread can outlive its caller.
         threaded = getattr(transport, "send_in_thread", False) and None not in timeout
-        if threaded and not (_sync_caller_alone() and not _abandoned_sends):
+        if threaded and not _thread_send_ok():
             threaded = False
             logger.debug("LLM call takes the async path: not a lone sync call, or an "
                          "abandoned threaded send is still running")
         for attempt in range(max_retries + 1):
             try:
-                if threaded and (attempt == 0 or (_sync_caller_alone() and not _abandoned_sends)):
+                if threaded and (attempt == 0 or _thread_send_ok()):
                     outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)
@@ -525,6 +525,13 @@ class AsyncFastOpenAIClient(_FastClientBase):
 # threads and sockets. Each one ends when its request ends or hits the transport timeout.
 _abandoned_sends = set()
 _abandoned_lock = threading.Lock()
+if hasattr(os, "register_at_fork"):  # a forked child has none of the parent's threads
+    os.register_at_fork(after_in_child=_abandoned_sends.clear)
+
+
+def _thread_send_ok():
+    """True when a lone sync caller owns the loop and no abandoned threaded send still runs."""
+    return _sync_caller_alone() and not _abandoned_sends
 
 
 async def _in_thread(fn, *args):
