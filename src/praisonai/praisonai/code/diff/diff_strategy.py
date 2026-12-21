@@ -28,6 +28,7 @@ from ..utils.file_utils import (
     every_line_has_line_numbers,
     add_line_numbers,
     detect_line_ending,
+    normalize_line_endings,
 )
 
 
@@ -173,6 +174,7 @@ def parse_diff_blocks(diff_content: str) -> Tuple[List[DiffBlock], Optional[str]
     Returns:
         Tuple of (list of DiffBlock, error message if any)
     """
+    diff_content = normalize_line_endings(diff_content)
     # Validate format first
     is_valid, error = validate_diff_format(diff_content)
     if not is_valid:
@@ -251,7 +253,7 @@ def apply_search_replace_diff(
     line_ending = detect_line_ending(original_content)
     # Match on '\n'-only text; a CRLF file would otherwise leave '\r' on
     # every line and no SEARCH block could match exactly.
-    normalized_content = original_content.replace('\r\n', '\n')
+    normalized_content = normalize_line_endings(original_content)
     has_trailing_newline = normalized_content.endswith('\n')
     result_lines = normalized_content.split('\n')
     if has_trailing_newline:

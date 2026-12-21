@@ -389,3 +389,30 @@ b = 3
             assert result['success'] is True
             with open(file_path, 'r') as f:
                 assert f.read() == "a = 1\nb = 3\nc = 3\n"
+
+    def test_crlf_search_replace_block_matches_crlf_file(self):
+        from praisonai.code.diff.diff_strategy import apply_search_replace_diff
+        from praisonai.code.tools.apply_diff import create_diff_block
+
+        patch = create_diff_block("a = 1\nb = 2", "a = 4\nb = 5", start_line=1)
+        patch = patch.replace("\n", "\r\n") + "\r\n"
+
+        result = apply_search_replace_diff("a = 1\r\nb = 2\r\n", patch)
+
+        assert result.success is True
+        assert result.content == "a = 4\r\nb = 5\r\n"
+
+    def test_apply_diff_tool_preserves_crlf_file_and_backup(self, tmp_path):
+        from pathlib import Path
+
+        from praisonai.code.tools.apply_diff import apply_diff
+
+        path = tmp_path / "example.py"
+        original = b"a = 1\r\nb = 2\r\nc = 3\r\n"
+        path.write_bytes(original)
+
+        result = apply_diff("example.py", self.DIFF, workspace=str(tmp_path), backup=True)
+
+        assert result["success"] is True
+        assert path.read_bytes() == b"a = 1\r\nb = 3\r\nc = 3\r\n"
+        assert Path(result["backup_path"]).read_bytes() == original
