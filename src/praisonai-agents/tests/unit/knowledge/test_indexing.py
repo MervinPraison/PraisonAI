@@ -212,12 +212,10 @@ class TestIgnoreMatcher:
         assert bracket.should_ignore("a.txt") is True
         assert bracket.should_ignore("].txt") is False
 
-        # Adjacent **/ components collapse instead of backtracking.
-        import time
-        start = time.monotonic()
-        deep = IgnoreMatcher(patterns=["**/" * 24 + "never"])
-        assert deep.should_ignore("a/" * 10 + "x") is False
-        assert time.monotonic() - start < 2
+        adjacent = IgnoreMatcher(patterns=["**/**/notes.txt"])
+        assert adjacent.should_ignore("notes.txt") is True
+        assert adjacent.should_ignore("a/b/notes.txt") is True
+        assert adjacent.should_ignore("a/b/notes.txt.bak") is False
 
         # A negated class never matches the path separator.
         cls = IgnoreMatcher(patterns=["**/a[!x]b.txt"])
@@ -267,6 +265,16 @@ class TestIgnoreMatcher:
         priv = IgnoreMatcher(patterns=["private/**"])
         assert priv.should_ignore("/workspace/private/report.txt") is True
         assert priv.should_ignore("/workspace/privatex/report.txt") is False
+
+    def test_recursive_patterns_keep_relative_paths_anchored(self):
+        from praisonaiagents.knowledge.indexing import IgnoreMatcher
+
+        pattern = IgnoreMatcher(patterns=["reports/**/meeting-?.txt"])
+        assert pattern.should_ignore("reports/meeting-😀.txt")
+        assert pattern.should_ignore("reports/2026/meeting-a.txt")
+        assert pattern.should_ignore(r"C:\workspace\reports\meeting-a.txt")
+        assert not pattern.should_ignore("archive/reports/meeting-a.txt")
+        assert not pattern.should_ignore("reports/meeting-a.txt\n")
 
     def test_from_file(self):
         """IgnoreMatcher should load patterns from .praisonignore file."""

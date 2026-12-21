@@ -267,6 +267,31 @@ describe('IgnoreMatcher', () => {
     expect(neg.shouldIgnore('aab.txt')).toBe(true);
   });
 
+  it('anchors recursive patterns against relative paths', () => {
+    const pattern = new IgnoreMatcher(['reports/**/meeting-?.txt']);
+    expect(pattern.shouldIgnore('reports/meeting-😀.txt')).toBe(true);
+    expect(pattern.shouldIgnore('reports/2026/meeting-a.txt')).toBe(true);
+    expect(pattern.shouldIgnore('C:\\workspace\\reports\\meeting-a.txt')).toBe(true);
+    expect(pattern.shouldIgnore('archive/reports/meeting-a.txt')).toBe(false);
+    expect(pattern.shouldIgnore('reports/meeting-a.txt\n')).toBe(false);
+
+    const adjacent = new IgnoreMatcher(['**/**/notes.txt']);
+    expect(adjacent.shouldIgnore('notes.txt')).toBe(true);
+    expect(adjacent.shouldIgnore('a/b/notes.txt')).toBe(true);
+    expect(adjacent.shouldIgnore('a/b/notes.txt.bak')).toBe(false);
+  });
+
+  it('matches literal caret and bracket members inside recursive paths', () => {
+    const caret = new IgnoreMatcher(['**/[^a].txt']);
+    expect(caret.shouldIgnore('notes/a.txt')).toBe(true);
+    expect(caret.shouldIgnore('notes/^.txt')).toBe(true);
+    expect(caret.shouldIgnore('notes/b.txt')).toBe(false);
+
+    const bracket = new IgnoreMatcher(['**/[!]].txt']);
+    expect(bracket.shouldIgnore('notes/a.txt')).toBe(true);
+    expect(bracket.shouldIgnore('notes/].txt')).toBe(false);
+  });
+
   it('matches one Unicode code point in recursive patterns', () => {
     const wildcard = new IgnoreMatcher(['**/team-?.txt']);
     expect(wildcard.shouldIgnore('notes/team-😀.txt')).toBe(true);

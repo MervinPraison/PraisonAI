@@ -233,119 +233,9 @@ class IgnoreMatcher:
     
     def _matches(self, path: str, pattern: str) -> bool:
         """Check if path matches pattern."""
-        # Handle ** for recursive matching
         if "**" in pattern:
-            # Translate to an anchored regex: ** spans zero or more
-            # directories, so "**/*.log" also matches a root-level "a.log"
-            # while "docs/**" does not match "mydocs/a.txt" and a trailing
-            # ".bak" does not slip through an unanchored search.
-            if pattern.startswith("/"):
-                pattern = pattern[1:]
-            # Leading ./ is the same relative path. Absolute paths
-            # (documented as accepted) are matched at component
-            # boundaries below, so "private/**" still excludes
-            # "/workspace/private/report.txt".
-            while path.startswith("./"):
-                path = path[2:]
-            # Collapse adjacent recursive components: each **/ would
-            # otherwise emit its own (?:.*/)? and backtrack badly.
-            pattern = re.sub(r"(?:\*\*/)+(?=\*\*/|\*\*$|[^*])", "**/", pattern)
-            pattern = re.sub(r"/\*\*(?:/\*\*)+$", "/**", pattern)
-            # A trailing slash means directory-only: everything under
-            # the matched directory is ignored too.
-            directory_only = len(pattern) > 1 and pattern.endswith("/")
-            if directory_only:
-                pattern = pattern[:-1]
-            parts = []
-            i = 0
-            while i < len(pattern):
-                if pattern.startswith("/**/", i):
-                    parts.append(r"/(?:.*/)?")
-                    i += 4
-                elif pattern.startswith("**/", i):
-                    # Zero directories only when ** is a standalone
-                    # component; after literal text ("public**/") the
-                    # separator is required.
-                    parts.append(r"(?:.*/)?" if i == 0 else r".*/")
-                    i += 3
-                elif pattern.startswith("/**", i) and i + 3 == len(pattern):
-                    parts.append(r"/.*")
-                    i += 3
-                elif pattern.startswith("**", i):
-                    parts.append(r".*")
-                    i += 2
-                elif pattern[i] == "*":
-                    parts.append(r"[^/]*")
-                    i += 1
-                elif pattern[i] == "?":
-                    parts.append(r"[^/]")
-                    i += 1
-                elif pattern[i] == "[":
-                    # Glob class: only ! negates (^ is literal) and a ]
-                    # right after [ or [! is a literal member.
-                    j = i + 1
-                    if j < len(pattern) and pattern[j] == "!":
-                        j += 1
-                    if j < len(pattern) and pattern[j] == "]":
-                        j += 1
-                    end = pattern.find("]", j)
-                    if end == -1:
-                        parts.append(re.escape(pattern[i]))
-                        i += 1
-                    else:
-                        inner = pattern[i + 1:end]
-                        negated = inner.startswith("!")
-                        if negated:
-                            inner = inner[1:]
-                        inner = inner.replace("\\", r"\\").replace("]", r"\]")
-                        if negated:
-                            # A class matches within one component only.
-                            # Escape a leading - so it stays literal
-                            # instead of ranging from the separator.
-                            if inner.startswith("-"):
-                                inner = "\\" + inner
-                            parts.append(f"[^/{inner}]")
-                        else:
-                            if inner.startswith("^"):
-                                inner = "\\" + inner
-                            # Positive classes stay in one component
-                            # too: a range like [.-0] spans /.
-                            parts.append(f"(?:(?![/])[{inner}])")
-                        i = end + 1
-                else:
-                    parts.append(re.escape(pattern[i]))
-                    i += 1
-            if directory_only:
-                # Require a descendant so a regular file with the
-                # directory's name is not skipped.
-                parts.append(r"/.*")
-            regex = "".join(parts)
-            try:
-                # Absolute paths match at any component boundary;
-                # relative paths stay anchored at the corpus root.
-                candidates = [path]
-                if path.startswith("/") or re.match(r"[A-Za-z]:/", path):
-                    segments = path.split("/")
-                    candidates += [
-                        "/".join(segments[i:])
-                        for i in range(1, len(segments))
-                    ]
-                for candidate in candidates:
-                    if re.fullmatch(regex, candidate, re.DOTALL):
-                        return True
-                    # A matched directory excludes everything under it,
-                    # so also test ancestor prefixes at component
-                    # boundaries (callers check file paths only).
-                    segments = candidate.split("/")
-                    if any(
-                        re.fullmatch(regex, "/".join(segments[:i]), re.DOTALL)
-                        for i in range(1, len(segments))
-                    ):
-                        return True
-                return False
-            except re.error:
-                return False
-        
+            return self._matches_recursive(path, pattern)
+
         # Handle trailing slash for directories
         if pattern.endswith("/"):
             pattern = pattern[:-1]
@@ -362,6 +252,81 @@ class IgnoreMatcher:
                 return True
         return False
     
+    @staticmethod
+    def _matches_recursive(path: str, pattern: str) -> bool:
+        """Match a recursive pattern against a path or one of its directories."""
+        while path.startswith("./"):
+            path = path[2:]
+        pattern = pattern[1:] if pattern.startswith("/") else pattern
+        directory_only = pattern.endswith("/")
+        if directory_only:
+            pattern = pattern[:-1]
+
+        tokens = []
+        i = 0
+        while i < len(pattern):
+            char = pattern[i]
+            if pattern.startswith("**", i):
+                if (i == 0 or pattern[i - 1] == "/") and pattern.startswith("**/", i):
+                    tokens.append(("directories", ""))
+                    i += 3
+                else:
+                    tokens.append(("globstar", ""))
+                    i += 2
+                continue
+            if char == "[":
+                start = i + 1
+                if pattern[start:start + 1] == "!":
+                    start += 1
+                if pattern[start:start + 1] == "]":
+                    start += 1
+                end = pattern.find("]", start)
+                if end != -1:
+                    tokens.append(("class", pattern[i:end + 1]))
+                    i = end + 1
+                    continue
+            kind = "star" if char == "*" else "wildcard" if char == "?" else "literal"
+            tokens.append((kind, char))
+            i += 1
+
+        # A row records which path suffixes match the remaining tokens. An
+        # ignored directory also ignores its descendants, so either a slash
+        # or (for a non-directory pattern) the end of the path can end a match.
+        size = len(path)
+        reachable = [char == "/" for char in path] + [not directory_only]
+        for kind, value in reversed(tokens):
+            row = [False] * (size + 1)
+            if kind == "directories":
+                row[size] = reachable[size]
+                through_directory = False
+                for j in range(size - 1, -1, -1):
+                    if path[j] == "/":
+                        through_directory = through_directory or reachable[j + 1]
+                    row[j] = reachable[j] or through_directory
+            elif kind in ("star", "globstar"):
+                row[size] = reachable[size]
+                for j in range(size - 1, -1, -1):
+                    can_consume = kind == "globstar" or path[j] != "/"
+                    row[j] = reachable[j] or (can_consume and row[j + 1])
+            else:
+                for j, char in enumerate(path):
+                    if not reachable[j + 1]:
+                        continue
+                    if kind == "literal":
+                        row[j] = char == value
+                    elif char != "/":
+                        row[j] = kind == "wildcard" or fnmatch.fnmatchcase(char, value)
+            reachable = row
+
+        if reachable[0]:
+            return True
+        # Absolute paths are documented inputs. Accept matches beginning at
+        # their component boundaries while keeping relative paths anchored.
+        absolute = path.startswith("/") or re.match(r"[A-Za-z]:/", path)
+        return bool(absolute and any(
+            char == "/" and reachable[j + 1] for j, char in enumerate(path[:-1])
+        ))
+
     @classmethod
     def from_file(cls, filepath: str) -> "IgnoreMatcher":
         """
