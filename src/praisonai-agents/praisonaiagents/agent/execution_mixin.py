@@ -91,6 +91,18 @@ def _mark_expanded(prompt):
     return prompt
 
 
+def _append_steering_text(prompt, steering_msg):
+    """Append steering text while preserving the expanded-prompt marker.
+
+    Rebuilding the prompt with an f-string would drop ``_ExpandedPrompt`` and
+    make ``chat()`` expand an already-expanded prompt a second time (review).
+    """
+    combined = f"{prompt}\n\n{steering_msg}"
+    if isinstance(prompt, _ExpandedPrompt):
+        return _ExpandedPrompt(combined)
+    return combined
+
+
 def _expand_runtime_prompt(self, prompt):
     """Expand dynamic variables in a runtime user prompt unless opted out.
 
@@ -300,7 +312,9 @@ class ExecutionMixin:
         if prompt is None:
             # The instructions fallback is developer-authored text: it keeps
             # expanding regardless of the runtime option (Issue #7570 review).
-            prompt = _mark_expanded(_expand_prompt_variables(self.instructions or "Hello"))
+            # Await the async helper so a synchronous provider never blocks
+            # the event loop (review).
+            prompt = _mark_expanded(await _expand_prompt_variables_async(self.instructions or "Hello"))
         else:
             prompt = await _expand_runtime_prompt_async(self, prompt)
         
@@ -1426,7 +1440,7 @@ Write the complete compiled report:"""
                                     steering_msg = self._check_steering_messages()
                                     if steering_msg:
                                         # Inject steering message into prompt with clear separator
-                                        prompt_with_steering = f"{prompt}\n\n{steering_msg}"
+                                        prompt_with_steering = _append_steering_text(prompt, steering_msg)
                                         current_status[0] = "Processing steering guidance..."
                                         result_holder[0] = self.chat(prompt_with_steering, **kwargs)
                                     else:

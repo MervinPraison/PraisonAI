@@ -4982,8 +4982,11 @@ class ChatMixin:
             try:
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
-                    # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    # Inject steering message into prompt with clear separator,
+                    # keeping the expanded marker on an already-expanded prompt.
+                    from .execution_mixin import _append_steering_text
+
+                    prompt = _append_steering_text(prompt, steering_msg)
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -5810,8 +5813,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             try:
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
-                    # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    # Inject steering message into prompt with clear separator,
+                    # keeping the expanded marker on an already-expanded prompt.
+                    from .execution_mixin import _append_steering_text
+
+                    prompt = _append_steering_text(prompt, steering_msg)
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 

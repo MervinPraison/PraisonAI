@@ -158,6 +158,22 @@ class TestAgentConstructionValidation:
         table = agent._tool_index()
         assert set(table) == {"search_crm", "search_inventory"}
 
+    def test_functiontool_array_schema_is_normalized(self):
+        # A BaseTool/FunctionTool owns its schema, but a bare ``list`` parameter
+        # must still get ``items`` for strict providers (review).
+        from praisonaiagents.tools.decorator import tool
+
+        @tool
+        def collect(items: list) -> str:
+            """Collect items."""
+            return str(items)
+
+        agent = self._agent([collect])
+        schema = agent._generate_tool_definition("collect")
+        items_prop = schema["function"]["parameters"]["properties"]["items"]
+        assert items_prop["type"] == "array"
+        assert "items" in items_prop
+
     def test_basetool_schema_is_preserved(self):
         from praisonaiagents.tools.base import BaseTool
 

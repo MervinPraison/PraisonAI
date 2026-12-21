@@ -603,10 +603,18 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
         # A BaseTool owns its schema (parameters, overrides): use it instead
         # of introspecting ``__call__``, which would lose the tool's required
-        # parameters and custom schema (Issue #7570 review).
+        # parameters and custom schema (Issue #7570 review). Restore the
+        # provider-safe array normalization that build_tool_definition applies:
+        # a bare ``list`` parameter otherwise keeps an array without ``items``.
         from ..tools.base import BaseTool
         if isinstance(func, BaseTool):
-            return func.get_schema()
+            schema = func.get_schema()
+            from ..tools.schema import fix_array_schemas
+
+            function = schema.get("function") if isinstance(schema, dict) else None
+            if isinstance(function, dict) and isinstance(function.get("parameters"), dict):
+                function["parameters"] = fix_array_schemas(function["parameters"])
+            return schema
 
         # Delegate signature introspection + schema generation to the shared
         # core helper so all layers produce identical, provider-safe schemas

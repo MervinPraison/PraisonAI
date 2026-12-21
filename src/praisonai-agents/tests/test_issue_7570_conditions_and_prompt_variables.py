@@ -231,6 +231,21 @@ class TestRuntimePromptExpansion:
         list(agent.iter_stream(PROMPT))
         assert len(seen) == 1 and "{{uuid}}" not in seen[0]
 
+    def test_steering_append_preserves_expanded_marker(self):
+        # Appending steering text must not drop the marker, or chat() would
+        # expand an already-expanded prompt a second time (review).
+        from praisonaiagents.agent.execution_mixin import (
+            _ExpandedPrompt,
+            _append_steering_text,
+        )
+
+        marked = _ExpandedPrompt("Request ID abc")
+        combined = _append_steering_text(marked, "stop soon")
+        assert isinstance(combined, _ExpandedPrompt)
+        assert combined == "Request ID abc\n\nstop soon"
+        plain = _append_steering_text("Request ID abc", "stop soon")
+        assert not isinstance(plain, _ExpandedPrompt)
+
     def test_iter_stream_keeps_literal_when_opted_out(self, monkeypatch):
         seen = []
 
