@@ -858,6 +858,34 @@ class PersistenceAndEngineLog(unittest.TestCase):
         self.assertEqual(msg["reasoning"], "Let me read a.txt first.")
         self.assertEqual(msg["tools"], tools)
         self.assertEqual(msg["usage"], usage)
+        self.addCleanup(lambda: (server.CHATS_DIR / f"{cid}.json").unlink(missing_ok=True))
+
+    def test_persist_truncates_oversized_tool_output_and_blocks_workspace_escape(self):
+        cid = "persist-cap-test"
+        self.addCleanup(lambda: (server.CHATS_DIR / f"{cid}.json").unlink(missing_ok=True))
+        huge = "X" * 35_000 + "TAIL-MARKER"
+        server._persist(
+            cid,
+            "read huge",
+            ["done"],
+            tools=[{"call_id": "c1", "name": "read_file", "args": {"path": "big.log"}, "ok": True, "output": huge, "seconds": 0.1}],
+        )
+        saved_out = server.load_chat(cid)["messages"][1]["tools"][0]["output"]
+        self.assertTrue(saved_out.startswith("... [truncated]\n"))
+        self.assertTrue(saved_out.endswith("TAIL-MARKER"))
+        self.assertLessEqual(len(saved_out), server._MAX_PERSISTED_TOOL_OUTPUT + 32)
+
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="praison-ws-escape-"))
+        self.addCleanup(lambda: shutil.rmtree(ws, ignore_errors=True))
+        server.save_workspace(str(ws))
+        self.addCleanup(lambda: server.save_workspace(""))
+        tools = {fn.__name__: fn for fn in server._builtin_tools()}
+        esc_read = tools["read_file"]("../outside.txt")
+        esc_list = tools["list_directory"]("..")
+        self.assertIn("Path escapes open workspace folder", esc_read)
+        self.assertIn("Path escapes open workspace folder", esc_list)
+        self.assertTrue(server._tool_output_is_error(esc_read))
+        self.assertTrue(server._tool_output_is_error(esc_list))
 
     def test_list_chats_tolerates_non_numeric_updated(self):
         bad_path = server.CHATS_DIR / "bad-updated.json"
@@ -902,6 +930,7 @@ class PersistenceAndEngineLog(unittest.TestCase):
 
         cid = "capture-thread-scope"
         server._agents[cid] = EmptyAgent()
+        self.addCleanup(lambda: server._agents.pop(cid, None))
 
         def noisy_other_thread():
             entered.wait(timeout=5)

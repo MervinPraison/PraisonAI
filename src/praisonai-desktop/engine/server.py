@@ -670,6 +670,7 @@ def log(line: str) -> None:
 _current_emitter = contextvars.ContextVar("_current_emitter", default=None)
 _current_tool_queue = contextvars.ContextVar("_current_tool_queue", default=None)
 _current_live_tools = contextvars.ContextVar("_current_live_tools", default=None)
+_current_capture_id = contextvars.ContextVar("_current_capture_id", default=None)
 _tool_events = threading.local()
 
 
@@ -735,6 +736,7 @@ _TOOL_ERROR_PREFIXES = (
     "Web search is disabled",
     "URL fetch is disabled",
     "Web search is not configured.",
+    "Path escapes open workspace folder:",
 )
 
 _RE_CALLING_FUNC = re.compile(r"^Calling function:\s*([^\s(:]+)")
@@ -860,6 +862,17 @@ def _builtin_tools():
                   {"approval_id": aid, "call_id": cid, "name": name, "args": args})
         return _await_decision(aid) == "allow"
 
+    def _resolve_workspace_relative(ws_root: str, raw: str):
+        import pathlib as _p
+
+        try:
+            return workspace_resolve(ws_root, raw)
+        except ImportError:
+            root_resolved = _p.Path(ws_root).resolve()
+            candidate = (root_resolved / raw).resolve()
+            candidate.relative_to(root_resolved)
+            return candidate
+
     def read_file(path: str) -> str:
         """Read a UTF-8 text file and return its contents.
 
@@ -879,7 +892,10 @@ def _builtin_tools():
             if not ws_root:
                 return ("No workspace folder is open. Ask the user to open a folder "
                         "in the Workspace pane or provide an absolute path.")
-            f = (_p.Path(ws_root) / expanded).resolve()
+            try:
+                f = _resolve_workspace_relative(ws_root, raw)
+            except ValueError:
+                return f"Path escapes open workspace folder: {raw}"
         if not _gate("read_file", {"path": str(f)}):
             return "The user declined this tool call."
         try:
@@ -913,7 +929,10 @@ def _builtin_tools():
             if not ws_root:
                 return ("No workspace folder is open. Ask the user to open a folder "
                         "in the Workspace pane or provide an absolute path.")
-            d = (_p.Path(ws_root) / expanded).resolve()
+            try:
+                d = _resolve_workspace_relative(ws_root, raw)
+            except ValueError:
+                return f"Path escapes open workspace folder: {raw}"
         if not _gate("list_directory", {"path": str(d)}):
             return "The user declined this tool call."
         try:
@@ -2467,6 +2486,9 @@ def _active(msg: dict) -> str:
     return versions[i]
 
 
+_MAX_PERSISTED_TOOL_OUTPUT = 20_000
+
+
 def _normalize_persisted_tools(tools: "list | None") -> list:
     if not tools:
         return []
@@ -2474,12 +2496,15 @@ def _normalize_persisted_tools(tools: "list | None") -> list:
     for t in tools:
         if not isinstance(t, dict):
             continue
+        raw_out = "" if t.get("output") is None else str(t.get("output"))
+        if len(raw_out) > _MAX_PERSISTED_TOOL_OUTPUT:
+            raw_out = "... [truncated]\n" + raw_out[-_MAX_PERSISTED_TOOL_OUTPUT:]
         out.append({
             "call_id": str(t.get("call_id") or ""),
             "name": str(t.get("name") or "tool"),
             "args": t.get("args") if isinstance(t.get("args"), dict) else {},
             "ok": bool(t.get("ok", True)),
-            "output": "" if t.get("output") is None else str(t.get("output")),
+            "output": raw_out,
             "seconds": t.get("seconds"),
         })
     return out
@@ -3945,14 +3970,16 @@ class Handler(BaseHTTPRequestHandler):
         live_drafted = set()
         live_tool_state = {"seen": False, "count": 0}
         # praisonaiagents logs provider failures and falls back rather than
-        # raising, so a 401 reaches us as an empty stream. Capture the log line
-        # so the user is told "invalid API key" instead of "no output".
-        capture_tid = threading.get_ident()
+        # raising, so a 401 reaches us as an empty stream. Scope capture via
+        # ContextVar so executor worker threads (copy_context_to_callable) are
+        # captured while concurrent requests remain isolated.
+        capture_id = run_id or secrets.token_urlsafe(8)
+        _cap_token = _current_capture_id.set(capture_id)
         captured = []
 
         class _Capture(logging.Handler):
             def emit(self, record):
-                if record.thread != capture_tid:
+                if _current_capture_id.get() != capture_id:
                     return
                 if record.levelno >= logging.WARNING:
                     msg = record.getMessage()
@@ -4315,6 +4342,10 @@ class Handler(BaseHTTPRequestHandler):
                 logging.getLogger().removeHandler(_cap)
             except Exception:  # noqa: BLE001
                 pass
+            try:
+                _current_capture_id.reset(_cap_token)
+            except Exception:  # noqa: BLE001
+                _current_capture_id.set(None)
             if _live_tools_token is not None:
                 try:
                     _current_live_tools.reset(_live_tools_token)

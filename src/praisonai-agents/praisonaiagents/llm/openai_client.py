@@ -2907,7 +2907,15 @@ class OpenAIClient:
                     if isinstance(_raw_outcome, ToolExecutionError):
                         _batch_error = _batch_error or _raw_outcome
                         continue
-                    tool_result, _tool_elapsed, _tool_success = _raw_outcome
+                    if isinstance(_raw_outcome, BaseException):
+                        logger.warning(f"Tool '{function_name}' failed: {_raw_outcome}")
+                        tool_result, _tool_elapsed, _tool_success = (
+                            {"error": str(_raw_outcome)},
+                            0.0,
+                            False,
+                        )
+                    else:
+                        tool_result, _tool_elapsed, _tool_success = _raw_outcome
                     if (
                         _tool_success
                         and isinstance(tool_result, dict)

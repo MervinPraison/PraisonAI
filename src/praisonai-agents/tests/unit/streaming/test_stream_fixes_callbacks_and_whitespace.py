@@ -353,3 +353,17 @@ def test_rag_stream_generate_fallback_preserves_newlines_and_indentation():
 
     assert len(chunks) > 1
     assert "".join(chunks) == RICH_MARKDOWN
+
+
+def test_stream_impl_preserves_sampling_params_for_non_reasoning_model():
+    agent, recorder = _make_streaming_agent(
+        "gpt-4o-mini",
+        [[_chunk(content="ok"), _chunk(finish_reason="stop")]],
+    )
+    out = "".join(agent.start("hi", stream=True, temperature=0.35, top_p=0.9, max_tokens=128))
+    assert out == "ok"
+    assert len(recorder.requests) == 1
+    req = recorder.requests[0]
+    assert req.get("temperature") == 0.35
+    assert req.get("top_p") == 0.9
+    assert req.get("max_tokens") == 128
