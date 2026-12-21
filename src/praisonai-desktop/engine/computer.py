@@ -587,6 +587,16 @@ def _pcm16_rms_level(pcm_bytes: bytes) -> float:
     return round(min(1.0, max(0.0, rms * 3.5)), 3)
 
 
+def _mic_settings_path(platform_name: Optional[str] = None) -> str:
+    """Return the OS-appropriate Microphone privacy settings path."""
+    raw = str(platform_name or platform.system() or "").strip().lower()
+    if raw in ("darwin", "macos", "mac", "osx"):
+        return "System Settings -> Privacy & Security -> Microphone"
+    if raw in ("windows", "win32", "win"):
+        return "Settings -> Privacy & security -> Microphone"
+    return "OS privacy settings -> Microphone"
+
+
 def _normalize_permission_state(raw: Any) -> str:
     """Normalize OS/bridge permission values to canonical desktop UI strings."""
     if raw is True:
@@ -3370,6 +3380,7 @@ class _ComputerVoiceController:
         bridge_perms = self._mgr._query_bridge_permissions(timeout_s=2.5)
         if isinstance(bridge_perms, Mapping) and "microphone" in bridge_perms:
             mic_state = _normalize_permission_state(bridge_perms.get("microphone"))
+            settings_path = _mic_settings_path(bridge_perms.get("platform"))
             if mic_state == "prompt":
                 _req_status, req_body = self._mgr.request_microphone_permission()
                 if isinstance(req_body, Mapping) and "microphone" in req_body:
@@ -3381,7 +3392,7 @@ class _ComputerVoiceController:
                 if mic_state in ("prompt", "unknown"):
                     err_msg = (
                         "Microphone permission prompt is pending. Accept the OS Microphone "
-                        "permission prompt (or grant Microphone in privacy settings) and try again."
+                        f"permission prompt (or grant Microphone in {settings_path}) and try again."
                     )
                     with self._lock:
                         self.active = False
@@ -3414,7 +3425,7 @@ class _ComputerVoiceController:
                     "error": err_msg,
                 }
             if mic_state in ("denied", "restricted"):
-                err_msg = "Microphone access denied. Grant Microphone access in OS privacy settings."
+                err_msg = f"Microphone access denied. Grant Microphone access in {settings_path}."
                 with self._lock:
                     self.active = False
                     self.voice_mode = norm_vm
@@ -4808,7 +4819,7 @@ class ComputerManager:
                 )
             if microphone in ("denied", "restricted"):
                 notes.append(
-                    "Grant Microphone access in OS privacy settings -> Microphone."
+                    f"Grant Microphone access in {_mic_settings_path(bridge_platform or sys_name)}."
                 )
             if isinstance(signing, Mapping) and signing.get("stale_tcc_likely"):
                 notes.append(
@@ -5067,8 +5078,8 @@ class ComputerManager:
                 "microphone": "unknown",
                 "granted": False,
                 "message": (
-                    "Desktop bridge is not connected. Open OS privacy settings -> "
-                    "Microphone to grant access."
+                    f"Desktop bridge is not connected. Open {_mic_settings_path()} "
+                    "to grant access."
                 ),
             }
 
@@ -5092,7 +5103,8 @@ class ComputerManager:
             elif mic_state == "unavailable":
                 msg = "No microphone device is available. Connect a microphone and try again."
             elif mic_state in ("denied", "restricted"):
-                msg = "Microphone access denied. Open OS privacy settings -> Microphone."
+                plat = res.get("platform") if isinstance(res, Mapping) else None
+                msg = f"Microphone access denied. Open {_mic_settings_path(plat)}."
             else:
                 msg = "Microphone permission prompt shown."
             return 200, {

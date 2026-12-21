@@ -821,21 +821,30 @@ fn is_real_linux_input_device(device: &crate::audio::AudioDeviceInfo) -> bool {
         && !device.name.trim().eq_ignore_ascii_case("null")
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn microphone_device_present() -> bool {
-    match crate::audio::list_audio_devices() {
-        Ok(devices) => devices.iter().any(is_real_linux_input_device),
-        Err(_) => false,
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
+fn classify_linux_audio_probe(
+    devices: Result<&[crate::audio::AudioDeviceInfo], &str>,
+) -> MicrophonePermissionState {
+    match devices {
+        Ok(list) if list.iter().any(is_real_linux_input_device) => {
+            MicrophonePermissionState::Granted
+        }
+        Ok(_) => MicrophonePermissionState::Unavailable,
+        Err(err) => {
+            // Fail open on transient ALSA/PulseAudio/PipeWire enumeration failures so
+            // voice capture is not hard-blocked when the audio daemon momentarily errors.
+            eprintln!(
+                "praisonai-computer-core: Linux audio device enumeration failed ({err}); assuming microphone available"
+            );
+            MicrophonePermissionState::Granted
+        }
     }
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn check_microphone_permission() -> MicrophonePermissionState {
-    if microphone_device_present() {
-        MicrophonePermissionState::Granted
-    } else {
-        MicrophonePermissionState::Unavailable
-    }
+    let devices = crate::audio::list_audio_devices();
+    classify_linux_audio_probe(devices.as_deref().map_err(String::as_str))
 }
 
 /// Request macOS Microphone TCC permission via `[AVCaptureDevice requestAccessForMediaType:@"soun" completionHandler:]`.
@@ -1107,10 +1116,33 @@ mod tests {
             is_default_input: false,
             is_default_output: false,
         };
-        assert!(!is_real_linux_input_device(&mk("null", "Discard all samples", true)));
-        assert!(!is_real_linux_input_device(&mk("hw:0,0", "NULL", true)));
-        assert!(!is_real_linux_input_device(&mk("default", "Speakers", false)));
-        assert!(is_real_linux_input_device(&mk("default", "USB Microphone", true)));
+        let null_id = mk("null", "Discard all samples", true);
+        let null_name = mk("hw:0,0", "NULL", true);
+        let speakers = mk("default", "Speakers", false);
+        let usb_mic = mk("default", "USB Microphone", true);
+
+        assert!(!is_real_linux_input_device(&null_id));
+        assert!(!is_real_linux_input_device(&null_name));
+        assert!(!is_real_linux_input_device(&speakers));
+        assert!(is_real_linux_input_device(&usb_mic));
+
+        assert_eq!(
+            classify_linux_audio_probe(Ok(&[null_id, null_name, speakers])),
+            MicrophonePermissionState::Unavailable
+        );
+        assert_eq!(
+            classify_linux_audio_probe(Ok(&[])),
+            MicrophonePermissionState::Unavailable
+        );
+        assert_eq!(
+            classify_linux_audio_probe(Ok(&[usb_mic])),
+            MicrophonePermissionState::Granted
+        );
+        // Transient ALSA enumeration error fails open instead of returning Unavailable.
+        assert_eq!(
+            classify_linux_audio_probe(Err("alsa pcm enumeration failed")),
+            MicrophonePermissionState::Granted
+        );
     }
 
     #[test]

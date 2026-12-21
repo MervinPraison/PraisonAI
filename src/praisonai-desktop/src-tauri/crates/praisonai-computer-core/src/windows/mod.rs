@@ -19,7 +19,7 @@ pub mod capture;
 pub mod dpi;
 pub mod hooks;
 pub mod input;
-pub mod permissions;
+pub(crate) mod permissions;
 pub mod uia;
 
 pub use canvas_d2d::WinOverlayCanvas;
@@ -33,7 +33,6 @@ pub use input::{
     is_extended_scancode, notepad_pacing_delay_ms, should_block_uipi, utf16_recovery_keyups,
     WinInputDriver,
 };
-pub use permissions::{classify_windows_mic_consent, classify_windows_mic_consent_with_policy};
 pub use uia::{is_password_uia_node, mask_uia_password_rects, UiaAutomationDescriptor};
 
 use crate::driver::{

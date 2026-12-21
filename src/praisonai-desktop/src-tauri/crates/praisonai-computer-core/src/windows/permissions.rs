@@ -5,16 +5,18 @@
 //! - `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone` (`Value`)
 //! - `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone` (`Value`)
 //! - `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged` (`Value`)
-//! - `HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy` (`LetAppsAccessMicrophone` DWORD, `2` = Force Deny)
+//! - `HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy` (`LetAppsAccessMicrophone` DWORD: `1` = Force Allow, `2` = Force Deny)
 //!
 //! Capture-device presence uses WinMM `waveInGetNumDevs()` rather than `cpal` / WASAPI so
 //! permission checks never initialize a thread-affine COM STA enumerator.
 
+#[cfg(any(windows, test))]
 use crate::macos::permissions::MicrophonePermissionState;
 
 /// Classify Windows microphone access from the three CapabilityAccessManager registry keys
 /// (`HKLM`, `HKCU`, `HKCU\...\NonPackaged`) and hardware capture-device presence.
-pub fn classify_windows_mic_consent(
+#[cfg(test)]
+fn classify_windows_mic_consent(
     hklm: Option<&str>,
     hkcu: Option<&str>,
     nonpackaged: Option<&str>,
@@ -25,8 +27,9 @@ pub fn classify_windows_mic_consent(
 
 /// Classify Windows microphone access including the optional Group Policy
 /// `HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy\LetAppsAccessMicrophone` DWORD
-/// (`2` = Force Deny).
-pub fn classify_windows_mic_consent_with_policy(
+/// (`1` = Force Allow, `2` = Force Deny).
+#[cfg(any(windows, test))]
+pub(crate) fn classify_windows_mic_consent_with_policy(
     hklm: Option<&str>,
     hkcu: Option<&str>,
     nonpackaged: Option<&str>,
@@ -38,6 +41,9 @@ pub fn classify_windows_mic_consent_with_policy(
     }
     if policy_let_apps_access_microphone == Some(2) {
         return MicrophonePermissionState::Denied;
+    }
+    if policy_let_apps_access_microphone == Some(1) {
+        return MicrophonePermissionState::Granted;
     }
 
     let values = [hklm, hkcu, nonpackaged];
@@ -56,6 +62,21 @@ pub fn classify_windows_mic_consent_with_policy(
         return MicrophonePermissionState::NotDetermined;
     }
     MicrophonePermissionState::Granted
+}
+
+/// Return `true` if opening Windows Microphone Privacy Settings can help the user grant access.
+///
+/// Returns `false` when access is already `Granted`, no hardware is `Unavailable`, or
+/// Group Policy forces Deny (`LetAppsAccessMicrophone == 2`) where Settings toggles are locked.
+#[cfg(any(windows, test))]
+pub(crate) fn should_open_windows_mic_settings(
+    state: MicrophonePermissionState,
+    policy_let_apps_access_microphone: Option<u32>,
+) -> bool {
+    !matches!(
+        state,
+        MicrophonePermissionState::Granted | MicrophonePermissionState::Unavailable
+    ) && policy_let_apps_access_microphone != Some(2)
 }
 
 #[cfg(windows)]
@@ -139,14 +160,13 @@ fn windows_microphone_device_present() -> bool {
     unsafe { windows_sys::Win32::Media::Audio::waveInGetNumDevs() > 0 }
 }
 
-/// Inspect live Windows microphone permission and capture-device availability.
 #[cfg(windows)]
-pub fn check_windows_microphone_permission() -> MicrophonePermissionState {
+fn inspect_windows_microphone_permission() -> (MicrophonePermissionState, Option<u32>) {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let device_present = windows_microphone_device_present();
     if !device_present {
-        return MicrophonePermissionState::Unavailable;
+        return (MicrophonePermissionState::Unavailable, None);
     }
     let hklm = read_windows_reg_sz(HKEY_LOCAL_MACHINE, MIC_CONSENT_SUBKEY, "Value");
     let hkcu = read_windows_reg_sz(HKEY_CURRENT_USER, MIC_CONSENT_SUBKEY, "Value");
@@ -156,29 +176,38 @@ pub fn check_windows_microphone_permission() -> MicrophonePermissionState {
         APP_PRIVACY_POLICY_SUBKEY,
         "LetAppsAccessMicrophone",
     );
-    classify_windows_mic_consent_with_policy(
+    let state = classify_windows_mic_consent_with_policy(
         hklm.as_deref(),
         hkcu.as_deref(),
         nonpackaged.as_deref(),
         policy,
         device_present,
-    )
+    );
+    (state, policy)
+}
+
+/// Inspect live Windows microphone permission and capture-device availability.
+#[cfg(windows)]
+pub(crate) fn check_windows_microphone_permission() -> MicrophonePermissionState {
+    inspect_windows_microphone_permission().0
 }
 
 /// Request Windows microphone permission by opening Windows Microphone Privacy Settings
-/// when a capture device is present and consent is not already granted.
+/// when a capture device is present, consent is not already granted, and Group Policy
+/// does not force Deny.
 #[cfg(windows)]
-pub fn request_windows_microphone_permission() -> MicrophonePermissionState {
-    if !windows_microphone_device_present() {
-        return MicrophonePermissionState::Unavailable;
-    }
-    let current = check_windows_microphone_permission();
-    if current == MicrophonePermissionState::Granted {
+pub(crate) fn request_windows_microphone_permission() -> MicrophonePermissionState {
+    let (current, policy) = inspect_windows_microphone_permission();
+    if !should_open_windows_mic_settings(current, policy) {
         return current;
     }
     let mut cmd = std::process::Command::new("explorer.exe");
     crate::macos::permissions::no_console(&mut cmd);
-    let _ = cmd.arg("ms-settings:privacy-microphone").spawn();
+    if let Err(err) = cmd.arg("ms-settings:privacy-microphone").spawn() {
+        eprintln!(
+            "praisonai-computer-core: failed to launch Windows Microphone privacy settings: {err}"
+        );
+    }
     current
 }
 
@@ -218,6 +247,17 @@ mod tests {
                 true,
             ),
             MicrophonePermissionState::Denied
+        );
+        // Group Policy Force Allow (1) overrides user-level Deny when hardware is present.
+        assert_eq!(
+            classify_windows_mic_consent_with_policy(
+                Some("Deny"),
+                Some("Deny"),
+                Some("Deny"),
+                Some(1),
+                true,
+            ),
+            MicrophonePermissionState::Granted
         );
     }
 
@@ -286,6 +326,16 @@ mod tests {
             ),
             MicrophonePermissionState::Unavailable
         );
+        assert_eq!(
+            classify_windows_mic_consent_with_policy(
+                Some("Deny"),
+                Some("Deny"),
+                Some("Deny"),
+                Some(1),
+                false,
+            ),
+            MicrophonePermissionState::Unavailable
+        );
     }
 
     #[test]
@@ -302,5 +352,29 @@ mod tests {
             classify_windows_mic_consent(Some("Allow"), None, Some(" prompt "), true),
             MicrophonePermissionState::NotDetermined
         );
+    }
+
+    #[test]
+    fn windows_settings_launch_skips_granted_unavailable_and_policy_force_deny() {
+        assert!(!should_open_windows_mic_settings(
+            MicrophonePermissionState::Granted,
+            None
+        ));
+        assert!(!should_open_windows_mic_settings(
+            MicrophonePermissionState::Unavailable,
+            None
+        ));
+        assert!(!should_open_windows_mic_settings(
+            MicrophonePermissionState::Denied,
+            Some(2)
+        ));
+        assert!(should_open_windows_mic_settings(
+            MicrophonePermissionState::Denied,
+            None
+        ));
+        assert!(should_open_windows_mic_settings(
+            MicrophonePermissionState::NotDetermined,
+            Some(0)
+        ));
     }
 }

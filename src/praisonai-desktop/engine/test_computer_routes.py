@@ -2839,6 +2839,24 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertIn("No microphone device is available", body_ur.get("message", ""))
         self.assertNotIn("prompt shown", body_ur.get("message", "").lower())
 
+        # OS-specific settings path helper preserves macOS wording and adapts on Windows/Linux.
+        self.assertEqual(
+            computer_mod._mic_settings_path("darwin"),
+            "System Settings -> Privacy & Security -> Microphone",
+        )
+        self.assertEqual(
+            computer_mod._mic_settings_path("macos"),
+            "System Settings -> Privacy & Security -> Microphone",
+        )
+        self.assertEqual(
+            computer_mod._mic_settings_path("windows"),
+            "Settings -> Privacy & security -> Microphone",
+        )
+        self.assertEqual(
+            computer_mod._mic_settings_path("linux"),
+            "OS privacy settings -> Microphone",
+        )
+
         # 3) PTT mode starts in voice_state="ready" (not "idle")
         class _PttReadyBridge:
             def get_permissions(self):

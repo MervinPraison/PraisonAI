@@ -443,6 +443,17 @@ fn mic_permission_to_str(state: MicrophonePermissionState) -> &'static str {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn os_permissions_snapshot_non_macos_json(mic: MicrophonePermissionState) -> serde_json::Value {
+    serde_json::json!({
+        "platform": std::env::consts::OS,
+        "screen_recording": "granted",
+        "accessibility": "granted",
+        "microphone": mic_permission_to_str(mic),
+        "needs_restart": false,
+    })
+}
+
 fn os_permissions_snapshot_json() -> serde_json::Value {
     #[cfg(target_os = "macos")]
     {
@@ -467,14 +478,7 @@ fn os_permissions_snapshot_json() -> serde_json::Value {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mic = check_microphone_permission();
-        serde_json::json!({
-            "platform": std::env::consts::OS,
-            "screen_recording": "granted",
-            "accessibility": "granted",
-            "microphone": mic_permission_to_str(mic),
-            "needs_restart": false,
-        })
+        os_permissions_snapshot_non_macos_json(check_microphone_permission())
     }
 }
 
@@ -8697,8 +8701,23 @@ mod hotkey_tests {
 
     #[test]
     fn os_permissions_snapshot_reports_live_microphone_state() {
-        let snap = os_permissions_snapshot_json();
-        let mic = snap["microphone"]
+        for (state, expected) in [
+            (MicrophonePermissionState::Granted, "granted"),
+            (MicrophonePermissionState::Denied, "denied"),
+            (MicrophonePermissionState::NotDetermined, "not_determined"),
+            (MicrophonePermissionState::Restricted, "restricted"),
+            (MicrophonePermissionState::Unavailable, "unavailable"),
+        ] {
+            let snap = os_permissions_snapshot_non_macos_json(state);
+            assert_eq!(snap["microphone"].as_str(), Some(expected));
+            assert_eq!(snap["platform"].as_str(), Some(std::env::consts::OS));
+            assert_eq!(snap["screen_recording"].as_str(), Some("granted"));
+            assert_eq!(snap["accessibility"].as_str(), Some("granted"));
+            assert_eq!(snap["needs_restart"].as_bool(), Some(false));
+        }
+
+        let live = os_permissions_snapshot_json();
+        let mic = live["microphone"]
             .as_str()
             .expect("os_permissions_snapshot_json must include microphone string");
         assert!(
@@ -8708,6 +8727,5 @@ mod hotkey_tests {
             ),
             "unexpected microphone permission state: {mic}"
         );
-        assert_eq!(mic, mic_permission_to_str(check_microphone_permission()));
     }
 }
