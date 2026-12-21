@@ -1179,3 +1179,18 @@ def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
     (sdk, s1), (fast, s2) = _both(monkeypatch, transport, [(200, {}, completion())],
                                   lambda url: asyncio.run(call(url)))
     assert s2.requests[0][0] == s1.requests[0][0]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
+    """A child forked while a send is abandoned must not inherit the throttle."""
+    monkeypatch.setattr(_fast_client, "_abandoned_sends", _fast_client._abandoned_sends)
+    _fast_client._abandoned_sends.add(object())
+    try:
+        pid = os.fork()
+        if pid == 0:  # child
+            os._exit(0 if not _fast_client._abandoned_sends else 1)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+    finally:
+        _fast_client._abandoned_sends.clear()

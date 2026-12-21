@@ -525,8 +525,17 @@ class AsyncFastOpenAIClient(_FastClientBase):
 # threads and sockets. Each one ends when its request ends or hits the transport timeout.
 _abandoned_sends = set()
 _abandoned_lock = threading.Lock()
-if hasattr(os, "register_at_fork"):  # a forked child has none of the parent's threads
-    os.register_at_fork(after_in_child=_abandoned_sends.clear)
+
+
+def _reset_after_fork():
+    """A forked child has none of the parent's threads, and the lock may have been held."""
+    global _abandoned_lock
+    _abandoned_lock = threading.Lock()
+    _abandoned_sends.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _thread_send_ok():
