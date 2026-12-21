@@ -2374,6 +2374,40 @@ class ComputerRoutesTests(unittest.TestCase):
         self.assertIn(sentinel_tool, captured_tools[1])
         server._agents.clear()
 
+        # 3) Chat without a running Computer session still gets Guide-safe tools.
+        mgr._session_mgr.state = "stopped"
+        mgr._session_mgr.session_id = None
+        mgr._session_mgr.active_tools = None
+        guide_sentinel = lambda: "guide"  # noqa: E731
+        captured_guide: list = []
+
+        class _DummyGuideAgent:
+            def __init__(self, **kwargs):
+                captured_guide.append(list(kwargs.get("tools") or []))
+                self.instructions = kwargs.get("instructions")
+
+        with (
+            mock.patch("praisonaiagents.Agent", _DummyGuideAgent),
+            mock.patch.object(server, "load_settings", return_value=dict(server.DEFAULT_SETTINGS)),
+            mock.patch.object(
+                server,
+                "_chat_guide_computer_tools",
+                return_value=type(
+                    "_FakeGuideCT",
+                    (),
+                    {
+                        "get_tools": lambda _s, visual=True: [guide_sentinel],
+                        "_praison_tools_rev": "chat-guide",
+                    },
+                )(),
+            ),
+        ):
+            server._agents.clear()
+            server._get_agent("chat-stopped", tools=True)
+        self.assertTrue(captured_guide)
+        self.assertIn(guide_sentinel, captured_guide[0])
+        server._agents.clear()
+
     def test_local_only_bypass_resistance_models_task_knowledge_and_builtin_tools(self):
         # 1) Bare cloud model names with :tag and non-OpenAI cloud models on loopback must be rejected
         for cloud_model in (
