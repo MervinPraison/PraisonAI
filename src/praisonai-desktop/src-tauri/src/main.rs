@@ -18,6 +18,7 @@ use praisonai_computer_core::audio::{
 use praisonai_computer_core::driver::{
     A11ySnapshot, AppWindowInfo, CaptureError, CapturedFrame, DisplayInfo, DriverError,
     InputAction, KeyModifier, MouseButton, NativeCaptureDriver, NativeInputDriver, NormalizedRect,
+    ScopedCapturedFrame,
 };
 #[cfg(any(target_os = "macos", test))]
 use praisonai_computer_core::driver::PermissionState;
@@ -2044,10 +2045,20 @@ struct SecureMaskResult {
 trait BridgeRpcBackend {
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError>;
     fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError>;
+    fn capture_app_scope(
+        &self,
+        _scopes: &[String],
+        _display_id: Option<&str>,
+    ) -> Result<ScopedCapturedFrame, CaptureError> {
+        Err(CaptureError::Unsupported(
+            "window-scoped capture is not available on this platform".into(),
+        ))
+    }
     fn mask_capture_secure_rects(
         &self,
         _frame: &mut CapturedFrame,
         _displays: &[DisplayInfo],
+        _scoped_window_handle: Option<isize>,
     ) -> SecureMaskResult {
         SecureMaskResult::default()
     }
@@ -2335,6 +2346,45 @@ fn resolve_input_action_logical_targets(
     }
 }
 
+/// Strictly parse the `app_scope` parameter for `capture_frame`.
+///
+/// Fails closed with a `-32602` invalid-params error if `app_scope` is neither `null`, a string,
+/// nor an array consisting exclusively of strings — preventing malformed scopes like `[42]` or
+/// `{"app": "Notepad"}` from silently degrading to a full-display capture.
+fn parse_app_scope(raw: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let mut scopes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            scopes.push(trimmed.to_string());
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "Invalid app_scope: expected string or array of strings".to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(scopes)
+        }
+        Some(_) => Err("Invalid app_scope: expected string or array of strings".to_string()),
+    }
+}
+
 /// Dispatch Computer Use driver & HUD-state bridge RPCs against `backend`.
 ///
 /// Unknown methods always fail closed with JSON-RPC `-32601` (`method not found`).
@@ -2353,39 +2403,45 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
             Err(e) => JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string()),
         },
         "capture_frame" => {
-            // Fail closed when caller restricts capture to a specific app_scope:
-            // full-display capture cannot guarantee excluding unrelated windows.
-            let has_app_scope = match req.params.get("app_scope") {
-                Some(serde_json::Value::Array(items)) => items.iter().any(|v| match v {
-                    serde_json::Value::String(s) => !s.trim().is_empty(),
-                    serde_json::Value::Null => false,
-                    _ => true,
-                }),
-                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-                _ => false,
+            // Strictly validate app_scope: malformed values fail closed with -32602, and
+            // non-empty scopes must use window-scoped capture (never a full-display grab).
+            let app_scopes = match parse_app_scope(req.params.get("app_scope")) {
+                Ok(scopes) => scopes,
+                Err(msg) => return JsonRpcResponse::err(req.id, -32602, msg),
             };
-            if has_app_scope {
-                return JsonRpcResponse::err(
-                    req.id,
-                    -32004,
-                    "app_scope display capture is refused fail-closed until window-scoped capture is active; clear App Scope or use private window mode",
-                );
-            }
             let display_id = req
                 .params
                 .get("display_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let mut frame = match backend.capture_display(display_id) {
-                Ok(f) => f,
-                Err(e) => {
-                    return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+            let (mut frame, scoped_window, scoped_window_handle) = if !app_scopes.is_empty() {
+                match backend.capture_app_scope(&app_scopes, display_id) {
+                    Ok(scoped) => (scoped.frame, Some(scoped.window), scoped.window_handle),
+                    Err(e) => {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            if matches!(e, CaptureError::Unsupported(_)) {
+                                -32004
+                            } else {
+                                capture_error_code(&e)
+                            },
+                            e.to_string(),
+                        );
+                    }
+                }
+            } else {
+                match backend.capture_display(display_id) {
+                    Ok(f) => (f, None, None),
+                    Err(e) => {
+                        return JsonRpcResponse::err(req.id, capture_error_code(&e), e.to_string());
+                    }
                 }
             };
             let displays = backend.list_displays().unwrap_or_default();
             // Redact password/secure fields in the raw RGBA/BGRA buffer BEFORE downscale/JPEG.
-            let mask_res = backend.mask_capture_secure_rects(&mut frame, &displays);
+            let mask_res =
+                backend.mask_capture_secure_rects(&mut frame, &displays, scoped_window_handle);
             let scaled = match frame.downscale_to_max_edge(BRIDGE_CAPTURE_MAX_EDGE) {
                 Ok(s) => s,
                 Err(e) => {
@@ -2424,23 +2480,24 @@ fn dispatch_bridge_rpc<B: BridgeRpcBackend>(
                     })
                 });
             let image_b64 = base64_encode(&jpeg);
-            JsonRpcResponse::ok(
-                req.id,
-                serde_json::json!({
-                    "geometry": geom_json,
-                    "image_b64": image_b64,
-                    "mime_type": "image/jpeg",
-                    "width": scaled.width,
-                    "height": scaled.height,
-                    "generation_id": generation_id,
-                    "capture_ntp_ms": frame.timestamp_ms,
-                    "display_id": frame.display_id,
-                    "secure_rects_masked": mask_res.masked,
-                    "secure_rects_count": mask_res.count,
-                    "secure_rects_truncated": mask_res.truncated,
-                    "masked_secure_rects": mask_res.masked_rects,
-                }),
-            )
+            let mut payload = serde_json::json!({
+                "geometry": geom_json,
+                "image_b64": image_b64,
+                "mime_type": "image/jpeg",
+                "width": scaled.width,
+                "height": scaled.height,
+                "generation_id": generation_id,
+                "capture_ntp_ms": frame.timestamp_ms,
+                "display_id": frame.display_id,
+                "secure_rects_masked": mask_res.masked,
+                "secure_rects_count": mask_res.count,
+                "secure_rects_truncated": mask_res.truncated,
+                "masked_secure_rects": mask_res.masked_rects,
+            });
+            if let (Some(win), Some(obj)) = (scoped_window, payload.as_object_mut()) {
+                obj.insert("scoped_window".to_string(), app_window_info_to_json(&win));
+            }
+            JsonRpcResponse::ok(req.id, payload)
         }
         "snapshot_a11y" => {
             let max_nodes = req
@@ -2893,9 +2950,28 @@ impl DesktopBridgeHandler {
 /// Any discovered secure rects are always redacted in-place, but if the scan was truncated
 /// (`truncated == true`), completeness cannot be guaranteed so `secure_rects_masked` must
 /// report `false` fail-closed.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const fn finalize_secure_rect_mask_status(truncated: bool, masked_count: usize) -> (bool, usize) {
     (!truncated, masked_count)
+}
+
+/// Finalize `(secure_rects_masked, masked_count, truncated)` for Windows UIA masking.
+///
+/// Scoped single-window captures scan the exact captured HWND, so completeness equals `!truncated`.
+/// Full-display captures only scan the foreground window and cannot guarantee coverage of other
+/// visible windows, so any discovered foreground rects are redacted while `masked` stays `false`.
+#[cfg(any(windows, test))]
+const fn finalize_windows_secure_mask_status(
+    is_scoped_window: bool,
+    scan_truncated: bool,
+    masked_count: usize,
+) -> (bool, usize, bool) {
+    if is_scoped_window {
+        let (masked, count) = finalize_secure_rect_mask_status(scan_truncated, masked_count);
+        (masked, count, scan_truncated)
+    } else {
+        (false, masked_count, scan_truncated)
+    }
 }
 
 impl BridgeRpcBackend for DesktopBridgeHandler {
@@ -2942,13 +3018,33 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         }
     }
 
+    fn capture_app_scope(
+        &self,
+        scopes: &[String],
+        display_id: Option<&str>,
+    ) -> Result<ScopedCapturedFrame, CaptureError> {
+        #[cfg(windows)]
+        {
+            self.capture.capture_app_scope(scopes, display_id)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (scopes, display_id);
+            Err(CaptureError::Unsupported(
+                "window-scoped capture is not available on this platform".into(),
+            ))
+        }
+    }
+
     fn mask_capture_secure_rects(
         &self,
         frame: &mut CapturedFrame,
         displays: &[DisplayInfo],
+        scoped_window_handle: Option<isize>,
     ) -> SecureMaskResult {
         #[cfg(target_os = "macos")]
         {
+            let _ = scoped_window_handle;
             use praisonai_computer_core::macos::permissions::check_accessibility_permission;
             use praisonai_computer_core::macos::security::{mask_frame_secure_rects, SecureRect};
 
@@ -3015,9 +3111,67 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
                 masked_rects,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         {
-            let _ = (frame, displays);
+            use praisonai_computer_core::windows::uia::{
+                mask_uia_password_rects, scan_window_password_nodes_windows,
+                uia_password_rects_to_norm1000,
+            };
+
+            let target_display = displays
+                .iter()
+                .find(|d| d.id == frame.display_id || d.numeric_id.to_string() == frame.display_id)
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first());
+            let (origin_x, origin_y) = target_display
+                .map(|d| (d.origin_x.round() as i32, d.origin_y.round() as i32))
+                .unwrap_or((0, 0));
+
+            let is_scoped = scoped_window_handle.is_some();
+            let scan = scan_window_password_nodes_windows(scoped_window_handle);
+            if scan.nodes.is_empty() {
+                let (masked, count, truncated) =
+                    finalize_windows_secure_mask_status(is_scoped, scan.truncated, 0);
+                return SecureMaskResult {
+                    masked,
+                    count,
+                    truncated,
+                    masked_rects: Vec::new(),
+                };
+            }
+            let _ = mask_uia_password_rects(frame, origin_x, origin_y, &scan.nodes);
+            let norm_rects = uia_password_rects_to_norm1000(
+                &scan.nodes,
+                target_display,
+                frame.width,
+                frame.height,
+            );
+            let masked_rects: Vec<serde_json::Value> = norm_rects
+                .into_iter()
+                .map(|nr| {
+                    serde_json::json!({
+                        "x": nr.x,
+                        "y": nr.y,
+                        "width": nr.width,
+                        "height": nr.height,
+                    })
+                })
+                .collect();
+            let (masked, count, truncated) = finalize_windows_secure_mask_status(
+                is_scoped,
+                scan.truncated,
+                masked_rects.len(),
+            );
+            SecureMaskResult {
+                masked,
+                count,
+                truncated,
+                masked_rects,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (frame, displays, scoped_window_handle);
             SecureMaskResult::default()
         }
     }
@@ -3027,7 +3181,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         {
             praisonai_computer_core::frontmost_app_macos()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::frontmost_app_windows()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             AppWindowInfo::default()
         }
@@ -3038,7 +3196,11 @@ impl BridgeRpcBackend for DesktopBridgeHandler {
         {
             praisonai_computer_core::window_at_macos(x, y)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            praisonai_computer_core::window_at_windows(x, y)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (x, y);
             AppWindowInfo::default()
@@ -6798,10 +6960,30 @@ mod hotkey_tests {
                 .unwrap_or(Err(CaptureError::PermissionDenied))
         }
 
+        fn capture_app_scope(
+            &self,
+            scopes: &[String],
+            display_id: Option<&str>,
+        ) -> Result<ScopedCapturedFrame, CaptureError> {
+            let frame = self.capture_display(display_id)?;
+            let app = scopes.first().cloned().unwrap_or_default();
+            Ok(ScopedCapturedFrame {
+                frame,
+                window: AppWindowInfo {
+                    pid: Some(4242),
+                    app_name: app.clone(),
+                    bundle_id: format!("{}.exe", app.to_ascii_lowercase()),
+                    window_title: format!("Untitled - {app}"),
+                },
+                window_handle: Some(0x1234),
+            })
+        }
+
         fn mask_capture_secure_rects(
             &self,
             _frame: &mut CapturedFrame,
             _displays: &[DisplayInfo],
+            _scoped_window_handle: Option<isize>,
         ) -> SecureMaskResult {
             self.secure_mask_result.lock().unwrap().clone()
         }
@@ -7258,8 +7440,9 @@ mod hotkey_tests {
         assert_eq!(err.code, -32601);
         assert!(err.message.contains("does_not_exist"));
 
-        // 9. capture_frame rejects non-empty app_scope fail-closed (-32004) for both array
-        // and string inputs, while empty/omitted app_scope succeeds with generation_id >= 1.
+        // 9. Non-empty app_scope uses window-scoped capture and returns scoped_window metadata.
+        // Empty/omitted scope still captures the display. Unsupported scoped capture fails closed
+        // with -32004, and malformed app_scope fails closed with -32602.
         let scoped_backend = MockBridgeBackend::sample();
         let scoped_arr = dispatch_bridge_rpc(
             &scoped_backend,
@@ -7269,12 +7452,15 @@ mod hotkey_tests {
                 serde_json::json!({ "app_scope": ["Safari"] }),
             ),
         );
-        assert!(scoped_arr.result.is_none());
-        let scoped_arr_err = scoped_arr
-            .error
-            .expect("non-empty array app_scope must fail closed");
-        assert_eq!(scoped_arr_err.code, -32004);
-        assert!(scoped_arr_err.message.contains("fail-closed"));
+        assert!(
+            scoped_arr.error.is_none(),
+            "window-scoped capture must succeed when the backend supports it: {:?}",
+            scoped_arr.error
+        );
+        let scoped_arr_res = scoped_arr.result.unwrap();
+        assert!(scoped_arr_res["generation_id"].as_u64().unwrap() >= 1);
+        assert_eq!(scoped_arr_res["scoped_window"]["app_name"], "Safari");
+        assert_eq!(scoped_arr_res["scoped_window"]["pid"], 4242);
 
         let scoped_str = dispatch_bridge_rpc(
             &scoped_backend,
@@ -7284,14 +7470,88 @@ mod hotkey_tests {
                 serde_json::json!({ "app_scope": "Safari" }),
             ),
         );
-        assert!(scoped_str.result.is_none());
+        assert!(
+            scoped_str.error.is_none(),
+            "string app_scope must use window-scoped capture: {:?}",
+            scoped_str.error
+        );
         assert_eq!(
-            scoped_str
+            scoped_str.result.unwrap()["scoped_window"]["app_name"],
+            "Safari"
+        );
+
+        struct UnsupportedScopeBackend;
+        impl BridgeRpcBackend for UnsupportedScopeBackend {
+            fn list_displays(&self) -> Result<Vec<DisplayInfo>, CaptureError> {
+                MockBridgeBackend::sample().list_displays()
+            }
+            fn capture_display(&self, display_id: Option<&str>) -> Result<CapturedFrame, CaptureError> {
+                MockBridgeBackend::sample().capture_display(display_id)
+            }
+            fn dispatch_input(
+                &self,
+                _: &InputAction,
+                _: &[DisplayInfo],
+                _: Option<u32>,
+            ) -> Result<(), DriverError> {
+                Ok(())
+            }
+            fn release_all_modifiers(&self) -> Result<(), DriverError> {
+                Ok(())
+            }
+            fn is_secure_input_active(&self) -> bool {
+                false
+            }
+            fn overlay_status_query(&self) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+                Err((-32000, "unused".into()))
+            }
+            fn overlay_status_update(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<(OverlayStatus, HudTrustState), (i32, String)> {
+                Err((-32000, "unused".into()))
+            }
+        }
+        let refused = dispatch_bridge_rpc(
+            &UnsupportedScopeBackend,
+            JsonRpcRequest::new(
+                Some(serde_json::json!(163)),
+                "capture_frame",
+                serde_json::json!({ "app_scope": ["Safari"] }),
+            ),
+        );
+        assert_eq!(
+            refused
                 .error
-                .expect("non-empty string app_scope must fail closed")
+                .expect("unsupported window-scoped capture must fail closed")
                 .code,
             -32004
         );
+
+        for invalid_scope in [
+            serde_json::json!([42]),
+            serde_json::json!([true]),
+            serde_json::json!([null]),
+            serde_json::json!(["Notepad", 42]),
+            serde_json::json!({ "app": "Notepad" }),
+            serde_json::json!(123),
+            serde_json::json!(true),
+        ] {
+            let bad = dispatch_bridge_rpc(
+                &scoped_backend,
+                JsonRpcRequest::new(
+                    Some(serde_json::json!(164)),
+                    "capture_frame",
+                    serde_json::json!({ "app_scope": invalid_scope }),
+                ),
+            );
+            assert!(bad.result.is_none());
+            let err = bad
+                .error
+                .expect("malformed app_scope must fail closed with -32602");
+            assert_eq!(err.code, -32602);
+            assert!(err.message.contains("Invalid app_scope"));
+        }
 
         let empty_scope = dispatch_bridge_rpc(
             &scoped_backend,
@@ -8921,6 +9181,76 @@ mod hotkey_tests {
                 "granted" | "denied" | "not_determined" | "restricted" | "unavailable"
             ),
             "unexpected microphone permission state: {mic}"
+        );
+    }
+
+    #[test]
+    fn parse_app_scope_validates_all_json_shapes_fail_closed() {
+        assert_eq!(parse_app_scope(None), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::Value::Null)), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::json!(""))), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::json!("   "))), Ok(Vec::new()));
+        assert_eq!(parse_app_scope(Some(&serde_json::json!([]))), Ok(Vec::new()));
+        assert_eq!(
+            parse_app_scope(Some(&serde_json::json!("Notepad"))),
+            Ok(vec!["Notepad".to_string()])
+        );
+        assert_eq!(
+            parse_app_scope(Some(&serde_json::json!(["Notepad"]))),
+            Ok(vec!["Notepad".to_string()])
+        );
+        assert_eq!(
+            parse_app_scope(Some(&serde_json::json!([" Notepad ", "Code"]))),
+            Ok(vec!["Notepad".to_string(), "Code".to_string()])
+        );
+
+        for invalid in [
+            serde_json::json!([42]),
+            serde_json::json!([true]),
+            serde_json::json!([null]),
+            serde_json::json!(["Notepad", 42]),
+            serde_json::json!({ "app": "Notepad" }),
+            serde_json::json!(123),
+            serde_json::json!(true),
+        ] {
+            let err = parse_app_scope(Some(&invalid))
+                .expect_err("malformed app_scope must return Err");
+            assert!(
+                err.contains("Invalid app_scope"),
+                "unexpected error for {invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_secure_mask_status_covers_scoped_hwnd_and_never_overclaims_full_display() {
+        // Scoped single-window capture: non-truncated scan covers the whole captured window.
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, false, 0),
+            (true, 0, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, false, 2),
+            (true, 2, false)
+        );
+        // Truncated scoped scan fails closed (`masked = false`).
+        assert_eq!(
+            finalize_windows_secure_mask_status(true, true, 1),
+            (false, 1, true)
+        );
+        // Full-display capture: background windows are not scanned, so never claim `masked = true`
+        // even when foreground scan finished cleanly.
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, false, 0),
+            (false, 0, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, false, 2),
+            (false, 2, false)
+        );
+        assert_eq!(
+            finalize_windows_secure_mask_status(false, true, 1),
+            (false, 1, true)
         );
     }
 }

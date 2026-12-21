@@ -24,8 +24,9 @@ pub mod uia;
 
 pub use canvas_d2d::WinOverlayCanvas;
 pub use capture::{
-    select_adapter_for_output, AdapterOutputBinding, WinCaptureConfig, WinCaptureDriver,
-    WinCaptureStateMachine, WinPrivateWgcConfig, WinProcessIdentity,
+    frontmost_app_windows, select_adapter_for_output, window_at_windows, AdapterOutputBinding,
+    WinCaptureConfig, WinCaptureDriver, WinCaptureStateMachine, WinPrivateWgcConfig,
+    WinProcessIdentity,
 };
 pub use dpi::{virtual_desk_normalized_coord, PerMonitorDpiGuard, VirtualDesktopBounds};
 pub use hooks::{should_rotate_hook, WinHookMonitor, WinHookStateMachine};
@@ -33,7 +34,10 @@ pub use input::{
     is_extended_scancode, notepad_pacing_delay_ms, should_block_uipi, utf16_recovery_keyups,
     WinInputDriver,
 };
-pub use uia::{is_password_uia_node, mask_uia_password_rects, UiaAutomationDescriptor};
+pub use uia::{
+    is_password_uia_node, mask_uia_password_rects, scan_window_password_nodes_windows,
+    uia_password_rects_to_norm1000, UiaAutomationDescriptor, UiaPasswordScanResult,
+};
 
 use crate::driver::{
     CaptureError, CapturedFrame, DisplayInfo, DriverError, InputAction, NativeCaptureDriver,
