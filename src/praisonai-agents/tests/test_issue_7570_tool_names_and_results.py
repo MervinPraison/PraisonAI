@@ -104,6 +104,15 @@ class TestIndexTools:
         table = index_tools([search_crm, WebSearchTool(), FileSearchTool(vector_store_ids=["vs_1"])])
         assert table == {"search_crm": search_crm}
 
+    def test_nested_tool_lists_are_flattened(self):
+        # A nested list is a documented "list of pre-formatted tools" group:
+        # its entries are validated as tools instead of the list object.
+        table = index_tools([search_crm, [search_inventory]])
+        assert table == {"search_crm": search_crm, "search_inventory": search_inventory}
+
+        with pytest.raises(ToolValidationError, match="no valid name"):
+            index_tools([[lambda q: q]])
+
     def test_duck_typed_mcp_container_is_skipped(self):
         # Objects that expose to_openai_tool() without a local name (tests,
         # wrappers) are forwarded by the formatter, not dispatched by name.
@@ -202,6 +211,13 @@ class TestDispatchScopePrecedence:
             assert denial is not None and denial["permission_denied"] is True
         finally:
             agent._exit_turn_tool_scope(token)
+
+    def test_partial_metadata_resolves_through_find_declared_tool(self):
+        # Guardrail and restart_safe metadata lookups use the same tool
+        # identity as dispatch, so a partial's declarations are not skipped.
+        part = functools.partial(search_inventory, "A-1")
+        agent = self._agent([part])
+        assert agent._find_declared_tool("search_inventory") is part
 
 
 # ── Section 2: the shared result serialiser ──────────────────────────────────

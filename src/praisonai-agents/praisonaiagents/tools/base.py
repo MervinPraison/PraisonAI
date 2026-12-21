@@ -22,6 +22,7 @@ import logging
 import copy
 import functools
 import re
+import sys
 
 from .schema import build_parameters_schema
 
@@ -575,11 +576,15 @@ def _is_tool_container(tool: Any) -> bool:
     applies to duck-typed MCP-like objects that expose ``to_openai_tool()``
     without carrying a local name (tests, wrappers): the formatter forwards
     their specs directly.
+
+    The MCP class is read from an already-imported module only: importing
+    ``praisonaiagents.mcp.mcp`` here would pull in the optional MCP SDK for
+    every ordinary tool list (the lazy-import guard in
+    ``test_team_run_does_not_import_mcp``). A real MCP instance requires the
+    module to be loaded already.
     """
-    try:
-        from ..mcp.mcp import MCP
-    except ImportError:
-        MCP = None
+    mcp_module = sys.modules.get("praisonaiagents.mcp.mcp")
+    MCP = getattr(mcp_module, "MCP", None) if mcp_module is not None else None
     if MCP is not None and isinstance(tool, MCP):
         return True
     if callable(getattr(tool, "to_openai_tool", None)):
@@ -626,7 +631,11 @@ def index_tools(tools, *, allow_unnamed: bool = False) -> Dict[str, Any]:
     sending an invalid name like ``<lambda>`` to a real provider.
     """
     table: Dict[str, Any] = {}
-    for tool in tools:
+    # A nested list is a tool group (documented "lists of pre-formatted
+    # tools"): flatten one level so its entries are validated as tools rather
+    # than as an unnamed list object.
+    flat = [item for tool in tools for item in (tool if isinstance(tool, list) else (tool,))]
+    for tool in flat:
         if _is_tool_container(tool) or _is_provider_descriptor(tool):
             continue
         name = tool_name(tool)

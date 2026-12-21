@@ -3778,16 +3778,23 @@ class ToolExecutionMixin:
         own guardrails). Deliberately does NOT fall back to the global tool
         registry: a guardrail must come from the tool this agent was actually
         given, never from a same-named tool registered elsewhere.
+
+        Resolves names with the same ``tool_name`` rule as dispatch, so a
+        ``functools.partial`` (dispatched under its wrapped function's name)
+        also carries its guardrails and ``restart_safe`` declaration here.
         """
         candidates = tools if tools is not None else self._dispatch_tools()
         if not isinstance(candidates, (list, tuple)):
             return None
+        from ..tools.base import tool_name
+
         for tool_obj in candidates:
             if not self._is_plugin_tool_active(tool_obj):
                 continue
-            if getattr(tool_obj, "name", None) == function_name:
-                return tool_obj
-            if getattr(tool_obj, "__name__", None) == function_name:
+            # OpenAI-shaped specs and name strings carry no guardrail metadata.
+            if isinstance(tool_obj, (str, dict)):
+                continue
+            if tool_name(tool_obj) == function_name:
                 return tool_obj
         return None
 
