@@ -7394,10 +7394,10 @@ class WebSocketGateway:
                 cache = OrderedDict()
                 self._hook_session_agents = cache
             cache_key = (agent_id or "", session_key)
-            cloned = cache.get(cache_key)
-            if cloned is not None:
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] is base_agent:
                 cache.move_to_end(cache_key)
-                return cloned
+                return cached[1]
             cloned = clone_fn()
             # Preserve custom LLM subclasses (e.g. ScriptedModel / custom LLM wrappers)
             # when clone_for_channel copies only the string model name.
@@ -7408,7 +7408,8 @@ class WebSocketGateway:
                 cloned.llm_instance = base_llm
             if hasattr(cloned, "_session_id"):
                 cloned._session_id = session_key
-            cache[cache_key] = cloned
+            cache[cache_key] = (base_agent, cloned)
+            cache.move_to_end(cache_key)
             max_cached = getattr(self, "_hook_session_agents_max", 256)
             while len(cache) > max_cached:
                 cache.popitem(last=False)

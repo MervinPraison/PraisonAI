@@ -129,6 +129,38 @@ async def test_hook_real_agent_isolates_sessions_without_mutating_shared_agent(
 
 
 @pytest.mark.asyncio
+async def test_hook_replaces_cached_clone_when_agent_registration_changes(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
+    monkeypatch.chdir(tmp_path)
+
+    old_model = ScriptedModel(["old answer", "unexpected stale answer"])
+    new_model = ScriptedModel(["new answer", "new follow-up"])
+    old_agent = Agent(name="old", llm=old_model, output="silent")
+    new_agent = Agent(name="new", llm=new_model, output="silent")
+    gateway = _make_gateway("sandbox", old_agent)
+    hook = _make_hook()
+
+    first = await gateway._run_hook(
+        hook, {"item": "A", "text": "original catalog request"}
+    )
+    assert first["ok"] is True
+
+    gateway.register_agent(new_agent, "sandbox", overwrite=True)
+    second = await gateway._run_hook(
+        hook, {"item": "A", "text": "replacement inventory request"}
+    )
+    assert len(old_model.requests) == 1
+    third = await gateway._run_hook(hook, {"item": "A", "text": "follow-up"})
+
+    assert second["ok"] is True
+    assert third["ok"] is True
+    assert len(new_model.requests) == 2
+    assert "replacement inventory request" in str(new_model.requests[1])
+
+
+@pytest.mark.asyncio
 async def test_hook_binds_session_key_with_admission_gate_enabled():
     admitted: list[str] = []
 
