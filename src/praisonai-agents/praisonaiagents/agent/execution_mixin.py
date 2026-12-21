@@ -69,10 +69,33 @@ def _expand_prompt_variables(prompt):
     return prompt
 
 
+def _expand_runtime_prompt(self, prompt):
+    """Expand dynamic variables in a runtime user prompt when opted in.
+
+    The user's prompt is their own text: expanding ``{{date}}``/``{{uuid}}``
+    and friends silently rewrote questions about templates (Helm, Jinja,
+    Handlebars) before the model saw them, while ``chat()`` left the same
+    text alone. Runtime prompts are therefore left untouched unless the
+    agent was constructed with ``expand_prompt_variables=True`` (the opt-in
+    that keeps the historical behaviour for one deprecation cycle).
+    Developer-authored text (instructions, YAML actions) keeps expanding.
+    """
+    if getattr(self, "_expand_prompt_variables", False):
+        return _expand_prompt_variables(prompt)
+    return prompt
+
+
 async def _expand_prompt_variables_async(prompt):
     """Resolve synchronous variable providers off the event loop."""
     if isinstance(prompt, str) and "{{" in prompt:
         return await asyncio.to_thread(_expand_prompt_variables, prompt)
+    return prompt
+
+
+async def _expand_runtime_prompt_async(self, prompt):
+    """Async counterpart of :func:`_expand_runtime_prompt`."""
+    if getattr(self, "_expand_prompt_variables", False):
+        return await _expand_prompt_variables_async(prompt)
     return prompt
 
 
@@ -217,7 +240,7 @@ class ExecutionMixin:
         # Remove stream from kwargs since achat() doesn't accept it
         kwargs.pop('stream', None)
         if getattr(self, 'backend', None) is None:
-            prompt = await _expand_prompt_variables_async(prompt)
+            prompt = await _expand_runtime_prompt_async(self, prompt)
         return await self._aexecute_run_prompt(prompt, **kwargs)
 
     async def astart(self, prompt: Optional[str] = None, **kwargs) -> Union[str, "BaseModel", Any, None]:
@@ -254,7 +277,7 @@ class ExecutionMixin:
 
         if prompt is None:
             prompt = self.instructions or "Hello"
-        prompt = await _expand_prompt_variables_async(prompt)
+        prompt = await _expand_runtime_prompt_async(self, prompt)
         
         # ─────────────────────────────────────────────────────────────────────
         # UNIFIED AUTONOMY API: If autonomy is enabled, route to run_autonomous_async
@@ -557,7 +580,7 @@ class ExecutionMixin:
         if 'stream' not in kwargs:
             kwargs['stream'] = False
         
-        prompt = _expand_prompt_variables(prompt)
+        prompt = _expand_runtime_prompt(self, prompt)
         
         # Load history context
         self._load_history_context()
@@ -1176,7 +1199,7 @@ Write the complete compiled report:"""
         if prompt is None:
             prompt = self.instructions or "Hello"
         
-        prompt = _expand_prompt_variables(prompt)
+        prompt = _expand_runtime_prompt(self, prompt)
         
         # Check if external managed backend is configured
         if hasattr(self, 'backend') and self.backend is not None:
@@ -2312,21 +2335,17 @@ Write the complete compiled report:"""
                 tools_to_search = self._dispatch_tools()
             else:
                 tools_to_search = self.tools
-            from ..tools.base import BaseTool
+            # Resolve through the shared name table (Issue #7570) so async
+            # dispatch runs the tool the model was told about, matching the
+            # sync path and the schema generation.
             plugin_owners = getattr(self, "_plugin_tool_owners", None)
-            for tool in tools_to_search:
-                if plugin_owners and not self._is_plugin_tool_active(tool):
-                    continue
-                if isinstance(tool, BaseTool) and getattr(tool, 'name', None) == function_name:
-                    func = tool
-                    break
-                if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
-                    func = tool
-                    break
-                if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \
-                   (inspect.isclass(tool) and tool.__name__ == function_name):
-                    func = tool
-                    break
+            search_tools = [
+                tool
+                for tool in tools_to_search
+                if not (plugin_owners and not self._is_plugin_tool_active(tool))
+            ]
+            from ..tools.base import BaseTool, index_tools
+            func = index_tools(search_tools).get(function_name)
 
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of
@@ -2779,8 +2798,9 @@ Write the complete compiled report:"""
 
                 # Ensure result is JSON serializable
                 logger.debug("Raw result from tool: %s", result)
+                from ..tools.result_encoding import serialize_tool_result
                 if result is None:
-                    return {"result": None}
+                    return serialize_tool_result(None)
                 from ..tools.call_executor import DeferredToolResult
                 if isinstance(result, DeferredToolResult):
                     return result  # the loop registers it; as on the sync path (F-12)
@@ -2789,7 +2809,7 @@ Write the complete compiled report:"""
                     return result
                 except TypeError:
                     logger.warning(f"Result not JSON serializable, converting to string: {result}")
-                    return {"result": str(result)}
+                    return serialize_tool_result(result)
 
             except Exception as e:
                 logger.error(f"Error executing {function_name}: {str(e)}", exc_info=True)

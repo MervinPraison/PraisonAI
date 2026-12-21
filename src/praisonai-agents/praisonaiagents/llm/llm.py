@@ -4160,7 +4160,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                             json.dumps(tool_result)
                                         except (TypeError, ValueError):
                                             logger.warning(f"Result of '{tool_result_obj.function_name}' not JSON serializable, converting to string")
-                                            tool_result = {"result": str(tool_result)}
+                                            from ..tools.result_encoding import serialize_tool_result
+                                            tool_result = serialize_tool_result(tool_result)
                                 tool_results.append(tool_result)
                                 accumulated_tool_results.append(tool_result)
 
@@ -4937,7 +4938,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                     json.dumps(tool_result)
                                 except (TypeError, ValueError):
                                     logger.warning(f"Result of '{function_name}' not JSON serializable, converting to string")
-                                    tool_result = {"result": str(tool_result)}
+                                    from ..tools.result_encoding import serialize_tool_result
+                                    tool_result = serialize_tool_result(tool_result)
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
                             accumulated_tool_results.append(tool_result)  # Accumulate across iterations

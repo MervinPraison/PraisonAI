@@ -41,12 +41,10 @@ def _json_safe(value: Any) -> Any:
 
 
 def _tool_result_content(result: Any) -> str:
-    if result is None:
-        return "Function returned an empty output"
-    try:
-        return json.dumps(result)
-    except (TypeError, ValueError):
-        return json.dumps({"result": str(result)})
+    """Model-facing content for a tool result (shared serialiser)."""
+    from ..tools.result_encoding import serialize_tool_result
+
+    return serialize_tool_result(result)
 
 
 def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:

@@ -588,12 +588,12 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         logger.debug(f"Attempting to generate tool definition for: {function_name}")
 
         # Only declared tools: never globals() or __main__, which execution
-        # refuses too (see ToolExecutionMixin._execute_tool_impl).
-        func = None
-        for tool in self.tools:
-            if callable(tool) and getattr(tool, '__name__', '') == function_name:
-                func = tool
-                break
+        # refuses too (see ToolExecutionMixin._execute_tool_impl). Resolve
+        # through the shared name table so the definition matches the tool
+        # dispatch will actually run (Issue #7570).
+        from ..tools.base import index_tools
+
+        func = self._tool_index().get(function_name)
 
         logger.debug(f"Looking for {function_name} in agent tools: {func is not None}")
 
@@ -608,6 +608,18 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         tool_def = build_tool_definition(func, function_name)
         logger.debug(f"Generated tool definition: {tool_def}")
         return tool_def
+
+    def _tool_index(self) -> Dict[str, Any]:
+        """Return the ``{name: tool}`` table for schema generation and dispatch.
+
+        Rebuilt on demand: tools are appended after construction (plugins,
+        runtime additions), and a stale table would make a newly added tool
+        unreachable or let a duplicate name shadow silently. The list is
+        small, so the rebuild is negligible next to any tool execution.
+        """
+        from ..tools.base import index_tools
+
+        return index_tools(self.tools or [])
 
     @staticmethod
     def _hosted_backend_for(provider: str):
@@ -696,6 +708,7 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         sandbox: Optional[Union[bool, 'SandboxConfig']] = None,  # Sandbox for safe code execution
         retry: Optional[Union[bool, Dict[str, Any], 'RetryBackoffConfig']] = None,  # Retry configuration with exponential backoff
         reasoning_effort: Optional[str] = None,  # Provider-portable reasoning effort: off|minimal|low|medium|high (Issue #4452)
+        expand_prompt_variables: bool = False,  # Opt-in: expand {{date}}/{{uuid}} etc. in runtime user prompts (Issue #7570)
         **legacy_kwargs: Any,  # Deprecated params (see _LEGACY_AGENT_PARAMS) consolidated into config objects
     ):
         """Initialize an Agent instance.
@@ -1842,6 +1855,17 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
         # get_tools() output is actually callable by this agent. Existing tools win
         # on a name collision (reported, not silently shadowed).
         self._merge_plugin_tools()
+
+        # Fail fast on duplicate or provider-invalid tool names: the same name
+        # used to collapse silently into the first tool at request time
+        # (Issue #7570). The table itself is rebuilt on demand by
+        # ``_tool_index()`` because tools are still appended after construction.
+        from ..tools.base import index_tools
+        self._tool_index()
+
+        # Runtime user prompts keep their literal {{...}} text unless this is
+        # opted in; developer-authored text keeps expanding (Issue #7570).
+        self._expand_prompt_variables = expand_prompt_variables
 
         self.max_iter = max_iter
         self.max_rpm = max_rpm

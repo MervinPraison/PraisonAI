@@ -1634,6 +1634,13 @@ class ChatMixin:
         if not tools:
             return []
         
+        # Validate names and duplicates through the shared table (Issue #7570):
+        # duplicate names used to be advertised twice with the first one
+        # shadowing dispatch, and a lambda was sent under the invalid name
+        # ``<lambda>``. Fail here instead of silently mis-routing at request time.
+        from ..tools.base import index_tools
+        index_tools(tools)
+        
         # Check cache first - include tool_search config in cache key for safety
         tools_key = self._get_tools_cache_key(tools)
         tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
@@ -1644,7 +1651,7 @@ class ChatMixin:
             self._tool_search_metadata = cached_metadata
             # Re-prune: permissions may have changed since the entry was cached.
             return self._prune_denied_tools(cached_tools)
-            
+        
         formatted_tools = []
         # Provider-hosted tool specs have no local callable; the provider
         # executes them after this formatter forwards the allowlisted dict.
@@ -1700,7 +1707,8 @@ class ChatMixin:
                     )
             # Handle callable functions
             elif callable(tool):
-                fname = getattr(tool, "name", None) or getattr(tool, "__name__", None)
+                from ..tools.base import tool_name
+                fname = tool_name(tool)
                 if not fname:
                     logger.warning("Tool %r not recognized (no name)", tool)
                     continue
@@ -4874,6 +4882,13 @@ class ChatMixin:
         # Slash-command invocation: /skill-name [args] renders the skill
         # body before any backend/LLM call.
         prompt = self._resolve_skill_invocation(prompt)
+        # Runtime prompts keep their literal text unless the agent opted in
+        # (Issue #7570): start() used to rewrite {{date}}/{{uuid}} in the
+        # user's question while chat() did not. One shared decision for every
+        # entry point.
+        from .execution_mixin import _expand_runtime_prompt
+
+        prompt = _expand_runtime_prompt(self, prompt)
 
         # Check for steering messages before processing
         if hasattr(self, '_check_steering_messages'):
@@ -7699,17 +7714,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         )
                                         # Add tool result to chat history (multimodal-aware)
                                         from .tool_execution import build_tool_result_message_pair
+                                        from ..tools.result_encoding import serialize_tool_result
                                         _pair = build_tool_result_message_pair(
                                             tool_result, tool_call['id'],
                                             function_name=tool_call['function']['name'],
                                         )
-                                        if isinstance(tool_result, (dict, list, tuple)):
-                                            try:
-                                                tool_content = json.dumps(tool_result)
-                                            except (TypeError, ValueError):
-                                                tool_content = str(tool_result)
-                                        else:
-                                            tool_content = str(tool_result)
+                                        # One serialiser for every path: JSON where the value
+                                        # is JSON, the shared default hook for non-JSON
+                                        # leaves, instead of str() reprs (Issue #7570).
+                                        tool_content = serialize_tool_result(tool_result)
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
                                             self._append_to_chat_history(_tool_msg)

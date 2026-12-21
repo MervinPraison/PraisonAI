@@ -333,7 +333,9 @@ def _serialize_tool_result(value: Any) -> str:
     # Only the top-level result gets a separate media follow-up.
     if isinstance(value, BaseModel) or is_dataclass(value):
         value = _encode_structured_tool_result(value, media=True)
-    return json.dumps(value, default=_encode_structured_tool_result)
+    from ..tools.result_encoding import serialize_tool_result
+
+    return serialize_tool_result(value)
 
 def _with_media_metadata(value: Any, serialized: str) -> Any:
     """Keep sibling fields and non-media entries alongside recognized parts."""

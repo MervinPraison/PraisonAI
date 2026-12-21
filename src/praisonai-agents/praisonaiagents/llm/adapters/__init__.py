@@ -410,10 +410,9 @@ class DefaultAdapter:
             content = (f"Error: {tool_result[0].get('error', 'Unknown error')}. "
                        "Please inform the user that the operation could not be completed.")
         else:
-            try:
-                content = json.dumps(tool_result)
-            except (TypeError, ValueError):
-                content = str(tool_result)
+            from ...tools.result_encoding import serialize_tool_result
+
+            content = serialize_tool_result(tool_result)
         return {
             "role": "tool",
             "tool_call_id": tool_call_id if tool_call_id is not None else f"call_{function_name}",

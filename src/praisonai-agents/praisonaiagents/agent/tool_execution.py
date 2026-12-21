@@ -4066,25 +4066,18 @@ class ToolExecutionMixin:
         if found:
             return self._normalize_mcp_result(result)
 
-        # Try to find the function in the agent's tools list first
-        func = None
+        # Try to find the function in the agent's tools list first. Resolve
+        # through the shared name table (Issue #7570): the same table that
+        # built the schemas, so dispatch runs the tool the model was told
+        # about instead of silently the first same-named one.
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
-        for tool in self._dispatch_tools():
-            if plugin_owners and not self._is_plugin_tool_active(tool):
-                continue
-            # Check for BaseTool instances (plugin system)
-            from ..tools.base import BaseTool
-            if isinstance(tool, BaseTool) and tool.name == function_name:
-                func = tool
-                break
-            # Check for FunctionTool (decorated functions)
-            if hasattr(tool, 'name') and getattr(tool, 'name', None) == function_name:
-                func = tool
-                break
-            if (callable(tool) and getattr(tool, '__name__', '') == function_name) or \
-               (inspect.isclass(tool) and tool.__name__ == function_name):
-                func = tool
-                break
+        search_tools = [
+            tool
+            for tool in self._dispatch_tools()
+            if not (plugin_owners and not self._is_plugin_tool_active(tool))
+        ]
+        from ..tools.base import index_tools
+        func = index_tools(search_tools).get(function_name)
         
         if func is None and getattr(self, '_allow_global_tools', False):
             # Check the process-global tool registry for plugins. Gated behind

@@ -20,6 +20,8 @@ import inspect
 import json
 import logging
 import copy
+import functools
+import re
 
 from .schema import build_parameters_schema
 
@@ -535,6 +537,79 @@ def _extract_schema(tool: Any) -> Optional[Dict[str, Any]]:
     elif callable(tool):
         return get_tool_schema(tool)
     return None
+
+
+#: The model-facing name pattern every provider accepts for a function tool.
+_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+def tool_name(tool: Any) -> Optional[str]:
+    """Derive the model-facing name of a tool.
+
+    A tool's ``name`` is what the model is sent (``@tool(name=...)`` keeps the
+    function's own ``__name__``), so it wins over ``__name__``. ``functools.partial``
+    and callable objects fall back to the wrapped function's name; OpenAI-shaped
+    dicts are read from their ``function`` entry.
+    """
+    if isinstance(tool, str):
+        return tool
+    if isinstance(tool, dict):
+        function = tool.get("function")
+        if isinstance(function, dict):
+            return function.get("name")
+        return tool.get("name")
+    name = getattr(tool, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    if isinstance(tool, functools.partial):
+        return getattr(tool.func, "__name__", None)
+    return getattr(tool, "__name__", None)
+
+
+def _is_tool_container(tool: Any) -> bool:
+    """Whether ``tool`` is a container resolved at dispatch, not a named tool.
+
+    MCP servers are passed inside ``tools=`` as containers; their individual
+    tools are resolved by the MCP dispatch path, so they have no
+    model-facing name of their own and must not be validated here.
+    """
+    try:
+        from ..mcp.mcp import MCP
+    except ImportError:
+        return False
+    return isinstance(tool, MCP)
+
+
+def index_tools(tools) -> Dict[str, Any]:
+    """Return a ``{name: tool}`` table, raising on duplicate or invalid names.
+
+    Tools were identified by bare ``__name__`` in every schema-generation and
+    dispatch path, so two tools with the same name silently collapsed into the
+    first, a lambda was advertised under the invalid name ``<lambda>``, and
+    ``functools.partial`` / callable objects were dropped with only a warning.
+    Build this table once and use it for schema generation and dispatch alike:
+    a duplicate or provider-invalid name fails loudly instead of shadowing.
+    
+    Container objects (MCP servers) are skipped: they carry no model-facing
+    name and are expanded by the dispatch path itself.
+    """
+    table: Dict[str, Any] = {}
+    for tool in tools:
+        if _is_tool_container(tool):
+            continue
+        name = tool_name(tool)
+        if not name or not _TOOL_NAME_RE.match(name):
+            raise ToolValidationError(
+                f"Tool {tool!r} has no valid name; wrap it with @tool(name='...')"
+            )
+        existing = table.get(name)
+        if existing is not None and existing is not tool:
+            raise ToolValidationError(
+                f"Duplicate tool name '{name}': {existing!r} and {tool!r}. "
+                f"Rename one with @tool(name='...')."
+            )
+        table[name] = tool
+    return table
 
 
 def validate_tool_schema_consistency(tools: List[Any], return_schemas: bool = False):
