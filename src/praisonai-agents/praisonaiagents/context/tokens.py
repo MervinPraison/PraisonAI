@@ -217,6 +217,18 @@ def estimate_image_tokens(part: Dict[str, Any]) -> int:
 _tokenizer_cache: Dict[str, Any] = {}
 
 
+def _count_ascii(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("ascii", "ignore"))
+
+
+def _estimate_tokens_from_char_counts(length: int, ascii_count: int) -> int:
+    if not length:
+        return 0
+    total = (ascii_count * ASCII_TOKENS_PER_CHAR
+             + (length - ascii_count) * NON_ASCII_TOKENS_PER_CHAR)
+    return max(1, int(total))
+
+
 def estimate_tokens_heuristic(text: str) -> int:
     """
     Estimate token count using character-based heuristic.
@@ -235,11 +247,7 @@ def estimate_tokens_heuristic(text: str) -> int:
     # C-speed counting instead of a per-character Python loop
     if text.isascii():
         return max(1, int(len(text) * ASCII_TOKENS_PER_CHAR))
-    ascii_count = len(text.encode("ascii", "ignore"))
-    total = (ascii_count * ASCII_TOKENS_PER_CHAR
-             + (len(text) - ascii_count) * NON_ASCII_TOKENS_PER_CHAR)
-    
-    return max(1, int(total))
+    return _estimate_tokens_from_char_counts(len(text), len(text.encode("ascii", "ignore")))
 
 
 def _get_tiktoken_encoder(model: str):
@@ -339,14 +347,20 @@ def estimate_message_tokens(message: Dict[str, Any], use_accurate: bool = False)
                 total += estimate_fn(str(part))
     
     # Tool calls
-    if "tool_calls" in message:
-        for tool_call in message.get("tool_calls", []):
-            if isinstance(tool_call, dict):
-                # Function name and arguments
-                func = tool_call.get("function", {})
-                total += estimate_fn(func.get("name", ""))
-                total += estimate_fn(func.get("arguments", ""))
-                total += 10  # Overhead for tool call structure
+    # ``tool_calls`` may be present but None (e.g. OpenAI SDK ``model_dump()``),
+    # and some providers return ``arguments`` as a dict rather than a JSON string.
+    for tool_call in message.get("tool_calls") or []:
+        if isinstance(tool_call, dict):
+            # Function name and arguments
+            func = tool_call.get("function") or {}
+            total += estimate_fn(str(func.get("name") or ""))
+            arguments = func.get("arguments")
+            if arguments is None:
+                arguments = ""
+            elif not isinstance(arguments, str):
+                arguments = json.dumps(arguments, default=str)
+            total += estimate_fn(arguments)
+            total += 10  # Overhead for tool call structure
     
     # Tool call ID (for tool responses)
     if "tool_call_id" in message:
@@ -461,7 +475,8 @@ def get_estimator(use_accurate: bool = False, model: str = "gpt-4") -> TokenEsti
     """Get or create a token estimator."""
     global _default_estimator
     
-    if _default_estimator is None or _default_estimator.use_accurate != use_accurate:
-        _default_estimator = TokenEstimatorImpl(use_accurate, model)
-    
-    return _default_estimator
+    estimator = _default_estimator
+    if estimator is None or estimator.use_accurate != use_accurate or estimator.model != model:
+        estimator = TokenEstimatorImpl(use_accurate, model)
+        _default_estimator = estimator
+    return estimator

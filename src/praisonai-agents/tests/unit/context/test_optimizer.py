@@ -126,6 +126,32 @@ class TestOptimizers:
         assert len(tagged) > 0
         assert stats.messages_tagged > 0
     
+    def test_non_destructive_keeps_tool_results_with_their_call(self):
+        """The untagged window must not start on a tool result whose call is tagged."""
+        from praisonaiagents.context.optimizer import (
+            NonDestructiveOptimizer,
+            get_effective_history,
+        )
+
+        messages = [{"role": "user", "content": f"Message {i} " * 20} for i in range(6)]
+        messages += [
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "a", "content": "result a"},
+            {"role": "tool", "tool_call_id": "b", "content": "result b"},
+            {"role": "assistant", "content": "Both lookups succeeded."},
+        ]
+
+        optimizer = NonDestructiveOptimizer(preserve_recent=2)
+        result, _ = optimizer.optimize(messages, target_tokens=50)
+
+        effective = get_effective_history(result)
+        assert effective[0].get("role") != "tool"
+        assert effective[0].get("tool_calls")
+        assert [m.get("tool_call_id") for m in effective[1:3]] == ["a", "b"]
+
     def test_summarize_optimizer(self):
         """Test summarize creates summary."""
         from praisonaiagents.context.optimizer import SummarizeOptimizer

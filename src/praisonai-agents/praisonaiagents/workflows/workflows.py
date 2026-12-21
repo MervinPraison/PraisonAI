@@ -4390,11 +4390,11 @@ CONCISE SUMMARY:"""
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
         elif loop_step.from_csv:
-            with open(loop_step.from_csv, 'r', encoding='utf-8') as f:
+            with open(loop_step.from_csv, 'r', encoding='utf-8-sig') as f:
                 reader = csv.DictReader(f)
                 items = list(reader)
         elif loop_step.from_file:
-            with open(loop_step.from_file, 'r', encoding='utf-8') as f:
+            with open(loop_step.from_file, 'r', encoding='utf-8-sig') as f:
                 items = [line.strip() for line in f if line.strip()]
         
         num_items = len(items)
@@ -4916,8 +4916,13 @@ CONCISE SUMMARY:"""
                         if verbose:
                             print(f"✅ Repeat condition met at iteration {iteration + 1}")
                         break
-                except Exception as e:
-                    logger.error(f"Repeat until condition failed: {e}")
+                except Exception as exc:
+                    # Same rule as Discussion(until=): a broken stop condition
+                    # must not silently mean "run every iteration".
+                    raise ValueError(
+                        f"Repeat until() raised {type(exc).__name__}: {exc}. A failing "
+                        f"condition would silently run all {repeat_step.max_iterations} iterations."
+                    ) from exc
         
         all_variables["repeat_iterations"] = iteration + 1 if repeat_step.max_iterations > 0 else 0
         return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped, "failed": repeat_failed}
@@ -6197,6 +6202,21 @@ class WorkflowManager:
                     **(variables or {}),
                 }
                 start_step = checkpoint_data.get("completed_steps", 0)
+                # Checkpoints written by older versions counted a failed
+                # on_error="stop" step as completed. Rewind so it is re-run and
+                # drop its stale failure from the restored results.
+                if (
+                    results
+                    and 0 < start_step <= len(workflow.steps)
+                    and results[-1].get("status") == "failed"
+                ):
+                    failed_step = workflow.steps[start_step - 1]
+                    if (
+                        getattr(failed_step, "name", None) == results[-1].get("step")
+                        and getattr(failed_step, "on_error", "stop") == "stop"
+                    ):
+                        results = results[:-1]
+                        start_step -= 1
                 resumed_from_step = start_step
                 self._log(f"Resuming workflow from step {start_step + 1}")
 
@@ -6362,13 +6382,14 @@ class WorkflowManager:
                 self._log(f"Workflow stopped early at step '{step.name}'")
                 break
 
-            # Save checkpoint after each step if enabled
             if checkpoint:
+                # Save even on the first failure so resume can retry it.
+                retry_step = not step_result["success"] and step.on_error == "stop"
                 self._save_checkpoint(
                     name=checkpoint,
                     workflow_name=workflow_name,
-                    completed_steps=i + 1,
-                    results=results,
+                    completed_steps=i if retry_step else i + 1,
+                    results=results[:-1] if retry_step else results,
                     variables=all_variables,
                     definition_fingerprint=state.get("definition_fingerprint")
                 )

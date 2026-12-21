@@ -5,13 +5,18 @@
  * prefers-reduced-motion, prefers-contrast: more, and forced-colors: active. */
 
 :root {
-  /* 4-State Visual Trust Language */
+  /* Visual Trust & Voice Activity Language */
   --trust-guide: #38bdf8;
+  --trust-review: #6366f1;
+  --trust-dry-run: #64748b;
   --trust-confirm: #6366f1;
   --trust-drive: #22c55e;
   --trust-paused: #f59e0b;
   --trust-stopped: #ef4444;
   --trust-urgent: #fb7185;
+  --trust-listening: #06b6d4;
+  --trust-thinking: #8b5cf6;
+  --trust-speaking: #10b981;
 
   /* Dark surface palette (default) — WCAG AA >= 4.5:1 */
   --surface-hud: rgba(15, 18, 26, 0.92);
@@ -42,6 +47,14 @@
   --reason-bg: rgba(99, 102, 241, 0.2);
   --reason-border: rgba(129, 140, 248, 0.48);
   --reason-text: #e0e7ff;
+
+  --mic-bg: rgba(148, 163, 184, 0.16);
+  --mic-border: rgba(148, 163, 184, 0.42);
+  --mic-text: #e2e8f0;
+  --mic-hover-bg: rgba(148, 163, 184, 0.28);
+  --mic-active-bg: rgba(6, 182, 212, 0.24);
+  --mic-active-border: rgba(34, 211, 238, 0.65);
+  --mic-active-text: #cffafe;
 
   --pause-bg: rgba(245, 158, 11, 0.2);
   --pause-border: rgba(251, 191, 36, 0.55);
@@ -74,11 +87,16 @@
 @media (prefers-color-scheme: light) {
   :root {
     --trust-guide: #0284c7;
+    --trust-review: #4f46e5;
+    --trust-dry-run: #475569;
     --trust-confirm: #4f46e5;
     --trust-drive: #15803d;
     --trust-paused: #b45309;
     --trust-stopped: #dc2626;
     --trust-urgent: #e11d48;
+    --trust-listening: #0891b2;
+    --trust-thinking: #7c3aed;
+    --trust-speaking: #059669;
 
     --surface-hud: rgba(255, 255, 255, 0.95);
     --surface-confirm: rgba(255, 255, 255, 0.97);
@@ -108,6 +126,14 @@
     --reason-bg: rgba(79, 70, 229, 0.1);
     --reason-border: rgba(79, 70, 229, 0.34);
     --reason-text: #3730a3;
+
+    --mic-bg: rgba(15, 23, 42, 0.06);
+    --mic-border: rgba(15, 23, 42, 0.22);
+    --mic-text: #1e293b;
+    --mic-hover-bg: rgba(15, 23, 42, 0.12);
+    --mic-active-bg: rgba(8, 145, 178, 0.14);
+    --mic-active-border: rgba(8, 145, 178, 0.48);
+    --mic-active-text: #155e75;
 
     --pause-bg: rgba(180, 83, 9, 0.12);
     --pause-border: rgba(180, 83, 9, 0.42);
@@ -155,7 +181,7 @@ body {
 }
 
 .is-hidden {
-  display: none;
+  display: none !important;
 }
 
 #canvas {
@@ -182,6 +208,9 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  box-sizing: border-box;
+  max-inline-size: 100%;
+  overflow: hidden;
   padding-block: 8px;
   padding-inline: 14px;
   border-radius: 999px;
@@ -197,6 +226,14 @@ body {
 
 .hud-capsule.state-guide {
   border-color: var(--trust-guide);
+}
+
+.hud-capsule.state-review {
+  border-color: var(--trust-review);
+}
+
+.hud-capsule.state-dry-run {
+  border-color: var(--trust-dry-run);
 }
 
 .hud-capsule.state-confirm {
@@ -215,6 +252,18 @@ body {
   border-color: var(--trust-stopped);
 }
 
+.hud-capsule.state-listening {
+  border-color: var(--trust-listening);
+}
+
+.hud-capsule.state-thinking {
+  border-color: var(--trust-thinking);
+}
+
+.hud-capsule.state-speaking {
+  border-color: var(--trust-speaking);
+}
+
 .hud-capsule.has-error {
   border-color: var(--trust-stopped);
 }
@@ -229,6 +278,14 @@ body {
 
 .hud-dot.state-guide {
   background: var(--trust-guide);
+}
+
+.hud-dot.state-review {
+  background: var(--trust-review);
+}
+
+.hud-dot.state-dry-run {
+  background: var(--trust-dry-run);
 }
 
 .hud-dot.state-confirm {
@@ -249,12 +306,40 @@ body {
   background: var(--trust-stopped);
 }
 
+.hud-dot.state-listening {
+  background: var(--trust-listening);
+}
+
+.hud-dot.state-thinking {
+  background: var(--trust-thinking);
+}
+
+.hud-dot.state-speaking {
+  background: var(--trust-speaking);
+}
+
 .hud-status {
   font-weight: 500;
   white-space: nowrap;
+  min-inline-size: 0;
+  flex-shrink: 1;
   max-inline-size: 185px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.hud-caption {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  min-inline-size: 0;
+  flex-shrink: 1;
+  max-inline-size: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--chip-border);
 }
 
 .hud-status.is-error {
@@ -272,7 +357,11 @@ body {
   background: var(--chip-bg);
   color: var(--chip-text);
   white-space: nowrap;
-  flex: 0 0 auto;
+  max-inline-size: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-inline-size: 0;
 }
 
 .hud-privacy {
@@ -316,6 +405,31 @@ body {
   white-space: nowrap;
 }
 
+.hud-mic {
+  appearance: none;
+  border: 1px solid var(--mic-border);
+  background: var(--mic-bg);
+  color: var(--mic-text);
+  font-size: 12px;
+  font-weight: 600;
+  padding-block: 4px;
+  padding-inline: 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.hud-mic:hover:not(:disabled) {
+  background: var(--mic-hover-bg);
+}
+
+.hud-mic.is-active {
+  background: var(--mic-active-bg);
+  border-color: var(--mic-active-border);
+  color: var(--mic-active-text);
+}
+
 .hud-pause {
   appearance: none;
   border: 1px solid var(--pause-border);
@@ -328,10 +442,16 @@ body {
   border-radius: 999px;
   cursor: pointer;
   flex: 0 0 auto;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.hud-pause:hover {
+.hud-pause:hover:not(:disabled) {
   background: var(--pause-hover-bg);
+}
+
+.hud-pause:disabled {
+  opacity: 0.52;
+  cursor: progress;
 }
 
 .hud-pause.is-paused {
@@ -351,9 +471,10 @@ body {
   border-radius: 999px;
   cursor: pointer;
   flex: 0 0 auto;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.hud-stop:hover {
+.hud-stop:hover:not(:disabled) {
   background: var(--stop-hover-bg);
 }
 
@@ -561,6 +682,7 @@ body {
   transform-origin: right center;
 }
 
+.hud-mic:focus-visible,
 .hud-pause:focus-visible,
 .hud-stop:focus-visible,
 .btn:focus-visible {
@@ -570,6 +692,9 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .hud-capsule,
+  .hud-mic,
+  .hud-pause,
+  .hud-stop,
   .countdown-progress {
     transition: none;
   }
@@ -614,12 +739,14 @@ body {
 
   .hud-capsule,
   .confirm-pill,
+  .hud-mic,
   .hud-pause,
   .hud-stop,
   .btn {
     border-width: 2px;
   }
 
+  .hud-mic:focus-visible,
   .hud-pause:focus-visible,
   .hud-stop:focus-visible,
   .btn:focus-visible {
@@ -652,6 +779,7 @@ body {
     border: 1px solid CanvasText;
   }
 
+  .hud-mic,
   .hud-pause,
   .hud-stop,
   .btn {
@@ -660,6 +788,7 @@ body {
     border: 2px solid ButtonText;
   }
 
+  .hud-mic.is-active,
   .hud-pause.is-paused {
     background: Highlight;
     color: HighlightText;
@@ -681,9 +810,11 @@ body {
     border-color: Highlight;
   }
 
+  .hud-pause:disabled,
   .btn-allow:disabled {
     color: GrayText;
     border-color: GrayText;
+    opacity: 1;
   }
 
   .countdown-track {
@@ -694,6 +825,7 @@ body {
     stroke: Highlight;
   }
 
+  .hud-mic:focus-visible,
   .hud-pause:focus-visible,
   .hud-stop:focus-visible,
   .btn:focus-visible {

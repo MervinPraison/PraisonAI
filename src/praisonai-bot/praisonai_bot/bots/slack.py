@@ -249,6 +249,12 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """
         return bool(thread_id) or bool(getattr(self.config, "reply_in_thread", False))
 
+    def _response_thread(self, event: Dict[str, Any], response: str) -> Optional[str]:
+        """Apply the existing reply policy to text, media and voice together."""
+        if self.config.reply_in_thread or 0 < self.config.thread_threshold < len(response):
+            return event.get("thread_ts") or event.get("ts")
+        return None
+
     async def _maybe_stream_reply(
         self,
         channel_id: str,
@@ -257,6 +263,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         *,
         thread_id: str = "",
         message_id: str = "",
+        inbound_was_voice: bool = False,
     ) -> Optional[str]:
         """Progressively stream a reply via DraftStreamer when configured.
 
@@ -308,6 +315,9 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             media_urls = parsed.get("media_urls", [])
 
             await streamer.finalize(text_content if text_content else send_result["content"])
+            await self._maybe_send_voice_reply(
+                channel_id, text_content, inbound_was_voice=inbound_was_voice
+            )
 
             for media_path in media_urls:
                 if not os.path.exists(media_path):
@@ -546,14 +556,14 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Issue #2721: transcribe an inbound voice/audio note so the turn
             # reaches the agent by voice. On disable/failure, fall back to a
             # visible placeholder instead of dropping an audio-only message.
-            if not (bot_message.content or "").strip() and (event.get("files") or []):
+            inbound_was_voice = any(
+                self._is_audio_file(f) for f in (event.get("files") or [])
+            )
+            if inbound_was_voice and not (bot_message.content or "").strip():
                 transcript = await self._transcribe_audio(event)
                 if transcript:
                     bot_message.content = transcript
-                elif any(
-                    self._is_audio_file(f)
-                    for f in (event.get("files") or [])
-                ):
+                else:
                     from ._stt import DEFAULT_VOICE_PLACEHOLDER
                     bot_message.content = DEFAULT_VOICE_PLACEHOLDER
 
@@ -624,7 +634,10 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 user_id = event.get("user", "unknown")
                 parts = text.split(maxsplit=1)
                 model_name = parts[1] if len(parts) > 1 else None
-                response = handle_model_command(self._session, user_id, model_name, self._agent)
+                response = handle_model_command(
+                    self._session, user_id, model_name, self._agent,
+                    trusted_operator=user_id in self._command_policy.admin_users,
+                )
                 await say(text=response, thread_ts=event.get("ts"))
                 return
             elif text == "/usage":
@@ -820,6 +833,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         user_id, text,
                         thread_id=event.get("thread_ts", "") or "",
                         message_id=event.get("ts", ""),
+                        inbound_was_voice=inbound_was_voice,
                     )
                     if streamed is not None:
                         if streamed:
@@ -845,16 +859,11 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return
                     response = send_result["content"]
                     
-                    # Determine if we should reply in thread
-                    thread_ts = None
-                    if self.config.reply_in_thread:
-                        thread_ts = event.get("thread_ts") or event.get("ts")
-                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
-                        # Auto-thread long responses
-                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    thread_ts = self._response_thread(event, response)
                     
                     await self._send_response_with_media(
-                        channel_id, say, response, thread_ts=thread_ts
+                        channel_id, say, response, thread_ts=thread_ts,
+                        inbound_was_voice=inbound_was_voice,
                     )
                     self.fire_message_sent(channel_id, response)
                     
@@ -962,13 +971,7 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         return
                     response = send_result.get("content", response)
                     
-                    # Determine if we should reply in thread
-                    thread_ts = None
-                    if self.config.reply_in_thread:
-                        thread_ts = event.get("thread_ts") or event.get("ts")
-                    elif self.config.thread_threshold > 0 and len(response) > self.config.thread_threshold:
-                        # Auto-thread long responses
-                        thread_ts = event.get("thread_ts") or event.get("ts")
+                    thread_ts = self._response_thread(event, response)
                     
                     await self._send_response_with_media(
                         event.get("channel"), say, response, thread_ts=thread_ts
@@ -1252,17 +1255,22 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         say,
         response: str,
         thread_ts: Optional[str] = None,
+        inbound_was_voice: bool = False,
     ) -> None:
         """Send response, extracting and uploading any MEDIA: files."""
         # Parse response for media
         parsed = split_media_from_output(response)
         text = parsed["text"]
         media_urls = parsed.get("media_urls", [])
-        
+
         # Send text first if present
         if text:
             await self._send_long_message(say, text, thread_ts=thread_ts)
-        
+        await self._maybe_send_voice_reply(
+            channel_id, text, thread_ts=thread_ts,
+            inbound_was_voice=inbound_was_voice,
+        )
+
         # Upload audio files to Slack
         for media_path in media_urls:
             if not os.path.exists(media_path):
@@ -1280,7 +1288,31 @@ class SlackBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     )
                 except Exception as e:
                     logger.error(f"Failed to upload audio to Slack: {e}")
-    
+
+    async def _maybe_send_voice_reply(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        thread_ts: Optional[str] = None,
+        inbound_was_voice: bool = False,
+    ) -> None:
+        """Upload ``text`` as a spoken audio file per the ``voice`` policy."""
+        if not self._client:
+            return
+        from ._tts import deliver_voice_reply
+
+        async def _upload(path: str) -> None:
+            kwargs = {"thread_ts": thread_ts} if thread_ts else {}
+            await self._client.files_upload_v2(
+                channel=channel_id, file=path,
+                title=os.path.basename(path), **kwargs,
+            )
+
+        await deliver_voice_reply(
+            text, self.config, _upload, inbound_was_voice=inbound_was_voice
+        )
+
     async def edit_message(
         self,
         channel_id: str,

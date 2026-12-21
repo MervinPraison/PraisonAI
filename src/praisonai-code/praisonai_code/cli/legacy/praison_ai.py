@@ -2014,6 +2014,8 @@ class PraisonAI:
         tool_timeout = getattr(self.args, 'tool_timeout', None)
         if tool_timeout is not None:
             cli_config['tool_timeout'] = tool_timeout
+            if getattr(self.args, '_tool_timeout_explicit', False):
+                cli_config['_tool_timeout_explicit'] = True
         
         # Extract --tool-retry-* flags for retry policy
         retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)

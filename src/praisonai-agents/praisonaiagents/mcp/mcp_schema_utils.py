@@ -278,24 +278,25 @@ def tool_result_text(result: Any) -> str:
     A tool may return several blocks (one per file, per search hit, ...); all of
     them reach the agent. Images, audio and other binary blocks become a marker.
     """
-    content = getattr(result, "content", None)
-    if not content:
-        return str(result)
-    return "\n".join(_block_text(block) for block in content)
+    content = getattr(result, "content", None) or []
+    structured = getattr(result, "structuredContent", None)
+    if not content and structured is None:
+        return "" if getattr(result, "isError", False) else str(result)
+
+    text = "\n".join(_block_text(block) for block in content)
+    # An image marker or a resource link alone can hide the tool's actual
+    # answer. Avoid duplicating JSON when the server also rendered it as text.
+    if structured is not None and not any(
+        (getattr(block, "text", None) or getattr(getattr(block, "resource", None), "text", None) or "").strip()
+        for block in content
+    ):
+        return "\n".join(part for part in (text.strip(), json.dumps(structured, default=str)) if part)
+    return text
 
 
 def tool_result_output(tool_name: str, result: Any) -> Any:
     """What a tool call hands the agent: the result text, or the structured error dict when ``isError`` is set."""
+    text = tool_result_text(result)
     if getattr(result, "isError", False):
-        content = getattr(result, "content", None) or []
-        text = tool_result_text(result) if content else ""
-        structured = getattr(result, "structuredContent", None)
-        has_text = any(
-            (getattr(block, "text", None) or getattr(getattr(block, "resource", None), "text", None) or "").strip()
-            for block in content
-        )
-        if not has_text and structured is not None:
-            # Diagnostics only in structuredContent still reach the error classifier (rate limit, timeout, ...).
-            text = "\n".join(part for part in (text.strip(), json.dumps(structured, default=str)) if part)
         return {"error": text.strip() or f"MCP tool '{tool_name}' reported an error (isError=True)", "mcp_error": True}
-    return tool_result_text(result)
+    return text

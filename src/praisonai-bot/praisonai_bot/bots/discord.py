@@ -330,7 +330,8 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # Issue #5929: transcribe an inbound voice note so the turn reaches
             # the agent (placeholder on disable/failure, never dropped). Runs
             # after the access gates so rejected senders trigger no STT work.
-            if not (bot_message.content or "").strip():
+            inbound_was_voice = self._first_audio_attachment(message) is not None
+            if inbound_was_voice and not (bot_message.content or "").strip():
                 transcript = await self._transcribe_audio(message)
                 if transcript:
                     bot_message.content = transcript
@@ -374,7 +375,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     # Extract model name from message
                     parts = bot_message.text.split(maxsplit=1)
                     model_name = parts[1] if len(parts) > 1 else None
-                    response = handle_model_command(self._session, user_id, model_name, self._agent)
+                    response = handle_model_command(
+                        self._session, user_id, model_name, self._agent,
+                        trusted_operator=user_id in self._command_policy.admin_users,
+                    )
                     await message.reply(response)
                     return
                 elif command == "usage":
@@ -581,10 +585,14 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 # Over-cap answers are chunked by the shared
                                 # streamer (Issue #6078).
                                 await streamer.finalize(final_content)
-                                self.fire_message_sent(channel_id, final_content)
                             except Exception:
                                 await streamer.abort()
                                 raise
+                            await self._maybe_send_voice_reply(
+                                message.channel, final_content,
+                                inbound_was_voice=inbound_was_voice,
+                            )
+                            self.fire_message_sent(channel_id, final_content)
                             if ack_ctx:
                                 await self._ack.done(
                                     ack_ctx, react_fn=_discord_react,
@@ -605,6 +613,10 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         if send_result["cancel"]:
                             return
                         await self._send_long_message(message.channel, send_result["content"], reference=message)
+                        await self._maybe_send_voice_reply(
+                            message.channel, send_result["content"],
+                            inbound_was_voice=inbound_was_voice,
+                        )
                         self.fire_message_sent(channel_id, send_result["content"])
                         # Done reaction - show completion
                         if ack_ctx:
@@ -1107,19 +1119,36 @@ class DiscordBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         extra = {cmd: "Custom command" for cmd in self._command_handlers}
         return format_help(self._agent, self.platform, extra)
     
-    async def _transcribe_audio(self, message) -> Optional[str]:
-        """Transcribe the first audio attachment of a Discord message.
+    async def _maybe_send_voice_reply(
+        self, channel, text: str, *, inbound_was_voice: bool = False
+    ) -> None:
+        """Send ``text`` as a spoken audio attachment per the ``voice`` policy."""
+        from ._tts import deliver_voice_reply
+        from .media import split_media_from_output
 
-        Returns ``None`` when the message carries no audio; otherwise the
-        transcript or the shared voice placeholder (Issue #5929).
-        """
-        audio = next(
+        async def _send(path: str) -> None:
+            import discord
+
+            await channel.send(file=discord.File(path))
+
+        await deliver_voice_reply(
+            split_media_from_output(text)["text"], self.config, _send,
+            inbound_was_voice=inbound_was_voice,
+        )
+
+    @staticmethod
+    def _first_audio_attachment(message):
+        return next(
             (
                 a for a in (getattr(message, "attachments", None) or [])
                 if (getattr(a, "content_type", None) or "").lower().startswith("audio/")
             ),
             None,
         )
+
+    async def _transcribe_audio(self, message) -> Optional[str]:
+        """Transcribe the first audio attachment, or return the voice placeholder."""
+        audio = self._first_audio_attachment(message)
         if audio is None:
             return None
 

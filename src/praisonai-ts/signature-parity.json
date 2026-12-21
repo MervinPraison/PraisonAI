@@ -1205,7 +1205,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:628",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:634",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1817,7 +1817,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4422",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4853",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -2754,7 +2754,7 @@
           "PraisonAIAgents",
           "Agents"
         ],
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:903",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:921",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -2892,7 +2892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2789",
+        "location": "src/praisonai-agents/praisonaiagents/agents/agents.py:2956",
         "resolved_class": "AgentTeam"
       },
       "ts_only": [
@@ -3806,7 +3806,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:423",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:429",
         "resolved_class": "Handoff"
       },
       "ts_only": [
@@ -7511,7 +7511,7 @@
       "issue": null,
       "key": "Agent.__init__.model",
       "owner": "praisonai-ts",
-      "reason": "Same resolution, run eagerly. TS now calls `resolveDefaultModel()` (src/llm/default-model.ts), a byte-for-byte port of Python's `Agent._PROVIDER_DEFAULT_MODELS` / `_resolve_default_model`, so the same environment yields the same model on both sides. What still differs is only the moment: TS resolves in the constructor, Python inside the body, and TS additionally honours `PRAISONAI_MODEL` (a TypeScript-only alias)."
+      "reason": "Both SDKs resolve the same default model when the caller omits it. OPENAI_MODEL_NAME precedes PRAISONAI_MODEL, followed by the same provider credential scan and fallback."
     },
     {
       "expires": null,

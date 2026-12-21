@@ -637,6 +637,17 @@ class TestLatencyEngineLiveWiring:
 
 
 class TestJournalAndComputerFacade:
+    def test_generated_numeric_id_survives_journal_scrubbing(self, tmp_path: Path, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        monkeypatch.setattr("praisonai.computer.journal.time.time", lambda: 1797592475)
+        monkeypatch.setattr("praisonai.computer.journal.uuid.uuid4", lambda: SimpleNamespace(hex="00000007"))
+        journal = ComputerRunJournal(root_dir=tmp_path, metadata={"goal": "quarterly report"})
+
+        [found] = ComputerRunJournal.search_runs("quarterly", root_dir=tmp_path)
+        assert found["run_id"] == journal.run_id
+        assert ComputerRunJournal.replay_run(found["run_id"], root_dir=tmp_path)["run_id"] == journal.run_id
+
     def test_journal_scrubbing_0600_search_and_dry_run_replay(self, tmp_path: Path) -> None:
         secret_key = "sk-supersecretkey1234567890"
         journal = ComputerRunJournal(

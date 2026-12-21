@@ -245,8 +245,15 @@ impl DisplayInfo {
         } else {
             0.0
         };
-        let x = self.origin_x + (nx / 1000.0) * width;
-        let y = self.origin_y + (ny / 1000.0) * height;
+        let scale = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor.max(1.0)
+        } else {
+            1.0
+        };
+        let max_x = self.origin_x + (width - 1.0 / scale).max(0.0);
+        let max_y = self.origin_y + (height - 1.0 / scale).max(0.0);
+        let x = (self.origin_x + (nx / 1000.0) * width).min(max_x);
+        let y = (self.origin_y + (ny / 1000.0) * height).min(max_y);
         (x, y)
     }
 
@@ -265,6 +272,112 @@ impl DisplayInfo {
         let ny = (((y - self.origin_y) / self.height_pt) * 1000.0).clamp(0.0, 1000.0);
         (nx, ny)
     }
+}
+
+/// Normalized bounding rectangle in `NORM1000` (`[0.0, 1000.0]`) display coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl NormalizedRect {
+    /// Convert a display-space logical rectangle into a clamped `NORM1000` rectangle.
+    ///
+    /// Returns `None` if dimensions are non-finite or non-positive.
+    pub fn from_logical_bounds(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        display_width: f64,
+        display_height: f64,
+    ) -> Option<Self> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || !display_width.is_finite()
+            || !display_height.is_finite()
+            || display_width <= 0.0
+            || display_height <= 0.0
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return None;
+        }
+        let x0 = ((x / display_width) * 1000.0).clamp(0.0, 1000.0);
+        let y0 = ((y / display_height) * 1000.0).clamp(0.0, 1000.0);
+        let x1 = (((x + width) / display_width) * 1000.0).clamp(0.0, 1000.0);
+        let y1 = (((y + height) / display_height) * 1000.0).clamp(0.0, 1000.0);
+        let nw = (x1 - x0).max(0.0);
+        let nh = (y1 - y0).max(0.0);
+        if nw <= 0.0 || nh <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            x: x0,
+            y: y0,
+            width: nw,
+            height: nh,
+        })
+    }
+
+    /// Project this `NORM1000` rectangle onto framebuffer pixel coordinates `(x, y, width, height)`.
+    pub fn to_pixel_bounds(self, pixel_width: u32, pixel_height: u32) -> (u32, u32, u32, u32) {
+        if pixel_width == 0 || pixel_height == 0 {
+            return (0, 0, 0, 0);
+        }
+        let pw = f64::from(pixel_width);
+        let ph = f64::from(pixel_height);
+        let x0 = ((self.x.clamp(0.0, 1000.0) / 1000.0) * pw).floor().max(0.0) as u32;
+        let y0 = ((self.y.clamp(0.0, 1000.0) / 1000.0) * ph).floor().max(0.0) as u32;
+        let x1 = (((self.x + self.width).clamp(0.0, 1000.0) / 1000.0) * pw)
+            .ceil()
+            .min(pw) as u32;
+        let y1 = (((self.y + self.height).clamp(0.0, 1000.0) / 1000.0) * ph)
+            .ceil()
+            .min(ph) as u32;
+        (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+}
+
+/// Cross-platform foreground application and window metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppWindowInfo {
+    pub pid: Option<u32>,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub window_title: String,
+}
+
+/// Single node captured from an OS accessibility tree snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct A11yNodeInfo {
+    pub node_id: String,
+    pub role: String,
+    pub title: String,
+    pub value: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub enabled: bool,
+    pub focused: bool,
+    pub secure: bool,
+}
+
+/// Bounded snapshot of the active application's accessibility tree plus redacted password bounds.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct A11ySnapshot {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub pid: Option<u32>,
+    pub nodes: Vec<A11yNodeInfo>,
+    pub truncated: bool,
+    pub secure_rects: Vec<NormalizedRect>,
 }
 
 /// Raw 32-bit pixel layout produced by native screen capture backends.
@@ -296,6 +409,17 @@ pub struct CapturedFrame {
     pub pixels: Vec<u8>,
     pub timestamp_ms: u64,
     pub scale_factor: f64,
+}
+
+/// Window-scoped capture result pairing the display-sized composited [`CapturedFrame`]
+/// with the OS-verified identity of the matched target window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedCapturedFrame {
+    pub frame: CapturedFrame,
+    pub window: AppWindowInfo,
+    /// Optional OS-native window handle (e.g. Win32 `HWND` as `isize`) of the captured
+    /// window so post-capture password masking inspects the exact captured window.
+    pub window_handle: Option<isize>,
 }
 
 impl CapturedFrame {
@@ -573,6 +697,9 @@ pub enum PreemptionEvent {
     SecureInputActivated,
 }
 
+/// Alias for [`PreemptionEvent`] delivered to real-time preemption callbacks.
+pub type PreemptionTrigger = PreemptionEvent;
+
 /// Errors produced by native capture backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureError {
@@ -783,8 +910,10 @@ mod tests {
         assert!((nx - 500.0).abs() < 1e-6);
         assert!((ny - 500.0).abs() < 1e-6);
 
-        // Out-of-bounds and NaN inputs clamp safely.
-        assert_eq!(secondary.norm1000_to_point(-50.0, 2000.0), (-1920.0, 1200.0));
+        // Out-of-bounds and NaN inputs clamp safely, keeping 1000.0 inside the last physical
+        // pixel (`width_pt - 1/scale`) so right/bottom edges never leak onto an adjacent monitor.
+        assert_eq!(secondary.norm1000_to_point(-50.0, 2000.0), (-1920.0, 1199.5));
+        assert_eq!(secondary.norm1000_to_point(1000.0, 1000.0), (-0.5, 1199.5));
         assert_eq!(
             secondary.norm1000_to_point(f64::NAN, f64::INFINITY),
             (-1920.0, 120.0)

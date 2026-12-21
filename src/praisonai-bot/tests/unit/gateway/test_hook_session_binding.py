@@ -4,7 +4,10 @@ to the conversation used by the agent turn."""
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -83,12 +86,15 @@ async def test_hook_binds_resolved_session_key_across_a_b_a_turns():
     assert r1["ok"] is True
     assert r2["ok"] is True
     assert r3["ok"] is True
-    assert [sid for _, sid in agent.calls] == ["case:A", "case:B", "case:A"]
+    assert [result["session"] for result in (r1, r2, r3)] == ["case:A", "case:B", "case:A"]
+    a_id, b_id, continued_id = (result["execution_session"] for result in (r1, r2, r3))
+    assert a_id == continued_id and a_id != b_id
+    assert [sid for _, sid in agent.calls] == [a_id, b_id, a_id]
     assert "fact-A1" in agent.calls[0][0]
     assert "fact-B1" in agent.calls[1][0]
     assert "fact-A2" in agent.calls[2][0]
-    assert len(agent.history["case:A"]) == 2
-    assert len(agent.history["case:B"]) == 1
+    assert len(agent.history[a_id]) == 2
+    assert len(agent.history[b_id]) == 1
     # Completed sessions must reclaim their lock entries.
     assert gw._hook_session_locks == {}
 
@@ -120,8 +126,10 @@ async def test_hook_real_agent_isolates_sessions_without_mutating_shared_agent(
     # Shared agent remains untouched.
     assert shared_agent.chat_history == []
     # Session A's second turn sees A's prior turn, while B stays isolated.
-    req_a2_text = str(model.requests[2])
-    req_b1_text = str(model.requests[1])
+    clones = {key: clone for (*_, key), (_, clone) in gw._hook_session_agents.items()}
+    req_a2_text = str(clones["case:A"].llm_instance.requests[1])
+    req_b1_text = str(clones["case:B"].llm_instance.requests[0])
+    assert not model.requests
     assert "secret-alpha" in req_a2_text
     assert "secret-beta" not in req_a2_text
     assert "secret-alpha" not in req_b1_text
@@ -146,18 +154,21 @@ async def test_hook_replaces_cached_clone_when_agent_registration_changes(
         hook, {"item": "A", "text": "original catalog request"}
     )
     assert first["ok"] is True
+    old_clone = next(iter(gateway._hook_session_agents.values()))[1]
 
     gateway.register_agent(new_agent, "sandbox", overwrite=True)
     second = await gateway._run_hook(
         hook, {"item": "A", "text": "replacement inventory request"}
     )
-    assert len(old_model.requests) == 1
+    assert len(old_clone.llm_instance.requests) == 1
     third = await gateway._run_hook(hook, {"item": "A", "text": "follow-up"})
 
     assert second["ok"] is True
     assert third["ok"] is True
-    assert len(new_model.requests) == 2
-    assert "replacement inventory request" in str(new_model.requests[1])
+    replacement_clone = next(iter(gateway._hook_session_agents.values()))[1]
+    assert not old_model.requests
+    assert not new_model.requests
+    assert "replacement inventory request" in str(replacement_clone.llm_instance.requests[1])
 
 
 @pytest.mark.asyncio
@@ -179,7 +190,7 @@ async def test_hook_binds_session_key_with_admission_gate_enabled():
     res = await gw._run_hook(hook, {"item": "A", "text": "gated"})
     assert res["ok"] is True
     assert admitted == ["case:A"]
-    assert [sid for _, sid in agent.calls] == ["case:A"]
+    assert [sid for _, sid in agent.calls] == [res["execution_session"]]
     assert "gated" in agent.calls[0][0]
     assert gw._hook_session_locks == {}
 
@@ -230,13 +241,20 @@ async def test_hook_binds_session_key_for_sync_agent_and_skips_unsupported_kwarg
 
     r_sync = await gw_sync._run_hook(hook, {"item": "S1", "text": "hello"})
     assert r_sync["ok"] is True
-    assert [sid for _, sid in sync_agent.calls] == ["case:S1"]
+    assert r_sync["session"] == "case:S1"
+    assert [sid for _, sid in sync_agent.calls] == [r_sync["execution_session"]]
     assert "hello" in sync_agent.calls[0][0]
 
     minimal = _MinimalCustomAgent()
     gw_min = _make_gateway("sandbox", minimal)
     r_min = await gw_min._run_hook(hook, {"item": "M1", "text": "hi"})
-    assert r_min["ok"] is True
+    assert r_min["ok"] is False
+    assert r_min["error"] == "agent does not support explicit hook session binding"
+    assert not minimal.calls
+
+    legacy_hook = replace(hook, session_key=None)
+    legacy = await gw_min._run_hook(legacy_hook, {"item": "M1", "text": "hi"})
+    assert legacy["ok"] is True
     assert len(minimal.calls) == 1
     assert "hi" in minimal.calls[0]
 
@@ -249,15 +267,16 @@ async def test_hook_serializes_same_session_and_overlaps_distinct_sessions():
 
     class _CoordinatedAgent:
         async def arun(self, message: str, *, session_id: str | None = None) -> str:
-            events.append(f"start:{session_id}")
-            if session_id == "case:A" and not a1_started.is_set():
+            _, _, label = json.loads(session_id.removeprefix("hook:"))
+            events.append(f"start:{label}")
+            if label == "case:A" and not a1_started.is_set():
                 a1_started.set()
                 # Wait until B actually starts concurrently before A1 finishes.
                 await asyncio.wait_for(b1_started.wait(), timeout=2.0)
-            elif session_id == "case:B":
+            elif label == "case:B":
                 await asyncio.wait_for(a1_started.wait(), timeout=2.0)
                 b1_started.set()
-            events.append(f"end:{session_id}")
+            events.append(f"end:{label}")
             return "ok"
 
     gw = _make_gateway("sandbox", _CoordinatedAgent())
@@ -275,3 +294,85 @@ async def test_hook_serializes_same_session_and_overlaps_distinct_sessions():
     # Distinct session B overlapped A1 (started before A1 ended).
     assert events.index("start:case:B") < events.index("end:case:A")
     assert gw._hook_session_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_hook_clone_preserves_configured_backend_without_sharing_it(
+    monkeypatch, tmp_path
+):
+    from praisonaiagents.llm.llm import LLM
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai"))
+    monkeypatch.chdir(tmp_path)
+    backend = LLM(model="openai/gpt-4o-mini", base_url="https://provider.example.test/v1")
+    agent = Agent(name="sandbox", llm=backend, output="silent")
+    gateway = _make_gateway("sandbox", agent)
+
+    async def record(clone, message):
+        configured = clone.llm_instance
+        assert configured is not backend
+        assert configured.base_url == backend.base_url
+        return "ok"
+
+    gateway._dispatch_agent_turn = record
+    result = await gateway._run_hook(_make_hook(), {"item": "A", "text": "hello"})
+    assert result["ok"] is True
+    assert backend._agent_history_append.__self__ is agent
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sync_hook_keeps_session_until_worker_finishes():
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    calls = []
+
+    class SyncAgent:
+        def chat(self, message, *, session_id):
+            calls.append(session_id)
+            if len(calls) == 1:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(timeout=5)
+            return "ok"
+
+    gateway = _make_gateway("sandbox", SyncAgent())
+    hook = _make_hook()
+    first = asyncio.create_task(gateway._run_hook(hook, {"item": "A", "text": "first"}))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        first.cancel()
+        second = asyncio.create_task(gateway._run_hook(hook, {"item": "A", "text": "second"}))
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert not first.done()
+        assert not second.done()
+        assert len(calls) == 1
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first, timeout=2)
+    result = await asyncio.wait_for(second, timeout=2)
+    assert result["ok"] is True
+    assert calls == [result["execution_session"]] * 2
+    assert not gateway._hook_session_locks
+
+
+
+@pytest.mark.asyncio
+async def test_hook_routes_can_reuse_the_same_case_label():
+    agent = _SessionAwareAsyncAgent()
+    gateway = _make_gateway("sandbox", agent)
+    first_hook = _make_hook()
+    second_hook = replace(first_hook, path="different-account")
+
+    first = await gateway._run_hook(first_hook, {"item": "A", "text": "first"})
+    second = await gateway._run_hook(second_hook, {"item": "A", "text": "second"})
+    continued = await gateway._run_hook(first_hook, {"item": "A", "text": "follow-up"})
+
+    assert first["session"] == second["session"] == continued["session"] == "case:A"
+    assert first["execution_session"] == continued["execution_session"]
+    assert first["execution_session"] != second["execution_session"]
+    assert len(agent.history[first["execution_session"]]) == 2
+    assert len(agent.history[second["execution_session"]]) == 1

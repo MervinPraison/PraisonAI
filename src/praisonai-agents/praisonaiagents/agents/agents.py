@@ -269,6 +269,10 @@ def _task_has_custom_handler(task):
 _MISSING_TASK_VARIABLE = object()
 
 
+def _requires_task_output_review(task):
+    return bool(getattr(task, "_guardrail_fn", None) or getattr(task, "human_input", False))
+
+
 def _publish_task_variable(team, task, output):
     """Expose the task result to dependent tasks and their conditions."""
     name = getattr(task, "output_variable", None)
@@ -360,7 +364,8 @@ def _finalize_task_handler_result(agents_instance, task, result):
     )
     task.result = task_output
 
-    _publish_task_variable(agents_instance, task, task_output)
+    if not _requires_task_output_review(task):
+        _publish_task_variable(agents_instance, task, task_output)
 
     task.status = "completed"
     return TaskResult(task_output=task_output, success=True)
@@ -377,6 +382,19 @@ def _resolve_coroutine_sync(coro):
     from ..utils.async_bridge import run_coroutine_from_any_context
 
     return run_coroutine_from_any_context(coro, timeout=None)
+
+
+_TERMINAL_ATTEMPT = object()
+
+
+class _TaskStopped(Exception):
+    """Internal control-flow signal raised when a failed task stops the team."""
+
+    def __init__(self, task_id, task_name: str, cause: Optional[BaseException] = None):
+        super().__init__(f"Task '{task_name}' failed with on_error='stop'")
+        self.task_id = task_id
+        self.task_name = task_name
+        self.cause = cause
 
 
 def _execute_task_handler(agents_instance, task_id):
@@ -714,7 +732,7 @@ def _process_task_result(agents_instance, context, agent_output):
 
         task.result = task_output
 
-        if not getattr(task, "_guardrail_fn", None):
+        if not _requires_task_output_review(task):
             _publish_task_variable(agents_instance, task, task_output)
 
         # Fail-closed: when structured output was requested but not produced,
@@ -1238,6 +1256,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         # return path never surfaces the synthetic manager_task's output.
         self._last_real_task_id = None
         self._task_id_lock = threading.Lock()  # Thread-safe task ID assignment
+        self._team_stopped = False
+        self._graceful_after_stop: set[int] = set()
         self._state_lock = threading.Lock()  # Thread-safe state mutations
         self.verbose = _verbose
         self.max_retries = _max_retries
@@ -1730,14 +1750,6 @@ class AgentTeam(SpawnAnnounceProtocol):
         if getattr(decision, "approved", False):
             return task_output, False
         reason = getattr(decision, "reason", None) or "a reviewer rejected this output"
-        if task.retry_count >= _task_retry_limit(self, task):
-            task.status = "failed"
-            raise Exception(
-                f"Task {task_id} was rejected by a reviewer after "
-                f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
-            )
-        task.retry_count += 1
-        task.status = "in progress"
         # Reuse the slot the guardrail retry already fills, so the reviewer's
         # reason reaches the re-run's prompt through machinery that exists.
         # Must be the SAME shape the guardrail writes: Process._build_task_context
@@ -1748,6 +1760,14 @@ class AgentTeam(SpawnAnnounceProtocol):
             'validated_task': getattr(task, 'name', None) or getattr(task, 'description', None),
             'rejected_output': str(getattr(task_output, 'raw', task_output)),
         }
+        if task.retry_count >= _task_retry_limit(self, task):
+            task.status = "failed"
+            raise Exception(
+                f"Task {task_id} was rejected by a reviewer after "
+                f"{_task_retry_limit(self, task)} retries. Last reason: {reason}"
+            )
+        task.retry_count += 1
+        task.status = "in progress"
         return task_output, True
 
     def _apply_task_guardrail(self, task, task_id, task_output):
@@ -1794,6 +1814,11 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info("Task %s: Guardrail validation passed", task_id)
             return task_output, False
 
+        task.validation_feedback = {
+            "validation_response": error,
+            "validated_task": task.name or task.description,
+            "rejected_output": task_output.raw,
+        }
         if task.retry_count >= _task_retry_limit(self, task):
             task.status = "failed"
             failure = "due to guardrail processing error" if processing_error else "guardrail validation"
@@ -1803,11 +1828,6 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         task.retry_count += 1
         task.status = "in progress"
-        task.validation_feedback = {
-            "validation_response": error,
-            "validated_task": task.name or task.description,
-            "rejected_output": task_output.raw,
-        }
         logger.warning("Task %s: Guardrail validation failed (retry %s): %s", task_id, task.retry_count, error)
         return task_output, True
 
@@ -1931,6 +1951,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info(f"Task with ID {task_id} is already completed")
             return
 
+        if getattr(self, "_team_stopped", False) and task_id not in self._graceful_after_stop:
+            return
+
         _span = _trace_task_begin(self, task)
         _status = "failed"
         try:
@@ -1959,22 +1982,33 @@ class AgentTeam(SpawnAnnounceProtocol):
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = await self.aexecute_task(task_id)
+                task_output = await self._aattempt_execute_task(task_id, task)
+                if task_output is _TERMINAL_ATTEMPT:
+                    break
                 if task_output and self.completion_checker(task, task_output.raw):
-                    # Apply guardrail validation using shared helper (offloaded to
-                    # a thread so a blocking LLM guardrail does not stall the loop)
-                    task_output, should_retry = await self._aapply_task_guardrail(task, task_id, task_output)
-                    if not should_retry:
-                        # A person reviews only what already passed the automatic
-                        # checks, mirroring run_task. Without this an async task
-                        # with human_input=True would release unreviewed output.
-                        task_output, should_retry = await self._aapply_human_review(task, task_id, task_output)
+                    try:
+                        # Apply guardrail validation using shared helper (offloaded to
+                        # a thread so a blocking LLM guardrail does not stall the loop)
+                        task_output, should_retry = await self._aapply_task_guardrail(task, task_id, task_output)
+                        if not should_retry:
+                            # A person reviews only what already passed the automatic
+                            # checks, mirroring run_task. Without this an async task
+                            # with human_input=True would release unreviewed output.
+                            task_output, should_retry = await self._aapply_human_review(task, task_id, task_output)
+                    except Exception as exc:
+                        # An explicitly graceful task can end after validation
+                        # exhaustion. The default exception contract is unchanged.
+                        if task.status != "failed" or not self._should_continue_on_dep_failure(task_id):
+                            raise
+                        task._last_error = exc
+                        break
                     if should_retry:
                         retries += 1
                         continue
                     
                     task.status = "completed"
-                    if task._guardrail_fn:
+                    task._last_error = None
+                    if _requires_task_output_review(task):
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
                     try:
@@ -2015,19 +2049,26 @@ class AgentTeam(SpawnAnnounceProtocol):
         if retries == attempt_limit and task.status != "completed":
             task.status = "failed"  # Set failed status to match sync behavior
             logger.info(f"Task {task_id} failed after {retries} attempts.")
+        self._enforce_on_error(task_id, task)
 
-    @staticmethod
-    async def _gather_with_isolation(coros):
+    async def _gather_with_isolation(self, coros):
         """Gather async tasks with exception isolation.
 
         Uses return_exceptions=True so a single failure does not orphan its
         siblings (leaving them running in the background to mutate shared state).
-        The first exception is re-raised after all siblings have settled.
+        Propagate exceptions once all siblings have settled. A later sibling
+        can permit a graceful dependent to run even if an earlier one stopped.
         """
         results = await asyncio.gather(*coros, return_exceptions=True)
+        stopped = None
         for result in results:
-            if isinstance(result, BaseException):
+            if isinstance(result, _TaskStopped):
+                if stopped is None:
+                    stopped = result
+            elif isinstance(result, BaseException):
                 raise result
+        if stopped is not None and not self._graceful_after_stop:
+            raise stopped
         return results
 
     @staticmethod
@@ -2124,14 +2165,20 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         for dep in getattr(task, 'context', None) or []:
             dep_id = getattr(dep, 'id', None)
-            if dep_id in self.tasks and self.tasks[dep_id].status == "failed":
+            if (
+                dep_id in self.tasks
+                and self.tasks[dep_id].status == "failed"
+                and not self._should_continue_on_dep_failure(dep_id)
+            ):
                 return True
 
         previous = getattr(task, 'previous_tasks', None) or []
         if previous:
             by_name = {t.name: t for t in self.tasks.values()}
             if any(
-                name in by_name and by_name[name].status == "failed"
+                name in by_name
+                and by_name[name].status == "failed"
+                and not self._should_continue_on_dep_failure(by_name[name].id)
                 for name in previous
             ):
                 return True
@@ -2152,13 +2199,112 @@ class AgentTeam(SpawnAnnounceProtocol):
         return bool(getattr(task, 'skip_on_failure', False)) or \
             getattr(task, 'on_error', 'stop') == 'continue'
 
+    def _handle_task_attempt_error(self, task_id, task, exc: Exception):
+        from ..errors import BudgetExceededError, LLMError, ToolExecutionError
+        from ..llm import LLMResponseError
+        from ..llm.error_classifier import is_replay_unsafe_chain
+
+        if isinstance(exc, (BudgetExceededError, InterruptedError)):
+            raise exc
+
+        provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
+        terminal = (
+            provider_response
+            or isinstance(exc, (LLMError, LLMResponseError))
+            or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
+            or is_replay_unsafe_chain(exc)
+        )
+        if terminal:
+            # A task can permit the team to continue without replaying the
+            # failed turn. Provider retry policy still belongs to the model.
+            if not (self._should_continue_on_dep_failure(task_id) or self._graceful_dependents(task)):
+                raise exc
+            task._last_agent_error = exc
+            task._last_error = exc
+            task.status = "failed"
+            return _TERMINAL_ATTEMPT
+
+        task._last_error = exc
+        logger.warning(f"Task {task_id} attempt failed: {exc}")
+        return None
+
+    def _attempt_execute_task(self, task_id, task):
+        """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
+        try:
+            return self.execute_task(task_id)
+        except Exception as exc:
+            return self._handle_task_attempt_error(task_id, task, exc)
+
+    async def _aattempt_execute_task(self, task_id, task):
+        """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
+        try:
+            return await self.aexecute_task(task_id)
+        except Exception as exc:
+            return self._handle_task_attempt_error(task_id, task, exc)
+
+    def _graceful_dependents(self, failed_task) -> set[int]:
+        """Return the direct dependents that opted into continuing."""
+        failed_id = getattr(failed_task, "id", None)
+        failed_name = getattr(failed_task, "name", None)
+        allowed = set()
+        for other_id, other in self.tasks.items():
+            if other is failed_task:
+                continue
+            if not self._should_continue_on_dep_failure(other_id):
+                continue
+            deps = getattr(other, "context", None) or []
+            if any(getattr(dep, "id", None) == failed_id for dep in deps):
+                allowed.add(other_id)
+            prevs = getattr(other, "previous_tasks", None) or []
+            if failed_name and failed_name in prevs:
+                allowed.add(other_id)
+        return allowed
+
+    def _enforce_on_error(self, task_id, task):
+        """Halt the team when a failed task has ``on_error='stop'`` (the default)."""
+        if getattr(task, "status", None) != "failed":
+            return
+        if _requires_task_output_review(task):
+            # Workflow routing and context read task.result independently of variables.
+            # A rejected candidate belongs in validation feedback, never in results.
+            task.result = None
+        # In hierarchical mode, the Manager agent owns flow control and may
+        # re-delegate after a worker task exhausts its retry budget.
+        if self.process == "hierarchical":
+            return
+        if (
+            getattr(task, "on_error", "stop") == "stop"
+            and not getattr(task, "skip_on_failure", False)
+        ):
+            self._team_stopped = True
+            self._graceful_after_stop.update(self._graceful_dependents(task))
+            if self._graceful_after_stop:
+                return
+            for other_id, other in self.tasks.items():
+                if other is task or getattr(other, "status", None) != "not started":
+                    continue
+                if self._deps_failed(other_id) and not self._should_continue_on_dep_failure(other_id):
+                    other.status = "failed"
+            raise _TaskStopped(
+                task_id,
+                getattr(task, "name", None) or str(task_id),
+                getattr(task, "_last_error", None),
+            )
+
     async def arun_all_tasks(self):
         """Async version of run_all_tasks method"""
+        self._team_stopped = False
+        self._graceful_after_stop = set()
         # Sync tasks run in executor threads that outlive a cancelled await;
         # the stop scope tells their agent turns to exit (Issue #6266).
         from ..agent.chat_mixin import _stop_scope
         with _stop_scope():
-            return await self._arun_all_tasks()
+            try:
+                return await self._arun_all_tasks()
+            except _TaskStopped as stopped:
+                self._team_stopped = True
+                logger.info(f"Stopping team execution: {stopped}")
+                return None
 
     async def _arun_all_tasks(self):
         process = Process(
@@ -2503,7 +2649,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         }
         
         # By default, return only the final agent's response
-        if not return_dict:
+        if not return_dict and not getattr(self, "_team_stopped", False):
             # Prefer the tracked last real task id (set by hierarchical runs so
             # the synthetic manager_task never masks the real final result);
             # otherwise fall back to the last task in insertion order.
@@ -2587,6 +2733,9 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.info(f"Task with ID {task_id} is already completed")
             return
 
+        if getattr(self, "_team_stopped", False) and task_id not in self._graceful_after_stop:
+            return
+
         _span = _trace_task_begin(self, task)
         _status = "failed"
         try:
@@ -2615,22 +2764,33 @@ class AgentTeam(SpawnAnnounceProtocol):
         while task.status != "completed" and retries < attempt_limit:
             logger.debug(f"Attempt {retries+1} for task {task_id}")
             if task.status in ["not started", "in progress"]:
-                task_output = self.execute_task(task_id)
+                task_output = self._attempt_execute_task(task_id, task)
+                if task_output is _TERMINAL_ATTEMPT:
+                    break
                 if task_output and self.completion_checker(task, task_output.raw):
-                    # Apply guardrail validation using shared helper
-                    task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
-                    if not should_retry:
-                        # A person reviews only what already passed the automatic
-                        # checks: waking someone to reject output a guardrail
-                        # would have caught wastes the one resource this feature
-                        # spends.
-                        task_output, should_retry = self._apply_human_review(task, task_id, task_output)
+                    try:
+                        # Apply guardrail validation using shared helper
+                        task_output, should_retry = self._apply_task_guardrail(task, task_id, task_output)
+                        if not should_retry:
+                            # A person reviews only what already passed the automatic
+                            # checks: waking someone to reject output a guardrail
+                            # would have caught wastes the one resource this feature
+                            # spends.
+                            task_output, should_retry = self._apply_human_review(task, task_id, task_output)
+                    except Exception as exc:
+                        # An explicitly graceful task can end after validation
+                        # exhaustion. The default exception contract is unchanged.
+                        if task.status != "failed" or not self._should_continue_on_dep_failure(task_id):
+                            raise
+                        task._last_error = exc
+                        break
                     if should_retry:
                         retries += 1
                         continue
                     
                     task.status = "completed"
-                    if task._guardrail_fn:
+                    task._last_error = None
+                    if _requires_task_output_review(task):
                         _publish_task_variable(self, task, task_output)
                     # Run execute_callback for memory operations
                     try:
@@ -2673,9 +2833,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         if retries == attempt_limit and task.status != "completed":
             task.status = "failed"  # Set failed status
             logger.info(f"Task {task_id} failed after {retries} attempts.")
+        self._enforce_on_error(task_id, task)
 
     def run_all_tasks(self):
         """Synchronous version of run_all_tasks method"""
+        self._team_stopped = False
+        self._graceful_after_stop = set()
         # The sync entry point (.start()/.run()) drives tasks one at a time and
         # cannot batch async_execution=True tasks via asyncio.gather the way
         # arun_all_tasks does. Warn once so the parallel fan-out feature the
@@ -2698,34 +2861,38 @@ class AgentTeam(SpawnAnnounceProtocol):
             max_iter=self.max_iter,
         )
         
-        if self.process == "workflow":
-            for task_id in process.workflow():
-                if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
-                    self.tasks[task_id].status = "failed"
-                    continue
-                self.run_task(task_id)
-        elif self.process == "sequential":
-            for task_id in process.sequential():
-                self.run_task(task_id)
-        elif self.process == "hierarchical":
-            # See arun_all_tasks: capture the last real task id before the
-            # synthetic manager_task is injected so the return path doesn't
-            # surface the Manager's own generic output.
-            self._last_real_task_id = self._last_hierarchical_task_id()
-            # Drive the generator manually so the real id assigned to the yielded
-            # synthetic manager_task is sent back via .send(). A plain `for` only
-            # calls __next__() (i.e. send(None)), leaving manager_task_id
-            # permanently None and defeating the generator's self-delegation guard.
-            gen = process.hierarchical()
-            try:
-                task_id = next(gen)
-                while True:
-                    if isinstance(task_id, Task):
-                        task_id = self.add_task(task_id)
+        try:
+            if self.process == "workflow":
+                for task_id in process.workflow():
+                    if self._deps_failed(task_id) and not self._should_continue_on_dep_failure(task_id):
+                        self.tasks[task_id].status = "failed"
+                        continue
                     self.run_task(task_id)
-                    task_id = gen.send(task_id)
-            except StopIteration:
-                pass
+            elif self.process == "sequential":
+                for task_id in process.sequential():
+                    self.run_task(task_id)
+            elif self.process == "hierarchical":
+                # See arun_all_tasks: capture the last real task id before the
+                # synthetic manager_task is injected so the return path doesn't
+                # surface the Manager's own generic output.
+                self._last_real_task_id = self._last_hierarchical_task_id()
+                # Drive the generator manually so the real id assigned to the yielded
+                # synthetic manager_task is sent back via .send(). A plain `for` only
+                # calls __next__() (i.e. send(None)), leaving manager_task_id
+                # permanently None and defeating the generator's self-delegation guard.
+                gen = process.hierarchical()
+                try:
+                    task_id = next(gen)
+                    while True:
+                        if isinstance(task_id, Task):
+                            task_id = self.add_task(task_id)
+                        self.run_task(task_id)
+                        task_id = gen.send(task_id)
+                except StopIteration:
+                    pass
+        except _TaskStopped as stopped:
+            self._team_stopped = True
+            logger.info(f"Stopping team execution: {stopped}")
 
     def to_graph(self) -> Dict[str, Any]:
         """This team's definition as graph data (``praisonai.graph/1``).
@@ -3040,7 +3207,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         }
         
         # By default, return only the final agent's response
-        if not return_dict:
+        if not return_dict and not getattr(self, "_team_stopped", False):
             # Prefer the tracked last real task id (set by hierarchical runs so
             # the synthetic manager_task never masks the real final result);
             # otherwise fall back to the last task in insertion order.
@@ -3090,7 +3257,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """Snapshot per-task run state so a batch can restore it afterwards.
 
         Captures the fields that ``run_task``/``arun_task`` mutate during a run
-        (``status``, ``result``, ``retry_count``) plus caller-defined
+        (``status``, ``result``, ``retry_count``, validation feedback) plus caller-defined
         ``variables``, keeping the public Task API backward-compatible.
         ``propagated`` records whether those variables were copied from the
         team's ``variables`` so a restore keeps that ownership tracking.
@@ -3103,6 +3270,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 "status": getattr(task, "status", None),
                 "result": getattr(task, "result", None),
                 "retry_count": getattr(task, "retry_count", None),
+                "validation_feedback": getattr(task, "validation_feedback", None),
+                "non_fatal_errors": list(getattr(task, "non_fatal_errors", None) or []),
                 "variables": variables,
                 "propagated": variables is not None and propagated.get(task_id) is variables,
             }
@@ -3120,6 +3289,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         for task in self.tasks.values():
             task.status = "not started"
             task.result = None
+            task.validation_feedback = None
+            task.non_fatal_errors = []
             if hasattr(task, "retry_count"):
                 task.retry_count = 0
             task.variables = {}
@@ -3155,6 +3326,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             for task_id, task in self.tasks.items():
                 task.status = "not started"
                 task.result = None
+                task.validation_feedback = None
+                task.non_fatal_errors = []
                 if hasattr(task, "retry_count"):
                     task.retry_count = 0
                 if task_id in propagated and getattr(task, "variables", None) is propagated[task_id]:
@@ -3179,6 +3352,8 @@ class AgentTeam(SpawnAnnounceProtocol):
                 continue
             task.status = state["status"]
             task.result = state["result"]
+            task.validation_feedback = state["validation_feedback"]
+            task.non_fatal_errors = list(state.get("non_fatal_errors") or [])
             if state["retry_count"] is not None:
                 task.retry_count = state["retry_count"]
             task.variables = state["variables"]
@@ -3529,6 +3704,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             if task is None:
                 continue
             task.status = state.get("status") or getattr(task, "status", "not started")
+            task.validation_feedback = None
             if state.get("result") is not None:
                 # The checkpoint reduced a TaskOutput to text; a remaining task
                 # that consumes this predecessor through workflow dependencies or
@@ -4469,7 +4645,11 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         # Store original tasks and build plan-step tasks via the shared helper
         # so start() and astart() always construct identical plan tasks.
+        self._team_stopped = False
+        self._graceful_after_stop = set()
         original_tasks = self.tasks.copy()
+        from ..errors import BudgetExceededError
+
         self._build_plan_tasks(plan, original_tasks)
         
         # Step 5: Execute tasks using the proper Task execution system
@@ -4502,6 +4682,12 @@ class AgentTeam(SpawnAnnounceProtocol):
                     console.print("[green]   ✅ Completed[/green]")
                 else:
                     console.print(f"[yellow]   ⚠️ Task status: {task.status}[/yellow]")
+            except _TaskStopped:
+                self._team_stopped = True
+                break
+            except (InterruptedError, BudgetExceededError, asyncio.CancelledError):
+                self._restore_plan_tasks(original_tasks)
+                raise
             except Exception as e:
                 console.print(f"[red]   ❌ Error: {e}[/red]")
                 logger.error(f"Error executing plan task {task_id}: {e}")
@@ -4514,6 +4700,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         # Keep plan-step tasks/results under _plan_tasks for introspection,
         # then restore the user's original task set as the canonical self.tasks.
+        self._restore_plan_tasks(original_tasks)
+
+    def _restore_plan_tasks(self, original_tasks):
         self._plan_tasks = self.tasks
         self.tasks = original_tasks
         with self._task_id_lock:
@@ -4631,7 +4820,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         except Exception:
             logger.debug("Could not emit plan_created trace event", exc_info=True)
 
+        self._team_stopped = False
+        self._graceful_after_stop = set()
         original_tasks = self.tasks.copy()
+        from ..errors import BudgetExceededError
+
         self._build_plan_tasks(plan, original_tasks)
 
         for i, (task_id, task) in enumerate(list(self.tasks.items())):
@@ -4641,15 +4834,16 @@ class AgentTeam(SpawnAnnounceProtocol):
                 await self.arun_task(task_id)
                 if task.status == "completed" and i < len(self._todo_list.items):
                     self._todo_list.complete(self._todo_list.items[i].id)
+            except _TaskStopped:
+                self._team_stopped = True
+                break
+            except (InterruptedError, BudgetExceededError, asyncio.CancelledError):
+                self._restore_plan_tasks(original_tasks)
+                raise
             except Exception as e:
                 logger.error(f"Error executing plan task {task_id}: {e}")
 
-        self._plan_tasks = self.tasks
-        self.tasks = original_tasks
-        with self._task_id_lock:
-            self.task_id_counter = (
-                max(original_tasks.keys()) + 1 if original_tasks else 0
-            )
+        self._restore_plan_tasks(original_tasks)
 
     # Resource Lifecycle Management
     def close(self) -> None:

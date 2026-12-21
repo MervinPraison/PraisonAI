@@ -254,7 +254,7 @@ class Process:
             new_tasks = []
 
             if file_ext == ".csv":
-                with open(loop_task.input_file, "r", encoding="utf-8") as f:
+                with open(loop_task.input_file, "r", encoding="utf-8-sig") as f:
                     reader = csv.reader(f, quotechar='"', escapechar='\\')
                     previous_task = None
                     task_count = 0
@@ -320,7 +320,7 @@ class Process:
                     logger.info(f"Created {task_count} subtasks from CSV file for {loop_task.name}")
             else:
                 # Handle text files
-                with open(loop_task.input_file, "r", encoding="utf-8") as f:
+                with open(loop_task.input_file, "r", encoding="utf-8-sig") as f:
                     lines = f.read().splitlines()
                     previous_task = None
                     for i, line in enumerate(lines):
@@ -1099,10 +1099,14 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             task = self.tasks[task_id]
             if task.status == "failed":
                 continue  # Skip failed tasks
-            # Check if any context dependency failed
+            # Check if any context dependency failed without opting into continue
             if hasattr(task, 'context') and task.context:
                 deps_failed = any(
                     self.tasks[dep.id].status == "failed"
+                    and not (
+                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
+                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
+                    )
                     for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
                 )
                 # Honor per-task graceful-degradation flags: a task that opted
@@ -1784,10 +1788,14 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             task = self.tasks[task_id]
             if task.status == "failed":
                 continue  # Skip failed tasks
-            # Check if any context dependency failed
+            # Check if any context dependency failed without opting into continue
             if hasattr(task, 'context') and task.context:
                 deps_failed = any(
                     self.tasks[dep.id].status == "failed"
+                    and not (
+                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
+                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
+                    )
                     for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
                 )
                 # Honor per-task graceful-degradation flags: a task that opted

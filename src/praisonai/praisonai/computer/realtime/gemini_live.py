@@ -42,6 +42,37 @@ class GeminiLiveConfig:
     output_audio_rate: int = 24000
 
 
+class _AiohttpWSAdapter:
+    """Thin adapter exposing ``send``/``recv``/``close`` over an ``aiohttp`` WebSocket."""
+
+    def __init__(self, session: Any, ws: Any, ws_msg_type: Any) -> None:
+        self._session = session
+        self._ws = ws
+        self._WSMsgType = ws_msg_type
+
+    async def send(self, data: Any) -> None:
+        if isinstance(data, (bytes, bytearray)):
+            await self._ws.send_bytes(bytes(data))
+        else:
+            await self._ws.send_str(str(data))
+
+    async def recv(self) -> Any:
+        msg = await self._ws.receive()
+        if msg.type in (self._WSMsgType.TEXT, self._WSMsgType.BINARY):
+            return msg.data
+        if msg.type in (self._WSMsgType.CLOSE, self._WSMsgType.CLOSING, self._WSMsgType.CLOSED):
+            return None
+        if msg.type == self._WSMsgType.ERROR:
+            raise ConnectionError(f"aiohttp WebSocket error: {self._ws.exception()}")
+        return None
+
+    async def close(self) -> None:
+        try:
+            await self._ws.close()
+        finally:
+            await self._session.close()
+
+
 class GeminiLiveSession:
     """Gemini Live multimodal realtime session implementing ``RealtimeSessionProtocol``.
 
@@ -172,20 +203,38 @@ class GeminiLiveSession:
                 logger.warning("Failed to release modifiers on disconnect: %s", exc)
 
     async def _open_websocket(self) -> Any:
+        api_key = self.config.api_key or os.environ.get("GEMINI_API_KEY") or ""
+        url = f"{self.config.endpoint}?key={api_key}" if api_key else self.config.endpoint
         try:
             import websockets  # type: ignore
+
+            ws = await websockets.connect(url)
+            self._transport = ws
+            self._owns_transport = True
+            return ws
+        except ImportError:
+            pass
+
+        try:
+            import aiohttp
         except ImportError as exc:
             self.state = "disconnected"
             raise ImportError(
-                "websockets is required for live Gemini connections. "
+                "websockets or aiohttp is required for live Gemini connections. "
                 "Install with: pip install websockets"
             ) from exc
-        api_key = self.config.api_key or os.environ.get("GEMINI_API_KEY") or ""
-        url = f"{self.config.endpoint}?key={api_key}" if api_key else self.config.endpoint
-        ws = await websockets.connect(url)
-        self._transport = ws
+
+        session = aiohttp.ClientSession()
+        try:
+            ws = await session.ws_connect(url)
+        except Exception:
+            await session.close()
+            self.state = "disconnected"
+            raise
+        adapter = _AiohttpWSAdapter(session, ws, aiohttp.WSMsgType)
+        self._transport = adapter
         self._owns_transport = True
-        return ws
+        return adapter
 
     async def _close_transport(self) -> None:
         if self._transport is not None:

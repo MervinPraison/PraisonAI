@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::driver::CapturedFrame;
+use crate::driver::{CapturedFrame, DisplayInfo, NormalizedRect};
 
 /// UIA `UIA_BoundingRectanglePropertyId` (`30001`).
 pub const UIA_BOUNDING_RECTANGLE_PROPERTY_ID: i32 = 30_001;
@@ -37,6 +37,19 @@ pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50_032;
 
 /// Win32 `ES_PASSWORD` edit control window style bit (`0x0020`).
 pub const ES_PASSWORD_STYLE_BIT: u32 = 0x0020;
+
+/// Maximum UIA nodes inspected during a foreground window password scan.
+pub const MAX_UIA_SECURE_SCAN_NODES: usize = 4096;
+
+/// Wall-clock deadline (ms) for a Windows UIA password scan before failing closed (`truncated = true`).
+pub const UIA_SECURE_SCAN_DEADLINE_MS: u64 = 250;
+
+/// Result of scanning the active Windows window via UI Automation for password/credential controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiaPasswordScanResult {
+    pub nodes: Vec<UiaNodeSnapshot>,
+    pub truncated: bool,
+}
 
 /// COM apartment threading model for UI Automation workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +314,63 @@ pub fn mask_uia_password_rects(
     )
 }
 
+/// Convert physical virtual-desktop [`UiaRect`] password nodes into `NORM1000` rectangles
+/// normalized against `display`'s physical pixel dimensions (`pixel_width` × `pixel_height`,
+/// falling back to `width_pt * scale_factor` or `frame_width` × `frame_height` if zero).
+///
+/// Using physical pixels for both numerator and denominator keeps reported `masked_secure_rects`
+/// aligned with the redacted framebuffer pixels across 100%, 150%, and 200% Windows DPI scaling.
+pub fn uia_password_rects_to_norm1000(
+    nodes: &[UiaNodeSnapshot],
+    display: Option<&DisplayInfo>,
+    frame_width: u32,
+    frame_height: u32,
+) -> Vec<NormalizedRect> {
+    let (origin_x, origin_y, phys_w, phys_h) = match display {
+        Some(d) => {
+            let scale = if d.scale_factor.is_finite() && d.scale_factor > 0.0 {
+                d.scale_factor
+            } else {
+                1.0
+            };
+            let ox = if d.origin_x.is_finite() { d.origin_x } else { 0.0 };
+            let oy = if d.origin_y.is_finite() { d.origin_y } else { 0.0 };
+            let pw = if d.pixel_width > 0 {
+                f64::from(d.pixel_width)
+            } else if d.width_pt.is_finite() && d.width_pt > 0.0 {
+                d.width_pt * scale
+            } else {
+                f64::from(frame_width)
+            };
+            let ph = if d.pixel_height > 0 {
+                f64::from(d.pixel_height)
+            } else if d.height_pt.is_finite() && d.height_pt > 0.0 {
+                d.height_pt * scale
+            } else {
+                f64::from(frame_height)
+            };
+            (ox, oy, pw, ph)
+        }
+        None => (0.0, 0.0, f64::from(frame_width), f64::from(frame_height)),
+    };
+
+    nodes
+        .iter()
+        .filter(|node| is_password_uia_node(node))
+        .filter_map(|node| node.bounding_rect)
+        .filter_map(|r| {
+            NormalizedRect::from_logical_bounds(
+                f64::from(r.x) - origin_x,
+                f64::from(r.y) - origin_y,
+                f64::from(r.width),
+                f64::from(r.height),
+                phys_w,
+                phys_h,
+            )
+        })
+        .collect()
+}
+
 /// Query whether the currently focused Windows UI Automation element is a password control.
 ///
 /// Runs inside a dedicated `COINIT_MULTITHREADED` COM apartment on a short-lived worker thread
@@ -391,6 +461,258 @@ fn query_focused_password_in_mta() -> bool {
         bounding_rect: None,
     };
     is_password_uia_node(&snapshot)
+}
+
+/// Scan a specific Windows `HWND` (when `target_hwnd` is `Some`) or the foreground window
+/// (when `None`) via a dedicated MTA COM `CUIAutomation` worker thread for password/credential
+/// controls whose bounding rectangles must be redacted before JPEG encoding.
+///
+/// Enforces:
+/// - `IsHungAppWindow` pre-check before touching COM.
+/// - Single-flight `AtomicBool` guard with an RAII drop guard so wedged UIA providers never
+///   cause worker thread pile-up across consecutive capture calls.
+/// - Hard [`UIA_SECURE_SCAN_DEADLINE_MS`] timeout returning `truncated: true` fail-closed.
+#[cfg(windows)]
+pub fn scan_window_password_nodes_windows(target_hwnd: Option<isize>) -> UiaPasswordScanResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsHungAppWindow};
+
+    static UIA_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    struct ScanInFlightGuard;
+    impl Drop for ScanInFlightGuard {
+        fn drop(&mut self) {
+            UIA_SCAN_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    let hwnd: HWND = match target_hwnd {
+        Some(raw) if raw != 0 => raw as HWND,
+        Some(_) => {
+            return UiaPasswordScanResult {
+                nodes: Vec::new(),
+                truncated: true,
+            };
+        }
+        None => unsafe { GetForegroundWindow() },
+    };
+    if hwnd.is_null() {
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: target_hwnd.is_some(),
+        };
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        };
+    }
+
+    if UIA_SCAN_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        };
+    }
+
+    let hwnd_raw = hwnd as usize;
+    let include_focused_fallback = target_hwnd.is_none();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("praisonai-uia-scan-mta".to_string())
+        .spawn(move || {
+            let _guard = ScanInFlightGuard;
+            let res = scan_window_password_nodes_in_mta(hwnd_raw, include_focused_fallback);
+            let _ = tx.send(res);
+        });
+    if spawned.is_err() {
+        UIA_SCAN_IN_FLIGHT.store(false, Ordering::Release);
+        return UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        };
+    }
+
+    match rx.recv_timeout(Duration::from_millis(UIA_SECURE_SCAN_DEADLINE_MS)) {
+        Ok(res) => res,
+        Err(_) => UiaPasswordScanResult {
+            nodes: Vec::new(),
+            truncated: true,
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn scan_window_password_nodes_windows(_target_hwnd: Option<isize>) -> UiaPasswordScanResult {
+    UiaPasswordScanResult::default()
+}
+
+#[cfg(windows)]
+fn snapshot_from_uia_element(
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> UiaNodeSnapshot {
+    let cached_is_password = unsafe { el.CachedIsPassword() }.ok().map(|b| b.as_bool());
+    let control_type_id = unsafe { el.CachedControlType() }.map(|ct| ct.0).unwrap_or(0);
+    let name = unsafe { el.CachedName() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let automation_id = unsafe { el.CachedAutomationId() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let class_name = unsafe { el.CachedClassName() }
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let bounding_rect = unsafe { el.CachedBoundingRectangle() }
+        .ok()
+        .and_then(|r| UiaRect::from_ltrb(r.left, r.top, r.right, r.bottom));
+
+    UiaNodeSnapshot {
+        cached_is_password,
+        control_type_id,
+        name,
+        automation_id,
+        class_name,
+        aria_role: None,
+        win32_style_bits: 0,
+        bounding_rect,
+    }
+}
+
+#[cfg(windows)]
+fn scan_window_password_nodes_in_mta(
+    hwnd_raw: usize,
+    include_focused_fallback: bool,
+) -> UiaPasswordScanResult {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+        UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId,
+        UIA_NamePropertyId,
+    };
+
+    struct ComMtaGuard(bool);
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com_guard = ComMtaGuard(hr.is_ok());
+
+    let automation: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+            Ok(a) => a,
+            Err(_) => {
+                return UiaPasswordScanResult {
+                    nodes: Vec::new(),
+                    truncated: true,
+                };
+            }
+        };
+
+    let cache_req = match unsafe { automation.CreateCacheRequest() } {
+        Ok(r) => r,
+        Err(_) => {
+            return UiaPasswordScanResult {
+                nodes: Vec::new(),
+                truncated: true,
+            };
+        }
+    };
+    let _ = unsafe { cache_req.AddProperty(UIA_IsPasswordPropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_BoundingRectanglePropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_ControlTypePropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_NamePropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_AutomationIdPropertyId) };
+    let _ = unsafe { cache_req.AddProperty(UIA_ClassNamePropertyId) };
+
+    let mut nodes = Vec::new();
+    let mut truncated = false;
+    let deadline = Instant::now() + Duration::from_millis(UIA_SECURE_SCAN_DEADLINE_MS);
+
+    // On unscoped foreground scans, also inspect the focused element in case focus lives in an
+    // owned popup/dialog HWND. For scoped single-window captures, stay strictly within target HWND.
+    if include_focused_fallback {
+        if let Ok(focused) = unsafe { automation.GetFocusedElementBuildCache(&cache_req) } {
+            let snap = snapshot_from_uia_element(&focused);
+            if is_password_uia_node(&snap) && snap.bounding_rect.is_some() {
+                nodes.push(snap);
+            }
+        }
+    }
+
+    let walker = match unsafe { automation.ControlViewWalker() } {
+        Ok(w) => w,
+        Err(_) => {
+            return UiaPasswordScanResult {
+                nodes,
+                truncated: true,
+            };
+        }
+    };
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let root = match unsafe { automation.ElementFromHandleBuildCache(hwnd, &cache_req) } {
+        Ok(el) => el,
+        Err(_) => {
+            return UiaPasswordScanResult {
+                nodes,
+                truncated: true,
+            };
+        }
+    };
+
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+
+    while let Some(el) = stack.pop() {
+        if visited >= MAX_UIA_SECURE_SCAN_NODES || Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        visited += 1;
+
+        let snap = snapshot_from_uia_element(&el);
+        if is_password_uia_node(&snap) && snap.bounding_rect.is_some() {
+            let duplicate = nodes.iter().any(|existing| existing.bounding_rect == snap.bounding_rect);
+            if !duplicate {
+                nodes.push(snap);
+            }
+        }
+
+        if let Ok(mut child) = unsafe { walker.GetFirstChildElementBuildCache(&el, &cache_req) } {
+            loop {
+                if stack.len() + visited >= MAX_UIA_SECURE_SCAN_NODES || Instant::now() >= deadline
+                {
+                    truncated = true;
+                    break;
+                }
+                let next = unsafe { walker.GetNextSiblingElementBuildCache(&child, &cache_req) };
+                stack.push(child);
+                match next {
+                    Ok(sibling) => child = sibling,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    UiaPasswordScanResult { nodes, truncated }
 }
 
 #[cfg(test)]
@@ -543,5 +865,78 @@ mod tests {
         // Masked frame still encodes cleanly to valid JPEG.
         let jpeg = frame.encode_jpeg(72).expect("encode masked BGRA frame");
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+    }
+
+    #[test]
+    fn uia_password_rects_to_norm1000_scales_accurately_at_150_and_200_percent_dpi() {
+        // 150% DPI display: 2880x1620 physical pixels, 1920x1080 logical points.
+        let disp_150 = DisplayInfo {
+            id: "display-150".to_string(),
+            numeric_id: 1,
+            name: "150%".to_string(),
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            pixel_width: 2880,
+            pixel_height: 1620,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let node_150 = UiaNodeSnapshot {
+            cached_is_password: Some(true),
+            control_type_id: UIA_EDIT_CONTROL_TYPE_ID,
+            name: "Password".to_string(),
+            automation_id: "pw".to_string(),
+            class_name: "Edit".to_string(),
+            aria_role: None,
+            win32_style_bits: 0,
+            // Center half in physical pixels: (720, 405, 1440, 810).
+            bounding_rect: Some(UiaRect::new(720, 405, 1440, 810)),
+        };
+        let rects_150 = uia_password_rects_to_norm1000(&[node_150], Some(&disp_150), 2880, 1620);
+        assert_eq!(rects_150.len(), 1);
+        assert!((rects_150[0].x - 250.0).abs() < 1e-6);
+        assert!((rects_150[0].y - 250.0).abs() < 1e-6);
+        assert!((rects_150[0].width - 500.0).abs() < 1e-6);
+        assert!((rects_150[0].height - 500.0).abs() < 1e-6);
+        // Round-trip back to physical pixels matches original UIA rect exactly.
+        assert_eq!(rects_150[0].to_pixel_bounds(2880, 1620), (720, 405, 1440, 810));
+
+        // 200% DPI display on negative left monitor origin (-3840, 0): 3840x2160 px, 1920x1080 pt.
+        let disp_200 = DisplayInfo {
+            id: "display-200".to_string(),
+            numeric_id: 2,
+            name: "200%".to_string(),
+            origin_x: -3840.0,
+            origin_y: 0.0,
+            width_pt: 1920.0,
+            height_pt: 1080.0,
+            pixel_width: 3840,
+            pixel_height: 2160,
+            scale_factor: 2.0,
+            is_primary: false,
+        };
+        let node_200 = UiaNodeSnapshot {
+            cached_is_password: Some(true),
+            control_type_id: UIA_EDIT_CONTROL_TYPE_ID,
+            name: "Password".to_string(),
+            automation_id: "pw".to_string(),
+            class_name: "Edit".to_string(),
+            aria_role: None,
+            win32_style_bits: 0,
+            // Relative physical pixel (960, 540, 1920, 1080) -> virtual (-2880, 540).
+            bounding_rect: Some(UiaRect::new(-2880, 540, 1920, 1080)),
+        };
+        let rects_200 = uia_password_rects_to_norm1000(&[node_200], Some(&disp_200), 3840, 2160);
+        assert_eq!(rects_200.len(), 1);
+        assert!((rects_200[0].x - 250.0).abs() < 1e-6);
+        assert!((rects_200[0].y - 250.0).abs() < 1e-6);
+        assert!((rects_200[0].width - 500.0).abs() < 1e-6);
+        assert!((rects_200[0].height - 500.0).abs() < 1e-6);
+        assert_eq!(
+            rects_200[0].to_pixel_bounds(3840, 2160),
+            (960, 540, 1920, 1080)
+        );
     }
 }

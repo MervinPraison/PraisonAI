@@ -108,8 +108,8 @@ pub fn lookup_virtual_keycode(key: &str, layout: KeyLayout) -> Option<KeyLookupR
         "forwarddelete" | "del" => Some(0x75),
         "home" => Some(0x73),
         "end" => Some(0x77),
-        "pageup" => Some(0x74),
-        "pagedown" => Some(0x79),
+        "pageup" | "page_up" => Some(0x74),
+        "pagedown" | "page_down" => Some(0x79),
         "left" | "arrowleft" => Some(0x7B),
         "right" | "arrowright" => Some(0x7C),
         "down" | "arrowdown" => Some(0x7D),
@@ -135,6 +135,29 @@ pub fn lookup_virtual_keycode(key: &str, layout: KeyLayout) -> Option<KeyLookupR
         return Some(KeyLookupResult {
             keycode,
             needs_shift: false,
+            is_dead_key: false,
+        });
+    }
+
+    // Named punctuation / symbol aliases (including shifted ANSI US symbols).
+    let named_punct = match lower.as_str() {
+        "plus" | "+" => Some((0x18, true)),
+        "minus" | "-" => Some((0x1B, false)),
+        "equal" | "=" => Some((0x18, false)),
+        "underscore" | "_" => Some((0x1B, true)),
+        "colon" | ":" => Some((0x29, true)),
+        "question" | "?" => Some((0x2C, true)),
+        "exclam" | "!" => Some((0x12, true)),
+        "at" | "@" => Some((0x13, true)),
+        "hash" | "#" => Some((0x14, true)),
+        "slash" | "/" => Some((0x2C, false)),
+        "backslash" | "\\" => Some((0x2A, false)),
+        _ => None,
+    };
+    if let Some((keycode, needs_shift)) = named_punct {
+        return Some(KeyLookupResult {
+            keycode,
+            needs_shift,
             is_dead_key: false,
         });
     }
@@ -352,5 +375,47 @@ mod tests {
         );
         assert!(should_use_unicode_fallback('漢', KeyLayout::JisCjk));
         assert!(should_use_unicode_fallback('゛', KeyLayout::JisCjk));
+    }
+
+    #[test]
+    fn extended_navigation_and_punctuation_key_aliases_resolve() {
+        let cases = [
+            ("page_up", 0x74, false),
+            ("pageup", 0x74, false),
+            ("page_down", 0x79, false),
+            ("pagedown", 0x79, false),
+            ("plus", 0x18, true),
+            ("+", 0x18, true),
+            ("minus", 0x1B, false),
+            ("-", 0x1B, false),
+            ("equal", 0x18, false),
+            ("=", 0x18, false),
+            ("underscore", 0x1B, true),
+            ("_", 0x1B, true),
+            ("colon", 0x29, true),
+            (":", 0x29, true),
+            ("question", 0x2C, true),
+            ("?", 0x2C, true),
+            ("exclam", 0x12, true),
+            ("!", 0x12, true),
+            ("at", 0x13, true),
+            ("@", 0x13, true),
+            ("hash", 0x14, true),
+            ("#", 0x14, true),
+            ("slash", 0x2C, false),
+            ("/", 0x2C, false),
+            ("backslash", 0x2A, false),
+            ("\\", 0x2A, false),
+        ];
+
+        for (name, expected_code, expected_shift) in cases {
+            let res = lookup_virtual_keycode(name, KeyLayout::AnsiUs)
+                .unwrap_or_else(|| panic!("expected keycode for `{name}`"));
+            assert_eq!(res.keycode, expected_code, "keycode mismatch for `{name}`");
+            assert_eq!(
+                res.needs_shift, expected_shift,
+                "needs_shift mismatch for `{name}`"
+            );
+        }
     }
 }
