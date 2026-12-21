@@ -121,8 +121,13 @@ def test_stream_fallback_preserves_markdown_newlines_and_indentation_byte_for_by
 
 
 # 2. Reasoning model param normalization on initial + post-tool follow-up streams
-@pytest.mark.parametrize("model_name", ["gpt-6.2-sol", "o3"])
-def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_models(model_name):
+@pytest.mark.parametrize(
+    "model_name, expected_effort",
+    [("gpt-6-luna", "none"), ("gpt-6.2-sol", None), ("o3", None)],
+)
+def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_models(
+    model_name, expected_effort
+):
     def double(n: int) -> int:
         """Double a number."""
         return n * 2
@@ -143,16 +148,11 @@ def test_start_stream_normalizes_initial_and_followup_params_for_reasoning_model
 
     assert out == "8"
     assert len(recorder.requests) == 2
-    from praisonaiagents.llm.model_capabilities import is_gpt6_model
-
     for req in recorder.requests:
         assert "max_tokens" not in req
         assert req.get("max_completion_tokens") == 256
-        if is_gpt6_model(model_name):
-            # GPT-6 Chat Completions requires reasoning_effort="none" when tools or
-            # custom sampling are passed without an explicit non-none effort.
-            assert req.get("reasoning_effort") == "none"
-        else:
+        assert req.get("reasoning_effort") == expected_effort
+        if expected_effort is None:
             assert "temperature" not in req
             assert "top_p" not in req
 
