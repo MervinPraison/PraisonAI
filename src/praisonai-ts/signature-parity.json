@@ -8,11 +8,11 @@
         "exact": 29,
         "flattened": 3,
         "mismatches": 8,
-        "missing": 0,
-        "params": 42,
+        "missing": 1,
+        "params": 43,
         "ts_only": 14,
         "ts_total": 62,
-        "waived": 8
+        "waived": 9
       },
       "params": [
         {
@@ -1202,10 +1202,30 @@
           "type_text": "Optional[str]",
           "waived": null,
           "warnings": []
+        },
+        {
+          "canonical": "expandPromptVariables",
+          "default": false,
+          "default_kind": "literal",
+          "gap": {
+            "detail": "is missing from TypeScript (looked for `expandPromptVariables`)",
+            "kind": "missing"
+          },
+          "kind": "keyword",
+          "match": "missing",
+          "name": "expand_prompt_variables",
+          "required": false,
+          "ts": null,
+          "ts_members": null,
+          "ts_name": null,
+          "type_class": "boolean",
+          "type_text": "bool",
+          "waived": "Agent.__init__.expand_prompt_variables",
+          "warnings": []
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:634",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:653",
         "resolved_class": "Agent"
       },
       "ts_only": [
@@ -1817,7 +1837,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4853",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:4861",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1896,7 +1916,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1135",
+        "location": "src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1170",
         "resolved_class": "ExecutionMixin"
       },
       "ts_only": [
@@ -7470,12 +7490,12 @@
     "exact": 123,
     "flattened": 3,
     "mismatches": 30,
-    "missing": 2,
-    "params": 228,
+    "missing": 3,
+    "params": 229,
     "surfaces": 17,
     "ts_only": 85,
     "ts_total": 319,
-    "waived": 32
+    "waived": 33
   },
   "waivers": [
     {
@@ -7491,6 +7511,13 @@
       "key": "Agent.__init__.caching",
       "owner": "praisonai-ts",
       "reason": "Both SDKs default to NO caching, by different routes. Python's `caching=None` resolves to `CachingConfig(enabled=True)` and assigns `self.cache = True`, but `Agent.cache` is written and never read anywhere in praisonaiagents, so the default caches nothing; TS defaults `cache` to false, which its response cache honours. Aligning the literal would turn caching ON in TS and diverge from Python's observable behaviour, so the difference is deliberate. Pinned by tests/unit/agent/parity-waiver-gaps.test.ts (\"caching default\")."
+    },
+    {
+      "expires": null,
+      "issue": null,
+      "key": "Agent.__init__.expand_prompt_variables",
+      "owner": "praisonai-ts",
+      "reason": "Python-only deprecation opt-in for the runtime prompt-variable expansion (#7570). It keeps the historical {{var}} expansion of explicit user prompts available for one deprecation cycle; the TS SDK never expanded runtime prompts, so it has no prior behaviour to preserve and the flag would be a no-op there. Remove when the Python opt-in is dropped."
     },
     {
       "expires": null,

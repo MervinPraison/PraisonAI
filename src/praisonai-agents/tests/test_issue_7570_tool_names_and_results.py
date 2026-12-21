@@ -104,6 +104,16 @@ class TestIndexTools:
         table = index_tools([search_crm, WebSearchTool(), FileSearchTool(vector_store_ids=["vs_1"])])
         assert table == {"search_crm": search_crm}
 
+    def test_duck_typed_mcp_container_is_skipped(self):
+        # Objects that expose to_openai_tool() without a local name (tests,
+        # wrappers) are forwarded by the formatter, not dispatched by name.
+        class MockMCPTool:
+            def to_openai_tool(self):
+                return {"type": "function", "function": {"name": "mcp_search"}}
+
+        table = index_tools([search_crm, MockMCPTool()])
+        assert table == {"search_crm": search_crm}
+
 
 def search_crm_alias(query: str) -> str:
     """Alias registered under the same name as search_crm."""

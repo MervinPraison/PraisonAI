@@ -24,6 +24,12 @@ waivers:
       which its response cache honours. Aligning the literal would turn caching ON in TS and diverge from
       Python's observable behaviour, so the difference is deliberate. Pinned by tests/unit/agent/parity-waiver-gaps.test.ts
       ("caching default").
+  Agent.__init__.expand_prompt_variables:
+    owner: praisonai-ts
+    reason: Python-only deprecation opt-in for the runtime prompt-variable expansion (#7570). It keeps
+      the historical {{var}} expansion of explicit user prompts available for one deprecation cycle;
+      the TS SDK never expanded runtime prompts, so it has no prior behaviour to preserve and the
+      flag would be a no-op there. Remove when the Python opt-in is dropped.
   Agent.__init__.goal:
     owner: praisonai-ts
     reason: Same value, resolved at a different moment. TS stores `config.goal || config.instructions`

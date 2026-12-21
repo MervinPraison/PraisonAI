@@ -571,13 +571,22 @@ def _is_tool_container(tool: Any) -> bool:
 
     MCP servers are passed inside ``tools=`` as containers; their individual
     tools are resolved by the MCP dispatch path, so they have no
-    model-facing name of their own and must not be validated here.
+    model-facing name of their own and must not be validated here. The same
+    applies to duck-typed MCP-like objects that expose ``to_openai_tool()``
+    without carrying a local name (tests, wrappers): the formatter forwards
+    their specs directly.
     """
     try:
         from ..mcp.mcp import MCP
     except ImportError:
-        return False
-    return isinstance(tool, MCP)
+        MCP = None
+    if MCP is not None and isinstance(tool, MCP):
+        return True
+    if callable(getattr(tool, "to_openai_tool", None)):
+        name = getattr(tool, "name", None) or getattr(tool, "__name__", None)
+        if not isinstance(name, str) or not name:
+            return True
+    return False
 
 
 def _is_provider_descriptor(tool: Any) -> bool:
