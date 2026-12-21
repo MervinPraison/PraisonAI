@@ -3807,14 +3807,128 @@ fn resolve_python(user_data: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
+/// Verify a candidate executable is a real file, executable and not
+/// world-writable on Unix, and not sitting inside a world-writable directory
+/// where another user could plant or overwrite a binary.
+fn is_trusted_executable(path: &Path) -> bool {
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !path.is_file() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 || mode & 0o002 != 0 {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = std::fs::metadata(parent) else {
+            return false;
+        };
+        parent_meta.permissions().mode() & 0o002 == 0
+    }
+}
+
+/// Strip inherited interpreter-poisoning variables and disable user-site
+/// packages so probes and pip repairs act strictly on the target venv.
+fn isolate_python_command(command: &mut std::process::Command) {
+    command
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONSTARTUP")
+        .env("PYTHONNOUSERSITE", "1");
+}
+
+/// Read installed `praisonai` / `praisonaiagents` versions from the engine venv.
+///
+/// Returns `None` when the probe subprocess itself failed to run or exited
+/// non-zero, distinguishing probe failure from a successful probe that found
+/// missing packages (`Some((None, None))`).
+fn probe_engine_package_versions(python: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut command = std::process::Command::new(python);
+    no_console(&mut command);
+    isolate_python_command(&mut command);
+    command.args([
+        "-c",
+        "import importlib.metadata as m\n\
+         for name in ('praisonai', 'praisonaiagents'):\n\
+         \ttry:\n\
+         \t\tprint(m.version(name))\n\
+         \texcept Exception:\n\
+         \t\tprint('')",
+    ]);
+    let out = command.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let praisonai = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let agents = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some((praisonai, agents))
+}
+
+/// Ensure `pip` is available in the engine venv before running the pip fallback.
+///
+/// Venvs created by `uv venv` omit `pip` by default, so bootstrap it via
+/// `python -m ensurepip --upgrade` when `python -m pip --version` fails.
+fn ensure_venv_pip(python: &Path) -> Result<(), String> {
+    let mut check = std::process::Command::new(python);
+    no_console(&mut check);
+    isolate_python_command(&mut check);
+    let has_pip = check
+        .args(["-m", "pip", "--version"])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if has_pip {
+        return Ok(());
+    }
+    let mut ensure = std::process::Command::new(python);
+    no_console(&mut ensure);
+    isolate_python_command(&mut ensure);
+    match ensure.args(["-m", "ensurepip", "--upgrade"]).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let err_line = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("ensurepip exited with an error")
+                .trim();
+            Err(format!("could not bootstrap pip via ensurepip: {err_line}"))
+        }
+        Err(e) => Err(format!("could not run ensurepip to bootstrap pip: {e}")),
+    }
+}
+
 /// Bring an existing venv up to the current `ENGINE_PACKAGES` if it drifted.
 ///
 /// Emits non-blocking `reconcile-status` events while running so the UI can
 /// surface package updates without stalling startup.
 fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle) -> bool {
     use praisonai_desktop_core::provision::{
-        deps_step, locate_uv, needs_reprovision, stamp_contents, stamp_path, uv_candidates, uv_env,
-        venv_python, Uv, ENGINE_PACKAGES,
+        deps_step, installed_below_engine_floors, locate_uv, needs_reprovision, pip_install_step,
+        stamp_contents, stamp_path, uv_candidates_with_path, uv_env, venv_python, Uv,
+        ENGINE_PACKAGES,
     };
     // Only reconcile the venv we own and provisioned. If startup picked some
     // other interpreter, its packages are not ours to rewrite.
@@ -3822,24 +3936,26 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
         return false;
     }
     let stamp = std::fs::read_to_string(stamp_path(data)).ok();
-    if !needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES) {
+    let stamp_drift = needs_reprovision(stamp.as_deref(), ENGINE_PACKAGES);
+    let needs_update = stamp_drift
+        || match probe_engine_package_versions(python) {
+            Some((praisonai_ver, agents_ver)) => {
+                installed_below_engine_floors(praisonai_ver.as_deref(), agents_ver.as_deref())
+            }
+            // Probe subprocess failed; treat as unknown rather than forcing a
+            // network reinstall on every launch when the stamp already matches.
+            None => false,
+        };
+    if !needs_update {
         return false;
     }
     let Some(home) = home_dir() else { return false };
     let platform = Platform::current();
-    let uv = match locate_uv(&uv_candidates(&home, data, platform), |p| p.is_file()) {
-        Uv::Found(p) => p,
-        // No uv means no first-run provision has completed; there is nothing to
-        // reconcile, and fetching one here would turn a normal launch into a
-        // download.
-        Uv::Fetch => return false,
-    };
-    let step = deps_step(&uv, data, ENGINE_PACKAGES, platform);
-    let mut command = std::process::Command::new(&step.program);
-    no_console(&mut command);
-    for (k, v) in uv_env(data) {
-        command.env(k, v);
-    }
+    let path_var = std::env::var_os("PATH");
+    let uv = locate_uv(
+        &uv_candidates_with_path(&home, data, platform, path_var.as_deref()),
+        is_trusted_executable,
+    );
     let _ = app.emit(
         "reconcile-status",
         serde_json::json!({
@@ -3851,25 +3967,95 @@ fn reconcile_engine_packages(data: &Path, python: &Path, app: &tauri::AppHandle)
     // and "starting…" restored before returning -- so no path out of here
     // leaves the tray claiming an update that has finished or never ran.
     praisonai_desktop_core::tray::set_engine_label(app, "Engine: updating\u{2026}");
-    let installed = match command.args(&step.args).output() {
-        Ok(out) if out.status.success() => {
-            // Only stamp on success: a failed install must be retried next
-            // launch, not silently recorded as done.
-            let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
-            let _ = app.emit(
-                "reconcile-status",
-                serde_json::json!({
-                    "state": "updated",
-                    "detail": "Packages up to date",
-                }),
-            );
-            true
+    let mut command = match uv {
+        Uv::Found(uv_path) => {
+            let step = deps_step(&uv_path, data, ENGINE_PACKAGES, platform);
+            let mut cmd = std::process::Command::new(&step.program);
+            no_console(&mut cmd);
+            for (k, v) in uv_env(data) {
+                cmd.env(k, v);
+            }
+            cmd.args(&step.args);
+            cmd
         }
+        // Upgrade path: the venv already exists. Fall back to that interpreter's
+        // pip instead of skipping repair just because uv is not in the usual dirs.
+        Uv::Fetch => {
+            if let Err(detail) = ensure_venv_pip(python) {
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                praisonai_desktop_core::tray::set_engine_label(app, "Engine: starting\u{2026}");
+                return false;
+            }
+            let step = pip_install_step(python, ENGINE_PACKAGES);
+            let mut cmd = std::process::Command::new(&step.program);
+            no_console(&mut cmd);
+            isolate_python_command(&mut cmd);
+            cmd.args(&step.args);
+            cmd
+        }
+    };
+    let installed = match command.output() {
+        Ok(out) if out.status.success() => match probe_engine_package_versions(python) {
+            Some((after_praisonai, after_agents))
+                if !installed_below_engine_floors(
+                    after_praisonai.as_deref(),
+                    after_agents.as_deref(),
+                ) =>
+            {
+                // Stamp only after installed versions actually meet the floors.
+                let _ = std::fs::write(stamp_path(data), stamp_contents(ENGINE_PACKAGES));
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "updated",
+                        "detail": "Packages up to date",
+                    }),
+                );
+                true
+            }
+            Some((after_praisonai, after_agents)) => {
+                let detail = format!(
+                    "packages still below floors after update (praisonai={}, praisonaiagents={})",
+                    after_praisonai.as_deref().unwrap_or("missing"),
+                    after_agents.as_deref().unwrap_or("missing")
+                );
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                false
+            }
+            None => {
+                let detail = "could not verify installed package versions after update";
+                eprintln!("[praisonai] {detail}");
+                let _ = app.emit(
+                    "reconcile-status",
+                    serde_json::json!({
+                        "state": "failed",
+                        "detail": detail,
+                    }),
+                );
+                false
+            }
+        },
         Ok(out) => {
             let err_line = String::from_utf8_lossy(&out.stderr)
                 .lines()
-                .last()
+                .rev()
+                .find(|l| !l.trim().is_empty())
                 .unwrap_or("")
+                .trim()
                 .to_string();
             eprintln!(
                 "[praisonai] package update failed, starting with what is installed: {err_line}"
@@ -3937,7 +4123,8 @@ async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightRe
     require_main_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         use praisonai_desktop_core::provision::{
-            free_disk_mb, locate_uv, probe_network_status, uv_candidates, Uv, MIN_FREE_DISK_MB,
+            free_disk_mb, locate_uv, probe_network_status, uv_candidates_with_path, Uv,
+            MIN_FREE_DISK_MB,
         };
 
         let platform = Platform::current();
@@ -3946,8 +4133,12 @@ async fn provision_preflight(window: tauri::WebviewWindow) -> Result<PreflightRe
 
         let free_mb = free_disk_mb(&data).unwrap_or(0);
         let disk_ok = free_mb >= MIN_FREE_DISK_MB;
+        let path_var = std::env::var_os("PATH");
         let has_uv = matches!(
-            locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()),
+            locate_uv(
+                &uv_candidates_with_path(&home, &data, platform, path_var.as_deref()),
+                is_trusted_executable,
+            ),
             Uv::Found(_)
         );
         let has_python = resolve_python(Some(&data)).is_ok();
@@ -4152,7 +4343,7 @@ async fn provision_engine(
 fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     use praisonai_desktop_core::provision::{
         load_checkpoint, locate_uv, plan_with_clear, save_checkpoint, should_clear_venv,
-        stamp_contents, stamp_path, step_pct_band, uv_candidates, uv_env, uv_installer,
+        stamp_contents, stamp_path, step_pct_band, uv_candidates_with_path, uv_env, uv_installer,
         venv_python, Uv, ENGINE_PACKAGES,
     };
 
@@ -4178,7 +4369,11 @@ fn provision_engine_blocking(app: &tauri::AppHandle) -> Result<String, String> {
     let mut checkpoint = load_checkpoint(&data);
     let mut current_pct: u8;
 
-    let uv = match locate_uv(&uv_candidates(&home, &data, platform), |p| p.is_file()) {
+    let path_var = std::env::var_os("PATH");
+    let uv = match locate_uv(
+        &uv_candidates_with_path(&home, &data, platform, path_var.as_deref()),
+        is_trusted_executable,
+    ) {
         Uv::Found(p) => {
             checkpoint.uv_done = true;
             let _ = save_checkpoint(&data, &checkpoint);
@@ -8692,5 +8887,80 @@ mod hotkey_tests {
         assert!(!b.is_null(), "Monitor 2 node bounds must not be wiped to null");
         assert!((b["x"].as_f64().unwrap() - 500.0).abs() < 1e-6);
         assert!((b["y"].as_f64().unwrap() - 500.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod uv_trust_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn is_trusted_executable_rejects_non_executable_and_world_writable_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("praison-trust-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let safe_dir = base.join("safe");
+        let world_dir = base.join("world");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::create_dir_all(&world_dir).unwrap();
+        std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let good_bin = safe_dir.join("uv");
+        std::fs::write(&good_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec = safe_dir.join("uv-nonexec");
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let world_writable_file = safe_dir.join("uv-world-writable");
+        std::fs::write(&world_writable_file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            &world_writable_file,
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+
+        let untrusted_bin = world_dir.join("uv");
+        std::fs::write(&untrusted_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&untrusted_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            is_trusted_executable(&good_bin),
+            "executable in 0755 dir must be trusted"
+        );
+        assert!(
+            !is_trusted_executable(&non_exec),
+            "non-executable file must be rejected"
+        );
+        assert!(
+            !is_trusted_executable(&world_writable_file),
+            "world-writable executable file must be rejected"
+        );
+        assert!(
+            !is_trusted_executable(&untrusted_bin),
+            "executable in world-writable dir must be rejected"
+        );
+        assert!(
+            !is_trusted_executable(&safe_dir),
+            "directory itself must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn probe_engine_package_versions_returns_none_when_subprocess_fails() {
+        let missing = std::env::temp_dir().join(format!(
+            "praison-nonexistent-python-{}",
+            std::process::id()
+        ));
+        assert!(
+            probe_engine_package_versions(&missing).is_none(),
+            "spawn failure must return None rather than Some((None, None))"
+        );
     }
 }
