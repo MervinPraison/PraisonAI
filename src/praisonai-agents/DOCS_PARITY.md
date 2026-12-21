@@ -18,7 +18,7 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 640 |
-| ✅ Agent | 22 | 64 | 20458 |
+| ✅ Agent | 22 | 64 | 20487 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3183 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 711 |
 | ✅ Approval | 1 | 9 | 4640 |
@@ -46,8 +46,8 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Gateway | 7 | 109 | 43620 |
 | ✅ Guardrails | 5 | 5 | 2967 |
 | ✅ Handoffs | 11 | 6 | 3007 |
-| ✅ Hooks | 2 | 9 | 5413 |
-| ✅ Image | 1 | 12 | 1848 |
+| ✅ Hooks | 2 | 9 | 5438 |
+| ✅ Image | 1 | 12 | 1850 |
 | ✅ Knowledge | 4 | 17 | 5494 |
 | ✅ LLM | 3 | 19 | 7453 |
 | ✅ Loops | 4 | 5 | 1616 |
@@ -78,10 +78,10 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tools | 12 | 135 | 45756 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1227 |
-| ✅ Video | 2 | 11 | 1472 |
+| ✅ Video | 2 | 11 | 1474 |
 | ✅ Vision | 2 | 1 | 329 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 10036 |
+| ✅ Workflows | 5 | 22 | 10076 |
 
 ## Documentation Without Features
 
