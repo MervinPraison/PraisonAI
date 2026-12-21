@@ -1747,31 +1747,28 @@ author: override-author
 class TestCLIToolsDoctor:
     """CLI tests for tools doctor command."""
     
-    @pytest.mark.parametrize("flags", [[], ["--json"]])
-    def test_console_tools_doctor_diagnoses_once(self, flags, monkeypatch, capsys, tmp_path):
-        import json
-        import sys
-
-        from praisonai.__main__ import main
-        from praisonai.templates.tools_doctor import ToolsDoctor
-
-        diagnosis = {
+    @pytest.fixture
+    def doctor_result(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        return {
             "praisonai_tools_installed": False,
             "praisonaiagents_installed": True,
             "builtin_tools": ["calculator"],
             "praisonai_tools_available": [],
             "custom_tools_dirs": [],
             "tool_dependencies": {},
-            "issues": [],
+            "issues": [{"severity": "warning", "message": "Optional tools unavailable"}],
         }
-        calls = []
 
-        def diagnose(_doctor):
-            calls.append(True)
-            return diagnosis
+    @pytest.mark.parametrize("flags", [[], ["--json"]])
+    def test_console_tools_doctor_diagnoses_once(self, flags, doctor_result, monkeypatch, capsys):
+        import sys
 
-        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-        monkeypatch.chdir(tmp_path)
+        from praisonai.__main__ import main
+        from praisonai.templates.tools_doctor import ToolsDoctor
+
+        diagnose = Mock(return_value=doctor_result)
         monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
         monkeypatch.setattr(sys, "argv", ["praisonai", "tools", "doctor", *flags])
 
@@ -1779,13 +1776,14 @@ class TestCLIToolsDoctor:
             main()
 
         assert exc.value.code == 0
-        assert len(calls) == 1
+        diagnose.assert_called_once_with()
         output = capsys.readouterr().out
         if flags:
-            assert json.loads(output) == diagnosis
+            assert json.loads(output) == doctor_result
         else:
             assert "PraisonAI Tools Doctor" in output
             assert "calculator" in output
+            assert "Optional tools unavailable" in output
 
     def test_tools_doctor_reports_missing_wrapper(self, monkeypatch):
         import sys
@@ -1798,7 +1796,23 @@ class TestCLIToolsDoctor:
         result = CliRunner().invoke(app, ["doctor"])
 
         assert result.exit_code == 1
-        assert "Install the full wrapper: pip install praisonai" in result.output
+        assert "Install the full wrapper: pip install praisonai" in result.stderr
+
+    def test_tools_doctor_exits_nonzero_when_diagnosis_fails(self, monkeypatch, tmp_path):
+        from praisonai.templates.tools_doctor import ToolsDoctor
+        from praisonai_code.cli.commands.tools import app
+        from typer.testing import CliRunner
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        diagnose = Mock(side_effect=RuntimeError("diagnostic probe failed"))
+        monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
+
+        result = CliRunner().invoke(app, ["doctor"])
+
+        assert result.exit_code == 1
+        assert "Error running diagnostics: diagnostic probe failed" in result.stdout
+        diagnose.assert_called_once_with()
 
     def test_cli_doctor_runs(self):
         """Test that CLI doctor command runs."""
@@ -1836,24 +1850,18 @@ class TestCLIToolsDoctor:
             assert "tools" in output.lower()
 
     @pytest.mark.parametrize("args", [[], ["--json"]])
-    def test_cli_doctor_diagnoses_once(self, args, capsys):
+    def test_cli_doctor_diagnoses_once(self, args, doctor_result, monkeypatch, capsys):
         """The doctor probe runs once; output and return value share it."""
-        from unittest.mock import patch
         from praisonai.cli.features.tools import ToolsHandler
         from praisonai.templates.tools_doctor import ToolsDoctor
 
-        real_diagnose = ToolsDoctor.diagnose
-        calls = []
+        diagnose = Mock(return_value=doctor_result)
+        monkeypatch.setattr(ToolsDoctor, "diagnose", diagnose)
 
-        def counting_diagnose(self):
-            calls.append(1)
-            return real_diagnose(self)
+        result = ToolsHandler().action_doctor(args)
 
-        with patch.object(ToolsDoctor, "diagnose", counting_diagnose):
-            result = ToolsHandler().action_doctor(args)
-
-        assert len(calls) == 1
-        assert "praisonai_tools_installed" in result
+        diagnose.assert_called_once_with()
+        assert result is doctor_result
         output = capsys.readouterr().out
         doctor = ToolsDoctor()
         expected = (
