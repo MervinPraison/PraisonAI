@@ -572,6 +572,7 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
             return await asyncio.to_thread(FakeLLMTransport.send, self, *args)
 
     _set_mode(monkeypatch, True)
+    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
     which = Which()
     monkeypatch.setattr(_fast_client, "_transport", which)
     server = ScriptedServer([(200, {}, completion())] * 6)
@@ -624,6 +625,33 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         server.close()
 
 
+def test_cancel_after_the_send_finished_leaves_nothing_abandoned(monkeypatch):
+    """A cancel that lands after the thread finished but before its result is delivered
+    must not mark the call abandoned, or the fast path would stay off for good."""
+    import threading
+    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
+    ran = []
+
+    def fn():
+        ran.append(threading.current_thread())
+        return "ok"
+
+    async def main():
+        task = asyncio.ensure_future(_fast_client._in_thread(fn))
+        await asyncio.sleep(0)  # the task now awaits its future; the thread starts
+        deadline = time.monotonic() + 5
+        while not ran and time.monotonic() < deadline:
+            time.sleep(0.001)  # block the loop: the result can't be delivered yet
+        ran[0].join(5)  # the thread is done and its settle callback is queued
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert not _fast_client._abandoned_sends
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
 def test_threaded_send_raising_stopiteration_still_settles(monkeypatch, transport):
     """A future refuses StopIteration; the caller must get an error, not hang."""
     from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
@@ -635,6 +663,7 @@ def test_threaded_send_raising_stopiteration_still_settles(monkeypatch, transpor
             raise StopIteration("boom")
 
     _set_mode(monkeypatch, True)
+    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
     monkeypatch.setattr(_fast_client, "_transport", Stops())
     server = ScriptedServer([])
     try:

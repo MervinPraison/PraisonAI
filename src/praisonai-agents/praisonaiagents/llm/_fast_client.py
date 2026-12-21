@@ -520,7 +520,8 @@ class AsyncFastOpenAIClient(_FastClientBase):
 
 
 # Threaded sends whose caller gave up but whose request still runs. While any exist, new
-# calls take the async path, so repeated cancellations can't pile up threads and sockets.
+# calls in this process take the async path, so repeated cancellations can't pile up
+# threads and sockets. Each one ends when its request ends or hits the transport timeout.
 _abandoned_sends = set()
 _abandoned_lock = threading.Lock()
 
@@ -536,12 +537,14 @@ async def _in_thread(fn, *args):
     ctx = contextvars.copy_context()
     token = object()
     gone = threading.Event()
+    finished = []  # set under the lock once the thread is done, so a late cancel adds nothing
 
     def on_done(fut):
         if fut.cancelled():
-            with _abandoned_lock:
-                _abandoned_sends.add(token)
             gone.set()
+            with _abandoned_lock:
+                if not finished:
+                    _abandoned_sends.add(token)
 
     future.add_done_callback(on_done)
 
@@ -567,6 +570,7 @@ async def _in_thread(fn, *args):
                 logger.debug("LLM call finished after its event loop closed; result dropped")
         finally:
             with _abandoned_lock:
+                finished.append(True)
                 _abandoned_sends.discard(token)
 
     threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
