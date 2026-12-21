@@ -1210,11 +1210,15 @@ def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
     """A child forked while a send is abandoned must not inherit the throttle."""
     monkeypatch.setattr(_fast_client, "_abandoned_sends", {object()})
     monkeypatch.setattr(_fast_client, "_abandoned_lock", _fast_client._abandoned_lock)
+    from praisonaiagents.llm._fast_transport import FastTransport
+    held = FastTransport()
+    held._lock.acquire()  # as if a parent thread held the pool lock at fork time
     import warnings
     with warnings.catch_warnings():  # 3.12+ warns when forking with threads alive
         warnings.simplefilter("ignore", DeprecationWarning)
         pid = os.fork()
     if pid == 0:  # child
-        os._exit(0 if not _fast_client._abandoned_sends else 1)
+        ok = not _fast_client._abandoned_sends and held._lock.acquire(timeout=1)
+        os._exit(0 if ok else 1)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0

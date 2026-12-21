@@ -17,6 +17,7 @@ import ipaddress
 import os
 import threading
 import time
+import weakref
 from urllib.parse import urljoin, urlsplit
 
 from .._logging import get_logger
@@ -183,6 +184,19 @@ def _parse_proxy_env():
     return proxies, rules, None
 
 
+_transports = weakref.WeakSet()  # live transports, so a forked child can renew their locks
+
+
+def _renew_locks_after_fork():
+    """A forked child has none of the parent's threads; a lock one of them held stays held."""
+    for transport in list(_transports):
+        transport._lock, transport._ssl_lock = threading.Lock(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_renew_locks_after_fork)
+
+
 class FastTransport:
     """:class:`LLMTransportProtocol` on ``http.client`` (sync) and aiohttp (async)."""
 
@@ -196,6 +210,7 @@ class FastTransport:
         self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
         self._sessions = {}  # event loop -> (aiohttp session, closing generator)
+        _transports.add(self)
 
     def __del__(self):
         for session, _ in list(getattr(self, "_sessions", {}).values()):
