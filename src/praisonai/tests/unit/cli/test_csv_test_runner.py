@@ -179,6 +179,20 @@ test2,Test Two,Goodbye world"""
         assert test_cases[0].id == "smoke_hello"
         assert test_cases[0].prompts == ["Say hi"]
     
+    def test_spreadsheet_multiline_pattern_keeps_legacy_matching(self, tmp_path):
+        from praisonai.cli.features.csv_test_runner import parse_csv
+        from praisonai.cli.features.interactive_test_harness import InteractiveTestHarness
+
+        path = tmp_path / "cases.csv"
+        path.write_bytes(
+            b'\xef\xbb\xbfid,name,prompts,expected_response\r\n'
+            b'hello,Hello,Say hi,"first\r\nsecond"\r\n'
+        )
+
+        case, = parse_csv(path)
+        assert case.id == "hello"
+        assert InteractiveTestHarness().verify_response("first\nsecond", case.expected_response)
+
     def test_parse_json_prompts(self):
         """Test parsing CSV with JSON prompts array."""
         from praisonai.cli.features.csv_test_runner import parse_csv

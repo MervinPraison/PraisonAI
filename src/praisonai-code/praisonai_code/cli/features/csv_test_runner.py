@@ -219,7 +219,8 @@ def parse_csv(csv_path: Path) -> List[TestCase]:
     
     # utf-8-sig: spreadsheet exports ("CSV UTF-8") start with a BOM, which
     # would otherwise be glued to the first header ("\ufeffid").
-    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+    # Keep universal newline handling for quoted multiline fields.
+    with open(csv_path, "r", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         
         for row_num, row in enumerate(reader, start=2):  # Start at 2 (header is 1)
