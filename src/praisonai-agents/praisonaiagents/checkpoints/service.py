@@ -390,7 +390,7 @@ class CheckpointService:
             "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             # Checkpoint operations use explicit Git pathspec semantics.
             "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
-            "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_ATTR_SOURCE",
         ]
         for var in git_vars:
             env.pop(var, None)
@@ -634,7 +634,7 @@ class CheckpointService:
         if not max_size or max_size <= 0:
             return []
 
-        async def tree_blobs(ref: str) -> Dict[str, str]:
+        async def tree_blobs(ref: str) -> Dict[str, tuple[str, str]]:
             blobs = {}
             for entry in (await self._run_git("ls-tree", "-r", "-z", ref)).split("\0"):
                 if not entry:
@@ -642,7 +642,7 @@ class CheckpointService:
                 meta, path = entry.split("\t", 1)
                 parts = meta.split()
                 if len(parts) == 3 and parts[1] == "blob":
-                    blobs[path] = parts[2]
+                    blobs[path] = (parts[0], parts[2])
             return blobs
 
         target = await tree_blobs(checkpoint_id)
@@ -693,10 +693,85 @@ class CheckpointService:
                 continue
             if os.lstat(abs_path).st_size <= max_size:
                 continue
-            live = await self._run_git("hash-object", "--", path)
-            if live not in (target.get(path), head.get(path)):
+            if not await self._checkpoint_contains_file(path, head, target):
                 conflicts.append(path)
         return conflicts
+
+    async def _checkpoint_contains_file(
+        self, path: str, *checkpoints: Dict[str, tuple[str, str]]
+    ) -> bool:
+        """Check for stored bytes or a known lossless Git EOL round trip."""
+        copies = [
+            tree for tree in checkpoints
+            if path in tree and tree[path][0] in {"100644", "100755"}
+        ]
+        if not copies:
+            return False
+
+        raw = await self._run_git("hash-object", "--no-filters", "--", path)
+        if any(raw == tree[path][1] for tree in copies):
+            return True
+
+        # Only the reversible LF/CRLF conversion can be verified here. Leave
+        # external filters, ident expansion and re-encoding to Git's normal
+        # checkout path. An equal clean hash alone does not prove recovery.
+        names = ("filter", "ident", "working-tree-encoding", "text", "eol")
+        args = ("-z", *names, "--", path)
+        fields = (await self._run_git("check-attr", *args)).split("\0")
+        attributes = dict(zip(fields[1::3], fields[2::3]))
+        if any(attributes.get(name) not in {"unspecified", "unset"} for name in names[:3]):
+            return False
+        if attributes["text"] == "unset" or attributes["eol"] == "lf":
+            return False
+
+        if attributes["eol"] != "crlf":
+            autocrlf = await self._run_git("config", "--get", "--default", "false", "core.autocrlf")
+            if autocrlf.lower() == "input":
+                return False
+            enabled = await self._run_git(
+                "config", "--bool", "--get", "--default", "false", "core.autocrlf"
+            )
+            if enabled != "true":
+                if attributes["text"] not in {"set", "auto"}:
+                    return False
+                eol = await self._run_git("config", "--get", "--default", "native", "core.eol")
+                if eol.lower() != "crlf" and not (eol.lower() == "native" and os.linesep == "\r\n"):
+                    return False
+
+        status = await self._run_git(
+            "ls-files", "--cached", "--others", "--eol", "-z", "--", f":(literal){path}"
+        )
+        if not any(
+            row.partition("\t")[0].split()[1:2] == ["w/crlf"]
+            for row in status.split("\0")
+        ):
+            return False
+        clean = await self._run_git("hash-object", "--", path)
+        copies = [tree for tree in copies if clean == tree[path][1]]
+        if not copies:
+            return False
+
+        # check-attr --cached is available on old Git too. Only use it as
+        # proof for a checkpoint when all its ancestor attribute files match
+        # the index in mode and object id. Live attributes alone are not
+        # sufficient when the checkpoint was saved under a different policy.
+        parts = path.split("/")
+        files = ["/".join([*parts[:i], ".gitattributes"]) for i in range(len(parts))]
+        entries = await self._run_git(
+            "ls-files", "--stage", "-z", "--", *(f":(literal){name}" for name in files)
+        )
+        indexed = {}
+        for entry in filter(None, entries.split("\0")):
+            metadata, name = entry.split("\t", 1)
+            mode, blob, stage = metadata.split()
+            if stage != "0":
+                return False
+            indexed[name] = (mode, blob)
+        if not any(all(tree.get(name) == indexed.get(name) for name in files) for tree in copies):
+            return False
+
+        history = (await self._run_git("check-attr", "--cached", *args)).split("\0")
+        return dict(zip(history[1::3], history[2::3])) == attributes
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""

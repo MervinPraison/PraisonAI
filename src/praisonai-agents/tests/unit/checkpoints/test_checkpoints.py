@@ -469,6 +469,120 @@ class TestCheckpointService:
             assert f.read() == b"draft"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy", ["attributes", "autocrlf", "core-eol"])
+    async def test_service_restores_saved_oversized_crlf_text(
+        self, temp_workspace, temp_storage, policy
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=1000
+        )
+        assert await service.initialize()
+        await service._run_git("config", "core.autocrlf", "false")
+        if policy == "autocrlf":
+            await service._run_git("config", "core.autocrlf", "true")
+        else:
+            ending = b" eol=crlf" if policy == "attributes" else b""
+            with open(os.path.join(temp_workspace, ".gitattributes"), "wb") as f:
+                f.write(b"*.txt text" + ending + b"\n")
+            if policy == "core-eol":
+                await service._run_git("config", "core.eol", "crlf")
+
+        path = os.path.join(temp_workspace, "notes.txt")
+        older_bytes = b"older notes\r\n" * 15
+        with open(path, "wb") as f:
+            f.write(older_bytes)
+        older = await service.save("old notes")
+        assert older.success
+        with open(path, "wb") as f:
+            f.write(b"newer notes\r\n" * 15)
+        assert (await service.save("new notes")).success
+        service.config.max_file_size = 30
+
+        assert (await service.restore(older.checkpoint.id)).success
+        with open(path, "rb") as f:
+            assert f.read() == older_bytes
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy", ["lf", "mixed", "changed-attributes"])
+    async def test_service_preserves_unsaved_oversized_line_endings(
+        self, temp_workspace, temp_storage, policy
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=1000
+        )
+        assert await service.initialize()
+        await service._run_git("config", "core.autocrlf", "false")
+        attributes = os.path.join(temp_workspace, ".gitattributes")
+        original_eol = b"crlf" if policy == "mixed" else b"lf"
+        with open(attributes, "wb") as f:
+            f.write(b"*.txt text eol=" + original_eol + b"\n")
+        path = os.path.join(temp_workspace, "notes.txt")
+        with open(path, "wb") as f:
+            f.write(b"notes\n" * 20)
+        saved = await service.save("notes")
+        assert saved.success
+
+        if policy == "changed-attributes":
+            with open(attributes, "wb") as f:
+                f.write(b"*.txt text eol=crlf\n")
+        live = b"notes\r\n" * 20
+        if policy == "mixed":
+            live = b"notes\n" * 10 + b"notes\r\n" * 10
+        with open(path, "wb") as f:
+            f.write(live)
+        service.config.max_file_size = 30
+
+        result = await service.restore(saved.checkpoint.id)
+        assert not result.success
+        assert "notes.txt" in result.error
+        with open(path, "rb") as f:
+            assert f.read() == live
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "recoverable"),
+        [("100644", True), ("100755", True), ("120000", False)],
+    )
+    async def test_checkpoint_recovery_uses_regular_file_entries(
+        self, temp_workspace, temp_storage, monkeypatch, mode, recoverable
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage
+        )
+        blob = "1" * 40
+        checkpoint = {"notes.txt": (mode, blob)}
+
+        async def raw_hash(*args):
+            assert args == ("hash-object", "--no-filters", "--", "notes.txt")
+            return blob
+
+        monkeypatch.setattr(service, "_run_git", raw_hash)
+        assert await service._checkpoint_contains_file("notes.txt", checkpoint) is recoverable
+
+    @pytest.mark.asyncio
+    async def test_service_restores_exact_oversized_binary_checkpoint(
+        self, temp_workspace, temp_storage
+    ):
+        service = CheckpointService(
+            workspace_dir=temp_workspace, storage_dir=temp_storage, max_file_size=1000
+        )
+        assert await service.initialize()
+        path = os.path.join(temp_workspace, "image.dat")
+        older_bytes = bytes(range(256))
+        with open(path, "wb") as f:
+            f.write(older_bytes)
+        older = await service.save("old image")
+        assert older.success
+        with open(path, "wb") as f:
+            f.write(older_bytes[::-1])
+        assert (await service.save("new image")).success
+        service.config.max_file_size = 30
+
+        assert (await service.restore(older.checkpoint.id)).success
+        with open(path, "rb") as f:
+            assert f.read() == older_bytes
+
+    @pytest.mark.asyncio
     async def test_service_oversized_tracked_file_not_recorded_as_deleted(
         self, temp_workspace, temp_storage
     ):
