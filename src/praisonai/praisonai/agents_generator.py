@@ -609,6 +609,12 @@ def _resolve_yaml_cli_backend(cli_backend_config, logger):
         return None
 
 
+class _FailedWorkflowOutput(str):
+    """Preserve the legacy text result and let the CLI distinguish a failed run."""
+
+    workflow_status = "failed"
+
+
 class AgentsGenerator:
     def __init__(self, agent_file, framework, config_list, log_level=None, agent_callback=None, task_callback=None, agent_yaml=None, tools=None, cli_config=None, adapter_registry=None, tool_timeout_executor=None, tool_resolver=None, adapter=None, strict_validation=None, tool_timeout_workers=None):
         """
@@ -2031,7 +2037,7 @@ class AgentsGenerator:
         """Normalize a workflow execution result into a string."""
         if result.get("status") == "completed":
             return result.get("output", "Workflow completed successfully")
-        return f"Workflow failed: {result.get('error', 'Unknown error')}"
+        return _FailedWorkflowOutput(f"Workflow failed: {result.get('error', 'Unknown error')}")
 
     async def _arun_yaml_workflow(self, config):
         """
