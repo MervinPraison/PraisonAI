@@ -2102,6 +2102,13 @@ Your Role: {self.role}
                 logging.getLogger(__name__).debug(
                     "Could not initialize PermissionManager from permissions config: %s", _e
                 )
+        # An operator policy (PRAISONAI_SYSTEM_POLICY) binds every Agent, even
+        # one with no permissions block; only the mandatory tier is loaded.
+        if self._permission_manager is None and os.environ.get("PRAISONAI_SYSTEM_POLICY"):
+            from ..permissions.manager import PermissionManager
+            self._permission_manager = PermissionManager._system_policy_only(
+                agent_name=self.name, workspace_root=os.getcwd()
+            )
 
         # Pending approvals for async (non-blocking) mode
         self._pending_approvals = {}

@@ -23,6 +23,9 @@ logger = get_logger(__name__)
 # Default storage path (uses centralized paths - DRY)
 DEFAULT_PERMISSIONS_DIR = str(get_permissions_dir())
 
+# Operator-controlled policy file loaded as the mandatory, highest tier.
+SYSTEM_POLICY_ENV = "PRAISONAI_SYSTEM_POLICY"
+
 
 def is_secret_path(path: "str | os.PathLike[str]") -> bool:
     """Return ``True`` if *path* names a secret file (``.env``, private keys).
@@ -36,6 +39,10 @@ def is_secret_path(path: "str | os.PathLike[str]") -> bool:
     if any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_ALLOW_PATTERNS):
         return False
     return any(fnmatch.fnmatch(basename, p) for p in PermissionManager._SECRET_PATTERNS)
+
+
+def _is_mandatory(result: PermissionResult) -> bool:
+    return bool(getattr(result.rule, "mandatory", False))
 
 
 class PermissionManager:
@@ -90,26 +97,75 @@ class PermissionManager:
                 approval. When ``None`` (default) no boundary check runs and
                 behaviour is unchanged.
         """
-        self.storage_dir = storage_dir or DEFAULT_PERMISSIONS_DIR
+        self._init_state(
+            storage_dir or DEFAULT_PERMISSIONS_DIR,
+            agent_name, approval_callback, workspace_root,
+        )
+
+        # Ensure storage directory exists
+        os.makedirs(self.storage_dir, exist_ok=True)
+
+        # Load persistent data
+        self._load_rules()
+        self._load_approvals()
+
+    def _init_state(self, storage_dir, agent_name, approval_callback, workspace_root):
+        self.storage_dir = storage_dir
         self.agent_name = agent_name
         self.approval_callback = approval_callback
         self.workspace_root = (
             os.path.realpath(workspace_root) if workspace_root else None
         )
-        
+
         self._rules: List[PermissionRule] = []
         self._rules_unavailable = False
         self._approvals: List[PersistentApproval] = []
         self._doom_detector = DoomLoopDetector()
         self._lock = threading.RLock()
-        
-        # Ensure storage directory exists
-        os.makedirs(self.storage_dir, exist_ok=True)
-        
-        # Load persistent data
-        self._load_rules()
-        self._load_approvals()
-    
+        # Operator tier: never persisted, never removed by remove/clear_rules.
+        self._mandatory_rules: List[PermissionRule] = []
+        self._mandatory_unavailable = False
+        self._load_mandatory_rules()
+
+    @classmethod
+    def _system_policy_only(cls, agent_name=None, workspace_root=None):
+        """Manager holding only the operator policy; the user store is not touched."""
+        mgr = cls.__new__(cls)
+        mgr._init_state(None, agent_name, None, workspace_root)
+        return mgr
+
+    def _load_mandatory_rules(self):
+        """Load the operator policy named by ``PRAISONAI_SYSTEM_POLICY``.
+
+        The file (YAML or JSON) is either a list of rule objects (the
+        ``rules.json`` shape) or a ``{pattern: action | {action, ...}}``
+        mapping. Unset means no mandatory tier. An unreadable or invalid file
+        fails closed: every check is denied rather than running unpoliced.
+        """
+        path = os.environ.get(SYSTEM_POLICY_ENV, "").strip()
+        if not path:
+            return
+        try:
+            import yaml
+            with open(path, "r") as f:
+                data = yaml.safe_load(f)
+            if isinstance(data, dict):
+                data = [
+                    dict(v, pattern=k) if isinstance(v, dict) else {"pattern": k, "action": v}
+                    for k, v in data.items()
+                ]
+            self._validate_rule_payload(data)
+            rules = [PermissionRule.from_dict(r) for r in data]
+            for rule in rules:
+                rule.mandatory = True
+            self._mandatory_rules = sorted(rules, key=lambda r: r.priority, reverse=True)
+        except Exception as e:  # noqa: BLE001 - any failure must fail closed
+            self._mandatory_unavailable = True
+            logger.error(
+                "Failed to load system permission policy %s; denying all "
+                "permission checks: %s", path, e,
+            )
+
     def _get_rules_path(self) -> str:
         """Get path to rules file."""
         return os.path.join(self.storage_dir, "rules.json")
@@ -191,6 +247,8 @@ class PermissionManager:
             agent_name = item.get("agent_name")
             if agent_name is not None and not isinstance(agent_name, str):
                 raise ValueError(f"rule {index} has an invalid agent name")
+            if not isinstance(item.get("mandatory", False), bool):
+                raise ValueError(f"rule {index} has an invalid mandatory flag")
 
     def _save_rules(self) -> bool:
         """Save rules to disk atomically.
@@ -202,6 +260,8 @@ class PermissionManager:
         must survive any failed save.
         """
         from ..utils.atomic_io import atomic_write_json
+        if self.storage_dir is None:  # system-policy-only manager: no user store
+            return True
         path = self._get_rules_path()
         try:
             payload = [r.to_dict() for r in self._rules]
@@ -234,6 +294,8 @@ class PermissionManager:
     def _save_approvals(self):
         """Save approvals to disk atomically (see :meth:`_save_rules`)."""
         from ..utils.atomic_io import atomic_write_json
+        if self.storage_dir is None:
+            return
         path = self._get_approvals_path()
         try:
             # Filter out expired and one-time approvals
@@ -256,6 +318,12 @@ class PermissionManager:
             The rule ID
         """
         with self._lock:
+            if rule.mandatory:
+                # Embedding code is the operator: keep it in the operator tier,
+                # in memory only, so it cannot be removed or persisted.
+                self._mandatory_rules.append(rule)
+                self._mandatory_rules.sort(key=lambda r: r.priority, reverse=True)
+                return rule.id
             self._rules.append(rule)
             # Sort by priority (higher first)
             self._rules.sort(key=lambda r: r.priority, reverse=True)
@@ -409,7 +477,7 @@ class PermissionManager:
         """
         agent = agent_name or self.agent_name
 
-        if self._rules_unavailable:
+        if self._rules_unavailable or self._mandatory_unavailable:
             return PermissionResult(
                 action=PermissionAction.DENY,
                 target=target,
@@ -465,7 +533,9 @@ class PermissionManager:
             if flat.approved is not None:
                 return flat
             if flat.rule is not None:
-                if flat.action == PermissionAction.DENY:
+                if flat.action == PermissionAction.DENY or (
+                    flat.rule.mandatory and flat.action == PermissionAction.ASK
+                ):
                     return flat
                 if self._is_specific_secret_allow(flat.rule):
                     return flat
@@ -506,6 +576,9 @@ class PermissionManager:
                 res.reason = f"Denied '{sub_target}' ({res.reason})"
                 res.target = original_target
                 return res
+        # A mandatory ask on the file target stays attributable to its rule.
+        if _is_mandatory(file_res) and file_res.action == PermissionAction.ASK:
+            return file_res
 
         # Then ask: the external-directory gate requires approval unless it has
         # been explicitly pre-authorised (allow rule/approval on external_dir:).
@@ -523,6 +596,13 @@ class PermissionManager:
     def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
         """Legacy flat matching against approvals and rules for a target."""
         with self._lock:
+            # Mandatory operator tier: a matching deny (then ask) is final and
+            # precedes saved approvals and user/project rules of any priority.
+            for wanted in (PermissionAction.DENY, PermissionAction.ASK):
+                for rule in self._mandatory_rules:
+                    if rule.action == wanted and self._rule_applies(rule, target, agent):
+                        return self._rule_result(rule, target)
+
             # Check persistent approvals first
             for approval in list(self._approvals):
                 if approval.matches(target, agent):
@@ -540,23 +620,64 @@ class PermissionManager:
             
             # Check rules
             for rule in self._rules:
-                if rule.agent_name and agent and rule.agent_name != agent:
-                    continue
-                
-                if rule.matches(target):
-                    return PermissionResult(
-                        action=rule.action,
-                        rule=rule,
-                        target=target,
-                        reason=rule.description or f"Matched rule: {rule.pattern}",
-                    )
-        
+                if self._rule_applies(rule, target, agent):
+                    return self._rule_result(rule, target)
+
+            # A mandatory allow is the fallback before the default: user and
+            # project rules may narrow it, never widen past a mandatory deny.
+            for rule in self._mandatory_rules:
+                if self._rule_applies(rule, target, agent):
+                    return self._rule_result(rule, target)
+
         # Default: ask
         return PermissionResult(
             action=PermissionAction.ASK,
             target=target,
             reason="No matching rule, requires approval",
         )
+
+    @staticmethod
+    def _rule_applies(rule: PermissionRule, target: str, agent: Optional[str]) -> bool:
+        if rule.agent_name and agent and rule.agent_name != agent:
+            return False
+        return rule.matches(target)
+
+    @staticmethod
+    def _rule_result(rule: PermissionRule, target: str) -> PermissionResult:
+        return PermissionResult(
+            action=rule.action,
+            rule=rule,
+            target=target,
+            reason=rule.description or f"Matched rule: {rule.pattern}",
+        )
+
+    def mandatory_action(
+        self, target: str, agent_name: Optional[str] = None
+    ) -> Optional[PermissionAction]:
+        """Return ``DENY``/``ASK`` when the mandatory tier restricts *target*.
+
+        Checks *target* and ``tool:<target>``. Returns ``None`` when no
+        mandatory rule restricts it, so callers that skip ordinary checks
+        (``PermissionMode.BYPASS``) can still honour the operator policy.
+        """
+        if self._mandatory_unavailable:
+            return PermissionAction.DENY
+        if not self._mandatory_rules:
+            return None
+        # Evaluate against the mandatory tier alone, so a user rule or saved
+        # approval can neither mask a mandatory result nor be consumed here.
+        view = object.__new__(type(self))
+        view.__dict__.update(self.__dict__)
+        view._rules, view._approvals = [], []
+        view._rules_unavailable, view._lock = False, threading.RLock()
+        found = None
+        for t in (target, f"tool:{target}"):
+            res = view.check(t, agent_name)
+            if _is_mandatory(res) and res.action != PermissionAction.ALLOW:
+                if res.action == PermissionAction.DENY:
+                    return PermissionAction.DENY
+                found = PermissionAction.ASK
+        return found
 
     def _check_shell_command(
         self, prefix: str, command: str, agent: Optional[str]
@@ -662,6 +783,8 @@ class PermissionManager:
         original_res = self._check_flat(original_target, agent)
         if (original_res.rule is not None) or original_res.approved is not None:
             results.append((original_target, original_res))
+        # Report a mandatory sub-result first (stable: order kept otherwise).
+        results.sort(key=lambda p: not _is_mandatory(p[1]))
 
         # Deny wins.
         for sub_target, res in results:

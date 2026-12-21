@@ -3255,7 +3255,7 @@ class ToolExecutionMixin:
         )
         return any(marker in name for marker in edit_markers)
 
-    def _check_permission_manager_deny(self, function_name, arguments=None):
+    def _check_permission_manager_deny(self, function_name, arguments=None, mandatory_only=False):
         """Return an error dict if the PermissionManager hard-denies the tool.
 
         Ensures the pattern-based ``PermissionManager`` (rules from
@@ -3271,10 +3271,18 @@ class ToolExecutionMixin:
         name-only decision: once a shell tool was allowed by name, no rule could
         narrow it. The argument target reuses ``build_permission_target`` so it
         speaks the same vocabulary as the allow side's scoped grants.
+
+        With ``mandatory_only`` (``PermissionMode.BYPASS``) only the operator
+        tier is consulted, and a mandatory ``ask`` blocks too: bypass cannot
+        answer a prompt the operator requires.
         """
         manager = getattr(self, "_permission_manager", None)
         if manager is None:
             return None
+        if mandatory_only:
+            mandatory_action = getattr(manager, "mandatory_action", None)
+            if not callable(mandatory_action):
+                return None
         agent_name = getattr(self, "name", None)
         targets = [function_name]
         if arguments:
@@ -3301,7 +3309,11 @@ class ToolExecutionMixin:
                 )
         for target in targets:
             try:
-                if manager.is_denied(target, agent_name):
+                if mandatory_only:
+                    denied = mandatory_action(target, agent_name) in ("deny", "ask")
+                else:
+                    denied = manager.is_denied(target, agent_name)
+                if denied:
                     return {
                         "error": f"Tool '{function_name}' blocked by permission policy",
                         "permission_denied": True,
@@ -3376,11 +3388,12 @@ class ToolExecutionMixin:
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
-        # BYPASS mode skips this gate as its contract requires.
-        if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
-            if manager_denial is not None:
-                return manager_denial
+        # BYPASS skips ordinary rules but not the mandatory operator tier.
+        manager_denial = self._check_permission_manager_deny(
+            function_name, arguments, mandatory_only=self._is_bypass_mode()
+        )
+        if manager_denial is not None:
+            return manager_denial
 
         decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
         
@@ -3401,11 +3414,12 @@ class ToolExecutionMixin:
             # Re-authorize: an approval backend may have rewritten the arguments
             # into a command that an argument-scoped deny rule prohibits. The
             # earlier gate only saw the original args, so re-run it against the
-            # final ones before dispatch. BYPASS still opts out entirely.
-            if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
-                if manager_denial is not None:
-                    return manager_denial
+            # final ones before dispatch. BYPASS checks only the mandatory tier.
+            manager_denial = self._check_permission_manager_deny(
+                function_name, arguments, mandatory_only=self._is_bypass_mode()
+            )
+            if manager_denial is not None:
+                return manager_denial
 
         # Record the (approved, final-args) call in the doom-loop detector once,
         # after approval, so rejected attempts and arg rewrites are not counted.
@@ -3430,11 +3444,12 @@ class ToolExecutionMixin:
             return {"error": f"Tool '{function_name}' not in allowed tools list", "permission_denied": True}
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
-        # BYPASS mode skips this gate as its contract requires.
-        if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
-            if manager_denial is not None:
-                return manager_denial
+        # BYPASS skips ordinary rules but not the mandatory operator tier.
+        manager_denial = self._check_permission_manager_deny(
+            function_name, arguments, mandatory_only=self._is_bypass_mode()
+        )
+        if manager_denial is not None:
+            return manager_denial
 
         decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
         decision = await decision_coro
@@ -3454,11 +3469,12 @@ class ToolExecutionMixin:
             arguments = decision.modified_args
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
-            # path for rationale. BYPASS still opts out entirely.
-            if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
-                if manager_denial is not None:
-                    return manager_denial
+            # path for rationale. BYPASS checks only the mandatory tier.
+            manager_denial = self._check_permission_manager_deny(
+                function_name, arguments, mandatory_only=self._is_bypass_mode()
+            )
+            if manager_denial is not None:
+                return manager_denial
 
         # Record the (approved, final-args) call in the doom-loop detector once,
         # after approval, so rejected attempts and arg rewrites are not counted.

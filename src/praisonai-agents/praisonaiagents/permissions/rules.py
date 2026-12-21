@@ -102,8 +102,11 @@ class PermissionRule:
         priority: Higher priority rules are checked first
         agent_name: Optional agent name this rule applies to
         enabled: Whether the rule is active
+        mandatory: Operator-tier rule (``PRAISONAI_SYSTEM_POLICY``). A mandatory
+            ``deny``/``ask`` cannot be overridden by user rules, saved approvals
+            or ``PermissionMode.BYPASS``; a mandatory ``allow`` can be narrowed.
     """
-    
+
     pattern: str
     action: PermissionAction = PermissionAction.ASK
     description: str = ""
@@ -111,6 +114,7 @@ class PermissionRule:
     priority: int = 0
     agent_name: Optional[str] = None
     enabled: bool = True
+    mandatory: bool = False
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created_at: float = field(default_factory=time.time)
     
@@ -146,6 +150,7 @@ class PermissionRule:
             "priority": self.priority,
             "agent_name": self.agent_name,
             "enabled": self.enabled,
+            "mandatory": self.mandatory,
             "created_at": self.created_at,
         }
     
@@ -161,6 +166,7 @@ class PermissionRule:
             priority=data.get("priority", 0),
             agent_name=data.get("agent_name"),
             enabled=data.get("enabled", True),
+            mandatory=data.get("mandatory", False),
             created_at=data.get("created_at", time.time()),
         )
     
