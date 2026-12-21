@@ -303,3 +303,16 @@ class TestMultieditLineEndings:
         assert target.read_bytes() == b"new\rtext\rtwo\r"
         assert "+new\n+text\n" in result["diff"]
         assert "\r" not in result["diff"]
+
+    def test_multiedit_keeps_native_write_behavior_for_mixed_endings(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "mixed.txt"
+        target.write_bytes(b"one\ntwo\r\nthree\n")
+
+        result = multiedit("mixed.txt", [{"old": "two", "new": "updated"}])
+
+        assert result["success"] is True
+        expected = os.linesep.join(("one", "updated", "three", "")).encode()
+        assert target.read_bytes() == expected
