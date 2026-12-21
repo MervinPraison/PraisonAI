@@ -95,11 +95,11 @@ async def test_switch_reaches_the_following_turn():
 def test_in_memory_override_reads_do_not_retain_misses():
     manager = BotSessionManager(platform="telegram")
     manager.set_model_override("returning-user", "gpt-4o-mini")
-    configured_keys = set(manager._model_override_locks)
+    configured_keys = set(manager._model_override_loaded)
 
     assert manager.get_model_override("returning-user").model == "gpt-4o-mini"
     assert manager.get_model_override("new-user") is None
-    assert set(manager._model_override_locks) == configured_keys
+    assert not manager._model_override_locks
     assert manager._model_override_loaded == configured_keys
 
 
@@ -694,3 +694,79 @@ async def test_cancelled_turn_keeps_model_until_worker_stops():
             break
         await asyncio.sleep(0.01)
     assert agent.llm == "gpt-4o"
+
+
+def test_persisted_model_lookup_caches_stay_bounded(tmp_path, monkeypatch):
+    from praisonai_bot.bots import _session
+
+    monkeypatch.setattr(_session, "_MODEL_OVERRIDE_LOOKUP_LIMIT", 3, raising=False)
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    manager = BotSessionManager(platform="telegram", store=store)
+    handle_model_command(manager, "configured", "gpt-4o-mini")
+
+    for n in range(10):
+        assert manager.get_model_override(f"unused-{n}") is None
+
+    assert len(manager._model_override_loaded) <= 3
+    assert not manager._model_override_locks
+    assert manager.get_model_override("configured").model == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_waiting_manager_releases_admission_when_shared_agent_drains(cancel_waiter):
+    import asyncio
+    import threading
+
+    from praisonaiagents.gateway import ConcurrencyLimitPolicy
+    from praisonai_bot.bots._admission import AdmissionGate, AdmissionRejected
+
+    class BlockingAgent(CachingAgent):
+        def __init__(self):
+            super().__init__()
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def chat(self, prompt):
+            if prompt == "slow":
+                self.started.set()
+                self.release.wait(5)
+            return super().chat(prompt)
+
+    agent = BlockingAgent()
+    gate = AdmissionGate(ConcurrencyLimitPolicy(max_concurrent_runs=2))
+    manager = BotSessionManager(platform="telegram", admission_gate=gate)
+    other = BotSessionManager(platform="slack", admission_gate=gate)
+    first = asyncio.create_task(manager.chat(agent, "first", "slow"))
+    queued = None
+    try:
+        assert await asyncio.to_thread(agent.started.wait, 2)
+        queued = asyncio.create_task(other.chat(agent, "second", "queued"))
+        for _ in range(100):
+            if gate.in_flight == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert gate.in_flight == 2
+        if cancel_waiter:
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            assert gate.in_flight == 1
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        if not cancel_waiter:
+            response = await asyncio.wait_for(asyncio.shield(queued), 0.5)
+            assert response == AdmissionRejected().message
+        assert gate.in_flight == 1
+        assert manager._in_flight.get(manager._storage_key("first")) == 1
+    finally:
+        agent.release.set()
+        await asyncio.gather(first, *([queued] if queued else []), return_exceptions=True)
+        for _ in range(100):
+            if gate.in_flight == 0:
+                break
+            await asyncio.sleep(0.01)
+    assert gate.in_flight == 0
+    assert manager._storage_key("first") not in manager._in_flight
+    assert await other.chat(agent, "second", "retry") == "ok: retry"

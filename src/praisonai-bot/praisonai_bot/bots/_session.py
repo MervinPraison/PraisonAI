@@ -59,6 +59,50 @@ _SHARED_AGENT_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SHARED_AGENT_SNAPSHOTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SHARED_AGENT_STATE_GUARD = threading.Lock()
 
+
+# Bound warm lookup metadata independently of configured overrides and pending writes.
+_MODEL_OVERRIDE_LOOKUP_LIMIT = 10_000
+
+
+class _AgentTurnLock(asyncio.Lock):
+    """Serialize a shared Agent while shedding waiters when its worker drains."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.draining = asyncio.Event()
+        self._queued = 0
+
+    async def acquire(self) -> bool:
+        if self.draining.is_set():
+            raise AdmissionRejected()
+        if not self.locked() and not self._queued:
+            return await super().acquire()
+
+        self._queued += 1
+        acquire = asyncio.create_task(super().acquire())
+        drain = asyncio.create_task(self.draining.wait())
+        admitted = False
+        try:
+            await asyncio.wait((acquire, drain), return_when=asyncio.FIRST_COMPLETED)
+            if drain.done() and drain.result():
+                raise AdmissionRejected()
+            admitted = acquire.result()
+            return admitted
+        finally:
+            self._queued -= 1
+            drain.cancel()
+            # A cancelled caller can race with successful lock acquisition.
+            # Hand the lock back if the caller never took ownership.
+            if not acquire.done():
+                acquire.cancel()
+            elif not admitted and not acquire.cancelled():
+                if acquire.exception() is None and acquire.result():
+                    self.release()
+
+    def release(self) -> None:
+        super().release()
+        self.draining.clear()
+
 # --------------------------------------------------------------------------
 # Durability degradation registry (Issue #4339)
 #
@@ -372,9 +416,8 @@ class BotSessionManager:
         self._model_override_clients: weakref.WeakKeyDictionary = (
             weakref.WeakKeyDictionary()
         )
-        # storage_keys whose durable override has already been consulted (hit
-        # or miss), so a restart reads each session's record once rather than
-        # on every turn.
+        # Bound the keys whose durable override has been consulted so warm
+        # sessions avoid reading metadata on every turn.
         self._model_override_loaded: set = set()
         # storage_keys whose durable override still needs a successful clear
         # (a failed metadata write stays retryable instead of being forgotten).
@@ -382,7 +425,7 @@ class BotSessionManager:
         # Per-session reentrant locks serialize override state transitions and
         # durable writes for that key across the event loop and executor
         # threads without letting one cold key's store I/O block another key.
-        self._model_override_locks: dict[str, threading.RLock] = {}
+        self._model_override_locks = weakref.WeakValueDictionary()
         self._model_override_locks_guard = threading.Lock()
         # Background cleanups for timed-out/cancelled executor turns that still
         # hold the shared agent lock until their worker actually stops.
@@ -851,13 +894,19 @@ class BotSessionManager:
         with self._model_override_locks_guard:
             lock = self._model_override_locks.get(storage_key)
             if lock is None:
-                # Keep every per-key lock registered for the manager's lifetime;
-                # evicting one that is held by a history worker (or has waiters)
-                # would let a new switch get a different lock for the same key
-                # and be overwritten by the older read.
+                # Holders and waiters keep a strong reference via their
+                # context manager. The registry only tracks live locks.
                 lock = threading.RLock()
                 self._model_override_locks[storage_key] = lock
             return lock
+
+    def _mark_model_override_loaded(self, storage_key: str) -> None:
+        with self._model_override_locks_guard:
+            if len(self._model_override_loaded) >= _MODEL_OVERRIDE_LOOKUP_LIMIT:
+                if storage_key in self._model_override_loaded:
+                    return
+                self._model_override_loaded.pop()
+            self._model_override_loaded.add(storage_key)
 
     def set_model_override(
         self,
@@ -888,7 +937,7 @@ class BotSessionManager:
                 )
         with self._override_key_lock(storage_key):
             self._model_overrides[storage_key] = resolved
-            self._model_override_loaded.add(storage_key)
+            self._mark_model_override_loaded(storage_key)
             persisted = self._persist_model_override(storage_key, resolved)
             if persisted:
                 # Only a successful durable write supersedes an older pending
@@ -899,8 +948,8 @@ class BotSessionManager:
     def get_model_override(self, user_id: str) -> ModelOverride | None:
         """Return the effective runtime switch for *user_id*, if any.
 
-        Falls back to the durable copy on the session record exactly once per
-        process, which is what makes a switch survive a gateway restart.
+        Falls back to the durable copy on the session record. Recent lookups
+        are cached, and a saved switch survives a gateway restart.
         """
         storage_key = self._storage_key(user_id)
         # Read cached switches without waiting on another key's store I/O.
@@ -956,7 +1005,7 @@ class BotSessionManager:
             ):
                 override = self.get_model_override(user_id)
                 self._model_overrides.pop(storage_key, None)
-            self._model_override_loaded.add(storage_key)
+            self._mark_model_override_loaded(storage_key)
             for cached_agent in list(self._model_override_clients):
                 self._model_override_clients[cached_agent].pop(storage_key, None)
             had_override = override is not None
@@ -995,7 +1044,7 @@ class BotSessionManager:
             return False
 
     def _maybe_rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
-        """Restore a persisted switch once per process (cheap after the first)."""
+        """Restore a persisted switch when its load state is cold."""
         with self._override_key_lock(storage_key):
             if storage_key in self._model_override_pending_clear:
                 if self._clear_durable_model_override(storage_key):
@@ -1022,14 +1071,14 @@ class BotSessionManager:
             return False
 
     def _rehydrate_model_override(self, storage_key: str) -> ModelOverride | None:
-        """Restore a persisted switch for *storage_key* once per process."""
+        """Restore a persisted switch for *storage_key* from the session store."""
         with self._override_key_lock(storage_key):
             if storage_key in self._model_overrides:
                 return self._model_overrides[storage_key]
             store = self._store
             get_session = getattr(store, "get_session", None)
             if not callable(get_session):
-                self._model_override_loaded.add(storage_key)
+                self._mark_model_override_loaded(storage_key)
                 return None
             try:
                 session = get_session(self._persist_key(storage_key))
@@ -1039,7 +1088,7 @@ class BotSessionManager:
                 logger.debug("Could not read persisted model override: %s", e)
                 return None
             if session is None:
-                self._model_override_loaded.add(storage_key)
+                self._mark_model_override_loaded(storage_key)
                 return None
             metadata = getattr(session, "metadata", None) or {}
             payload = metadata.get(MODEL_OVERRIDE_METADATA_KEY)
@@ -1050,7 +1099,7 @@ class BotSessionManager:
                 # transient read failure; treat that as retryable, not as a
                 # confirmed absence of the override.
                 return None
-            self._model_override_loaded.add(storage_key)
+            self._mark_model_override_loaded(storage_key)
             override = ModelOverride.from_metadata(payload)
             if override is not None:
                 self._model_overrides[storage_key] = override
@@ -1176,7 +1225,7 @@ class BotSessionManager:
         key = self._storage_key(user_id, **route)
         return self._locks.get(key)
 
-    def _get_agent_lock(self, agent: "Agent") -> asyncio.Lock:
+    def _get_agent_lock(self, agent: "Agent") -> _AgentTurnLock:
         """Get or create the process-wide lock for a shared *agent* instance.
 
         Different channel managers can route to the same ``Agent`` object; the
@@ -1188,13 +1237,13 @@ class BotSessionManager:
             with _SHARED_AGENT_STATE_GUARD:
                 lock = _SHARED_AGENT_LOCKS.get(agent)
                 if lock is None:
-                    lock = asyncio.Lock()
+                    lock = _AgentTurnLock()
                     _SHARED_AGENT_LOCKS[agent] = lock
             return lock
         except TypeError:  # pragma: no cover - unhashable fake
             lock = self._agent_locks.get(agent)
             if lock is None:
-                lock = asyncio.Lock()
+                lock = _AgentTurnLock()
                 self._agent_locks[agent] = lock
             return lock
 
@@ -2002,7 +2051,17 @@ class BotSessionManager:
                     # W1 robustness: hold ``agent_lock`` across the FULL LLM call
                     # (not only the history swap) so concurrent users on a shared
                     # Agent instance never observe each other's chat_history.
-                    await agent_lock.acquire()
+                    try:
+                        await agent_lock.acquire()
+                    except AdmissionRejected as rejection:
+                        if claim_ctx is not None:
+                            try:
+                                await claim_ctx.__aexit__(
+                                    type(rejection), rejection, rejection.__traceback__
+                                )
+                            except Exception as exc:  # pragma: no cover — defensive
+                                logger.debug("Failed to release claim on shed: %s", exc)
+                        return rejection.message
                     try:
                         saved_history = agent.chat_history
                         storage_key = self._storage_key(user_id)
@@ -2264,6 +2323,7 @@ class BotSessionManager:
                             # the lock and admission slot until the worker exits.
                             if _worker_future is not None and not _worker_future.done():
                                 _deferred_agent_cleanup = True
+                                agent_lock.draining.set()
                                 deferred_admission = (
                                     _admission_cm if _admission_active else None
                                 )
@@ -2279,6 +2339,8 @@ class BotSessionManager:
                                             _human_wait_scope.set(_human_wait_prev)
                                         except Exception:  # pragma: no cover
                                             pass
+                                deferred_inflight_key = _inflight_key
+                                _inflight_key = None
                                 deferred_state = (
                                     saved_history,
                                     _restore_tools,
@@ -2288,16 +2350,12 @@ class BotSessionManager:
                                     deferred_admission,
                                 )
 
-                                async def _finish_deferred_turn():
+                                async def _finish_deferred_turn(worker):
                                     d_admission_cm = deferred_state[5]
                                     try:
-                                        while not _worker_future.done():
-                                            try:
-                                                await asyncio.shield(_worker_future)
-                                            except asyncio.CancelledError:
-                                                continue
-                                            except Exception:
-                                                break
+                                        if not worker.cancelled():
+                                            # Consume the detached worker's exception.
+                                            worker.exception()
                                         (
                                             d_saved_history,
                                             d_restore_tools,
@@ -2318,23 +2376,30 @@ class BotSessionManager:
                                         ):
                                             self._active_runs.pop(d_storage_key, None)
                                     finally:
-                                        if d_admission_cm is not None:
-                                            try:
+                                        try:
+                                            if d_admission_cm is not None:
                                                 await d_admission_cm.__aexit__(
                                                     None, None, None
                                                 )
-                                            except Exception:  # noqa: BLE001
-                                                logger.debug(
-                                                    "Failed to release deferred admission slot",
-                                                    exc_info=True,
-                                                )
-                                        agent_lock.release()
+                                        except Exception:  # noqa: BLE001
+                                            logger.debug(
+                                                "Failed to release deferred admission slot",
+                                                exc_info=True,
+                                            )
+                                        finally:
+                                            self._finish_in_flight(deferred_inflight_key)
+                                            agent_lock.release()
 
-                                cleanup_task = asyncio.create_task(_finish_deferred_turn())
-                                self._deferred_turn_cleanups.add(cleanup_task)
-                                cleanup_task.add_done_callback(
-                                    self._deferred_turn_cleanups.discard
-                                )
+                                def _schedule_deferred_cleanup(worker):
+                                    cleanup_task = asyncio.create_task(
+                                        _finish_deferred_turn(worker)
+                                    )
+                                    self._deferred_turn_cleanups.add(cleanup_task)
+                                    cleanup_task.add_done_callback(
+                                        self._deferred_turn_cleanups.discard
+                                    )
+
+                                _worker_future.add_done_callback(_schedule_deferred_cleanup)
                             else:
                                 agent.chat_history = saved_history
                                 # Restore the agent's original toolset if a
@@ -2451,12 +2516,7 @@ class BotSessionManager:
             # Issue #3804: clear this turn's in-flight mark so the pressure
             # sweep can once again consider this cache for eviction. Guarded by
             # ``_inflight_key`` so a turn shed before the lock never underflows.
-            if _inflight_key is not None:
-                _n = self._in_flight.get(_inflight_key, 0) - 1
-                if _n > 0:
-                    self._in_flight[_inflight_key] = _n
-                else:
-                    self._in_flight.pop(_inflight_key, None)
+            self._finish_in_flight(_inflight_key)
             # Issue #2454: release the admission slot for this turn (frees a
             # global concurrency slot and lets a queued waiter proceed). Done
             # first so capacity is returned promptly on every exit path.
@@ -2692,6 +2752,15 @@ class BotSessionManager:
         if stale:
             logger.debug("BotSessionManager: reaped %d stale sessions", len(stale))
         return len(stale)
+
+    def _finish_in_flight(self, storage_key: Optional[str]) -> None:
+        if storage_key is None:
+            return
+        remaining = self._in_flight.get(storage_key, 0) - 1
+        if remaining > 0:
+            self._in_flight[storage_key] = remaining
+        else:
+            self._in_flight.pop(storage_key, None)
 
     def warm_sessions(self) -> "List[WarmSession]":
         """Snapshot the warm per-session caches as :class:`WarmSession` facts.
