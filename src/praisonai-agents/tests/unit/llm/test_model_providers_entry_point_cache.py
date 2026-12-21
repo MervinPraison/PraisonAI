@@ -1,5 +1,8 @@
 """``resolve_provider()`` must scan installed entry points at most once (#7936)."""
 
+import os
+import signal
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, RLock
 
@@ -54,21 +57,24 @@ def test_broken_plugin_is_skipped_and_plugin_precedence_kept(scan_counter):
     assert model_providers.resolve_provider("acme-chat") == "acme"
 
 
-def test_failed_scan_is_cached_and_falls_back_to_builtins(monkeypatch):
+def test_failed_scan_falls_back_then_retries_discovery(monkeypatch):
     import importlib.metadata as metadata
 
     calls = []
 
-    def failing_entry_points(group=None):
+    def entry_points(group):
         calls.append(group)
-        raise RuntimeError("bad metadata")
+        if len(calls) == 1:
+            raise RuntimeError("temporary metadata failure")
+        return (_FakeEntryPoint("acme", lambda model: model.startswith("acme-")),)
 
-    monkeypatch.setattr(metadata, "entry_points", failing_entry_points)
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
     monkeypatch.setattr(model_providers, "_entry_points_cache", None)
 
     assert model_providers.resolve_provider("claude-sonnet-4-6") == "anthropic"
-    assert model_providers.resolve_provider("gpt-4o") == "openai"
-    assert len(calls) == 1
+    assert model_providers.resolve_provider("acme-chat") == "acme"
+    assert model_providers.resolve_provider("acme-reason") == "acme"
+    assert calls == ["praisonaiagents.model_providers"] * 2
 
 
 def test_first_match_does_not_load_later_plugins(monkeypatch):
@@ -142,3 +148,33 @@ def test_metadata_finder_can_reenter_provider_resolution(monkeypatch):
     monkeypatch.setattr(model_providers, "_entry_points_cache", None)
     assert model_providers.resolve_provider("acme-chat") == "acme"
     assert inner == ["openai"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_forked_child_discovers_with_a_fresh_lock(monkeypatch):
+    import importlib.metadata as metadata
+
+    initial_lock = RLock()
+    monkeypatch.setattr(model_providers, "_entry_points_lock", initial_lock)
+    monkeypatch.setattr(model_providers, "_entry_points_cache", None)
+    monkeypatch.setattr(model_providers, "_discovering_entry_points", True)
+    matcher = _FakeEntryPoint("acme", lambda model: model.startswith("acme-"))
+    monkeypatch.setattr(metadata, "entry_points", lambda **kwargs: (matcher,))
+
+    with initial_lock, warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                signal.alarm(5)
+                if (
+                    model_providers._entry_points_lock is not initial_lock
+                    and model_providers.resolve_provider("acme-chat") == "acme"
+                ):
+                    code = 0
+            finally:
+                os._exit(code)
+
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0

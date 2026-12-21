@@ -171,8 +171,8 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_entry_point_discovery_after_fork)
 
 
-def _discover_entry_points() -> tuple:
-    """Scan installed provider entry-point metadata without loading the plugins."""
+def _discover_entry_points() -> Optional[tuple]:
+    """Scan provider metadata without loading plugins, or return None on failure."""
     try:
         from importlib.metadata import entry_points
 
@@ -182,11 +182,11 @@ def _discover_entry_points() -> tuple:
             # Older metadata implementations return a mapping without the group kwarg.
             return tuple(entry_points().get("praisonaiagents.model_providers", ()))
     except Exception:
-        return ()
+        return None
 
 
 def _provider_entry_points() -> tuple:
-    """Return the metadata snapshot, scanning once even on concurrent cold calls."""
+    """Reuse successful metadata discovery and retry a failed scan on the next call."""
     global _entry_points_cache, _discovering_entry_points
     if _entry_points_cache is not None:
         return _entry_points_cache
@@ -200,7 +200,7 @@ def _provider_entry_points() -> tuple:
                 _entry_points_cache = _discover_entry_points()
             finally:
                 _discovering_entry_points = False
-        return _entry_points_cache
+        return _entry_points_cache or ()
 
 
 def _entry_point_matchers():
