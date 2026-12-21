@@ -4204,7 +4204,21 @@ class ToolExecutionMixin:
         return {"error": error_msg, "available_tools": available}
 
     def _get_tool_display_name(self, tool):
-        """Best-effort display name for an agent tool of any supported kind."""
+        """Best-effort display name for an agent tool of any supported kind.
+
+        Uses the same ``tool_name`` rule as dispatch, so a ``functools.partial``
+        counts as its wrapped function's name here too — otherwise the turn
+        gate's active-tool inventory misses it and lets an excluded agent
+        callable run through dispatch (Issue #7570 review).
+        """
+        try:
+            from ..tools.base import tool_name
+
+            name = tool_name(tool)
+            if isinstance(name, str) and name:
+                return name
+        except ImportError:
+            pass
         try:
             from ..tools.base import BaseTool
             if isinstance(tool, BaseTool):

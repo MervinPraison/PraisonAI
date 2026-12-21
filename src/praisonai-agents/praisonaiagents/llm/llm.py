@@ -4155,13 +4155,14 @@ Respond with ONLY a valid JSON tool call in this format:
                                     # Guard against non-JSON-serializable results
                                     # (datetime, set, bytes, custom objects) so a
                                     # serialization failure doesn't abort the run.
+                                    # The result stays raw: the tool-message adapter
+                                    # serialises it once (serializing here too would
+                                    # double-encode a dataclass into an escaped string).
                                     if tool_result is not None:
                                         try:
                                             json.dumps(tool_result)
                                         except (TypeError, ValueError):
-                                            logger.warning(f"Result of '{tool_result_obj.function_name}' not JSON serializable, converting to string")
-                                            from ..tools.result_encoding import serialize_tool_result
-                                            tool_result = serialize_tool_result(tool_result)
+                                            logger.warning(f"Result of '{tool_result_obj.function_name}' not JSON serializable; the tool-message adapter will encode it")
                                 tool_results.append(tool_result)
                                 accumulated_tool_results.append(tool_result)
 
@@ -4172,7 +4173,10 @@ Respond with ONLY a valid JSON tool call in this format:
                                     display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console)
 
-                                result_str = json.dumps(tool_result) if tool_result else "empty"
+                                try:
+                                    result_str = json.dumps(tool_result) if tool_result else "empty"
+                                except (TypeError, ValueError, RecursionError):
+                                    result_str = str(tool_result)
                                 _get_display_functions()['execute_sync_callback'](
                                     'tool_call',
                                     message=f"Calling function: {tool_call_obj.function_name}",
@@ -4937,9 +4941,16 @@ Respond with ONLY a valid JSON tool call in this format:
                                 try:
                                     json.dumps(tool_result)
                                 except (TypeError, ValueError):
-                                    logger.warning(f"Result of '{function_name}' not JSON serializable, converting to string")
-                                    from ..tools.result_encoding import serialize_tool_result
-                                    tool_result = serialize_tool_result(tool_result)
+                                    # Ollama formats the result as natural-language
+                                    # prompt text, so it needs the encoded string;
+                                    # other providers keep the raw result and the
+                                    # message adapter encodes it exactly once.
+                                    if is_ollama:
+                                        logger.warning(f"Result of '{function_name}' not JSON serializable, converting to string")
+                                        from ..tools.result_encoding import serialize_tool_result
+                                        tool_result = serialize_tool_result(tool_result)
+                                    else:
+                                        logger.warning(f"Result of '{function_name}' not JSON serializable; the tool-message adapter will encode it")
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
                             accumulated_tool_results.append(tool_result)  # Accumulate across iterations

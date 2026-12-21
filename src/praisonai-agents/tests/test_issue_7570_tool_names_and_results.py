@@ -189,6 +189,20 @@ class TestDispatchScopePrecedence:
         table = agent._dispatch_tool_index(tools_override=[search_inventory])
         assert table == {"search_inventory": search_inventory}
 
+    def test_turn_gate_sees_agent_level_partial(self):
+        # A partial on the agent's tools resolves by its wrapped function's
+        # name at dispatch; the turn gate's active-tool inventory must see
+        # the same name or an excluded partial would slip through a
+        # restricted turn (Issue #7570 review).
+        agent = self._agent([functools.partial(search_inventory, "A-1")])
+        assert agent._get_tool_display_name(agent.tools[0]) == "search_inventory"
+        token = agent._enter_turn_tool_scope([search_crm])
+        try:
+            denial = agent._turn_tool_denial("search_inventory")
+            assert denial is not None and denial["permission_denied"] is True
+        finally:
+            agent._exit_turn_tool_scope(token)
+
 
 # ── Section 2: the shared result serialiser ──────────────────────────────────
 
@@ -258,6 +272,38 @@ class TestSerializeToolResult:
         # A dict with tuple keys cannot be JSON-encoded; the text fallback
         # keeps the completed tool's result deliverable (Issue #7570 review).
         assert serialize_tool_result({("k", 1): "v"}) == str({("k", 1): "v"})
+
+    def test_recursive_dataclass_falls_back_to_text(self):
+        # A self-referential dataclass would recurse forever; the shared
+        # serialiser falls back to text instead of turning the review's
+        # returned value into a RecursionError.
+        @dataclass
+        class Node:
+            child: object = None
+
+        node = Node()
+        node.child = node
+        assert serialize_tool_result(node) == str(node)
+
+    def test_assigned_init_false_dataclass_field_is_kept(self):
+        # init=False fields assigned by __post_init__ or carrying a default
+        # hold real values and must not be dropped.
+        @dataclass
+        class Total:
+            base: int
+            total: int = dataclasses.field(init=False, default=7)
+
+        @dataclass
+        class Computed:
+            base: int
+            total: int = dataclasses.field(init=False)
+
+            def __post_init__(self):
+                self.total = self.base * 2
+
+        assert serialize_tool_result(Total(1)) == '{"base": 1, "total": 7}'
+        assert serialize_tool_result(Computed(3)) == '{"base": 3, "total": 6}'
+
 
     def test_list_of_models(self):
         assert serialize_tool_result([Order(name="a", when=datetime.date(2026, 1, 2))]) == (

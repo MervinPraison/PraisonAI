@@ -157,13 +157,26 @@ class TestRuntimePromptExpansion:
     def test_instructions_fallback_expands_without_opt_in(self, monkeypatch):
         # The instructions fallback is developer-authored text: it keeps
         # expanding even when the runtime option is off (Issue #7570 review).
+        # Pin the date provider so the assertion is independent of the clock.
+        from praisonaiagents.utils.variables import DateProvider
+
+        monkeypatch.setattr(DateProvider, "get_value", lambda self: "2026-01-02")
         recorder = _Recorder()
         agent = self._agent(instructions="Task with {{date}}")
         monkeypatch.setattr(agent, "_chat_completion", recorder)
         agent.start()
-        from praisonaiagents.utils.variables import substitute_variables
+        assert recorder.seen == ["Task with 2026-01-02"]
 
-        assert recorder.seen == [substitute_variables("Task with {{date}}", {})]
+    def test_structured_prompt_is_not_coerced_when_opted_in(self, monkeypatch):
+        # A multimodal prompt is structured content, not a template: the
+        # opt-in expansion must return it unchanged instead of wrapping it in
+        # a string subclass (Issue #7570 review).
+        from praisonaiagents.agent.execution_mixin import _expand_runtime_prompt
+
+        agent = self._agent(expand_prompt_variables=True)
+        structured = [{"type": "text", "text": "see {{date}}"}]
+        assert _expand_runtime_prompt(agent, structured) == structured
+        assert isinstance(_expand_runtime_prompt(agent, structured), list)
 
     @pytest.mark.asyncio
     async def test_direct_achat_expands_when_opted_in(self, monkeypatch):

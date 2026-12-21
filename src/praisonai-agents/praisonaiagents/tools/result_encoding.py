@@ -36,14 +36,15 @@ def _encode_dataclass(o: Any) -> Any:
 
     ``dataclasses.asdict`` raises ``AttributeError`` on ``init=False`` fields
     that were not assigned (e.g. a ``later`` field populated lazily), which
-    would fail the whole encoding. Unset fields carry no value to send, so
-    they are omitted. JSON-native field values stay as they are; nested
-    dataclasses are encoded recursively and other leaves go through
-    :func:`_default`.
+    would fail the whole encoding. Fields that do hold a value -- including
+    ``init=False`` fields set by ``__post_init__`` or with a default -- are
+    kept; only fields with no attribute at all are omitted. JSON-native field
+    values stay as they are; nested dataclasses are encoded recursively and
+    other leaves go through :func:`_default`.
     """
     encoded: dict[str, Any] = {}
     for field in dataclasses.fields(o):
-        if not field.init or not hasattr(o, field.name):
+        if not hasattr(o, field.name):
             continue
         value = getattr(o, field.name)
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -90,6 +91,8 @@ def serialize_tool_result(result: Any) -> str:
         return EMPTY_TOOL_RESULT
     try:
         return json.dumps(result, default=_default, ensure_ascii=False)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
+        # ``RecursionError`` covers recursive dataclasses / self-referential
+        # containers the encoder cannot represent as JSON.
         logger.warning("Tool result is not JSON-encodable, falling back to text: %s", exc)
         return str(result)

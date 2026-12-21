@@ -78,6 +78,19 @@ def _expand_prompt_variables(prompt):
     return prompt
 
 
+def _mark_expanded(prompt):
+    """Mark a text prompt as already expanded by its entry point.
+
+    Only strings are marked: a structured prompt (e.g. a multimodal list of
+    content parts) carries no ``{{...}}`` template and must reach the model as
+    structured content, so coercing it into a ``str`` would change its
+    contract (Issue #7570 review).
+    """
+    if isinstance(prompt, str):
+        return _ExpandedPrompt(prompt)
+    return prompt
+
+
 def _expand_runtime_prompt(self, prompt):
     """Expand dynamic variables in a runtime user prompt when opted in.
 
@@ -90,7 +103,7 @@ def _expand_runtime_prompt(self, prompt):
     Developer-authored text (instructions, YAML actions) keeps expanding.
     """
     if getattr(self, "_expand_prompt_variables", False):
-        return _ExpandedPrompt(_expand_prompt_variables(prompt))
+        return _mark_expanded(_expand_prompt_variables(prompt))
     return prompt
 
 
@@ -104,7 +117,7 @@ async def _expand_prompt_variables_async(prompt):
 async def _expand_runtime_prompt_async(self, prompt):
     """Async counterpart of :func:`_expand_runtime_prompt`."""
     if getattr(self, "_expand_prompt_variables", False):
-        return _ExpandedPrompt(await _expand_prompt_variables_async(prompt))
+        return _mark_expanded(await _expand_prompt_variables_async(prompt))
     return prompt
 
 
@@ -287,7 +300,7 @@ class ExecutionMixin:
         if prompt is None:
             # The instructions fallback is developer-authored text: it keeps
             # expanding regardless of the runtime option (Issue #7570 review).
-            prompt = _ExpandedPrompt(_expand_prompt_variables(self.instructions or "Hello"))
+            prompt = _mark_expanded(_expand_prompt_variables(self.instructions or "Hello"))
         else:
             prompt = await _expand_runtime_prompt_async(self, prompt)
         
@@ -1211,7 +1224,7 @@ Write the complete compiled report:"""
         if prompt is None:
             # Developer-authored fallback: expand regardless of the runtime
             # option (Issue #7570 review).
-            prompt = _ExpandedPrompt(_expand_prompt_variables(self.instructions or "Hello"))
+            prompt = _mark_expanded(_expand_prompt_variables(self.instructions or "Hello"))
         else:
             prompt = _expand_runtime_prompt(self, prompt)
         
