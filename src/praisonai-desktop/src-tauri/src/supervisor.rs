@@ -234,6 +234,19 @@ pub fn read_lines_lossy(stream: impl std::io::Read) -> impl Iterator<Item = Stri
     })
 }
 
+/// Forward child pipe lines to `tx` during startup, then keep draining to EOF
+/// once the startup receiver is dropped so the child never sees `BrokenPipeError`.
+fn forward_and_drain(stream: impl std::io::Read, tx: mpsc::Sender<String>) {
+    let mut tx = Some(tx);
+    for line in read_lines_lossy(stream) {
+        if let Some(sender) = tx.as_ref() {
+            if sender.send(line).is_err() {
+                tx = None;
+            }
+        }
+    }
+}
+
 /// Start the engine, returning once it has announced a usable port.
 ///
 /// Output is captured from the instant of spawn -- attaching a reader later is
@@ -290,13 +303,7 @@ pub fn start(
         (Box::new(stdout) as Box<dyn std::io::Read + Send>, tx.clone()),
         (Box::new(stderr) as Box<dyn std::io::Read + Send>, tx),
     ] {
-        std::thread::spawn(move || {
-            for line in read_lines_lossy(stream) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        std::thread::spawn(move || forward_and_drain(stream, tx));
     }
 
     let deadline = Instant::now() + timeout;
@@ -596,6 +603,54 @@ mod lossy_reader {
     fn an_empty_stream_yields_nothing_rather_than_hanging() {
         let lines: Vec<String> = read_lines_lossy(&b""[..]).collect();
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn forward_and_drain_keeps_reading_to_eof_after_receiver_drops() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct CountingCursor {
+            data: Vec<u8>,
+            pos: usize,
+            bytes_read: Arc<AtomicUsize>,
+        }
+
+        impl std::io::Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.pos).min(buf.len()).min(16);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.bytes_read.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let payload = b"PRAISONAI_PORT=12345\npost-startup-1\npost-startup-2\npost-startup-3\n";
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let cursor = CountingCursor {
+            data: payload.to_vec(),
+            pos: 0,
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || super::forward_and_drain(cursor, tx));
+
+        let first = rx.recv().expect("should receive startup line");
+        assert_eq!(first, "PRAISONAI_PORT=12345");
+        drop(rx);
+
+        handle.join().expect("drainer thread should exit cleanly at EOF");
+        assert_eq!(
+            bytes_read.load(Ordering::SeqCst),
+            payload.len(),
+            "drainer must continue reading until EOF even after startup receiver drops"
+        );
     }
 }
 

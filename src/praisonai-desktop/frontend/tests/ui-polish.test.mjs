@@ -135,3 +135,93 @@ test('Tauri desktop window minimums accommodate sidebar and workspace chrome cle
   assert.equal(baseConf.app.windows[0].minWidth, macConf.app.windows[0].minWidth);
   assert.equal(baseConf.app.windows[0].minHeight, macConf.app.windows[0].minHeight);
 });
+
+function loadMarkdownHelpers() {
+  const dom = new JSDOM(`<!doctype html><html><body></body></html>`);
+  const start = SCRIPT.indexOf('const esc=');
+  const end = SCRIPT.indexOf('function toolCard(');
+  assert.ok(start >= 0 && end > start, 'markdown/highlight helpers must exist');
+  const slice = SCRIPT.slice(start, end);
+  // Safari/WebKit <16.4 safety: zero regex lookbehinds in markdown/highlight block.
+  assert.doesNotMatch(slice, /\(\?<[=!]/, 'markdown helpers must not use regex lookbehinds');
+  const fn = new Function('document', `${slice}; return { hl, md };`);
+  return fn(dom.window.document);
+}
+
+test('inline triple-backtick fences extract cleanly without inverting later inline code', () => {
+  const { md } = loadMarkdownHelpers();
+  const src = 'Architecture: ```text User -> Agent (in core) ``` and later `praisonaiagents` works.';
+  const html = md(src);
+  assert.match(html, /<div class="codeblock">/, 'inline triple-backtick fence must become a .codeblock');
+  assert.doesNotMatch(html, /<p>[^<]*<div class="codeblock">/, '.codeblock must never be wrapped inside <p>');
+  assert.match(html, /<p>and later <code>praisonaiagents<\/code> works\.<\/p>/, 'later inline code must not invert across prose');
+  assert.doesNotMatch(html, /<span class="tok-/, 'plain text inline fence must skip syntax highlighting');
+});
+
+test('multi-backtick inline spans and asterisks inside inline code stay uncorrupted', () => {
+  const { md } = loadMarkdownHelpers();
+  const html = md('Use ``a ` b`` and `a * b * c` plus **bold *and italic*** and ~~old~~.');
+  assert.match(html, /<code>a ` b<\/code>/, 'double-backtick inline code must preserve inner backtick');
+  assert.match(html, /<code>a \* b \* c<\/code>/, 'asterisks inside inline code must not become <em>');
+  assert.match(html, /<strong>bold <em>and italic<\/em><\/strong>/, 'nested italic inside bold must render');
+  assert.match(html, /<del>old<\/del>/, 'strikethrough must render as <del>');
+});
+
+test('hl preserves whitespace before parentheses and plain text code blocks skip keyword highlighting', () => {
+  const { hl, md } = loadMarkdownHelpers();
+  const h = hl('Agent (in');
+  assert.match(h, /<span class="tok-f">Agent<\/span> \(<span class="tok-k">in<\/span>/, 'space before ( must be preserved');
+
+  const plain = md('```text\nAgent (in class for if)\n```');
+  assert.match(plain, /<span class="codelang">text<\/span>/);
+  assert.doesNotMatch(plain, /tok-k|tok-f|tok-n/, 'plain text code blocks must skip syntax keyword highlighting');
+  assert.match(plain, /Agent \(in class for if\)/);
+
+  const cpp = md('```c++   \r\nint main() { return 0; }\r\n```');
+  assert.match(cpp, /<span class="codelang">c\+\+<\/span>/, 'c++ language tag with trailing spaces and CRLF must parse');
+  assert.match(cpp, /<span class="tok-k">return<\/span>/, 'c++ code block must remain highlighted');
+});
+
+test('markdown supports h4-h6, merged blockquotes, 1-column tables, and balanced-paren links', () => {
+  const { md } = loadMarkdownHelpers();
+  const html = md([
+    '#### Heading 4',
+    '##### Heading 5',
+    '###### Heading 6',
+    '',
+    '> Quote line 1',
+    '> Quote line 2',
+    '',
+    '| Only Col |',
+    '| --- |',
+    '| Value 1 |',
+    '',
+    'See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) for details.',
+  ].join('\n'));
+
+  assert.match(html, /<h4>Heading 4<\/h4>/);
+  assert.match(html, /<h5>Heading 5<\/h5>/);
+  assert.match(html, /<h6>Heading 6<\/h6>/);
+  assert.match(html, /<blockquote>Quote line 1<br>Quote line 2<\/blockquote>/, 'consecutive > lines must merge into one <blockquote>');
+  assert.match(html, /<table><thead><tr><th>Only Col<\/th><\/tr><\/thead><tbody><tr><td>Value 1<\/td><\/tr><\/tbody><\/table>/, '1-column GFM table must render');
+  assert.match(
+    html,
+    /<a href="https:\/\/en\.wikipedia\.org\/wiki\/Python_\(programming_language\)" target="_blank" rel="noreferrer">Python<\/a>/,
+    'balanced-parenthesis link URL must render intact'
+  );
+});
+
+test('#scrollAnchor sits directly above <form id="f"> and #scrollBottom does not hardcode bottom:6.5rem', () => {
+  assert.match(
+    HTML,
+    /<div id="scrollAnchor"><button type="button" id="scrollBottom"[^>]*>↓ Latest<\/button><\/div>\s*<form id="f">/,
+    '#scrollAnchor must wrap #scrollBottom right above <form id="f">'
+  );
+  const anchorRule = ruleBody('#scrollAnchor');
+  assert.match(anchorRule, /position\s*:\s*relative/, '#scrollAnchor must establish relative anchor');
+  assert.match(anchorRule, /height\s*:\s*0/, '#scrollAnchor must take zero layout height');
+
+  const btnRule = ruleBody('#scrollBottom');
+  assert.doesNotMatch(btnRule, /bottom\s*:\s*6\.5rem/, '#scrollBottom must not hardcode bottom:6.5rem');
+  assert.match(btnRule, /bottom\s*:\s*\.?0?\.55rem/, '#scrollBottom should offset cleanly above #scrollAnchor');
+});

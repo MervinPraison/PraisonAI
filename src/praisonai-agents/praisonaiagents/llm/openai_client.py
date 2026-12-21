@@ -2844,31 +2844,30 @@ class OpenAIClient:
                 _specs = [(n, a, t) for _, n, a, t, e in _parsed if e is None]
 
                 async def _arun_tool(name, args, tcid, _iteration=iteration_count):
-                    # Always trigger callback for tool call tracking (even when verbose=False)
-                    _get_display_tool_call()(f"Calling function: {name}", console=console if verbose else None)
-                    if verbose and console:
-                        console.print(f"[dim]Arguments:[/dim] {args}")
                     # Execute the tool (async) - pass tool_call_id for event correlation.
                     # Capture failures and report them back to the model instead of
                     # aborting the whole run (safe-by-default, matching the streaming
                     # path chat_completion_with_tools_stream).
                     _kw = _durable_iteration_kwargs(execute_tool_fn, _iteration)
+                    _t0 = time.perf_counter()
                     try:
                         if asyncio.iscoroutinefunction(execute_tool_fn):
-                            return await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                        # Run sync function in executor (preserve ContextVars e.g. SessionContext)
-                        from ..trace.context_events import copy_context_to_callable
-                        return await asyncio.get_running_loop().run_in_executor(
-                            None,
-                            copy_context_to_callable(
-                                lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
-                            ),
-                        )
+                            _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                        else:
+                            # Run sync function in executor (preserve ContextVars e.g. SessionContext)
+                            from ..trace.context_events import copy_context_to_callable
+                            _res = await asyncio.get_running_loop().run_in_executor(
+                                None,
+                                copy_context_to_callable(
+                                    lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
+                                ),
+                            )
+                        return _res, time.perf_counter() - _t0, True
                     except ToolExecutionError:
                         raise
                     except Exception as tool_error:
                         logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error)}
+                        return {"error": str(tool_error)}, time.perf_counter() - _t0, False
 
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
                     _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
@@ -2901,13 +2900,20 @@ class OpenAIClient:
                     
                     # Always trigger callback for tool call tracking (even when verbose=False)
                     display_tool_call_fn = _get_display_tool_call()
-                    tool_result = (
+                    _raw_outcome = (
                         next(_results) if _results is not None
                         else await _arun_tool(function_name, arguments, _tool_call_id)
                     )
-                    if isinstance(tool_result, ToolExecutionError):
-                        _batch_error = _batch_error or tool_result
+                    if isinstance(_raw_outcome, ToolExecutionError):
+                        _batch_error = _batch_error or _raw_outcome
                         continue
+                    tool_result, _tool_elapsed, _tool_success = _raw_outcome
+                    if (
+                        _tool_success
+                        and isinstance(tool_result, dict)
+                        and tool_result.get("error") is not None
+                    ):
+                        _tool_success = False
 
                     # Parity with the LiteLLM loop: register a deferred handle so
                     # its eventual background value is re-injected, not lost.
@@ -2929,8 +2935,17 @@ class OpenAIClient:
                         else:
                             results_str = json.dumps({"result": str(tool_result)})
                     
-                    # Trigger callback with result
-                    display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=console if verbose else None)
+                    # Trigger single structured callback with result, timing, and status
+                    _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
+                    display_tool_call_fn(
+                        f"Function {function_name} returned: {_output_preview}",
+                        console=console if verbose else None,
+                        tool_name=function_name,
+                        tool_input=arguments if isinstance(arguments, dict) else None,
+                        tool_output=_output_preview,
+                        elapsed_time=_tool_elapsed,
+                        success=_tool_success,
+                    )
                     
                     _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
                     _tool_result_for_mm = (
@@ -3157,13 +3172,14 @@ class OpenAIClient:
                         
                         # Always trigger callback for tool call tracking (even when verbose=False)
                         display_tool_call_fn = _get_display_tool_call()
-                        display_tool_call_fn(f"Calling function: {function_name}", console=None)
                         
                         if verbose:
                             yield f"\n[Calling function: {function_name}]"
                         
                         # Execute the tool with error handling (pass tool_call_id for event correlation)
                         _tool_call_id = tool_call.id if hasattr(tool_call, 'id') else tool_call.get('id')
+                        _tool_t0 = time.perf_counter()
+                        _tool_success = True
                         try:
                             tool_result = execute_tool_fn(
                                 function_name,
@@ -3182,9 +3198,17 @@ class OpenAIClient:
                         except ToolExecutionError:
                             raise
                         except Exception as e:
+                            _tool_success = False
                             tool_result = {"error": str(e)}
                             if verbose:
                                 yield f"\n[Function error: {str(e)}]"
+                        _tool_elapsed = time.perf_counter() - _tool_t0
+                        if (
+                            _tool_success
+                            and isinstance(tool_result, dict)
+                            and tool_result.get("error") is not None
+                        ):
+                            _tool_success = False
                         # Serialize the result separately from execution so a tool
                         # that SUCCEEDS but returns a non-JSON-serializable value
                         # (such as bytes or a custom object) is not
@@ -3205,8 +3229,17 @@ class OpenAIClient:
                             else:
                                 results_str = json.dumps({"result": str(tool_result)})
                         
-                        # Trigger callback with result
-                        display_tool_call_fn(f"Function {function_name} returned: {results_str[:200]}{'...' if len(results_str) > 200 else ''}", console=None)
+                        # Trigger single structured callback with result, timing, and status
+                        _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
+                        display_tool_call_fn(
+                            f"Function {function_name} returned: {_output_preview}",
+                            console=None,
+                            tool_name=function_name,
+                            tool_input=arguments if isinstance(arguments, dict) else None,
+                            tool_output=_output_preview,
+                            elapsed_time=_tool_elapsed,
+                            success=_tool_success,
+                        )
                         
                         if verbose:
                             yield f"\n[Function result: {results_str}]"

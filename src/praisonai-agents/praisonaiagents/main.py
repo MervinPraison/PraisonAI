@@ -449,7 +449,15 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
     logger.debug(f"Cleaned message in display_tool_call: {repr(message)}")
     
     # Execute synchronous callbacks (always, even when console is None)
-    execute_sync_callback('tool_call', message=message, tool_name=tool_name, tool_input=tool_input, tool_output=tool_output)
+    execute_sync_callback(
+        'tool_call',
+        message=message,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        tool_output=tool_output,
+        elapsed_time=elapsed_time,
+        success=success,
+    )
     
     # Only print if console is provided (verbose mode)
     if console is not None:

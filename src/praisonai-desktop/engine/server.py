@@ -9,6 +9,7 @@ reference apps converge on.
 
 import atexit
 import collections
+import contextvars
 import hashlib
 import hmac
 import json
@@ -439,7 +440,7 @@ def _chat_path(cid: str) -> pathlib.Path:
 
 def load_chat(cid: str) -> dict:
     try:
-        chat = json.loads(_chat_path(cid).read_text())
+        chat = json.loads(_chat_path(cid).read_text(encoding="utf-8"))
         if not isinstance(chat, dict):
             # Valid JSON, wrong shape -- the app's own export is a list. Every
             # caller does chat.get(...), so a non-dict escapes as AttributeError
@@ -459,12 +460,26 @@ def load_chat(cid: str) -> dict:
 def save_chat(chat: dict) -> None:
     CHATS_DIR.mkdir(parents=True, exist_ok=True)
     path = _chat_path(chat["id"])
-    # Write-then-rename, so a crash mid-write cannot truncate an existing
-    # transcript -- the failure mode that turns "my history is gone" into a
-    # support ticket.
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(chat, indent=1))
-    _replace_with_retry(tmp, path)
+    # Write-then-rename with a unique temp name, so a crash mid-write or
+    # concurrent saves cannot truncate an existing transcript -- the failure
+    # mode that turns "my history is gone" into a support ticket.
+    tmp = (
+        path.parent
+        / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(chat, indent=1), encoding="utf-8")
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _chat_updated_key(item: dict) -> float:
+    try:
+        return float(item.get("updated") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def list_chats() -> list:
@@ -473,15 +488,16 @@ def list_chats() -> list:
     out = []
     for f in CHATS_DIR.glob("*.json"):
         try:
-            c = json.loads(f.read_text())
+            c = json.loads(f.read_text(encoding="utf-8"))
             if not isinstance(c, dict):
                 # Valid JSON, wrong shape -- the app's own export is a list.
                 raise ValueError("not a chat object")
+            msgs = c.get("messages")
             out.append({
                 "id": c.get("id", f.stem),
                 "title": c.get("title") or "New chat",
                 "updated": c.get("updated", 0),
-                "count": len(c.get("messages", [])),
+                "count": len(msgs) if isinstance(msgs, list) else 0,
                 "project": c.get("project", ""),
             })
         except (OSError, ValueError):
@@ -489,7 +505,7 @@ def list_chats() -> list:
             # recoverable; one silently omitted looks like data loss.
             out.append({"id": f.stem, "title": "(unreadable)", "updated": 0,
                         "count": 0, "corrupt": True})
-    return sorted(out, key=lambda c: c["updated"], reverse=True)
+    return sorted(out, key=_chat_updated_key, reverse=True)
 
 
 def _search_chats(query: str) -> list:
@@ -622,57 +638,173 @@ def _forget(run_id: str) -> None:
         _cancelled.discard(run_id)
 
 
-# Tool events are not carried on the token stream, so we subscribe to the
-# library's public display-callback hook instead of patching it. The callback
-# fires on the worker thread running the turn, so events are parked in a
-# thread-local queue and drained by the SSE loop that owns the socket -- writing
-# to the response from a callback thread would interleave frames.
+# Tool events are not carried on the token stream, so we subscribe to both
+# agent.stream_emitter (live) and the library's public display-callback hook
+# (fallback). Worker threads launched via copy_context inherit ContextVars so
+# approval gates and live tool events reach the active SSE stream safely.
 # Bounded ring: enough to explain the last few turns, small enough that it can
 # never become the memory leak it exists to help diagnose.
 _LOG = collections.deque(maxlen=400)
+_LOG_LOCK = threading.Lock()
+_LOG_MAX_BYTES = 2 * 1024 * 1024
 
 
 def log(line: str) -> None:
     _LOG.append(f"{time.strftime('%H:%M:%S')}  {line}")
+    try:
+        log_path = pathlib.Path(DATA_DIR) / "engine.log"
+        stamped = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n"
+        with _LOG_LOCK:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if log_path.exists() and log_path.stat().st_size >= _LOG_MAX_BYTES:
+                    _replace_with_retry(log_path, log_path.with_suffix(".log.1"))
+            except OSError:
+                pass
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(stamped)
+    except Exception:  # noqa: BLE001 - logging must never crash the engine
+        pass
 
 
+_current_emitter = contextvars.ContextVar("_current_emitter", default=None)
+_current_tool_queue = contextvars.ContextVar("_current_tool_queue", default=None)
+_current_live_tools = contextvars.ContextVar("_current_live_tools", default=None)
 _tool_events = threading.local()
 
 
+def _get_emitter():
+    fn = _current_emitter.get()
+    if fn is not None:
+        return fn
+    return getattr(_tool_events, "emit", None)
+
+
 def _set_emitter(fn):
-    """The tool runs on the thread that owns the socket, so a gate can write its
-    own frame. Queueing it instead would deadlock: the drain loop that would
-    send it is downstream of the blocking call.
+    """Bind the active SSE emitter to the current context (inherited by worker
+    threads created with copy_context) and thread-local fallback.
 
     Must be cleared when the turn ends. ThreadingHTTPServer reuses threads, so a
     leftover emitter belongs to a previous request's closed socket -- the next
     turn on that thread then writes into it and dies silently.
     """
+    _current_emitter.set(fn)
     _tool_events.emit = fn
 
 
+def _clear_emitter():
+    _set_emitter(None)
+
+
 def _emit_now(event, payload):
-    fn = getattr(_tool_events, "emit", None)
+    fn = _get_emitter()
     if fn is not None:
         fn(event, payload)
 
 
 def _tool_queue():
-    q = getattr(_tool_events, "q", None)
+    q = _current_tool_queue.get()
     if q is None:
-        q = _tool_events.q = []
+        q = getattr(_tool_events, "q", None)
+        if q is None:
+            q = []
+        _current_tool_queue.set(q)
+        _tool_events.q = q
     return q
+
+
+def _reset_tool_queue(queue=None):
+    q = [] if queue is None else queue
+    _current_tool_queue.set(q)
+    _tool_events.q = q
+    return q
+
+
+_TOOL_ERROR_PREFIXES = (
+    "The user declined this tool call.",
+    "No such file:",
+    "Not a directory:",
+    "No workspace folder is open",
+    "Fetch failed:",
+    "Web search failed:",
+    "File too large",
+    "Only http and https URLs are supported.",
+    "Cannot read file:",
+    "Cannot list directory:",
+    "Binary file:",
+    "Web search is disabled",
+    "URL fetch is disabled",
+    "Web search is not configured.",
+)
+
+_RE_CALLING_FUNC = re.compile(r"^Calling function:\s*([^\s(:]+)")
+_RE_FUNC_RETURNED = re.compile(r"^Function\s+([^\s(:]+)\s+returned:\s*(.*)", re.S)
+
+
+def _tool_output_is_error(output: str) -> bool:
+    s = (output or "").strip()
+    if not s:
+        return False
+    if s.startswith('"') and s.endswith('"'):
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                s = decoded.strip()
+        except ValueError:
+            pass
+    return any(s.startswith(prefix) for prefix in _TOOL_ERROR_PREFIXES)
+
+
+def _normalize_tool_args(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+        return {"raw": raw}
+    return {}
 
 
 def _on_tool_call(message=None, console=None, tool_name=None, tool_input=None,
                   tool_output=None, elapsed_time=None, success=True, **_):
     """Called by praisonaiagents when a tool completes."""
-    _tool_queue().append({
-        "call_id": f"c_{len(_tool_queue())}_{tool_name or 'tool'}",
-        "name": tool_name or "tool",
-        "args": tool_input or {},
-        "output": "" if tool_output is None else str(tool_output),
-        "ok": bool(success),
+    live_state = _current_live_tools.get()
+    if live_state and live_state.get("seen"):
+        return
+    msg = "" if message is None else str(message).strip()
+    # Ignore pre-call "Calling function: ..." notices when there is no output
+    # yet so we do not emit a duplicate tool card before the result arrives.
+    if tool_output is None and _RE_CALLING_FUNC.match(msg):
+        return
+    name = tool_name
+    output = "" if tool_output is None else str(tool_output)
+    if not name and msg:
+        m_ret = _RE_FUNC_RETURNED.match(msg)
+        if m_ret:
+            name = m_ret.group(1)
+            if tool_output is None:
+                output = m_ret.group(2)
+        else:
+            m_call = _RE_CALLING_FUNC.match(msg)
+            if m_call:
+                name = m_call.group(1)
+    elif tool_output is None and msg:
+        m_ret = _RE_FUNC_RETURNED.match(msg)
+        if m_ret:
+            output = m_ret.group(2)
+    name = name or "tool"
+    ok = bool(success) and not _tool_output_is_error(output)
+    q = _tool_queue()
+    q.append({
+        "call_id": f"c_{len(q)}_{name}",
+        "name": name,
+        "args": _normalize_tool_args(tool_input),
+        "output": output,
+        "ok": ok,
         "seconds": round(elapsed_time, 2) if isinstance(elapsed_time, (int, float)) else None,
     })
 
@@ -713,7 +845,7 @@ def _builtin_tools():
             return True
         if mode == "smart" and name in _low_risk:
             return True
-        if getattr(_tool_events, "emit", None) is None:
+        if _get_emitter() is None:
             # No stream to ask on. Blocking here would hang the turn for the
             # full timeout with nobody able to answer, so refuse instead --
             # a declined tool is recoverable, a frozen turn is not.
@@ -732,34 +864,75 @@ def _builtin_tools():
         """Read a UTF-8 text file and return its contents.
 
         Args:
-            path: Absolute or ~-relative path to the file.
+            path: Path to the file (relative to the open workspace folder, or an absolute / ~-relative path).
         """
         import pathlib as _p
 
-        if not _gate("read_file", {"path": path}):
+        raw = str(path or "").strip()
+        if not raw:
+            return "No such file: (empty path)"
+        expanded = _p.Path(raw).expanduser()
+        if expanded.is_absolute():
+            f = expanded
+        else:
+            ws_root = _open_workspace_root()
+            if not ws_root:
+                return ("No workspace folder is open. Ask the user to open a folder "
+                        "in the Workspace pane or provide an absolute path.")
+            f = (_p.Path(ws_root) / expanded).resolve()
+        if not _gate("read_file", {"path": str(f)}):
             return "The user declined this tool call."
-        f = _p.Path(path).expanduser()
-        if not f.is_file():
-            return f"No such file: {f}"
-        if f.stat().st_size > 200_000:
-            return f"File too large ({f.stat().st_size} bytes); read a smaller file."
-        return read_text_file(f)
+        try:
+            if not f.is_file():
+                return f"No such file: {f}"
+            size = f.stat().st_size
+            if size > 200_000:
+                return f"File too large ({size} bytes); read a smaller file."
+            with f.open("rb") as fh:
+                head = fh.read(4096)
+            if b"\x00" in head:
+                return f"Binary file: {f} cannot be read as text."
+            return read_text_file(f)
+        except OSError as exc:
+            return f"Cannot read file: {f}: {exc}"
 
     def list_directory(path: str = ".") -> str:
         """List the entries in a directory.
 
         Args:
-            path: Directory to list.
+            path: Directory to list (defaults to the open workspace folder; relative paths resolve inside it).
         """
         import pathlib as _p
 
-        if not _gate("list_directory", {"path": path}):
+        raw = str(path if path is not None else ".").strip() or "."
+        expanded = _p.Path(raw).expanduser()
+        if expanded.is_absolute():
+            d = expanded
+        else:
+            ws_root = _open_workspace_root()
+            if not ws_root:
+                return ("No workspace folder is open. Ask the user to open a folder "
+                        "in the Workspace pane or provide an absolute path.")
+            d = (_p.Path(ws_root) / expanded).resolve()
+        if not _gate("list_directory", {"path": str(d)}):
             return "The user declined this tool call."
-        d = _p.Path(path).expanduser()
-        if not d.is_dir():
-            return f"Not a directory: {d}"
-        entries = sorted(d.iterdir(), key=lambda e: (not e.is_dir(), e.name))[:200]
-        return "\n".join(("d " if e.is_dir() else "f ") + e.name for e in entries) or "(empty)"
+        try:
+            if not d.is_dir():
+                return f"Not a directory: {d}"
+            raw_entries = list(d.iterdir())
+        except OSError as exc:
+            return f"Cannot list directory: {d}: {exc}"
+        items = []
+        for e in raw_entries:
+            try:
+                is_dir = e.is_dir()
+            except OSError:
+                is_dir = False
+            items.append((is_dir, e.name))
+        items.sort(key=lambda item: (not item[0], item[1]))
+        items = items[:200]
+        body = "\n".join(("d " if is_dir else "f ") + name for is_dir, name in items) or "(empty)"
+        return f"{d}:\n{body}"
 
     def web_search(query: str) -> str:
         """Search the web and return the top results.
@@ -1006,7 +1179,7 @@ def start_connector_auth(name: str) -> dict:
             _set_connector_state(name, auth="error",
                                  auth_error=(str(exc) or type(exc).__name__)[:300])
             outcome = "error"
-        _LOG.append(f"[connectors] auth {name}: {outcome}")
+        log(f"[connectors] auth {name}: {outcome}")
 
     threading.Thread(target=run, daemon=True, name=f"mcp-auth-{name}").start()
     return snapshot
@@ -1168,6 +1341,13 @@ def _workspace_root() -> str:
     if not root or not os.path.isdir(root):
         raise LookupError("no workspace folder is open")
     return os.path.realpath(root)
+
+
+def _open_workspace_root() -> str:
+    try:
+        return _workspace_root()
+    except LookupError:
+        return ""
 
 
 def workspace_resolve(root: str, rel: str) -> pathlib.Path:
@@ -2287,8 +2467,29 @@ def _active(msg: dict) -> str:
     return versions[i]
 
 
+def _normalize_persisted_tools(tools: "list | None") -> list:
+    if not tools:
+        return []
+    out = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        out.append({
+            "call_id": str(t.get("call_id") or ""),
+            "name": str(t.get("name") or "tool"),
+            "args": t.get("args") if isinstance(t.get("args"), dict) else {},
+            "ok": bool(t.get("ok", True)),
+            "output": "" if t.get("output") is None else str(t.get("output")),
+            "seconds": t.get("seconds"),
+        })
+    return out
+
+
 def _persist(chat_id: str, prompt: str, reply: list,
-             regenerate_of: "int | None" = None) -> "int | None":
+             regenerate_of: "int | None" = None,
+             reasoning: str = "",
+             tools: "list | None" = None,
+             usage: "dict | None" = None) -> "int | None":
     """Append one exchange and return the index the user message landed at.
 
     The index has to come from here because the client cannot compute it: a
@@ -2304,6 +2505,16 @@ def _persist(chat_id: str, prompt: str, reply: list,
         chat = load_chat(chat_id)
         chat["id"] = chat_id
         text = "".join(reply)
+        norm_tools = _normalize_persisted_tools(tools)
+        norm_usage = (
+            {
+                "chars": usage.get("chars"),
+                "seconds": usage.get("seconds"),
+                "ttft": usage.get("ttft"),
+            }
+            if isinstance(usage, dict)
+            else None
+        )
 
         # Regenerating keeps the previous answer as a prior version rather than
         # discarding it. Without this the only way to compare two answers is to
@@ -2319,6 +2530,16 @@ def _persist(chat_id: str, prompt: str, reply: list,
                 target["versions"] = versions
                 target["active"] = len(versions) - 1
                 target["content"] = text        # readers that predate versions
+                if reasoning:
+                    target["reasoning"] = reasoning
+                else:
+                    target.pop("reasoning", None)
+                if norm_tools:
+                    target["tools"] = norm_tools
+                else:
+                    target.pop("tools", None)
+                if norm_usage is not None:
+                    target["usage"] = norm_usage
                 chat["updated"] = int(time.time())
                 save_chat(chat)
                 return regenerate_of
@@ -2326,8 +2547,15 @@ def _persist(chat_id: str, prompt: str, reply: list,
             # rather than silently writing nothing.
 
         user_index = len(chat["messages"])
+        assistant_msg = {"role": "assistant", "content": text}
+        if reasoning:
+            assistant_msg["reasoning"] = reasoning
+        if norm_tools:
+            assistant_msg["tools"] = norm_tools
+        if norm_usage is not None:
+            assistant_msg["usage"] = norm_usage
         chat["messages"].append({"role": "user", "content": prompt})
-        chat["messages"].append({"role": "assistant", "content": text})
+        chat["messages"].append(assistant_msg)
         if load_settings().get("auto_title", True) and chat.get("title") in (
             None, "", "New chat"
         ):
@@ -2623,7 +2851,7 @@ class Handler(BaseHTTPRequestHandler):
             from studio import StudioManager
 
             def _log(msg: str) -> None:
-                _LOG.append(f"[studio] {msg}")
+                log(f"[studio] {msg}")
 
             _STUDIO = StudioManager(DATA_DIR, log_fn=_log)
         return _STUDIO
@@ -3676,8 +3904,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - a missing chat simply has no project
             proj = ""
         proj_text = project_instructions(proj)
+        ws_root = _open_workspace_root()
+        if ws_root:
+            turn_prompt = f"[Open workspace folder: {ws_root}]\n\n{turn_prompt}"
         if proj_text:
-            turn_prompt = f"{proj_text}\n\n{prompt}"
+            turn_prompt = f"{proj_text}\n\n{turn_prompt}"
 
         self.send_response(200)
         self._cors()
@@ -3687,11 +3918,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
         msg_id = f"m_{int(time.time()*1000):x}"
+        emit_lock = threading.Lock()
 
         def emit(event, data=None):
             payload = {"msg_id": msg_id, **(data or {})}
-            self.wfile.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode())
-            self.wfile.flush()
+            frame = f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+            with emit_lock:
+                self.wfile.write(frame)
+                self.wfile.flush()
 
         if run_id:
             with _cancel_lock:
@@ -3701,19 +3935,137 @@ class Handler(BaseHTTPRequestHandler):
         first_token_at = None
         chars = 0
         reply = []
+        reasoning_parts = []
+        turn_tools = []
+        turn_tools_lock = threading.Lock()
         tool_started = {}
+        chunk_tool_args = {}
+        live_tool_started = {}
+        live_tool_args = {}
+        live_drafted = set()
+        live_tool_state = {"seen": False, "count": 0}
         # praisonaiagents logs provider failures and falls back rather than
         # raising, so a 401 reaches us as an empty stream. Capture the log line
         # so the user is told "invalid API key" instead of "no output".
+        capture_tid = threading.get_ident()
         captured = []
 
         class _Capture(logging.Handler):
             def emit(self, record):
-                if record.levelno >= logging.ERROR:
-                    captured.append(record.getMessage())
+                if record.thread != capture_tid:
+                    return
+                if record.levelno >= logging.WARNING:
+                    msg = record.getMessage()
+                    log(f"{record.levelname} [{record.name}] {msg}")
+                    if record.levelno >= logging.ERROR:
+                        captured.append(msg)
 
         _cap = _Capture()
         logging.getLogger().addHandler(_cap)
+        emitter_obj = None
+        stream_cb_attached = False
+        _live_tools_token = None
+
+        def _on_stream_event(ev):
+            if run_id and _is_cancelled(run_id):
+                return
+            raw_type = getattr(ev, "type", None)
+            ev_name = getattr(raw_type, "name", None) or (
+                str(raw_type).upper() if raw_type is not None else ""
+            )
+            if ev_name == "DELTA_TEXT" and getattr(ev, "is_reasoning", False):
+                text = getattr(ev, "content", None) or ""
+                if text:
+                    with turn_tools_lock:
+                        reasoning_parts.append(text)
+                    if cfg_now.get("show_reasoning", True):
+                        _emit_now("reasoning", {"text": text})
+                return
+            if ev_name == "DELTA_TOOL_CALL":
+                tc = getattr(ev, "tool_call", None) or {}
+                if isinstance(tc, dict):
+                    name = tc.get("name") or ""
+                    if name:
+                        draft_key = tc.get("id") or (tc.get("index"), name)
+                        with turn_tools_lock:
+                            already = draft_key in live_drafted
+                            if not already:
+                                live_drafted.add(draft_key)
+                        if not already:
+                            _emit_now("tool_drafting", {"name": name})
+                return
+            if ev_name == "TOOL_CALL_START":
+                tc = getattr(ev, "tool_call", None) or {}
+                if not isinstance(tc, dict):
+                    tc = {}
+                name = tc.get("name") or "tool"
+                args = _normalize_tool_args(
+                    tc.get("arguments") if "arguments" in tc else tc.get("args")
+                )
+                with turn_tools_lock:
+                    live_tool_state["seen"] = True
+                    cid = str(
+                        tc.get("id")
+                        or tc.get("call_id")
+                        or f"c_{len(live_tool_started)}_{name}"
+                    )
+                    live_tool_started[cid] = time.perf_counter()
+                    live_tool_args[cid] = args
+                _emit_now("tool_call", {"call_id": cid, "name": name, "args": args})
+                return
+            if ev_name == "TOOL_CALL_RESULT":
+                tc = getattr(ev, "tool_call", None) or {}
+                if not isinstance(tc, dict):
+                    tc = {}
+                name = tc.get("name") or "tool"
+                raw_cid = tc.get("id") or tc.get("call_id")
+                raw_out = tc.get("result")
+                if raw_out is None:
+                    raw_out = tc.get("output")
+                if raw_out is None:
+                    raw_out = getattr(ev, "content", None)
+                output = "" if raw_out is None else str(raw_out)
+                ev_error = getattr(ev, "error", None)
+                if ev_error and not output:
+                    output = str(ev_error)
+                meta = getattr(ev, "metadata", None) or {}
+                with turn_tools_lock:
+                    live_tool_state["seen"] = True
+                    live_tool_state["count"] += 1
+                    cid = str(raw_cid or f"c_{live_tool_state['count']}_{name}")
+                    began = live_tool_started.pop(cid, None)
+                    args = live_tool_args.pop(cid, None)
+                    if args is None:
+                        args = _normalize_tool_args(
+                            tc.get("arguments") if "arguments" in tc else tc.get("args")
+                        )
+                seconds = None
+                if isinstance(meta, dict) and isinstance(meta.get("duration_ms"), (int, float)):
+                    seconds = round(meta["duration_ms"] / 1000.0, 2)
+                elif began is not None:
+                    seconds = round(time.perf_counter() - began, 2)
+                explicit_ok = tc.get("ok", True) if "ok" in tc else True
+                ok = bool(explicit_ok) and not ev_error and not _tool_output_is_error(output)
+                record = {
+                    "call_id": cid,
+                    "name": name,
+                    "args": args,
+                    "ok": ok,
+                    "output": output,
+                    "seconds": seconds,
+                }
+                with turn_tools_lock:
+                    turn_tools.append(record)
+                log(f"tool {name} ok={ok} {seconds}s")
+                _emit_now("tool_result", {
+                    "call_id": cid,
+                    "name": name,
+                    "ok": ok,
+                    "output": output,
+                    "seconds": seconds,
+                })
+                return
+
         try:
             log(f"turn start chat={chat_id} run={run_id or '-'}")
             if _computer_local_only_active():
@@ -3760,7 +4112,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             _set_emitter(emit)
             _ensure_callbacks()
-            _tool_queue().clear()
+            _reset_tool_queue()
+            _live_tools_token = _current_live_tools.set(live_tool_state)
             _apply_env(load_settings())
             agent = _get_agent(session, tools=tools_on)
             # Before the turn, not at construction: the agent is cached per
@@ -3780,6 +4133,15 @@ class Handler(BaseHTTPRequestHandler):
                 while q:
                     ev = q.pop(0)
                     shown += 1
+                    with turn_tools_lock:
+                        turn_tools.append({
+                            "call_id": ev["call_id"],
+                            "name": ev["name"],
+                            "args": ev.get("args") if isinstance(ev.get("args"), dict) else {},
+                            "ok": bool(ev.get("ok", True)),
+                            "output": "" if ev.get("output") is None else str(ev.get("output")),
+                            "seconds": ev.get("seconds"),
+                        })
                     _emit_drafting(ev["name"])
                     emit("tool_call", {"call_id": ev["call_id"], "name": ev["name"],
                                        "args": ev["args"]})
@@ -3800,6 +4162,15 @@ class Handler(BaseHTTPRequestHandler):
             # effective while changing nothing.
             _fw = (load_settings().get("framework") or DEFAULT_FRAMEWORK).strip()
             _framework_turn = bool(_fw) and _fw != DEFAULT_FRAMEWORK
+            if not _framework_turn:
+                emitter_obj = getattr(agent, "stream_emitter", None)
+                if (
+                    emitter_obj is not None
+                    and callable(getattr(emitter_obj, "add_callback", None))
+                    and callable(getattr(emitter_obj, "remove_callback", None))
+                ):
+                    emitter_obj.add_callback(_on_stream_event)
+                    stream_cb_attached = True
             if _framework_turn:
                 whole = run_with_framework(turn_prompt, load_settings())
                 if whole:
@@ -3836,15 +4207,34 @@ class Handler(BaseHTTPRequestHandler):
                     reply.append(text)
                     emit("delta", frame)
                 elif event == "reasoning":
+                    rtext = frame.get("text") or ""
+                    if rtext:
+                        with turn_tools_lock:
+                            reasoning_parts.append(rtext)
                     if cfg_now.get("show_reasoning", True):
                         emit("reasoning", frame)
                 elif event == "tool_call":
                     tool_started[frame["call_id"]] = time.perf_counter()
+                    chunk_tool_args[frame["call_id"]] = frame.get("args") or {}
                     emit("tool_call", frame)
                 elif event == "tool_result":
                     began = tool_started.pop(frame["call_id"], None)
+                    cargs = chunk_tool_args.pop(frame["call_id"], {})
                     if began is not None:
                         frame["seconds"] = round(time.perf_counter() - began, 2)
+                    frame["ok"] = bool(frame.get("ok", True)) and not _tool_output_is_error(
+                        frame.get("output") or ""
+                    )
+                    tools_shown += 1
+                    with turn_tools_lock:
+                        turn_tools.append({
+                            "call_id": frame.get("call_id") or "",
+                            "name": frame.get("name") or "tool",
+                            "args": cargs if isinstance(cargs, dict) else {},
+                            "ok": frame["ok"],
+                            "output": frame.get("output") or "",
+                            "seconds": frame.get("seconds"),
+                        })
                     emit("tool_result", frame)
                 else:
                     emit(event, frame)
@@ -3854,6 +4244,7 @@ class Handler(BaseHTTPRequestHandler):
                 # and then died showed neither the answer nor the tools -- the
                 # work happened and left no trace.
                 tools_shown += _drain_tools()
+                total_tools_shown = tools_shown + live_tool_state["count"]
                 if not streamed:
                     # A stream that yielded nothing is a failure, not an empty
                     # answer -- and the cause is usually in the logs, not here.
@@ -3866,28 +4257,40 @@ class Handler(BaseHTTPRequestHandler):
                     elif captured:
                         emit("error", {"kind": "internal",
                                        "message": captured[-1][:300]})
-                    elif tools_shown:
+                    elif total_tools_shown:
                         # Not the same failure as "nothing happened". The tools
                         # ran and their results are on screen; what is missing
                         # is the model's answer about them. Saying "no output"
                         # here described the turn to the user as a dead end
                         # when most of it had in fact succeeded.
                         emit("error", {"kind": "no_answer", "message":
-                             f"{tools_shown} tool call(s) ran, but the model "
+                             f"{total_tools_shown} tool call(s) ran, but the model "
                              "sent no answer afterwards. Their results are above."})
                     else:
                         emit("error", {"message": "the engine produced no output",
                                        "kind": "empty"})
                 else:
                     elapsed = time.perf_counter() - started
-                    user_index = _persist(chat_id, prompt, reply, regenerate_of)
+                    usage_obj = {
+                        "chars": chars,
+                        "seconds": round(elapsed, 2),
+                        "ttft": (round(first_token_at - started, 2)
+                                 if first_token_at else None),
+                    }
+                    with turn_tools_lock:
+                        reasoning_text = "".join(reasoning_parts)
+                        persisted_tools = list(turn_tools)
+                    user_index = _persist(
+                        chat_id,
+                        prompt,
+                        reply,
+                        regenerate_of,
+                        reasoning=reasoning_text,
+                        tools=persisted_tools,
+                        usage=usage_obj,
+                    )
                     if cfg_now.get("show_stats", True):
-                        emit("usage", {
-                            "chars": chars,
-                            "seconds": round(elapsed, 2),
-                            "ttft": (round(first_token_at - started, 2)
-                                     if first_token_at else None),
-                        })
+                        emit("usage", usage_obj)
                     vinfo = version_info(chat_id, user_index)
                     emit("end", {"user_index": user_index,
                                  "assistant_index": None if user_index is None
@@ -3903,11 +4306,21 @@ class Handler(BaseHTTPRequestHandler):
             log(f"ERROR {name}: {exc}")
             emit("error", {"message": f"{name}: {exc}", "kind": kind})
         finally:
+            if stream_cb_attached and emitter_obj is not None:
+                try:
+                    emitter_obj.remove_callback(_on_stream_event)
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 logging.getLogger().removeHandler(_cap)
             except Exception:  # noqa: BLE001
                 pass
-            _set_emitter(None)
+            if _live_tools_token is not None:
+                try:
+                    _current_live_tools.reset(_live_tools_token)
+                except Exception:  # noqa: BLE001
+                    _current_live_tools.set(None)
+            _clear_emitter()
             _tool_queue().clear()
             if run_id:
                 with _cancel_lock:
