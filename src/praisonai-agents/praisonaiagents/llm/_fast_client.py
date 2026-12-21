@@ -19,6 +19,7 @@ Differences a caller can see when the flag is on:
 """
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -515,24 +516,29 @@ class AsyncFastOpenAIClient(_FastClientBase):
 
 
 async def _in_thread(fn, *args):
-    """``await fn(*args)`` run on a daemon thread: unlike the loop's executor, a call still
-    running when the caller is cancelled never delays interpreter exit."""
+    """``await fn(*args)`` run on a daemon thread, in a copy of the caller's context: unlike
+    the loop's executor, a call still running when the caller is cancelled never delays
+    interpreter exit. A cancelled call is not stopped: the request runs on until it ends
+    or hits the transport timeout, and its outcome is dropped."""
     loop = asyncio.get_running_loop()
     future = loop.create_future()
+    ctx = contextvars.copy_context()
 
     def settle(ok, value):
-        if not future.done():  # the caller may have been cancelled meanwhile
-            (future.set_result if ok else future.set_exception)(value)
+        if future.done():  # the caller was cancelled meanwhile
+            logger.debug("LLM call finished after its caller gave up; result dropped")
+            return
+        (future.set_result if ok else future.set_exception)(value)
 
     def work():
         try:
-            outcome = (True, fn(*args))
+            outcome = (True, ctx.run(fn, *args))
         except BaseException as err:  # noqa: BLE001 - handed to the awaiting caller
             outcome = (False, err)
         try:
             loop.call_soon_threadsafe(settle, *outcome)
         except RuntimeError:  # the loop closed while the call ran; nobody is waiting
-            pass
+            logger.debug("LLM call finished after its event loop closed; result dropped")
 
     threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
     return await future

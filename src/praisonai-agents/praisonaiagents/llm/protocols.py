@@ -287,7 +287,9 @@ class LLMTransportProtocol(Protocol):
     raised to the caller at once instead of being retried.
     A transport whose ``send()`` is thread-safe and never uses asyncio may set the
     optional class attribute ``send_in_thread = True``: a sync caller's single call
-    then runs ``send()`` in a thread instead of awaiting ``asend()``.
+    then runs ``send()`` in a thread instead of awaiting ``asend()``. If that caller
+    is cancelled, the thread's request is not stopped: it runs until it ends or
+    reaches ``timeout``, and its result is dropped.
     """
 
     def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,
