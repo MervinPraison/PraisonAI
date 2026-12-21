@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from praisonaiagents.agent.router_agent import RouterAgent
-from praisonaiagents.config import ReflectionConfig
+from praisonaiagents.config import ExecutionConfig, ReflectionConfig
 from praisonaiagents.errors import BudgetExceededError, PraisonAIError
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.llm.model_router import ModelProfile, ModelRouter, TaskComplexity
@@ -316,7 +316,7 @@ def test_router_agent_fallback_model_runs_on_outage_sync_and_async(monkeypatch):
     """P1-2: Configured fallback_model must recover when the selected model hits a provider outage."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
     primary = "anthropic/claude-sonnet-5-5"
-    reported_primary = "claude-sonnet-5-5-version"
+    reported_primary = "claude-opus-4-6"
     backup = "gpt-6-luna"
     agent = RouterAgent(
         name="r-fallback",
@@ -369,7 +369,7 @@ def test_router_agent_fallback_model_runs_on_outage_sync_and_async(monkeypatch):
     async_res = asyncio.run(agent.achat("Implement and debug a parser"))
     assert async_res == "recovered-async"
     assert agent.model_usage_stats["gpt-6-luna"]["calls"] == 2
-    assert priced == [reported_primary, backup, reported_primary, backup]
+    assert priced == [primary, reported_primary, backup, primary, reported_primary, backup]
     report = agent.get_usage_report()
     assert report["model_usage"][primary] == {"calls": 2, "tokens": 18, "cost": pytest.approx(0.018)}
     assert report["model_usage"][backup] == {"calls": 2, "tokens": 8, "cost": pytest.approx(0.008)}
@@ -972,3 +972,47 @@ def test_router_native_fallback_returns_custom_answer_and_charges_once(monkeypat
     report = agent.get_usage_report()
     assert report["total_calls"] == 1
     assert report["model_usage"][backup] == {"calls": 1, "tokens": 10, "cost": pytest.approx(0.015)}
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize(("reported", "expected_cost"), [
+    ("gateway/fixture-alias", 0.006),
+    ("gpt-4o-mini-2024-07-18", 0.006),
+    ("anthropic/claude-opus-4-6", 0.010),
+    ("  ", 0.006),
+    (123, 0.006),
+])
+def test_custom_usage_uses_known_prices_or_the_configured_model(routed, reported, expected_cost):
+    from praisonaiagents import Agent
+
+    configured = "anthropic/claude-sonnet-4"
+    limit = 0.004
+    common = {
+        "instructions": "Help", "rules": False, "output": "silent",
+        "execution": ExecutionConfig(max_budget=limit),
+    }
+    response = _make_completion("fixture answer", 1000, 200)
+
+    def complete(**kwargs):
+        _track_fixture_backend_call(reported, response)
+        return "fixture answer"
+
+    backend = SimpleNamespace(model=configured, get_response=complete)
+    if routed:
+        agent = RouterAgent(models=[configured], **common)
+        agent._llm_instances[configured] = backend
+    else:
+        agent = Agent(llm=configured, **common)
+        agent.llm_instance = backend
+
+    if expected_cost > limit:
+        with pytest.raises(BudgetExceededError):
+            agent.chat("Read the fixture")
+    else:
+        assert agent.chat("Read the fixture") == "fixture answer"
+
+    assert agent._run_spend() == (pytest.approx(expected_cost), 1200)
+    if routed:
+        assert agent.get_usage_report()["model_usage"][configured] == {
+            "calls": 1, "tokens": 1200, "cost": pytest.approx(expected_cost),
+        }

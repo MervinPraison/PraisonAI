@@ -3201,13 +3201,22 @@ class ChatMixin:
                     agent_id=self.name
                 )
         from ..llm.llm import _bind_deferred_tool_history, _usage_sink
+        from ..utils.cost_utils import _lookup_model_pricing
+
         llm = llm if llm is not None else self.llm_instance
+
         def record(response, priced_model=None):
             model = getattr(llm, "model", None) or self.llm
-            usage = self._extract_llm_usage(response, model=priced_model or model)
+            prompt_tokens, completion_tokens, cost = self._extract_llm_usage(response, model=model)
+            # Response labels can be gateway aliases. Retain the dispatched
+            # model estimate, and consider only known alternative prices.
+            if (isinstance(priced_model, str) and priced_model.strip()
+                    and priced_model != model and _lookup_model_pricing(priced_model) is not None):
+                _, _, alternate_cost = self._extract_llm_usage(response, model=priced_model)
+                cost = max(cost, alternate_cost)
             if tally is not None:
-                tally.append(usage[0] + usage[1])
-            self._record_model_llm_usage(*usage, model=model)
+                tally.append(prompt_tokens + completion_tokens)
+            self._record_model_llm_usage(prompt_tokens, completion_tokens, cost, model=model)
         token = _usage_sink.set((llm, record))
         try:
             with _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
