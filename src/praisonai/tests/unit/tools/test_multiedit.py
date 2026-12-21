@@ -289,3 +289,17 @@ class TestMultieditLineEndings:
         assert target.read_bytes() == b"first\nsecond\ntwo\n"
         assert "+first\n+second\n" in result["diff"]
         assert "\r" not in result["diff"]
+
+    def test_multiedit_keeps_cr_line_endings(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "legacy.txt"
+        target.write_bytes(b"one\rtwo\r")
+
+        result = multiedit("legacy.txt", [{"old": "one", "new": "new\rtext"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"new\rtext\rtwo\r"
+        assert "+new\n+text\n" in result["diff"]
+        assert "\r" not in result["diff"]

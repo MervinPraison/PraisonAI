@@ -23,3 +23,12 @@ def test_overwrite_keeps_lf_line_endings(tmp_path):
 
     assert result["success"] is True
     assert target.read_bytes() == b"echo two\necho three\n"
+
+def test_overwrite_keeps_cr_line_endings(tmp_path):
+    target = tmp_path / "legacy.txt"
+    target.write_bytes(b"one\rtwo\r")
+
+    result = write_file("legacy.txt", "new\ntext\n", workspace=str(tmp_path))
+
+    assert result["success"] is True
+    assert target.read_bytes() == b"new\rtext\r"

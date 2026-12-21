@@ -118,30 +118,32 @@ def normalize_line_endings(content: str, target: str = '\n') -> str:
     
     Args:
         content: The content to normalize
-        target: The target line ending ('\\n' or '\\r\\n')
+        target: The target line ending ('\\n', '\\r\\n', or '\\r')
         
     Returns:
         Content with normalized line endings
     """
     # First normalize all to \n, then convert to target
     normalized = content.replace('\r\n', '\n').replace('\r', '\n')
-    if target == '\r\n':
-        normalized = normalized.replace('\n', '\r\n')
+    if target in ('\r\n', '\r'):
+        normalized = normalized.replace('\n', target)
     return normalized
 
 
 def detect_line_ending(content: str) -> str:
     """
-    Detect the predominant line ending in content.
+    Detect the file's line ending convention.
     
     Args:
         content: The content to analyze
         
     Returns:
-        '\\r\\n' if Windows-style, '\\n' otherwise
+        '\\r\\n' if present, '\\r' for CR-only, or '\\n' otherwise
     """
     if '\r\n' in content:
         return '\r\n'
+    if '\r' in content and '\n' not in content:
+        return '\r'
     return '\n'
 
 
