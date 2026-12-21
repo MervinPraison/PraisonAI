@@ -511,7 +511,11 @@ class AsyncFastOpenAIClient(_FastClientBase):
         for attempt in range(max_retries + 1):
             try:
                 if threaded and (attempt == 0 or _thread_send_ok()):
-                    outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
+                    try:
+                        outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
+                    except _NoThread:  # no thread to be had: the async path still works
+                        threaded = False
+                        outcome = await transport.asend("POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
@@ -596,8 +600,16 @@ async def _in_thread(fn, *args):
                 finished.append(True)
                 _abandoned_sends.discard(token)
 
-    threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
+    try:
+        threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
+    except RuntimeError as err:  # "can't start new thread": nothing was sent
+        future.remove_done_callback(on_done)
+        raise _NoThread(str(err)) from err
     return await future
+
+
+class _NoThread(RuntimeError):
+    """No thread could be started for a threaded send; nothing was sent."""
 
 
 def _parse(headers, body):

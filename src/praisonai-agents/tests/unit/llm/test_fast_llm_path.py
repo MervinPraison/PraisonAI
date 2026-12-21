@@ -8,6 +8,7 @@ transport and the built-in one.
 import asyncio
 import json
 import os
+import signal
 import time
 import socket
 import subprocess
@@ -708,6 +709,48 @@ def test_threaded_send_raising_stopiteration_still_settles(monkeypatch, transpor
         server.close()
 
 
+def test_threaded_send_falls_back_to_asend_when_no_thread_can_start(monkeypatch, transport):
+    """Thread exhaustion is not a request error: nothing was sent, so asend() serves the call."""
+    import types
+    from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
+
+    class Threaded(FakeLLMTransport):
+        send_in_thread = True
+
+        def __init__(self):
+            super().__init__()
+            self.async_calls = 0
+
+        async def asend(self, *args):
+            self.async_calls += 1
+            return await super().asend(*args)
+
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    fake = Threaded()
+    _set_mode(monkeypatch, True)
+    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
+    monkeypatch.setattr(_fast_client, "_transport", fake)
+    monkeypatch.setattr(_fast_client, "threading",
+                        types.SimpleNamespace(**{**vars(_fast_client.threading), "Thread": NoThread}))
+    server = ScriptedServer([(200, {}, completion())])
+    try:
+        client = OpenAIClient(base_url=server.url)
+        coro = client.async_client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
+        result = run_coroutine_on_thread_loop(coro, timeout=None)
+        assert result.choices[0].message.content
+        assert fake.async_calls == 1 and len(fake.calls) == 1  # one request, by asend()
+        assert not _fast_client._abandoned_sends
+    finally:
+        server.close()
+
+
 # -- the point of the fast path -----------------------------------------------
 
 @pytest.mark.parametrize("tools", [False, True])
@@ -1220,6 +1263,7 @@ def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
     if pid == 0:  # child: must never return into pytest
         code = 1
         try:
+            signal.alarm(10)  # a stuck child dies instead of hanging the parent's waitpid
             ok = not _fast_client._abandoned_sends and held._lock.acquire(timeout=1)
             code = 0 if ok else 1
         finally:
