@@ -248,8 +248,9 @@ def test_cleanup_error_after_failed_close_preserves_queued_outcome(tmp_path, mon
     assert task.id not in dispatcher._task_runs
 
 
+@pytest.mark.parametrize("manual_block", [False, True], ids=["automatic", "manual"])
 def test_delayed_completed_close_reconciles_prior_failures_and_stale_circuit_break(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, manual_block,
 ):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
@@ -292,19 +293,20 @@ def test_delayed_completed_close_reconciles_prior_failures_and_stale_circuit_bre
     store.move_task(task.id, "ready")
     store.move_task(task.id, "running")
     run_b = store.start_run(task.id)
+    if manual_block:
+        store.move_task(task.id, "blocked")
     store.close_run(run_b, "failed", error="run B failure")
     assert store.record_failure(task.id, error="run B failure") is True
     assert store.get_task(task.id).consecutive_failures == 3
     assert store.get_task(task.id).status.value == "blocked"
 
-    # Replaying Run A must drop the two pre-A failures, keep Run B's failure,
-    # and clear the stale circuit-breaker block.
+    # Replaying Run A keeps only Run B's failure and clears an automatic block.
     dispatcher._retry_pending_run_closes(store)
 
     reopened = SQLiteKanbanStore(board="result-retry")
     refreshed = reopened.get_task(task.id)
     assert refreshed.consecutive_failures == 1
-    assert refreshed.status.value == "ready"
+    assert refreshed.status.value == ("blocked" if manual_block else "ready")
     assert refreshed.claim_lock is None
     runs = {r.id: r for r in reopened.get_runs(task.id)}
     assert runs[run_a].outcome == "completed"

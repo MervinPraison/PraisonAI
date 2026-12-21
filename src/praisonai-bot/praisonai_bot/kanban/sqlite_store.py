@@ -1324,27 +1324,36 @@ class SQLiteKanbanStore:
     def _was_blocked_by_circuit_breaker(
         self, conn: sqlite3.Connection, task_id: str, after_rowid: Optional[int]
     ) -> bool:
-        """True when the task's latest status transition was a post-run circuit break."""
+        """True when a post-run circuit break put the task into its current block."""
         rows = conn.execute(
             "SELECT rowid, event_type, data FROM task_events "
             "WHERE task_id = ? AND event_type IN ("
             "'created', 'updated', 'moved', 'promoted', "
-            "'claimed', 'released', 'reclaimed', 'circuit_broken'"
+            "'claimed', 'reclaimed', 'circuit_broken'"
             ") ORDER BY rowid DESC",
             (task_id,),
         ).fetchall()
+        circuit_break_rowid = None
         for event_row in rows:
             event_type = event_row['event_type']
-            if event_type == 'updated':
-                try:
-                    payload = json.loads(event_row['data'])
-                except (TypeError, ValueError):
+            if event_type == 'circuit_broken':
+                # Further failures can log this again while the task is blocked.
+                circuit_break_rowid = event_row['rowid']
+                continue
+
+            if event_type in ('created', 'updated', 'moved'):
+                status_key = 'new_status' if event_type == 'moved' else 'status'
+                payload = json.loads(event_row['data'])
+                if status_key not in payload:
                     continue
-                if 'status' not in payload:
-                    continue
-            if event_type != 'circuit_broken':
-                return False
-            return after_rowid is None or event_row['rowid'] > after_rowid
+                if payload[status_key] == TaskStatus.BLOCKED.value:
+                    return False
+
+            # Claims, promotions and reclaims leave the task outside blocked.
+            # A release can only change running to ready, so it cannot change this test.
+            return circuit_break_rowid is not None and (
+                after_rowid is None or circuit_break_rowid > after_rowid
+            )
         return False
 
     def _reconcile_completed_run_failures(
