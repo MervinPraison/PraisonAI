@@ -4888,8 +4888,11 @@ class ComputerRoutesTests(unittest.TestCase):
         def _never_planner(goal, frame, a11y, **_kw):
             raise AssertionError("VLM planner must never be invoked for a held frame")
 
-        os.environ["PRAISONAI_COMPUTER_SOCKET"] = str(self.tmp_dir / "trunc-zero.sock")
         with (
+            mock.patch.dict(
+                os.environ,
+                {"PRAISONAI_COMPUTER_SOCKET": str(self.tmp_dir / "trunc-zero.sock")},
+            ),
             mock.patch.object(computer_mod, "_create_bridge_driver", return_value=drv),
             mock.patch.object(computer_mod, "_build_vlm_planner", return_value=_never_planner),
             mock.patch.object(

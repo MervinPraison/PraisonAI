@@ -709,9 +709,10 @@ mod imp {
     }
 
     /// If clicking `ConfirmPill` activated PraisonAI (`frontmost == self_pid`), ask macOS
-    /// AppKit (`NSRunningApplication.activateWithOptions`) to restore activation to
-    /// `previous_pid` without blocking the main thread.
+    /// AppKit to transfer activation back to `previous_pid` without blocking the main thread.
     ///
+    /// On macOS 14+, cooperates with `NSApplication.yieldActivationToApplication:` before
+    /// activating the target `NSRunningApplication`, with `activateWithOptions` as fallback.
     /// Returns `Some(prev_pid)` when restoration was requested so background bridge threads
     /// can briefly wait for AppKit to complete the handoff before TOCTOU drift recheck.
     pub fn request_restore_previous_app_if_self_active(previous_pid: Option<u32>) -> Option<u32> {
@@ -719,12 +720,27 @@ mod imp {
         let current_pid = praisonai_computer_core::macos::frontmost_app_macos().pid;
         let target_pid = should_restore_previous_app(current_pid, self_pid, previous_pid)?;
         let cls = objc2::runtime::AnyClass::get(c"NSRunningApplication")?;
-        let app: Option<objc2::rc::Retained<AnyObject>> = unsafe {
+        let target_app: Option<objc2::rc::Retained<AnyObject>> = unsafe {
             msg_send![cls, runningApplicationWithProcessIdentifier: target_pid as libc::pid_t]
         };
-        let app = app?;
-        // NSApplicationActivateIgnoringOtherApps (1 << 1) = 2.
-        let activated: Bool = unsafe { msg_send![&*app, activateWithOptions: 2usize] };
+        let target_app = target_app?;
+        // macOS 14+ cooperative activation: yield from our active NSApplication first when supported.
+        if let Some(app_cls) = objc2::runtime::AnyClass::get(c"NSApplication") {
+            let ns_app: Option<objc2::rc::Retained<AnyObject>> =
+                unsafe { msg_send![app_cls, sharedApplication] };
+            if let Some(ns_app) = ns_app {
+                let responds_yield: Bool = unsafe {
+                    msg_send![&*ns_app, respondsToSelector: sel!(yieldActivationToApplication:)]
+                };
+                if responds_yield.as_bool() {
+                    let _: () =
+                        unsafe { msg_send![&*ns_app, yieldActivationToApplication: &*target_app] };
+                }
+            }
+        }
+        // Activate target application (NSApplicationActivateIgnoringOtherApps = 2 on <= macOS 13;
+        // cooperative activation after yieldActivationToApplication: on macOS 14+).
+        let activated: Bool = unsafe { msg_send![&*target_app, activateWithOptions: 2usize] };
         if activated.as_bool() {
             Some(target_pid)
         } else {
