@@ -499,9 +499,13 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # transport that allows it runs the blocking send() in a thread instead of loading its
         # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
         threaded = getattr(transport, "send_in_thread", False)
+        if threaded and not (_sync_caller_alone() and not _abandoned_sends):
+            threaded = False
+            logger.debug("LLM call takes the async path: not a lone sync call, or an "
+                         "abandoned threaded send is still running")
         for attempt in range(max_retries + 1):
             try:
-                if threaded and _sync_caller_alone() and not _abandoned_sends:
+                if threaded and (attempt == 0 or (_sync_caller_alone() and not _abandoned_sends)):
                     outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
                 else:
                     outcome = await transport.asend("POST", url, headers, data, timeout)

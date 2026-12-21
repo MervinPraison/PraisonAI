@@ -603,7 +603,8 @@ def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, tra
         started = time.monotonic()
         with pytest.raises((asyncio.TimeoutError, TimeoutError)):
             run_coroutine_on_thread_loop(deadline(), timeout=None)
-        assert time.monotonic() - started < 1.5
+        # send() is still blocked on the event, so only a free loop could have raised this
+        assert not release.is_set() and time.monotonic() - started < 9
         assert which.used[-1][0] == "send"
         # while that abandoned send still runs, new calls take the async path
         assert _fast_client._abandoned_sends
