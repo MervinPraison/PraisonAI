@@ -499,7 +499,7 @@ class AsyncFastOpenAIClient(_FastClientBase):
         # transport that allows it runs the blocking send() in a thread instead of loading its
         # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
         # A finite timeout bounds how long a cancelled call's thread can outlive its caller.
-        threaded = getattr(transport, "send_in_thread", False) and all(
+        threaded = getattr(transport, "send_in_thread", False) is True and all(
             t is not None and math.isfinite(t) for t in timeout)
         if threaded and not _thread_send_ok():
             if _sync_caller_alone():  # only the throttle stopped it: worth saying
