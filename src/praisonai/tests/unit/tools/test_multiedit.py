@@ -256,3 +256,36 @@ class TestMultieditLineEndings:
         assert result["success"] is True
         assert target.read_bytes() == b"x = 10\r\ny = 20\r\nz = 3\r\n"
         assert "\r" not in result["diff"]
+
+    def test_multiedit_normalizes_replacement_before_later_edits(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "example.txt"
+        target.write_bytes(b"one\ntwo\nthree\n")
+
+        result = multiedit(
+            "example.txt",
+            [
+                {"old": "one", "new": "before\r\nafter"},
+                {"old": "after\r\ntwo", "new": "replacement"},
+            ],
+        )
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"before\nreplacement\nthree\n"
+        assert "\r" not in result["diff"]
+
+    def test_multiedit_normalizes_replacement_in_diff(self, tmp_path, monkeypatch):
+        from praisonai.tools.multiedit import multiedit
+
+        monkeypatch.chdir(tmp_path)
+        target = tmp_path / "example.txt"
+        target.write_bytes(b"one\ntwo\n")
+
+        result = multiedit("example.txt", [{"old": "one", "new": "first\r\nsecond"}])
+
+        assert result["success"] is True
+        assert target.read_bytes() == b"first\nsecond\ntwo\n"
+        assert "+first\n+second\n" in result["diff"]
+        assert "\r" not in result["diff"]

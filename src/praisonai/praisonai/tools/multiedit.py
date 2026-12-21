@@ -167,8 +167,8 @@ def _run_edits(
 
     # Apply edits
     for edit in edits:
-            old_text = edit["old"]
-            new_text = edit["new"]
+            old_text = normalize_line_endings(edit["old"])
+            new_text = normalize_line_endings(edit["new"])
             line_hint = edit.get("line")
             
             # Try to find and replace
