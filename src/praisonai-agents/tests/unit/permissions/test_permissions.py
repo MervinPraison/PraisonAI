@@ -900,3 +900,74 @@ class TestPermissionManagerRulesUnavailable:
 
         assert manager.is_denied("execute_command") is True
         assert manager.to_dict() == before
+
+
+class TestShellDenyTildeExpansion:
+    """Regression tests for #7942: shell deny rules cannot be bypassed with ~."""
+
+    def test_tilde_path_denied_without_workspace_root(self, tmp_path):
+        import os
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        home = os.path.expanduser("~")
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"bash:cat {home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        res = pm.check("bash:cat ~/.ssh/id_rsa")
+        assert res.action == PermissionAction.DENY
+
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent, "execute_command", {"command": "cat ~/.ssh/id_rsa"}
+        )
+        assert gate is not None
+        assert gate.get("permission_denied") is True
+
+    def test_tilde_in_flag_value_denied(self, tmp_path):
+        import os
+
+        home = os.path.expanduser("~")
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"bash:cat --file={home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        res = pm.check("bash:cat --file=~/.ssh/id_rsa")
+        assert res.action == PermissionAction.DENY
+
+    def test_tilde_in_redirect_write_target_denied(self, tmp_path):
+        import os
+
+        home = os.path.expanduser("~")
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"write:{home}/.ssh/*",
+                action=PermissionAction.DENY,
+            )
+        )
+
+        res = pm.check("bash:echo key > ~/.ssh/authorized_keys")
+        assert res.action == PermissionAction.DENY
+
+    def test_literal_tilde_allow_rule_preserved(self, tmp_path):
+        pm = PermissionManager(storage_dir=str(tmp_path / "perm"))
+        pm.add_rule(
+            PermissionRule(
+                pattern="bash:cat ~/notes/*",
+                action=PermissionAction.ALLOW,
+            )
+        )
+
+        res = pm.check("bash:cat ~/notes/todo.txt")
+        assert res.action == PermissionAction.ALLOW
+

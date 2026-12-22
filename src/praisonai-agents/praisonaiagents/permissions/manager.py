@@ -624,12 +624,34 @@ class PermissionManager:
 
         # Build the list of sub-targets to evaluate.
         sub_targets: List[str] = []
+        expanded_deny_targets: List[str] = []
+
+        def _expand_tilde_token(token: str) -> str:
+            if token.startswith("~"):
+                return os.path.expanduser(token)
+            if "=~" in token:
+                flag, val = token.split("=", 1)
+                if val.startswith("~"):
+                    return f"{flag}={os.path.expanduser(val)}"
+            return token
+
         for op in ops:
             cmd_str = op.command_string
             if cmd_str:
                 sub_targets.append(prefix + cmd_str)
+                expanded_parts = [
+                    _expand_tilde_token(p)
+                    for p in (op.executable, *op.args)
+                    if p
+                ]
+                expanded_cmd = " ".join(expanded_parts)
+                if expanded_cmd and expanded_cmd != cmd_str:
+                    expanded_deny_targets.append(prefix + expanded_cmd)
             for path in op.write_targets:
                 sub_targets.append(f"write:{path}")
+                expanded_path = _expand_tilde_token(path)
+                if expanded_path != path:
+                    expanded_deny_targets.append(f"write:{expanded_path}")
             # Workspace-boundary gate: any write target or path-like arg that
             # resolves outside the workspace root gets a distinct
             # ``external_dir:`` sub-target (default ``ask``).
@@ -647,6 +669,20 @@ class PermissionManager:
                     ext = self._external_dir_target(path)
                     if ext is not None:
                         sub_targets.append(ext)
+
+        # Enforce deny rules against tilde-expanded forms even when no
+        # workspace_root is configured or the command has no compound structure
+        # (``execute_command`` expands ``~`` before invoking subprocess).
+        # Only DENY is promoted from expanded aliases so existing ALLOW rules
+        # written with literal ``~`` keep working without turning into ASK.
+        for exp_target in expanded_deny_targets:
+            exp_res = self._check_flat(exp_target, agent)
+            if exp_res.action == PermissionAction.DENY:
+                exp_res.reason = (
+                    f"Denied sub-operation '{exp_target}' ({exp_res.reason})"
+                )
+                exp_res.target = original_target
+                return exp_res
 
         # No structured decomposition possible, or it collapses to exactly the
         # original target — defer to the existing flat matcher.
