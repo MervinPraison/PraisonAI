@@ -468,3 +468,28 @@ def test_delayed_completed_close_preserves_manual_block_and_real_post_success_bl
     assert legit_after.status.value == "blocked"
 
 
+
+
+def test_late_failure_does_not_reblock_after_newer_success(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    task = store.create_task({"title": "retry ordering", "status": "running", "max_retries": 1})
+
+    old_run = store.start_run(task.id)
+    store.close_run(old_run, "failed", error="original attempt")
+    succeeding_run = store.start_run(task.id)
+    store.close_run(succeeding_run, "completed", summary="fixed")
+    store.move_task(task.id, "ready")
+
+    assert store.record_failure(task.id, run_id=old_run) is False
+    current = store.get_task(task.id)
+    assert current.status.value == "ready"
+    assert current.consecutive_failures == 0
+
+    store.move_task(task.id, "running")
+    latest_run = store.start_run(task.id)
+    store.close_run(latest_run, "failed", error="new failure")
+    assert store.record_failure(task.id, run_id=latest_run) is True
+    assert store.get_task(task.id).status.value == "blocked"

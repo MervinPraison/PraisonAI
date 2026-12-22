@@ -1362,16 +1362,22 @@ class SQLiteKanbanStore:
             )
         return False
 
+    @staticmethod
+    def _has_newer_completed_run(
+        conn: sqlite3.Connection, task_id: str, run_id: int
+    ) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM task_runs AS previous "
+            "JOIN task_runs AS later ON later.task_id = previous.task_id AND later.id > previous.id "
+            "WHERE previous.task_id = ? AND previous.id = ? AND later.outcome = ? LIMIT 1",
+            (task_id, run_id, RunOutcome.COMPLETED.value),
+        ).fetchone() is not None
+
     def _reconcile_completed_run_failures(
         self, conn: sqlite3.Connection, task_id: str, run_id: int, now: str
     ) -> Optional[Task]:
         """Reconcile consecutive_failures and stale circuit-breaker blocks on completion."""
-        newer_completed = conn.execute(
-            "SELECT 1 FROM task_runs "
-            "WHERE task_id = ? AND id > ? AND outcome = ? LIMIT 1",
-            (task_id, run_id, RunOutcome.COMPLETED.value),
-        ).fetchone()
-        if newer_completed:
+        if self._has_newer_completed_run(conn, task_id, run_id):
             return None
 
         task_row = conn.execute(
@@ -1490,6 +1496,8 @@ class SQLiteKanbanStore:
         from datetime import timezone
         now = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
+            # Serialize the read and counter update with any concurrent successful close.
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 "SELECT consecutive_failures, max_retries, status FROM tasks WHERE id = ?",
                 (task_id,)
@@ -1502,6 +1510,8 @@ class SQLiteKanbanStore:
             # handler could otherwise increment the counter and re-block a task
             # that already finished. Treat as a no-op (not circuit-broken).
             if (row['status'] or '') in ('done', 'archived'):
+                return False
+            if run_id is not None and self._has_newer_completed_run(conn, task_id, run_id):
                 return False
             failures = (row['consecutive_failures'] or 0) + 1
             # Normalize the persisted limit too: a task created before create-path
