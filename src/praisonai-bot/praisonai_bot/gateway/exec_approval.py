@@ -883,7 +883,9 @@ class ExecApprovalManager:
 
         approver = resolution.resolver or "gateway"
 
-        if resolution.allow_always:
+        # A denial must never leave a standing grant behind: only an
+        # explicitly approved resolution may retain allow_always.
+        if resolution.approved and resolution.allow_always:
             # Scope the grant safely-by-default: to the requesting agent unless
             # the resolver explicitly widened it, and optionally to its
             # argument signature. ``ANY_AGENT`` (a global grant) is only used

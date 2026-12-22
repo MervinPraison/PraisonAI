@@ -419,9 +419,17 @@ class SafeEditPipeline:
                     try:
                         asyncio.get_running_loop()
                     except RuntimeError:
-                        decision = asyncio.run(decision)
+                        # asyncio.run() only accepts a coroutine, but
+                        # isawaitable() also accepts general awaitables;
+                        # wrap so both forms resolve the same way.
+                        async def _await_decision(awaitable=decision):
+                            return await awaitable
+
+                        decision = asyncio.run(_await_decision())
                     else:
-                        decision.close()
+                        close = getattr(decision, "close", None)
+                        if callable(close):
+                            close()
                         raise RuntimeError(
                             "async approval_callback cannot be awaited from "
                             "propose_and_apply() inside a running event loop"

@@ -36,3 +36,39 @@ def test_unrecognised_values_use_caller_default():
     assert parse_approval_bool("maybe", default=True) is True
     # A recognised denial still wins over a permissive default.
     assert parse_approval_bool("false", default=True) is False
+
+
+def _manager_with_pending():
+    from praisonai_bot.gateway.exec_approval import (
+        ExecApprovalManager,
+        PendingRequest,
+    )
+
+    manager = ExecApprovalManager(durable=False)
+    manager._pending["req-1"] = PendingRequest(
+        request_id="req-1",
+        tool_name="shell",
+        arguments={"cmd": "ls"},
+        agent_name="agent-a",
+    )
+    return manager
+
+
+def test_denied_resolution_does_not_retain_allow_always_grant():
+    from praisonai_bot.gateway.exec_approval import Resolution
+
+    manager = _manager_with_pending()
+    assert manager.resolve(
+        "req-1", Resolution(approved=False, allow_always=True)
+    ) is True
+    assert manager.allowlist.allows(agent_id="agent-a", tool_name="shell") is False
+
+
+def test_approved_resolution_retains_allow_always_grant():
+    from praisonai_bot.gateway.exec_approval import Resolution
+
+    manager = _manager_with_pending()
+    assert manager.resolve(
+        "req-1", Resolution(approved=True, allow_always=True)
+    ) is True
+    assert manager.allowlist.allows(agent_id="agent-a", tool_name="shell") is True

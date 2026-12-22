@@ -89,15 +89,16 @@ class TestEditProposal:
         assert "diff" in data
 
 
+@pytest.fixture
+def temp_workspace():
+    """Create a temporary workspace (module scope: shared by all classes)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        yield Path(tmpdir)
+
+
 class TestSafeEditPipeline:
     """Tests for SafeEditPipeline class."""
-    
-    @pytest.fixture
-    def temp_workspace(self):
-        """Create a temporary workspace."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-    
+
     @pytest.fixture
     def pipeline(self, temp_workspace):
         """Create a pipeline with temp workspace."""
@@ -427,3 +428,25 @@ class TestApprovalCallbackDecisions:
 
         assert proposal.status == EditStatus.REJECTED
         assert test_file.read_text() == "Original"
+
+    def test_general_awaitable_callback_approval_applies(self, temp_workspace):
+        class Answer:
+            def __await__(self):
+                async def inner():
+                    return True
+
+                return inner().__await__()
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace,
+            approval_callback=lambda proposal: Answer(),
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file, new_content="Modified", description="Edit"
+        )
+
+        assert proposal.status == EditStatus.APPLIED
+        assert test_file.read_text() == "Modified"
