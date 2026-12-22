@@ -1595,6 +1595,7 @@ def run_main(
     # Session continuity options
     continue_session: bool = typer.Option(False, "--continue", "-c", help="Continue the most recent session for this project"),
     session: Optional[str] = typer.Option(None, "--session", "-s", help="Resume a specific session ID"),
+    create_session: bool = typer.Option(False, "--create-session", help="Create the specified --session ID if it does not exist"),
     pick: bool = typer.Option(False, "--pick", "--interactive-session", help="Interactively pick a recent session to resume before running (TTY only; ignored with --session/--continue or --json)"),
     fork: bool = typer.Option(False, "--fork", help="Fork from the specified session (requires --session)"),
     no_save: bool = typer.Option(False, "--no-save", help="Don't auto-save session after execution"),
@@ -1645,7 +1646,8 @@ def run_main(
             not target or _is_yaml_file(target) or agent or command or interactive
             or profile or profile_deep or image or attach or worktree or keep
             or restore is not None or revert is not None or durable or resume is not None
-            or continue_session or session is not None or pick or fork or framework
+            or continue_session or session is not None or create_session
+            or pick or fork or framework
             or subagents or approve_all_tools or output_mode not in (None, "text", "json")
         ):
             raise typer.BadParameter("--dry-run supports a new direct prompt only")
@@ -1807,6 +1809,10 @@ def run_main(
     # into the normal resume path (as if --session <id> had been passed). It is
     # a no-op when a session is already specified via --session/--continue, and
     # degrades silently in --json/non-TTY so scripts and CI are unaffected.
+    if create_session and (not session or fork or no_save):
+        output.print_error("--create-session requires --session and cannot be used with --fork or --no-save")
+        raise typer.Exit(1)
+
     if pick and not session and not continue_session:
         import sys as _sys
 
@@ -2071,6 +2077,7 @@ def run_main(
             invocation_permissions=invocation_permissions,
             continue_session=continue_session,
             session=session,
+            create_session=create_session,
             fork=fork,
             no_save=no_save,
             thinking_budget=thinking_budget,
@@ -2120,6 +2127,7 @@ def run_main(
             mcp_servers=mcp_servers,
             continue_session=continue_session,
             session=session,
+            create_session=create_session,
             fork=fork,
             no_save=no_save,
             thinking_budget=thinking_budget,
@@ -2150,6 +2158,7 @@ def run_main(
             "  --memory          Enable memory\n"
             "  --continue, -c    Continue the most recent session\n"
             "  --session, -s     Resume a specific session ID\n"
+            "  --create-session Create the specified session if absent\n"
             "  --fork            Fork from specified session\n"
             "  --no-save         Don't auto-save session\n"
             "  --agent, -a       Use a named custom agent\n"
@@ -2241,6 +2250,7 @@ def run_main(
                 profile_deep=profile_deep,
                 continue_session=continue_session,
                 session=session,
+                create_session=create_session,
                 fork=fork,
                 no_save=no_save,
                 approval=approval,
@@ -2258,6 +2268,7 @@ def run_main(
                 profile_deep=profile_deep,
                 continue_session=continue_session,
                 session=session,
+                create_session=create_session,
                 fork=fork,
                 no_save=no_save,
                 no_rules=no_rules,
@@ -2300,6 +2311,7 @@ def run_main(
             output_mode=output_mode,
             continue_session=continue_session,
             session=session,
+            create_session=create_session,
             fork=fork,
             no_save=no_save,
             approval=approval,
@@ -2335,6 +2347,7 @@ def run_main(
             mcp_servers=mcp_servers,
             continue_session=continue_session,
             session=session,
+            create_session=create_session,
             fork=fork,
             no_save=no_save,
             attach_session=attach,
@@ -2429,6 +2442,8 @@ def _run_from_file(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     permissions_config: Optional[dict] = None,
+    *,
+    create_session: bool = False,
 ):
     """Run agents from a YAML file."""
     output = get_output_controller()
@@ -2482,10 +2497,13 @@ def _run_from_file(
                 if session_exists_anywhere(session):
                     session_id = session
                     output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork or not create_session:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
-                
+                else:
+                    session_id = session
+                    output.print_info(f"Starting new session: {session_id}")
+
                 # Handle forking
                 if fork:
                     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
@@ -2611,6 +2629,8 @@ def _run_prompt(
     image: Optional[List[str]] = None,
     durable: bool = False,
     resume_run_id: Optional[str] = None,
+    *,
+    create_session: bool = False,
 ):
     """Run a direct prompt."""
     output = get_output_controller()
@@ -2700,9 +2720,13 @@ def _run_prompt(
                     session_id = session
                     if not _json_stdout:
                         output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork or not create_session:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
+                else:
+                    session_id = session
+                    if not _json_stdout:
+                        output.print_info(f"Starting new session: {session_id}")
                 
                 # Handle forking
                 if fork:
@@ -3204,6 +3228,8 @@ def _run_from_file_profiled(
     output_mode: Optional[str] = None,
     max_tokens: Optional[int] = None,
     permissions_config: Optional[dict] = None,
+    *,
+    create_session: bool = False,
 ):
     """Run agents from a YAML file with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -3259,9 +3285,11 @@ def _run_from_file_profiled(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-            else:
+            elif fork or not create_session:
                 typer.echo(f"Error: Session not found: {session}", err=True)
                 raise typer.Exit(1)
+            else:
+                session_id = session
     
     if not no_save:
         import uuid
@@ -3559,6 +3587,8 @@ def _run_custom_agent(
     subagents: Optional[str] = None,
     no_rules: bool = False,
     instructions: Optional[List[str]] = None,
+    *,
+    create_session: bool = False,
 ):
     """Run a custom agent definition."""
     output = get_output_controller()
@@ -3675,10 +3705,13 @@ def _run_custom_agent(
                 if session_exists_anywhere(session):
                     session_id = session
                     output.print_info(f"Resuming session: {session_id}")
-                else:
+                elif fork or not create_session:
                     output.print_error(f"Session not found: {session}")
                     raise typer.Exit(1)
-                
+                else:
+                    session_id = session
+                    output.print_info(f"Starting new session: {session_id}")
+
                 if fork:
                     from praisonaiagents.session.hierarchy import HierarchicalSessionStore
                     from ..utils.project import get_project_sessions_dir
@@ -3692,17 +3725,19 @@ def _run_custom_agent(
             import uuid
             auto_save_name = session_id or "session-" + str(uuid.uuid4())[:8]
         
-        # Add session support to agent config
-        if session_id:
-            agent_config["resume_session"] = session_id
-        if auto_save_name:
+        if auto_save_name and not session_id:
             agent_config["auto_save"] = auto_save_name
-        
-        # Create and run agent
+
         _wire_subtree_context_hook(
             agent_config, no_rules=no_rules, instructions=instructions
         )
         agent = Agent(**agent_config)
+        if session_id:
+            from ..state.project_sessions import apply_cli_session_continuity
+
+            apply_cli_session_continuity(
+                agent, session_id, auto_save=auto_save_name, persist=not no_save
+            )
         # Reasoning effort applied via the property setter (not a constructor
         # kwarg) so defaults are unchanged when --thinking is omitted.
         if thinking_budget is not None:
@@ -3776,6 +3811,8 @@ def _run_prompt_profiled(
     approve_all_tools: bool = False,
     approval_timeout: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    *,
+    create_session: bool = False,
 ):
     """Run a direct prompt with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -3847,9 +3884,11 @@ def _run_prompt_profiled(
                     hierarchical_store = HierarchicalSessionStore(str(get_project_sessions_dir()))
                     forked_session_id = hierarchical_store.fork_session(session_id)
                     session_id = forked_session_id
-            else:
+            elif fork or not create_session:
                 typer.echo(f"Error: Session not found: {session}", err=True)
                 raise typer.Exit(1)
+            else:
+                session_id = session
     
     if not no_save:
         import uuid
