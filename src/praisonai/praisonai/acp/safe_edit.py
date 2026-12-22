@@ -5,7 +5,9 @@ Implements a propose → diff → approve → apply workflow for file edits.
 Ensures no silent file writes - all changes require explicit approval.
 """
 
+import asyncio
 import difflib
+import inspect
 import logging
 import threading
 import uuid
@@ -408,7 +410,23 @@ class SafeEditPipeline:
             self.apply_edit(proposal.proposal_id)
         elif self.approval_callback:
             try:
-                if self.approval_callback(proposal):
+                decision = self.approval_callback(proposal)
+                if inspect.isawaitable(decision):
+                    # An async callback returns a coroutine; its truthiness
+                    # is not a decision.  Await it (this method is sync, so
+                    # run it to completion) and fail closed if a loop is
+                    # already running in this thread.
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        decision = asyncio.run(decision)
+                    else:
+                        decision.close()
+                        raise RuntimeError(
+                            "async approval_callback cannot be awaited from "
+                            "propose_and_apply() inside a running event loop"
+                        )
+                if decision is True:
                     self.approve(proposal.proposal_id)
                     self.apply_edit(proposal.proposal_id)
                 else:

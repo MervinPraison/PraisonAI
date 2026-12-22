@@ -38,6 +38,41 @@ def classify_keyword(text: str) -> str | None:
         return "deny"
     return None
 
+_APPROVAL_TRUE_STRINGS: Set[str] = {
+    "true", "yes", "y", "approve", "approved", "allow", "1", "on",
+}
+_APPROVAL_FALSE_STRINGS: Set[str] = {
+    "false", "no", "n", "deny", "denied", "reject", "rejected", "0", "off", "",
+}
+
+
+def parse_approval_bool(value: Any, default: bool = False) -> bool:
+    """Parse an approval decision strictly, failing closed.
+
+    Approval payloads arrive from JSON bodies, webhook services and LLM
+    classifiers, any of which may encode the decision as a string.  Plain
+    truthiness turns a denial such as ``"false"`` or ``"no"`` into an
+    approval, so only an explicit affirmative counts: ``True``, the
+    integer ``1``, or a recognised affirmative string.  Recognised
+    negative strings and ``0``/``False`` deny; anything unrecognised
+    returns *default* (``False`` unless the caller says otherwise).
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return default
+    if isinstance(value, str):
+        t = value.strip().lower()
+        if t in _APPROVAL_TRUE_STRINGS:
+            return True
+        if t in _APPROVAL_FALSE_STRINGS:
+            return False
+    return default
+
 
 def normalize_approvers(
     allowed_approvers: Optional[Union[Iterable[str], str]],
@@ -169,7 +204,7 @@ async def classify_with_llm(
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         result = _json.loads(raw)
         return {
-            "approved": bool(result.get("approved", False)),
+            "approved": parse_approval_bool(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
             "modified_args": result.get("modified_args", {}),
         }

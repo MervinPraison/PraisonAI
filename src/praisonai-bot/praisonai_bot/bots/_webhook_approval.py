@@ -34,6 +34,7 @@ from ._approval_base import (
     DurableApprovalMixin,
     is_authorized_actor,
     normalize_approvers,
+    parse_approval_bool,
 )
 
 logger = logging.getLogger(__name__)
@@ -193,7 +194,7 @@ class WebhookApproval(DurableApprovalMixin):
                         post_data.get("approver")
                     ):
                         decision = ApprovalDecision(
-                            approved=bool(post_data["approved"]),
+                            approved=parse_approval_bool(post_data["approved"]),
                             reason=post_data.get("reason", "Webhook immediate response"),
                             approver=post_data.get("approver"),
                             metadata={"platform": "webhook", "request_id": request_id},
@@ -278,7 +279,7 @@ class WebhookApproval(DurableApprovalMixin):
 
                 if "approved" in data:
                     return ApprovalDecision(
-                        approved=bool(data["approved"]),
+                        approved=parse_approval_bool(data["approved"]),
                         reason=data.get("reason", f"Webhook decision for {request_id}"),
                         approver=data.get("approver"),
                         metadata={"platform": "webhook", "request_id": request_id},

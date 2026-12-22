@@ -2636,12 +2636,16 @@ class WebSocketGateway:
                     {"error": "request_id is required"}, status_code=400,
                 )
 
+            from ..bots._approval_base import parse_approval_bool
+
             resolution = Resolution(
-                approved=bool(body.get("approved", False)),
+                approved=parse_approval_bool(body.get("approved", False)),
                 reason=str(body.get("reason", "")),
-                allow_always=bool(body.get("allow_always", False)),
-                scope_to_agent=bool(body.get("scope_to_agent", True)),
-                scope_to_args=bool(body.get("scope_to_args", False)),
+                allow_always=parse_approval_bool(body.get("allow_always", False)),
+                scope_to_agent=parse_approval_bool(
+                    body.get("scope_to_agent", True), default=True
+                ),
+                scope_to_args=parse_approval_bool(body.get("scope_to_args", False)),
                 resolver=_resolve_operator_identity(request),
             )
 

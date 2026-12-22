@@ -374,3 +374,56 @@ class TestGlobalPipeline:
         
         # Should return same instance
         assert pipeline1 is pipeline2
+
+
+class TestApprovalCallbackDecisions:
+    """Regression tests for issue #7947: only an explicit True approves."""
+
+    def test_async_callback_denial_does_not_apply(self, temp_workspace):
+        async def callback(proposal):
+            return False
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace, approval_callback=callback
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file, new_content="Modified", description="Edit"
+        )
+
+        assert proposal.status == EditStatus.REJECTED
+        assert test_file.read_text() == "Original"
+
+    def test_async_callback_approval_applies(self, temp_workspace):
+        async def callback(proposal):
+            return True
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace, approval_callback=callback
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file, new_content="Modified", description="Edit"
+        )
+
+        assert proposal.status == EditStatus.APPLIED
+        assert test_file.read_text() == "Modified"
+
+    def test_string_false_callback_does_not_apply(self, temp_workspace):
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace,
+            approval_callback=lambda proposal: "false",
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file, new_content="Modified", description="Edit"
+        )
+
+        assert proposal.status == EditStatus.REJECTED
+        assert test_file.read_text() == "Original"
