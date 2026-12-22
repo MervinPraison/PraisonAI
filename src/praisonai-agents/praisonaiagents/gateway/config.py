@@ -599,6 +599,12 @@ class SessionConfig:
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SessionConfig":
         """Create from a ``gateway.session_config`` mapping (tolerant of None)."""
+        return cls._from_mapping(data, legacy_yaml=False)
+
+    @classmethod
+    def _from_mapping(
+        cls, data: Optional[Dict[str, Any]], *, legacy_yaml: bool
+    ) -> "SessionConfig":
         if not isinstance(data, dict):
             return cls()
         return cls(
@@ -609,19 +615,34 @@ class SessionConfig:
             store=data.get("store", "sqlite"),
             resume_window=data.get("resume_window", 86400),
             max_inbox=data.get("max_inbox", 256),
-            metadata=dict(data.get("metadata") or {}),
-            mirror_runtime_state=bool(data.get("mirror_runtime_state", False)),
+            metadata=(
+                data.get("metadata", {}) if legacy_yaml else dict(data.get("metadata") or {})
+            ),
+            mirror_runtime_state=not legacy_yaml and bool(data.get("mirror_runtime_state")),
         )
 
 
 _MASKED = "***"
 
 
+class _InvalidGatewayValueError(ValueError, PraisonAIError):
+    """Raised when a gateway setting has an invalid value."""
+
+
 def _require_unmasked(value: Optional[str], field_name: str) -> Optional[str]:
     """Reject diagnostic placeholders in runtime settings."""
     if value == _MASKED:
-        raise ValueError(f"{field_name} was redacted; supply its configured value")
+        raise _InvalidGatewayValueError(
+            f"{field_name} was redacted; supply its configured value"
+        )
     return value
+
+
+def _parse_redis_int(data: Dict[str, Any], key: str, default: int) -> int:
+    try:
+        return int(data.get(key, default))
+    except (TypeError, ValueError, OverflowError):
+        raise _InvalidGatewayValueError(f"push.redis.{key} must be an integer") from None
 
 
 # ---------------------------------------------------------------------------
@@ -670,11 +691,11 @@ class RedisConfig:
         return cls(
             url=_require_unmasked(data.get("url"), "push.redis.url"),
             host=data.get("host", "localhost"),
-            port=int(data.get("port", 6379)),
-            db=int(data.get("db", 0)),
+            port=_parse_redis_int(data, "port", 6379),
+            db=_parse_redis_int(data, "db", 0),
             password=_require_unmasked(data.get("password"), "push.redis.password"),
             prefix=data.get("prefix", "praison:push:"),
-            max_connections=int(data.get("max_connections", 20)),
+            max_connections=_parse_redis_int(data, "max_connections", 20),
         )
 
 
@@ -1270,17 +1291,20 @@ def _parse_watchdog_timeout_scalar(value: Any) -> Optional[float]:
     return parsed if parsed > 0 else None
 
 
-def _parse_gateway_origins(value: Any, field_name: str) -> List[str]:
+def _parse_gateway_origins(value: Any, field_name: str, *, strict: bool) -> Any:
     """Normalize a single origin or a sequence without changing its entries."""
     if value is None:
         return []
-    if isinstance(value, str):
-        value = [value]
-    if not isinstance(value, (list, tuple)) or any(
-        not isinstance(origin, str) or not origin.strip() for origin in value
+    origins = [value] if isinstance(value, str) else value
+    if not isinstance(origins, (list, tuple)) or any(
+        not isinstance(origin, str) or not origin.strip() for origin in origins
     ):
-        raise ValueError(f"gateway.{field_name} must contain non-empty origin strings")
-    return list(value)
+        if strict:
+            raise _InvalidGatewayValueError(
+                f"gateway.{field_name} must contain non-empty origin strings"
+            )
+        return value
+    return list(origins)
 
 
 @dataclass
@@ -1591,13 +1615,20 @@ class GatewayConfig:
         values and supplying required private settings. The diagnostic output
         omits ``ssl_cert``, ``ssl_key``, ``auth_scopes``, and the executor instance.
         Read-only keys (``ssl_enabled``, ``scope_policy_enabled``,
-        ``executor``) are ignored.
+        ``executor``) and unknown keys are ignored. A non-dictionary input uses
+        defaults. Use :meth:`MultiChannelGatewayConfig.from_dict` with
+        ``strict=True`` to validate fields when loading a multi-channel file.
         """
         if not isinstance(data, dict):
             return cls()
         if isinstance(data.get("gateway"), dict):
             data = data["gateway"]
+        return cls._from_mapping(data, legacy_yaml=False, strict_origins=True)
 
+    @classmethod
+    def _from_mapping(
+        cls, data: Dict[str, Any], *, legacy_yaml: bool, strict_origins: bool
+    ) -> "GatewayConfig":
         raw_trusted = data.get("trusted_proxies", [])
         trusted_proxies = (
             [str(p).strip() for p in raw_trusted if str(p).strip()]
@@ -1610,12 +1641,18 @@ class GatewayConfig:
             bind_host=data.get("bind_host"),
             trusted_proxies=trusted_proxies,
             trust_operator_header=data.get("trust_operator_header") is True,
-            cors_origins=_parse_gateway_origins(data.get("cors_origins"), "cors_origins"),
-            allowed_origins=_parse_gateway_origins(data.get("allowed_origins"), "allowed_origins"),
+            cors_origins=_parse_gateway_origins(
+                data.get("cors_origins"), "cors_origins", strict=strict_origins
+            ),
+            allowed_origins=_parse_gateway_origins(
+                data.get("allowed_origins"), "allowed_origins", strict=strict_origins
+            ),
             auth_token=_require_unmasked(data.get("auth_token"), "auth_token"),
             max_connections=data.get("max_connections", 1000),
             max_sessions_per_agent=data.get("max_sessions_per_agent", 0),
-            session_config=SessionConfig.from_dict(data.get("session_config")),
+            session_config=SessionConfig._from_mapping(
+                data.get("session_config"), legacy_yaml=legacy_yaml
+            ),
             heartbeat_interval=data.get("heartbeat_interval", 30),
             reconnect_timeout=data.get("reconnect_timeout", 60),
             per_turn_timeout=float(data.get("per_turn_timeout", 0.0) or 0.0),
@@ -1642,7 +1679,7 @@ class GatewayConfig:
                 data.get("preauth_max_connections_per_ip", 32)
             ),
             max_unauthorized_frames=int(data.get("max_unauthorized_frames", 10)),
-            push=PushConfig.from_dict(data.get("push")),
+            push=PushConfig.from_dict(None if legacy_yaml else data.get("push")),
             auth_scopes=_parse_auth_scopes(data),
             api=ApiConfig.from_dict(data.get("api")),
             liveness=LivenessConfig.from_dict(data.get("liveness")),
@@ -1812,22 +1849,13 @@ class MultiChannelGatewayConfig:
                 gw_data, set(cls._KNOWN_GATEWAY_KEYS), "gateway", strict
             )
         
-        # Reuse the Core gateway mapping parser for the nested config.
-        # It accepts an operator scope policy in
-        # two shapes:
-        #   gateway:
-        #     auth:
-        #       tokens:
-        #         - token: "${VIEWER_TOKEN}"
-        #           scopes: [read]
-        # or a flat mapping:
-        #   gateway:
-        #     auth_scopes:
-        #       "${VIEWER_TOKEN}": [read]
-        # Either shape may add ``agents: [...]`` per token (Issue #6253):
-        #     auth_scopes:
-        #       "${SUPPORT_TOKEN}": {scopes: [read, write], agents: [support]}
-        gateway_config = GatewayConfig.from_dict(gw_data)
+        # Keep existing multi-channel files from enabling push delivery or
+        # session mirroring when those settings were previously ignored here.
+        gateway_config = GatewayConfig._from_mapping(
+            gw_data if isinstance(gw_data, dict) else {},
+            legacy_yaml=True,
+            strict_origins=strict,
+        )
 
         # Parse agents section (pass through as dicts)
         agents = data.get("agents", {})

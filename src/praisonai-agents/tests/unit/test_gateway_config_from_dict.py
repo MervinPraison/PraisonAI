@@ -2,9 +2,11 @@
 
 import pytest
 
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.gateway.config import (
     ApiConfig,
     AttachmentConfig,
+    ConfigValidationError,
     DeliveryConfig,
     EmergencyStopConfig,
     GatewayConfig,
@@ -103,10 +105,11 @@ def test_redacted_diagnostic_credentials_must_be_replaced(settings, field):
 
 
 def test_strict_gateway_mapping_rejects_redacted_auth_token():
-    with pytest.raises(ValueError, match="auth_token was redacted"):
+    with pytest.raises(ValueError, match="auth_token was redacted") as exc:
         MultiChannelGatewayConfig.from_dict(
             {"gateway": {"auth_token": "***"}}, strict=True
         )
+    assert isinstance(exc.value, PraisonAIError)
 
 
 def test_accepts_whole_gateway_yaml_shape():
@@ -135,6 +138,33 @@ def test_multichannel_uses_same_gateway_parser():
     assert multi.gateway == GatewayConfig.from_dict(section)
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_multichannel_preserves_yaml_runtime_defaults(strict):
+    section = {
+        "session_config": {"timeout": 42, "mirror_runtime_state": True},
+        "push": {"enabled": True, "redis": {"host": "redis.example"}},
+    }
+    config = MultiChannelGatewayConfig.from_dict({"gateway": section}, strict=strict)
+
+    assert config.gateway.session_config.timeout == 42
+    assert config.gateway.session_config.mirror_runtime_state is False
+    assert config.gateway.push == PushConfig()
+
+
+def test_direct_gateway_mapping_tolerates_unknown_fields_but_strict_yaml_checks_them():
+    section = {"port": 9000, "unexpected_option": True}
+
+    assert GatewayConfig.from_dict(section).port == 9000
+    with pytest.raises(ConfigValidationError, match="unexpected_option"):
+        MultiChannelGatewayConfig.from_dict({"gateway": section}, strict=True)
+
+
+def test_multichannel_does_not_unwrap_a_nested_unknown_gateway_key():
+    section = {"port": 9000, "gateway": {"port": 9001}}
+
+    assert MultiChannelGatewayConfig.from_dict({"gateway": section}).gateway.port == 9000
+
+
 @pytest.mark.parametrize("field", ["allowed_origins", "cors_origins"])
 @pytest.mark.parametrize(
     ("value", "expected"),
@@ -155,8 +185,25 @@ def test_origin_collection_is_preserved_across_parsers(field, value, expected):
 
 @pytest.mark.parametrize("value", [0, {"url": "https://client.example"}, [1], [" "]])
 def test_invalid_origin_collection_fails_with_field_name(value):
-    with pytest.raises(ValueError, match="allowed_origins"):
+    with pytest.raises(ValueError, match="allowed_origins") as exc:
         GatewayConfig.from_dict({"allowed_origins": value})
+    assert isinstance(exc.value, PraisonAIError)
+
+
+@pytest.mark.parametrize(("field", "value"), [("cors_origins", 0), ("allowed_origins", [" "])])
+def test_legacy_yaml_origin_values_remain_tolerated(field, value):
+    data = {"gateway": {field: value}}
+    assert getattr(MultiChannelGatewayConfig.from_dict(data).gateway, field) == value
+
+    with pytest.raises(ValueError, match=field) as exc:
+        MultiChannelGatewayConfig.from_dict(data, strict=True)
+    assert isinstance(exc.value, PraisonAIError)
+
+
+def test_invalid_redis_port_raises_a_typed_field_error():
+    with pytest.raises(ValueError, match=r"push\.redis\.port") as exc:
+        GatewayConfig.from_dict({"push": {"redis": {"port": None}}})
+    assert isinstance(exc.value, PraisonAIError)
 
 
 def test_explicit_bind_host_round_trips_through_strict_gateway_parser():
