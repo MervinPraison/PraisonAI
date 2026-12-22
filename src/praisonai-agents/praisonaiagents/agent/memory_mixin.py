@@ -1196,8 +1196,7 @@ class MemoryMixin:
         (persona, insights, patterns) from the conversation. No-op when learning
         is disabled or mode is not AGENTIC.
         """
-        # Quick exit if no learn config or mode is not AGENTIC
-        if not self._learn_config:
+        if not self._learn_config or self._memory_writes_disabled():
             return
         
         # Check if mode is AGENTIC (auto-extract learnings)

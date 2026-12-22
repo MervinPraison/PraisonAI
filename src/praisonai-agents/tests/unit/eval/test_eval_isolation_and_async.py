@@ -169,3 +169,32 @@ async def test_eval_clone_async_memory_writes_are_disabled(monkeypatch, tmp_path
     assert not writes
     await agent.astore_memory("live sample")
     assert writes and writes[0][0] == "live sample"
+
+
+@pytest.mark.parametrize("mode", ["agentic", "propose"])
+def test_eval_clone_leaves_automatic_learning_read_only(monkeypatch, tmp_path, mode):
+    agent = _agent(monkeypatch, tmp_path)
+    calls = []
+    agent._learn_config = SimpleNamespace(mode=mode)
+    agent._memory_instance = SimpleNamespace(
+        learn=SimpleNamespace(process_conversation=lambda **kwargs: calls.append(kwargs))
+    )
+    agent.chat_history.append({"role": "assistant", "content": "prior answer"})
+
+    _isolated_agent_copy(agent)._process_auto_learning()
+    assert not calls
+    agent._process_auto_learning()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_loop_keeps_legacy_chat_async_support():
+    from unittest.mock import AsyncMock, MagicMock
+
+    agent = MagicMock()
+    agent.chat_async = AsyncMock(return_value="out")
+    judge = SimpleNamespace(run=lambda **kwargs: SimpleNamespace(score=9.0))
+    result = await EvaluationLoop(agent=agent, criteria="c", judge=judge).run_async("prompt")
+
+    assert result.success
+    agent.chat_async.assert_awaited_once_with("prompt")

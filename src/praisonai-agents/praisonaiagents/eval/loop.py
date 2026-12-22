@@ -17,6 +17,7 @@ Example:
 """
 
 import asyncio
+import inspect
 import time
 import math
 from praisonaiagents._logging import get_logger
@@ -164,10 +165,12 @@ class EvaluationLoop:
         if iteration > 1 and feedback:
             prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
         # Agent exposes ``achat``; ``chat_async`` is kept for custom agents.
-        for name in ("achat", "chat_async"):
-            method = getattr(self.agent, name, None)
-            if callable(method):
-                return str(await method(prompt))
+        method = getattr(self.agent, "achat", None)
+        declared = inspect.getattr_static(self.agent, "achat", None)
+        if not callable(method) or (declared is None and not inspect.iscoroutinefunction(method)):
+            method = getattr(self.agent, "chat_async", None)
+        if callable(method):
+            return str(await method(prompt))
         return str(await asyncio.to_thread(self.agent.chat, prompt))
     
     def run(self, prompt: str) -> "EvaluationLoopResult":
