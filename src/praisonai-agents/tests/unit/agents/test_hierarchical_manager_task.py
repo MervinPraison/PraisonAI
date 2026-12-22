@@ -16,6 +16,12 @@ from praisonaiagents.telemetry import token_collector
 from praisonaiagents.telemetry.token_collector import TokenMetrics
 
 
+@pytest.fixture(autouse=True)
+def isolated_project(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _next_user_task(process):
     for tid, task in process.tasks.items():
         if getattr(task, "name", None) == "manager_task":
