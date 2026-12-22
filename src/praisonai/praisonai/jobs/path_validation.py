@@ -20,13 +20,17 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
 
     root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
     root_resolved = os.path.realpath(os.path.abspath(root))
+    literal = os.path.realpath(agent_file)
+    error = ValueError(
+        f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
+    )
 
     # The executor opens agent_file literally, relative to the cwd (not the
-    # root), so resolve that exact path before the shared containment check.
+    # root). Require the shared resolver to check the same path.
     try:
-        resolve_inside(root_resolved, os.path.realpath(os.path.abspath(agent_file)))
+        checked = resolve_inside(root_resolved, literal)
     except ValueError:
-        raise ValueError(
-            f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
-        ) from None
+        raise error from None
+    if checked != literal:
+        raise error
     return agent_file

@@ -136,6 +136,27 @@ def test_jobs_agent_file_relative_path_is_anchored_to_cwd_not_root(box, monkeypa
         validate_agent_file_path(str(box["ws"]) + "/../ws-sib/x.yaml")
 
 
+def test_jobs_agent_file_checks_the_file_opened_within_the_root(box, monkeypatch):
+    from praisonai.jobs.path_validation import validate_agent_file_path
+    from praisonaiagents.tools import path_safety
+
+    folder = box["ws"] / "folder"
+    (folder / "nested").mkdir(parents=True)
+    (folder / "inside.py").write_text("x = 2\n")
+    (box["ws"] / "shortcut").symlink_to(folder / "nested", target_is_directory=True)
+    calls = []
+    resolve_inside = path_safety.resolve_inside
+
+    def record(root, path):
+        calls.append(path)
+        return resolve_inside(root, path)
+
+    monkeypatch.setattr(path_safety, "resolve_inside", record)
+    source = "shortcut/../inside.py"
+    assert validate_agent_file_path(source) == source
+    assert calls == [str(folder / "inside.py")]
+
+
 # --- grep / glob tools: the cwd is the default root ------------------------
 
 
