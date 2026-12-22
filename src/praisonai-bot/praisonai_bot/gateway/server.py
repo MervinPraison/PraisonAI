@@ -12852,6 +12852,74 @@ class WebSocketGateway:
 
         return plan
 
+    @staticmethod
+    def _access_revoked_users(
+        old_ch: Dict[str, Any], new_ch: Dict[str, Any]
+    ) -> Set[str]:
+        """Users whose access to one channel a reload really reduces (#7957).
+
+        Counts ids dropped from ``allowed_users``/``allowlist`` and ids newly
+        added to ``blocklist``. Re-ordering or rewriting the same ids is not a
+        reduction. Emptying an allow list counts only when the new channel
+        explicitly denies unknown users (``deny``/``pair``), since an empty
+        list with an ``allow`` policy widens access.
+        """
+
+        def _ids(cfg: Dict[str, Any], key: str) -> Set[str]:
+            raw = cfg.get(key) or []
+            if isinstance(raw, str):
+                raw = raw.split(",")
+            if not isinstance(raw, (list, tuple, set)):
+                return set()
+            return {str(v).strip() for v in raw if str(v).strip()}
+
+        revoked: Set[str] = set()
+        policy = str(new_ch.get("unknown_user_policy") or "").strip().lower()
+        for key in ("allowed_users", "allowlist"):
+            new_ids = _ids(new_ch, key)
+            if new_ids or policy in ("deny", "pair"):
+                revoked |= _ids(old_ch, key) - new_ids
+        revoked |= _ids(new_ch, "blocklist") - _ids(old_ch, "blocklist")
+        return revoked
+
+    def _stop_revoked_runs(
+        self, old_cfg: Dict[str, Any], new_cfg: Dict[str, Any]
+    ) -> int:
+        """Cancel in-flight runs of users a reload just revoked (#7957).
+
+        Runs before a reload drains channels, so a drain window cannot let a
+        now-unauthorised requester's turn keep calling tools or reply. Uses
+        the same ``cancel_run`` path as ``/stop``. Returns runs cancelled.
+        """
+        old_channels = (old_cfg or {}).get("channels") or {}
+        new_channels = (new_cfg or {}).get("channels") or {}
+        cancelled = 0
+        for name, old_ch in old_channels.items():
+            new_ch = new_channels.get(name)
+            if not isinstance(old_ch, dict) or not isinstance(new_ch, dict):
+                continue
+            revoked = self._access_revoked_users(old_ch, new_ch)
+            bot = self._channel_bots.get(name) if revoked else None
+            session = getattr(bot, "_session", None) or getattr(
+                bot, "_session_mgr", None
+            )
+            cancel = getattr(session, "cancel_run", None)
+            if not callable(cancel):
+                continue
+            for user_id in sorted(revoked):
+                try:
+                    if cancel(user_id, reason="access_revoked"):
+                        cancelled += 1
+                        logger.info(
+                            "Stopped in-flight run on channel '%s': access revoked",
+                            name,
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to stop revoked run on channel '%s': %s", name, e
+                    )
+        return cancelled
+
     def apply_hot_reload(
         self, paths: Set[str], new_config: Dict[str, Any]
     ) -> None:
@@ -13544,6 +13612,8 @@ class WebSocketGateway:
             # channels up. If channel start raises OR every configured channel
             # fails to start, restore the previous working config so the gateway
             # is never left down.
+            # Issue #7957: stop revoked users' runs so the drain can't finish them.
+            self._stop_revoked_runs(self._loaded_config, new_cfg)
             # Issue #2533: drain in-flight turns before bouncing all channels.
             await self.stop_channels(drain_timeout=self._reload_drain_timeout)
 
@@ -13608,6 +13678,9 @@ class WebSocketGateway:
                     self._register_rooms_from_config(new_cfg.get("rooms"))
                 logger.info("Agents reloaded")
             
+            # Issue #7957: stop revoked users' runs before any channel drains.
+            self._stop_revoked_runs(self._loaded_config, new_cfg)
+
             # Restart specific channels
             channels_cfg = new_cfg.get("channels", {})
             for channel_name in plan.restart_channels:
