@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Optional
 
 
@@ -16,7 +17,7 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
     if not agent_file:
         return agent_file
 
-    from praisonaiagents.tools.path_safety import resolve_inside
+    from praisonaiagents.tools import path_safety
 
     root = os.environ.get("PRAISONAI_JOBS_AGENT_ROOT") or os.getcwd()
     root_resolved = os.path.realpath(os.path.abspath(root))
@@ -25,10 +26,19 @@ def validate_agent_file_path(agent_file: Optional[str]) -> Optional[str]:
         f"agent_file must be within PRAISONAI_JOBS_AGENT_ROOT ({root_resolved})"
     )
 
-    # The executor opens agent_file literally, relative to the cwd (not the
-    # root). Require the shared resolver to check the same path.
+    # The executor opens the filename literally relative to the cwd.
+    resolve_literal = getattr(path_safety, "resolve_literal_inside", None)
+    if resolve_literal is None:
+        # Supported older Core versions expand variables. Only use that
+        # helper when it will check precisely the canonical literal path.
+        if os.path.expandvars(literal) != literal:
+            if not Path(literal).is_relative_to(root_resolved):
+                raise error
+            return agent_file
+        resolve_literal = path_safety.resolve_inside
+
     try:
-        checked = resolve_inside(root_resolved, literal)
+        checked = resolve_literal(root_resolved, literal)
     except ValueError:
         raise error from None
     if checked != literal:

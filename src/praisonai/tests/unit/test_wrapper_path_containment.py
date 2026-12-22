@@ -105,18 +105,18 @@ def test_jobs_agent_file_defaults_to_cwd(box):
     assert validate_agent_file_path("inside.py") == "inside.py"
 
 
-def test_jobs_agent_file_uses_shared_resolve_inside(box, monkeypatch):
+def test_jobs_agent_file_uses_shared_literal_resolver(box, monkeypatch):
     from praisonai.jobs import path_validation
     from praisonaiagents.tools import path_safety
 
     calls = []
-    real = path_safety.resolve_inside
+    real = path_safety.resolve_literal_inside
 
     def spy(root, path):
         calls.append((root, path))
         return real(root, path)
 
-    monkeypatch.setattr(path_safety, "resolve_inside", spy)
+    monkeypatch.setattr(path_safety, "resolve_literal_inside", spy)
     assert path_validation.validate_agent_file_path("inside.py") == "inside.py"
     with pytest.raises(ValueError, match="PRAISONAI_JOBS_AGENT_ROOT"):
         path_validation.validate_agent_file_path(str(box["dirs"]["sibling"]) + "/x.yaml")
@@ -145,16 +145,35 @@ def test_jobs_agent_file_checks_the_file_opened_within_the_root(box, monkeypatch
     (folder / "inside.py").write_text("x = 2\n")
     (box["ws"] / "shortcut").symlink_to(folder / "nested", target_is_directory=True)
     calls = []
-    resolve_inside = path_safety.resolve_inside
+    resolve_inside = path_safety.resolve_literal_inside
 
     def record(root, path):
         calls.append(path)
         return resolve_inside(root, path)
 
-    monkeypatch.setattr(path_safety, "resolve_inside", record)
+    monkeypatch.setattr(path_safety, "resolve_literal_inside", record)
     source = "shortcut/../inside.py"
     assert validate_agent_file_path(source) == source
     assert calls == [str(folder / "inside.py")]
+
+
+@pytest.mark.parametrize("older_core", [False, True])
+def test_jobs_agent_file_preserves_literal_variable_names(box, monkeypatch, older_core):
+    from praisonai.jobs.path_validation import validate_agent_file_path
+    from praisonaiagents.tools import path_safety
+
+    if older_core:
+        monkeypatch.delattr(path_safety, "resolve_literal_inside", raising=False)
+    monkeypatch.setenv("JOB_AGENT_NAME", "separate-agent")
+    literal_name = "${JOB_AGENT_NAME}.yaml"
+    literal_path = box["ws"] / literal_name
+    literal_path.write_text("name: literal-agent\n", encoding="utf-8")
+    expanded_path = box["ws"] / "separate-agent.yaml"
+    expanded_path.write_text("name: separate-agent\n", encoding="utf-8")
+
+    assert path_safety.resolve_inside(str(box["ws"]), literal_name) == str(expanded_path)
+    assert validate_agent_file_path(literal_name) == literal_name
+    assert validate_agent_file_path(str(literal_path)) == str(literal_path)
 
 
 # --- grep / glob tools: the cwd is the default root ------------------------
