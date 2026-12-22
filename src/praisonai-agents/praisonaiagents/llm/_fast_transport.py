@@ -1,7 +1,9 @@
 """Default transport for the opt-in fast path (``PRAISONAI_NATIVE=1``).
 
-Sync requests use ``http.client`` with a keep-alive pool; async requests use
-aiohttp. Both follow redirects and keep idle connections the way the openai
+Sync requests use ``http.client`` and async requests generally use aiohttp.
+The sync bridge also uses ``http.client`` for direct numeric loopback HTTP,
+sharing the sync connection pool and closing active sockets on cancellation.
+Both follow redirects and keep idle connections the way the openai
 SDK's httpx client does, verify TLS against the same roots, and report
 failures as :class:`LLMTransportError` kinds. Imported only when the flag is
 set; ``http.client``, ``ssl`` and aiohttp load on first use.
@@ -13,14 +15,18 @@ supported subset so the caller can use the SDK instead.
 """
 
 import asyncio
+import errno
 import ipaddress
 import os
+import socket
+import sys
 import threading
 import time
-import weakref
+from contextlib import suppress
 from urllib.parse import urljoin, urlsplit
 
 from .._logging import get_logger
+from ..utils.async_bridge import _sync_caller_alone
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -184,23 +190,8 @@ def _parse_proxy_env():
     return proxies, rules, None
 
 
-_transports = weakref.WeakSet()  # live transports, so a forked child can renew their locks
-
-
-def _renew_locks_after_fork():
-    """A forked child has none of the parent's threads; a lock one of them held stays held."""
-    for transport in list(_transports):
-        transport._lock, transport._ssl_lock = threading.Lock(), threading.Lock()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_renew_locks_after_fork)
-
-
 class FastTransport:
     """:class:`LLMTransportProtocol` on ``http.client`` (sync) and aiohttp (async)."""
-
-    send_in_thread = True  # send() is thread-safe and never touches asyncio
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -210,7 +201,6 @@ class FastTransport:
         self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
         self._sessions = {}  # event loop -> (aiohttp session, closing generator)
-        _transports.add(self)
 
     def __del__(self):
         for session, _ in list(getattr(self, "_sessions", {}).values()):
@@ -362,6 +352,17 @@ class FastTransport:
             target = url.split("#")[0]
             if proxy[2]:
                 send_headers["Proxy-Authorization"] = proxy[2]
+        response, data = self._exchange(conn, method, target, send_headers, body, read_timeout)
+        if response.will_close:
+            conn.close()
+        else:
+            self._checkin(key, conn)
+        response_headers, data = _decoded(response.getheaders(), data)
+        return response.status, response_headers, data
+
+    @staticmethod
+    def _exchange(conn, method, target, send_headers, body, read_timeout):
+        import http.client
         try:
             conn.sock.settimeout(read_timeout)
             try:
@@ -373,8 +374,8 @@ class FastTransport:
             except OSError as e:
                 raise LLMTransportError("write", str(e)) from e
             try:
-                response = conn.getresponse()
-                data = response.read()
+                with conn.getresponse() as response:
+                    data = response.read()
             except TimeoutError as e:
                 raise LLMTransportError("read_timeout", str(e) or "timed out") from e
             except (http.client.HTTPException, http.client.RemoteDisconnected) as e:
@@ -384,23 +385,106 @@ class FastTransport:
         except BaseException:
             conn.close()
             raise
-        if response.will_close:
-            conn.close()
-        else:
-            self._checkin(key, conn)
-        response_headers, data = _decoded(response.getheaders(), data)
-        return response.status, response_headers, data
+        return response, data
 
     # -- async ----------------------------------------------------------------
 
+    async def _asend_bridge_local(self, method, parts, address, headers, body, timeout):
+        import http.client
+
+        connect_timeout, read_timeout = timeout
+        _, host, port = _origin(parts)
+        key = ("http", host, port, None, None)
+        conn = self._checkout(key)
+        if conn is None:
+            conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
+            family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+            sys.audit("http.client.connect", conn, host, port)
+            try:
+                conn.sock = socket.socket(family, socket.SOCK_STREAM)
+                conn.sock.setblocking(False)
+                await asyncio.wait_for(
+                    asyncio.get_running_loop().sock_connect(conn.sock, (host, port)), connect_timeout
+                )
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError as e:
+                    if e.errno != errno.ENOPROTOOPT:
+                        raise
+            except TimeoutError as e:
+                conn.close()
+                raise LLMTransportError("connect_timeout", str(e) or "timed out") from e
+            except OSError as e:
+                conn.close()
+                raise LLMTransportError("connect", str(e)) from e
+            except BaseException:
+                conn.close()
+                raise
+
+        sock = conn.sock
+        # This connection belongs to one call until its exchange has finished.
+        # A cancelled or already-closed connection may never start a new send.
+        conn.auto_open = False
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        try:
+            response, data = await asyncio.to_thread(
+                self._exchange, conn, method, target, {**_BASE_HEADERS, **headers}, body, read_timeout
+            )
+        except BaseException as e:
+            if isinstance(e, asyncio.CancelledError):
+                # Close alone does not interrupt a blocking socket read.
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            conn.close()
+            raise
+
+        if response.will_close:
+            conn.close()
+        else:
+            conn.auto_open = True
+            self._checkin(key, conn)
+        return response.status, response.getheaders(), data
+
+    @staticmethod
+    def _bridge_address(parts, proxy, timeout):
+        if parts.scheme != "http" or proxy is not None:
+            return None
+        if any(t is None or not 0 < t < float("inf") for t in timeout):
+            return None
+        try:
+            address = ipaddress.ip_address(parts.hostname or "")
+        except ValueError:
+            return None
+        return address if address.is_loopback and "%" not in str(address) else None
+
     async def asend(self, method, url, headers, json_body, timeout):
+        if not _sync_caller_alone():
+            return await self._asend_aiohttp(method, url, headers, json_body, timeout)
+
+        body = json_body
+        for hops in range(_MAX_REDIRECTS + 1):
+            parts = urlsplit(url)
+            address = self._bridge_address(parts, self._proxy_for(parts), timeout)
+            if address is None:
+                return await self._asend_aiohttp(method, url, headers, body, timeout, _MAX_REDIRECTS - hops)
+            status, response_headers, data = await self._asend_bridge_local(
+                method, parts, address, headers, body, timeout
+            )
+            response_headers, data = _decoded(response_headers, data)
+            nxt = _redirect(method, url, headers, body, status, response_headers)
+            if nxt is None:
+                return status, response_headers, data
+            method, url, headers, body = nxt
+        raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
+
+    async def _asend_aiohttp(self, method, url, headers, json_body, timeout, redirects=_MAX_REDIRECTS):
         import aiohttp
         session = await self._session(aiohttp)
         connect_timeout, read_timeout = timeout
         client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout,
                                                sock_read=read_timeout)
         body = json_body
-        for _ in range(_MAX_REDIRECTS + 1):
+        for _ in range(redirects + 1):
             kwargs = {"ssl": self._ssl_context()} if url.startswith("https:") else {}
             proxy = self._proxy_for(urlsplit(url))
             if proxy is not None:

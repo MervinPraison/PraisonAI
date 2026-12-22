@@ -19,7 +19,6 @@ Differences a caller can see when the flag is on:
 """
 
 import asyncio
-import contextvars
 import json
 import logging
 import math
@@ -28,7 +27,6 @@ import threading
 import time
 
 from .._logging import get_logger
-from ..utils.async_bridge import _sync_caller_alone
 from ._fast_views import FastView, parse_completion, to_sdk
 from .protocols import LLMTransportError
 
@@ -495,29 +493,9 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if self._closed and not client.is_closed():
                 await client.close()  # used after close(): fail as a closed SDK client does
             return await client.chat.completions.create(**to_sdk(kwargs))
-        # A sync agent.start() runs this on its own thread loop. For one call alone there, a
-        # transport that allows it runs the blocking send() in a thread instead of loading its
-        # async stack (aiohttp); the loop stays free, so Ctrl-C and deadlines still land.
-        # Only with a finite timeout: it is per socket operation, so it stops a dead server
-        # from holding a cancelled call's thread forever, but a server that keeps sending
-        # slowly can still hold it. The throttle below stops such threads piling up.
-        threaded = getattr(transport, "send_in_thread", False) is True and all(
-            t is not None and math.isfinite(t) for t in timeout)
-        if threaded and not _thread_send_ok():
-            if _sync_caller_alone():  # only the throttle stopped it: worth saying
-                logger.debug("LLM call takes the async path: an abandoned threaded send "
-                             "is still running")
-            threaded = False
         for attempt in range(max_retries + 1):
             try:
-                if threaded and (attempt == 0 or _thread_send_ok()):
-                    try:
-                        outcome = await _in_thread(transport.send, "POST", url, headers, data, timeout)
-                    except _NoThread:  # no thread to be had: the async path still works
-                        threaded = False
-                        outcome = await transport.asend("POST", url, headers, data, timeout)
-                else:
-                    outcome = await transport.asend("POST", url, headers, data, timeout)
+                outcome = await transport.asend("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
             result = self._step(attempt, url, max_retries, outcome)
@@ -526,90 +504,6 @@ class AsyncFastOpenAIClient(_FastClientBase):
             await asyncio.sleep(result.delay)
             if self._closed:
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
-
-
-# Threaded sends whose caller gave up but whose request still runs. While any exist, new
-# calls in this process take the async path, so repeated cancellations can't pile up
-# threads and sockets. Each one ends when its request ends or a socket operation times
-# out (the timeout is per operation, not a total deadline).
-_abandoned_sends = set()
-_abandoned_lock = threading.Lock()
-
-
-def _reset_after_fork():
-    """A forked child has none of the parent's threads, and the lock may have been held."""
-    global _abandoned_lock
-    _abandoned_lock = threading.Lock()
-    _abandoned_sends.clear()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_after_fork)
-
-
-def _thread_send_ok():
-    """True when a lone sync caller owns the loop and no abandoned threaded send still runs."""
-    return _sync_caller_alone() and not _abandoned_sends
-
-
-async def _in_thread(fn, *args):
-    """``await fn(*args)`` run on a daemon thread, in a copy of the caller's context: unlike
-    the loop's executor, a call still running when the caller is cancelled never delays
-    interpreter exit. A call cancelled before the thread starts it is skipped; one already
-    running is not stopped: it runs until it ends or a socket operation times out, and its
-    outcome is dropped."""
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    ctx = contextvars.copy_context()
-    token = object()
-    gone = threading.Event()
-    finished = []  # set under the lock once the thread is done, so a late cancel adds nothing
-
-    def on_done(fut):
-        if fut.cancelled():
-            gone.set()
-            with _abandoned_lock:
-                if not finished:
-                    _abandoned_sends.add(token)
-
-    future.add_done_callback(on_done)
-
-    def settle(ok, value):
-        if future.done():  # the caller was cancelled meanwhile
-            logger.debug("LLM call finished after its caller gave up; result dropped")
-            return
-        if not ok and isinstance(value, StopIteration):  # a future refuses StopIteration
-            value = RuntimeError(f"transport send() raised StopIteration: {value!r}")
-        (future.set_result if ok else future.set_exception)(value)
-
-    def work():
-        try:
-            # future.cancelled() from this thread is a best-effort read (safe under the GIL)
-            if gone.is_set() or future.cancelled():  # cancelled before sending: don't send
-                return
-            try:
-                outcome = (True, ctx.run(fn, *args))
-            except BaseException as err:  # noqa: BLE001 - handed to the awaiting caller
-                outcome = (False, err)
-            try:
-                loop.call_soon_threadsafe(settle, *outcome)
-            except RuntimeError:  # the loop closed while the call ran; nobody is waiting
-                logger.debug("LLM call finished after its event loop closed; result dropped")
-        finally:
-            with _abandoned_lock:
-                finished.append(True)
-                _abandoned_sends.discard(token)
-
-    try:
-        threading.Thread(target=work, name="praisonai-llm-send", daemon=True).start()
-    except RuntimeError as err:  # "can't start new thread": nothing was sent
-        future.remove_done_callback(on_done)
-        raise _NoThread(str(err)) from err
-    return await future
-
-
-class _NoThread(RuntimeError):
-    """No thread could be started for a threaded send; nothing was sent."""
 
 
 def _parse(headers, body):

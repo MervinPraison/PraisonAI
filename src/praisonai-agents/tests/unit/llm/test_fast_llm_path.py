@@ -8,7 +8,6 @@ transport and the built-in one.
 import asyncio
 import json
 import os
-import signal
 import time
 import socket
 import subprocess
@@ -540,217 +539,6 @@ def test_custom_tool_calls_stay_sdk_objects(monkeypatch, transport):
     assert fast.model_dump()["choices"][0]["message"]["tool_calls"][0]["type"] == "custom"
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
-def test_sync_callers_skip_the_async_stack_unless_calls_overlap(monkeypatch, transport):
-    """A sync agent.start() runs the async path on the thread's own loop: one call alone
-    there runs send() in a thread (no aiohttp import) and leaves the loop free."""
-    import contextvars
-    import threading
-    from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
-
-    trace = contextvars.ContextVar("trace", default=None)
-    release = threading.Event()
-    release.set()
-
-    class Which(FakeLLMTransport):
-        send_in_thread = True
-
-        def __init__(self):
-            super().__init__()
-            self.used = []
-            self.threads = []
-
-        def send(self, *args):
-            self.used.append(("send", threading.current_thread().name, trace.get()))
-            self.threads.append(threading.current_thread())
-            release.wait(10)
-            return FakeLLMTransport.send(self, *args)
-
-        async def asend(self, *args):
-            self.used.append(("asend", None, trace.get()))
-            return await asyncio.to_thread(FakeLLMTransport.send, self, *args)
-
-    _set_mode(monkeypatch, True)
-    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
-    which = Which()
-    monkeypatch.setattr(_fast_client, "_transport", which)
-    server = ScriptedServer([(200, {}, completion())] * 10)
-    try:
-        client = OpenAIClient(base_url=server.url)
-
-        def create():
-            return client.async_client.chat.completions.create(
-                model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
-
-        async def traced():
-            trace.set("run-42")  # the caller's context reaches send() on its thread
-            return await create()
-
-        async def overlapping():
-            return await asyncio.gather(create(), create())
-        # timeout=None as the sync adapter passes it (3.11's wait_for would add a second task)
-        assert run_coroutine_on_thread_loop(traced(), timeout=None).choices[0].message.content == "hello"
-        assert which.used == [("send", "praisonai-llm-send", "run-42")]
-        run_coroutine_on_thread_loop(overlapping(), timeout=None)  # calls at once: the async stack
-        assert [u[0] for u in which.used[1:]] == ["asend"] * 2
-        asyncio.run(create())  # an async caller's own loop: always the async stack
-        assert which.used[3][0] == "asend"
-        run_coroutine_on_thread_loop(client.async_client.chat.completions.create(
-            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], timeout=None),
-            timeout=None)
-        assert which.used[-1][0] == "asend"  # no timeout: a cancelled thread could live forever
-        run_coroutine_on_thread_loop(client.async_client.chat.completions.create(
-            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], timeout=30.0),
-            timeout=None)
-        assert which.used[-1][0] == "send"  # a finite per-call timeout keeps the thread
-        release.clear()  # the call now blocks; the loop stays free, so a deadline still fires
-
-        async def deadline():
-            async with asyncio.timeout(0.2):  # same task, so the threaded path is taken
-                return await create()
-        started = time.monotonic()
-        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
-            run_coroutine_on_thread_loop(deadline(), timeout=None)
-        # send() is still blocked on the event, so only a free loop could have raised this
-        assert not release.is_set() and time.monotonic() - started < 9
-        assert which.used[-1][0] == "send"
-        # while that abandoned send still runs, new calls take the async path
-        assert _fast_client._abandoned_sends
-        run_coroutine_on_thread_loop(create(), timeout=None)  # the throttle is the only reason
-        assert which.used[-1][0] == "asend"
-        release.set()
-        for thread in which.threads:
-            thread.join(5)
-        assert not _fast_client._abandoned_sends
-        run_coroutine_on_thread_loop(create(), timeout=None)
-        assert which.used[-1][0] == "send"
-        del Which.send_in_thread  # a transport that doesn't say so is never sent from a thread
-        run_coroutine_on_thread_loop(create(), timeout=None)
-        assert which.used[-1][0] == "asend"
-    finally:
-        release.set()
-        for thread in which.threads:
-            thread.join(5)
-        server.close()
-
-
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
-def test_sync_caller_alone_only_for_the_bridge_loop_with_one_task():
-    from praisonaiagents.utils.async_bridge import _sync_caller_alone, run_coroutine_on_thread_loop
-
-    async def alone():
-        return _sync_caller_alone()
-
-    async def with_background_task():
-        task = asyncio.ensure_future(asyncio.sleep(1))
-        try:
-            return _sync_caller_alone()
-        finally:
-            task.cancel()
-
-    assert run_coroutine_on_thread_loop(alone(), timeout=None) is True
-    assert run_coroutine_on_thread_loop(with_background_task(), timeout=None) is False
-    assert asyncio.run(alone()) is False  # an async caller's own loop
-    assert _sync_caller_alone() is False  # no running loop
-
-
-def test_cancel_after_the_send_finished_leaves_nothing_abandoned(monkeypatch):
-    """A cancel that lands after the thread finished but before its result is delivered
-    must not mark the call abandoned, or the fast path would stay off for good."""
-    import threading
-    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
-    ran = []
-
-    def fn():
-        ran.append(threading.current_thread())
-        return "ok"
-
-    async def main():
-        task = asyncio.ensure_future(_fast_client._in_thread(fn))
-        await asyncio.sleep(0)  # the task now awaits its future; the thread starts
-        deadline = time.monotonic() + 5
-        while not ran and time.monotonic() < deadline:
-            time.sleep(0.001)  # block the loop: the result can't be delivered yet
-        ran[0].join(5)  # the thread is done and its settle callback is queued
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(main())
-    assert not _fast_client._abandoned_sends
-
-
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="no asyncio.Runner: the sync bridge runs a worker thread")
-def test_threaded_send_raising_stopiteration_still_settles(monkeypatch, transport):
-    """A future refuses StopIteration; the caller must get an error, not hang."""
-    from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
-
-    class Stops(FakeLLMTransport):
-        send_in_thread = True
-
-        def send(self, *args):
-            raise StopIteration("boom")
-
-    _set_mode(monkeypatch, True)
-    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
-    monkeypatch.setattr(_fast_client, "_transport", Stops())
-    server = ScriptedServer([])
-    try:
-        client = OpenAIClient(base_url=server.url)
-        coro = client.async_client.chat.completions.create(
-            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
-        started = time.monotonic()
-        with pytest.raises(Exception) as info:
-            run_coroutine_on_thread_loop(coro, timeout=None)
-        assert time.monotonic() - started < 8
-        chain = [info.value, info.value.__cause__, info.value.__context__]
-        assert any("StopIteration" in repr(err) for err in chain)
-    finally:
-        server.close()
-
-
-def test_threaded_send_falls_back_to_asend_when_no_thread_can_start(monkeypatch, transport):
-    """Thread exhaustion is not a request error: nothing was sent, so asend() serves the call."""
-    import types
-    from praisonaiagents.utils.async_bridge import run_coroutine_on_thread_loop
-
-    class Threaded(FakeLLMTransport):
-        send_in_thread = True
-
-        def __init__(self):
-            super().__init__()
-            self.async_calls = 0
-
-        async def asend(self, *args):
-            self.async_calls += 1
-            return await super().asend(*args)
-
-    class NoThread:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def start(self):
-            raise RuntimeError("can't start new thread")
-
-    fake = Threaded()
-    _set_mode(monkeypatch, True)
-    monkeypatch.setattr(_fast_client, "_abandoned_sends", set())
-    monkeypatch.setattr(_fast_client, "_transport", fake)
-    monkeypatch.setattr(_fast_client, "threading",
-                        types.SimpleNamespace(**{**vars(_fast_client.threading), "Thread": NoThread}))
-    server = ScriptedServer([(200, {}, completion())])
-    try:
-        client = OpenAIClient(base_url=server.url)
-        coro = client.async_client.chat.completions.create(
-            model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}])
-        result = run_coroutine_on_thread_loop(coro, timeout=None)
-        assert result.choices[0].message.content
-        assert fake.async_calls == 1 and len(fake.calls) == 1  # one request, by asend()
-        assert not _fast_client._abandoned_sends
-    finally:
-        server.close()
-
-
 # -- the point of the fast path -----------------------------------------------
 
 @pytest.mark.parametrize("tools", [False, True])
@@ -784,7 +572,7 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
                PRAISONAI_TELEMETRY_DISABLED="true")
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path, capture_output=True,
                           text=True, timeout=120)
-    # aiohttp is the built-in transport's async client; a sync call on 3.11+ never needs it
+    # The built-in bridge avoids loading aiohttp for direct loopback HTTP only.
     aiohttp = "built-in" in register and ("asyncio" in run or sys.version_info < (3, 11))
     assert done.stdout.strip().splitlines()[-1] == f"pong False {aiohttp}", done.stderr[-2000:]
 
@@ -1248,25 +1036,96 @@ def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
     assert s2.requests[0][0] == s1.requests[0][0]
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_forked_child_starts_with_no_abandoned_sends(monkeypatch):
-    """A child forked while a send is abandoned must not inherit the throttle."""
-    monkeypatch.setattr(_fast_client, "_abandoned_sends", {object()})
-    monkeypatch.setattr(_fast_client, "_abandoned_lock", _fast_client._abandoned_lock)
-    from praisonaiagents.llm._fast_transport import FastTransport
-    held = FastTransport()
-    held._lock.acquire()  # as if a parent thread held the pool lock at fork time
-    import warnings
-    with warnings.catch_warnings():  # 3.12+ warns when forking with threads alive
-        warnings.simplefilter("ignore", DeprecationWarning)
-        pid = os.fork()
-    if pid == 0:  # child: must never return into pytest
-        code = 1
-        try:
-            signal.alarm(10)  # a stuck child dies instead of hanging the parent's waitpid
-            ok = not _fast_client._abandoned_sends and held._lock.acquire(timeout=1)
-            code = 0 if ok else 1
-        finally:
-            os._exit(code)
-    _, status = os.waitpid(pid, 0)
-    assert os.waitstatus_to_exitcode(status) == 0
+def test_sync_bridge_cancellation_disconnects_in_progress_request(monkeypatch, tmp_path):
+    """Cancelling the bridge closes its connection before returning to the caller."""
+    import http.client
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    _set_mode(monkeypatch, True)
+    native = FastTransport()
+    monkeypatch.setattr(_fast_client, "_transport", native)
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+
+    async def request():
+        client_socket, peer = socket.socketpair()
+        with client_socket, peer:
+            conn = http.client.HTTPConnection("127.0.0.1", 80)
+            conn.sock = client_socket
+            monkeypatch.setattr(native, "_checkout", lambda key: conn)
+            peer.setblocking(False)
+            loop = asyncio.get_running_loop()
+            client = OpenAIClient(base_url="http://127.0.0.1/v1", api_key="sk-local-fake")
+            task = asyncio.create_task(client.async_client.chat.completions.create(
+                model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}]))
+            received = bytearray()
+            while b'"content":"hi"' not in received:
+                chunk = await asyncio.wait_for(loop.sock_recv(peer, 4096), timeout=2)
+                assert chunk, "connection closed before writing the request"
+                received.extend(chunk)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.wait_for(loop.sock_recv(peer, 1), timeout=0.3) == b""
+
+    asyncio.run(request())
+
+
+def test_sync_bridge_cancellation_closes_connecting_socket(monkeypatch, tmp_path):
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+
+    async def request():
+        native = FastTransport()
+        loop = asyncio.get_running_loop()
+        connecting = loop.create_future()
+
+        async def connect(sock, address):
+            assert address == ("127.0.0.1", 80)
+            connecting.set_result(sock)
+            await loop.create_future()
+
+        monkeypatch.setattr(loop, "sock_connect", connect)
+        task = asyncio.create_task(native.asend("POST", "http://127.0.0.1/v1", {}, b"{}", (5, 10)))
+        sock = await asyncio.wait_for(connecting, timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sock.fileno() == -1
+
+    asyncio.run(request())
+
+
+def test_sync_bridge_redirect_keeps_async_transport_for_remote_hop(monkeypatch, tmp_path):
+    from praisonaiagents.llm import _fast_transport
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(_fast_transport, "_sync_caller_alone", lambda: True)
+    native = FastTransport()
+    remote = "https://example.test/reply"
+
+    async def local(method, parts, address, headers, body, timeout):
+        assert (method, parts.hostname, body) == ("POST", "127.0.0.1", b"{}")
+        return 303, [("Location", remote)], b""
+
+    async def async_hop(method, url, headers, body, timeout, redirects):
+        assert (method, url, body) == ("GET", remote, None)
+        assert redirects == _fast_transport._MAX_REDIRECTS - 1
+        return 200, [], b"response"
+
+    monkeypatch.setattr(native, "_asend_bridge_local", local)
+    monkeypatch.setattr(native, "_asend_aiohttp", async_hop)
+    assert asyncio.run(native.asend("POST", "http://127.0.0.1/v1", {}, b"{}", (5, 10))) == (
+        200, [], b"response"
+    )
