@@ -3619,9 +3619,10 @@ class AgentTeam(SpawnAnnounceProtocol):
             # The YAML workflow path already guards this with a definition
             # fingerprint; this is the same idea for a team.
             "tasks_fingerprint": self._task_set_fingerprint(),
+            "tasks_fingerprint_version": 2,
         }
 
-    def _task_set_fingerprint(self) -> str:
+    def _task_set_fingerprint(self, *, include_synthetic_managers: bool = False) -> str:
         """Identify this team's task SET, so a checkpoint cannot cross teams.
 
         Covers the fields that change what a task actually *does* -- its name,
@@ -3636,7 +3637,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         tasks = getattr(self, "tasks", {})
         for task_id in sorted(tasks, key=lambda k: str(k)):
             task = tasks[task_id]
-            if getattr(task, "_synthetic_manager_task", False) is True:
+            if not include_synthetic_managers and getattr(task, "_synthetic_manager_task", False) is True:
                 continue
             agent = getattr(task, "agent", None)
             agent_name = getattr(agent, "name", None) or getattr(agent, "display_name", None) or ""
@@ -3714,7 +3715,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     if str(key) == str(task_id):
                         task = candidate
                         break
-            if task is None:
+            if task is None or getattr(task, "_synthetic_manager_task", False) is True:
                 continue
             task.status = state.get("status") or getattr(task, "status", "not started")
             task.validation_feedback = None
@@ -3839,7 +3840,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                     # the process layer's "skip anything already completed" logic
                     # sees them as done instead of re-running them.
                     saved_fp = state_data.get("tasks_fingerprint")
-                    if saved_fp and saved_fp != self._task_set_fingerprint():
+                    if saved_fp and saved_fp != self._task_set_fingerprint() and (
+                        state_data.get("tasks_fingerprint_version") is not None
+                        or saved_fp != self._task_set_fingerprint(include_synthetic_managers=True)
+                    ):
+                        # Unversioned checkpoints matched the full task layout,
+                        # including every manager placeholder. Versioned ones
+                        # must match the caller-defined tasks.
                         # Shared state is still restored -- it is keyed by name
                         # and safe -- but task outputs are NOT, because matching
                         # them by position across a changed task set would skip

@@ -18,6 +18,11 @@ from praisonaiagents.telemetry.token_collector import TokenMetrics
 
 @pytest.fixture(autouse=True)
 def isolated_project(monkeypatch, tmp_path):
+    from praisonaiagents.config import loader
+
+    for name in ("_config_cache", "_config_loaded", "_defaults_has_values"):
+        monkeypatch.setattr(loader, name, getattr(loader, name))
+    loader.clear_config_cache()
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
@@ -233,6 +238,50 @@ def test_hierarchical_checkpoint_restores_user_tasks_without_replay(monkeypatch,
 
     metadata = session_store.get_session("hierarchical-checkpoint").metadata
     assert set(metadata["team_session_state"]["tasks"]) == {str(task_id)}
+
+
+@pytest.mark.parametrize(
+    ("change_definition", "versioned", "restore_result"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+)
+def test_restore_legacy_hierarchical_checkpoint(
+    monkeypatch, tmp_path, change_definition, versioned, restore_result
+):
+    from praisonaiagents.process.process import Process
+    from praisonaiagents.session import store
+
+    session_store = store.DefaultSessionStore(session_dir=str(tmp_path))
+    monkeypatch.setattr(store, "_default_store", session_store)
+
+    # The task state and fingerprint were written by main before placeholders
+    # were excluded. Task 1 was the synthetic manager in that original run.
+    payload = {
+        "state": {"progress": "saved"},
+        "tasks": {
+            "0": {"status": "completed", "result": "saved result", "retry_count": 0, "variables": {}},
+            "1": {"status": "completed", "result": "old manager output", "retry_count": 0, "variables": {}},
+        },
+        "tasks_fingerprint": "157098615a94aa73",
+    }
+    if versioned:
+        payload["tasks_fingerprint_version"] = 2
+    assert session_store.update_session_metadata("legacy-hierarchy", team_session_state=payload)
+
+    # The old path required the receiving team to have the same layout,
+    # including a placeholder already added by an earlier run.
+    resumed = _build_team()
+    if change_definition:
+        resumed.tasks[0].description = "A different task."
+    monkeypatch.setattr(Agent, "chat", lambda *a, **k: "current result")
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", _fake_instructions)
+    assert resumed.start() == "current result"
+    assert len(resumed.tasks) == 2
+    assert resumed.restore_session_state("legacy-hierarchy")
+    assert resumed.get_state("progress") == "saved"
+    assert resumed.tasks[1].result is None
+    expected = "saved result" if restore_result else "current result"
+    assert resumed.tasks[0].result.raw == expected
+    assert resumed.start() == expected
 
 
 def test_manager_decision_llm_is_attributed_to_manager_agent():
