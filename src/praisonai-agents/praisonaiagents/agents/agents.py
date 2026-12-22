@@ -1569,7 +1569,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         for task_id in reversed(self.tasks):
             task = self.tasks.get(task_id)
-            if getattr(task, "name", None) == "manager_task":
+            if getattr(task, "_synthetic_manager_task", False) is True:
                 continue
             return task_id
         return None
@@ -2410,7 +2410,10 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task_id = await gen.__anext__()
                 while True:
                     if isinstance(task_id, Task):
-                        task_id = self.add_task(task_id)
+                        # Register the placeholder manager task, but do not run it.
+                        # Routing decisions come from Process manager LLM calls.
+                        task_id = await gen.asend(self.add_task(task_id))
+                        continue
                     if self.tasks[task_id].async_execution:
                         await self.arun_task(task_id)
                     else:
@@ -2885,7 +2888,10 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task_id = next(gen)
                     while True:
                         if isinstance(task_id, Task):
-                            task_id = self.add_task(task_id)
+                            # Register the placeholder manager task, but do not run it.
+                            # Routing decisions come from Process manager LLM calls.
+                            task_id = gen.send(self.add_task(task_id))
+                            continue
                         self.run_task(task_id)
                         task_id = gen.send(task_id)
                 except StopIteration:
@@ -3613,22 +3619,26 @@ class AgentTeam(SpawnAnnounceProtocol):
             # The YAML workflow path already guards this with a definition
             # fingerprint; this is the same idea for a team.
             "tasks_fingerprint": self._task_set_fingerprint(),
+            "tasks_fingerprint_version": 2,
         }
 
-    def _task_set_fingerprint(self) -> str:
+    def _task_set_fingerprint(self, *, include_synthetic_managers: bool = False) -> str:
         """Identify this team's task SET, so a checkpoint cannot cross teams.
 
         Covers the fields that change what a task actually *does* -- its name,
         full description, the agent that runs it, and its expected output. A
         truncated description or a name-only fingerprint would let a materially
         changed task keep the same fingerprint, so a restore would mark the
-        changed task completed and skip the new work.
+        changed task completed and skip the new work. The synthetic manager
+        is created at runtime and does not identify the team definition.
         """
         import hashlib
         parts = []
         tasks = getattr(self, "tasks", {})
         for task_id in sorted(tasks, key=lambda k: str(k)):
             task = tasks[task_id]
+            if not include_synthetic_managers and getattr(task, "_synthetic_manager_task", False) is True:
+                continue
             agent = getattr(task, "agent", None)
             agent_name = getattr(agent, "name", None) or getattr(agent, "display_name", None) or ""
             parts.append("|".join([
@@ -3661,11 +3671,15 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         A task result may be a TaskOutput object; only its text is portable, and
         a half-serialised object that fails to write would lose the whole
-        checkpoint rather than one field. Nested non-JSON values inside a dict or
-        list result, or inside task variables, are dropped the same way.
+        checkpoint rather than one field. Nested non-JSON values inside a dict
+        or list result, or inside task variables, are dropped the same way.
+        Runtime manager placeholders are recreated by the next run.
         """
         snapshot = {}
+        tasks = getattr(self, "tasks", {})
         for task_id, state in self._snapshot_task_state().items():
+            if getattr(tasks.get(task_id), "_synthetic_manager_task", False) is True:
+                continue
             result = state.get("result")
             if result is not None and not isinstance(result, (str, int, float, bool, dict, list)):
                 result = getattr(result, "raw", None) or str(result)
@@ -3701,7 +3715,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                     if str(key) == str(task_id):
                         task = candidate
                         break
-            if task is None:
+            if task is None or getattr(task, "_synthetic_manager_task", False) is True:
                 continue
             task.status = state.get("status") or getattr(task, "status", "not started")
             task.validation_feedback = None
@@ -3826,7 +3840,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                     # the process layer's "skip anything already completed" logic
                     # sees them as done instead of re-running them.
                     saved_fp = state_data.get("tasks_fingerprint")
-                    if saved_fp and saved_fp != self._task_set_fingerprint():
+                    if saved_fp and saved_fp != self._task_set_fingerprint() and (
+                        state_data.get("tasks_fingerprint_version") is not None
+                        or saved_fp != self._task_set_fingerprint(include_synthetic_managers=True)
+                    ):
+                        # Unversioned checkpoints matched the full task layout,
+                        # including every manager placeholder. Versioned ones
+                        # must match the caller-defined tasks.
                         # Shared state is still restored -- it is keyed by name
                         # and safe -- but task outputs are NOT, because matching
                         # them by position across a changed task set would skip
@@ -3867,11 +3887,35 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         return False
 
+    def _team_agents(self, *, include_synthetic_managers: bool = True) -> List[Agent]:
+        """Agents that belong to this team, including task-only agents.
+
+        Hierarchical runs inject a Manager agent on the synthetic manager task.
+        That agent is not in ``self.agents``, but its decision calls still spend
+        tokens for this team and must be included in usage reports.
+        """
+        seen = set()
+        agents: List[Agent] = []
+        candidates = list(self.agents or [])
+        for task in (self.tasks or {}).values():
+            if not include_synthetic_managers and getattr(task, "_synthetic_manager_task", False) is True:
+                continue
+            agent = getattr(task, "agent", None)
+            if agent is not None:
+                candidates.append(agent)
+        for agent in candidates:
+            key = getattr(agent, "_approval_scope_id", None) or id(agent)
+            if key in seen:
+                continue
+            seen.add(key)
+            agents.append(agent)
+        return agents
+
     def _own_agent_names(self) -> set:
-        """Names of this instance's own agents, for token-report scoping."""
+        """Names eligible for the legacy fallback when a usage record has no ID."""
         return {
             getattr(agent, "name", None)
-            for agent in (self.agents or [])
+            for agent in self._team_agents(include_synthetic_managers=False)
             if getattr(agent, "name", None)
         }
 
@@ -3884,7 +3928,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         return {
             getattr(agent, "_approval_scope_id", None)
-            for agent in (self.agents or [])
+            for agent in self._team_agents()
             if getattr(agent, "_approval_scope_id", None)
         }
 
