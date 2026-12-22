@@ -596,31 +596,6 @@ class SessionConfig:
             "mirror_runtime_state": self.mirror_runtime_state,
         }
 
-    @classmethod
-    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SessionConfig":
-        """Create from a ``gateway.session_config`` mapping (tolerant of None)."""
-        return cls._from_mapping(data, legacy_yaml=False)
-
-    @classmethod
-    def _from_mapping(
-        cls, data: Optional[Dict[str, Any]], *, legacy_yaml: bool
-    ) -> "SessionConfig":
-        if not isinstance(data, dict):
-            return cls()
-        return cls(
-            timeout=data.get("timeout", 3600),
-            max_messages=data.get("max_messages", 1000),
-            persist=data.get("persist", True),
-            persist_path=data.get("persist_path"),
-            store=data.get("store", "sqlite"),
-            resume_window=data.get("resume_window", 86400),
-            max_inbox=data.get("max_inbox", 256),
-            metadata=(
-                data.get("metadata", {}) if legacy_yaml else dict(data.get("metadata") or {})
-            ),
-            mirror_runtime_state=not legacy_yaml and bool(data.get("mirror_runtime_state")),
-        )
-
 
 _MASKED = "***"
 
@@ -636,13 +611,6 @@ def _require_unmasked(value: Optional[str], field_name: str) -> Optional[str]:
             f"{field_name} was redacted; supply its configured value"
         )
     return value
-
-
-def _parse_redis_int(data: Dict[str, Any], key: str, default: int) -> int:
-    try:
-        return int(data.get(key, default))
-    except (TypeError, ValueError, OverflowError):
-        raise _InvalidGatewayValueError(f"push.redis.{key} must be an integer") from None
 
 
 # ---------------------------------------------------------------------------
@@ -674,29 +642,14 @@ class RedisConfig:
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary (hides sensitive data)."""
         return {
-            "url": _MASKED if self.url else None,
+            "url": "***" if self.url else None,
             "host": self.host,
             "port": self.port,
             "db": self.db,
-            "password": _MASKED if self.password else None,
+            "password": "***" if self.password else None,
             "prefix": self.prefix,
             "max_connections": self.max_connections,
         }
-
-    @classmethod
-    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "RedisConfig":
-        """Create from a ``push.redis`` mapping with its configured credentials."""
-        if not isinstance(data, dict):
-            return cls()
-        return cls(
-            url=_require_unmasked(data.get("url"), "push.redis.url"),
-            host=data.get("host", "localhost"),
-            port=_parse_redis_int(data, "port", 6379),
-            db=_parse_redis_int(data, "db", 0),
-            password=_require_unmasked(data.get("password"), "push.redis.password"),
-            prefix=data.get("prefix", "praison:push:"),
-            max_connections=_parse_redis_int(data, "max_connections", 20),
-        )
 
 
 @dataclass
@@ -723,18 +676,6 @@ class PresenceConfig:
             "offline_timeout": self.offline_timeout,
             "broadcast_changes": self.broadcast_changes,
         }
-
-    @classmethod
-    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "PresenceConfig":
-        """Create from a ``push.presence`` mapping (tolerant of None)."""
-        if not isinstance(data, dict):
-            return cls()
-        return cls(
-            enabled=bool(data.get("enabled", True)),
-            heartbeat_interval=int(data.get("heartbeat_interval", 15)),
-            offline_timeout=int(data.get("offline_timeout", 45)),
-            broadcast_changes=bool(data.get("broadcast_changes", True)),
-        )
 
 
 @dataclass
@@ -780,20 +721,6 @@ class DeliveryConfig:
             "store_backend": self.store_backend,
         }
 
-    @classmethod
-    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "DeliveryConfig":
-        """Create from a ``push.delivery`` mapping (tolerant of None)."""
-        if not isinstance(data, dict):
-            return cls()
-        return cls(
-            enabled=bool(data.get("enabled", True)),
-            ack_timeout=int(data.get("ack_timeout", 30)),
-            max_retries=int(data.get("max_retries", 3)),
-            retry_backoff=float(data.get("retry_backoff", 2.0)),
-            message_ttl=int(data.get("message_ttl", 86400)),
-            store_backend=str(data.get("store_backend") or "sqlite"),
-        )
-
 
 @dataclass
 class PollingConfig:
@@ -821,18 +748,6 @@ class PollingConfig:
             "max_batch_size": self.max_batch_size,
             "max_queue_size": self.max_queue_size,
         }
-
-    @classmethod
-    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "PollingConfig":
-        """Create from a ``push.polling`` mapping (tolerant of None)."""
-        if not isinstance(data, dict):
-            return cls()
-        return cls(
-            enabled=bool(data.get("enabled", True)),
-            long_poll_timeout=int(data.get("long_poll_timeout", 30)),
-            max_batch_size=int(data.get("max_batch_size", 100)),
-            max_queue_size=int(data.get("max_queue_size", 1000)),
-        )
 
 
 @dataclass
@@ -865,20 +780,6 @@ class PushConfig:
             "delivery": self.delivery.to_dict(),
             "polling": self.polling.to_dict(),
         }
-
-    @classmethod
-    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "PushConfig":
-        """Create from a ``gateway.push`` mapping (tolerant of None)."""
-        if not isinstance(data, dict):
-            return cls()
-        redis = data.get("redis")
-        return cls(
-            enabled=bool(data.get("enabled", False)),
-            redis=RedisConfig.from_dict(redis) if isinstance(redis, dict) else None,
-            presence=PresenceConfig.from_dict(data.get("presence")),
-            delivery=DeliveryConfig.from_dict(data.get("delivery")),
-            polling=PollingConfig.from_dict(data.get("polling")),
-        )
 
 
 @dataclass
@@ -1307,6 +1208,21 @@ def _parse_gateway_origins(value: Any, field_name: str, *, strict: bool) -> Any:
     return list(origins)
 
 
+def _parse_gateway_session(data: Any) -> SessionConfig:
+    if not isinstance(data, dict):
+        return SessionConfig()
+    return SessionConfig(
+        timeout=data.get("timeout", 3600),
+        max_messages=data.get("max_messages", 1000),
+        persist=data.get("persist", True),
+        persist_path=data.get("persist_path"),
+        store=data.get("store", "sqlite"),
+        resume_window=data.get("resume_window", 86400),
+        max_inbox=data.get("max_inbox", 256),
+        metadata=data.get("metadata", {}),
+    )
+
+
 @dataclass
 class GatewayConfig:
     """Configuration for the gateway server.
@@ -1565,7 +1481,6 @@ class GatewayConfig:
         return {
             "host": self.host,
             "port": self.port,
-            **({"bind_host": self.bind_host} if self.bind_host != self.host else {}),
             "trusted_proxies": list(self.trusted_proxies),
             "trust_operator_header": self.trust_operator_header,
             "cors_origins": self.cors_origins,
@@ -1607,27 +1522,22 @@ class GatewayConfig:
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "GatewayConfig":
-        """Create from a parsed ``gateway:`` mapping or restore public settings.
+        """Create from the contents of a parsed ``gateway`` section.
 
-        Accepts the ``gateway`` section of a ``gateway.yaml``, a whole parsed
-        ``gateway.yaml`` (its ``gateway`` section is used), or the output of
-        :meth:`to_dict` after replacing masked values with their configured
-        values and supplying required private settings. The diagnostic output
-        omits ``ssl_cert``, ``ssl_key``, ``auth_scopes``, and the executor instance.
-        Read-only keys (``ssl_enabled``, ``scope_policy_enabled``,
-        ``executor``) and unknown keys are ignored. A non-dictionary input uses
-        defaults. Use :meth:`MultiChannelGatewayConfig.from_dict` with
-        ``strict=True`` to validate fields when loading a multi-channel file.
+        Origin values must be non-empty strings or sequences of such strings.
+        Supply configured credentials in place of diagnostic masks. Unknown
+        keys and diagnostic fields are ignored, and ``None`` uses defaults.
+        Use the dataclass constructors for explicit bind overrides, push,
+        session mirroring, or a custom executor. For a whole multi-channel file,
+        use :meth:`MultiChannelGatewayConfig.from_dict`.
         """
         if not isinstance(data, dict):
             return cls()
-        if isinstance(data.get("gateway"), dict):
-            data = data["gateway"]
-        return cls._from_mapping(data, legacy_yaml=False, strict_origins=True)
+        return cls._from_mapping(data, strict_origins=True)
 
     @classmethod
     def _from_mapping(
-        cls, data: Dict[str, Any], *, legacy_yaml: bool, strict_origins: bool
+        cls, data: Dict[str, Any], *, strict_origins: bool
     ) -> "GatewayConfig":
         raw_trusted = data.get("trusted_proxies", [])
         trusted_proxies = (
@@ -1638,7 +1548,6 @@ class GatewayConfig:
         return cls(
             host=data.get("host", "127.0.0.1"),
             port=data.get("port", 8765),
-            bind_host=data.get("bind_host"),
             trusted_proxies=trusted_proxies,
             trust_operator_header=data.get("trust_operator_header") is True,
             cors_origins=_parse_gateway_origins(
@@ -1650,9 +1559,7 @@ class GatewayConfig:
             auth_token=_require_unmasked(data.get("auth_token"), "auth_token"),
             max_connections=data.get("max_connections", 1000),
             max_sessions_per_agent=data.get("max_sessions_per_agent", 0),
-            session_config=SessionConfig._from_mapping(
-                data.get("session_config"), legacy_yaml=legacy_yaml
-            ),
+            session_config=_parse_gateway_session(data.get("session_config")),
             heartbeat_interval=data.get("heartbeat_interval", 30),
             reconnect_timeout=data.get("reconnect_timeout", 60),
             per_turn_timeout=float(data.get("per_turn_timeout", 0.0) or 0.0),
@@ -1679,7 +1586,6 @@ class GatewayConfig:
                 data.get("preauth_max_connections_per_ip", 32)
             ),
             max_unauthorized_frames=int(data.get("max_unauthorized_frames", 10)),
-            push=PushConfig.from_dict(None if legacy_yaml else data.get("push")),
             auth_scopes=_parse_auth_scopes(data),
             api=ApiConfig.from_dict(data.get("api")),
             liveness=LivenessConfig.from_dict(data.get("liveness")),
@@ -1785,7 +1691,7 @@ class MultiChannelGatewayConfig:
     # surfaces (YAML, CLI, Python) — ``gateway doctor`` reuses the same sets.
     _KNOWN_TOP_KEYS = frozenset({"gateway", "agents", "channels", "hooks", "config_version"})
     _KNOWN_GATEWAY_KEYS = frozenset({
-        "host", "port", "bind_host", "trusted_proxies", "trust_operator_header", "cors_origins", "allowed_origins",
+        "host", "port", "trusted_proxies", "trust_operator_header", "cors_origins", "allowed_origins",
         "auth_token", "auth", "auth_scopes", "max_connections",
         "max_sessions_per_agent", "session_config", "heartbeat_interval",
         "reconnect_timeout", "per_turn_timeout", "ssl_cert", "ssl_key",
@@ -1849,11 +1755,8 @@ class MultiChannelGatewayConfig:
                 gw_data, set(cls._KNOWN_GATEWAY_KEYS), "gateway", strict
             )
         
-        # Keep existing multi-channel files from enabling push delivery or
-        # session mirroring when those settings were previously ignored here.
         gateway_config = GatewayConfig._from_mapping(
             gw_data if isinstance(gw_data, dict) else {},
-            legacy_yaml=True,
             strict_origins=strict,
         )
 

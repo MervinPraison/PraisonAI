@@ -1225,8 +1225,17 @@ class WebSocketGateway:
         else:
             # Standalone Bot also supports Core releases predating from_dict.
             origins = config_values["allowed_origins"]
-            if isinstance(origins, str) and origins.strip():
-                config_values["allowed_origins"] = [origins]
+            if origins is None:
+                origins = []
+            elif isinstance(origins, str):
+                origins = [origins]
+            if not isinstance(origins, (list, tuple)) or any(
+                not isinstance(origin, str) or not origin.strip() for origin in origins
+            ):
+                raise ValueError("gateway.allowed_origins must contain non-empty origin strings")
+            if config_values["auth_token"] == "***":
+                raise ValueError("auth_token was redacted; supply its configured value")
+            config_values["allowed_origins"] = list(origins)
             config = GatewayConfig(
                 **config_values, session_config=SessionConfig(**session_values)
             )

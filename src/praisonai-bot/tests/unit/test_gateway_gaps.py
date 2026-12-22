@@ -174,6 +174,28 @@ custom_gateway:
         assert gateway.config.undelivered_template == "Delivery unavailable"
         assert len(parser_inputs) == (1 if core_parser is not None and not old_core else 0)
 
+    @pytest.mark.parametrize("old_core", [False, True])
+    @pytest.mark.parametrize(
+        ("settings", "error"),
+        [
+            ('allowed_origins: ["https://client.example", 42]', "allowed_origins"),
+            ('auth_token: "***"', "auth_token was redacted"),
+        ],
+    )
+    def test_from_config_file_rejects_invalid_settings(
+        self, tmp_path, monkeypatch, old_core, settings, error
+    ):
+        from praisonai_bot.gateway import WebSocketGateway
+        from praisonaiagents.gateway.config import GatewayConfig
+
+        if old_core:
+            monkeypatch.delattr(GatewayConfig, "from_dict", raising=False)
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(f"gateway:\n  {settings}\n", encoding="utf-8")
+
+        with pytest.raises(ValueError, match=error):
+            WebSocketGateway.from_config_file(str(config_file))
+
 
 class TestGapS4AgentLevelQueries:
     """Test Gap S4: Agent-level memory/session queries."""
