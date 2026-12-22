@@ -656,15 +656,16 @@ class MessageHookMixin:
         if getattr(self, '_allow_silence', False):
             custom_token = getattr(self.config, 'silence_token', None) if hasattr(self, 'config') else None
             try:
-                from praisonaiagents.bots.silence import is_intentional_silence_response, SILENT_REPLY_TOKEN
+                from praisonaiagents.bots.silence import classify_final, is_hallucinated_silence
                 # Check against custom token if configured, otherwise use default
                 if custom_token:
-                    # Exact match for custom token
-                    if content and content.strip() == custom_token:
+                    # Exact match for custom token; narrated silence
+                    # (``*(silent)*``, ``🔇``) is never a real reply either.
+                    if content and (content.strip() == custom_token or is_hallucinated_silence(content)):
                         return {"content": "", "cancel": True, "silent": True}
                 else:
-                    # Use default silence detection
-                    if is_intentional_silence_response(content):
+                    # Exact markers and narrated silence (#7962)
+                    if classify_final(content) == "silence":
                         return {"content": "", "cancel": True, "silent": True}
             except ImportError:
                 # Fallback if core module not available

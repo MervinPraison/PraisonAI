@@ -13,6 +13,7 @@ pair identities and drops the turn on a ``False`` verdict.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections import deque
@@ -66,6 +67,45 @@ def is_intentional_silence_response(text: str | None) -> bool:
     return False
 
 
+# Wrapped narration of silence, e.g. ``*(silent)*``, ``(no response needed)``,
+# ``[no reply]``. A wrapper is required so bare prose such as "No comment"
+# stays a real answer.
+_SILENCE_NARRATION_RE = re.compile(
+    r"^[(\[*_]+\s*(?:silent|silence|staying\s+silent|"
+    r"no\s+(?:reply|response|comment)(?:\s+(?:needed|required))?)"
+    r"\s*\.?\s*[)\]*_]+\.?$",
+    re.IGNORECASE,
+)
+_SILENCE_GLYPHS = frozenset({"🔇", "🤐", ".", "…"})
+
+
+def is_hallucinated_silence(text: str | None) -> bool:
+    """Check if a reply is a model's narration of silence rather than content.
+
+    Matches only obvious placeholder shapes: a wrapped "silent"/"no response"
+    phrase, a bare silence emoji, or a lone ``.``/``…``. Terse real answers
+    ("done", "yes", "No comment") are not matched.
+
+    Examples:
+        >>> is_hallucinated_silence("*(silent)*")
+        True
+        >>> is_hallucinated_silence("(no response needed)")
+        True
+        >>> is_hallucinated_silence("🔇")
+        True
+        >>> is_hallucinated_silence(".")
+        True
+        >>> is_hallucinated_silence("done")
+        False
+        >>> is_hallucinated_silence("No comment")
+        False
+    """
+    if not text:
+        return False
+    stripped = text.strip()
+    return stripped in _SILENCE_GLYPHS or bool(_SILENCE_NARRATION_RE.match(stripped))
+
+
 def classify_final(text: str | None) -> str:
     """Classify an agent's final reply for the visible-outcome guarantee.
 
@@ -74,7 +114,9 @@ def classify_final(text: str | None) -> str:
     tell those apart, so no adapter re-decides "blank" differently:
 
       - ``"silence"``: a deliberate no-reply (an exact ``NO_REPLY``/``[SILENT]``
-        marker). The gateway suppresses the send on purpose.
+        marker) or a model's narration of silence (``*(silent)*``, ``🔇``, a
+        lone ``.``; see :func:`is_hallucinated_silence`). The gateway
+        suppresses the send on purpose.
       - ``"empty"``: blank, whitespace-only, or the machine ``[tool_calls: …]``
         placeholder — NOT deliberate silence. The gateway must substitute a
         recorded, user-facing fallback rather than drop it or leak the token.
@@ -89,10 +131,12 @@ def classify_final(text: str | None) -> str:
         'empty'
         >>> classify_final("[tool_calls: search_web]")
         'empty'
+        >>> classify_final("*(silent)*")
+        'silence'
         >>> classify_final("Here is your answer.")
         'text'
     """
-    if is_intentional_silence_response(text):
+    if is_intentional_silence_response(text) or is_hallucinated_silence(text):
         return "silence"
     if not text or not text.strip() or text.strip().startswith("[tool_calls:"):
         return "empty"
