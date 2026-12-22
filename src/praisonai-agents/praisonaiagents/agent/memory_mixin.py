@@ -483,6 +483,10 @@ class MemoryMixin:
         """True while this agent is inside an ``ephemeral()`` block."""
         return any(a is self for a in _ephemeral_agents.get())
 
+    def _memory_writes_disabled(self) -> bool:
+        """True for eval copies and inside ``ephemeral()``: recall works, writes do not."""
+        return bool(getattr(self, "_memory_read_only", False)) or self._is_ephemeral()
+
     def _init_db_session(self):
         """Initialize DB session if db adapter is provided (lazy, first chat only)."""
         if self._db is None or self._db_initialized:
@@ -1097,9 +1101,9 @@ class MemoryMixin:
             user_message: The user's input message
             assistant_response: The agent's response
         """
-        if not self._auto_memory or not self._memory_instance:
+        if not self._auto_memory or not self._memory_instance or self._memory_writes_disabled():
             return
-        
+
         try:
             from ..memory.auto_memory import AutoMemory
             # Lazy-create AutoMemory wrapper on first use
@@ -1139,7 +1143,7 @@ class MemoryMixin:
         (AGENTS.md §4.5). On the sync path (no running loop) it writes inline.
         """
         memory = getattr(self, "_memory_instance", None)
-        if memory is None or not assistant_response:
+        if memory is None or not assistant_response or self._memory_writes_disabled():
             return
         long_store = getattr(memory, "store_long_term", None) or getattr(memory, "add_long_term", None)
         short_store = getattr(memory, "store_short_term", None) or getattr(memory, "add_short_term", None)
@@ -1192,8 +1196,7 @@ class MemoryMixin:
         (persona, insights, patterns) from the conversation. No-op when learning
         is disabled or mode is not AGENTIC.
         """
-        # Quick exit if no learn config or mode is not AGENTIC
-        if not self._learn_config:
+        if not self._learn_config or self._memory_writes_disabled():
             return
         
         # Check if mode is AGENTIC (auto-extract learnings)

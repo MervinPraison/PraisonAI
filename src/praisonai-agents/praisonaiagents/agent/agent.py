@@ -5439,9 +5439,10 @@ Summary:"""
             action: Type of operation ("add", "replace", "remove")
             **kwargs: Additional arguments for the memory method
         """
-        if not self._memory_instance:
+        # Eval attempt copies (run_trials) read memory but never write it.
+        if not self._memory_instance or getattr(self, "_memory_read_only", False):
             return
-        
+
         # Validate memory_type
         supported_types = ["short_term", "long_term", "entity", "episodic"]
         if memory_type not in supported_types:

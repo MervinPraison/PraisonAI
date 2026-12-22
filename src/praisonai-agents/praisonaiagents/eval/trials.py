@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import ValidationError
 
 from .package import EvalCase, EvalPackage, EvalResult
 
@@ -211,17 +212,30 @@ class TrialReport:
 
 
 def _isolated_agent_copy(agent: Any) -> Any:
-    """Return a best-effort isolated copy of the agent for one attempt.
+    """Return an independent copy of the agent for one attempt.
 
-    Each attempt should be an independent sample: fresh session/chat history,
-    caches cleared, and memory/knowledge *writes* severed so the caller's stores
-    are never mutated. Falls back to the original agent when copy is unsupported.
+    SDK agents retain a snapshot of their current history and can recall memory.
+    Attempts do not write through their SDK storage adapters. Custom agents
+    are responsible for isolating state shared by their shallow copies.
     """
+    # ``Agent.chat_history`` lives in a container that ``copy.copy`` shares;
+    # ``_fork_history`` gives the copy its own, so attempts never leak turns.
+    # Looked up on the class so a ``MagicMock`` agent is copied, not called.
+    forkable = callable(getattr(type(agent), "_fork_history", None))
     try:
-        clone = copy.copy(agent)
-    except Exception:
-        logger.debug("Agent copy failed; running attempts on the original agent")
-        return agent
+        clone = agent._fork_history() if forkable else copy.copy(agent)
+    except Exception as exc:
+        raise ValidationError("Evaluation requires an independent copy of the agent") from exc
+    if clone is agent:
+        raise ValidationError("Evaluation requires an independent copy of the agent")
+
+    if forkable:
+        # Keep the forked in-memory history and bypass the SDK's persistence
+        # callbacks, including JSON session initialization and autosave.
+        clone._db = None
+        clone._session_store = None
+        clone._session_store_initialized = True
+        clone.auto_save = None
 
     # Fresh identity / session so attempts never share state.
     if hasattr(clone, "agent_id"):
@@ -235,12 +249,13 @@ def _isolated_agent_copy(agent: Any) -> Any:
         except Exception:
             logger.debug("Could not give the attempt copy a fresh session id", exc_info=True)
 
-    # Independent chat history: rebind to a *new* list so appends during the
-    # attempt never mutate the caller's shared list (a shallow copy shares it).
-    try:
-        clone.chat_history = list(getattr(agent, "chat_history", None) or [])
-    except Exception:
-        logger.debug("Could not give the attempt copy its own chat history; attempts may share it", exc_info=True)
+    # Independent chat history for non-Agent objects with a plain attribute
+    # (an Agent fork already owns its history container).
+    if not forkable:
+        try:
+            clone.chat_history = list(getattr(agent, "chat_history", None) or [])
+        except Exception:
+            logger.debug("Could not give the attempt copy its own chat history; attempts may share it", exc_info=True)
 
     # Separate cost/token totals: a shallow copy shares the original's dict, so
     # one attempt's spend would count against the next attempt's budget.
@@ -256,7 +271,13 @@ def _isolated_agent_copy(agent: Any) -> Any:
         except Exception:
             logger.debug("Could not give the attempt copy its own system prompt cache", exc_info=True)
 
-    # Sever memory/knowledge writes for the attempt (measurement must not mutate stores).
+    # Sever memory writes for the attempt (measurement must not mutate stores).
+    # The Agent writes through ``_memory_instance``; the read-only flag keeps
+    # recall working so the agent is measured with its production memory.
+    try:
+        clone._memory_read_only = True
+    except Exception:
+        logger.debug("Could not mark the attempt copy's memory read-only", exc_info=True)
     for attr in ("memory", "knowledge"):
         if getattr(clone, attr, None) is not None:
             try:
@@ -354,9 +375,9 @@ async def _run_single_attempt(
     is produced, not necessarily when every side effect stops.
     """
     start = time.perf_counter()
-    isolated = _isolated_agent_copy(agent)
     loop = asyncio.get_running_loop()
     try:
+        isolated = _isolated_agent_copy(agent)
         response = await asyncio.wait_for(
             loop.run_in_executor(executor, _run_agent_once, isolated, case.input),
             timeout=case.timeout_seconds,
@@ -379,7 +400,8 @@ async def _run_single_attempt(
     duration = (time.perf_counter() - start) * 1000.0
     output = _extract_output(response)
     try:
-        score = _score_attempt(case, output, isolated, response)
+        # Judge scoring is a blocking LLM call; keep it off the event loop.
+        score = await asyncio.to_thread(_score_attempt, case, output, isolated, response)
     except Exception as e:  # pragma: no cover - defensive last resort
         logger.warning("Scoring failed for case %r: %s", case.name, e)
         score = TrialScore(value=0.0, passed=False, reason=f"scoring error: {e}")
