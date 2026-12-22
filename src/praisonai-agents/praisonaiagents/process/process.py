@@ -60,6 +60,9 @@ class Process:
         # managers in self.tasks. Excluding all of them (not just the current one)
         # from total_tasks / delegable ids keeps completion reachable across runs.
         self._synthetic_manager_task_ids: set = set()
+        # Set when hierarchical()/ahierarchical() builds the Manager agent so
+        # decision LLM calls can be attributed to that agent in token reports.
+        self._manager_agent = None
         
         # Resolve verbose from output= param (takes precedence) or legacy verbose= param
         if output is not None:
@@ -117,8 +120,16 @@ class Process:
         """Create and return a configured LLM instance for manager tasks."""
         from ..llm import LLM
         if isinstance(self.manager_llm, dict):
-            return LLM(**{"temperature": 0.7, **self.manager_llm})
-        return LLM(model=self.manager_llm, temperature=0.7)
+            llm = LLM(**{"temperature": 0.7, **self.manager_llm})
+        else:
+            llm = LLM(model=self.manager_llm, temperature=0.7)
+        manager = getattr(self, "_manager_agent", None)
+        if manager is not None:
+            llm.set_current_agent(
+                getattr(manager, "display_name", None) or getattr(manager, "name", None),
+                agent_id=getattr(manager, "_approval_scope_id", None),
+            )
+        return llm
 
     def _process_validation_outcome(
         self, 
@@ -1133,6 +1144,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             output={"verbose": self.verbose, "markdown": True},
             reflection=False
         )
+        self._manager_agent = manager_agent
 
         manager_task = Task(
             name="manager_task",
@@ -1822,6 +1834,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             output={"verbose": self.verbose, "markdown": True},
             reflection=False
         )
+        self._manager_agent = manager_agent
 
         manager_task = Task(
             name="manager_task",

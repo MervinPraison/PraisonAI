@@ -2410,7 +2410,10 @@ class AgentTeam(SpawnAnnounceProtocol):
                 task_id = await gen.__anext__()
                 while True:
                     if isinstance(task_id, Task):
-                        task_id = self.add_task(task_id)
+                        # Register the placeholder manager task, but do not run it.
+                        # Routing decisions come from Process manager LLM calls.
+                        task_id = await gen.asend(self.add_task(task_id))
+                        continue
                     if self.tasks[task_id].async_execution:
                         await self.arun_task(task_id)
                     else:
@@ -2885,7 +2888,10 @@ class AgentTeam(SpawnAnnounceProtocol):
                     task_id = next(gen)
                     while True:
                         if isinstance(task_id, Task):
-                            task_id = self.add_task(task_id)
+                            # Register the placeholder manager task, but do not run it.
+                            # Routing decisions come from Process manager LLM calls.
+                            task_id = gen.send(self.add_task(task_id))
+                            continue
                         self.run_task(task_id)
                         task_id = gen.send(task_id)
                 except StopIteration:
@@ -3867,11 +3873,33 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         return False
 
+    def _team_agents(self) -> List[Agent]:
+        """Agents that belong to this team, including task-only agents.
+
+        Hierarchical runs inject a Manager agent on the synthetic manager task.
+        That agent is not in ``self.agents``, but its decision calls still spend
+        tokens for this team and must be included in usage reports.
+        """
+        seen = set()
+        agents: List[Agent] = []
+        candidates = list(self.agents or [])
+        for task in (self.tasks or {}).values():
+            agent = getattr(task, "agent", None)
+            if agent is not None:
+                candidates.append(agent)
+        for agent in candidates:
+            key = getattr(agent, "_approval_scope_id", None) or id(agent)
+            if key in seen:
+                continue
+            seen.add(key)
+            agents.append(agent)
+        return agents
+
     def _own_agent_names(self) -> set:
         """Names of this instance's own agents, for token-report scoping."""
         return {
             getattr(agent, "name", None)
-            for agent in (self.agents or [])
+            for agent in self._team_agents()
             if getattr(agent, "name", None)
         }
 
@@ -3884,7 +3912,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         return {
             getattr(agent, "_approval_scope_id", None)
-            for agent in (self.agents or [])
+            for agent in self._team_agents()
             if getattr(agent, "_approval_scope_id", None)
         }
 
