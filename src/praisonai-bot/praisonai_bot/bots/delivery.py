@@ -180,16 +180,23 @@ def _bot_scope_key(platform: str, account: Optional[str], bot: Any) -> str:
 
     Ensures bare ``telegram`` and qualified ``telegram/work`` resolving to the
     same sole bot share one dead-target entry while distinct accounts remain
-    isolated (#7863).
+    isolated (#7863). Explicitly named accounts (including an account named
+    after its platform, e.g. ``account="telegram"``) retain their qualified
+    scope so they never collide with an unnamed default bot's legacy bare key.
     """
-    resolved_acct = (
-        account
-        or getattr(bot, "_account", None)
-        or getattr(bot, "_channel_name", None)
-    )
-    if resolved_acct and str(resolved_acct).strip().lower() == platform.lower():
-        resolved_acct = None
-    return _format_route_key(platform, str(resolved_acct).strip() if resolved_acct else None)
+    bot_acct = getattr(bot, "_account", None)
+    if bot_acct:
+        return _format_route_key(platform, str(bot_acct).strip())
+    if account:
+        acct_str = str(account).strip()
+        if acct_str.lower() != platform.lower():
+            return _format_route_key(platform, acct_str)
+    channel_name = getattr(bot, "_channel_name", None)
+    if channel_name:
+        chan_str = str(channel_name).strip()
+        if chan_str.lower() != platform.lower():
+            return _format_route_key(platform, chan_str)
+    return _format_route_key(platform, None)
 
 
 @dataclass
@@ -1444,6 +1451,17 @@ class DeliveryRouter:
         bot = self._lookup_bot(platform, account, receiving=target == "origin")
         if not bot:
             return ("no_route", resolved, "")
+
+        if account is None and self._lookup_bot(platform, None) is not bot:
+            candidate_acct = (
+                getattr(bot, "_account", None)
+                or getattr(bot, "_channel_name", None)
+                or platform
+            )
+            if candidate_acct:
+                cand_str = str(candidate_acct).strip()
+                if self._lookup_bot(platform, cand_str) is bot:
+                    resolved = f"{_format_route_key(platform, cand_str)}:{channel_id}"
 
         # Native thread primitives live on the underlying adapter, not the
         # user-facing ``Bot`` wrapper — unwrap it before dispatch (as react and

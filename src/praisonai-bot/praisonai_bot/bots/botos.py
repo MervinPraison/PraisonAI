@@ -409,8 +409,12 @@ class BotOS:
         return None
 
     def _get_default_origin_bot(self, platform: str) -> Optional[Bot]:
-        """Resolve an unnamed receiving account by its exact registration."""
-        return self._bots.get(platform.lower())
+        """Resolve an unnamed receiving account by its exact registration,
+        falling back to a sole unambiguous platform bot for legacy origins."""
+        direct = self._bots.get(platform.lower())
+        if direct is not None:
+            return direct
+        return self.get_bot(platform)
 
     def _get_hook_runner(self) -> Any:
         """Resolve a HookRunner from the first registered bot's agent.

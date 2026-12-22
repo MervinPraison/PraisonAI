@@ -266,25 +266,35 @@ class _ChannelBotOS:
         if account:
             account = account.strip()
             plat_low = platform.strip().lower()
-            names = (account,) if "/" in account else (f"{plat_low}/{account}", account)
-            bot = None
+            prefix = f"{plat_low}/"
+            if account.lower().startswith(prefix):
+                names: Tuple[str, ...] = (account,)
+            else:
+                names = (account, f"{prefix}{account}")
+            matches: List[Tuple[str, Any]] = []
+            seen_ids: set = set()
             for key in names:
-                bot = self._channel_bots.get(key)
-                if bot is None:
-                    key_low = key.lower()
-                    bot = next(
-                        (candidate for name, candidate in self._channel_bots.items()
-                         if name.lower() == key_low),
-                        None,
-                    )
-                if bot is not None:
-                    break
-            if bot is None:
-                return None
-            bot_plat = getattr(bot, "platform", None)
-            if bot_plat and str(bot_plat).lower() != plat_low:
-                return None
-            return bot
+                key_low = key.lower()
+                for name, candidate in self._channel_bots.items():
+                    if name.lower() != key_low:
+                        continue
+                    bot_plat = getattr(candidate, "platform", None)
+                    if bot_plat and str(bot_plat).lower() != plat_low:
+                        continue
+                    if id(candidate) not in seen_ids:
+                        seen_ids.add(id(candidate))
+                        matches.append((name, candidate))
+            if len(matches) == 1:
+                return matches[0][1]
+            if len(matches) > 1:
+                matched_names = ", ".join(name for name, _ in matches)
+                logger.warning(
+                    "Ambiguous account target '%s/%s': conflicting channels configured (%s)",
+                    platform,
+                    account,
+                    matched_names,
+                )
+            return None
 
         plat_low = platform.lower()
         # Check platform-level ambiguity BEFORE bare channel-name shortcuts so
@@ -8909,14 +8919,8 @@ class WebSocketGateway:
                 )
             return bool(delivered)
 
-        # Fallback: router unavailable — preserve the prior bare-send behaviour.
-        bot = self.get_channel_bot(channel)
-        if bot is None:
-            # Try case-insensitive lookup
-            for name, b in self._channel_bots.items():
-                if name.lower() == channel.lower():
-                    bot = b
-                    break
+        # Fallback: router unavailable — preserve account-aware lookup (#7863).
+        bot = self._resolve_channel_bot(channel)
 
         if bot is None:
             logger.warning(
@@ -11089,7 +11093,15 @@ class WebSocketGateway:
 
                 platform, account = _split_platform_account(channel_name)
                 bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
-                sess._account = account if account and platform == bot_platform else channel_name
+                if account and platform == bot_platform and "/" not in account:
+                    acct_low = account.lower()
+                    has_bare_sibling = any(
+                        name.lower() == acct_low and candidate is not bot
+                        for name, candidate in self._channel_bots.items()
+                    )
+                    sess._account = channel_name if has_bare_sibling else account
+                else:
+                    sess._account = channel_name
             except Exception:  # pragma: no cover - defensive
                 pass
 

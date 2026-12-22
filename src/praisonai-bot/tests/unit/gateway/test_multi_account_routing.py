@@ -22,10 +22,15 @@ from praisonai_bot.gateway.server import WebSocketGateway, _ChannelBotOS
 
 @pytest.fixture(autouse=True)
 def _isolate_home(tmp_path, monkeypatch):
-    """Prevent ChannelDirectory persistence from writing to the developer's home."""
+    """Prevent ChannelDirectory and PairingStore persistence from touching home."""
+    import praisonai_bot.gateway.pairing as _pairing_mod
+
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(
+        _pairing_mod, "_DEFAULT_STORE_DIR", tmp_path / ".praisonai" / "gateway"
+    )
 
 
 class _AccountBot:
@@ -579,3 +584,110 @@ class TestReviewRegressionFixes:
         assert messenger._is_attested("telegram", "100") is False
         assert messenger._is_attested("telegram/work", "100") is True
         assert messenger._is_attested("telegram/personal", "100") is False
+
+    @pytest.mark.asyncio
+    async def test_legacy_accountless_origin_falls_back_to_sole_named_account(self):
+        work = _AccountBot("telegram", "work")
+        botos = BotOS()
+        botos.add_bot(work, account="work")
+        router = botos.delivery_router
+        legacy_origin = SessionSource(platform="telegram", channel_id="100")
+
+        assert router.adapter_for(legacy_origin) is work
+        assert await router.deliver("origin", "legacy ping", legacy_origin) is True
+        assert work.sends == [("100", "legacy ping", None)]
+
+        # Adding a second named account must still fail closed for account-less origin.
+        personal = _AccountBot("telegram", "personal")
+        botos.add_bot(personal, account="personal")
+        assert router.adapter_for(legacy_origin) is None
+        assert await router.deliver("origin", "ambiguous ping", legacy_origin) is False
+        assert personal.sends == []
+
+    @pytest.mark.asyncio
+    async def test_default_origin_dead_target_isolated_from_platform_named_account(
+        self, tmp_path
+    ):
+        from praisonai_bot.bots import DeadTargetRegistry
+
+        default_bot = _AccountBot("telegram", "default")
+        named_bot = _AccountBot("telegram", "named")
+        botos = BotOS()
+        botos.add_bot(default_bot)
+        botos.add_bot(named_bot, account="telegram")
+        dead = DeadTargetRegistry(persist_path=tmp_path / "dead.json")
+        router = DeliveryRouter(botos, dead_targets=dead)
+
+        # Permanent failure on named account "telegram" must not poison unnamed bot.
+        named_bot._fail_next = RuntimeError("403 Forbidden: bot was blocked by the user")
+        assert await router.deliver("telegram/telegram:100", "named fail") is False
+
+        origin = SessionSource(platform="telegram", channel_id="100")
+        assert await router.deliver("origin", "healthy default", origin) is True
+        assert default_bot.sends == [("100", "healthy default", None)]
+
+    @pytest.mark.asyncio
+    async def test_create_thread_preserves_reusable_default_bot_target_with_sibling(
+        self,
+    ):
+        default_bot = _AccountBot("telegram", "default")
+        work_bot = _AccountBot("telegram", "work")
+        botos = BotOS()
+        botos.add_bot(default_bot)
+        botos.add_bot(work_bot, account="work")
+        router = botos.delivery_router
+        origin = SessionSource(platform="telegram", channel_id="100")
+
+        status, resolved_target, thread_id = await router.create_thread(
+            "origin", "follow-up", origin
+        )
+        assert status == "ok"
+        assert resolved_target == "telegram/telegram:100"
+        assert thread_id == "thread-default"
+
+        # Composing target:thread_id works for subsequent sends, while bare stays rejected.
+        assert (
+            await router.deliver(f"{resolved_target}:{thread_id}", "seeded reply")
+            is True
+        )
+        assert await router.deliver(f"telegram:100:{thread_id}", "ambiguous") is False
+        assert default_bot.sends == [("100", "seeded reply", "thread-default")]
+        assert work_bot.sends == []
+
+    def test_channel_botos_rejects_conflicting_bare_and_qualified_accounts(self):
+        bare_work = _AccountBot("telegram", "bare-work")
+        qual_work = _AccountBot("telegram", "qual-work")
+        gw = WebSocketGateway()
+        gw._channel_bots["work"] = bare_work
+        gw._channel_bots["telegram/work"] = qual_work
+        view = _ChannelBotOS(gw._channel_bots)
+
+        # Conflicting bare/qualified siblings fail closed on ambiguous "work".
+        assert view.get_bot("telegram", account="work") is None
+        # Explicit qualified registry key selects the qualified entry unambiguously.
+        assert view.get_bot("telegram", account="telegram/work") is qual_work
+
+        # Stamping preserves full registry key when a bare sibling conflicts.
+        sess = BotSessionManager(platform="telegram")
+        qual_work._session = sess
+        gw._stamp_channel_account(qual_work, "telegram/work")
+        assert sess._account == "telegram/work"
+        assert view.get_bot("telegram", account=sess._account) is qual_work
+
+        # Unrelated platform under the bare key does not conflict.
+        discord_work = _AccountBot("discord", "discord-work")
+        non_conflict = _ChannelBotOS({"work": discord_work, "telegram/work": qual_work})
+        assert non_conflict.get_bot("telegram", account="work") is qual_work
+
+    def test_nested_channel_name_remains_resolvable_after_stamping(self):
+        nested = _AccountBot("telegram", "nested")
+        sess = BotSessionManager(platform="telegram")
+        nested._session = sess
+        gw = WebSocketGateway()
+        gw._channel_bots["telegram/team/work"] = nested
+        gw._stamp_channel_account(nested, "telegram/team/work")
+
+        assert sess._account == "telegram/team/work"
+        view = _ChannelBotOS(gw._channel_bots)
+        assert view.get_bot("telegram", account=sess._account) is nested
+        assert view.get_bot("telegram", account="team/work") is nested
