@@ -1,10 +1,4 @@
-"""``praisonai run --session <id>`` resumes the id or creates it (Issue #7883).
-
-Core ``Session(session_id=...)`` adopts a caller-chosen id and creates it when
-absent. The CLI matches that: an unknown ``--session`` id starts a new session
-with that exact id. ``--require-existing-session`` keeps the old "Session not
-found" error, and ``--fork`` still needs an existing session.
-"""
+"""Verify opt-in creation of a caller-selected session ID (issue #7883)."""
 
 import sys
 import types
@@ -66,19 +60,22 @@ def env(monkeypatch, tmp_path):
 
 
 def test_unknown_session_id_is_passed_through_for_creation(env):
-    result = CliRunner().invoke(run_cmd.app, ["hi", "--session", "ci-pr-1234"])
+    result = CliRunner().invoke(
+        run_cmd.app, ["--session", "ci-pr-1234", "--create-session", "hi"]
+    )
 
     assert result.exit_code == 0, result.output
     assert env.captured["session"] == "ci-pr-1234"
+    assert env.captured["create_session"] is True
     assert not env.output.errors
 
 
 @pytest.mark.parametrize(
-    "extra", [["--require-existing-session"], ["--fork"]]
+    "extra", [[], ["--fork"]]
 )
-def test_strict_and_fork_still_require_an_existing_session(env, extra):
+def test_resume_and_fork_still_require_an_existing_session(env, extra):
     result = CliRunner().invoke(
-        run_cmd.app, ["hi", "--session", "missing-id", *extra]
+        run_cmd.app, ["--session", "missing-id", *extra, "hi"]
     )
 
     assert result.exit_code == 1, result.output
@@ -86,11 +83,12 @@ def test_strict_and_fork_still_require_an_existing_session(env, extra):
     assert not env.captured
 
 
-def test_require_existing_session_needs_session(env):
-    result = CliRunner().invoke(run_cmd.app, ["hi", "--require-existing-session"])
+@pytest.mark.parametrize("flags", [[], ["--session", "id", "--fork"], ["--session", "id", "--no-save"]])
+def test_invalid_create_session_combinations_fail_before_running(env, flags):
+    result = CliRunner().invoke(run_cmd.app, ["--create-session", *flags, "hi"])
 
     assert result.exit_code == 1, result.output
-    assert "--require-existing-session requires --session" in env.output.errors
+    assert env.output.errors[0].startswith("--create-session requires --session")
     assert not env.captured
 
 
@@ -110,10 +108,106 @@ def test_yaml_run_creates_session_with_the_exact_id(env, monkeypatch):
     fake_main.PraisonAI = _FakePraisonAI
     monkeypatch.setitem(sys.modules, "praisonai_code.cli.main", fake_main)
 
-    run_cmd._run_from_file("agents.yaml", session="nightly-job")
+    run_cmd._run_from_file("agents.yaml", session="nightly-job", create_session=True)
 
     args = seen["args"]
     assert args.resume_session == "nightly-job"
     assert args.auto_save == "nightly-job"
     assert "Starting new session: nightly-job" in env.output.infos
     assert not env.output.errors
+
+
+@pytest.mark.parametrize("mode", ["direct", "custom", "yaml"])
+def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, mode):
+    from praisonai_code.cli.state.project_sessions import (
+        get_project_session_store,
+        session_exists_anywhere,
+    )
+    from praisonaiagents.config import loader
+    from praisonaiagents.llm import LLM
+    from praisonaiagents.llm.openai_client import OpenAIClient
+    from praisonaiagents.session import store
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_TELEMETRY_DISABLED", "true")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(store, "_default_store", None)
+    for key in ("_config_cache", "_config_loaded", "_defaults_has_values"):
+        monkeypatch.setattr(loader, key, getattr(loader, key))
+    loader.clear_config_cache()
+
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *args, **kwargs: False)
+    monkeypatch.setattr(run_cmd, "_maybe_autostart_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda *args, **kwargs: "gpt-4o-mini",
+    )
+
+    def answer(*args, **kwargs):
+        return "deterministic answer"
+
+    async def async_answer(*args, **kwargs):
+        return answer(*args, **kwargs)
+
+    def native_answer(*args, **kwargs):
+        message = types.SimpleNamespace(
+            content=answer(), role="assistant", tool_calls=None, parsed=None, refusal=None
+        )
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=message, finish_reason="stop")], usage=None
+        )
+
+    async def async_native_answer(*args, **kwargs):
+        return native_answer(*args, **kwargs)
+
+    monkeypatch.setattr(LLM, "get_response", answer)
+    monkeypatch.setattr(LLM, "get_response_async", async_answer)
+    monkeypatch.setattr(OpenAIClient, "create_completion", native_answer)
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", async_native_answer)
+
+    opts = ["--output", "json", "--model", "gpt-4o-mini", "--session", "stable-id"]
+    first_target, second_target = "first prompt", "second prompt"
+    if mode == "custom":
+        monkeypatch.setattr(
+            "praisonai_code.cli.features.custom_definitions.load_agent_from_name",
+            lambda name: {"name": name, "role": "Assistant", "goal": "Complete the task"},
+        )
+        opts.extend(["--agent", "test-agent"])
+    elif mode == "yaml":
+        pytest.importorskip("praisonai")
+        first_target = second_target = "agents.yaml"
+        (tmp_path / first_target).write_text(
+            "framework: praisonai\n"
+            "roles:\n"
+            "  writer:\n"
+            "    role: writer\n"
+            "    goal: write\n"
+            "    backstory: help\n"
+            "    tasks:\n"
+            "      write:\n"
+            "        description: Write a reply\n"
+            "        expected_output: A reply\n"
+        )
+        opts.append("--no-checkpoint")
+
+    def run(args):
+        # The YAML wrapper reads the original process argv when it runs the team.
+        monkeypatch.setattr(sys, "argv", ["praisonai", "run", *args])
+        result = CliRunner().invoke(run_cmd.app, args)
+        assert result.exit_code == 0, result.output
+
+    assert not session_exists_anywhere("stable-id")
+    run([*opts, "--create-session", first_target])
+    assert session_exists_anywhere("stable-id")
+    run([*opts, second_target])
+
+    if mode == "yaml":
+        state = store.get_default_session_store().get_session("stable-id").metadata
+        assert state["team_session_state"]["tasks"]["0"]["result"] == "deterministic answer"
+    else:
+        history = get_project_session_store().get_chat_history("stable-id")
+        assert [message["content"] for message in history if message["role"] == "user"] == [
+            first_target, second_target
+        ]
