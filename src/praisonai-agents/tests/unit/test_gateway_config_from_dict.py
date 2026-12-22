@@ -121,3 +121,35 @@ def test_multichannel_uses_same_gateway_parser():
                "api": {"mcp": True}}
     multi = MultiChannelGatewayConfig.from_dict({"gateway": section})
     assert multi.gateway == GatewayConfig.from_dict(section)
+
+
+@pytest.mark.parametrize("field", ["allowed_origins", "cors_origins"])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://client.example", ["https://client.example"]),
+        (["https://client.example", "https://other.example"],
+         ["https://client.example", "https://other.example"]),
+        (None, []),
+    ],
+)
+def test_origin_collection_is_preserved_across_parsers(field, value, expected):
+    section = {field: value}
+    direct = GatewayConfig.from_dict(section)
+    strict = MultiChannelGatewayConfig.from_dict({"gateway": section}, strict=True)
+    assert getattr(direct, field) == getattr(strict.gateway, field) == expected
+    assert isinstance(getattr(direct, field), list)
+
+
+@pytest.mark.parametrize("value", [0, {"url": "https://client.example"}, [1], [" "]])
+def test_invalid_origin_collection_fails_with_field_name(value):
+    with pytest.raises(ValueError, match="allowed_origins"):
+        GatewayConfig.from_dict({"allowed_origins": value})
+
+
+def test_explicit_bind_host_round_trips_through_strict_gateway_parser():
+    section = {"host": "127.0.0.1", "bind_host": "localhost"}
+    direct = GatewayConfig.from_dict(section)
+    strict = MultiChannelGatewayConfig.from_dict({"gateway": section}, strict=True)
+    assert direct.bind_host == strict.gateway.bind_host == "localhost"
+    assert GatewayConfig.from_dict(direct.to_dict()) == direct

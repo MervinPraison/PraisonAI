@@ -1271,6 +1271,19 @@ def _parse_watchdog_timeout_scalar(value: Any) -> Optional[float]:
     return parsed if parsed > 0 else None
 
 
+def _parse_gateway_origins(value: Any, field_name: str) -> List[str]:
+    """Normalize a single origin or a sequence without changing its entries."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)) or any(
+        not isinstance(origin, str) or not origin.strip() for origin in value
+    ):
+        raise ValueError(f"gateway.{field_name} must contain non-empty origin strings")
+    return list(value)
+
+
 @dataclass
 class GatewayConfig:
     """Configuration for the gateway server.
@@ -1529,6 +1542,7 @@ class GatewayConfig:
         return {
             "host": self.host,
             "port": self.port,
+            **({"bind_host": self.bind_host} if self.bind_host != self.host else {}),
             "trusted_proxies": list(self.trusted_proxies),
             "trust_operator_header": self.trust_operator_header,
             "cors_origins": self.cors_origins,
@@ -1570,15 +1584,16 @@ class GatewayConfig:
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "GatewayConfig":
-        """Create from a ``gateway:`` mapping (the inverse of :meth:`to_dict`).
+        """Create from a parsed ``gateway:`` mapping or restore public settings.
 
         Accepts the ``gateway`` section of a ``gateway.yaml``, a whole parsed
         ``gateway.yaml`` (its ``gateway`` section is used), or the output of
         :meth:`to_dict`. Secrets that ``to_dict`` masks (``auth_token``, Redis
         ``url``/``password``) and fields it does not emit (``ssl_cert``,
         ``ssl_key``, ``auth_scopes``, ``executor``) cannot be restored from
-        its output and read back as unset; supply them in the mapping
-        directly. Read-only keys (``ssl_enabled``, ``scope_policy_enabled``,
+        its output and read back as unset. A diagnostic snapshot is not a
+        complete runtime configuration; supply private settings separately.
+        Read-only keys (``ssl_enabled``, ``scope_policy_enabled``,
         ``executor``) are ignored.
         """
         if not isinstance(data, dict):
@@ -1598,8 +1613,8 @@ class GatewayConfig:
             bind_host=data.get("bind_host"),
             trusted_proxies=trusted_proxies,
             trust_operator_header=data.get("trust_operator_header") is True,
-            cors_origins=list(data.get("cors_origins") or []),
-            allowed_origins=list(data.get("allowed_origins") or []),
+            cors_origins=_parse_gateway_origins(data.get("cors_origins"), "cors_origins"),
+            allowed_origins=_parse_gateway_origins(data.get("allowed_origins"), "allowed_origins"),
             auth_token=_unmask(data.get("auth_token")),
             max_connections=data.get("max_connections", 1000),
             max_sessions_per_agent=data.get("max_sessions_per_agent", 0),
@@ -1736,7 +1751,7 @@ class MultiChannelGatewayConfig:
     # surfaces (YAML, CLI, Python) — ``gateway doctor`` reuses the same sets.
     _KNOWN_TOP_KEYS = frozenset({"gateway", "agents", "channels", "hooks", "config_version"})
     _KNOWN_GATEWAY_KEYS = frozenset({
-        "host", "port", "trusted_proxies", "trust_operator_header", "cors_origins", "allowed_origins",
+        "host", "port", "bind_host", "trusted_proxies", "trust_operator_header", "cors_origins", "allowed_origins",
         "auth_token", "auth", "auth_scopes", "max_connections",
         "max_sessions_per_agent", "session_config", "heartbeat_interval",
         "reconnect_timeout", "per_turn_timeout", "ssl_cert", "ssl_key",
@@ -1800,8 +1815,8 @@ class MultiChannelGatewayConfig:
                 gw_data, set(cls._KNOWN_GATEWAY_KEYS), "gateway", strict
             )
         
-        # The gateway section is parsed by ``GatewayConfig.from_dict`` so YAML
-        # and Python share one parser. It accepts an operator scope policy in
+        # Reuse the Core gateway mapping parser for the nested config.
+        # It accepts an operator scope policy in
         # two shapes:
         #   gateway:
         #     auth:
