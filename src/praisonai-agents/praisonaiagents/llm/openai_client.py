@@ -34,6 +34,32 @@ from .model_providers import DEFAULT_MODEL
 
 logger = logging.getLogger(__name__)
 
+
+def _responses_error_should_fallback(error: Exception) -> bool:
+    """Return False when Chat Completions cannot recover from a Responses error.
+
+    Authentication failures (401/403, invalid API key) fail the same way on
+    both OpenAI APIs. Falling back only doubles the error and hides the cause.
+    Compatibility and availability failures may still fall back.
+    """
+    try:
+        from .error_classifier import ErrorCategory, classify_error
+
+        return classify_error(error) != ErrorCategory.AUTH
+    except Exception:
+        text = str(error).lower()
+        return not any(
+            marker in text
+            for marker in (
+                "401",
+                "403",
+                "invalid_api_key",
+                "invalid api key",
+                "incorrect api key",
+                "unauthorized",
+            )
+        )
+
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
 # hard-cut. Shared by both tool-execution loops for consistent behaviour.
@@ -2330,6 +2356,12 @@ class OpenAIClient:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
                     raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
+                    raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions
 
@@ -2401,6 +2433,12 @@ class OpenAIClient:
             except Exception as e:
                 status = raw.get("status") if isinstance(raw, dict) else getattr(raw, "status", None)
                 if status == "failed":
+                    raise
+                if not _responses_error_should_fallback(e):
+                    self.logger.error(
+                        "Responses API authentication failed: %s",
+                        redact_outbound(str(e)),
+                    )
                     raise
                 self.logger.warning("Responses API failed, falling back to Chat Completions: %s", redact_outbound(str(e)))
                 # Fall through to Chat Completions

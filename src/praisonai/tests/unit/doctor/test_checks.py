@@ -76,6 +76,35 @@ class TestEnvChecks:
         # Should pass or warn depending on environment
         assert result.status in [CheckStatus.PASS, CheckStatus.WARN]
 
+    def test_virtual_env_detects_unactivated_venv(self, monkeypatch):
+        """An unactivated venv is still a venv even when VIRTUAL_ENV is unset."""
+        import sys
+        from praisonai.cli.features.doctor.checks.env_checks import check_virtual_env
+
+        monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+        monkeypatch.delenv("CONDA_DEFAULT_ENV", raising=False)
+        monkeypatch.setattr(sys, "prefix", "/tmp/fake-venv")
+        monkeypatch.setattr(sys, "base_prefix", "/usr")
+        monkeypatch.setattr(sys, "real_prefix", None, raising=False)
+
+        result = check_virtual_env(DoctorConfig())
+        assert result.status == CheckStatus.PASS
+        assert result.metadata.get("detected_by") == "sys.prefix"
+
+    def test_virtual_env_warns_on_base_interpreter(self, monkeypatch):
+        """A non-venv interpreter with no activation env vars should warn."""
+        import sys
+        from praisonai.cli.features.doctor.checks.env_checks import check_virtual_env
+
+        monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+        monkeypatch.delenv("CONDA_DEFAULT_ENV", raising=False)
+        monkeypatch.setattr(sys, "prefix", "/usr")
+        monkeypatch.setattr(sys, "base_prefix", "/usr")
+        monkeypatch.setattr(sys, "real_prefix", None, raising=False)
+
+        result = check_virtual_env(DoctorConfig())
+        assert result.status == CheckStatus.WARN
+
 
 class TestConfigChecks:
     """Tests for configuration checks."""

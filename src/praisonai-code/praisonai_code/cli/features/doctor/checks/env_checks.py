@@ -298,19 +298,37 @@ def check_os_info(config: DoctorConfig) -> CheckResult:
     category=CheckCategory.ENVIRONMENT,
     severity=CheckSeverity.INFO,
 )
+def _interpreter_in_virtualenv() -> bool:
+    """Return True when this process is a venv, even if it was not activated.
+
+    ``VIRTUAL_ENV`` is set by ``activate``, but console scripts such as
+    ``venv/bin/praisonai`` run isolated without that variable. CPython reports
+    isolation via ``sys.prefix != sys.base_prefix`` (and ``sys.real_prefix`` on
+    older virtualenv).
+    """
+    if getattr(sys, "real_prefix", None) is not None:
+        return True
+    return getattr(sys, "base_prefix", sys.prefix) != sys.prefix
+
+
 def check_virtual_env(config: DoctorConfig) -> CheckResult:
     """Check if running in a virtual environment."""
     venv = os.environ.get("VIRTUAL_ENV")
     conda_env = os.environ.get("CONDA_DEFAULT_ENV")
-    
-    if venv:
+    in_venv = _interpreter_in_virtualenv()
+
+    if venv or in_venv:
+        venv_path = venv or sys.prefix
         return CheckResult(
             id="virtual_env",
             title="Virtual Environment",
             category=CheckCategory.ENVIRONMENT,
             status=CheckStatus.PASS,
-            message=f"Running in venv: {os.path.basename(venv)}",
-            metadata={"venv_path": venv},
+            message=f"Running in venv: {os.path.basename(venv_path)}",
+            metadata={
+                "venv_path": venv_path,
+                "detected_by": "environment" if venv else "sys.prefix",
+            },
         )
     elif conda_env:
         return CheckResult(
