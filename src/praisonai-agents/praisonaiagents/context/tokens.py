@@ -437,9 +437,14 @@ def estimate_tool_schema_tokens(
         total = 0
         for tool in tools:
             if isinstance(tool, dict):
-                total += estimate_fn(json.dumps(tool))
-            else:
-                total += 100  # Default estimate per tool
+                try:
+                    tool_json = json.dumps(tool)
+                except (TypeError, ValueError):
+                    pass  # This schema caused the batch serialization failure.
+                else:
+                    total += estimate_fn(tool_json)
+                    continue
+            total += 100  # Default estimate per tool
         return total
 
 
