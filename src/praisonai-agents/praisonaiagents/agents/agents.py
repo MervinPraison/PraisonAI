@@ -3628,13 +3628,16 @@ class AgentTeam(SpawnAnnounceProtocol):
         full description, the agent that runs it, and its expected output. A
         truncated description or a name-only fingerprint would let a materially
         changed task keep the same fingerprint, so a restore would mark the
-        changed task completed and skip the new work.
+        changed task completed and skip the new work. The synthetic manager
+        is created at runtime and does not identify the team definition.
         """
         import hashlib
         parts = []
         tasks = getattr(self, "tasks", {})
         for task_id in sorted(tasks, key=lambda k: str(k)):
             task = tasks[task_id]
+            if getattr(task, "_synthetic_manager_task", False) is True:
+                continue
             agent = getattr(task, "agent", None)
             agent_name = getattr(agent, "name", None) or getattr(agent, "display_name", None) or ""
             parts.append("|".join([
@@ -3667,11 +3670,15 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         A task result may be a TaskOutput object; only its text is portable, and
         a half-serialised object that fails to write would lose the whole
-        checkpoint rather than one field. Nested non-JSON values inside a dict or
-        list result, or inside task variables, are dropped the same way.
+        checkpoint rather than one field. Nested non-JSON values inside a dict
+        or list result, or inside task variables, are dropped the same way.
+        Runtime manager placeholders are recreated by the next run.
         """
         snapshot = {}
+        tasks = getattr(self, "tasks", {})
         for task_id, state in self._snapshot_task_state().items():
+            if getattr(tasks.get(task_id), "_synthetic_manager_task", False) is True:
+                continue
             result = state.get("result")
             if result is not None and not isinstance(result, (str, int, float, bool, dict, list)):
                 result = getattr(result, "raw", None) or str(result)

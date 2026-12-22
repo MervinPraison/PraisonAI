@@ -131,29 +131,27 @@ def test_hierarchical_retry_cannot_delegate_to_previous_manager(monkeypatch, asy
     assert chat_agents == ["Worker"]
 
 
-def test_hierarchical_usage_includes_manager_agent(monkeypatch):
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_hierarchical_usage_includes_manager_agent(monkeypatch, async_mode):
+    from praisonaiagents.llm.llm import LLM
+
     collector = token_collector.TokenCollector()
     monkeypatch.setattr(token_collector, "_token_collector", collector)
 
     team = _build_team()
-    with patch.object(Agent, "chat", lambda self, prompt, *a, **k: "ok"), patch(
-        "praisonaiagents.process.process.Process._get_manager_instructions_with_fallback",
-        _fake_instructions,
-    ):
-        team.start()
+    decision = ManagerInstructions(task_id=next(iter(team.tasks)), agent_name="Worker", action="execute")
+    response = {"usage": {"input_tokens": 40, "output_tokens": 10}}
+    monkeypatch.setattr(LLM, "_supports_responses_api", lambda self: True)
+    monkeypatch.setattr(
+        LLM,
+        "_stream_responses_api",
+        lambda self, *args, **kwargs: (decision.model_dump_json(), [], response),
+    )
+    monkeypatch.setattr(Agent, "chat", lambda *a, **k: "ok")
+    result = asyncio.run(team.astart()) if async_mode else team.start()
+    assert result == "ok"
 
-    manager = next(
-        task.agent
-        for task in team.tasks.values()
-        if getattr(task, "name", None) == "manager_task"
-    )
-    collector.track_tokens(
-        model="gpt-4o-mini",
-        agent=manager.name,
-        metrics=TokenMetrics(input_tokens=40, output_tokens=10),
-        metadata={"provider": "openai"},
-        agent_id=manager._approval_scope_id,
-    )
+    manager = next(task.agent for task in team.tasks.values() if task.name == "manager_task")
     collector.track_tokens(
         model="gpt-4o-mini",
         agent="Worker",
@@ -194,6 +192,41 @@ def test_user_task_named_manager_task_returns_its_result(monkeypatch, async_mode
     monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", decide)
     result = asyncio.run(team.astart()) if async_mode else team.start()
     assert result == "worker result"
+
+
+def test_hierarchical_checkpoint_restores_user_tasks_without_replay(monkeypatch, tmp_path):
+    from praisonaiagents.process.process import Process
+    from praisonaiagents.session import store
+
+    session_store = store.DefaultSessionStore(session_dir=str(tmp_path))
+    monkeypatch.setattr(store, "_default_store", session_store)
+    original = _build_team()
+    task_id, task = next(iter(original.tasks.items()))
+    task.name = "manager_task"
+    chat_calls = []
+
+    def decide(*args):
+        return ManagerInstructions(task_id=task_id, agent_name="Worker", action="execute")
+
+    def chat(self, *args, **kwargs):
+        chat_calls.append(self.name)
+        return "saved result"
+
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", decide)
+    monkeypatch.setattr(Agent, "chat", chat)
+    assert original.start() == "saved result"
+    assert original.save_session_state("hierarchical-checkpoint", include_memory=False)
+
+    restored = _build_team()
+    restored.tasks[task_id].name = "manager_task"
+    assert restored.restore_session_state("hierarchical-checkpoint")
+    assert restored.tasks[task_id].status == "completed"
+    assert restored.tasks[task_id].result.raw == "saved result"
+    assert restored.start() == "saved result"
+    assert chat_calls == ["Worker"]
+
+    metadata = session_store.get_session("hierarchical-checkpoint").metadata
+    assert set(metadata["team_session_state"]["tasks"]) == {str(task_id)}
 
 
 def test_manager_decision_llm_is_attributed_to_manager_agent():
