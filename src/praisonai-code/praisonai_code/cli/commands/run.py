@@ -1836,13 +1836,6 @@ def run_main(
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
 
-    if session and not create_session:
-        from ..state.project_sessions import session_exists_anywhere
-
-        if not session_exists_anywhere(session):
-            output.print_error(f"Session not found: {session}")
-            raise typer.Exit(1)
-
     is_yaml_target = bool(target and _is_yaml_file(target))
 
     def report_model_info(message):
@@ -3741,7 +3734,7 @@ def _run_custom_agent(
             from ..state.project_sessions import apply_cli_session_continuity
 
             apply_cli_session_continuity(
-                agent, session_id, auto_save=auto_save_name
+                agent, session_id, auto_save=auto_save_name, persist=not no_save
             )
         # Reasoning effort applied via the property setter (not a constructor
         # kwarg) so defaults are unchanged when --thinking is omitted.

@@ -53,10 +53,11 @@ def env(monkeypatch, tmp_path):
         run_cmd, "resolve_config", lambda: (_ for _ in ()).throw(ValueError())
     )
     captured = {}
+    real_prompt = run_cmd._run_prompt
     monkeypatch.setattr(
         run_cmd, "_run_prompt", lambda prompt, **kw: captured.update(kw, prompt=prompt)
     )
-    return types.SimpleNamespace(output=output, captured=captured)
+    return types.SimpleNamespace(output=output, captured=captured, real_prompt=real_prompt)
 
 
 def test_unknown_session_id_is_passed_through_for_creation(env):
@@ -73,7 +74,8 @@ def test_unknown_session_id_is_passed_through_for_creation(env):
 @pytest.mark.parametrize(
     "extra", [[], ["--fork"]]
 )
-def test_resume_and_fork_still_require_an_existing_session(env, extra):
+def test_resume_and_fork_still_require_an_existing_session(env, monkeypatch, extra):
+    monkeypatch.setattr(run_cmd, "_run_prompt", env.real_prompt)
     result = CliRunner().invoke(
         run_cmd.app, ["--session", "missing-id", *extra, "hi"]
     )
@@ -117,7 +119,7 @@ def test_yaml_run_creates_session_with_the_exact_id(env, monkeypatch):
     assert not env.output.errors
 
 
-@pytest.mark.parametrize("mode", ["direct", "custom", "yaml"])
+@pytest.mark.parametrize("mode", ["direct", "custom", "yaml", "profiled"])
 def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, mode):
     from praisonai_code.cli.state.project_sessions import (
         get_project_session_store,
@@ -167,7 +169,7 @@ def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, m
     monkeypatch.setattr(OpenAIClient, "create_completion", native_answer)
     monkeypatch.setattr(OpenAIClient, "acreate_completion", async_native_answer)
 
-    opts = ["--output", "json", "--model", "gpt-4o-mini", "--session", "stable-id"]
+    opts = ["--output", "json", "--model", "gpt-4o-mini", "--session", "stable.job"]
     first_target, second_target = "first prompt", "second prompt"
     if mode == "custom":
         monkeypatch.setattr(
@@ -175,6 +177,8 @@ def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, m
             lambda name: {"name": name, "role": "Assistant", "goal": "Complete the task"},
         )
         opts.extend(["--agent", "test-agent"])
+    elif mode == "profiled":
+        opts.append("--profile")
     elif mode == "yaml":
         pytest.importorskip("praisonai")
         first_target = second_target = "agents.yaml"
@@ -198,16 +202,43 @@ def test_explicit_session_creation_persists_and_resumes(monkeypatch, tmp_path, m
         result = CliRunner().invoke(run_cmd.app, args)
         assert result.exit_code == 0, result.output
 
-    assert not session_exists_anywhere("stable-id")
+    assert not session_exists_anywhere("stable.job")
     run([*opts, "--create-session", first_target])
-    assert session_exists_anywhere("stable-id")
+    assert session_exists_anywhere("stable.job")
     run([*opts, second_target])
 
     if mode == "yaml":
-        state = store.get_default_session_store().get_session("stable-id").metadata
+        state = store.get_default_session_store().get_session("stable.job").metadata
         assert state["team_session_state"]["tasks"]["0"]["result"] == "deterministic answer"
     else:
-        history = get_project_session_store().get_chat_history("stable-id")
+        history = get_project_session_store().get_chat_history("stable.job")
         assert [message["content"] for message in history if message["role"] == "user"] == [
             first_target, second_target
         ]
+
+    if mode == "custom":
+        project_store = get_project_session_store()
+        run([*opts, "--no-save", "unsaved prompt"])
+        history = project_store.get_chat_history("stable.job")
+        assert [message["content"] for message in history if message["role"] == "user"] == [
+            first_target, second_target
+        ]
+
+        from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
+        original_fork = HierarchicalSessionStore.fork_session
+        forked = []
+
+        def capture_fork(self, *args, **kwargs):
+            session_id = original_fork(self, *args, **kwargs)
+            forked.append(session_id)
+            return session_id
+
+        monkeypatch.setattr(HierarchicalSessionStore, "fork_session", capture_fork)
+        run([*opts, "--fork", "child prompt"])
+        assert len(forked) == 1
+        child = project_store.get_chat_history(forked[0])
+        assert [message["content"] for message in child if message["role"] == "user"] == [
+            first_target, second_target, "child prompt"
+        ]
+        assert project_store.get_chat_history("stable.job") == history
