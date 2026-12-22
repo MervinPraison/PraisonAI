@@ -86,15 +86,27 @@ def test_gateway_config_custom_round_trip():
     assert GatewayConfig.from_dict(cfg.to_dict()) == cfg
 
 
-def test_masked_secrets_read_back_as_unset():
-    cfg = GatewayConfig(
-        auth_token="secret",
-        push=PushConfig(redis=RedisConfig(url="redis://h", password="pw")),
-    )
-    restored = GatewayConfig.from_dict(cfg.to_dict())
-    assert restored.auth_token is None
-    assert restored.push.redis.url is None
-    assert restored.push.redis.password is None
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"auth_token": "secret"}, "auth_token"),
+        ({"push": PushConfig(redis=RedisConfig(url="redis://h"))}, "push.redis.url"),
+        ({"push": PushConfig(redis=RedisConfig(password="pw"))}, "push.redis.password"),
+        ({"turn_lock": TurnLockConfig(url="redis://h")}, "turn_lock.url"),
+    ],
+)
+def test_redacted_diagnostic_credentials_must_be_replaced(settings, field):
+    snapshot = GatewayConfig(**settings).to_dict()
+    with pytest.raises(ValueError) as exc:
+        GatewayConfig.from_dict(snapshot)
+    assert str(exc.value) == f"{field} was redacted; supply its configured value"
+
+
+def test_strict_gateway_mapping_rejects_redacted_auth_token():
+    with pytest.raises(ValueError, match="auth_token was redacted"):
+        MultiChannelGatewayConfig.from_dict(
+            {"gateway": {"auth_token": "***"}}, strict=True
+        )
 
 
 def test_accepts_whole_gateway_yaml_shape():

@@ -617,12 +617,11 @@ class SessionConfig:
 _MASKED = "***"
 
 
-def _unmask(value: Any) -> Any:
-    """Drop the ``"***"`` placeholder ``to_dict`` writes in place of a secret.
-
-    A masked secret cannot be restored, so it reads back as unset (None).
-    """
-    return None if value == _MASKED else value
+def _require_unmasked(value: Optional[str], field_name: str) -> Optional[str]:
+    """Reject diagnostic placeholders in runtime settings."""
+    if value == _MASKED:
+        raise ValueError(f"{field_name} was redacted; supply its configured value")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -654,26 +653,26 @@ class RedisConfig:
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary (hides sensitive data)."""
         return {
-            "url": "***" if self.url else None,
+            "url": _MASKED if self.url else None,
             "host": self.host,
             "port": self.port,
             "db": self.db,
-            "password": "***" if self.password else None,
+            "password": _MASKED if self.password else None,
             "prefix": self.prefix,
             "max_connections": self.max_connections,
         }
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "RedisConfig":
-        """Create from a ``push.redis`` mapping; masked secrets read as None."""
+        """Create from a ``push.redis`` mapping with its configured credentials."""
         if not isinstance(data, dict):
             return cls()
         return cls(
-            url=_unmask(data.get("url")),
+            url=_require_unmasked(data.get("url"), "push.redis.url"),
             host=data.get("host", "localhost"),
             port=int(data.get("port", 6379)),
             db=int(data.get("db", 0)),
-            password=_unmask(data.get("password")),
+            password=_require_unmasked(data.get("password"), "push.redis.password"),
             prefix=data.get("prefix", "praison:push:"),
             max_connections=int(data.get("max_connections", 20)),
         )
@@ -988,7 +987,7 @@ class TurnLockConfig:
         return {
             "backend": self.backend,
             "ttl": self.ttl,
-            "url": "***" if self.url else None,
+            "url": _MASKED if self.url else None,
         }
 
     @classmethod
@@ -999,7 +998,7 @@ class TurnLockConfig:
         return cls(
             backend=str(data.get("backend") or "local"),
             ttl=float(data.get("ttl") or 60.0),
-            url=data.get("url"),
+            url=_require_unmasked(data.get("url"), "turn_lock.url"),
         )
 
 
@@ -1547,7 +1546,7 @@ class GatewayConfig:
             "trust_operator_header": self.trust_operator_header,
             "cors_origins": self.cors_origins,
             "allowed_origins": self.allowed_origins,
-            "auth_token": "***" if self.auth_token else None,
+            "auth_token": _MASKED if self.auth_token else None,
             "max_connections": self.max_connections,
             "max_sessions_per_agent": self.max_sessions_per_agent,
             "session_config": self.session_config.to_dict(),
@@ -1588,11 +1587,9 @@ class GatewayConfig:
 
         Accepts the ``gateway`` section of a ``gateway.yaml``, a whole parsed
         ``gateway.yaml`` (its ``gateway`` section is used), or the output of
-        :meth:`to_dict`. Secrets that ``to_dict`` masks (``auth_token``, Redis
-        ``url``/``password``) and fields it does not emit (``ssl_cert``,
-        ``ssl_key``, ``auth_scopes``, ``executor``) cannot be restored from
-        its output and read back as unset. A diagnostic snapshot is not a
-        complete runtime configuration; supply private settings separately.
+        :meth:`to_dict` after replacing masked values with their configured
+        values and supplying required private settings. The diagnostic output
+        omits ``ssl_cert``, ``ssl_key``, ``auth_scopes``, and the executor instance.
         Read-only keys (``ssl_enabled``, ``scope_policy_enabled``,
         ``executor``) are ignored.
         """
@@ -1615,7 +1612,7 @@ class GatewayConfig:
             trust_operator_header=data.get("trust_operator_header") is True,
             cors_origins=_parse_gateway_origins(data.get("cors_origins"), "cors_origins"),
             allowed_origins=_parse_gateway_origins(data.get("allowed_origins"), "allowed_origins"),
-            auth_token=_unmask(data.get("auth_token")),
+            auth_token=_require_unmasked(data.get("auth_token"), "auth_token"),
             max_connections=data.get("max_connections", 1000),
             max_sessions_per_agent=data.get("max_sessions_per_agent", 0),
             session_config=SessionConfig.from_dict(data.get("session_config")),
