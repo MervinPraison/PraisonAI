@@ -84,7 +84,7 @@ def is_hallucinated_silence(text: str | None) -> bool:
 
     Matches only obvious placeholder shapes: a wrapped "silent"/"no response"
     phrase, a bare silence emoji, or a lone ``.``/``…``. Terse real answers
-    ("done", "yes", "No comment") are not matched.
+    ("done", "yes", "No comment") and explicit markers are not matched.
 
     Examples:
         >>> is_hallucinated_silence("*(silent)*")
@@ -103,7 +103,10 @@ def is_hallucinated_silence(text: str | None) -> bool:
     if not text:
         return False
     stripped = text.strip()
-    return stripped in _SILENCE_GLYPHS or bool(_SILENCE_NARRATION_RE.match(stripped))
+    return stripped in _SILENCE_GLYPHS or (
+        bool(_SILENCE_NARRATION_RE.fullmatch(stripped))
+        and not is_intentional_silence_response(stripped)
+    )
 
 
 def classify_final(text: str | None) -> str:
@@ -114,9 +117,7 @@ def classify_final(text: str | None) -> str:
     tell those apart, so no adapter re-decides "blank" differently:
 
       - ``"silence"``: a deliberate no-reply (an exact ``NO_REPLY``/``[SILENT]``
-        marker) or a model's narration of silence (``*(silent)*``, ``🔇``, a
-        lone ``.``; see :func:`is_hallucinated_silence`). The gateway
-        suppresses the send on purpose.
+        marker). The gateway suppresses the send on purpose.
       - ``"empty"``: blank, whitespace-only, or the machine ``[tool_calls: …]``
         placeholder — NOT deliberate silence. The gateway must substitute a
         recorded, user-facing fallback rather than drop it or leak the token.
@@ -131,12 +132,10 @@ def classify_final(text: str | None) -> str:
         'empty'
         >>> classify_final("[tool_calls: search_web]")
         'empty'
-        >>> classify_final("*(silent)*")
-        'silence'
         >>> classify_final("Here is your answer.")
         'text'
     """
-    if is_intentional_silence_response(text) or is_hallucinated_silence(text):
+    if is_intentional_silence_response(text):
         return "silence"
     if not text or not text.strip() or text.strip().startswith("[tool_calls:"):
         return "empty"
