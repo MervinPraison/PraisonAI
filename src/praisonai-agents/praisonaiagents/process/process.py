@@ -116,6 +116,14 @@ class Process:
         """Return the task whose name matches, or None. First-match, mirrors prior inline lookup."""
         return next((t for t in self.tasks.values() if t.name == name), None)
 
+    def _hierarchical_excluded_task_ids(self):
+        # A new Process may receive the same team's tasks after a prior run.
+        # Persist the marker on the placeholder rather than infer it by name.
+        return self._synthetic_manager_task_ids | {
+            task_id for task_id, task in self.tasks.items()
+            if getattr(task, "_synthetic_manager_task", False) is True
+        }
+
     def _create_llm_instance(self):
         """Create and return a configured LLM instance for manager tasks."""
         from ..llm import LLM
@@ -1152,6 +1160,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             expected_output="All tasks completed successfully",
             agent=manager_agent
         )
+        manager_task._synthetic_manager_task = True
         manager_task_id = yield manager_task
         logger.info(f"Created manager task with ID {manager_task_id}")
         self._synthetic_manager_task_ids.add(manager_task_id)
@@ -1163,7 +1172,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         # total_tasks forever and the loop could only exit via manager "stop" /
         # max iterations. Keyed by id (not name) so a user task named "manager_task"
         # stays delegable.
-        excluded_task_ids = self._synthetic_manager_task_ids
+        excluded_task_ids = self._hierarchical_excluded_task_ids()
 
         total_tasks = len([tid for tid in self.tasks if tid not in excluded_task_ids])
         # Seed completion accounting with tasks already completed before this run
@@ -1842,6 +1851,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
             expected_output="All tasks completed successfully",
             agent=manager_agent
         )
+        manager_task._synthetic_manager_task = True
         manager_task_id = yield manager_task
         logger.info(f"Created manager task with ID {manager_task_id}")
         self._synthetic_manager_task_ids.add(manager_task_id)
@@ -1853,7 +1863,7 @@ Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
         # total_tasks forever and the loop could only exit via manager "stop" /
         # max iterations. Keyed by id (not name) so a user task named "manager_task"
         # stays delegable.
-        excluded_task_ids = self._synthetic_manager_task_ids
+        excluded_task_ids = self._hierarchical_excluded_task_ids()
 
         total_tasks = len([tid for tid in self.tasks if tid not in excluded_task_ids])
         # Seed completion accounting with tasks already completed before this run

@@ -1569,7 +1569,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         for task_id in reversed(self.tasks):
             task = self.tasks.get(task_id)
-            if getattr(task, "name", None) == "manager_task":
+            if getattr(task, "_synthetic_manager_task", False) is True:
                 continue
             return task_id
         return None
@@ -3873,7 +3873,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         return False
 
-    def _team_agents(self) -> List[Agent]:
+    def _team_agents(self, *, include_synthetic_managers: bool = True) -> List[Agent]:
         """Agents that belong to this team, including task-only agents.
 
         Hierarchical runs inject a Manager agent on the synthetic manager task.
@@ -3884,6 +3884,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         agents: List[Agent] = []
         candidates = list(self.agents or [])
         for task in (self.tasks or {}).values():
+            if not include_synthetic_managers and getattr(task, "_synthetic_manager_task", False) is True:
+                continue
             agent = getattr(task, "agent", None)
             if agent is not None:
                 candidates.append(agent)
@@ -3896,10 +3898,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         return agents
 
     def _own_agent_names(self) -> set:
-        """Names of this instance's own agents, for token-report scoping."""
+        """Names eligible for the legacy fallback when a usage record has no ID."""
         return {
             getattr(agent, "name", None)
-            for agent in self._team_agents()
+            for agent in self._team_agents(include_synthetic_managers=False)
             if getattr(agent, "name", None)
         }
 

@@ -8,9 +8,12 @@ extra paid Agent.chat and leaks callbacks the user never defined.
 import asyncio
 from unittest.mock import patch
 
+import pytest
+
 from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.process.manager_schema import ManagerInstructions
-from praisonaiagents.telemetry.token_collector import TokenMetrics, get_token_collector
+from praisonaiagents.telemetry import token_collector
+from praisonaiagents.telemetry.token_collector import TokenMetrics
 
 
 def _next_user_task(process):
@@ -94,9 +97,43 @@ def test_hierarchical_astart_does_not_chat_as_manager():
     assert calls == ["Worker"]
 
 
-def test_hierarchical_usage_includes_manager_agent():
-    collector = get_token_collector()
-    collector.reset()
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_hierarchical_retry_cannot_delegate_to_previous_manager(monkeypatch, async_mode):
+    from praisonaiagents.process.process import Process
+
+    team = _build_team()
+    run = (lambda: asyncio.run(team.astart())) if async_mode else team.start
+    chat_agents = []
+
+    def fake_chat(self, prompt, *args, **kwargs):
+        chat_agents.append(self.name)
+        return "ok"
+
+    def interrupt(*args):
+        raise InterruptedError("interrupted")
+
+    monkeypatch.setattr(Agent, "chat", fake_chat)
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", interrupt)
+    with pytest.raises(InterruptedError, match="interrupted"):
+        run()
+
+    prior_manager_id = next(tid for tid, task in team.tasks.items() if task.name == "manager_task")
+    worker_id = next(tid for tid, task in team.tasks.items() if task.name == "task_a")
+    selected_ids = iter([prior_manager_id, worker_id])
+
+    def decide(self, manager_task, manager_prompt, schema):
+        return ManagerInstructions(
+            task_id=next(selected_ids), agent_name="Worker", action="execute"
+        )
+
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", decide)
+    assert run() == "ok"
+    assert chat_agents == ["Worker"]
+
+
+def test_hierarchical_usage_includes_manager_agent(monkeypatch):
+    collector = token_collector.TokenCollector()
+    monkeypatch.setattr(token_collector, "_token_collector", collector)
 
     team = _build_team()
     with patch.object(Agent, "chat", lambda self, prompt, *a, **k: "ok"), patch(
@@ -122,13 +159,41 @@ def test_hierarchical_usage_includes_manager_agent():
         agent="Worker",
         metrics=TokenMetrics(input_tokens=8, output_tokens=2),
         metadata={"provider": "openai"},
-        agent_id=team.agents[0]._approval_scope_id,
+    )
+    collector.track_tokens(
+        model="unrelated-model",
+        agent=manager.name,
+        metrics=TokenMetrics(input_tokens=90, output_tokens=10),
     )
 
     summary = team.get_token_usage_summary()
     assert "Manager" in summary["by_agent"]
     assert summary["by_agent"]["Manager"]["input_tokens"] == 40
     assert summary["total_tokens"] == 60
+    detailed = team.get_detailed_token_report()
+    assert {i["agent_id"] for i in detailed["recent_interactions"]} == {
+        None,
+        manager._approval_scope_id,
+    }
+    assert len(detailed["recent_interactions"]) == 2
+    assert "unrelated-model" not in summary["by_model"]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_user_task_named_manager_task_returns_its_result(monkeypatch, async_mode):
+    from praisonaiagents.process.process import Process
+
+    team = _build_team()
+    task_id, task = next(iter(team.tasks.items()))
+    task.name = "manager_task"
+
+    def decide(*args):
+        return ManagerInstructions(task_id=task_id, agent_name="Worker", action="execute")
+
+    monkeypatch.setattr(Agent, "chat", lambda *a, **k: "worker result")
+    monkeypatch.setattr(Process, "_get_manager_instructions_with_fallback", decide)
+    result = asyncio.run(team.astart()) if async_mode else team.start()
+    assert result == "worker result"
 
 
 def test_manager_decision_llm_is_attributed_to_manager_agent():
