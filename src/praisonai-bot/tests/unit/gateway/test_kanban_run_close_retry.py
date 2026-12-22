@@ -1,10 +1,13 @@
 """Run-result persistence retries must retain the worker's actual outcome."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
 
 from praisonai_bot.gateway.kanban_dispatcher import KanbanDispatcher
+from praisonai_bot.kanban.models import TaskRun
 from praisonai_bot.kanban.sqlite_store import SQLiteKanbanStore
 
 
@@ -484,6 +487,8 @@ def test_late_failure_does_not_reblock_after_newer_success(tmp_path, monkeypatch
     store.move_task(task.id, "ready")
 
     assert store.record_failure(task.id, run_id=old_run) is False
+    # A duplicate failure notification for the persisted successful run is stale too.
+    assert store.record_failure(task.id, run_id=succeeding_run) is False
     current = store.get_task(task.id)
     assert current.status.value == "ready"
     assert current.consecutive_failures == 0
@@ -493,3 +498,103 @@ def test_late_failure_does_not_reblock_after_newer_success(tmp_path, monkeypatch
     store.close_run(latest_run, "failed", error="new failure")
     assert store.record_failure(task.id, run_id=latest_run) is True
     assert store.get_task(task.id).status.value == "blocked"
+
+
+def test_concurrent_close_preserves_first_committed_outcome(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    task = store.create_task({"title": "concurrent completion", "status": "running"})
+    run_id = store.start_run(task.id)
+    prior_read = Event()
+    prior_committed = Event()
+    main_thread = get_ident()
+    from_row = TaskRun.from_row
+
+    def wait_after_read(cls, row):
+        if get_ident() != main_thread and row["id"] == run_id and not row["ended_at"]:
+            prior_read.set()
+            assert prior_committed.wait(5)
+        return from_row(row)
+
+    monkeypatch.setattr(TaskRun, "from_row", classmethod(wait_after_read))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        delayed = executor.submit(store.close_run, run_id, "failed", error="late notification")
+        try:
+            assert prior_read.wait(5)
+            winner = store.close_run(
+                run_id, "completed", summary="worker finished", metadata={"return_code": 0}
+            )
+        finally:
+            prior_committed.set()
+        assert delayed.result(timeout=5) == winner
+
+    reopened = SQLiteKanbanStore(board="result-retry")
+    assert reopened.get_runs(task.id) == [winner]
+    assert winner.outcome == "completed"
+    assert winner.summary == "worker finished"
+    assert winner.metadata == {"return_code": 0}
+    close_events = [event for event in reopened.list_events() if event.event_type == "run_closed"]
+    assert len(close_events) == 1
+    assert close_events[0].data == {"run_id": run_id, "outcome": "completed"}
+
+
+@pytest.mark.parametrize("successor_outcome", ["completed", "failed"])
+def test_delayed_reclaim_failure_cannot_interrupt_successor(
+    tmp_path, monkeypatch, successor_outcome,
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    monkeypatch.setattr(store, "_pid_alive", lambda pid: False)
+    task = store.create_task({"title": "retry ownership", "status": "ready", "max_retries": 1})
+
+    assert store.claim_task(task.id, "original", ttl_seconds=0)
+    original = store.start_run(task.id)
+    assert store.reclaim_stale_claims_with_runs() == {task.id: original}
+    assert store.claim_task(task.id, "successor", ttl_seconds=60)
+    successor = store.start_run(task.id)
+
+    assert store.record_failure(task.id, run_id=original) is False
+    running = store.get_task(task.id)
+    assert running.status.value == "running"
+    assert running.claim_lock == "successor"
+    assert running.current_run_id == successor
+    assert running.consecutive_failures == 1
+
+    store.close_run(successor, successor_outcome)
+    if successor_outcome == "completed":
+        assert store.get_task(task.id).consecutive_failures == 0
+    else:
+        assert store.record_failure(task.id, run_id=successor) is True
+        assert store.get_task(task.id).status.value == "blocked"
+
+
+def test_late_dispatcher_failure_cannot_release_same_worker_successor(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.chdir(tmp_path)
+    store = SQLiteKanbanStore(board="result-retry")
+    monkeypatch.setattr(store, "_pid_alive", lambda pid: False)
+    task = store.create_task({"title": "stale dispatcher worker", "status": "ready", "max_retries": 1})
+    dispatcher = KanbanDispatcher()
+
+    assert store.claim_task(task.id, dispatcher.worker_id, ttl_seconds=0)
+    original = store.start_run(task.id)
+    assert store.reclaim_stale_claims_with_runs() == {task.id: original}
+    assert store.claim_task(task.id, dispatcher.worker_id, ttl_seconds=60)
+    successor = store.start_run(task.id)
+
+    dispatcher.running_tasks[task.id] = SimpleNamespace(poll=lambda: 7, returncode=7)
+    dispatcher._task_runs[task.id] = original
+    dispatcher._cleanup_completed_tasks(store)
+
+    running = store.get_task(task.id)
+    assert running.status.value == "running"
+    assert running.claim_lock == dispatcher.worker_id
+    assert running.current_run_id == successor
+    assert running.consecutive_failures == 1

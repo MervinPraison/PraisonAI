@@ -295,7 +295,7 @@ class KanbanDispatcher:
                         store, task.id, error='Failed to spawn worker process', run_id=run_id
                     )
                     if circuit_broken is False:
-                        store.release_claim(task.id, self.worker_id)
+                        store.release_claim(task.id, self.worker_id, run_id=run_id)
                     continue
 
                 # Worker is now running. From here on we MUST NOT release the
@@ -951,7 +951,8 @@ class KanbanDispatcher:
             if poll_result is not None:
                 # Process completed
                 completed.append(task_id)
-                
+                run_id = self._task_runs.get(task_id)
+
                 try:
                     # Get return code
                     return_code = process.returncode
@@ -967,11 +968,6 @@ class KanbanDispatcher:
                             stdout_data = f"<log read error: {e}>"
                     else:
                         stdout_data = "<no log available>"
-                    
-                    # Peek (do not pop) the open run id. We only forget it once
-                    # the run is durably closed so a transient close failure does
-                    # not leave a stale current_run_id we can no longer retry.
-                    run_id = self._task_runs.get(task_id)
                     
                     # Update task based on exit code
                     if return_code == 0:
@@ -1036,19 +1032,20 @@ class KanbanDispatcher:
                                 f"{return_code})\n\nLast output:\n{stdout_data[:500]}"
                             )
                         elif circuit_broken is False:
-                            # Below the retry limit: release so it can be retried
-                            store.add_comment(
-                                task_id,
-                                self.worker_id,
-                                f"Task attempt failed with exit code {return_code} "
-                                f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
-                            )
                             try:
-                                store.release_claim(task_id, self.worker_id)
+                                released = store.release_claim(task_id, self.worker_id, run_id=run_id)
                             except Exception as release_err:
                                 logger.warning(
                                     f"Failed to release claim for retry of {task_id}: {release_err}"
                                 )
+                            else:
+                                if released:
+                                    store.add_comment(
+                                        task_id,
+                                        self.worker_id,
+                                        f"Task attempt failed with exit code {return_code} "
+                                        f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
+                                    )
                         else:
                             # Failure accounting did not persist: do NOT blindly
                             # release for retry, which could bypass the circuit
@@ -1072,16 +1069,19 @@ class KanbanDispatcher:
                 
                 except Exception as e:
                     logger.error(f"Error processing completed task {task_id}: {e}")
-                    run_id = self._task_runs.get(task_id)
-                    if run_id is not None and run_id not in self._pending_run_closes:
+                    if (
+                        run_id is not None
+                        and self._task_runs.get(task_id) == run_id
+                        and run_id not in self._pending_run_closes
+                    ):
                         if self._close_run_safe(
                             store, run_id, 'failed',
                             error=f"Cleanup failed before closing run: {e}",
                         ):
                             self._task_runs.pop(task_id, None)
-                    # Release claim as fallback
+                    # Release only the claim associated with this attempt.
                     try:
-                        store.release_claim(task_id, self.worker_id)
+                        store.release_claim(task_id, self.worker_id, run_id=run_id)
                     except Exception as release_err:
                         logger.error(
                             "Failed to release claim during cleanup for task %s: %s",

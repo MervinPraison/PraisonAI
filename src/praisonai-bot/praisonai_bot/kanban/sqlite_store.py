@@ -1037,8 +1037,10 @@ class SQLiteKanbanStore:
 
             return result.rowcount > 0
 
-    def release_claim(self, task_id: str, worker_id: str) -> bool:
-        """Release claim on task."""
+    def release_claim(
+        self, task_id: str, worker_id: str, *, run_id: Optional[int] = None
+    ) -> bool:
+        """Release a claim if it has not moved to a newer known attempt."""
         with self._get_connection() as conn:
             # Release claim and increment version for optimistic locking
             from datetime import timezone
@@ -1053,7 +1055,10 @@ class SQLiteKanbanStore:
                     status = CASE WHEN status = 'running' THEN 'ready' ELSE status END,
                     version = version + 1
                 WHERE id = ? AND claim_lock = ?
-            """, (datetime.now(timezone.utc).isoformat(), task_id, worker_id))
+                  AND (? IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM task_runs WHERE task_id = tasks.id AND id > ?
+                  ))
+            """, (datetime.now(timezone.utc).isoformat(), task_id, worker_id, run_id, run_id))
             
             if result.rowcount > 0:
                 self._log_event(conn, task_id, 'released', {'worker_id': worker_id})
@@ -1258,14 +1263,19 @@ class SQLiteKanbanStore:
             new_summary = summary if summary is not None else run.summary
             new_error = error if error is not None else run.error
             new_metadata = metadata if metadata is not None else run.metadata
-            conn.execute("""
+            # A dispatcher or stale-claim sweep can finalize this run after
+            # our SELECT. Only the first terminal write may change its result.
+            update = conn.execute("""
                 UPDATE task_runs
                 SET outcome = ?, summary = ?, metadata = ?, error = ?, ended_at = ?
-                WHERE id = ?
+                WHERE id = ? AND (ended_at IS NULL OR ended_at = '')
             """, (
                 outcome_value, new_summary or '', json.dumps(new_metadata or {}),
                 new_error or '', now, run_id
             ))
+            if not update.rowcount:
+                winner = conn.execute("SELECT * FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+                return TaskRun.from_row(dict(winner)) if winner else None
             # The attempt is no longer active: clear the task pointer, but only
             # if it still points at THIS run so a late close from an older run
             # cannot wipe a newer active attempt.
@@ -1363,21 +1373,23 @@ class SQLiteKanbanStore:
         return False
 
     @staticmethod
-    def _has_newer_completed_run(
-        conn: sqlite3.Connection, task_id: str, run_id: int
+    def _has_completed_run(
+        conn: sqlite3.Connection, task_id: str, run_id: int, *, include_current: bool = False
     ) -> bool:
+        first_run_id = run_id if include_current else run_id + 1
         return conn.execute(
             "SELECT 1 FROM task_runs AS previous "
-            "JOIN task_runs AS later ON later.task_id = previous.task_id AND later.id > previous.id "
-            "WHERE previous.task_id = ? AND previous.id = ? AND later.outcome = ? LIMIT 1",
-            (task_id, run_id, RunOutcome.COMPLETED.value),
+            "JOIN task_runs AS later ON later.task_id = previous.task_id "
+            "WHERE previous.task_id = ? AND previous.id = ? AND later.id >= ? "
+            "AND later.outcome = ? LIMIT 1",
+            (task_id, run_id, first_run_id, RunOutcome.COMPLETED.value),
         ).fetchone() is not None
 
     def _reconcile_completed_run_failures(
         self, conn: sqlite3.Connection, task_id: str, run_id: int, now: str
     ) -> Optional[Task]:
         """Reconcile consecutive_failures and stale circuit-breaker blocks on completion."""
-        if self._has_newer_completed_run(conn, task_id, run_id):
+        if self._has_completed_run(conn, task_id, run_id):
             return None
 
         task_row = conn.execute(
@@ -1499,7 +1511,8 @@ class SQLiteKanbanStore:
             # Serialize the read and counter update with any concurrent successful close.
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
-                "SELECT consecutive_failures, max_retries, status FROM tasks WHERE id = ?",
+                "SELECT consecutive_failures, max_retries, status, claim_lock, current_run_id "
+                "FROM tasks WHERE id = ?",
                 (task_id,)
             )
             row = cursor.fetchone()
@@ -1511,7 +1524,9 @@ class SQLiteKanbanStore:
             # that already finished. Treat as a no-op (not circuit-broken).
             if (row['status'] or '') in ('done', 'archived'):
                 return False
-            if run_id is not None and self._has_newer_completed_run(conn, task_id, run_id):
+            if run_id is not None and self._has_completed_run(
+                conn, task_id, run_id, include_current=True
+            ):
                 return False
             failures = (row['consecutive_failures'] or 0) + 1
             # Normalize the persisted limit too: a task created before create-path
@@ -1519,7 +1534,21 @@ class SQLiteKanbanStore:
             # which would otherwise auto-block on the first failure. Fall back to
             # the board default for any non-positive / non-integer stored value.
             limit = self._effective_max_retries(row['max_retries'])
-            blocked = failures >= limit
+            current_run_id = row['current_run_id']
+            newer_worker_is_active = (
+                row['status'] == TaskStatus.RUNNING.value
+                and row['claim_lock']
+                and run_id is not None
+                and current_run_id is not None
+                and current_run_id > run_id
+                and conn.execute(
+                    "SELECT 1 FROM task_runs WHERE id = ? AND task_id = ?",
+                    (run_id, task_id),
+                ).fetchone() is not None
+            )
+            # Preserve the failure history, but let the in-flight successor
+            # settle before applying the circuit breaker to its claim.
+            blocked = failures >= limit and not newer_worker_is_active
             if blocked:
                 conn.execute("""
                     UPDATE tasks
