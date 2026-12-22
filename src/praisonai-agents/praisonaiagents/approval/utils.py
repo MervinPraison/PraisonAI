@@ -11,6 +11,54 @@ from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
 
 T = TypeVar('T')
 
+# Explicit approval tokens. ``bool("false")`` is True, so approval gates must
+# not use truthiness on reviewer/classifier/webhook values.
+_TRUE_TOKENS = {"true", "yes", "1", "on", "approve", "approved"}
+_FALSE_TOKENS = {"false", "no", "0", "off", "deny", "denied", "reject", "rejected", "n"}
+
+
+def explicit_approval(value: Any) -> bool:
+    """Return True only when ``value`` is an explicit approval.
+
+    Booleans are honoured as-is. Strings are matched case-insensitively against
+    a small allow-list. Every other value, including the string ``"false"``,
+    denies. This is the fail-closed opposite of ``bool(value)``.
+    """
+    if value is True:
+        return True
+    if value is False or value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_TOKENS
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 1
+    return False
+
+
+def explicit_flag(value: Any, default: bool = False) -> bool:
+    """Coerce a JSON/form flag without treating denial strings as true.
+
+    Missing or unrecognised values keep ``default``. Recognised true/false
+    tokens follow :func:`explicit_approval`.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in _TRUE_TOKENS:
+            return True
+        if token in _FALSE_TOKENS or token == "":
+            return False
+        return default
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+    return default
+
 
 def get_active_approval_turn(backend: object) -> Optional[int]:
     """Return an opaque, process-local key for the current turn's configured backend."""

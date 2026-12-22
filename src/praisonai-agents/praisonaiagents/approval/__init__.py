@@ -248,7 +248,7 @@ def require_approval(risk_level: RiskLevel = "high"):
                 logger.warning(f"Approval request failed: {e}", exc_info=True)
                 # Fail closed - do not fall back to console
                 raise PermissionError(f"Approval request failed for {tool_name}: {e}") from e
-            if not decision.approved:
+            if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
             kwargs.update(decision.modified_args)
             approval_args.update(decision.modified_args)
@@ -267,7 +267,7 @@ def require_approval(risk_level: RiskLevel = "high"):
                 mark_approved(tool_name, approval_args)
                 return await func(*args, **kwargs)
             decision = await request_approval(tool_name, approval_args)
-            if not decision.approved:
+            if decision.approved is not True:
                 raise PermissionError(f"Execution of {tool_name} denied: {decision.reason}")
             kwargs.update(decision.modified_args)
             approval_args.update(decision.modified_args)

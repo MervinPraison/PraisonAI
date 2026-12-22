@@ -121,6 +121,11 @@ class ApprovalDecision:
         request, upholding the deny-by-default compatibility guarantee even if a
         backend constructs ``ApprovalDecision(approved=True, escalate=True)``.
         """
+        from .utils import explicit_approval
+
+        # Reviewer payloads sometimes arrive as strings. ``bool("false")`` is
+        # True, so coerce before any gate inspects ``approved``.
+        self.approved = explicit_approval(self.approved)
         if self.escalate:
             self.approved = False
 
