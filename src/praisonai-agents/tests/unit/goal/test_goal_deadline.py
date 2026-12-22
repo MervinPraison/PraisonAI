@@ -3,6 +3,7 @@
 import asyncio
 import builtins
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -283,7 +284,8 @@ def test_invalid_session_file_blocks_explicit_resume_without_replacing_it():
     assert session_path.read_text(encoding="utf-8") == "{incomplete"
 
 
-def test_invalid_sqlite_checkpoint_blocks_explicit_resume(monkeypatch, tmp_path):
+@pytest.mark.parametrize("invalid_row", ["{incomplete", "null"])
+def test_invalid_sqlite_checkpoint_blocks_explicit_resume(monkeypatch, tmp_path, invalid_row):
     from praisonaiagents.session import SqliteTranscriptStore, store as session_store
 
     store = SqliteTranscriptStore(session_dir=str(tmp_path / "sqlite"))
@@ -291,13 +293,14 @@ def test_invalid_sqlite_checkpoint_blocks_explicit_resume(monkeypatch, tmp_path)
     deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
     _seed(deadline)
     conn = store._connect()
-    conn.execute("UPDATE sessions SET data = ? WHERE session_id = ?", ("{incomplete", SESSION_ID))
+    conn.execute("UPDATE sessions SET data = ? WHERE session_id = ?", (invalid_row, SESSION_ID))
 
     agent = _make_agent()
     agent.run_autonomous = lambda *a, **k: pytest.fail("work without a valid checkpoint")
     with pytest.raises(RuntimeError, match="Could not read goal state"):
         agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
-    assert conn.execute("SELECT data FROM sessions WHERE session_id = ?", (SESSION_ID,)).fetchone() == ("{incomplete",)
+    row = conn.execute("SELECT data FROM sessions WHERE session_id = ?", (SESSION_ID,)).fetchone()
+    assert row[0] == invalid_row
 
 
 def test_unconfirmed_deadline_write_blocks_dispatch(monkeypatch):
@@ -402,3 +405,49 @@ def test_accepted_goal_during_deadline_survives_late_result(monkeypatch):
     assert result.success
     assert result.completion_reason == "goal_met"
     assert _persisted(agent)["status"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_async_goal_store_read_does_not_block_loop_and_joins_on_cancellation(
+    monkeypatch, cancel
+):
+    from praisonaiagents.session import get_default_session_store
+
+    deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
+    _seed(deadline)
+    store = get_default_session_store()
+    original_read = store.get_session_strict
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_read(session_id):
+        entered.set()
+        assert release.wait(4), "Goal storage blocked the event loop"
+        return original_read(session_id)
+
+    monkeypatch.setattr(store, "get_session_strict", blocking_read)
+    agent = _make_agent()
+
+    async def dispatch(*args, **kwargs):
+        assert not cancel, "Work dispatched after cancellation"
+        return "ok"
+
+    agent.run_autonomous_async = dispatch
+    task = asyncio.create_task(
+        agent.run_goal_async("Fix tests", goal=GOAL, deadline_utc=deadline)
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert await task == "ok"
+    assert agent._goal_state is None

@@ -248,43 +248,35 @@ class GoalLoopMixin:
         self._persist_goal_state()
         return "continue", reason
 
+    @staticmethod
+    async def _run_goal_worker(operation, *args, **kwargs):
+        """Offload goal I/O and settle the worker before cleaning up its state."""
+        import asyncio
+
+        worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # A cancelled waiter must not abandon a worker that still owns
+            # goal state. Repeated cancellation requests do not change that.
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception as exc:
+                    logger.debug("Goal worker failed during cancellation: %s", exc)
+                    break
+            if not worker.cancelled():
+                worker.exception()
+            raise
+
     async def _goal_gate_async(self, response: str) -> Optional[Tuple[str, str]]:
-        """Async counterpart of :meth:`_goal_gate`.
-
-        Both the configured verification hooks (which may shell out) and the
-        completion judge's ``litellm.completion(...)`` call are blocking I/O, so
-        the whole gate is offloaded to a worker thread. Mirrors
-        ``_verification_gate_async``'s existing pattern for the same reason: a
-        slow judge/hook must never stall the event loop shared by other
-        concurrent agents.
-
-        Cancellation safety: the gate mutates shared goal state
-        (``_goal_state``, verdict counters, journal, persisted metadata). A bare
-        ``asyncio.to_thread`` worker keeps running after the awaiting coroutine
-        is cancelled, so its late writes could race with ``run_goal_async``'s
-        teardown (which nulls ``_goal_state``) or a subsequent run reusing the
-        same agent. We therefore join the worker before propagating the
-        cancellation, guaranteeing the gate finishes against the goal state it
-        started on and no orphaned thread mutates a newer run.
-        """
+        """Run the blocking verification hooks and judge off the event loop."""
         state = getattr(self, "_goal_state", None)
         if state is None or state.status != "active":
             return None
-        import asyncio
-        task = asyncio.ensure_future(asyncio.to_thread(self._goal_gate, response))
-        try:
-            return await task
-        except asyncio.CancelledError:
-            # Let the in-flight gate finish so its state mutations complete
-            # before run_goal_async's finally clears _goal_state, then re-raise.
-            try:
-                await asyncio.shield(task)
-            except Exception:
-                logger.debug(
-                    "Goal gate failed while the run was being cancelled",
-                    exc_info=True,
-                )
-            raise
+        return await self._run_goal_worker(self._goal_gate, response)
 
     # -- public API ------------------------------------------------------------
 
@@ -477,15 +469,22 @@ class GoalLoopMixin:
         **kwargs: Any,
     ):
         """Async variant of :meth:`run_goal`."""
-        deadline = self._prepare_goal_run(goal, criteria, max_turns, resume, deadline_utc)
-        self._goal_judge_model = judge_model
+        prepared = False
         try:
+            deadline = await self._run_goal_worker(
+                self._prepare_goal_run, goal, criteria, max_turns, resume, deadline_utc
+            )
+            prepared = True
+            self._goal_judge_model = judge_model
             expired = self._apply_goal_deadline(deadline, kwargs)
             if expired is not None:
                 return expired
             result = await self.run_autonomous_async(task, **kwargs)
             return self._finish_goal_run(deadline, result)
         finally:
-            self._persist_goal_state()
-            self._goal_state = None
-            self._goal_judge_model = None
+            try:
+                if prepared:
+                    await self._run_goal_worker(self._persist_goal_state)
+            finally:
+                self._goal_state = None
+                self._goal_judge_model = None

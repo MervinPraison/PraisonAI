@@ -246,11 +246,14 @@ class SqliteTranscriptStore(DefaultSessionStore):
         if row is None:
             return None
         try:
-            return json.loads(row[0])
+            data = json.loads(row[0])
         except (json.JSONDecodeError, TypeError):
             if strict:
                 raise
             return None
+        if strict and not isinstance(data, dict):
+            raise ValueError("Stored SQLite session is not a JSON object")
+        return data
 
     def _write_row(self, session: SessionData, conn=None, *, overwrite: bool = True) -> bool:
         own_lock = conn is None
