@@ -16,6 +16,7 @@ Example:
     print(result.success)      # True
 """
 
+import asyncio
 import time
 import math
 from praisonaiagents._logging import get_logger
@@ -159,16 +160,15 @@ class EvaluationLoop:
         return str(self.agent.chat(improved_prompt))
     
     async def _get_agent_output_async(self, prompt: str, iteration: int, feedback: str = "") -> str:
-        """Async version of _get_agent_output."""
-        if iteration == 1 or not feedback:
-            if hasattr(self.agent, 'chat_async'):
-                return str(await self.agent.chat_async(prompt))
-            return str(self.agent.chat(prompt))
-        
-        improved_prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
-        if hasattr(self.agent, 'chat_async'):
-            return str(await self.agent.chat_async(improved_prompt))
-        return str(self.agent.chat(improved_prompt))
+        """Async version of _get_agent_output; never blocks the event loop."""
+        if iteration > 1 and feedback:
+            prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
+        # Agent exposes ``achat``; ``chat_async`` is kept for custom agents.
+        for name in ("achat", "chat_async"):
+            method = getattr(self.agent, name, None)
+            if callable(method):
+                return str(await method(prompt))
+        return str(await asyncio.to_thread(self.agent.chat, prompt))
     
     def run(self, prompt: str) -> "EvaluationLoopResult":
         """

@@ -1,0 +1,98 @@
+"""Regression tests: run_trials attempts are isolated from each other and from
+the live agent, and async evaluation never runs blocking calls on the loop."""
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from praisonaiagents import Agent
+from praisonaiagents.eval import EvalCase, EvalPackage, run_trials
+from praisonaiagents.eval.loop import EvaluationLoop
+from praisonaiagents.eval.trials import _isolated_agent_copy
+
+
+def _agent(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    return Agent(name="iso", instructions="help", llm="gpt-4o-mini", output="silent")
+
+
+def test_attempt_copy_has_own_history(monkeypatch, tmp_path):
+    agent = _agent(monkeypatch, tmp_path)
+    clone = _isolated_agent_copy(agent)
+    clone.chat_history.append({"role": "user", "content": "eval"})
+    assert agent.chat_history == []
+    assert _isolated_agent_copy(agent).chat_history == []
+
+
+def test_attempt_copy_never_writes_memory(monkeypatch, tmp_path):
+    agent = _agent(monkeypatch, tmp_path)
+    writes = []
+    store = lambda text, *a, **k: writes.append(text)
+    agent._memory_instance = SimpleNamespace(store_long_term=store, store_short_term=store)
+    clone = _isolated_agent_copy(agent)
+    clone._persist_memory_turn("q", "a")
+    clone.store_memory("fact", memory_type="long_term")
+    assert writes == []
+    assert clone._memory_instance is agent._memory_instance  # recall still works
+    agent._persist_memory_turn("q", "a")  # the live agent still persists
+    assert writes
+
+
+def test_run_trials_attempts_do_not_see_each_other(monkeypatch, tmp_path):
+    agent = _agent(monkeypatch, tmp_path)
+    seen = []
+
+    def fake_chat(self, prompt, **kwargs):
+        seen.append([m["content"] for m in self.chat_history])
+        self.chat_history.append({"role": "user", "content": prompt})
+        self.chat_history.append({"role": "assistant", "content": "answer"})
+        return "answer"
+
+    monkeypatch.setattr(Agent, "chat", fake_chat)
+    pkg = EvalPackage(name="p", cases=[
+        EvalCase(name="c1", input="Q1", verify=lambda o, e: True),
+        EvalCase(name="c2", input="Q2", verify=lambda o, e: True),
+    ])
+    run_trials(agent, pkg, k=2, concurrency=1)
+    assert seen == [[], [], [], []]
+    assert agent.chat_history == []
+
+
+def test_run_until_async_runs_sync_chat_off_loop():
+    loop_thread = threading.get_ident()
+    threads = []
+
+    class SyncOnlyAgent:
+        def chat(self, prompt):
+            threads.append(threading.get_ident())
+            return "out"
+
+    judge = SimpleNamespace(run=lambda **k: SimpleNamespace(score=9.0, reasoning="ok", suggestions=[]))
+
+    async def _go():
+        loop = EvaluationLoop(agent=SyncOnlyAgent(), criteria="c", judge=judge)
+        return await loop.run_async("p")
+
+    result = asyncio.run(_go())
+    assert result.success is True
+    assert threads and all(t != loop_thread for t in threads)
+
+
+@pytest.mark.asyncio
+async def test_run_until_async_prefers_achat():
+    calls = []
+
+    class AsyncAgent:
+        async def achat(self, prompt):
+            calls.append(prompt)
+            return "out"
+
+        def chat(self, prompt):  # pragma: no cover - must not be used
+            raise AssertionError("sync chat used on the event loop")
+
+    judge = SimpleNamespace(run=lambda **k: SimpleNamespace(score=9.0, reasoning="ok", suggestions=[]))
+    result = await EvaluationLoop(agent=AsyncAgent(), criteria="c", judge=judge).run_async("p")
+    assert result.success is True and calls == ["p"]
