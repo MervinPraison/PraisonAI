@@ -54,8 +54,10 @@ class GoalLoopMixin:
         )
         if store is None:
             if required:
-                raise RuntimeError("deadline_utc requires session persistence")
+                raise RuntimeError("deadline_utc requires session persistence. Configure a memory session_id.")
             return
+        if required and not callable(getattr(store, "get_session_strict", None)):
+            raise RuntimeError("deadline_utc requires storage with strict session reads")
         try:
             saved = store.update_session_metadata(
                 self._goal_state_key().split(":", 1)[1],
@@ -68,8 +70,21 @@ class GoalLoopMixin:
                 raise RuntimeError("Could not persist goal deadline") from exc
             logger.debug("Persisting goal state failed: %s", exc)
 
-    def _ensure_goal_session_store(self) -> None:
-        """Initialize the lazy session store before goal metadata access."""
+    def _ensure_goal_session_store(self, *, required: bool = False) -> None:
+        """Resolve session storage before accessing goal metadata."""
+        if required:
+            # Generic history initialisation may repair malformed files. A
+            # durable resume must validate the saved deadline before that.
+            if (
+                getattr(self, "_session_store", None) is None
+                and getattr(self, "session_store", None) is None
+                and getattr(self, "_session_id", None) is not None
+                and getattr(self, "_db", None) is None
+            ):
+                from ..session import get_default_session_store
+
+                self._session_store = get_default_session_store()
+            return
         init_store = getattr(self, "_init_session_store", None)
         if init_store is not None:
             try:
@@ -79,25 +94,27 @@ class GoalLoopMixin:
 
     def _load_goal_state(self, *, required: bool = False) -> Optional["GoalState"]:
         """Load a persisted GoalState from the session store, if any."""
-        self._ensure_goal_session_store()
+        self._ensure_goal_session_store(required=required)
         store = getattr(self, "_session_store", None) or getattr(
             self, "session_store", None
         )
         if store is None:
             if required:
-                raise RuntimeError("deadline_utc requires session persistence")
+                raise RuntimeError("deadline_utc requires session persistence. Configure a memory session_id.")
             return None
         try:
-            session = store.get_session(
-                self._goal_state_key().split(":", 1)[1]
-            )
+            read_session = store.get_session_strict if required else store.get_session
+            session = read_session(self._goal_state_key().split(":", 1)[1])
             data = getattr(session, "metadata", {}).get("goal_state")
         except Exception as exc:
             if required:
                 raise RuntimeError("Could not read goal state before setting a deadline") from exc
+            logger.debug("Loading goal state failed: %s", exc)
             return None
-        if not data:
+        if data is None or (not required and not data):
             return None
+        if required and (not isinstance(data, dict) or not isinstance(data.get("goal"), str)):
+            raise RuntimeError("Could not read goal state. The saved goal state is invalid.")
         from .models import GoalState
 
         self._goal_state = GoalState.from_dict(data)
@@ -133,6 +150,15 @@ class GoalLoopMixin:
         lines.append(f"Reason it is not done yet: {reason}")
         return "\n".join(lines)
 
+    def _expire_goal_gate(self, state: "GoalState") -> Optional[Tuple[str, str]]:
+        if state.deadline_utc is None:
+            return None
+        if datetime.now(timezone.utc) < self._parse_goal_deadline(state.deadline_utc):
+            return None
+        state.status = "expired"
+        self._persist_goal_state()
+        return "timeout", "Goal deadline expired"
+
     def _goal_gate(self, response: str) -> Optional[Tuple[str, str]]:
         """Evaluate the goal judge after an autonomous iteration.
 
@@ -142,11 +168,14 @@ class GoalLoopMixin:
             outcome is one of:
               - ``"done"``          → goal met, stop with success
               - ``"budget_paused"`` → budget exhausted, recoverable pause
+              - ``"timeout"``       → deadline reached, terminal partial result
               - ``"continue"``      → run another iteration with a nudge
         """
         state = getattr(self, "_goal_state", None)
         if state is None or state.status != "active":
             return None
+        if expired := self._expire_goal_gate(state):
+            return expired
 
         # Executable verification: run configured hooks and gate on the result.
         # A failing BLOCKING hook short-circuits to "continue" WITHOUT spending
@@ -157,6 +186,8 @@ class GoalLoopMixin:
             results = self._run_verification_hooks()
             self._last_verification_results = results
             self._record_verification_journal(results)
+            if expired := self._expire_goal_gate(state):
+                return expired
             verification_block = self._verification_summary_tail(results)
             blocking_failed = [
                 r for r in results
@@ -189,6 +220,8 @@ class GoalLoopMixin:
             judge_model=getattr(self, "_goal_judge_model", None),
             verification_block=verification_block,
         )
+        if expired := self._expire_goal_gate(state):
+            return expired
         state.last_verdict, state.last_reason = verdict, reason
 
         # Track consecutive judge parse failures; auto-pause a wedged judge.
@@ -326,7 +359,7 @@ class GoalLoopMixin:
                 return saved
             if deadline is not None:
                 state.deadline_utc = deadline.isoformat().replace("+00:00", "Z")
-                self._ensure_goal_session_store()
+                self._ensure_goal_session_store(required=True)
                 self._persist_goal_state(required=True)
         except (ValueError, RuntimeError):
             self._goal_state = None
@@ -341,7 +374,7 @@ class GoalLoopMixin:
         remaining = (deadline - now).total_seconds()
         if state.status != "expired" and remaining > 0:
             timeout = kwargs.get("timeout_seconds")
-            kwargs["timeout_seconds"] = min(remaining, timeout) if timeout else remaining
+            kwargs["timeout_seconds"] = min(remaining, timeout) if timeout and timeout > 0 else remaining
             return None
         from ..agent.autonomy import AutonomyResult
 
@@ -355,12 +388,15 @@ class GoalLoopMixin:
         )
 
     def _finish_goal_run(self, deadline: Optional[datetime], result):
-        if deadline is not None and datetime.now(timezone.utc) >= deadline:
-            self._goal_state.status = "expired"
+        state = self._goal_state
+        if deadline is not None and state.status != "done" and (
+            state.status == "expired" or datetime.now(timezone.utc) >= deadline
+        ):
+            state.status = "expired"
             result.success = False
             result.completion_reason = "timeout"
             result.metadata = {
-                **(result.metadata or {}), "deadline_utc": self._goal_state.deadline_utc,
+                **(result.metadata or {}), "deadline_utc": state.deadline_utc,
             }
         return result
 
@@ -392,8 +428,12 @@ class GoalLoopMixin:
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
                 of restarting at ``turns_used=0``.
             deadline_utc: Optional ISO 8601 deadline with a time zone. Requires
-                session persistence. Resumes use the saved deadline and cannot
-                change it. An expired goal needs ``resume=False`` for a new run.
+                session storage that supports confirmed metadata writes and
+                strict reads. Supply the same deadline on resume to require
+                a fresh storage read. A resumed goal with a saved deadline
+                cannot change it. Use ``resume=False`` to start a new run.
+                The deadline caps dispatch and reporting but cannot interrupt
+                an in-flight judge, external tool, or provider on its own.
             **kwargs: Passed to ``run_autonomous``. A positive ``timeout_seconds``
                 remains a per-call limit, capped by any remaining goal deadline.
 

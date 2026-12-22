@@ -1,7 +1,10 @@
 """An opt-in session goal deadline survives a fresh Agent using the same session."""
 
 import asyncio
+import builtins
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -227,18 +230,74 @@ def test_a_shorter_per_call_timeout_is_respected_on_resume():
     assert _persisted(agent)["deadline_utc"] == deadline
 
 
-def test_unreadable_previous_goal_blocks_dispatch(monkeypatch):
+@pytest.mark.parametrize("warm_cache", [False, True])
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_unreadable_previous_goal_blocks_dispatch(monkeypatch, warm_cache, async_mode):
+    from praisonaiagents.session import store as session_store
+
+    deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
+    _seed(deadline, turns_used=2)
+    store = session_store.DefaultSessionStore(
+        session_dir=session_store.get_default_session_store().session_dir
+    )
+    monkeypatch.setattr(session_store, "_default_store", store)
     agent = _make_agent()
     agent._init_session_store()
+    if not warm_cache:
+        store._cache.clear()
+    session_path = store._session_file_path(SESSION_ID)
+    real_open = builtins.open
+    failed = False
 
-    def unreadable(session):
-        raise OSError("temporary session read failure")
+    def transient_read(path, *args, **kwargs):
+        nonlocal failed
+        if not failed and os.fspath(path) == session_path:
+            failed = True
+            raise PermissionError("temporary session read failure")
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(agent._session_store, "get_session", unreadable)
     agent.run_autonomous = lambda *a, **k: pytest.fail("work without a confirmed deadline")
-    with pytest.raises(RuntimeError, match="Could not read goal state"):
-        agent.run_goal("Fix tests", goal=GOAL, deadline_utc=_iso(datetime.now(timezone.utc)))
+    agent.run_autonomous_async = agent.run_autonomous
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", transient_read)
+        with pytest.raises(RuntimeError, match="Could not read goal state"):
+            if async_mode:
+                asyncio.run(agent.run_goal_async("Fix tests", goal=GOAL, deadline_utc=deadline))
+            else:
+                agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
     assert agent._goal_state is None
+    assert store.get_session(SESSION_ID).metadata["goal_state"]["turns_used"] == 2
+
+
+def test_invalid_session_file_blocks_explicit_resume_without_replacing_it():
+    deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
+    _seed(deadline)
+    from praisonaiagents.session import get_default_session_store
+
+    session_path = Path(get_default_session_store()._session_file_path(SESSION_ID))
+    session_path.write_text("{incomplete", encoding="utf-8")
+    agent = _make_agent()
+    agent.run_autonomous = lambda *a, **k: pytest.fail("work without a valid checkpoint")
+    with pytest.raises(RuntimeError, match="Could not read goal state"):
+        agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
+    assert session_path.read_text(encoding="utf-8") == "{incomplete"
+
+
+def test_invalid_sqlite_checkpoint_blocks_explicit_resume(monkeypatch, tmp_path):
+    from praisonaiagents.session import SqliteTranscriptStore, store as session_store
+
+    store = SqliteTranscriptStore(session_dir=str(tmp_path / "sqlite"))
+    monkeypatch.setattr(session_store, "_default_store", store)
+    deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
+    _seed(deadline)
+    conn = store._connect()
+    conn.execute("UPDATE sessions SET data = ? WHERE session_id = ?", ("{incomplete", SESSION_ID))
+
+    agent = _make_agent()
+    agent.run_autonomous = lambda *a, **k: pytest.fail("work without a valid checkpoint")
+    with pytest.raises(RuntimeError, match="Could not read goal state"):
+        agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
+    assert conn.execute("SELECT data FROM sessions WHERE session_id = ?", (SESSION_ID,)).fetchone() == ("{incomplete",)
 
 
 def test_unconfirmed_deadline_write_blocks_dispatch(monkeypatch):
@@ -282,3 +341,64 @@ def test_late_completion_keeps_partial_output_and_records_expiry(monkeypatch):
     assert result.output == "partial output"
     assert result.metadata == {"token_count": 3, "deadline_utc": deadline}
     assert _persisted(agent)["status"] == "expired"
+
+
+def test_judge_overrun_never_saves_done(monkeypatch):
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(goal_loop, "datetime", Clock)
+    agent = _make_agent()
+    agent._init_session_store()
+    store = agent._session_store
+    original_update = store.update_session_metadata
+    saved_statuses = []
+
+    def record_status(session_id, **fields):
+        if "goal_state" in fields:
+            saved_statuses.append(fields["goal_state"]["status"])
+        return original_update(session_id, **fields)
+
+    def judge(state, *args, **kwargs):
+        nonlocal now
+        now += timedelta(seconds=601)
+        return "done", "completed outside deadline"
+
+    monkeypatch.setattr(store, "update_session_metadata", record_status)
+    monkeypatch.setattr(goal_judge, "judge_goal", judge)
+
+    result = agent.run_goal("Fix tests", goal=GOAL, deadline_utc=_iso(now + timedelta(seconds=600)))
+    assert result.completion_reason == "timeout"
+    assert not result.success
+    assert result.output == "Working, step 0."
+    assert "done" not in saved_statuses
+    assert _persisted(agent)["status"] == "expired"
+
+
+def test_accepted_goal_during_deadline_survives_late_result(monkeypatch):
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(goal_loop, "datetime", Clock)
+    agent = _make_agent()
+    deadline = _iso(now + timedelta(seconds=600))
+
+    def dispatch(*args, **kwargs):
+        nonlocal now
+        agent._goal_state.status = "done"
+        now += timedelta(seconds=601)
+        return AutonomyResult(success=True, completion_reason="goal_met")
+
+    agent.run_autonomous = dispatch
+    result = agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
+    assert result.success
+    assert result.completion_reason == "goal_met"
+    assert _persisted(agent)["status"] == "done"

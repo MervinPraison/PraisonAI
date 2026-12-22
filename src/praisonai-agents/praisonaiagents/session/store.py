@@ -963,7 +963,7 @@ class DefaultSessionStore:
             0, session.last_compaction.message_index - dropped
         )
 
-    def _get_session_path(self, session_id: str) -> str:
+    def _get_session_path(self, session_id: str, *, strict: bool = False) -> str:
         """Get the file path for a session (injective mapping, Issue #6024)."""
         path = self._session_file_path(session_id)
         legacy = os.path.join(self.session_dir, f"{_legacy_session_filename(session_id)}.json")
@@ -979,7 +979,8 @@ class DefaultSessionStore:
                         if owner == session_id:
                             os.replace(legacy, path)
             except (OSError, ValueError, AttributeError):
-                pass
+                if strict:
+                    raise
         return path
 
     def _session_file_path(self, session_id: str) -> str:
@@ -1053,7 +1054,9 @@ class DefaultSessionStore:
             self._cache[session_id] = session
         return session
 
-    def _load_session_from_disk(self, session_id: str, filepath: str) -> SessionData:
+    def _load_session_from_disk(
+        self, session_id: str, filepath: str, *, strict: bool = False
+    ) -> SessionData:
         """Load session JSON from disk (caller must hold FileLock).
 
         Distinguishes three cases so a transient read error never silently
@@ -1073,16 +1076,20 @@ class DefaultSessionStore:
           session. ``json.JSONDecodeError`` is a subclass of ``ValueError``,
           not ``OSError``, so genuine corruption is handled separately.
         """
-        if not os.path.exists(filepath):
+        if not strict and not os.path.exists(filepath):
             return SessionData(session_id=session_id)
         try:
             with open(filepath, "r", encoding="utf-8") as f:
                 data = json.load(f)
             session = SessionData.from_dict(data)
+            if strict and session.session_id != session_id:
+                raise ValueError("Stored session does not match the requested session")
             if not self._owns_file(session_id, filepath, session):
                 return SessionData(session_id=session_id)
             return session
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            if strict:
+                raise
             # Malformed content — the parsed data is unusable, but the raw file
             # may still hold recoverable bytes. Quarantine it aside so the next
             # write cannot silently overwrite (and permanently destroy) it, and
@@ -1102,6 +1109,8 @@ class DefaultSessionStore:
             self._fire_corruption_hook(session_id, str(e), quarantine_path)
             return SessionData(session_id=session_id)
         except OSError as e:
+            if strict and isinstance(e, FileNotFoundError):
+                return SessionData(session_id=session_id)
             # Transient I/O failure on a file that *does* exist — do NOT
             # substitute an empty session, which would cause the next write to
             # destroy real history. Propagate so the caller aborts the write.
@@ -1858,6 +1867,12 @@ class DefaultSessionStore:
     def get_session(self, session_id: str) -> SessionData:
         """Get full session data."""
         return self._read_session_fresh(session_id)
+
+    def get_session_strict(self, session_id: str) -> SessionData:
+        """Read durable session data without using cache or recovering invalid data."""
+        filepath = self._get_session_path(session_id, strict=True)
+        with FileLock(filepath, self.lock_timeout):
+            return self._load_session_from_disk(session_id, filepath, strict=True)
 
     def get_session_model(self, session_id: str) -> Optional[str]:
         """Return the model a session was created / last run with (Issue #3685).

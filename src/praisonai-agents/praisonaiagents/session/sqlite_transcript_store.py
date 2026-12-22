@@ -228,7 +228,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
 
     # ── row read/write helpers ────────────────────────────────────────
 
-    def _read_row(self, session_id: str, conn=None) -> Optional[Dict[str, Any]]:
+    def _read_row(
+        self, session_id: str, conn=None, *, strict: bool = False
+    ) -> Optional[Dict[str, Any]]:
         own_lock = conn is None
         if conn is None:
             conn = self._connect()
@@ -246,6 +248,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
         try:
             return json.loads(row[0])
         except (json.JSONDecodeError, TypeError):
+            if strict:
+                raise
             return None
 
     def _write_row(self, session: SessionData, conn=None, *, overwrite: bool = True) -> bool:
@@ -293,6 +297,15 @@ class SqliteTranscriptStore(DefaultSessionStore):
         if data is not None:
             return SessionData.from_dict(data)
         return SessionData(session_id=session_id)
+
+    def get_session_strict(self, session_id: str) -> SessionData:
+        data = self._read_row(session_id, strict=True)
+        if data is None:
+            return SessionData(session_id=session_id)
+        session = SessionData.from_dict(data)
+        if session.session_id != session_id:
+            raise ValueError("Stored session does not match the requested session")
+        return session
 
     def _read_session_fresh(self, session_id: str) -> SessionData:
         session = self._load_session_from_disk(session_id, "")

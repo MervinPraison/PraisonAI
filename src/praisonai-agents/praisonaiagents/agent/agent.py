@@ -4381,10 +4381,10 @@ Summary:"""
                             duration_seconds=time_module.time() - start_time,
                             started_at=started_at,
                         )
-                    if _outcome == "budget_paused":
+                    if _outcome in ("budget_paused", "timeout"):
                         return AutonomyResult(
                             success=False, output=response_str,
-                            completion_reason="budget_paused",
+                            completion_reason=_outcome,
                             iterations=iterations, stage=stage,
                             actions=actions_taken,
                             duration_seconds=time_module.time() - start_time,
