@@ -145,11 +145,11 @@ class EvaluationLoop:
 
     async def _score_async(self, output: str):
         """Async twin of :meth:`_score`."""
-        if self.metric is not None:
-            return _MetricScore(score=self._sanitize_score(self.metric(output)))
-        if hasattr(self.judge, 'run_async'):
-            return await self.judge.run_async(output=output, criteria=self.criteria)
-        return self.judge.run(output=output, criteria=self.criteria)
+        if self.metric is None:
+            score_async = getattr(self.judge, "run_async", None)
+            if callable(score_async):
+                return await score_async(output=output, criteria=self.criteria)
+        return await asyncio.to_thread(self._score, output)
 
     def _get_agent_output(self, prompt: str, iteration: int, feedback: str = "") -> str:
         """Get output from agent, optionally including feedback from previous iteration."""

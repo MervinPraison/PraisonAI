@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import ValidationError
 
 from .package import EvalCase, EvalPackage, EvalResult
 
@@ -211,11 +212,11 @@ class TrialReport:
 
 
 def _isolated_agent_copy(agent: Any) -> Any:
-    """Return a best-effort isolated copy of the agent for one attempt.
+    """Return an independent copy of the agent for one attempt.
 
-    Each attempt should be an independent sample: fresh session/chat history,
-    caches cleared, and memory/knowledge *writes* severed so the caller's stores
-    are never mutated. Falls back to the original agent when copy is unsupported.
+    SDK agents retain a snapshot of their current history and can recall memory.
+    Attempts do not write through their SDK storage adapters. Custom agents
+    are responsible for isolating state shared by their shallow copies.
     """
     # ``Agent.chat_history`` lives in a container that ``copy.copy`` shares;
     # ``_fork_history`` gives the copy its own, so attempts never leak turns.
@@ -223,9 +224,18 @@ def _isolated_agent_copy(agent: Any) -> Any:
     forkable = callable(getattr(type(agent), "_fork_history", None))
     try:
         clone = agent._fork_history() if forkable else copy.copy(agent)
-    except Exception:
-        logger.debug("Agent copy failed; running attempts on the original agent")
-        return agent
+    except Exception as exc:
+        raise ValidationError("Evaluation requires an independent copy of the agent") from exc
+    if clone is agent:
+        raise ValidationError("Evaluation requires an independent copy of the agent")
+
+    if forkable:
+        # Keep the forked in-memory history and bypass the SDK's persistence
+        # callbacks, including JSON session initialization and autosave.
+        clone._db = None
+        clone._session_store = None
+        clone._session_store_initialized = True
+        clone.auto_save = None
 
     # Fresh identity / session so attempts never share state.
     if hasattr(clone, "agent_id"):
@@ -365,9 +375,9 @@ async def _run_single_attempt(
     is produced, not necessarily when every side effect stops.
     """
     start = time.perf_counter()
-    isolated = _isolated_agent_copy(agent)
     loop = asyncio.get_running_loop()
     try:
+        isolated = _isolated_agent_copy(agent)
         response = await asyncio.wait_for(
             loop.run_in_executor(executor, _run_agent_once, isolated, case.input),
             timeout=case.timeout_seconds,

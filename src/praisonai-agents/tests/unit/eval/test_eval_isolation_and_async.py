@@ -96,3 +96,76 @@ async def test_run_until_async_prefers_achat():
     judge = SimpleNamespace(run=lambda **k: SimpleNamespace(score=9.0, reasoning="ok", suggestions=[]))
     result = await EvaluationLoop(agent=AsyncAgent(), criteria="c", judge=judge).run_async("p")
     assert result.success is True and calls == ["p"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_metric", [False, True])
+async def test_async_loop_scores_off_loop(use_metric):
+    loop_thread = threading.get_ident()
+    threads = []
+
+    def score():
+        threads.append(threading.get_ident())
+        return 9.0
+
+    settings = (
+        {"metric": lambda output: score()}
+        if use_metric
+        else {"judge": SimpleNamespace(run=lambda **kwargs: SimpleNamespace(score=score()))}
+    )
+    agent = SimpleNamespace(chat=lambda prompt: "out")
+    result = await EvaluationLoop(agent=agent, criteria="c", **settings).run_async("p")
+
+    assert result.success
+    assert threads and all(thread != loop_thread for thread in threads)
+
+
+def test_run_trials_reports_copy_failure_without_using_live_agent():
+    class UncopyableAgent:
+        def __copy__(self):
+            return self
+
+        def chat(self, prompt):
+            raise AssertionError("the live agent must never run an eval attempt")
+
+    package = EvalPackage(name="eval", cases=[EvalCase(name="isolated", input="q")])
+    report = run_trials(UncopyableAgent(), package, k=1)
+
+    attempt = report.attempts["isolated"][0]
+    assert attempt.stop_reason == "error"
+    assert "independent copy" in attempt.record["error"]
+
+
+def test_eval_clone_does_not_persist_to_live_session(monkeypatch, tmp_path):
+    agent = _agent(monkeypatch, tmp_path)
+    writes = []
+    store = SimpleNamespace(add_user_message=lambda *args: writes.append(args))
+    agent._session_store = store
+    agent._session_id = "live-session"
+    agent.auto_save = "live-session"
+
+    def fake_chat(self, prompt, **kwargs):
+        self._persist_message("user", prompt)
+        return "out"
+
+    monkeypatch.setattr(Agent, "chat", fake_chat)
+    package = EvalPackage(name="eval", cases=[EvalCase(name="detached", input="q")])
+    report = run_trials(agent, package, k=1)
+
+    assert report.attempts["detached"][0].stop_reason == "completed"
+    assert not writes
+    agent.chat("live")
+    assert writes == [("live-session", "live")]
+
+
+@pytest.mark.asyncio
+async def test_eval_clone_async_memory_writes_are_disabled(monkeypatch, tmp_path):
+    agent = _agent(monkeypatch, tmp_path)
+    writes = []
+    agent._memory_instance = SimpleNamespace(store_short_term=lambda *args, **kwargs: writes.append(args))
+    clone = _isolated_agent_copy(agent)
+
+    assert await clone.astore_memory("eval sample") is None
+    assert not writes
+    await agent.astore_memory("live sample")
+    assert writes and writes[0][0] == "live sample"
