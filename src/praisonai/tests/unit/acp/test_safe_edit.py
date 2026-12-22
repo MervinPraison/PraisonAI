@@ -450,3 +450,49 @@ class TestApprovalCallbackDecisions:
 
         assert proposal.status == EditStatus.APPLIED
         assert test_file.read_text() == "Modified"
+
+    def test_async_callback_exception_rejects_proposal(self, temp_workspace):
+        async def callback(proposal):
+            raise ValueError("callback exploded")
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace, approval_callback=callback
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        proposal = pipeline.propose_and_apply(
+            file_path=test_file, new_content="Modified", description="Edit"
+        )
+
+        assert proposal.status == EditStatus.REJECTED
+        assert proposal.error == "callback exploded"
+        # A failed approval must not be approvable afterwards.
+        assert pipeline.approve(proposal.proposal_id) is False
+        assert test_file.read_text() == "Original"
+
+    def test_async_callback_inside_running_loop_rejects_proposal(
+        self, temp_workspace
+    ):
+        import asyncio
+
+        async def callback(proposal):
+            return True
+
+        pipeline = SafeEditPipeline(
+            workspace=temp_workspace, approval_callback=callback
+        )
+        test_file = temp_workspace / "test.txt"
+        test_file.write_text("Original")
+
+        async def propose():
+            return pipeline.propose_and_apply(
+                file_path=test_file, new_content="Modified", description="Edit"
+            )
+
+        proposal = asyncio.run(propose())
+
+        assert proposal.status == EditStatus.REJECTED
+        assert "running event loop" in proposal.error
+        assert pipeline.approve(proposal.proposal_id) is False
+        assert test_file.read_text() == "Original"

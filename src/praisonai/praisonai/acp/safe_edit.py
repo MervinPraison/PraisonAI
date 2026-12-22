@@ -441,7 +441,13 @@ class SafeEditPipeline:
                     self.reject(proposal.proposal_id, "Rejected by callback")
             except Exception as e:
                 logger.error(f"Approval callback failed: {e}")
-                proposal.error = str(e)
+                # Fail closed: a callback that raised (or an async callback
+                # that could not be awaited) never approved this edit, so
+                # reject it instead of leaving it PENDING for a later
+                # approve() to accept.  reject() is a no-op if the
+                # proposal already moved past PENDING.
+                if not self.reject(proposal.proposal_id, str(e)):
+                    proposal.error = str(e)
         
         return proposal
     
