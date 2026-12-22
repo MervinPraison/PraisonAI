@@ -291,13 +291,6 @@ def check_os_info(config: DoctorConfig) -> CheckResult:
     )
 
 
-@register_check(
-    id="virtual_env",
-    title="Virtual Environment",
-    description="Check if running in a virtual environment",
-    category=CheckCategory.ENVIRONMENT,
-    severity=CheckSeverity.INFO,
-)
 def _interpreter_in_virtualenv() -> bool:
     """Return True when this process is a venv, even if it was not activated.
 
@@ -311,6 +304,13 @@ def _interpreter_in_virtualenv() -> bool:
     return getattr(sys, "base_prefix", sys.prefix) != sys.prefix
 
 
+@register_check(
+    id="virtual_env",
+    title="Virtual Environment",
+    description="Check if running in a virtual environment",
+    category=CheckCategory.ENVIRONMENT,
+    severity=CheckSeverity.INFO,
+)
 def check_virtual_env(config: DoctorConfig) -> CheckResult:
     """Check if running in a virtual environment."""
     venv = os.environ.get("VIRTUAL_ENV")

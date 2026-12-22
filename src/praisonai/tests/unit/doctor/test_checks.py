@@ -105,6 +105,20 @@ class TestEnvChecks:
         result = check_virtual_env(DoctorConfig())
         assert result.status == CheckStatus.WARN
 
+    def test_virtual_env_check_is_registered(self):
+        """Doctor must register check_virtual_env, not the helper."""
+        import importlib
+        from praisonai.cli.features.doctor.checks import env_checks
+        from praisonai.cli.features.doctor.registry import get_registry
+
+        CheckRegistry.reset()
+        importlib.reload(env_checks)
+
+        impl = get_registry().get_implementation("virtual_env")
+        assert impl is env_checks.check_virtual_env
+        result = impl(DoctorConfig())
+        assert result.status in [CheckStatus.PASS, CheckStatus.WARN]
+
 
 class TestConfigChecks:
     """Tests for configuration checks."""
