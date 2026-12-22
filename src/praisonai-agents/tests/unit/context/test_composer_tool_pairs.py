@@ -29,3 +29,19 @@ def test_compose_restores_parallel_results_before_next_user(extra, alias_restore
 
     assert composer.compose(history=history).messages == expected
     assert history == original
+
+
+def test_compose_uses_vision_cost_for_sliding_window():
+    from praisonaiagents.context.tokens import estimate_messages_tokens
+
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 8000, "detail": "low"}}
+    history = [
+        {"role": "user", "content": "old " * 500},
+        {"role": "user", "content": [image]},
+        {"role": "assistant", "content": "A graph."},
+        {"role": "user", "content": "Explain it."},
+    ]
+    budget = estimate_messages_tokens(history[1:])
+    for limit, expected in [(budget, history[1:]), (budget - 1, history[2:])]:
+        composer = ContextComposer(budget=BudgetAllocation(history=limit), keep_recent_turns=1)
+        assert composer.compose(history=history).messages == expected

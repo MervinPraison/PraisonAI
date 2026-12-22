@@ -8,7 +8,7 @@ from typing import Dict, List, Any, Optional
 from .models import (
     ContextLedger, BudgetAllocation, ContextSegment, ContextSnapshot
 )
-from .tokens import estimate_tokens_heuristic, estimate_messages_tokens
+from .tokens import estimate_message_tokens, estimate_tokens_heuristic, estimate_messages_tokens
 from .ledger import ContextLedgerManager
 
 
@@ -213,7 +213,8 @@ class ContextComposer:
         tool_call_ids = set()
         
         for msg in reversed(history):
-            msg_tokens = estimate_tokens_heuristic(str(msg.get("content", "")))
+            # Include the array overhead once, on the first retained message.
+            msg_tokens = estimate_message_tokens(msg) if result else estimate_messages_tokens([msg])
             
             if current_tokens + msg_tokens > budget and len(result) >= min_keep:
                 break
