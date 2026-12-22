@@ -22,14 +22,18 @@ import tempfile
 import threading
 import time
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
 
 from .catalog import ServerSpec
 
 PROBE_CLIENT = "praisonai-connect"
 PROTOCOL = "2025-06-18"
+_WINDOWS_BATCH_EXTENSIONS = {".BAT", ".CMD"}
+_WINDOWS_LAUNCHER_EXTENSIONS = {".COM", ".EXE"} | _WINDOWS_BATCH_EXTENSIONS
+_BATCH_RESERVED_CHARACTERS = frozenset('&|<>^%!"\r\n')
 
 
 @dataclass
@@ -69,34 +73,80 @@ def _resolve_argv(argv: List[str]) -> List[str]:
     fails with ``WinError 2``. A bare ``shutil.which("npx")`` can also return
     the extension-less shell script that ships next to ``npx.cmd``, which
     fails with ``WinError 193``. So an extension-less command is looked up
-    with each ``PATHEXT`` extension in turn. Elsewhere, or when nothing is
-    found, the command is left unchanged.
+    with each directly launchable ``PATHEXT`` extension in turn. Elsewhere,
+    or when nothing is found, the command is left unchanged.
     """
     if not _is_windows() or not argv or not argv[0]:
         return argv
     cmd = argv[0]
-    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
-    if os.path.splitext(cmd)[1].lower() in {e.lower() for e in exts}:
-        found = shutil.which(cmd)
+    suffix = os.path.splitext(cmd)[1].upper()
+    if suffix in _WINDOWS_LAUNCHER_EXTENSIONS:
+        candidates = [cmd]
     else:
-        found = next((p for p in (shutil.which(cmd + e) for e in exts) if p), None)
-    return [found or cmd, *argv[1:]]
+        candidates = [
+            cmd + ext
+            for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+            if ext.upper() in _WINDOWS_LAUNCHER_EXTENSIONS
+        ]
+    for candidate in candidates:
+        found = shutil.which(candidate)
+        if found and os.path.splitext(found)[1].upper() == os.path.splitext(candidate)[1].upper():
+            return [found, *argv[1:]]
+    return argv
+
+
+def _stop_stdio(proc: subprocess.Popen, *, batch: bool) -> None:
+    # A well-behaved stdio server exits when its client closes stdin. Give a
+    # Windows wrapper the opportunity to exit with its server, then stop the
+    # whole live tree if the server ignored EOF.
+    with suppress(OSError):
+        proc.stdin.close()
+    if batch and proc.poll() is None:
+        try:
+            proc.wait(timeout=1)
+            return
+        except subprocess.TimeoutExpired:
+            taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+            with suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    [str(taskkill), "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=3, check=False,
+                )
+    if proc.poll() is None:
+        with suppress(ProcessLookupError):
+            proc.kill()
+    proc.wait(timeout=5)
 
 
 def _verify_stdio(spec: ServerSpec, timeout: float) -> ProbeResult:
-    errlog = tempfile.TemporaryFile()
+    argv = _resolve_argv(spec.argv)
+    batch = _is_windows() and os.path.splitext(argv[0])[1].upper() in _WINDOWS_BATCH_EXTENSIONS
+    if batch and any(_BATCH_RESERVED_CHARACTERS.intersection(arg) for arg in argv):
+        raise ValueError(
+            "Windows batch launch cannot safely pass these arguments. "
+            "Configure the server to use its executable directly."
+        )
+
+    with tempfile.TemporaryFile() as errlog:
+        return _verify_stdio_process(argv, batch, errlog, timeout)
+
+
+def _verify_stdio_process(argv: List[str], batch: bool, errlog: BinaryIO, timeout: float) -> ProbeResult:
     proc = subprocess.Popen(
-        _resolve_argv(spec.argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
         env={**os.environ, "PRAISONAI_MCP_PROBE": "1"},
     )
     lines: "queue.Queue[Optional[bytes]]" = queue.Queue()
 
     def pump() -> None:
-        for raw in proc.stdout:  # type: ignore[union-attr]
-            lines.put(raw)
-        lines.put(None)
+        try:
+            with proc.stdout as output:
+                for raw in output:
+                    lines.put(raw)
+        finally:
+            lines.put(None)
 
-    threading.Thread(target=pump, daemon=True).start()
     deadline = time.monotonic() + timeout
 
     def send(msg: Dict[str, Any]) -> None:
@@ -123,6 +173,7 @@ def _verify_stdio(spec: ServerSpec, timeout: float) -> ProbeResult:
                 return msg.get("result") or {}
 
     try:
+        threading.Thread(target=pump, daemon=True).start()
         send(_init_msg())
         info = reply(1).get("serverInfo", {})
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -139,9 +190,7 @@ def _verify_stdio(spec: ServerSpec, timeout: float) -> ProbeResult:
                 break
         return ProbeResult(True, len(names), info.get("name", ""), names=names)
     finally:
-        proc.kill()
-        proc.wait(timeout=5)
-        errlog.close()
+        _stop_stdio(proc, batch=batch)
 
 
 def _verify_url(spec: ServerSpec, timeout: float, headers: Optional[Dict[str, str]] = None) -> ProbeResult:

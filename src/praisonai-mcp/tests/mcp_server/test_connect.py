@@ -240,6 +240,29 @@ def test_verify_stdio_handshake_counts_paginated_tools(tmp_path):
     assert result.names == ["a", "x", "b"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch launcher")
+def test_verify_stdio_windows_batch_exits_on_eof(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    monkeypatch.chdir(tmp_path)
+    server_dir = tmp_path / "MCP probe"
+    server_dir.mkdir()
+    script = server_dir / "fake.py"
+    marker = server_dir / "closed.txt"
+    script.write_text(
+        FAKE_SERVER + '\nfrom pathlib import Path\nPath(__file__).with_name("closed.txt").touch()\n',
+        encoding="utf-8",
+    )
+    launcher = server_dir / "probe.cmd"
+    launcher.write_text(f'@echo off\n"{sys.executable}" "%~dp0fake.py"\n', encoding="utf-8")
+
+    result = probe.verify(cat.ServerSpec(command=str(launcher.with_suffix(""))), timeout=20)
+
+    assert result.ok, result.error
+    assert result.names == ["a", "x", "b"]
+    assert marker.is_file()
+
+
 def test_verify_reports_a_dead_server(tmp_path):
     script = tmp_path / "dead.py"
     script.write_text("import sys; sys.stderr.write('boom: bad flag\\n')")
