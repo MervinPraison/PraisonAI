@@ -74,3 +74,86 @@ def test_canonical_loader_composes_before_validation(tmp_path, monkeypatch):
     )
     _config_schema.load_and_validate_gateway_yaml(str(cfg))
     assert captured["raw"] == {"gateway": {"host": "127.0.0.1", "port": 9100}}
+
+
+def test_botos_from_config_applies_included_admission_setting(tmp_path, monkeypatch):
+    from praisonai_bot.bots.botos import BotOS
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _write(tmp_path / "base.yaml", "gateway:\n  per_user_per_minute: 7\n")
+    cfg = _write(tmp_path / "bot.yaml", "$include: base.yaml\n")
+    assert BotOS.from_config(str(cfg)).admission_stats["per_user_per_minute"] == 7
+
+
+def test_gateway_config_resolved_composes_nested_includes(tmp_path, monkeypatch, capsys):
+    import yaml
+
+    from praisonai_bot.cli.commands.gateway import gateway_config
+    from praisonai_bot.cli.features.gateway import _persist_start_flags
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    _write(tmp_path / "common" / "settings.yaml", "gateway:\n  drain_timeout: 4\n")
+    _write(tmp_path / "base.yaml", "$include: common/settings.yaml\n")
+    cfg = _write(tmp_path / "gateway.yaml", "$include: base.yaml\n")
+    _persist_start_flags("127.0.0.1", 8765, {"reliability": "production"})
+    gateway_config(
+        host="127.0.0.1", port=8765, config=str(cfg),
+        resolved=True, export=None, no_redact=False,
+    )
+    assert yaml.safe_load(capsys.readouterr().out) == {
+        "gateway": {"drain_timeout": 4, "reliability": "production"}
+    }
+
+
+def test_gateway_start_uses_composed_config_for_preflight_and_runtime(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from praisonaiagents.gateway.config import GATEWAY_CONFIG_VERSION
+    from praisonai_bot.cli.commands import gateway
+    from praisonai_bot.cli.features.gateway import GatewayHandler
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_TEST_TELEGRAM", "offline-test-token")
+    _write(tmp_path / "base.yaml", """\
+agents:
+  default:
+    model: gpt-4o-mini
+    instructions: Respond briefly.
+channels:
+  telegram:
+    platform: telegram
+    token: "${PRAISONAI_TEST_TELEGRAM}"
+""")
+    cfg = _write(
+        tmp_path / "gateway.yaml",
+        f"$include: base.yaml\nconfig_version: {GATEWAY_CONFIG_VERSION}\n",
+    )
+
+    probes = []
+
+    async def probe(channels):
+        probes.append(channels)
+        return {}
+
+    def start(self, *, config_file, **kwargs):
+        parsed = WebSocketGateway.load_gateway_config(config_file)
+        assert parsed["channels"]["telegram"]["token"] == "offline-test-token"
+        return 0
+
+    async def unexpected_turn(*args, **kwargs):
+        pytest.fail("CLI flag disabled live turn preflight")
+
+    monkeypatch.setattr(gateway, "_probe_channels", probe)
+    monkeypatch.setattr(gateway, "_render_probe_results", lambda results: True)
+    monkeypatch.setattr(gateway, "_verify_turn_preflight", unexpected_turn)
+    monkeypatch.setattr(GatewayHandler, "start", start)
+    result = CliRunner().invoke(
+        gateway.app, ["start", "--config", str(cfg), "--no-verify-turn"],
+    )
+    assert result.exit_code == 0, (result.stdout, result.exception)
+    assert len(probes) == 1
+    assert probes[0]["telegram"]["platform"] == "telegram"

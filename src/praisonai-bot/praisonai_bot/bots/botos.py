@@ -1846,13 +1846,14 @@ class BotOS:
         import os
         import re
 
-        try:
-            import yaml
-        except ImportError:
-            raise ImportError("PyYAML required: pip install pyyaml")
+        from ._config_compose import load_composed_yaml
 
-        with open(path, "r") as f:
-            raw = yaml.safe_load(f)
+        try:
+            raw = load_composed_yaml(path)
+        except ImportError as exc:
+            if exc.name != "yaml":
+                raise
+            raise ImportError("PyYAML required: pip install pyyaml") from exc
 
         if not raw or not isinstance(raw, dict):
             raise ValueError(f"Invalid BotOS config: {path}")
