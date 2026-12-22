@@ -119,14 +119,20 @@ def test_responses_auth_error_does_not_call_chat_completions(monkeypatch):
     assert calls["chat"] == 0
 
 
-def test_responses_compat_error_still_falls_back(monkeypatch):
+@pytest.mark.parametrize("status_code, detail", [
+    (None, "Responses API is not supported for this model"),
+    (400, "Unsupported parameter (request ID req_1401)"),
+])
+def test_responses_compat_error_still_falls_back(monkeypatch, status_code, detail):
     from praisonaiagents.llm.openai_client import OpenAIClient
 
     calls = {"responses": 0, "chat": 0}
 
     def _raise_compat(**kwargs):
         calls["responses"] += 1
-        raise RuntimeError("Responses API is not supported for this model")
+        error = RuntimeError(detail)
+        error.status_code = status_code
+        raise error
 
     def _chat(**kwargs):
         calls["chat"] += 1

@@ -315,9 +315,7 @@ def check_virtual_env(config: DoctorConfig) -> CheckResult:
     """Check if running in a virtual environment."""
     venv = os.environ.get("VIRTUAL_ENV")
     conda_env = os.environ.get("CONDA_DEFAULT_ENV")
-    in_venv = _interpreter_in_virtualenv()
-
-    if venv or in_venv:
+    if venv or (not conda_env and _interpreter_in_virtualenv()):
         venv_path = venv or sys.prefix
         return CheckResult(
             id="virtual_env",

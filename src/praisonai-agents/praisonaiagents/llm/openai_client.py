@@ -9,6 +9,7 @@ import os
 import base64
 import logging
 import mimetypes
+import re
 from praisonaiagents._logging import get_logger
 from ._helpers import (
     _RequestLimitCancelled, _StreamToolCalls, _captured_tool_turns,
@@ -42,23 +43,27 @@ def _responses_error_should_fallback(error: Exception) -> bool:
     both OpenAI APIs. Falling back only doubles the error and hides the cause.
     Compatibility and availability failures may still fall back.
     """
-    try:
-        from .error_classifier import ErrorCategory, classify_error
+    from .error_classifier import _extract_status_code
 
-        return classify_error(error) != ErrorCategory.AUTH
-    except Exception:
-        text = str(error).lower()
-        return not any(
-            marker in text
-            for marker in (
-                "401",
-                "403",
-                "invalid_api_key",
-                "invalid api key",
-                "incorrect api key",
-                "unauthorized",
-            )
-        )
+    status_code = _extract_status_code(error)
+    if status_code in (401, 403) or getattr(error, "code", None) == "invalid_api_key":
+        return False
+    if status_code not in (None, 400):
+        return True
+
+    # A 400 may carry an explicit provider credential error. Isolated digits
+    # in a request ID or other diagnostic text do not describe an HTTP status.
+    message = str(error)
+    if status_code is None and re.match(
+        r"(?:Error code:\s*|HTTP(?: status)?\s+)(?:401|403)\b", message, re.IGNORECASE
+    ):
+        return False
+    return not re.search(
+        r"\b(?:invalid_api_key|(?:invalid|incorrect) api key|authentication failed|unauthorized)\b",
+        message,
+        re.IGNORECASE,
+    )
+
 
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being

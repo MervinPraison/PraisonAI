@@ -105,19 +105,39 @@ class TestEnvChecks:
         result = check_virtual_env(DoctorConfig())
         assert result.status == CheckStatus.WARN
 
-    def test_virtual_env_check_is_registered(self):
-        """Doctor must register check_virtual_env, not the helper."""
-        import importlib
-        from praisonai.cli.features.doctor.checks import env_checks
-        from praisonai.cli.features.doctor.registry import get_registry
+    def test_virtual_env_prefers_explicit_conda_environment(self, monkeypatch):
+        import sys
+        from praisonai.cli.features.doctor.checks.env_checks import check_virtual_env
 
-        CheckRegistry.reset()
-        importlib.reload(env_checks)
+        monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+        monkeypatch.setenv("CONDA_DEFAULT_ENV", "my-conda-env")
+        monkeypatch.setattr(sys, "prefix", "/tmp/fake-venv")
+        monkeypatch.setattr(sys, "base_prefix", "/usr")
 
-        impl = get_registry().get_implementation("virtual_env")
-        assert impl is env_checks.check_virtual_env
-        result = impl(DoctorConfig())
-        assert result.status in [CheckStatus.PASS, CheckStatus.WARN]
+        result = check_virtual_env(DoctorConfig())
+        assert result.status == CheckStatus.PASS
+        assert result.metadata["conda_env"] == "my-conda-env"
+
+
+def test_virtual_env_check_is_registered():
+    """Exercise fresh module registration without changing the test-process registry."""
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [sys.executable, "-c", """
+from praisonai.cli.features.doctor.checks.env_checks import check_virtual_env
+from praisonai.cli.features.doctor.models import CheckStatus, DoctorConfig
+from praisonai.cli.features.doctor.registry import get_registry
+
+impl = get_registry().get_implementation("virtual_env")
+assert impl is check_virtual_env
+assert impl(DoctorConfig()).status in (CheckStatus.PASS, CheckStatus.WARN)
+"""],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 class TestConfigChecks:
