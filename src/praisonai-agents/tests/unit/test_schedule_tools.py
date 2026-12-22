@@ -395,6 +395,39 @@ class TestScheduleManageTools:
             schedule_add(name="reminder", schedule="in 5 minutes", message="x", once=True)
         assert store.get_by_name("reminder").delete_after_run is True
 
+    @pytest.mark.parametrize("schedule, once", [("in 20 minutes", True), ("*/30m", False)])
+    def test_silent_tool_job_stays_unbound_after_reopen(self, tmp_path, schedule, once):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        with patch('praisonaiagents.tools.schedule_tools._get_store',
+                   return_value=self._store(tmp_path)):
+            result = schedule_add(name="recheck", schedule=schedule, message="x",
+                                  session_id="case-17", once=once)
+        assert "Schedule 'recheck' added" in result
+        job = self._store(tmp_path).get_by_name("recheck")
+        assert job.session_id is None
+        assert job.delivery is None
+        # Model-created jobs never bind to a conversation on their own.
+        assert job.session_target == "isolated"
+
+    def test_delivery_session_does_not_set_execution_mode(self, tmp_path):
+        from praisonaiagents.tools.schedule_tools import schedule_add
+        with patch('praisonaiagents.tools.schedule_tools._get_store',
+                   return_value=self._store(tmp_path)):
+            schedule_add(name="d", schedule="daily", message="x", channel="slack",
+                         channel_id="CTEST", session_id="case-17")
+        job = self._store(tmp_path).get_by_name("d")
+        assert job.session_target == "isolated"
+        assert job.delivery.session_id == "case-17"
+
+    def test_execution_session_round_trips_and_legacy_jobs_load(self):
+        from praisonaiagents.scheduler.models import ScheduleJob
+        bound = ScheduleJob(name="b", session_target="main", session_id="A")
+        restored = ScheduleJob.from_dict(bound.to_dict())
+        assert (restored.session_target, restored.session_id) == ("main", "A")
+        legacy = ScheduleJob(name="l").to_dict()
+        assert "session_id" not in legacy
+        assert ScheduleJob.from_dict(legacy).session_id is None
+
     def test_manage_tools_registered(self):
         from praisonaiagents.tools import TOOL_MAPPINGS
         for key in ('schedule_pause', 'schedule_resume', 'schedule_update'):

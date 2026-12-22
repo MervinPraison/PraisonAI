@@ -346,7 +346,17 @@ class ContextConfig:
     # Source tracking
     source: str = "defaults"  # defaults, env, config_file, cli
 
-    
+    def __post_init__(self):
+        # Presets, dicts and YAML pass the strategy as a plain string.
+        if not isinstance(self.strategy, OptimizerStrategy):
+            try:
+                self.strategy = OptimizerStrategy(self.strategy)
+            except ValueError:
+                raise ValueError(
+                    f"Unknown context strategy {self.strategy!r}; "
+                    f"expected one of {[s.value for s in OptimizerStrategy]}"
+                ) from None
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         result = asdict(self)

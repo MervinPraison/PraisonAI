@@ -145,7 +145,7 @@ def eval_command(
             generate, count_tokens, close = load_generator(cfg, weights, base=is_base)
         except ImportError as exc:
             _out().print_error("Inference dependencies not installed",
-                               remediation='pip install "praisonai-train[llm]"')
+                               remediation='pip install "praisonai-train[cuda]"')
             raise typer.Exit(1) from exc
         try:
             results[name] = ev.evaluate(examples, generate, max_new_tokens=budget,

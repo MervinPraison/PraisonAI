@@ -11,6 +11,7 @@
  * can be tested without a provider and so the Agent decides which transport
  * (OpenAI-compatible service or AI SDK backend) performs the calls.
  */
+import { BudgetExceededError } from '../../tools/registry/types';
 
 /** Resolved reflection settings (Python `ReflectionConfig`). */
 export interface ReflectionConfig {
@@ -172,7 +173,9 @@ export async function runReflectionLoop(opts: RunReflectionLoopOptions): Promise
     try {
       const raw = await complete(messages, REFLECTION_OUTPUT_SCHEMA);
       output = parseReflectionOutput(raw);
-    } catch {
+    } catch (err) {
+      // A spent budget must stop the run, not count as a failed critique.
+      if (err instanceof BudgetExceededError) throw err;
       // Python: a failed critique is recorded, counted, and the loop moves on.
       messages.push({ role: 'assistant', content: 'Self Reflection failed.' });
       count++;

@@ -260,6 +260,37 @@ class TestCircuitBreaker:
         
         assert breaker.state == CircuitState.CLOSED
         assert breaker.stats.failure_count == 0
+
+    def test_half_open_probe_failure_reopens_after_monitor_window(self):
+        """A failed HALF_OPEN probe must re-open even when prior failures aged out."""
+        config = CircuitBreakerConfig(
+            failure_threshold=2,
+            success_threshold=2,
+            recovery_timeout=60.0,
+            monitor_window=300.0,
+        )
+        breaker = CircuitBreaker("window_service", config)
+
+        def failing_func():
+            raise RuntimeError("still down")
+
+        with patch("praisonaiagents.tools.circuit_breaker.time.time", return_value=1000.0):
+            for _ in range(2):
+                with pytest.raises(RuntimeError):
+                    breaker.call(failing_func)
+        assert breaker.state == CircuitState.OPEN
+
+        # Transition to HALF_OPEN after monitor_window has elapsed; 1 success then 1 failure.
+        with patch("praisonaiagents.tools.circuit_breaker.time.time", return_value=1400.0):
+            assert breaker.call(lambda: "ok") == "ok"
+            assert breaker.state == CircuitState.HALF_OPEN
+            assert breaker.stats.success_count == 1
+
+            with pytest.raises(RuntimeError):
+                breaker.call(failing_func)
+
+        assert breaker.state == CircuitState.OPEN
+        assert breaker.stats.success_count == 0
     
     def test_global_registry(self):
         """Test global circuit breaker registry functionality."""

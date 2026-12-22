@@ -118,30 +118,32 @@ def normalize_line_endings(content: str, target: str = '\n') -> str:
     
     Args:
         content: The content to normalize
-        target: The target line ending ('\\n' or '\\r\\n')
+        target: The target line ending ('\\n', '\\r\\n', or '\\r')
         
     Returns:
         Content with normalized line endings
     """
     # First normalize all to \n, then convert to target
     normalized = content.replace('\r\n', '\n').replace('\r', '\n')
-    if target == '\r\n':
-        normalized = normalized.replace('\n', '\r\n')
+    if target in ('\r\n', '\r'):
+        normalized = normalized.replace('\n', target)
     return normalized
 
 
 def detect_line_ending(content: str) -> str:
     """
-    Detect the predominant line ending in content.
+    Detect the file's line ending convention.
     
     Args:
         content: The content to analyze
         
     Returns:
-        '\\r\\n' if Windows-style, '\\n' otherwise
+        '\\r\\n' if present, '\\r' for CR-only, or '\\n' otherwise
     """
     if '\r\n' in content:
         return '\r\n'
+    if '\r' in content and '\n' not in content:
+        return '\r'
     return '\n'
 
 
@@ -309,7 +311,13 @@ def count_file_lines(file_path: str) -> int:
     return count
 
 
-def atomic_write(path: str, content: str, *, encoding: Optional[str] = "utf-8") -> None:
+def atomic_write(
+    path: str,
+    content: str,
+    *,
+    encoding: Optional[str] = "utf-8",
+    newline: Optional[str] = None,
+) -> None:
     """Write ``content`` to ``path`` atomically (temp file + fsync + os.replace).
 
     ``open(path, 'w')`` truncates the target immediately, so any interrupt
@@ -349,7 +357,7 @@ def atomic_write(path: str, content: str, *, encoding: Optional[str] = "utf-8") 
         except FileExistsError:
             continue
     try:
-        with os.fdopen(fd, "w", encoding=encoding) as f:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())  # durability before rename

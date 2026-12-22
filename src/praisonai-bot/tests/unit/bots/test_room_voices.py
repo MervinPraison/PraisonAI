@@ -509,3 +509,62 @@ def test_timed_out_voice_send_keeps_prior_chunks_out_of_fallback(monkeypatch):
     assert post.shown and post.rest
     assert router.calls[0][1] not in post.rest
     assert "second" in post.rest
+
+
+def test_a_task_cancel_after_a_post_keeps_the_posted_turn_and_cancels():
+    """A task cancel on the group path keeps posted turns (from the room's
+    transcript, opener excluded) and still raises the cancel."""
+
+    class Slow(Member):
+        async def achat(self, prompt, **_):
+            await asyncio.sleep(5)
+            return "too late"
+
+        def clone_for_channel(self):
+            return Slow(self.name)
+
+    sent = []
+    members = {"lead": Member("lead", mention="writer"), "writer": Slow("writer")}
+    room = GatewayRoom(
+        RoomConfig(name="team", roster=["lead", "writer"], lead="lead"),
+        members, voices=BOTH, voice_sender=_sender(sent),
+    )
+
+    async def go():
+        task = asyncio.create_task(_run(room))
+        while not sent:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert sent == [("tg_lead", "42", "", "lead here @writer")]
+    assert [m["content"] for m in room.chat_history] == ["find flats", "lead: lead here @writer"]
+
+
+def test_a_cancel_during_a_voice_post_keeps_that_turn():
+    """The room records a turn only after its reply returns; a stop while the
+    turn is being posted still keeps it, so a retry does not post it again."""
+    sent, posting = [], asyncio.Event()
+
+    async def send(channel, chat_id, thread_id, text):
+        sent.append((channel, text))
+        if channel == "tg_writer":
+            posting.set()
+            await asyncio.sleep(5)  # stopped here, mid-post
+        return VoicePost(shown=True)
+
+    room = _room(BOTH, send)
+
+    async def go():
+        task = asyncio.create_task(_run(room))
+        await posting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert [m["content"] for m in room.chat_history] == [
+        "find flats", "lead: lead here @writer", "writer: writer here",
+    ]

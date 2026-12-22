@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PraisonAI Computer HUD</title>
+  <link rel="stylesheet" href="overlay.css">
+</head>
+<body>
+  <main class="hud-root">
+    <section id="hudCapsule" class="hud-capsule state-guide" data-trust-state="guide">
+      <span id="hudDot" class="hud-dot state-guide" aria-hidden="true"></span>
+      <span id="hudStatus" class="hud-status" role="status" aria-live="polite">Observing · won't click</span>
+      <span id="hud-caption" class="hud-caption is-hidden" role="status" aria-live="polite"></span>
+      <span id="hud-privacy" class="hud-chip hud-privacy is-hidden" role="status">Privacy Shield</span>
+      <span id="hud-confirm-elsewhere" class="hud-chip hud-confirm-elsewhere is-hidden" role="status"></span>
+      <span id="hudSigil" class="sigil-badge">----</span>
+      <button id="hud-mic" type="button" class="hud-mic" aria-pressed="false" aria-label="Toggle microphone">Mic</button>
+      <button id="hud-pause" type="button" class="hud-pause" aria-pressed="false">Pause</button>
+      <button id="hudStop" type="button" class="hud-stop">Stop</button>
+    </section>
+
+    <section id="confirmPill" class="confirm-pill is-hidden" role="alertdialog" aria-labelledby="confirmTitle" aria-describedby="confirmSummary">
+      <div class="confirm-header">
+        <span id="confirmTitle" class="confirm-title">Confirm Action</span>
+        <div class="confirm-badges">
+          <span id="confirmApp" class="app-badge">App</span>
+          <span id="confirmSigil" class="sigil-badge">----</span>
+        </div>
+      </div>
+      <div id="confirmSummary" class="confirm-summary" data-testid="confirm-summary">Pending action</div>
+      <div class="confirm-meta">
+        <span id="confirm-reason" class="confirm-reason is-hidden">Sensitive action</span>
+      </div>
+      <div class="confirm-actions">
+        <div id="confirmCountdown" class="confirm-countdown" aria-live="off">
+          <svg class="countdown-ring" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+            <circle class="countdown-track" cx="14" cy="14" r="11"></circle>
+            <circle id="confirmCountdownArc" class="countdown-progress" cx="14" cy="14" r="11"></circle>
+          </svg>
+          <span id="confirmCountdownText" class="countdown-text">60s</span>
+        </div>
+        <button id="confirmDeny" type="button" class="btn btn-deny">Deny (Esc)</button>
+        <button id="confirmAllow" type="button" class="btn btn-allow" disabled>Allow</button>
+      </div>
+    </section>
+  </main>
+  <script src="overlay-hud.js" defer></script>
+</body>
+</html>

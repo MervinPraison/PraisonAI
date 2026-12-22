@@ -14,6 +14,8 @@ so a plugin can also override built-in detection.
 
 from __future__ import annotations
 
+import os
+from threading import RLock
 from typing import Callable, Dict, Optional, Tuple
 
 # Built-in model-name → provider matchers. Kept intentionally small and data
@@ -153,26 +155,57 @@ def to_litellm_nvidia_nim(model: str) -> Optional[str]:
     return f"nvidia_nim/nvidia/{rest}"
 
 
-def _entry_point_matchers():
-    """Yield (provider_id, matcher) pairs registered by third-party plugins.
+_entry_points_cache: Optional[tuple] = None
+_entry_points_lock = RLock()
+_discovering_entry_points = False
 
-    Isolated so a broken plugin cannot take down provider resolution: any
-    import/metadata failure yields nothing and falls back to built-ins.
-    """
+
+def _reset_entry_point_discovery_after_fork() -> None:
+    """Leave inherited metadata usable without waiting on a vanished thread."""
+    global _entry_points_lock, _discovering_entry_points
+    _entry_points_lock = RLock()
+    _discovering_entry_points = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_entry_point_discovery_after_fork)
+
+
+def _discover_entry_points() -> Optional[tuple]:
+    """Scan provider metadata without loading plugins, or return None on failure."""
     try:
         from importlib.metadata import entry_points
-    except Exception:  # pragma: no cover - importlib.metadata always present on 3.8+
-        return
 
-    try:
-        eps = entry_points(group="praisonaiagents.model_providers")
-    except TypeError:
-        # Python 3.9 returns a dict-like object without the group kwarg.
-        eps = entry_points().get("praisonaiagents.model_providers", [])
+        try:
+            return tuple(entry_points(group="praisonaiagents.model_providers"))
+        except TypeError:
+            # Older metadata implementations return a mapping without the group kwarg.
+            return tuple(entry_points().get("praisonaiagents.model_providers", ()))
     except Exception:
-        return
+        return None
 
-    for ep in eps:
+
+def _provider_entry_points() -> tuple:
+    """Reuse successful metadata discovery and retry a failed scan on the next call."""
+    global _entry_points_cache, _discovering_entry_points
+    if _entry_points_cache is not None:
+        return _entry_points_cache
+    with _entry_points_lock:
+        if _discovering_entry_points:
+            # A custom metadata finder can re-enter provider resolution on this thread.
+            return ()
+        if _entry_points_cache is None:
+            _discovering_entry_points = True
+            try:
+                _entry_points_cache = _discover_entry_points()
+            finally:
+                _discovering_entry_points = False
+        return _entry_points_cache or ()
+
+
+def _entry_point_matchers():
+    """Yield (provider_id, matcher) pairs only as the resolver needs them."""
+    for ep in _provider_entry_points():
         try:
             matcher = ep.load()
         except Exception:

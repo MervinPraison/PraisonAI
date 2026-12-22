@@ -69,6 +69,12 @@ DEFAULT_DANGEROUS_TOOLS: Dict[str, str] = {
     "schedule_pause": "low",
     "schedule_resume": "low",
     "execute_code_with_tools": "critical",
+    # Computer control acts directly on the operator's desktop.
+    "computer_click": "critical",
+    "computer_move": "critical",
+    "computer_type": "critical",
+    "computer_key": "critical",
+    "computer_scroll": "critical",
     "evaluate": "medium",
     "crawl": "medium",
     "scrape_page": "medium",
@@ -106,6 +112,7 @@ PERMISSION_PRESETS = {
         "execute_command", "kill_process", "execute_code", "acp_execute_command",
         "execute_code_with_tools", "delete_file", "move_file", "copy_file", "acp_delete_file",
         "github_create_branch", "github_commit_and_push", "github_create_pull_request",
+        "computer_click", "computer_move", "computer_type", "computer_key", "computer_scroll",
     }),
     # "safe" — blocks all dangerous tools (file writes, shell exec, etc.)
     "safe": frozenset(DEFAULT_DANGEROUS_TOOLS.keys()),

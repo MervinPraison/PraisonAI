@@ -62,6 +62,45 @@ def test_run_and_arun_forward_adapter_registry(use_async):
     assert "adapter_registry" not in (kwargs.get("cli_config") or {})
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+def test_run_and_arun_forward_callbacks(use_async):
+    from praisonai import _entrypoint
+
+    registry, _adapter = _fake_registry()
+    gen = MagicMock()
+    gen.__enter__.return_value = gen
+    gen.generate_crew_and_kickoff.return_value = "ok"
+
+    async def _akick():
+        return "ok"
+
+    gen.agenerate_crew_and_kickoff.side_effect = _akick
+
+    def on_step(*_a, **_k):
+        pass
+
+    def on_task(*_a, **_k):
+        pass
+
+    with patch.object(_entrypoint, "_build_config_list", return_value=[{}]), \
+            patch("praisonai.adapters.register_default_adapters"), \
+            patch("praisonai.agents_generator.AgentsGenerator", return_value=gen) as cls:
+        call = dict(adapter_registry=registry,
+                    agent_callback=on_step, task_callback=on_task)
+        if use_async:
+            result = asyncio.run(_entrypoint.arun("agents.yaml", **call))
+        else:
+            result = _entrypoint.run("agents.yaml", **call)
+
+    assert result == "ok"
+    kwargs = cls.call_args.kwargs
+    assert kwargs["agent_callback"] is on_step
+    assert kwargs["task_callback"] is on_task
+    cli_config = kwargs.get("cli_config") or {}
+    assert "agent_callback" not in cli_config
+    assert "task_callback" not in cli_config
+
+
 def test_config_validator_defaults_to_shared_resolver(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     from praisonai.config.validator import ConfigValidator

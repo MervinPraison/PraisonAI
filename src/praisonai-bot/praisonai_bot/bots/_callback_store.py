@@ -132,7 +132,9 @@ class SqliteCallbackPayloadStore:
         return await asyncio.to_thread(self.get, ref)
 
 
-def build_callback_store(platform: str, *, account_id: str = ""):
+def build_callback_store(
+    platform: str, *, account_id: str = "", filename: str = "callback_payloads.sqlite",
+):
     """Return the callback-payload store scoped to a platform and bot account.
 
     Durable by default: a :class:`SqliteCallbackPayloadStore` at
@@ -147,13 +149,12 @@ def build_callback_store(platform: str, *, account_id: str = ""):
         directory = resolve_durable_store_dir(platform)
         if account_id:
             directory = directory / hashlib.sha256(account_id.encode("utf-8")).hexdigest()
-        path = directory / "callback_payloads.sqlite"
+        path = directory / filename
         return SqliteCallbackPayloadStore(path)
     except Exception as e:
         logger.warning(
-            "Durable callback payload store unavailable, using in-memory store "
-            "(over-cap buttons will not survive a restart): %s",
-            e,
+            "Durable bot state %s unavailable, using in-memory store: %s",
+            filename, e,
         )
         from praisonaiagents.bots import InMemoryCallbackPayloadStore
 

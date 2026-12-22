@@ -225,6 +225,102 @@ async def test_eviction_clears_scope_and_session_state():
     ws.release()
 
 
+@pytest.mark.asyncio
+async def test_offer_sheds_droppable_frame_instead_of_rejecting():
+    ws = _StallingWS()
+    conn = _ClientConn(ws, "c1", max_buffered_bytes=0, max_queued_frames=1)
+    conn.start()
+    try:
+        assert conn.offer({"n": 1}) is True
+        # Over the ceiling: a droppable delta is shed, the client stays.
+        assert conn.offer({"n": 2}, droppable=True) is True
+        assert conn.shed_frames == 1
+        assert conn._queue.qsize() == 1
+        # A reliable frame still overflows -> caller evicts.
+        assert conn.offer({"n": 3}) is False
+    finally:
+        ws.release()
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_offer_rejects_droppable_frame_too_large_for_the_ceiling():
+    """A delta that can never fit is rejected, not shed forever."""
+    ws = _StallingWS()
+    conn = _ClientConn(ws, "c1", max_buffered_bytes=10, max_queued_frames=0)
+    conn.start()
+    try:
+        assert conn.offer({"text": "x" * 100}, droppable=True) is False
+        assert conn.shed_frames == 0
+    finally:
+        ws.release()
+        await conn.close()
+
+
+def test_only_sequenced_live_deltas_are_droppable():
+    from praisonaiagents.gateway import EventType
+    from praisonai_bot.gateway.server import _is_droppable
+
+    for t in (EventType.TOKEN_STREAM, EventType.REASONING_STREAM,
+              EventType.TOOL_PROGRESS_STREAM):
+        assert _is_droppable({"type": t.value, "seq": 1}) is True
+        assert _is_droppable({"type": t, "sequence": 1}) is True
+        # Without a sequence number a lost delta can't be detected.
+        assert _is_droppable({"type": t.value}) is False
+    for t in (EventType.MESSAGE, EventType.MESSAGE_ACK, EventType.STREAM_END,
+              EventType.STREAM_ERROR, EventType.ERROR, EventType.TOOL_CALL_STREAM):
+        assert _is_droppable({"type": t.value, "seq": 1}) is False
+    assert _is_droppable({"type": "unknown", "seq": 1}) is False
+    assert _is_droppable({}) is False
+
+
+@pytest.mark.asyncio
+async def test_broadcast_keeps_slow_client_for_token_deltas_but_evicts_on_reliable():
+    from praisonaiagents.gateway import GatewayEvent, EventType
+
+    gateway = WebSocketGateway(
+        config=GatewayConfig(max_buffered_bytes=0, max_queued_frames=1)
+    )
+    slow_ws = _StallingWS()
+    gateway.add_client("slow", slow_ws)
+    gateway._client_conns["slow"].offer({"prime": True})
+
+    # A sequenced delta is shed: the client sees the gap and resyncs.
+    await gateway.broadcast(
+        GatewayEvent(type=EventType.TOKEN_STREAM, data={"content": "hi"}, sequence=1)
+    )
+    assert "slow" in gateway._clients
+    assert slow_ws.closed is False
+    assert gateway._client_conns["slow"].shed_frames == 1
+
+    await gateway.broadcast(
+        GatewayEvent(type=EventType.STREAM_END, data={"content": "done"})
+    )
+    assert "slow" not in gateway._clients
+    assert slow_ws.close_code == SLOW_CONSUMER_CLOSE_CODE
+    slow_ws.release()
+
+
+@pytest.mark.asyncio
+async def test_session_frame_path_sheds_token_deltas():
+    gateway = WebSocketGateway(
+        config=GatewayConfig(max_buffered_bytes=0, max_queued_frames=1)
+    )
+    slow_ws = _StallingWS()
+    gateway.add_client("slow", slow_ws)
+    gateway._client_conns["slow"].offer({"prime": True})
+
+    conn = gateway._client_conns["slow"]
+    assert gateway._offer_or_coro("slow", {"type": "token_stream", "seq": 7}) is True
+    assert "slow" in gateway._clients
+    assert conn.shed_frames == 1
+    outcome = gateway._offer_or_coro("slow", {"type": "message"})
+    assert not isinstance(outcome, bool)
+    await outcome
+    assert "slow" not in gateway._clients
+    slow_ws.release()
+
+
 def test_policy_advertises_buffer_dimensions():
     config = GatewayConfig(max_buffered_bytes=2048, max_queued_frames=7)
     assert config.to_dict()["max_buffered_bytes"] == 2048
@@ -238,3 +334,23 @@ def test_config_rejects_negative_queued_frames():
 
 def test_close_code_enum_value():
     assert GatewayCloseCode.SLOW_CONSUMER.value == "slow_consumer"
+
+
+@pytest.mark.asyncio
+async def test_broadcast_keeps_unsequenced_token_delta_reliable():
+    from praisonaiagents.gateway import GatewayEvent, EventType
+
+    gateway = WebSocketGateway(
+        config=GatewayConfig(max_buffered_bytes=0, max_queued_frames=1)
+    )
+    slow_ws = _StallingWS()
+    gateway.add_client("slow", slow_ws)
+    gateway._client_conns["slow"].offer({"prime": True})
+
+    # No sequence number, so a lost delta could not be detected: evict instead.
+    await gateway.broadcast(
+        GatewayEvent(type=EventType.TOKEN_STREAM, data={"content": "hi"})
+    )
+    assert "slow" not in gateway._clients
+    assert slow_ws.close_code == SLOW_CONSUMER_CLOSE_CODE
+    slow_ws.release()

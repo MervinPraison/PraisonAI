@@ -58,6 +58,13 @@ export function estimateTokensSimple(text: string): number {
 // fnmatch port
 // ---------------------------------------------------------------------------
 
+function globClassEnd(pattern: string, start: number): number {
+  let j = start + 1;
+  if (pattern[j] === '!') j += 1;
+  if (pattern[j] === ']') j += 1;
+  return pattern.indexOf(']', j);
+}
+
 /**
  * Translate a shell-style pattern to a RegExp source, following Python's
  * `fnmatch.translate`: `*` matches any run of characters (including `/`),
@@ -76,28 +83,19 @@ export function fnmatchTranslate(pattern: string): string {
     } else if (c === '?') {
       res += '.';
     } else if (c === '[') {
-      let j = i;
-      if (j < n && pattern[j] === '!') {
-        j += 1;
-      }
-      if (j < n && pattern[j] === ']') {
-        j += 1;
-      }
-      while (j < n && pattern[j] !== ']') {
-        j += 1;
-      }
-      if (j >= n) {
+      const end = globClassEnd(pattern, i - 1);
+      if (end === -1) {
         res += '\\[';
       } else {
-        let stuff = pattern.slice(i, j);
+        let stuff = pattern.slice(i, end);
+        // Escape a literal backslash or the closing bracket in a class.
+        stuff = stuff.replace(/\\/g, '\\\\').replace(/\]/g, '\\]');
         if (stuff.startsWith('!')) {
           stuff = '^' + stuff.slice(1);
         } else if (stuff.startsWith('^')) {
           stuff = '\\' + stuff;
         }
-        // Escape backslashes and a closing bracket that survived the scan.
-        stuff = stuff.replace(/\\/g, '\\\\').replace(/\]/g, '\\]');
-        i = j + 1;
+        i = end + 1;
         res += '[' + stuff + ']';
       }
     } else {
@@ -121,7 +119,7 @@ export function fnmatch(name: string, pattern: string): boolean {
 
 /** Escape a string for literal use inside a RegExp (Python `re.escape`). */
 function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+  return text.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
 }
 
 /** `os.path.basename` for an already `/`-normalised path (empty for `a/b/`). */
@@ -433,19 +431,8 @@ export class IgnoreMatcher {
 
   /** Check if path matches pattern. Port of `_matches` (indexing.py:239-269). */
   private matches(filePath: string, pattern: string): boolean {
-    // Handle ** for recursive matching
     if (pattern.includes('**')) {
-      // Convert gitignore pattern to regex: escape everything, then restore
-      // `**` as "anything" and `*` as "anything but a path separator".
-      let regexPattern = escapeRegExp(pattern);
-      regexPattern = regexPattern.split('\\*\\*').join('.*');
-      regexPattern = regexPattern.split('\\*').join('[^/]*');
-      // Match anywhere in path
-      try {
-        return new RegExp(regexPattern).test(filePath);
-      } catch {
-        return false;
-      }
+      return this.matchesRecursive(filePath, pattern);
     }
 
     // Handle trailing slash for directories
@@ -472,6 +459,94 @@ export class IgnoreMatcher {
       }
     }
     return false;
+  }
+
+  private matchesRecursive(filePath: string, pattern: string): boolean {
+    while (filePath.startsWith('./')) filePath = filePath.slice(2);
+    if (pattern.startsWith('/')) pattern = pattern.slice(1);
+    const directoryOnly = pattern.endsWith('/');
+    if (directoryOnly) pattern = pattern.slice(0, -1);
+
+    type Token =
+      | { kind: 'directories' | 'globstar' | 'star' | 'wildcard' }
+      | { kind: 'literal'; value: string }
+      | { kind: 'class'; regex: RegExp };
+    const tokens: Token[] = [];
+    let i = 0;
+    while (i < pattern.length) {
+      if (pattern.startsWith('**', i)) {
+        if ((i === 0 || pattern[i - 1] === '/') && pattern.startsWith('**/', i)) {
+          tokens.push({ kind: 'directories' });
+          i += 3;
+        } else {
+          tokens.push({ kind: 'globstar' });
+          i += 2;
+        }
+        continue;
+      }
+      // Python matches Unicode code points, including astral characters.
+      const char = String.fromCodePoint(pattern.codePointAt(i)!);
+      if (char === '[') {
+        const end = globClassEnd(pattern, i);
+        if (end !== -1) {
+          try {
+            const regex = new RegExp(fnmatchTranslate(pattern.slice(i, end + 1)), 'u');
+            tokens.push({ kind: 'class', regex });
+          } catch {
+            return false;
+          }
+          i = end + 1;
+          continue;
+        }
+      }
+      if (char === '*' || char === '?') {
+        tokens.push({ kind: char === '*' ? 'star' : 'wildcard' });
+      } else {
+        tokens.push({ kind: 'literal', value: char });
+      }
+      i += char.length;
+    }
+
+    // Each row records which path suffixes match the remaining tokens.
+    // A match can end at a slash to include an ignored directory's descendants.
+    const path = Array.from(filePath);
+    const size = path.length;
+    let reachable = path.map(char => char === '/');
+    reachable.push(!directoryOnly);
+    for (let t = tokens.length - 1; t >= 0; t--) {
+      const token = tokens[t];
+      const row = new Array<boolean>(size + 1).fill(false);
+      if (token.kind === 'directories') {
+        row[size] = reachable[size];
+        let throughDirectory = false;
+        for (let j = size - 1; j >= 0; j--) {
+          if (path[j] === '/') throughDirectory ||= reachable[j + 1];
+          row[j] = reachable[j] || throughDirectory;
+        }
+      } else if (token.kind === 'star' || token.kind === 'globstar') {
+        row[size] = reachable[size];
+        for (let j = size - 1; j >= 0; j--) {
+          const canConsume = token.kind === 'globstar' || path[j] !== '/';
+          row[j] = reachable[j] || (canConsume && row[j + 1]);
+        }
+      } else {
+        for (let j = 0; j < size; j++) {
+          if (!reachable[j + 1]) continue;
+          const char = path[j];
+          if (token.kind === 'literal') {
+            row[j] = char === token.value;
+          } else if (char !== '/') {
+            row[j] = token.kind === 'wildcard' || (token.kind === 'class' && token.regex.test(char));
+          }
+        }
+      }
+      reachable = row;
+    }
+    if (reachable[0]) return true;
+
+    // Keep relative paths anchored and accept absolute paths at boundaries.
+    const absolute = filePath.startsWith('/') || /^[A-Za-z]:\//.test(filePath);
+    return absolute && path.some((char, j) => j + 1 < size && char === '/' && reachable[j + 1]);
   }
 
   /**

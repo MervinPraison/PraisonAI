@@ -161,6 +161,12 @@ describe('default model follows the available credential (Python: _resolve_defau
     expect(resolveDefaultModel()).toBe('my-proxy-model');
   });
 
+  it('uses the product model when the OpenAI override is blank', () => {
+    process.env.OPENAI_MODEL_NAME = '  ';
+    process.env.PRAISONAI_MODEL = ' gpt-4o-mini ';
+    expect((new Agent({ instructions: 'x', ...quiet }) as any).llm).toBe('gpt-4o-mini');
+  });
+
   it('no credential at all still falls back to gpt-6-luna', () => {
     expect(resolveDefaultModel()).toBe('gpt-6-luna');
   });

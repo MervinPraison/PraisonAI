@@ -865,7 +865,7 @@ Methods:
 
 Types:
 ```python
-from praisonai import Agent, AgentApp, AgentOS, AnthropicManagedAgent, HostedAgent, HostedAgentConfig, LocalAgent, LocalAgentConfig, LocalManagedAgent, LocalManagedConfig, ManagedAgent, ManagedConfig, __version__, arun, run
+from praisonai import Agent, AgentApp, AgentOS, AnthropicManagedAgent, HostedAgent, HostedAgentConfig, LocalAgent, LocalAgentConfig, LocalManagedAgent, LocalManagedConfig, ManagedAgent, ManagedConfig, SandboxedAgent, SandboxedAgentConfig, __version__, arun, run
 ```
 
 # CLI
@@ -881,6 +881,11 @@ Methods:
 * <code title="cli">praisonai batch stats <a href="./src/praisonai/praisonai/cli/commands/batch.py">--help</a></code>
 * <code title="cli">praisonai chat <a href="./src/praisonai/praisonai/cli/main.py">--help</a></code>
 * <code title="cli">praisonai code <a href="./src/praisonai/praisonai/cli/main.py">--help</a></code>
+* <code title="cli">praisonai computer bench <a href="./src/praisonai/praisonai/cli/commands/computer.py">--help</a></code>
+* <code title="cli">praisonai computer doctor <a href="./src/praisonai/praisonai/cli/commands/computer.py">--help</a></code>
+* <code title="cli">praisonai computer permissions <a href="./src/praisonai/praisonai/cli/commands/computer.py">--help</a></code>
+* <code title="cli">praisonai computer replay <a href="./src/praisonai/praisonai/cli/commands/computer.py">--help</a></code>
+* <code title="cli">praisonai computer start <a href="./src/praisonai/praisonai/cli/commands/computer.py">--help</a></code>
 * <code title="cli">praisonai context add <a href="./src/praisonai/praisonai/cli/commands/context.py">--help</a></code>
 * <code title="cli">praisonai context clear <a href="./src/praisonai/praisonai/cli/commands/context.py">--help</a></code>
 * <code title="cli">praisonai context compact <a href="./src/praisonai/praisonai/cli/commands/context.py">--help</a></code>

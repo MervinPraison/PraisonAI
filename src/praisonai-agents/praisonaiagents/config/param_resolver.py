@@ -223,7 +223,9 @@ def _resolve_array(
         
         for item in value:
             if isinstance(item, dict):
-                config_override = item
+                # Copy: popping 'sources' below must not mutate the caller's
+                # dict, or reusing the same list loses those sources.
+                config_override = dict(item)
                 # If dict has sources, merge them
                 if "sources" in config_override:
                     sources.extend(config_override.pop("sources"))

@@ -27,6 +27,7 @@ import time
 import logging
 import collections
 import inspect
+import warnings
 from contextlib import nullcontext
 from praisonaiagents._logging import get_logger
 from praisonaiagents.utils.safe_path import safe_child
@@ -2717,28 +2718,63 @@ class AgentFlow:
         
         manager_model = self.manager_llm or model
         
+        def notify_hook(name, args, legacy_args):
+            callback = getattr(self, name)
+            if callback is None:
+                return
+            # Preserve the old hierarchical shape when both shapes bind. Bind
+            # before calling so a callback's own TypeError never retries it.
+            try:
+                try:
+                    signature = inspect.signature(callback)
+                except (TypeError, ValueError):
+                    signature = None
+                if signature is not None:
+                    try:
+                        signature.bind(*legacy_args)
+                    except TypeError:
+                        legacy_args = args
+                    else:
+                        warnings.warn(
+                            f"Three-argument {name} hooks are deprecated. "
+                            "Use the same two-argument signature as sequential workflows.",
+                            DeprecationWarning, stacklevel=3,
+                        )
+                callback(*legacy_args)
+            except Exception as exc:
+                logger.error("%s callback failed: %s", name, exc)
+
+        raw_steps = tuple(self.steps)
         normalized_steps = self._normalize_steps()
         
         for i, step in enumerate(normalized_steps):
             step_name = getattr(step, 'name', f'step_{i}')
-            
-            if self.on_step_start:
-                try:
-                    self.on_step_start(self, step, i)
-                except Exception as e:
-                    logger.error(f"on_step_start callback failed: {e}")
-            
+
+            context = WorkflowContext(
+                input=input,
+                previous_result=str(previous_output) if previous_output else None,
+                current_step=step_name,
+                variables=all_variables.copy(),
+            )
+            replay = _replay_step_begin(self, raw_steps[i], step_name, index=i)
+            notify_hook("on_step_start", (step_name, context), (self, step, i))
+
             if hasattr(step, 'status'):
                 step.status = "running"
             self.step_statuses[step_name] = "running"
-            
+
+            terminal_status = "failed"
+            failure = None
+            output = None
             try:
                 # Use _execute_single_step_internal which returns a dict
                 step_result_internal = self._execute_single_step_internal(
-                    step, previous_output, input, all_variables, model, verbose, i, stream
+                    step, previous_output, input, all_variables, model, verbose, i, stream,
+                    _deferred_replay=replay,
                 )
                 if step_result_internal.get("skipped"):
                     results.append({"step": step_name, "output": None, "status": "skipped"})
+                    terminal_status = "skipped"
                     continue
                 output = step_result_internal.get("output", "")
                 stop = step_result_internal.get("stop", False)
@@ -2757,15 +2793,16 @@ class AgentFlow:
                          or bool(getattr(step, 'action', None)))
                 )
 
+                execution_failed = produced_nothing or step_result_internal.get("failed")
                 step_result = {
                     "step": step_name,
                     "output": output,
-                    "status": "failed" if produced_nothing else "completed"
+                    "status": "failed" if execution_failed else "completed",
                 }
                 results.append(step_result)
 
-                if produced_nothing:
-                    failure_reason = (
+                if execution_failed:
+                    failure_reason = step_result_internal.get("error") or (
                         f"Step '{step_name}' produced no output (None) -- the "
                         f"model call most likely failed"
                     )
@@ -2775,24 +2812,13 @@ class AgentFlow:
                         step.status = "failed"
                     self.step_statuses[step_name] = "failed"
                     step_result["failure_reason"] = failure_reason
-                    if self.on_step_error:
-                        try:
-                            self.on_step_error(self, step, Exception(failure_reason))
-                        except Exception as callback_e:
-                            logger.error(f"on_step_error callback failed: {callback_e}")
-                    break
-
-                if hasattr(step, 'status'):
-                    step.status = "completed"
-                self.step_statuses[step_name] = "completed"
-                
-                if self.on_step_complete:
-                    try:
-                        self.on_step_complete(self, step, step_result)
-                    except Exception as e:
-                        logger.error(f"on_step_complete callback failed: {e}")
+                    failure = RuntimeError(failure_reason)
+                    if stop or produced_nothing:
+                        break
+                    continue
                 
                 if stop:
+                    terminal_status = "completed"
                     if verbose:
                         print(f"🛑 Workflow stopped at: {step_name}")
                     break
@@ -2877,11 +2903,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                         step_result["status"] = "failed"
                         step_result["failure_reason"] = failure_reason
                         
-                        if self.on_step_error:
-                            try:
-                                self.on_step_error(self, step, Exception(failure_reason))
-                            except Exception as e:
-                                logger.error(f"on_step_error callback failed: {e}")
+                        failure = RuntimeError(failure_reason)
                         break
                         
                 except Exception as e:
@@ -2903,11 +2925,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                     self.step_statuses[step_name] = "failed"
                     step_result["status"] = "failed"
                     step_result["failure_reason"] = failure_reason
-                    if self.on_step_error:
-                        try:
-                            self.on_step_error(self, step, e)
-                        except Exception as callback_e:
-                            logger.error(f"on_step_error callback failed: {callback_e}")
+                    failure = e
                     break
 
                 previous_output = output
@@ -2916,6 +2934,7 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 # This is critical for {{agent_name}}_output references to work
                 var_name = f"{step_name}_output"
                 all_variables[var_name] = output
+                terminal_status = "completed"
                 
             except Exception as e:
                 error_msg = str(e)
@@ -2930,15 +2949,25 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 }
                 results.append(step_result)
                 
-                if self.on_step_error:
-                    try:
-                        self.on_step_error(self, step, e)
-                    except Exception as callback_e:
-                        logger.error(f"on_step_error callback failed: {callback_e}")
-                
+                failure = e
                 failure_reason = f"Step '{step_name}' failed with error: {error_msg}"
                 self.status = "failed"
                 break
+            finally:
+                if terminal_status == "completed":
+                    step.status = "completed"
+                    self.step_statuses[step_name] = "completed"
+                    result = StepResult(
+                        output=output or "", stop_workflow=bool(stop), variables=step_vars or {},
+                    )
+                    notify_hook("on_step_complete", (step_name, result), (self, step, step_result))
+                elif failure is not None:
+                    notify_hook("on_step_error", (step_name, failure), (self, step, failure))
+                if replay is not None:
+                    status = terminal_status
+                    if status == "completed":
+                        status = replay.get("status", status)
+                    _replay_step_end(replay, status, output, replay.get("variables"))
         
         if failure_reason is None:
             self.status = "completed"
@@ -3279,7 +3308,9 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         verbose: bool,
         index: int = 0,
         stream: bool = True,
-        depth: int = 0
+        depth: int = 0,
+        *,
+        _deferred_replay: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """Cache wrapper. The uncached body is _execute_single_step_uncached."""
         # Patterns are control flow, not deterministic leaf results. Re-enter
@@ -3291,7 +3322,9 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 step, previous_output, input, all_variables, model, verbose, index,
                 stream=stream, depth=depth,
             )
-        span = _replay_step_begin(self, step, index=index)
+        span = _deferred_replay
+        if span is None:
+            span = _replay_step_begin(self, step, index=index)
         if span is None:
             return self._execute_leaf_step(
                 step, previous_output, input, all_variables, model, verbose, index,
@@ -3303,7 +3336,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 stream=stream, depth=depth, _replay=span,
             )
         except BaseException:
-            _replay_step_end(span, "failed")
+            if _deferred_replay is None:
+                _replay_step_end(span, "failed")
             raise
         is_dict = isinstance(result, dict)
         status = span.get("status") or (
@@ -3320,7 +3354,11 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 if k not in before or _differs(before[k], v)
             }
             step_vars.pop(getattr(step, "output_variable", None) or f"{result.get('step')}_output", None)
-        _replay_step_end(span, status, result.get("output") if is_dict else None, step_vars)
+        if _deferred_replay is not None:
+            # The hierarchical caller ends this span after the manager verdict.
+            span["variables"] = step_vars
+        else:
+            _replay_step_end(span, status, result.get("output") if is_dict else None, step_vars)
         return result
 
     def _execute_leaf_step(
@@ -4390,11 +4428,11 @@ CONCISE SUMMARY:"""
                 # Try to parse as JSON list first (handles agent output like '["a", "b", "c"]')
                 items = self._parse_list_from_string(items)
         elif loop_step.from_csv:
-            with open(loop_step.from_csv, 'r', encoding='utf-8') as f:
+            with open(loop_step.from_csv, 'r', encoding='utf-8-sig') as f:
                 reader = csv.DictReader(f)
                 items = list(reader)
         elif loop_step.from_file:
-            with open(loop_step.from_file, 'r', encoding='utf-8') as f:
+            with open(loop_step.from_file, 'r', encoding='utf-8-sig') as f:
                 items = [line.strip() for line in f if line.strip()]
         
         num_items = len(items)
@@ -4916,8 +4954,13 @@ CONCISE SUMMARY:"""
                         if verbose:
                             print(f"✅ Repeat condition met at iteration {iteration + 1}")
                         break
-                except Exception as e:
-                    logger.error(f"Repeat until condition failed: {e}")
+                except Exception as exc:
+                    # Same rule as Discussion(until=): a broken stop condition
+                    # must not silently mean "run every iteration".
+                    raise ValueError(
+                        f"Repeat until() raised {type(exc).__name__}: {exc}. A failing "
+                        f"condition would silently run all {repeat_step.max_iterations} iterations."
+                    ) from exc
         
         all_variables["repeat_iterations"] = iteration + 1 if repeat_step.max_iterations > 0 else 0
         return {"steps": results, "output": output, "variables": all_variables, "stop": repeat_stopped, "failed": repeat_failed}
@@ -6197,6 +6240,21 @@ class WorkflowManager:
                     **(variables or {}),
                 }
                 start_step = checkpoint_data.get("completed_steps", 0)
+                # Checkpoints written by older versions counted a failed
+                # on_error="stop" step as completed. Rewind so it is re-run and
+                # drop its stale failure from the restored results.
+                if (
+                    results
+                    and 0 < start_step <= len(workflow.steps)
+                    and results[-1].get("status") == "failed"
+                ):
+                    failed_step = workflow.steps[start_step - 1]
+                    if (
+                        getattr(failed_step, "name", None) == results[-1].get("step")
+                        and getattr(failed_step, "on_error", "stop") == "stop"
+                    ):
+                        results = results[:-1]
+                        start_step -= 1
                 resumed_from_step = start_step
                 self._log(f"Resuming workflow from step {start_step + 1}")
 
@@ -6362,13 +6420,14 @@ class WorkflowManager:
                 self._log(f"Workflow stopped early at step '{step.name}'")
                 break
 
-            # Save checkpoint after each step if enabled
             if checkpoint:
+                # Save even on the first failure so resume can retry it.
+                retry_step = not step_result["success"] and step.on_error == "stop"
                 self._save_checkpoint(
                     name=checkpoint,
                     workflow_name=workflow_name,
-                    completed_steps=i + 1,
-                    results=results,
+                    completed_steps=i if retry_step else i + 1,
+                    results=results[:-1] if retry_step else results,
                     variables=all_variables,
                     definition_fingerprint=state.get("definition_fingerprint")
                 )

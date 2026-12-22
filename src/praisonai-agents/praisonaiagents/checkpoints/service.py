@@ -5,6 +5,7 @@ Implements shadow git repository for file-level checkpointing.
 """
 
 import os
+import stat
 import re
 import asyncio
 from praisonaiagents._logging import get_logger
@@ -19,6 +20,24 @@ from .types import (
 )
 
 logger = get_logger(__name__)
+
+def _retry_readonly_unlink(remove, path: str, exc_info) -> None:
+    """Retry deleting a Windows read-only file in the checkpoint store."""
+    error = exc_info[1]
+    if remove is not os.unlink or not isinstance(error, PermissionError):
+        raise error
+    entry = os.lstat(path)
+    attributes = entry.st_file_attributes
+    if (
+        not stat.S_ISREG(entry.st_mode)
+        or not attributes & stat.FILE_ATTRIBUTE_READONLY
+        or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise error
+
+    os.chmod(path, entry.st_mode | stat.S_IWRITE)
+    remove(path)
+
 
 def _parse_iso_timestamp(timestamp: str) -> datetime:
     """Parse ISO format timestamp, handling 'Z' suffix for Python 3.9 compatibility."""
@@ -170,13 +189,7 @@ class CheckpointService:
             self._op_lock_loop = loop
         return self._op_lock
 
-    async def initialize(self) -> bool:
-        """
-        Initialize the shadow git repository.
-        
-        Returns:
-            True if initialization succeeded
-        """
+    def _validate_workspace(self) -> bool:
         if not self.config.enabled:
             return False
         
@@ -191,7 +204,18 @@ class CheckpointService:
         if not os.path.isdir(self.config.workspace_dir):
             logger.error(f"Workspace does not exist: {self.config.workspace_dir}")
             return False
+        return True
+
+    async def initialize(self) -> bool:
+        """
+        Initialize the shadow git repository.
         
+        Returns:
+            True if initialization succeeded
+        """
+        if not self._validate_workspace():
+            return False
+
         # Create checkpoint directory
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         
@@ -360,11 +384,19 @@ class CheckpointService:
             process.kill()
             raise RuntimeError(f"Git command timed out after 30 seconds: {' '.join(args)}")
         
+        # surrogateescape: git echoes raw filename bytes, which need not be
+        # valid UTF-8. Decoding strictly raised UnicodeDecodeError out of
+        # restore() for such files; surrogates round-trip back to the exact
+        # bytes through os.* calls and subprocess arguments.
         if process.returncode != 0:
-            error_msg = stderr.decode().strip()
+            error_msg = stderr.decode("utf-8", "surrogateescape").strip()
             raise RuntimeError(f"Git command failed: {' '.join(args)}\n{error_msg}")
-        
-        return stdout.decode().strip()
+
+        # Only the trailing newline git appends is stripped: NUL-delimited
+        # name lists (``-z``) must keep leading/trailing whitespace that is
+        # part of a filename, or unstaging/guard checks miss the real path
+        # (an oversized `` lead.txt`` was committed past the size cap).
+        return stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
     
     def _get_sanitized_env(self) -> Dict[str, str]:
         """Get environment with git variables sanitized."""
@@ -373,7 +405,10 @@ class CheckpointService:
         # Remove git environment variables that could interfere
         git_vars = [
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            # Checkpoint operations use explicit Git pathspec semantics.
+            "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_ATTR_SOURCE",
         ]
         for var in git_vars:
             env.pop(var, None)
@@ -381,35 +416,28 @@ class CheckpointService:
         return env
 
     async def _unstage_oversized_files(self) -> None:
-        """
-        Remove files larger than ``config.max_file_size`` from the index so they
-        are not committed into the shadow store. Best-effort: any failure leaves
-        staging exactly as ``git add -A`` produced it and never breaks the turn.
-        """
+        """Keep oversized regular files out of the shadow checkpoint index."""
         max_size = self.config.max_file_size
         if not max_size or max_size <= 0:
             return
-        try:
-            # NUL-delimited so paths with spaces/newlines are handled safely.
-            staged = await self._run_git("diff", "--cached", "--name-only", "-z")
-            for path in staged.split("\0"):
-                if not path:
-                    continue
-                abs_path = os.path.join(self.config.workspace_dir, path)
-                try:
-                    # Use lstat so symlinks are measured by the link itself, not
-                    # their target: a small link to a large file must stay in the
-                    # checkpoint. Skip anything that isn't a regular file.
-                    if os.path.islink(abs_path) or not os.path.isfile(abs_path):
-                        continue
-                    if os.lstat(abs_path).st_size > max_size:
-                        # Keep the file on disk; only drop it from the index.
-                        await self._run_git("rm", "--cached", "--quiet", "--", path)
-                        logger.debug(f"Skipped oversized file from checkpoint: {path}")
-                except Exception as e:
-                    logger.debug(f"Could not evaluate size of {path}: {e}")
-        except Exception as e:
-            logger.debug(f"Oversized-file skip pass failed (continuing): {e}")
+        staged = await self._run_git("diff", "--cached", "--name-only", "-z")
+        for path in filter(None, staged.split("\0")):
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            try:
+                entry = os.lstat(abs_path)
+            except (FileNotFoundError, NotADirectoryError):
+                # A deleted child can still appear in the staged names after
+                # its parent directory was replaced by a regular file.
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_size <= max_size:
+                continue
+
+            # Restore the HEAD index entry without modifying the workspace.
+            # Removing a tracked entry would checkpoint it as a deletion.
+            await self._run_git(
+                "reset", "--quiet", "HEAD", "--", f":(literal){path}"
+            )
+            logger.debug("Skipped oversized file from checkpoint: %s", path)
 
     async def _maybe_gc(self, cadence: int = 20) -> None:
         """
@@ -479,10 +507,8 @@ class CheckpointService:
             # Stage all changes
             await self._run_git("add", "-A")
 
-            # Drop oversized files from the index so the shadow store never
-            # copies giant blobs (build outputs, model weights, media). This
-            # mirrors the existing "never fail the turn" contract: any error
-            # here is swallowed and staging proceeds as before.
+            # Do not commit if the oversized-file check cannot finish.
+            # A failed save is reported through CheckpointResult below.
             await self._unstage_oversized_files()
 
             # Check if there are changes
@@ -568,6 +594,26 @@ class CheckpointService:
             return CheckpointResult.fail("No checkpoint id or step provided")
         
         async with self._get_op_lock():
+            # The pre-restore snapshot cannot capture oversized files, and
+            # `reset --hard` would overwrite or delete any whose path is in
+            # HEAD or the target. Reject before touching the worktree rather
+            # than silently discarding content no checkpoint holds.
+            async def oversized_conflict() -> Optional[CheckpointResult]:
+                try:
+                    conflicts = await self._oversized_restore_conflicts(checkpoint_id)
+                except (OSError, RuntimeError) as e:
+                    return CheckpointResult.fail(str(e))
+                if conflicts:
+                    return CheckpointResult.fail(
+                        "Restore would discard oversized file(s) that no "
+                        f"checkpoint captured: {', '.join(conflicts)}. "
+                        "Move, shrink, or delete them first."
+                    )
+                return None
+
+            rejected = await oversized_conflict()
+            if rejected is not None:
+                return rejected
             # Snapshot uncommitted work first so the restore itself can be
             # undone via restore(<pre-restore id>). Abort rather than destroy
             # work if the snapshot fails for any reason other than "no changes".
@@ -584,7 +630,168 @@ class CheckpointService:
                 except Exception as e:
                     logger.debug(f"Could not pin pre-restore checkpoint: {e}")
                 logger.info(f"Saved unsaved work as checkpoint {pre.checkpoint.short_id} before restore")
+            # Re-check after the snapshot: it moves HEAD (and time passes),
+            # so skipped oversized content that appeared or became tracked
+            # since the first check must still stop the reset.
+            rejected = await oversized_conflict()
+            if rejected is not None:
+                return rejected
             return await self._restore_unlocked(checkpoint_id)
+
+    async def _oversized_restore_conflicts(self, checkpoint_id: str) -> List[str]:
+        """Oversized live files `reset --hard checkpoint_id` would destroy.
+
+        A path is at risk when HEAD or the target tracks it (untracked
+        oversized files survive the reset) and its live content matches
+        neither blob, so no checkpoint holds a recoverable copy. File/dir
+        type changes obstruct too: an oversized file where the target needs
+        a directory, or oversized files inside a directory where the target
+        needs a file, are deleted by the reset just the same.
+        """
+        max_size = self.config.max_file_size
+        if not max_size or max_size <= 0:
+            return []
+
+        async def tree_blobs(ref: str) -> Dict[str, tuple[str, str]]:
+            blobs = {}
+            for entry in (await self._run_git("ls-tree", "-r", "-z", ref)).split("\0"):
+                if not entry:
+                    continue
+                meta, path = entry.split("\t", 1)
+                parts = meta.split()
+                if len(parts) == 3 and parts[1] == "blob":
+                    blobs[path] = (parts[0], parts[2])
+            return blobs
+
+        target = await tree_blobs(checkpoint_id)
+        # A failed HEAD read must fail the restore (caller turns
+        # errors into a failed result): treating it as an empty
+        # tree would omit HEAD-only oversized files from preflight and
+        # let the reset delete their only copy.
+        head = await tree_blobs("HEAD")
+
+        # Candidates: tracked paths themselves, plus obstruction around
+        # target paths only — a live file where the target needs a
+        # directory, or live files inside a directory where the target
+        # needs a file. HEAD-only obstructions survive the reset.
+        candidates = set(target) | set(head)
+        for path in target:
+            parts = path.split("/")
+            for i in range(1, len(parts)):
+                candidates.add("/".join(parts[:i]))
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+                for root, dirs, files in os.walk(abs_path):
+                    dirs[:] = [
+                        d for d in dirs
+                        if not os.path.islink(os.path.join(root, d))
+                    ]
+                    for name in files:
+                        relative = os.path.relpath(
+                            os.path.join(root, name), self.config.workspace_dir
+                        )
+                        # ls-tree names always use Git's slash-separated form.
+                        candidates.add(Path(relative).as_posix())
+
+        conflicts = []
+        for path in sorted(candidates):
+            # Never follow a symlinked ancestor out of the worktree: the
+            # reset only removes/replaces the link itself, so an external
+            # file behind it is not at risk and must not block restore.
+            parts = path.split("/")
+            if any(
+                os.path.islink(os.path.join(
+                    self.config.workspace_dir, "/".join(parts[:i])
+                ))
+                for i in range(1, len(parts))
+            ):
+                continue
+            abs_path = os.path.join(self.config.workspace_dir, path)
+            try:
+                entry = os.lstat(abs_path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_size <= max_size:
+                continue
+            if not await self._checkpoint_contains_file(path, head, target):
+                conflicts.append(path)
+        return conflicts
+
+    async def _checkpoint_contains_file(
+        self, path: str, *checkpoints: Dict[str, tuple[str, str]]
+    ) -> bool:
+        """Check for stored bytes or a known lossless Git EOL round trip."""
+        copies = [
+            tree for tree in checkpoints
+            if path in tree and tree[path][0] in {"100644", "100755"}
+        ]
+        if not copies:
+            return False
+
+        raw = await self._run_git("hash-object", "--no-filters", "--", path)
+        if any(raw == tree[path][1] for tree in copies):
+            return True
+
+        # Only the reversible LF/CRLF conversion can be verified here. Leave
+        # external filters, ident expansion and re-encoding to Git's normal
+        # checkout path. An equal clean hash alone does not prove recovery.
+        names = ("filter", "ident", "working-tree-encoding", "text", "eol")
+        args = ("-z", *names, "--", path)
+        fields = (await self._run_git("check-attr", *args)).split("\0")
+        attributes = dict(zip(fields[1::3], fields[2::3]))
+        if any(attributes.get(name) not in {"unspecified", "unset"} for name in names[:3]):
+            return False
+        if attributes["text"] == "unset" or attributes["eol"] == "lf":
+            return False
+
+        if attributes["eol"] != "crlf":
+            autocrlf = await self._run_git("config", "--get", "--default", "false", "core.autocrlf")
+            if autocrlf.lower() == "input":
+                return False
+            enabled = await self._run_git(
+                "config", "--bool", "--get", "--default", "false", "core.autocrlf"
+            )
+            if enabled != "true":
+                if attributes["text"] not in {"set", "auto"}:
+                    return False
+                eol = await self._run_git("config", "--get", "--default", "native", "core.eol")
+                if eol.lower() != "crlf" and not (eol.lower() == "native" and os.linesep == "\r\n"):
+                    return False
+
+        status = await self._run_git(
+            "ls-files", "--cached", "--others", "--eol", "-z", "--", f":(literal){path}"
+        )
+        if not any(
+            row.partition("\t")[0].split()[1:2] == ["w/crlf"]
+            for row in status.split("\0")
+        ):
+            return False
+        clean = await self._run_git("hash-object", "--", path)
+        copies = [tree for tree in copies if clean == tree[path][1]]
+        if not copies:
+            return False
+
+        # check-attr --cached is available on old Git too. Only use it as
+        # proof for a checkpoint when all its ancestor attribute files match
+        # the index in mode and object id. Live attributes alone are not
+        # sufficient when the checkpoint was saved under a different policy.
+        parts = path.split("/")
+        files = ["/".join([*parts[:i], ".gitattributes"]) for i in range(len(parts))]
+        entries = await self._run_git(
+            "ls-files", "--stage", "-z", "--", *(f":(literal){name}" for name in files)
+        )
+        indexed = {}
+        for entry in filter(None, entries.split("\0")):
+            metadata, name = entry.split("\t", 1)
+            mode, blob, stage = metadata.split()
+            if stage != "0":
+                return False
+            indexed[name] = (mode, blob)
+        if not any(all(tree.get(name) == indexed.get(name) for name in files) for tree in copies):
+            return False
+
+        history = (await self._run_git("check-attr", "--cached", *args)).split("\0")
+        return dict(zip(history[1::3], history[2::3])) == attributes
 
     async def _restore_unlocked(self, checkpoint_id: str) -> CheckpointResult:
         """Reset the workspace to ``checkpoint_id``. Caller must hold the op lock."""
@@ -594,7 +801,7 @@ class CheckpointService:
             # capture (e.g. over ``max_file_size``). Deleting them would lose
             # work with no recoverable copy; ``reset --hard`` removes the rest.
             await self._run_git("reset", "--hard", checkpoint_id)
-            
+
             # Get checkpoint info
             message = await self._run_git("log", "-1", "--format=%s", checkpoint_id)
             timestamp = await self._run_git("log", "-1", "--format=%aI", checkpoint_id)
@@ -714,18 +921,18 @@ class CheckpointService:
     def _parse_diff_output(self, output: str) -> List[FileDiff]:
         """Parse git diff --numstat output."""
         files = []
-        
+
         for line in output.strip().split("\n"):
             if not line or "\t" not in line:
                 continue
-            
+
             parts = line.split("\t")
             if len(parts) >= 3:
                 try:
                     additions = int(parts[0]) if parts[0] != "-" else 0
                     deletions = int(parts[1]) if parts[1] != "-" else 0
                     path = parts[2]
-                    
+
                     # Determine status
                     if additions > 0 and deletions == 0:
                         status = "added"
@@ -733,7 +940,7 @@ class CheckpointService:
                         status = "deleted"
                     else:
                         status = "modified"
-                    
+
                     files.append(FileDiff(
                         path=path,
                         absolute_path=os.path.join(self.config.workspace_dir, path),
@@ -743,46 +950,60 @@ class CheckpointService:
                     ))
                 except ValueError:
                     continue
-        
+
         return files
     
-    async def list_checkpoints(self, limit: int = 50) -> List[Checkpoint]:
+    async def list_checkpoints(self, limit: int = 50, *, strict: bool = False) -> List[Checkpoint]:
         """
         List all checkpoints.
         
         Args:
             limit: Maximum number of checkpoints to return
+            strict: Inspect existing history without initialization and raise on failure
             
         Returns:
             List of checkpoints, newest first
         """
         if not self._initialized:
-            return []
-        
+            if not strict:
+                return []
+            if not self._validate_workspace():
+                raise RuntimeError("Checkpoint history is unavailable for this workspace")
+            try:
+                os.stat(self.checkpoint_dir)
+            except FileNotFoundError:
+                return []
+
         try:
             # Get commit log
             log_output = await self._run_git(
-                "log", f"-{limit}", "--format=%H|%s|%aI"
+                "log", f"-{limit}", "--format=%H|%aI|%s"
             )
             
             checkpoints = []
             for line in log_output.strip().split("\n"):
-                if not line or "|" not in line:
+                if not line:
                     continue
-                
+
                 parts = line.split("|", 2)
-                if len(parts) >= 3:
-                    checkpoints.append(Checkpoint(
-                        id=parts[0],
-                        short_id=parts[0][:8],
-                        message=parts[1],
-                        timestamp=_parse_iso_timestamp(parts[2]),
-                        step=_extract_step(parts[1])
-                    ))
+                if len(parts) < 3:
+                    if strict:
+                        raise ValueError("Invalid checkpoint history record")
+                    continue
+                commit_id, timestamp, message = parts
+                checkpoints.append(Checkpoint(
+                    id=commit_id,
+                    short_id=commit_id[:8],
+                    message=message,
+                    timestamp=_parse_iso_timestamp(timestamp),
+                    step=_extract_step(message),
+                ))
             
             return checkpoints
             
         except Exception as e:
+            if strict:
+                raise RuntimeError(f"Failed to list checkpoints: {e}") from e
             logger.error(f"Failed to list checkpoints: {e}")
             return []
     
@@ -831,7 +1052,10 @@ class CheckpointService:
         """Delete all checkpoint data for this workspace."""
         try:
             if os.path.exists(self.checkpoint_dir):
-                shutil.rmtree(self.checkpoint_dir)
+                if os.name == "nt":
+                    shutil.rmtree(self.checkpoint_dir, onerror=_retry_readonly_unlink)
+                else:
+                    shutil.rmtree(self.checkpoint_dir)
             self._checkpoints = []
             self._initialized = False
             return True

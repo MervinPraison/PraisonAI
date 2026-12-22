@@ -30,6 +30,15 @@ LUNA_VARIANTS = [
     "gpt-6-luna-2026-09-22",
 ]
 
+NON_LUNA_GPT6 = ["gpt-6", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"]
+GPT6_OFF_CASES = [
+    ("gpt-6-luna", "none"),
+    ("gpt-6.1-terra", "none"),
+    ("gpt-6.2-sol", None),
+    ("gpt-6.2-astra", None),
+    ("gpt-6", None),
+]
+
 SAMPLE_TOOL = {
     "type": "function",
     "function": {
@@ -72,6 +81,27 @@ class TestModelCapabilitiesGpt6Luna:
     @pytest.mark.parametrize("model", ["gpt-6", "gpt-6-lunar", "gpt-5", "gpt-4o", "", None])
     def test_is_gpt6_luna_model_non_luna(self, model):
         assert mc.is_gpt6_luna_model(model) is False
+
+    @pytest.mark.parametrize(
+        "model",
+        LUNA_VARIANTS
+        + [
+            "gpt-6",
+            "openai/gpt-6",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "openai/gpt-6.2-sol",
+            "azure/gpt-6.2-sol",
+            "gpt-6.2-sol-2026-11-01",
+            "gpt-6.2-astra",
+        ],
+    )
+    def test_is_gpt6_model_variants(self, model):
+        assert mc.is_gpt6_model(model) is True
+
+    @pytest.mark.parametrize("model", ["gpt-5", "gpt-4o", "gpt-60", "o3", "", None])
+    def test_is_gpt6_model_non_gpt6(self, model):
+        assert mc.is_gpt6_model(model) is False
 
     @pytest.mark.parametrize("model", LUNA_VARIANTS + ["gpt-6", "openai/gpt-6"])
     def test_is_reasoning_model_and_fallbacks_without_litellm(self, model, no_litellm):
@@ -143,9 +173,66 @@ class TestResponsesApiSupport:
         p_min = client._build_responses_input(msgs, "openai/gpt-6-luna", reasoning_effort="minimal")
         assert p_min["reasoning"] == {"effort": "low"}
 
-        # Non-Luna reasoning models pass through untouched
+        # Reasoning models outside GPT-6 pass through untouched.
         p_other = client._build_responses_input(msgs, "gpt-5", reasoning_effort="minimal")
         assert p_other["reasoning"] == {"effort": "minimal"}
+
+    @pytest.mark.parametrize("model, expected", GPT6_OFF_CASES)
+    def test_native_responses_maps_off_only_when_supported(self, model, expected):
+        client = OpenAIClient.__new__(OpenAIClient)
+        params = client._build_responses_input(
+            [{"role": "user", "content": "hello"}], model, reasoning_effort="off"
+        )
+        if expected is None:
+            assert "reasoning" not in params
+        else:
+            assert params["reasoning"] == {"effort": expected}
+
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_native_responses_preserves_minimal_alias_for_gpt6(self, model):
+        client = OpenAIClient.__new__(OpenAIClient)
+        params = client._build_responses_input(
+            [{"role": "user", "content": "hello"}], model, reasoning_effort="minimal"
+        )
+        assert params["reasoning"] == {"effort": "low"}
+
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_responses_keeps_explicit_effort_and_responses_tools(self, model):
+        client = OpenAIClient(api_key="sk-test")
+        responses = MagicMock()
+        responses.create.return_value = {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+        }
+        client._sync_client = SimpleNamespace(responses=responses)
+
+        result = client.create_completion(
+            [{"role": "user", "content": "hello"}],
+            model=model,
+            tools=[SAMPLE_TOOL],
+            reasoning_effort="high",
+        )
+
+        assert result.choices[0].message.content == "ok"
+        sent = responses.create.call_args.kwargs
+        assert sent["tools"][0]["name"] == SAMPLE_TOOL["function"]["name"]
+        assert sent["reasoning"] == {"effort": "high"}
+
+    @pytest.mark.parametrize("model, expected", GPT6_OFF_CASES)
+    def test_llm_responses_maps_explicit_off_by_model(self, model, expected):
+        pytest.importorskip("litellm")
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model=f"openai/{model}", reasoning_effort="off")
+        sent = llm._build_responses_params(
+            [{"role": "user", "content": "hello"}], tools=[SAMPLE_TOOL]
+        )
+
+        assert sent["tools"][0]["name"] == SAMPLE_TOOL["function"]["name"]
+        if expected is None:
+            assert "reasoning" not in sent
+        else:
+            assert sent["reasoning"] == {"effort": expected}
 
     def test_llm_build_responses_params_response_format_api_version_and_max_tokens(self):
         pytest.importorskip("litellm")
@@ -219,15 +306,52 @@ class TestNormalizeChatParamsGpt6Luna:
         assert params["max_completion_tokens"] == 200
         assert "reasoning_effort" not in params
 
-    def test_tools_inject_reasoning_effort_none(self):
+    @pytest.mark.parametrize("model", LUNA_VARIANTS)
+    def test_tools_inject_reasoning_effort_none(self, model):
         params = _normalize_chat_params(
             {
-                "model": "gpt-6-luna",
+                "model": model,
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [SAMPLE_TOOL],
             }
         )
         assert params["reasoning_effort"] == "none"
+
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_non_luna_tools_and_sampling_do_not_force_reasoning_off(self, model):
+        params = _normalize_chat_params({
+            "model": f"openai/{model}",
+            "tools": [SAMPLE_TOOL],
+            "temperature": 0.5,
+            "top_p": 0.8,
+            "max_tokens": 128,
+        })
+
+        assert "reasoning_effort" not in params
+        assert "temperature" not in params
+        assert "top_p" not in params
+        assert "max_tokens" not in params
+        assert params["max_completion_tokens"] == 128
+
+    @pytest.mark.parametrize("model, expected", GPT6_OFF_CASES)
+    def test_native_chat_maps_explicit_off_by_model(self, model, expected):
+        params = _normalize_chat_params({
+            "model": f"openai/{model}",
+            "reasoning_effort": "off",
+            "temperature": 0.5,
+        })
+
+        if expected is None:
+            assert "reasoning_effort" not in params
+        else:
+            assert params["reasoning_effort"] == expected
+        if model != "gpt-6-luna":
+            assert "temperature" not in params
+
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_native_chat_preserves_minimal_alias_for_gpt6(self, model):
+        params = _normalize_chat_params({"model": model, "reasoning_effort": "minimal"})
+        assert params["reasoning_effort"] == "low"
 
     def test_non_default_sampling_injects_none_and_keeps_sampling_params(self):
         params = _normalize_chat_params(
@@ -360,6 +484,22 @@ class TestLLMChatCompletionsGpt6Luna:
         assert params["reasoning_effort"] == "none"
         assert "reasoning_effort" in params["allowed_openai_params"]
 
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_non_luna_chat_tools_leave_unspecified_effort_unset(self, model):
+        pytest.importorskip("litellm")
+        from praisonaiagents.llm.llm import LLM
+
+        llm = LLM(model=f"openai/{model}")
+        params = llm._build_completion_params(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[SAMPLE_TOOL],
+            temperature=0.5,
+            top_p=0.8,
+        )
+        assert "reasoning_effort" not in params
+        assert "temperature" not in params
+        assert "top_p" not in params
+
     def test_gpt6_luna_with_explicit_sampling_sets_reasoning_effort_none(self):
         pytest.importorskip("litellm")
         from praisonaiagents.llm.llm import LLM
@@ -387,11 +527,12 @@ class TestLLMChatCompletionsGpt6Luna:
         assert "temperature" not in params
         assert "reasoning_effort" in params["allowed_openai_params"]
 
-    def test_gpt6_any_reasoning_effort_sets_allowed_openai_params(self):
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_gpt6_any_reasoning_effort_sets_allowed_openai_params(self, model):
         pytest.importorskip("litellm")
         from praisonaiagents.llm.llm import LLM
 
-        llm = LLM(model="openai/gpt-6", reasoning_effort="xhigh")
+        llm = LLM(model=f"openai/{model}", reasoning_effort="xhigh")
         params = llm._build_completion_params(
             messages=[{"role": "user", "content": "hi"}],
         )
@@ -427,6 +568,16 @@ class TestThinkingEffortGpt6Luna:
         # Existing models remain no-ops for "off"
         assert resolve_reasoning_params("off", "gpt-5") == {}
         assert resolve_reasoning_params("off", "o4-mini") == {}
+
+    @pytest.mark.parametrize("model", NON_LUNA_GPT6)
+    def test_non_luna_gpt6_uses_existing_effort_translation(self, model):
+        assert resolve_reasoning_params("minimal", model) == {"reasoning_effort": "low"}
+        assert resolve_reasoning_params("high", model) == {"reasoning_effort": "high"}
+
+    @pytest.mark.parametrize("model, expected", GPT6_OFF_CASES)
+    def test_gpt6_explicit_off_mapping_respects_model_capability(self, model, expected):
+        params = resolve_reasoning_params("off", f"azure/{model}")
+        assert params == ({"reasoning_effort": expected} if expected is not None else {})
 
     @pytest.mark.parametrize("level", ["none", "low", "medium", "high", "xhigh", "max"])
     def test_gpt6_luna_native_levels(self, level):

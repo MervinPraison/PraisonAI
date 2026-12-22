@@ -1144,6 +1144,14 @@ def gateway_doctor(
         "--dry-run",
         help="With --fix, preview repairs without writing anything",
     ),
+    restore_config: bool = typer.Option(
+        False,
+        "--restore-config",
+        help=(
+            "Restore gateway.yaml from the .bak saved before its last "
+            "edit or repair (the replaced file becomes the new .bak, which can contain older credentials)"
+        ),
+    ),
 ):
     """Validate every configured channel's credentials (pre-flight check).
 
@@ -1175,6 +1183,25 @@ def gateway_doctor(
     import json
 
     config = _resolve_doctor_config(config)
+
+    if restore_config:
+        if fix or dry_run:
+            raise typer.BadParameter("--restore-config cannot be combined with --fix or --dry-run")
+
+        from praisonai_bot.gateway.admin import restore_config as _restore
+
+        try:
+            src = _restore(config)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot restore {config}: {exc}", file=sys.stderr)
+            raise typer.Exit(1)
+        if json_output:
+            import json
+
+            print(json.dumps({"restored": config, "backup": src}))
+        else:
+            print(f"Restored {config} from {src}")
+        return
 
     health_results = _run_gateway_health_checks(config, fix=fix, dry_run=dry_run)
     auth_health = _health_result(health_results, "core/gateway/auth-token")

@@ -17,6 +17,7 @@ def _fake_mcp_factory(calls):
 
         def with_tool_prefix(prefix):
             fake_tool.prefix = prefix
+            fake_tool.__name__ = f"{prefix}_fake_tool"
             return fake_tool
 
         fake_tool.with_tool_prefix = with_tool_prefix
@@ -75,6 +76,7 @@ steps:
         assert gh_from_researcher is gh_from_reviewer
         assert gh_from_researcher.prefix == "github"
         assert fs_from_researcher.prefix == "fs"
+        assert [tool.__name__ for tool in researcher.tools] == ["github_fake_tool", "fs_fake_tool"]
 
     def test_mcp_alias_direct_and_nested_servers(self, monkeypatch):
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
@@ -236,9 +238,10 @@ steps:
   - agent: a
     action: Go
 """
-        YAMLWorkflowParser().parse_string(yaml_text)
+        wf = YAMLWorkflowParser().parse_string(yaml_text)
         assert len(calls) == 2
         assert "s3cret-value" not in repr(calls)
+        assert [tool.__name__ for tool in wf.steps[0].tools] == ["rem_fake_tool", "loc_fake_tool"]
 
     def test_bad_url_and_sse_auth_header_skipped_without_spawning(self, monkeypatch):
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser

@@ -4,13 +4,17 @@ import asyncio
 from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
-from praisonaiagents import Agent
-from praisonaiagents.config import GuardrailConfig
+from praisonaiagents import Agent, tool
+from praisonaiagents.config import GuardrailConfig, ReflectionConfig, ToolConfig
+from praisonaiagents.hooks import after_model
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.session import DefaultSessionStore
+from praisonaiagents.tools.injected import AgentState, Injected
+from praisonaiagents.tools.retry import RetryPolicy
 
 
 @pytest.fixture(autouse=True)
@@ -74,6 +78,58 @@ async def _chat(agent, prompt, as_async):
     if as_async:
         return await agent.achat(prompt, stream=False)
     return agent.chat(prompt, stream=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_tool_retry_keeps_key_within_one_call(as_async):
+    seen = []
+
+    def _lookup(order_id: str, idempotency_key: str = "", state: Injected[AgentState] = None) -> str:
+        """Look up an order tracking number."""
+        seen.append((order_id, idempotency_key, state.run_id, state.metadata.get("idempotency_key")))
+        if len(seen) == 1:
+            raise ConnectionError("temporary lookup failure")
+        return f"Found order {order_id}"
+
+    client = _ScriptedClient(
+        _response(call_id="call_1"), _response(call_id="call_2", order_id="43"),
+        _response("Found both orders."), _response(call_id="call_1"), _response("Found it again."),
+    )
+    agent = Agent(
+        name="tracker", tools=[tool(_lookup)], output="silent",
+        tool_config=ToolConfig(retry_policy=RetryPolicy(max_attempts=2, initial_delay_ms=0)),
+    )
+    agent._Agent__openai_client = client
+    agent._unified_dispatcher = None
+
+    assert await _chat(agent, "Track both orders.", as_async) == "Found both orders."
+    assert await _chat(agent, "Track the first order again.", as_async) == "Found it again."
+    assert [row[0] for row in seen] == ["42", "42", "43", "42"]
+    first, retry, another_call, another_turn = seen
+    assert first == retry
+    assert all(key and run_id and key == metadata_key for _, key, run_id, metadata_key in seen)
+    assert first[2] == another_call[2] != another_turn[2]
+    assert len({first[1], another_call[1], another_turn[1]}) == 3
+
+
+@pytest.mark.parametrize("decorated", [False, True], ids=["function", "base-tool"])
+def test_sync_tool_preserves_normalized_caller_key(decorated):
+    def lookup(idempotency_key: UUID | None = None) -> str:
+        """Return the UUID received by the tool."""
+        return idempotency_key.hex
+
+    agent = Agent(
+        name="lookup", llm="gpt-4o-mini", rules=False,
+        tools=[tool(lookup) if decorated else lookup], output="silent",
+    )
+    caller_key = UUID("01234567-89ab-4cde-8123-456789abcdef")
+    result = agent.execute_tool("lookup", {"idempotency_key=": str(caller_key)})
+    assert result == caller_key.hex
+
+    generated_key = agent.execute_tool("lookup", {})
+    assert UUID(generated_key).hex == generated_key
+    assert generated_key != caller_key.hex
 
 
 @pytest.mark.asyncio
@@ -210,6 +266,54 @@ async def test_second_guardrail_retry_replays_each_tool_round_once(tmp_path, mon
             "first", "second",
         ]
         assert history[-1]["content"] == "Correct"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_async", [False, True], ids=["sync", "async"])
+async def test_model_middleware_rewrite_preserves_tool_exchange(tmp_path, as_async):
+    @after_model
+    def rewrite(response):
+        response.content = "Confirmed."
+        return response
+
+    client = _ScriptedClient(_response(call_id="rewritten"), _response("Found order 42."))
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(client, "middleware-history", store, hooks=[rewrite])
+
+    assert await _chat(agent, "Where is order 42?", as_async) == "Confirmed."
+    for history in (agent.chat_history, store.get_chat_history("middleware-history")):
+        assert [msg["role"] for msg in history] == ["user", "assistant", "tool", "assistant"]
+        assert history[2]["tool_call_id"] == "rewritten"
+        assert history[3]["content"] == "Confirmed."
+
+
+def test_sync_reflection_accepts_regenerated_middleware_text(tmp_path):
+    @after_model
+    def rewrite(response):
+        response.content = f"Rewritten: {response.content}"
+        return response
+
+    client = _ScriptedClient(_response("Initial"), _response("Revised"), _response("Final"))
+    statuses = iter(["no", "yes"])
+    reflected = []
+
+    def reflect(**kwargs):
+        reflected.append(kwargs["messages"][-1]["content"])
+        parsed = SimpleNamespace(reflection="Review", satisfactory=next(statuses))
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=parsed))])
+
+    client._sync_client = SimpleNamespace(
+        beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=reflect))),
+    )
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = _agent(
+        client, "middleware-reflection", store, hooks=[rewrite],
+        reflection=ReflectionConfig(max_iterations=2),
+    )
+
+    assert agent.chat("Where is order 42?", stream=False) == "Rewritten: Final"
+    assert len(reflected) == 2
+    assert "Self Reflection failed." not in [msg["content"] for msg in client.requests[-1]]
 
 
 def test_sync_reflection_persists_the_tool_exchange(tmp_path):

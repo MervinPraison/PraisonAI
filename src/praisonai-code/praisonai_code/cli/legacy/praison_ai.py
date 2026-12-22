@@ -1631,7 +1631,7 @@ class PraisonAI:
             
             
             elif args.command == 'claw':
-                # Claw command - PraisonAI Dashboard (same app as `praisonai dashboard`)
+                # Deprecated alias of `praisonai dashboard` (prints a notice)
                 # Routes to Typer CLI for claw command (launches AIUI dashboard)
                 from ..app import app as typer_app, register_commands
                 register_commands()
@@ -2014,6 +2014,8 @@ class PraisonAI:
         tool_timeout = getattr(self.args, 'tool_timeout', None)
         if tool_timeout is not None:
             cli_config['tool_timeout'] = tool_timeout
+            if getattr(self.args, '_tool_timeout_explicit', False):
+                cli_config['_tool_timeout_explicit'] = True
         
         # Extract --tool-retry-* flags for retry policy
         retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)
