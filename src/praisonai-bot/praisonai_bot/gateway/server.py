@@ -1172,14 +1172,10 @@ class WebSocketGateway:
                 return cls._substitute_env_vars(value)
             return value
         
-        # Build GatewayConfig with session configuration
-        from praisonaiagents.gateway.config import SessionConfig
-        
-        # Parse session configuration if present
-        session_config = SessionConfig()
+        session_values = {}
         if "session" in gateway_config:
             session_data = gateway_config["session"]
-            session_config = SessionConfig(
+            session_values = dict(
                 timeout=int(session_data.get("timeout", 3600)),
                 max_messages=int(session_data.get("max_messages", 1000)),
                 persist=bool(session_data.get("persist", True)),
@@ -1188,7 +1184,7 @@ class WebSocketGateway:
                 resume_window=int(session_data.get("resume_window", 86400)),
             )
         
-        config = GatewayConfig(
+        config_values = dict(
             host=_substitute(gateway_config.get("host", "127.0.0.1")),
             port=int(gateway_config.get("port", 8765)),
             auth_token=_substitute(gateway_config.get("auth_token")),
@@ -1220,8 +1216,20 @@ class WebSocketGateway:
             max_unauthorized_frames=int(
                 gateway_config.get("max_unauthorized_frames", 10)
             ),
-            session_config=session_config,
         )
+        # Forward the fields supported by this entry point so upgrading Core
+        # does not activate unrelated settings in existing Bot files.
+        from_dict = getattr(GatewayConfig, "from_dict", None)
+        if from_dict is not None:
+            config = from_dict({**config_values, "session_config": session_values})
+        else:
+            # Standalone Bot also supports Core releases predating from_dict.
+            origins = config_values["allowed_origins"]
+            if isinstance(origins, str) and origins.strip():
+                config_values["allowed_origins"] = [origins]
+            config = GatewayConfig(
+                **config_values, session_config=SessionConfig(**session_values)
+            )
 
         # Close-the-loop opt-in (#3297): the core ``GatewayConfig`` dataclass
         # deliberately does not carry these knobs (kept lightweight), and the

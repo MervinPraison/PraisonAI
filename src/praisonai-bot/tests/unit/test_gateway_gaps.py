@@ -122,6 +122,58 @@ other_section:
             assert gw.host == "127.0.0.1"
             assert gw.port == 8765
 
+    @pytest.mark.parametrize("old_core", [False, True])
+    def test_from_config_file_normalizes_origins_and_preserves_bot_options(
+        self, tmp_path, monkeypatch, old_core
+    ):
+        from praisonai_bot.gateway import WebSocketGateway
+        from praisonaiagents.gateway.config import GatewayConfig
+
+        core_parser = getattr(GatewayConfig, "from_dict", None)
+        parser_inputs = []
+        if old_core:
+            monkeypatch.delattr(GatewayConfig, "from_dict", raising=False)
+        elif core_parser is not None:
+            def record_parser(data):
+                parser_inputs.append(data)
+                return core_parser(data)
+
+            monkeypatch.setattr(GatewayConfig, "from_dict", staticmethod(record_parser))
+
+        monkeypatch.setenv("TEST_GATEWAY_HOST", "127.0.0.1")
+        monkeypatch.setenv("TEST_GATEWAY_TEMPLATE", "Delivery unavailable")
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            """
+custom_gateway:
+  host: "${TEST_GATEWAY_HOST}"
+  port: "9000"
+  allowed_origins: "https://client.example"
+  session:
+    timeout: "42"
+    persist: false
+    mirror_runtime_state: true
+  push:
+    enabled: true
+  notify_on_undelivered: true
+  undelivered_template: "${TEST_GATEWAY_TEMPLATE}"
+""",
+            encoding="utf-8",
+        )
+
+        gateway = WebSocketGateway.from_config_file(str(config_file), "custom_gateway")
+
+        assert gateway.host == "127.0.0.1"
+        assert gateway.port == 9000
+        assert gateway.config.allowed_origins == ["https://client.example"]
+        assert gateway.config.session_config.timeout == 42
+        assert gateway.config.session_config.persist is False
+        assert gateway.config.session_config.mirror_runtime_state is False
+        assert gateway.config.push.enabled is False
+        assert gateway.config.notify_on_undelivered is True
+        assert gateway.config.undelivered_template == "Delivery unavailable"
+        assert len(parser_inputs) == (1 if core_parser is not None and not old_core else 0)
+
 
 class TestGapS4AgentLevelQueries:
     """Test Gap S4: Agent-level memory/session queries."""
