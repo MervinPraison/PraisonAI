@@ -151,6 +151,18 @@ def _persist_yaml_auth_token(
         _atomic_write_yaml(config_path, cfg, repair_backup=repair_backup)
 
 
+def _validate_composed_version(config_path: str, root: dict) -> None:
+    """Reject an unsupported effective stamp before repairing the root file."""
+    from praisonai_bot.bots._config_compose import INCLUDE_KEY, load_composed_yaml
+
+    if isinstance(root, dict) and INCLUDE_KEY in root:
+        from praisonaiagents.gateway.config import migrate_config_with_doctor
+
+        # The canonical migrator validates the stamp even when it is inherited.
+        # Keep the effective mapping in memory so repairs never flatten includes.
+        migrate_config_with_doctor(load_composed_yaml(config_path))
+
+
 def _check_config_version(config_path: str):
     """Return applied-migration reasons if gateway.yaml is out of date (#3841).
 
@@ -181,7 +193,6 @@ def _check_config_version(config_path: str):
     try:
         from praisonaiagents.gateway.config import (
             GATEWAY_CONFIG_VERSION,
-            ConfigVersionError,
             is_config_current,
             migrate_config_with_doctor,
         )
@@ -190,9 +201,10 @@ def _check_config_version(config_path: str):
         return None
 
     try:
+        _validate_composed_version(config_path, cfg)
         current = is_config_current(cfg)
         _, reasons = migrate_config_with_doctor(cfg)
-    except ConfigVersionError as exc:
+    except ValueError as exc:
         return str(exc)
     if current and not reasons:
         return None
@@ -222,6 +234,7 @@ def _repair_config_version(config_path: str, *, repair_backup: Optional[_RepairB
 
         from praisonaiagents.gateway.config import migrate_config_with_doctor
 
+        _validate_composed_version(config_path, cfg)
         migrated, reasons = migrate_config_with_doctor(cfg)
         _atomic_write_yaml(config_path, migrated, repair_backup=repair_backup)
         return reasons

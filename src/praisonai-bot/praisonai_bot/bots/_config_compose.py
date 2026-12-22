@@ -46,7 +46,12 @@ def _load(path: str, root: str, stack: List[str], depth: int) -> Any:
     import yaml
 
     with open(path, "r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh)
+        try:
+            raw = yaml.safe_load(fh)
+        except yaml.YAMLError:
+            if depth == 0:
+                raise
+            raise ValueError(f"{INCLUDE_KEY} file {path} contains invalid YAML") from None
     if not isinstance(raw, dict) or INCLUDE_KEY not in raw:
         return raw
 

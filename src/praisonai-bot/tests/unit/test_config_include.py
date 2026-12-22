@@ -157,3 +157,42 @@ channels:
     assert result.exit_code == 0, (result.stdout, result.exception)
     assert len(probes) == 1
     assert probes[0]["telegram"]["platform"] == "telegram"
+
+
+def test_gateway_config_resolved_rejects_malformed_include(tmp_path, capsys):
+    import typer
+
+    from praisonai_bot.cli.commands.gateway import gateway_config
+
+    _write(tmp_path / "base.yaml", "gateway: [\n")
+    cfg = _write(tmp_path / "gateway.yaml", "$include: base.yaml\n")
+    with pytest.raises(typer.Exit) as exc:
+        gateway_config(
+            host="127.0.0.1", port=8765, config=str(cfg),
+            resolved=True, export=None, no_redact=False,
+        )
+    assert exc.value.exit_code == 1
+    assert "base.yaml" in capsys.readouterr().err
+
+
+def test_newer_inherited_config_version_blocks_start_and_repair(tmp_path, capsys):
+    import typer
+
+    from praisonaiagents.gateway.config import ConfigVersionError, GATEWAY_CONFIG_VERSION
+    from praisonai_bot.cli.commands.gateway import _ensure_config_current
+    from praisonai_bot.gateway.admin import _repair_config_version
+
+    leaf_text = f"config_version: {GATEWAY_CONFIG_VERSION + 1}\n"
+    root_text = "$include: base.yaml\n"
+    leaf = tmp_path / "base.yaml"
+    root = tmp_path / "gateway.yaml"
+    _write(leaf, leaf_text)
+    _write(root, root_text)
+    with pytest.raises(typer.Exit) as exc:
+        _ensure_config_current(str(root))
+    assert exc.value.exit_code == 78
+    assert "newer" in capsys.readouterr().out
+    with pytest.raises(ConfigVersionError, match="newer"):
+        _repair_config_version(str(root))
+    assert root.read_text() == root_text
+    assert leaf.read_text() == leaf_text
