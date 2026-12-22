@@ -656,16 +656,23 @@ class MessageHookMixin:
         if getattr(self, '_allow_silence', False):
             custom_token = getattr(self.config, 'silence_token', None) if hasattr(self, 'config') else None
             try:
-                from praisonaiagents.bots.silence import classify_final, is_hallucinated_silence
-                # Check against custom token if configured, otherwise use default
+                from praisonaiagents.bots.silence import is_intentional_silence_response
+
                 if custom_token:
-                    # Exact match for custom token; narrated silence
-                    # (``*(silent)*``, ``🔇``) is never a real reply either.
-                    if content and (content.strip() == custom_token or is_hallucinated_silence(content)):
-                        return {"content": "", "cancel": True, "silent": True}
+                    explicit_silence = content and content.strip() == custom_token
                 else:
-                    # Exact markers and narrated silence (#7962)
-                    if classify_final(content) == "silence":
+                    explicit_silence = is_intentional_silence_response(content)
+                if explicit_silence:
+                    return {"content": "", "cancel": True, "silent": True}
+
+                # A terse scheduler artifact or proactive message is literal
+                # content, even on adapters that reuse this reply hook.
+                from ._provenance import is_proactive_delivery
+
+                if not is_proactive_delivery():
+                    from praisonaiagents.bots.silence import is_hallucinated_silence
+
+                    if is_hallucinated_silence(content):
                         return {"content": "", "cancel": True, "silent": True}
             except ImportError:
                 # Fallback if core module not available
