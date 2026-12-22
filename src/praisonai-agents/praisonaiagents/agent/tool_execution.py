@@ -3299,6 +3299,30 @@ class ToolExecutionMixin:
                 scoped_target = build_permission_target(function_name, normalized_args)
                 if scoped_target and scoped_target != function_name:
                     targets.append(scoped_target)
+                # Issue #7943: shell tools accept a model-chosen ``cwd``.
+                # When a ``workspace_root`` is configured, check ``cwd`` (and
+                # a child path inside ``cwd`` so directory-scoped rules like
+                # ``external_dir:/path/to/.ssh/*`` also match) against the
+                # workspace boundary so ``cwd`` cannot escape denied dirs.
+                if isinstance(normalized_args, dict):
+                    from ..approval.utils import _SHELL_TOOLS
+                    if function_name in _SHELL_TOOLS:
+                        raw_cwd = normalized_args.get("cwd")
+                        if isinstance(raw_cwd, str) and raw_cwd.strip():
+                            cwd_val = raw_cwd.strip()
+                            check_boundary = getattr(manager, "check_path_boundary", None)
+                            if callable(check_boundary):
+                                from ..permissions.rules import PermissionAction
+                                for candidate in (cwd_val, os.path.join(cwd_val, "_")):
+                                    boundary_res = check_boundary(candidate, agent_name)
+                                    if (
+                                        boundary_res is not None
+                                        and boundary_res.action == PermissionAction.DENY
+                                    ):
+                                        return {
+                                            "error": f"Tool '{function_name}' blocked by permission policy",
+                                            "permission_denied": True,
+                                        }
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",

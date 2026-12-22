@@ -900,3 +900,118 @@ class TestPermissionManagerRulesUnavailable:
 
         assert manager.is_denied("execute_command") is True
         assert manager.to_dict() == before
+
+
+class TestShellCwdWorkspaceBoundary:
+    """Regression tests for #7943: execute_command cwd cannot escape workspace."""
+
+    def test_external_cwd_denied_by_wildcard_external_dir(self, tmp_path):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / ".ssh"
+        ws.mkdir()
+        outside.mkdir()
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat id_rsa", "cwd": str(outside)},
+        )
+        assert gate is not None
+        assert gate.get("permission_denied") is True
+
+    def test_external_cwd_denied_by_specific_dir_rule(self, tmp_path):
+        import os
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / ".ssh"
+        ws.mkdir()
+        outside.mkdir()
+
+        resolved_outside = os.path.realpath(str(outside))
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(
+                pattern=f"external_dir:{resolved_outside}/*",
+                action=PermissionAction.DENY,
+            )
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        gate = ToolExecutionMixin._check_permission_manager_deny(
+            agent,
+            "execute_command",
+            {"command": "cat id_rsa", "cwd": str(outside)},
+        )
+        assert gate is not None
+        assert gate.get("permission_denied") is True
+
+    def test_relative_and_malformed_key_external_cwd_denied(self, tmp_path):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        outside = tmp_path / ".ssh"
+        ws.mkdir()
+        outside.mkdir()
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        for args in (
+            {"command": "cat id_rsa", "cwd": "../.ssh"},
+            {"command": "cat id_rsa", "cwd=": str(outside)},
+        ):
+            gate = ToolExecutionMixin._check_permission_manager_deny(
+                agent, "execute_command", args
+            )
+            assert gate is not None
+            assert gate.get("permission_denied") is True
+
+    def test_in_workspace_cwd_is_not_denied(self, tmp_path):
+        import types
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        ws = tmp_path / "ws"
+        sub = ws / "sub"
+        sub.mkdir(parents=True)
+
+        pm = PermissionManager(
+            storage_dir=str(tmp_path / "perm"),
+            workspace_root=str(ws),
+        )
+        pm.add_rule(
+            PermissionRule(pattern="external_dir:*", action=PermissionAction.DENY)
+        )
+        agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+
+        for cwd in (str(sub), "sub"):
+            gate = ToolExecutionMixin._check_permission_manager_deny(
+                agent,
+                "execute_command",
+                {"command": "cat notes.txt", "cwd": cwd},
+            )
+            assert gate is None
+
