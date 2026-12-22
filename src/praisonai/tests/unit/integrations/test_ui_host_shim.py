@@ -121,6 +121,29 @@ assert "praisonai.ui_host.gateway_host" in sys.modules
     )
 
 
+def test_deprecated_shim_still_installs_under_warning_error(tmp_path):
+    """The rename notice must not defeat the alias when warnings are errors.
+
+    Under ``-W error::DeprecationWarning`` a raising warn() would abort the
+    import before the alias is installed, and an older ``praisonai-bot``
+    bridge import catches that and skips scheduler / approval setup.
+    """
+    _run_python(
+        """
+import importlib
+import warnings
+
+warnings.simplefilter("error", DeprecationWarning)
+
+shim = importlib.import_module("praisonai.integration")
+ui_host = importlib.import_module("praisonai.ui_host")
+assert shim is ui_host
+assert shim.build_host_app is ui_host.build_host_app
+""",
+        tmp_path,
+    )
+
+
 def test_old_submodule_imports_share_canonical_module_objects(tmp_path):
     _run_python(
         """

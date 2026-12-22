@@ -3469,8 +3469,6 @@ def _wire_subtree_context_hook(
         return
 
     try:
-        import importlib
-
         # The subtree-context helper is now resident in ``praisonai_code`` so
         # the standalone terminal product keeps first-class subtree instruction
         # loading and ``--instructions`` resolution without the optional
@@ -3478,14 +3476,17 @@ def _wire_subtree_context_hook(
         # standalone contract). For backward compatibility we still prefer an
         # installed ``praisonai_bot``/``praisonai`` copy when present (so a host
         # that customised it keeps its behaviour), falling back to the resident
-        # implementation otherwise.
+        # implementation otherwise. Wrapper packages resolve through the lazy
+        # wrapper bridge rather than importing them on the agentic path.
+        from praisonai_code._wrapper_bridge import import_wrapper_module
+
         context_files = None
         for _mod in ("praisonai_bot.integration.context_files",
                      "praisonai.ui_host.context_files",
                      "praisonai.integration.context_files",
                      "praisonai_code.integration.context_files"):
             try:
-                context_files = importlib.import_module(_mod)
+                context_files = import_wrapper_module(_mod)
                 break
             except ImportError:
                 continue

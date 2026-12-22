@@ -15,13 +15,20 @@ from importlib.machinery import ModuleSpec as _ModuleSpec
 
 _NEW_NAME = "praisonai.ui_host"
 
-_warnings.warn(
-    "praisonai.integration has been renamed to praisonai.ui_host. "
-    "Update imports to praisonai.ui_host; praisonai.integration is unrelated "
-    "to praisonai.integrations (external CLI tools and managed agents).",
-    DeprecationWarning,
-    stacklevel=2,
-)
+try:
+    _warnings.warn(
+        "praisonai.integration has been renamed to praisonai.ui_host. "
+        "Update imports to praisonai.ui_host; praisonai.integration is unrelated "
+        "to praisonai.integrations (external CLI tools and managed agents).",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+except DeprecationWarning:
+    # Under ``-W error::DeprecationWarning`` the notice would raise before the
+    # compatibility alias is installed, breaking a caller importing the old
+    # path (praisonai-bot's bridge imports catch ImportError and silently skip
+    # scheduler / approval setup). The rename must not defeat the alias.
+    pass
 
 
 def _is_initializing(module) -> bool:
