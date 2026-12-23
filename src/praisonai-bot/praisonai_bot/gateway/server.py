@@ -1403,6 +1403,7 @@ class WebSocketGateway:
         mcp: Optional[bool] = None,
         identity_resolver: Optional[Any] = None,
         trace_hook: Optional[Any] = None,
+        device_identity: Optional[Any] = None,
     ):
         """Initialize the gateway.
         
@@ -1428,8 +1429,17 @@ class WebSocketGateway:
                 to publish structured stage events on an ``EventBus``) fired
                 around each agent turn as an ``agent.run`` stage. ``None``
                 resolves to the zero-cost no-op hook.
+            device_identity: Optional ``DeviceIdentityProtocol`` (e.g.
+                ``KeyringDeviceIdentity``, Issue #7981). When set, each
+                connection receives a ``device_challenge`` nonce and a
+                ``hello.device`` proof is verified; with ``required=True`` on
+                the identity a ``hello`` without a valid proof is refused.
+                ``None`` keeps today's token/pairing-only behaviour.
         """
         self.config = config or GatewayConfig(host=host, port=port)
+        self._device_identity = device_identity
+        self._client_device_nonce: Dict[str, str] = {}
+        self._client_devices: Dict[str, str] = {}
 
         # Issue #7127: fire the core gateway trace seam on the live turn path.
         from praisonaiagents.gateway.protocols import resolve_trace_hook
@@ -2518,7 +2528,13 @@ class WebSocketGateway:
                 data={"client_id": client_id},
                 source=client_id,
             ))
-            
+            if self._device_identity is not None:
+                nonce = self._device_identity.issue_challenge()
+                self._client_device_nonce[client_id] = nonce
+                await self._send_to_client(
+                    client_id, {"type": "device_challenge", "nonce": nonce}
+                )
+
             try:
                 while True:
                     data = await websocket.receive_json()
@@ -2552,8 +2568,10 @@ class WebSocketGateway:
                 self._client_scopes.pop(client_id, None)
                 self._client_agents.pop(client_id, None)
                 self._client_auth_generation.pop(client_id, None)
+                self._client_device_nonce.pop(client_id, None)
+                self._client_devices.pop(client_id, None)
                 self._release_client_session(client_id)
-                
+
                 await self.emit(GatewayEvent(
                     type=EventType.DISCONNECT,
                     data={"client_id": client_id},
@@ -4701,7 +4719,13 @@ class WebSocketGateway:
                 )
                 await self._send_to_client(client_id, error.to_dict())
                 return
-            
+
+            # Issue #7981: per-device challenge/response proof.
+            device_error = self._verify_hello_device(client_id, data, agent_id)
+            if device_error is not None:
+                await self._send_to_client(client_id, device_error.to_dict())
+                return True
+
             # Parse protocol version from client
             # Support both HelloParams format (protocol_min/max as direct fields)
             # and legacy format (nested under protocol dict)
@@ -8662,7 +8686,44 @@ class WebSocketGateway:
             self._event_handlers[event_type].append(func)
             return func
         return decorator
-    
+
+    def _verify_hello_device(
+        self, client_id: str, data: Dict[str, Any], agent_id: str
+    ) -> Optional[HelloError]:
+        """Check a ``hello.device`` proof (Issue #7981); return an error or ``None``.
+
+        The nonce must be the one issued to *this* connection and is consumed
+        on first use, so a captured proof cannot be replayed on another socket.
+        """
+        identity = self._device_identity
+        if identity is None:
+            return None
+        from praisonaiagents.gateway.protocols import FrameDecodeError, _decode_device
+
+        def _unauthorized(message: str) -> HelloError:
+            return HelloError(
+                code=ConnectErrorCode.AUTH_UNAUTHORIZED,
+                message=message,
+                next_step=ConnectRecoveryStep.REAUTHENTICATE,
+            )
+
+        block = data.get("device")
+        if block is None:
+            if getattr(identity, "required", False):
+                return _unauthorized("A device identity proof is required")
+            return None
+        try:
+            device = _decode_device(block)
+        except FrameDecodeError as exc:
+            return exc.error
+        issued = self._client_device_nonce.pop(client_id, None)
+        if issued is None or not secrets.compare_digest(device.nonce, issued):
+            return _unauthorized("Device proof does not answer this connection's challenge")
+        if identity.verify(device, agent_id=agent_id) is None:
+            return _unauthorized("Device is not approved or its proof is invalid")
+        self._client_devices[client_id] = device.device_id
+        return None
+
     def _client_may_reach_agent(self, client_id: str, agent_id: Any) -> bool:
         """Whether a connected client's operator grant covers ``agent_id``.
 
