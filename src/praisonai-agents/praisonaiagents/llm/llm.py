@@ -2319,10 +2319,15 @@ Respond with ONLY a valid JSON tool call in this format:
     def _track_stream_usage(self, stream):
         """Yield the stream's chunks, then track the last usage seen (F-08)."""
         usage_chunk = None
-        for chunk in stream:
-            if getattr(chunk, "usage", None):
-                usage_chunk = chunk
-            yield chunk
+        try:
+            for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage_chunk = chunk
+                yield chunk
+        except BaseException:
+            # A read failure or GeneratorExit leaves the provider unconsumed.
+            self._close_sync_stream(stream)
+            raise
         if usage_chunk is not None:
             self._track_token_usage(usage_chunk, self._response_model_for_tracking(usage_chunk))
 
@@ -3729,6 +3734,7 @@ Respond with ONLY a valid JSON tool call in this format:
             # Tier 2: summarise dialogue when still above the high threshold
             if compactor.count_total_tokens(messages) >= compact_at:
                 messages, _ = compactor.compact(messages)
+                compactor.strip_internal_tags(messages)
 
             if len(managed) >= 64:  # bound memory for long-lived shared LLMs
                 managed.clear()
@@ -4372,6 +4378,18 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 response_text, tool_calls = self._process_stream_delta(
                                                     delta, response_text, tool_calls, formatted_tools
                                                 )
+                                                if _emit and getattr(delta, "content", None):
+                                                    stream_callback(StreamEvent(
+                                                        type=(
+                                                            StreamEventType.FIRST_TOKEN
+                                                            if not _first_token_emitted
+                                                            else StreamEventType.DELTA_TEXT
+                                                        ),
+                                                        timestamp=time.perf_counter(),
+                                                        content=delta.content,
+                                                    ))
+                                                    _first_token_emitted = True
+                                                    _last_content_time = time.perf_counter()
                                                 live.update(_get_display_functions()['display_generating'](response_text, current_time))
                                 else:
                                     # Non-verbose streaming: no display_generating during streaming
@@ -4392,6 +4410,18 @@ Respond with ONLY a valid JSON tool call in this format:
                                             response_text, tool_calls = self._process_stream_delta(
                                                 delta, response_text, tool_calls, formatted_tools
                                             )
+                                            if _emit and getattr(delta, "content", None):
+                                                stream_callback(StreamEvent(
+                                                    type=(
+                                                        StreamEventType.FIRST_TOKEN
+                                                        if not _first_token_emitted
+                                                        else StreamEventType.DELTA_TEXT
+                                                    ),
+                                                    timestamp=time.perf_counter(),
+                                                    content=delta.content,
+                                                ))
+                                                _first_token_emitted = True
+                                                _last_content_time = time.perf_counter()
                                 streaming_success = True
                             except Exception as streaming_error:
                                 # Handle streaming errors with recovery logic
@@ -5615,6 +5645,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # For non-recoverable errors, re-raise immediately
                             logger.error(f"Non-recoverable stream iterator error: {iterator_error}")
                             raise iterator_error
+                    finally:
+                        self._close_sync_stream(stream_iterator)
                     
                     # Emit intermediate LLM narrative for display
                     # (parity with non-streaming path above)
@@ -7386,7 +7418,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # check can raise BudgetExceededError and stop the tool loop.
             sink = _usage_sink.get()
             if sink is not None and sink[0] is self:
-                sink[1](response)
+                sink[1](response, model)
 
     def _collect_token_metrics(self, response: Any, model: str) -> Optional[TokenMetrics]:
         if not TokenMetrics or not get_token_collector:
@@ -7682,9 +7714,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         copies ``_llm_instance`` per gateway channel, issue #5052) would raise
         ``TypeError: cannot pickle ContextVar``. Every other attribute is copied
         normally, brand-new ContextVars start the clone's attribution clean, and
-        thread locks on LLM subclasses (RateLimiter/FailoverManager) get fresh
-        locks so configured LLMs clone cleanly (issues #1746 / #5052 / #3933).
+        direct thread locks on LLM subclasses get fresh locks. The configured
+        built-in rate limiter remains shared so copies use the same quota.
         """
+        limiter = getattr(self, "_rate_limiter", None)
+        if limiter is not None:
+            from .rate_limiter import RateLimiter
+
+            if type(limiter) is RateLimiter:
+                memo.setdefault(id(limiter), limiter)
+
         cls = self.__class__
         clone = cls.__new__(cls)
         memo[id(self)] = clone
@@ -7948,7 +7987,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # reject the legacy max_tokens parameter plus several sampling params.
         # Normalize here (after override_params merge) so per-call overrides
         # like max_tokens/temperature cannot reintroduce rejected params.
-        from .model_capabilities import is_gpt6_luna_model, is_reasoning_model
+        from .model_capabilities import is_gpt6_luna_model, is_gpt6_model, is_reasoning_model
         effective_model = params.get('model') or self.model or ''
         is_luna = is_gpt6_luna_model(effective_model)
         if is_luna:
@@ -7978,7 +8017,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                           'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs'):
                 if param not in keep_sampling:
                     params.pop(param, None)
-        if 'reasoning_effort' in params and str(effective_model).split('/')[-1].lower().startswith('gpt-6'):
+        if 'reasoning_effort' in params and is_gpt6_model(effective_model):
             allowed = list(params.get('allowed_openai_params') or [])
             if 'reasoning_effort' not in allowed:
                 allowed.append('reasoning_effort')
@@ -8622,16 +8661,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return response_text, tool_calls if tool_calls else None, reasoning_content
 
     @staticmethod
-    def _close_responses_stream(stream) -> None:
+    def _close_sync_stream(stream) -> None:
         """Close a stream or its LiteLLM transport without masking its error."""
         try:
             close = getattr(stream, "close", None)
             if not callable(close):
                 close = getattr(getattr(stream, "response", None), "close", None)
+            if not callable(close):
+                close = getattr(getattr(stream, "completion_stream", None), "close", None)
             if callable(close):
                 close()
         except Exception:
-            logger.debug("Responses stream cleanup failed", exc_info=True)
+            logger.debug("Synchronous stream cleanup failed", exc_info=True)
 
     @staticmethod
     async def _aclose_responses_stream(stream) -> None:
@@ -8744,7 +8785,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         request = self._prepare_responses_continuation(params)
         response_stream = None
         try:
-            response_stream = request.stream(submit, self._close_responses_stream) if request is not None else submit(**params)
+            response_stream = request.stream(submit, self._close_sync_stream) if request is not None else submit(**params)
             for event in response_stream:
                 # Access event type — handle both object and dict
                 if isinstance(event, dict):
@@ -8864,7 +8905,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return text, calls, resp
         finally:
             if response_stream is not None:
-                self._close_responses_stream(response_stream)
+                self._close_sync_stream(response_stream)
 
         # ── Build tool_calls list in output_index order ─────────────
         tool_calls: List[Dict[str, Any]] = []

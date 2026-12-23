@@ -1839,6 +1839,21 @@ class TestPreserveSystemFalse:
                    if "UNVERIFIED-CACHE-FACT" in m["content"]]
         assert carried and carried[0].get("_unverified_recap")
 
+    def test_strip_internal_tags_makes_recap_provider_ready(self):
+        # Provenance tags are compactor-internal: once a recap is
+        # adopted into the live request history they must not reach
+        # the provider, matching what a resumed session renders.
+        recap = {"role": "system", "content": "summary",
+                 "_compacted": True, "_verified_recap": True,
+                 "_original_count": 3, "_iterative": True,
+                 "_focus_topic": "", "_fallback": True,
+                 "_llm_generated": True}
+        turn = {"role": "user", "content": "hi"}
+        messages = [recap, turn]
+        ContextCompactor.strip_internal_tags(messages)
+        assert recap == {"role": "system", "content": "summary"}
+        assert messages[0] is recap and messages[1] is turn
+
     def test_paraphrased_replacement_drops_exact_cache_copy(self):
         # Trusted cache reached the prompt via the hint, so a
         # paraphrasing callback still replaces the exact copy.

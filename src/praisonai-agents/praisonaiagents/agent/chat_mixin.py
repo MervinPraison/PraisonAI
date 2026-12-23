@@ -2265,6 +2265,10 @@ class ChatMixin:
                 raise
         
         from ..context.policy import CompactionRoute
+        # Recap provenance tags are compactor-internal; the live
+        # request history must match what resume renders.
+        from ..compaction.compactor import strip_internal_recap_tags
+        strip_internal_recap_tags(compacted_msgs)
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
     def _persist_compaction_checkpoint(self, result, messages=None, compacted=None, captured=None, compactor=None) -> None:
@@ -2520,6 +2524,10 @@ class ChatMixin:
                 raise
         
         from ..context.policy import CompactionRoute
+        # Recap provenance tags are compactor-internal; the live
+        # request history must match what resume renders.
+        from ..compaction.compactor import strip_internal_recap_tags
+        strip_internal_recap_tags(compacted_msgs)
         return CompactionRoute.COMPACT_NEEDED, compacted_msgs
 
     async def _apply_tool_truncation_async(self, messages, compactor, policy):
@@ -8346,6 +8354,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 else:
                     compacted_msgs, _cr = _compactor.compact(messages)
             
+            _compactor.strip_internal_tags(compacted_msgs)
             messages[:] = compacted_msgs  # in-place update so callers see the change
             logger.info(
                 f"[compaction] {self.name}: {_cr.original_tokens}→{_cr.compacted_tokens} tokens "
@@ -8428,6 +8437,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # If messages is the same object as chat_history, replace chat history
             # Otherwise, update the passed messages list in-place
+            _compactor.strip_internal_tags(compacted_msgs)
             if messages is self.chat_history:
                 self._replace_chat_history(compacted_msgs)
             else:

@@ -20,6 +20,32 @@ logger = logging.getLogger(__name__)
 #: Sentinel for "use the instance cache" vs an explicit ``None`` snapshot.
 _UNSET = object()
 
+#: Internal bookkeeping keys summary writers stamp on recap messages.
+_INTERNAL_TAG_KEYS = (
+    "_compacted", "_verified_recap", "_unverified_recap",
+    "_original_count", "_iterative", "_focus_topic",
+    "_fallback", "_llm_generated",
+)
+
+
+def strip_internal_recap_tags(messages: List[Dict[str, Any]]) -> None:
+    """Remove internal recap tags in place before provider use.
+
+    Provenance tags are compactor-internal, not provider payload: a
+    recap adopted into the live request history must not carry them
+    to the model API (the resumed history renders the same recap
+    without them, so live and resumed requests would otherwise
+    disagree). Identity is preserved (callers compare retained rows
+    by ``is``), and provenance is not lost where it matters: the
+    writing instance keeps it in its iterative cache, while a later
+    instance sees an untagged recap and treats it as unverified —
+    the same state a resumed session is in.
+    """
+    for msg in messages:
+        if isinstance(msg, dict):
+            for key in _INTERNAL_TAG_KEYS:
+                msg.pop(key, None)
+
 
 # Cache for the one-time offline-safe tiktoken probe (see estimate_tokens).
 # None = not yet probed; True/False = probe result. Guarded by a lock so a
@@ -1004,6 +1030,11 @@ class ContextCompactor:
         if unverified:
             return {"_unverified_recap": True}
         return {"_verified_recap": True}
+
+    @classmethod
+    def strip_internal_tags(cls, messages: List[Dict[str, Any]]) -> None:
+        """Remove internal recap tags in place before provider use."""
+        strip_internal_recap_tags(messages)
 
     def _summary_matches_cache(
         self, message: Dict[str, Any], cache: Any = _UNSET
