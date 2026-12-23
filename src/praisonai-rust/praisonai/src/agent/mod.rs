@@ -5,29 +5,40 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai_core::Agent;
+//! ```rust,no_run
+//! use praisonai::Agent;
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let agent = Agent::new()
 //!     .name("assistant")
 //!     .instructions("You are a helpful assistant")
-//!     .build();
+//!     .build()?;
 //!
 //! let response = agent.chat("Hello!").await?;
+//! # Ok(())
+//! # }
 //! ```
 
 mod builder;
+mod events;
+mod run;
+#[cfg(test)]
+mod tests;
 
 pub use builder::{AgentBuilder, AgentConfig};
+pub use events::{AgentEvent, AgentEventStream, RunOutput, ToolCallRecord};
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::llm::{LlmProvider, Message};
 use crate::memory::Memory;
-use crate::tools::{Tool, ToolRegistry, ToolResult};
+use crate::tools::{Tool, ToolRegistry};
+
+use events::Emitter;
+use run::{Engine, ToolLimits};
 
 /// The core Agent struct
 ///
@@ -41,16 +52,8 @@ pub struct Agent {
     id: String,
     /// Agent name
     name: String,
-    /// System instructions
-    instructions: String,
-    /// LLM provider
-    llm: Arc<dyn LlmProvider>,
-    /// Tool registry
-    tools: Arc<RwLock<ToolRegistry>>,
-    /// Memory
-    memory: Arc<RwLock<Memory>>,
-    /// Configuration
-    config: AgentConfig,
+    /// Everything a run needs, shared with the runs in progress
+    engine: Arc<Engine>,
 }
 
 impl Agent {
@@ -77,105 +80,74 @@ impl Agent {
 
     /// Get the instructions
     pub fn instructions(&self) -> &str {
-        &self.instructions
+        &self.engine.instructions
     }
 
     /// Get the LLM model name
     pub fn model(&self) -> &str {
-        self.llm.model()
+        self.engine.llm.model()
     }
 
     /// Chat with the agent (main entry point)
     ///
-    /// This is the primary method for interacting with an agent.
-    /// It handles the full conversation loop including tool calls.
+    /// Runs the full loop including tool calls and returns the answer text. Use
+    /// [`execute`](Self::execute) to also learn whether the answer was cut off,
+    /// what it cost and which tools ran.
     pub async fn chat(&self, prompt: &str) -> Result<String> {
-        // Build messages
-        let mut messages = vec![Message::system(&self.instructions)];
+        Ok(self.execute(prompt).await?.content)
+    }
 
-        // Add conversation history
-        {
-            let memory = self.memory.read().await;
-            let history = memory.history().await?;
-            messages.extend(history);
-        }
+    /// Run a prompt and return everything the run produced.
+    ///
+    /// The conversation history is only changed by a run that succeeds, and
+    /// then by the whole turn, tool calls and results included. Dropping the
+    /// future cancels the run and the tools it started. Runs on one agent may
+    /// overlap: each sees the history as it was when that run started.
+    ///
+    /// Problems with a tool call (unknown tool, unusable arguments, an error, a
+    /// timeout, a panic) are reported to the model, which can then correct
+    /// itself. A panic can only be caught where panics unwind: a binary built
+    /// with `panic = "abort"`, like this workspace's release profile, ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MaxIterations`](crate::Error::MaxIterations), which holds what
+    /// was done so far, if the model keeps calling tools; otherwise the error of
+    /// the model call or of the memory.
+    pub async fn execute(&self, prompt: &str) -> Result<RunOutput> {
+        Arc::clone(&self.engine)
+            .run(prompt.to_string(), Emitter::silent())
+            .await
+    }
 
-        // Add user message
-        let user_msg = Message::user(prompt);
-        messages.push(user_msg.clone());
-
-        // Store user message in memory
-        {
-            let mut memory = self.memory.write().await;
-            memory.store(user_msg).await?;
-        }
-
-        // Get tool definitions
-        let tool_defs = {
-            let tools = self.tools.read().await;
-            if tools.is_empty() {
-                None
-            } else {
-                Some(tools.definitions())
-            }
-        };
-
-        // Call LLM
-        let mut iterations = 0;
-        let max_iterations = self.config.max_iterations;
-
-        loop {
-            iterations += 1;
-            if iterations > max_iterations {
-                return Err(Error::agent(format!(
-                    "Max iterations ({}) exceeded",
-                    max_iterations
-                )));
-            }
-
-            let response = self.llm.chat(&messages, tool_defs.as_deref()).await?;
-
-            // If no tool calls, return the response
-            if response.tool_calls.is_empty() {
-                let assistant_msg = Message::assistant(&response.content);
-
-                // Store assistant message
-                {
-                    let mut memory = self.memory.write().await;
-                    memory.store(assistant_msg).await?;
-                }
-
-                return Ok(response.content);
-            }
-
-            // Handle tool calls
-            let mut assistant_msg = Message::assistant(&response.content);
-            assistant_msg.tool_calls = Some(response.tool_calls.clone());
-            messages.push(assistant_msg);
-
-            for tool_call in &response.tool_calls {
-                let args: serde_json::Value = serde_json::from_str(tool_call.arguments())
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-                let result = {
-                    let tools = self.tools.read().await;
-                    tools.execute(tool_call.name(), args).await
-                };
-
-                let tool_result = match result {
-                    Ok(r) => r,
-                    Err(e) => ToolResult::failure(tool_call.name(), e.to_string()),
-                };
-
-                let result_str = if tool_result.success {
-                    serde_json::to_string(&tool_result.value).unwrap_or_default()
-                } else {
-                    format!("Error: {}", tool_result.error.unwrap_or_default())
-                };
-
-                messages.push(Message::tool(&tool_call.id, result_str));
-            }
-        }
+    /// Run a prompt and report progress as it happens.
+    ///
+    /// This is the same run as [`execute`](Self::execute). It starts when the
+    /// stream is first polled, advances only while the stream is read, and is
+    /// cancelled when the stream is dropped. A successful stream ends with
+    /// [`AgentEvent::Completed`], a failed one with an error.
+    ///
+    /// ```rust,no_run
+    /// use futures::StreamExt;
+    /// use praisonai::{Agent, AgentEvent};
+    ///
+    /// # async fn demo() -> praisonai::Result<()> {
+    /// let agent = Agent::simple("Be brief")?;
+    /// let mut events = agent.execute_stream("Hello");
+    /// while let Some(event) = events.next().await {
+    ///     match event? {
+    ///         AgentEvent::TextDelta(text) => print!("{text}"),
+    ///         AgentEvent::Completed(output) => println!("\n{:?}", output.usage),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn execute_stream(&self, prompt: &str) -> AgentEventStream {
+        let engine = Arc::clone(&self.engine);
+        let prompt = prompt.to_string();
+        events::stream_run(|emitter| engine.run(prompt, emitter))
     }
 
     /// Start a conversation (alias for chat)
@@ -189,26 +161,29 @@ impl Agent {
     }
 
     /// Add a tool to the agent
+    ///
+    /// Tools may call this on their own agent; the model sees the new tool on
+    /// its next call.
     pub async fn add_tool(&self, tool: impl Tool + 'static) {
-        let mut tools = self.tools.write().await;
+        let mut tools = self.engine.tools.write().await;
         tools.register(tool);
     }
 
     /// Get the number of tools
     pub async fn tool_count(&self) -> usize {
-        let tools = self.tools.read().await;
+        let tools = self.engine.tools.read().await;
         tools.len()
     }
 
     /// Clear conversation memory
     pub async fn clear_memory(&self) -> Result<()> {
-        let mut memory = self.memory.write().await;
+        let mut memory = self.engine.memory.write().await;
         memory.clear().await
     }
 
     /// Get conversation history
     pub async fn history(&self) -> Result<Vec<Message>> {
-        let memory = self.memory.read().await;
+        let memory = self.engine.memory.read().await;
         memory.history().await
     }
 }
@@ -226,65 +201,33 @@ impl std::fmt::Debug for Agent {
         f.debug_struct("Agent")
             .field("id", &self.id)
             .field("name", &self.name)
-            .field("model", &self.llm.model())
+            .field("model", &self.engine.llm.model())
             .finish()
     }
 }
 
 // Internal constructor used by builder
 impl Agent {
-    pub(crate) fn from_builder(
+    fn from_builder(
         name: String,
         instructions: String,
         llm: Arc<dyn LlmProvider>,
         tools: ToolRegistry,
         memory: Memory,
         config: AgentConfig,
+        limits: ToolLimits,
     ) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
             name,
-            instructions,
-            llm,
-            tools: Arc::new(RwLock::new(tools)),
-            memory: Arc::new(RwLock::new(memory)),
-            config,
+            engine: Arc::new(Engine {
+                instructions,
+                llm,
+                tools: RwLock::new(tools),
+                memory: Arc::new(RwLock::new(memory)),
+                config,
+                limits,
+            }),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_agent_builder() {
-        let agent = Agent::new()
-            .name("test")
-            .instructions("Be helpful")
-            .build()
-            .unwrap();
-
-        assert_eq!(agent.name(), "test");
-        assert_eq!(agent.instructions(), "Be helpful");
-    }
-
-    #[tokio::test]
-    async fn chat_uses_the_injected_provider() {
-        let provider = Arc::new(crate::llm::MockLlmProvider::with_response("hello"));
-        let agent = Agent::new()
-            .llm_provider(provider.clone())
-            .build()
-            .unwrap();
-
-        assert_eq!(agent.chat("hi").await.unwrap(), "hello");
-        assert_eq!(agent.model(), "mock-model");
-        assert_eq!(provider.requests().len(), 1);
-    }
-
-    #[test]
-    fn test_default_agent() {
-        let agent = Agent::default();
-        assert!(!agent.id().is_empty());
     }
 }

@@ -85,7 +85,9 @@ pub mod workflows;
 pub mod parity;
 
 // Re-export core types for simple API
-pub use agent::{Agent, AgentBuilder, AgentConfig};
+pub use agent::{
+    Agent, AgentBuilder, AgentConfig, AgentEvent, AgentEventStream, RunOutput, ToolCallRecord,
+};
 pub use config::{
     // Feature configs
     AutonomyConfig,

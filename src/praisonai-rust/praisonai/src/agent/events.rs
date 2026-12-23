@@ -1,0 +1,129 @@
+//! What a run reports: its final output, and typed events while it is going.
+
+use std::future::Future;
+use std::task::Poll;
+
+use futures::stream::{self, BoxStream};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::error::Result;
+use crate::llm::Usage;
+use crate::tools::ToolResult;
+
+/// Everything one agent run produced.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct RunOutput {
+    /// The text of the last model reply.
+    pub content: String,
+    /// Why the last model reply ended, as the provider named it. `"length"`
+    /// means `content` was cut off at the token limit.
+    pub finish_reason: Option<String>,
+    /// Tokens summed over the model calls that reported usage, or `None` if
+    /// none did.
+    pub usage: Option<Usage>,
+    /// Number of model calls made.
+    pub iterations: usize,
+    /// Every tool call the model asked for, in order, including the ones that
+    /// failed or were not run.
+    pub tool_calls: Vec<ToolCallRecord>,
+}
+
+/// A tool call the model asked for, and what came of it.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ToolCallRecord {
+    /// Call ID. Unique within one model reply, also when the provider sent
+    /// none or repeated one.
+    pub id: String,
+    /// The arguments used. Arguments that could not be parsed are kept as the
+    /// raw string.
+    pub arguments: Value,
+    /// Tool name and outcome. A call that was not run is a failure that says why.
+    pub result: ToolResult,
+}
+
+/// Progress of a streamed run. See [`Agent::execute_stream`](super::Agent::execute_stream).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum AgentEvent {
+    /// More text from the model. Text can also come before tool calls.
+    TextDelta(String),
+    /// A tool is about to run. Tools of one reply can run at the same time, so
+    /// match events by `id`.
+    ToolStarted {
+        /// Call ID, the same as in the matching `ToolFinished`.
+        id: String,
+        /// Tool name.
+        name: String,
+        /// The arguments the tool receives.
+        arguments: Value,
+    },
+    /// A tool call is settled. A call that was rejected without running
+    /// (unknown tool, unusable arguments) has no `ToolStarted`.
+    ToolFinished(ToolCallRecord),
+    /// The run succeeded. Always the last event of a successful stream.
+    Completed(RunOutput),
+}
+
+/// Stream returned by [`Agent::execute_stream`](super::Agent::execute_stream).
+pub type AgentEventStream = BoxStream<'static, Result<AgentEvent>>;
+
+/// Where the loop reports progress: a stream's reader, or nobody.
+#[derive(Clone)]
+pub(super) struct Emitter(Option<mpsc::Sender<AgentEvent>>);
+
+impl Emitter {
+    /// For runs that nobody watches.
+    pub(super) fn silent() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn is_watched(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Report an event, waiting until the reader has room for it. The event is
+    /// only built when somebody is watching.
+    pub(super) async fn emit(&self, event: impl FnOnce() -> AgentEvent + Send) {
+        if let Some(sender) = &self.0 {
+            // The reader and the run are dropped together, so this cannot fail
+            // while the run is still being polled.
+            let _ = sender.send(event()).await;
+        }
+    }
+}
+
+/// Turn a run into a stream of its events.
+///
+/// The run is polled by the stream itself, not by a background task, so it
+/// advances only while it is read and dropping the stream cancels it.
+pub(super) fn stream_run<F>(start: impl FnOnce(Emitter) -> F) -> AgentEventStream
+where
+    F: Future<Output = Result<RunOutput>> + Send + 'static,
+{
+    let (sender, mut events) = mpsc::channel(1);
+    let mut run = Some(Box::pin(start(Emitter(Some(sender)))));
+    let mut last = None;
+
+    Box::pin(stream::poll_fn(move |cx| loop {
+        // Deliver what was reported before the outcome of the run.
+        match events.poll_recv(cx) {
+            Poll::Ready(Some(event)) => return Poll::Ready(Some(Ok(event))),
+            Poll::Ready(None) if run.is_none() => return Poll::Ready(last.take()),
+            Poll::Pending if run.is_none() => return Poll::Pending,
+            _ => {}
+        }
+        if let Some(active) = run.as_mut() {
+            match active.as_mut().poll(cx) {
+                Poll::Ready(outcome) => {
+                    last = Some(outcome.map(AgentEvent::Completed));
+                    run = None;
+                }
+                // It may have reported something before it had to wait.
+                Poll::Pending => return events.poll_recv(cx).map(|event| event.map(Ok)),
+            }
+        }
+    }))
+}

@@ -3,23 +3,29 @@
 //! Provides a fluent API for constructing agents.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::config::MemoryConfig;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::llm::{LlmConfig, LlmProvider, OpenAiProvider};
 use crate::memory::Memory;
 use crate::tools::{Tool, ToolRegistry};
 
+use super::run::ToolLimits;
 use super::Agent;
 
 /// Configuration for an agent
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Maximum iterations for tool calling loop
+    /// Most model calls one run may make
     pub max_iterations: usize,
-    /// Enable verbose output
+    /// Accepted for compatibility. A single agent has no output of its own, so
+    /// this has no effect; use `Agent::execute_stream` to follow a run.
     pub verbose: bool,
-    /// Enable streaming
+    /// Whether `Agent::execute_stream` asks the provider to stream. When off,
+    /// each model reply arrives as one text delta, which works with endpoints
+    /// that cannot stream. `chat` and `execute` never stream, as nobody would
+    /// see the pieces.
     pub stream: bool,
 }
 
@@ -53,6 +59,7 @@ pub struct AgentBuilder {
     tools: Vec<Box<dyn Tool>>,
     memory_config: MemoryConfig,
     config: AgentConfig,
+    limits: ToolLimits,
 }
 
 impl AgentBuilder {
@@ -67,6 +74,7 @@ impl AgentBuilder {
             tools: Vec::new(),
             memory_config: MemoryConfig::default(),
             config: AgentConfig::default(),
+            limits: ToolLimits::default(),
         }
     }
 
@@ -165,26 +173,82 @@ impl AgentBuilder {
         self
     }
 
-    /// Set max iterations for tool calling
+    /// Set the most model calls one run may make (default 10, at least 1).
+    ///
+    /// A run that needs more fails with `Error::MaxIterations`.
     pub fn max_iterations(mut self, max: usize) -> Self {
         self.config.max_iterations = max;
         self
     }
 
-    /// Enable verbose output
+    /// Set how many tool calls of one model reply may run at the same time
+    /// (default 5). Use 1 to run them one after another, in the order given.
+    pub fn max_parallel_tools(mut self, max: usize) -> Self {
+        self.limits.max_parallel = max;
+        self
+    }
+
+    /// Limit how long one tool call may take (default: no limit).
+    ///
+    /// The model is told about the timeout and the run goes on. The tool is
+    /// stopped at its next `.await`; one that blocks its thread cannot be
+    /// stopped, and on a single-thread runtime also delays the timeout.
+    pub fn tool_timeout(mut self, limit: Duration) -> Self {
+        self.limits.timeout = Some(limit);
+        self
+    }
+
+    /// Has no effect on a single agent. See [`AgentConfig::verbose`].
     pub fn verbose(mut self, enabled: bool) -> Self {
         self.config.verbose = enabled;
         self
     }
 
-    /// Enable/disable streaming
+    /// Enable/disable provider streaming. See [`AgentConfig::stream`].
     pub fn stream(mut self, enabled: bool) -> Self {
         self.config.stream = enabled;
         self
     }
 
+    /// Reject settings that can only fail later, at the first model call.
+    fn validate(&self) -> Result<()> {
+        if self.config.max_iterations == 0 {
+            return Err(Error::config("max_iterations must be at least 1"));
+        }
+        if self.limits.max_parallel == 0 {
+            return Err(Error::config("max_parallel_tools must be at least 1"));
+        }
+        if self.limits.timeout.is_some_and(|limit| limit.is_zero()) {
+            return Err(Error::config("tool_timeout must be longer than zero"));
+        }
+        // An injected provider brings its own model settings.
+        if self.provider.is_none() {
+            let llm = &self.llm_config;
+            if llm.model.trim().is_empty() {
+                return Err(Error::config("the model name must not be blank"));
+            }
+            // Written so that NaN is rejected too.
+            if !(0.0..=2.0).contains(&llm.temperature) {
+                return Err(Error::config(format!(
+                    "temperature must be between 0 and 2, got {}",
+                    llm.temperature
+                )));
+            }
+            if llm.max_tokens == Some(0) {
+                return Err(Error::config("max_tokens must be at least 1"));
+            }
+        }
+        Ok(())
+    }
+
     /// Build the agent
+    ///
+    /// # Errors
+    ///
+    /// `Error::Config` for settings that cannot work, such as a blank model, a
+    /// temperature outside 0 to 2, or a limit of zero.
     pub fn build(self) -> Result<Agent> {
+        self.validate()?;
         let name = self.name.unwrap_or_else(|| "agent".to_string());
         let instructions = self
             .instructions
@@ -215,6 +279,7 @@ impl AgentBuilder {
             tool_registry,
             memory,
             self.config,
+            self.limits,
         ))
     }
 }
@@ -276,5 +341,39 @@ mod tests {
         assert_eq!(agent.name(), "test-agent");
         assert_eq!(agent.instructions(), "Be concise");
         assert_eq!(agent.model(), "gpt-4");
+    }
+
+    #[test]
+    fn build_rejects_settings_that_cannot_work() {
+        use std::time::Duration;
+        let bad: Vec<(&str, AgentBuilder)> = vec![
+            ("max_iterations", AgentBuilder::new().max_iterations(0)),
+            (
+                "max_parallel_tools",
+                AgentBuilder::new().max_parallel_tools(0),
+            ),
+            (
+                "tool_timeout",
+                AgentBuilder::new().tool_timeout(Duration::ZERO),
+            ),
+            ("model", AgentBuilder::new().model("  ")),
+            ("temperature", AgentBuilder::new().temperature(f32::NAN)),
+            ("temperature", AgentBuilder::new().temperature(-0.1)),
+            ("temperature", AgentBuilder::new().temperature(2.1)),
+            ("max_tokens", AgentBuilder::new().max_tokens(0)),
+        ];
+        for (setting, builder) in bad {
+            match builder.build() {
+                Err(Error::Config(message)) => assert!(message.contains(setting), "{message}"),
+                other => panic!("{setting} was accepted: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn model_settings_are_not_checked_for_an_injected_provider() {
+        let provider = Arc::new(crate::llm::MockLlmProvider::new());
+        let builder = AgentBuilder::new().llm_provider(provider).model("");
+        assert!(builder.build().is_ok());
     }
 }
