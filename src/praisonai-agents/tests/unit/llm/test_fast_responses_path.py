@@ -197,6 +197,113 @@ def test_edits_show_wherever_the_sdk_shows_them(monkeypatch, transport):  # noqa
     _same_object(sdk, fast)
 
 
+@pytest.mark.parametrize("edit", [
+    lambda r: setattr(r, "output", [r.output[1]]),
+    lambda r: setattr(r.output[1], "content", [r.output[1].content[0]]),
+    lambda r: (setattr(r, "output", list(r.output)), setattr(r.output[1], "content", r.output[1].content[:1])),
+], ids=["output", "content", "both"])
+def test_reassigned_items_read_as_on_the_sdk_object(monkeypatch, transport, edit):  # noqa: F811
+    """A view put back into its own parent: building either must not need the other built."""
+    body = response(REASONING, message(text_part("a"), text_part("b")))
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, [(200, {}, body)], _create)
+    for obj in (sdk, fast):
+        edit(obj)
+    assert sdk.model_dump() == fast.model_dump() and fast.tools[0].name == "get_weather"
+    _same_object(sdk, fast)
+
+
+def test_shallow_copies_share_fields_not_read_before(monkeypatch, transport):  # noqa: F811
+    body = response(REASONING, message(text_part("a", annotations=[CITATION])))
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, [(200, {}, body)], _create)
+    for obj in (sdk, fast):
+        other, item, part = copy.copy(obj), copy.copy(obj.output[0]), copy.copy(obj.output[1].content[0])
+        other.tools[0].name = "renamed"
+        other.metadata["x"] = "1"
+        other.model = "only the copy"
+        item.summary[0].text = "edited"
+        part.annotations[0].title = "edited"
+    assert fast.tools[0].name == sdk.tools[0].name == "renamed"
+    assert fast.metadata == sdk.metadata == {"team": "a", "x": "1"}
+    assert fast.output[0].summary[0].text == fast.output[1].content[0].annotations[0].title == "edited"
+    _same_object(sdk, fast)
+
+
+@pytest.mark.parametrize("headers", [{"x-request-id": "req_1"}, {}])
+@pytest.mark.parametrize("api", ["responses", "chat", "chat as an SDK object"])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_id_reads_as_on_the_sdk_object(monkeypatch, transport, use_async, api, headers):  # noqa: F811
+    body = ANSWERS["text"] if api == "responses" else completion()
+    if api == "chat as an SDK object":  # logprobs have no view
+        body["choices"][0]["logprobs"] = {"content": [], "refusal": None}
+
+    def run(url):
+        client = OpenAIClient(base_url=url)
+        client = client.async_client if use_async else client.sync_client
+        if api == "responses":
+            result = client.responses.create(model=MODEL, input="hi")
+        else:
+            result = client.chat.completions.create(model=MODEL, messages=[{"role": "user", "content": "hi"}])
+
+        async def wait():
+            return await result
+        return asyncio.run(wait()) if use_async else result
+    (sdk, _), (fast, _) = _both(monkeypatch, transport, [(200, headers, body)], run)
+    assert isinstance(fast, _fast_views.FastView) is (api != "chat as an SDK object")
+    for obj in (sdk, fast):
+        for same in (obj, copy.copy(obj), copy.deepcopy(obj), pickle.loads(pickle.dumps(obj)), obj.model_copy()):
+            assert same._request_id == headers.get("x-request-id")
+        assert not hasattr(obj.usage, "_request_id")  # only the answer itself has one
+        assert "_request_id" not in obj.model_dump() and "request_id" not in str(obj)
+    assert sdk == fast and str(sdk) == str(fast)
+
+
+@pytest.mark.parametrize("read_first", [None, "base_url"])
+@pytest.mark.parametrize("call", [
+    lambda c: c.responses.retrieve("resp_1"), lambda c: c.responses.parse(model=MODEL, input="x"),
+    lambda c: c.chat.completions.parse(model=MODEL, messages=[]), lambda c: c.chat.completions.list(),
+], ids=["responses.retrieve", "responses.parse", "chat.completions.parse", "chat.completions.list"])
+def test_closed_async_client_sends_nothing(monkeypatch, transport, call, read_first):  # noqa: F811
+    """Closed before any SDK client existed: one built for this call would be open."""
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, ANSWERS["text"])])
+    server.server.RequestHandlerClass.do_GET = server.server.RequestHandlerClass.do_POST
+
+    async def go():
+        client = OpenAIClient(base_url=server.url).async_client
+        await client.close()
+        if read_first:
+            getattr(client, read_first)  # builds the SDK client
+        with pytest.raises(RuntimeError, match="closed"):
+            await call(client)
+    try:
+        asyncio.run(go())
+    finally:
+        server.close()
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("registry,attr", [
+    ("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")])
+def test_hook_waiting_for_the_sdk_responses_resource_is_noticed(monkeypatch, transport, registry, attr):  # noqa: F811
+    """openai loads it on first use, maybe long after openai itself and Chat Completions."""
+    import types
+    import openai.resources.chat.completions  # noqa: F401 - loaded, as after a chat call on the SDK route
+    name = "openai.resources.responses.responses"
+    _set_mode(monkeypatch, True)
+    server = ScriptedServer([(200, {}, ANSWERS["text"])])
+    try:
+        for hooks, native in (({}, 1), ({name: [print]}, 0)):
+            transport.calls.clear()
+            with monkeypatch.context() as patched:
+                patched.delitem(sys.modules, name, raising=False)
+                patched.setitem(sys.modules, registry, types.SimpleNamespace(**{attr: hooks}))
+                assert not _fast_client._sdk_patched()  # Chat Completions calls are not held up by it
+                assert _create(server.url).id == "resp_1"
+            assert len(transport.calls) == native
+    finally:
+        server.close()
+
+
 def test_output_items_replay_as_input(monkeypatch, transport):  # noqa: F811
     def run(url):
         client = OpenAIClient(base_url=url).sync_client

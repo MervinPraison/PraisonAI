@@ -183,7 +183,8 @@ class FastView:
     included, show up wherever the SDK object would show them.
     """
 
-    __slots__ = ("_raw", "_kind", "_tree", "_origin", "_kids")
+    # _request_id is set on an answer only, as by the SDK; it is no field, so dumps leave it out
+    __slots__ = ("_raw", "_kind", "_tree", "_origin", "_kids", "_request_id")
 
     __hash__ = None  # unhashable, like the SDK's models
 
@@ -225,6 +226,8 @@ class FastView:
         raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
 
     def __setattr__(self, name, value):
+        if name == "_request_id":
+            return object.__setattr__(self, name, value)
         if name.startswith("_"):
             raise AttributeError(name)
         self._tree.forget(self._raw, name)
@@ -233,7 +236,8 @@ class FastView:
 
     def __reduce__(self):
         self._tree.flush()
-        return type(self), (self._raw, self._kind, self._tree, self._origin)
+        state = (None, {"_request_id": self._request_id}) if hasattr(self, "_request_id") else None
+        return type(self), (self._raw, self._kind, self._tree, self._origin), state
 
     def __copy__(self):
         """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
@@ -243,6 +247,8 @@ class FastView:
         self._tree.flush()
         new = type(self)(dict(self._raw), self._kind, self._tree, self._origin)  # same tree: shared edits count
         object.__setattr__(new, "_kids", dict(self._kids))
+        if hasattr(self, "_request_id"):
+            new._request_id = self._request_id
         for name, value in new._kids.items():
             if isinstance(value, list) and _CHILD.get((self._kind, name)):
                 self._tree.lists.append((new._raw, name, value))
@@ -282,7 +288,10 @@ class FastView:
         # Built afresh each time: a list assigned to a field can be edited in place with no
         # signal back to the view, so a cached object could show stale fields.
         self._tree.flush()
-        return build_sdk_object(to_sdk(self._raw), self._sdk_class())  # assigned views become SDK objects
+        built = build_sdk_object(to_sdk(self._raw), self._sdk_class())  # assigned views become SDK objects
+        if hasattr(self, "_request_id"):
+            built._request_id = self._request_id
+        return built
 
     def __repr__(self):
         return repr(self._sdk_object())
@@ -314,6 +323,12 @@ class ResponseView(FastView):
             raw[name] = self._kids[name] = value  # keep what was handed out, so edits to it count
         return value
 
+    def __copy__(self):
+        for name, value in list(self._raw.items()):  # as for nested views: hand these out now, to share them
+            if isinstance(value, (dict, list)) and name not in self._kids:
+                getattr(self, name)
+        return super().__copy__()
+
     def __eq__(self, other):
         same = super().__eq__(other)
         if same is False and isinstance(other, ResponseView) and self._kind == other._kind:
@@ -327,7 +342,8 @@ class ResponseView(FastView):
             from openai.types.responses import Response
             return Response
         parent, name = self._origin
-        annotation = type(parent._sdk_object()).model_fields[name].annotation
+        # not from the parent's SDK object: building that builds this one, if it was assigned to the parent
+        annotation = _model_for(parent._sdk_class(), parent._raw).model_fields[name].annotation
         return _item_type(annotation) if (parent._kind, name) in _LISTS else annotation
 
 

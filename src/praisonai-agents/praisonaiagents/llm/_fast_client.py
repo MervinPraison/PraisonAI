@@ -168,18 +168,19 @@ def _hooked_loader(name):
     return package not in sys.stdlib_module_names and package not in _PLAIN_LOADERS
 
 
-def _sdk_patched():
+def _sdk_patched(resource="openai.resources.chat.completions"):
     """True when the SDK or its http client was replaced, wrapped or mocked (keep its route).
 
     Runs per request and imports nothing: a module that is not loaded can only
     have a patch waiting in an import hook. Classes already found unpatched only
     have their attributes and code compared with those seen then, so patches
-    applied or removed later are noticed.
+    applied or removed later are noticed. ``resource`` is the SDK module whose
+    ``create`` the call would use.
     """
     global _unpatched
     import sys
-    # openai loads its resources lazily, so a hook can still wait for them once openai is loaded
-    if "openai.resources.chat.completions" not in sys.modules and _import_hooked():
+    # openai loads its resources lazily, so a hook can still wait for one once openai is loaded
+    if resource not in sys.modules and _import_hooked():
         return True  # the SDK route loads it; from then on its classes are checked
     roots = []
     for module_name, class_names in _PATCH_POINTS.items():
@@ -421,20 +422,21 @@ _sleep = time.sleep  # tests replace this, not time.sleep for the whole process
 class _Endpoint:
     """One ``create`` call this path can send."""
 
-    __slots__ = ("path", "fields", "required", "parse", "sdk_resource")
+    __slots__ = ("path", "fields", "required", "parse", "sdk_resource", "sdk_module")
 
-    def __init__(self, path, fields, required, parse, sdk_resource):
+    def __init__(self, path, fields, required, parse, sdk_resource, sdk_module):
         self.path = path
         self.fields = fields
         self.required = frozenset(required)
         self.parse = parse  # decoded JSON -> what the SDK's create returns
         self.sdk_resource = sdk_resource  # SDK client -> the resource holding ``create``
+        self.sdk_module = sdk_module  # the module that defines that resource; a key of _PATCH_POINTS
 
 
 _CHAT = _Endpoint("chat/completions", _CHAT_FIELDS, ("model", "messages"), parse_completion,
-                  lambda client: client.chat.completions)
+                  lambda client: client.chat.completions, "openai.resources.chat.completions")
 _RESPONSES = _Endpoint("responses", _RESPONSES_FIELDS, ("model", "input"), parse_response,
-                       lambda client: client.responses)
+                       lambda client: client.responses, "openai.resources.responses.responses")
 
 
 class _Resource:
@@ -450,7 +452,7 @@ class _Resource:
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
-        value = getattr(self._endpoint.sdk_resource(self._owner._sdk()), name)
+        value = getattr(self._endpoint.sdk_resource(self._owner._open_sdk()), name)
         if not inspect.ismethod(value):
             return value
 
@@ -466,7 +468,7 @@ class _Chat:
         self.completions = _Resource(owner, _CHAT)
 
     def __getattr__(self, name):
-        return getattr(self._owner._sdk().chat, name)
+        return getattr(self._owner._open_sdk().chat, name)
 
 
 # Options the SDK stores unchanged; base_url and timeout come back normalised, so they read from it.
@@ -530,13 +532,18 @@ class _FastClientBase:
                 self._sdk_client = client
             return self._sdk_client
 
+    def _open_sdk(self):
+        """The SDK client for anything this path does not do itself; after close() it must not send."""
+        client = self._sdk_client
+        if self._closed and isinstance(self, AsyncFastOpenAIClient) and (client is None or not client.is_closed()):
+            # closed before any SDK client existed: one built since would be open (close() is async)
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        return self._sdk()
+
     def __getattr__(self, name):
         if name.startswith("_") or (name == "aclose" and self._sdk_client is None):
             raise AttributeError(name)  # AsyncOpenAI has no aclose; don't build one to find out
-        if self._closed and self._sdk_client is None and isinstance(self, AsyncFastOpenAIClient):
-            # closed before any SDK client existed: one built now would be open (close() is async)
-            raise RuntimeError("Cannot send a request, as the client has been closed.")
-        return getattr(self._sdk(), name)
+        return getattr(self._open_sdk(), name)
 
     def is_closed(self):
         """True after :meth:`close`, as on the SDK client."""
@@ -562,7 +569,7 @@ class _FastClientBase:
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise _Ineligible("max_retries")  # the SDK rejects or reads it its own way
         url = _escape_url((base if base.endswith("/") else base + "/") + endpoint.path)
-        reason = _env_reason(transport) or (_sdk_patched() and "patched openai SDK") \
+        reason = _env_reason(transport) or (_sdk_patched(endpoint.sdk_module) and "patched openai SDK") \
             or (hasattr(transport, "env_reason") and transport.env_reason(url))
         if reason:
             raise _Ineligible(reason)
@@ -592,7 +599,10 @@ class _FastClientBase:
             raise err_cls(request=request) from cause
         status, headers, body = outcome
         if 200 <= status < 300:
-            return _parse(headers, body, endpoint.parse)
+            result = _parse(headers, body, endpoint.parse)
+            if isinstance(result, FastView) or hasattr(type(result), "model_fields"):  # not plain JSON or text
+                result._request_id = _header(headers, "x-request-id")  # as the SDK does
+            return result
         tools = _sdk_tools()
         hx = tools.hx
         response = hx.Response(status, headers=list(headers.items()) if isinstance(headers, dict) else list(headers),
@@ -682,10 +692,14 @@ class AsyncFastOpenAIClient(_FastClientBase):
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
 
 
+def _header(headers, name, default=None):
+    items = headers.items() if isinstance(headers, dict) else headers
+    return next((v for k, v in items if k.lower() == name), default)
+
+
 def _parse(headers, body, parse=parse_completion):
     """What the SDK returns for a 2xx body: its object (a view when one fits), or the text."""
-    items = headers.items() if isinstance(headers, dict) else headers
-    content_type, *params = next((v for k, v in items if k.lower() == "content-type"), "*").split(";")
+    content_type, *params = _header(headers, "content-type", "*").split(";")
     if content_type.strip().endswith("json"):
         return parse(json.loads(body))  # invalid JSON raises, as in the SDK
     try:
