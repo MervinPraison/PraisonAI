@@ -110,19 +110,21 @@ def test_display_tier_configures_channel_streaming(entry, tier, options, expecte
             assert adapter.streaming_config.min_interval == options["min_interval"]
 
 
+@pytest.mark.parametrize("tier", ["edit", "work"])
 @pytest.mark.parametrize(
     "display, streaming, expected",
     [
         ({"streaming": "off"}, None, "off"),
         ({"streaming": "progress", "platforms": {"DISPLAY_TEST": {"streaming": "off"}}}, None, "off"),
         ({"streaming": "off"}, {"mode": "draft"}, "draft"),
+        ({"streaming": "progress"}, {"mode": "off"}, "off"),
     ],
 )
-def test_gateway_applies_display_overrides_to_a_registered_channel(display, streaming, expected):
+def test_gateway_applies_display_overrides_to_a_registered_channel(tier, display, streaming, expected):
     class Descriptor:
         config_fields = []
         system_prompt_hint = ""
-        display_tier = "edit"
+        display_tier = tier
 
     register_platform("display_test", _StreamingChannelBot, descriptor=Descriptor())
     gateway = _gateway_with_agent()

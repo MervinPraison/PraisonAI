@@ -401,6 +401,8 @@ def resolve_display_policy(
             treated as empty.
         registered_tier: Default tier declared by a third-party channel.
             Built-in tiers take precedence. Unknown tier names are ignored.
+            A registered work channel uses progress streaming for inline tool
+            activity by default. An explicit streaming mode takes precedence.
 
     Returns:
         The resolved :class:`DisplayPolicy`.
@@ -411,7 +413,8 @@ def resolve_display_policy(
     policy = DisplayPolicy()
 
     # Layer 3: platform-tier default.
-    tier = _PLATFORM_TIERS.get((platform or "").lower()) or registered_tier
+    builtin_tier = _PLATFORM_TIERS.get((platform or "").lower())
+    tier = builtin_tier or registered_tier
     if isinstance(tier, str) and tier in _TIER_DEFAULTS:
         policy = _merge_policy(policy, _TIER_DEFAULTS[tier].to_dict())
 
@@ -423,10 +426,25 @@ def resolve_display_policy(
 
     # Layer 1: explicit platform override.
     platforms = display.get("platforms") or {}
-    if isinstance(platforms, dict):
-        platform_overrides = _lookup_platform(platforms, platform)
+    platform_overrides = _lookup_platform(platforms, platform) if isinstance(platforms, dict) else None
+    if isinstance(platform_overrides, dict):
+        policy = _merge_policy(policy, platform_overrides)
+
+    # Registered work adapters use the shared progress streamer. Resolve the
+    # default here, where explicit display settings are still distinguishable.
+    if (
+        builtin_tier is None
+        and tier == "work"
+        and policy.streaming == "off"
+        and policy.tool_progress == "inline"
+    ):
+        explicit_mode = _coerce_choice(global_overrides.get("streaming"), _DISPLAY_STREAMING, "")
         if isinstance(platform_overrides, dict):
-            policy = _merge_policy(policy, platform_overrides)
+            explicit_mode = _coerce_choice(
+                platform_overrides.get("streaming"), _DISPLAY_STREAMING, explicit_mode,
+            )
+        if not explicit_mode:
+            policy.streaming = "progress"
 
     return policy
 

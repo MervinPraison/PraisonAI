@@ -343,10 +343,7 @@ def channel_streaming_defaults(
         return None
 
     policy = resolve_display_policy(platform, display, registered_tier=tier)
-    mode = policy.streaming
-    if mode == "off" and policy.tool_progress == "inline":
-        mode = "progress"
-    return {"mode": mode, **options, "show_tool_progress": policy.tool_progress == "inline"}
+    return {"mode": policy.streaming, **options, "show_tool_progress": policy.tool_progress == "inline"}
 
 
 def configure_channel_streaming(
