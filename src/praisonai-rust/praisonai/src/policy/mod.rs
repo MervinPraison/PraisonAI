@@ -2,19 +2,40 @@
 //!
 //! Provides policy engine for controlling agent behavior.
 //!
+//! # How rules combine
+//!
+//! Rules run in priority order, highest first, and each one sees the text as
+//! redacted by the rules before it. The most severe action wins: `Block`, then
+//! `RequireApproval`, `Redact`, `Warn`. `Allow` and `Log` never exempt content
+//! from another rule. To block on something that is also redacted, give the
+//! blocking rule the higher priority.
+//!
+//! A rule that cannot be evaluated (invalid pattern, empty keyword) blocks
+//! everything. Use [`PolicyEngine::try_add_rule`] to get an error instead.
+//!
 //! # Example
 //!
-//! ```ignore
+//! ```
 //! use praisonai::policy::{PolicyEngine, PolicyRule, PolicyAction};
 //!
 //! let mut engine = PolicyEngine::new();
-//! engine.add_rule(PolicyRule::new("no-pii")
+//! engine.try_add_rule(PolicyRule::new("no-pii")
 //!     .pattern(r"\b\d{3}-\d{2}-\d{4}\b")
-//!     .action(PolicyAction::Block));
+//!     .action(PolicyAction::Block))?;
+//! assert!(!engine.check("SSN 123-45-6789").passed);
+//! # Ok::<(), praisonai::Error>(())
 //! ```
+//!
+//! The engine is also a [`Hook`], so it can guard an agent's tools and model
+//! calls: `registry.add_async_hook(HookEvent::BeforeTool, engine)`.
 
+use crate::error::{Error, Result};
+use crate::hooks::{Hook, HookEvent, HookInput, HookResult};
+use async_trait::async_trait;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 // =============================================================================
 // POLICY ACTION
@@ -107,11 +128,93 @@ impl PolicyResult {
             modified_content: Some(modified.into()),
         }
     }
+
+    /// Take over `other` if its action is more severe. Its content is left
+    /// out: it covers only the part that `other` was about.
+    fn raise_to(&mut self, other: PolicyResult) {
+        if severity(other.action) > severity(self.action) {
+            *self = PolicyResult {
+                modified_content: None,
+                ..other
+            };
+        }
+    }
 }
 
 // =============================================================================
 // POLICY RULE
 // =============================================================================
+
+/// The compiled form of a rule's pattern and keywords.
+#[derive(Debug)]
+struct Matchers {
+    pattern: Option<Regex>,
+    keywords: Vec<Regex>,
+}
+
+impl Matchers {
+    fn compile(rule: &PolicyRule) -> std::result::Result<Self, String> {
+        let pattern = rule
+            .pattern
+            .as_deref()
+            .map(Regex::new)
+            .transpose()
+            .map_err(|e| format!("policy rule '{}' has an invalid pattern: {e}", rule.name))?;
+        let keywords = rule
+            .keywords
+            .iter()
+            .map(|keyword| {
+                if keyword.is_empty() {
+                    return Err(format!("policy rule '{}' has an empty keyword", rule.name));
+                }
+                // One case-insensitive regex both finds and redacts, so what
+                // is found is always what gets redacted.
+                RegexBuilder::new(&regex::escape(keyword))
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("policy rule '{}': {e}", rule.name))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Self { pattern, keywords })
+    }
+
+    fn is_match(&self, content: &str) -> bool {
+        self.pattern
+            .iter()
+            .chain(&self.keywords)
+            .any(|re| re.is_match(content))
+    }
+
+    /// Replace every match. Matches are all found in the original text and
+    /// overlapping ones are merged, so no part of one is left behind.
+    fn redact(&self, content: &str, replacement: &str) -> String {
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        for captures in self.pattern.iter().flat_map(|re| re.captures_iter(content)) {
+            if let Some(found) = captures.get(0) {
+                let mut text = String::new();
+                captures.expand(replacement, &mut text);
+                spans.push((found.start(), found.end(), text));
+            }
+        }
+        for found in self.keywords.iter().flat_map(|re| re.find_iter(content)) {
+            spans.push((found.start(), found.end(), replacement.to_string()));
+        }
+        spans.retain(|(start, end, _)| start < end);
+        spans.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+
+        let mut result = String::with_capacity(content.len());
+        let mut done = 0;
+        for (start, end, text) in spans {
+            if start >= done {
+                result.push_str(&content[done..start]);
+                result.push_str(&text);
+            }
+            done = done.max(end);
+        }
+        result.push_str(&content[done..]);
+        result
+    }
+}
 
 /// A policy rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +225,7 @@ pub struct PolicyRule {
     pub description: Option<String>,
     /// Pattern to match (regex)
     pub pattern: Option<String>,
-    /// Keywords to match
+    /// Keywords to match, in any case
     pub keywords: Vec<String>,
     /// Action to take
     pub action: PolicyAction,
@@ -130,7 +233,8 @@ pub struct PolicyRule {
     pub enabled: bool,
     /// Priority (higher = checked first)
     pub priority: i32,
-    /// Replacement text for redaction
+    /// Replacement text for redaction. For `pattern` matches, `$1` or
+    /// `${name}` inserts a capture group; write `$$` for a dollar sign.
     pub replacement: Option<String>,
 }
 
@@ -195,77 +299,57 @@ impl PolicyRule {
         self.enabled = false;
     }
 
-    /// Check if content matches this rule.
+    /// Check that the rule can be evaluated.
+    pub fn validate(&self) -> Result<()> {
+        Matchers::compile(self).map(|_| ()).map_err(Error::config)
+    }
+
+    /// Check if content matches this rule. A rule that cannot be evaluated
+    /// matches everything.
     pub fn matches(&self, content: &str) -> bool {
-        if !self.enabled {
-            return false;
-        }
-
-        // Check pattern
-        if let Some(ref pattern) = self.pattern {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                if re.is_match(content) {
-                    return true;
-                }
-            }
-        }
-
-        // Check keywords
-        let content_lower = content.to_lowercase();
-        for keyword in &self.keywords {
-            if content_lower.contains(&keyword.to_lowercase()) {
-                return true;
-            }
-        }
-
-        false
+        self.enabled && Matchers::compile(self).map_or(true, |m| m.is_match(content))
     }
 
     /// Apply the rule to content.
     pub fn apply(&self, content: &str) -> PolicyResult {
-        if !self.matches(content) {
+        self.apply_with(&Matchers::compile(self), content)
+    }
+
+    fn apply_with(
+        &self,
+        matchers: &std::result::Result<Matchers, String>,
+        content: &str,
+    ) -> PolicyResult {
+        if !self.enabled {
+            return PolicyResult::pass();
+        }
+        let matchers = match matchers {
+            Ok(matchers) => matchers,
+            Err(error) => return PolicyResult::block(&self.name, error),
+        };
+        if !matchers.is_match(content) {
             return PolicyResult::pass();
         }
 
+        let message = |default: &str| self.description.clone().unwrap_or(default.to_string());
         match self.action {
-            PolicyAction::Block => {
-                PolicyResult::block(&self.name, self.description.as_deref().unwrap_or("Policy violation"))
-            }
-            PolicyAction::Warn => {
-                PolicyResult::warn(&self.name, self.description.as_deref().unwrap_or("Policy warning"))
-            }
+            PolicyAction::Block => PolicyResult::block(&self.name, message("Policy violation")),
+            PolicyAction::Warn => PolicyResult::warn(&self.name, message("Policy warning")),
             PolicyAction::Redact => {
-                let modified = self.redact_content(content);
-                PolicyResult::redact(&self.name, modified)
+                let replacement = self.replacement.as_deref().unwrap_or("[REDACTED]");
+                PolicyResult::redact(&self.name, matchers.redact(content, replacement))
             }
-            PolicyAction::Allow | PolicyAction::Log => PolicyResult::pass(),
-            PolicyAction::RequireApproval => {
-                let mut result = PolicyResult::block(&self.name, "Requires approval");
-                result.action = PolicyAction::RequireApproval;
-                result
+            PolicyAction::Allow => PolicyResult::pass(),
+            PolicyAction::Log => {
+                // Only the rule: the content may be what must not be logged.
+                tracing::info!(rule = %self.name, "policy rule matched");
+                PolicyResult::pass()
             }
+            PolicyAction::RequireApproval => PolicyResult {
+                action: PolicyAction::RequireApproval,
+                ..PolicyResult::block(&self.name, message("Requires approval"))
+            },
         }
-    }
-
-    /// Redact content based on rule.
-    fn redact_content(&self, content: &str) -> String {
-        let replacement = self.replacement.as_deref().unwrap_or("[REDACTED]");
-
-        let mut result = content.to_string();
-
-        // Redact pattern matches
-        if let Some(ref pattern) = self.pattern {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                result = re.replace_all(&result, replacement).to_string();
-            }
-        }
-
-        // Redact keywords
-        for keyword in &self.keywords {
-            result = result.replace(keyword, replacement);
-        }
-
-        result
     }
 }
 
@@ -273,13 +357,44 @@ impl PolicyRule {
 // POLICY ENGINE
 // =============================================================================
 
+/// A rule with its matchers, compiled on first use.
+#[derive(Debug)]
+struct Entry {
+    rule: PolicyRule,
+    matchers: OnceLock<std::result::Result<Matchers, String>>,
+}
+
+impl Entry {
+    fn apply(&self, content: &str) -> PolicyResult {
+        let matchers = self.matchers.get_or_init(|| Matchers::compile(&self.rule));
+        self.rule.apply_with(matchers, content)
+    }
+}
+
 /// Engine for evaluating policies.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PolicyEngine {
     /// Rules
-    rules: Vec<PolicyRule>,
+    rules: Vec<Entry>,
     /// Whether the engine is enabled
     enabled: bool,
+}
+
+impl Default for PolicyEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How strongly an action overrides the others.
+fn severity(action: PolicyAction) -> u8 {
+    match action {
+        PolicyAction::Allow | PolicyAction::Log => 0,
+        PolicyAction::Warn => 1,
+        PolicyAction::Redact => 2,
+        PolicyAction::RequireApproval => 3,
+        PolicyAction::Block => 4,
+    }
 }
 
 impl PolicyEngine {
@@ -301,74 +416,133 @@ impl PolicyEngine {
         self.enabled = false;
     }
 
-    /// Add a rule.
+    /// Add a rule. A rule that cannot be evaluated is kept and blocks
+    /// everything; [`try_add_rule`](Self::try_add_rule) rejects it instead.
     pub fn add_rule(&mut self, rule: PolicyRule) {
-        self.rules.push(rule);
-        self.rules.sort_by(|a, b| b.priority.cmp(&a.priority));
+        if let Err(error) = rule.validate() {
+            tracing::error!(%error, "invalid policy rule; it will block all content");
+        }
+        self.rules.push(Entry {
+            rule,
+            matchers: OnceLock::new(),
+        });
+        self.rules
+            .sort_by_key(|e| std::cmp::Reverse(e.rule.priority));
+    }
+
+    /// Add a rule, or return an error if it cannot be evaluated.
+    pub fn try_add_rule(&mut self, rule: PolicyRule) -> Result<()> {
+        rule.validate()?;
+        self.add_rule(rule);
+        Ok(())
     }
 
     /// Remove a rule by name.
     pub fn remove_rule(&mut self, name: &str) -> Option<PolicyRule> {
-        if let Some(pos) = self.rules.iter().position(|r| r.name == name) {
-            Some(self.rules.remove(pos))
-        } else {
-            None
-        }
+        let pos = self.rules.iter().position(|e| e.rule.name == name)?;
+        Some(self.rules.remove(pos).rule)
     }
 
     /// Get a rule by name.
     pub fn get_rule(&self, name: &str) -> Option<&PolicyRule> {
-        self.rules.iter().find(|r| r.name == name)
+        self.rules.iter().map(|e| &e.rule).find(|r| r.name == name)
     }
 
     /// Get mutable rule by name.
     pub fn get_rule_mut(&mut self, name: &str) -> Option<&mut PolicyRule> {
-        self.rules.iter_mut().find(|r| r.name == name)
+        let entry = self.rules.iter_mut().find(|e| e.rule.name == name)?;
+        // The caller may change the pattern or keywords.
+        entry.matchers = OnceLock::new();
+        Some(&mut entry.rule)
     }
 
     /// List all rules.
     pub fn list_rules(&self) -> Vec<&PolicyRule> {
-        self.rules.iter().collect()
+        self.rules.iter().map(|e| &e.rule).collect()
     }
 
-    /// Check content against all rules.
+    /// Check content against all rules and report the most severe action.
+    ///
+    /// On `Redact`, `modified_content` has every redaction applied and must
+    /// be used in place of the original.
     pub fn check(&self, content: &str) -> PolicyResult {
+        self.check_and_redact(content).0
+    }
+
+    /// Check content, and return it with every redaction applied.
+    pub fn check_and_redact(&self, content: &str) -> (PolicyResult, String) {
+        let mut text = content.to_string();
+        let mut worst = PolicyResult::pass();
         if !self.enabled {
-            return PolicyResult::pass();
+            return (worst, text);
         }
 
-        for rule in &self.rules {
-            let result = rule.apply(content);
-            if !result.passed || result.action != PolicyAction::Allow {
-                return result;
+        // A priority may have been changed through `get_rule_mut`.
+        let mut rules: Vec<_> = self.rules.iter().collect();
+        rules.sort_by_key(|e| std::cmp::Reverse(e.rule.priority));
+
+        for entry in rules {
+            let mut result = entry.apply(&text);
+            if let Some(redacted) = result.modified_content.take() {
+                text = redacted;
+            }
+            worst.raise_to(result);
+            if worst.action == PolicyAction::Block {
+                break;
             }
         }
-
-        PolicyResult::pass()
+        if worst.action == PolicyAction::Redact {
+            worst.modified_content = Some(text.clone());
+        }
+        (worst, text)
     }
 
-    /// Check and redact content.
-    pub fn check_and_redact(&self, content: &str) -> (PolicyResult, String) {
-        if !self.enabled {
-            return (PolicyResult::pass(), content.to_string());
-        }
+    /// Check every string, number and object key inside a JSON value, and
+    /// return the value with every redaction applied.
+    ///
+    /// Each is checked on its own, so a pattern cannot span two fields. A key
+    /// cannot be redacted without changing the structure, so a `Redact` match
+    /// on a key blocks.
+    pub fn check_value(&self, value: &serde_json::Value) -> (PolicyResult, serde_json::Value) {
+        let mut value = value.clone();
+        let mut worst = PolicyResult::pass();
+        self.check_json(&mut value, &mut worst);
+        (worst, value)
+    }
 
-        let mut modified = content.to_string();
-        let mut final_result = PolicyResult::pass();
-
-        for rule in &self.rules {
-            if rule.action == PolicyAction::Redact && rule.matches(&modified) {
-                modified = rule.redact_content(&modified);
-                final_result = PolicyResult::redact(&rule.name, &modified);
-            } else {
-                let result = rule.apply(&modified);
-                if !result.passed {
-                    return (result, modified);
+    fn check_json(&self, value: &mut serde_json::Value, worst: &mut PolicyResult) {
+        use serde_json::Value;
+        match value {
+            Value::Null | Value::Bool(_) => {}
+            Value::String(_) | Value::Number(_) => {
+                let text = match &*value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let (result, redacted) = self.check_and_redact(&text);
+                worst.raise_to(result);
+                if redacted != text {
+                    *value = Value::String(redacted);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.check_json(item, worst);
+                }
+            }
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    let mut result = self.check(key);
+                    if result.action == PolicyAction::Redact {
+                        result.action = PolicyAction::Block;
+                        result.passed = false;
+                        result.message = Some("a field name cannot be redacted".to_string());
+                    }
+                    worst.raise_to(result);
+                    self.check_json(field, worst);
                 }
             }
         }
-
-        (final_result, modified)
     }
 
     /// Get rule count.
@@ -379,6 +553,75 @@ impl PolicyEngine {
     /// Clear all rules.
     pub fn clear(&mut self) {
         self.rules.clear();
+    }
+}
+
+/// Lets a policy guard an agent.
+///
+/// `Block` denies, `RequireApproval` asks, and `Redact` changes the input. On
+/// `BeforeTool` the rules see the tool name and arguments, on the other events
+/// the message and everything in `extra` (tool result, message list).
+#[async_trait]
+impl Hook for PolicyEngine {
+    async fn run(&self, input: &HookInput) -> Result<HookResult> {
+        let mut worst = PolicyResult::pass();
+        let mut changes = HashMap::new();
+
+        if input.event_name == HookEvent::BeforeTool.to_string() {
+            if let Some(name) = &input.tool_name {
+                let result = self.check(name);
+                // A name is not content: there is nothing to redact in it.
+                if result.action != PolicyAction::Redact {
+                    worst.raise_to(result);
+                }
+            }
+            if let Some(args) = &input.tool_args {
+                let (result, redacted) = self.check_value(args);
+                worst.raise_to(result);
+                if &redacted != args {
+                    let serde_json::Value::Object(fields) = redacted else {
+                        return Ok(HookResult::deny(
+                            "policy cannot redact arguments that are not an object",
+                        ));
+                    };
+                    changes.extend(fields.into_iter().filter(|(k, v)| args.get(k) != Some(v)));
+                }
+            }
+        } else {
+            if let Some(message) = &input.message {
+                let (result, redacted) = self.check_and_redact(message);
+                worst.raise_to(result);
+                if &redacted != message {
+                    changes.insert("message".to_string(), redacted.into());
+                }
+            }
+            for (key, value) in &input.extra {
+                let (result, redacted) = self.check_value(value);
+                worst.raise_to(result);
+                if &redacted != value {
+                    changes.insert(key.clone(), redacted);
+                }
+            }
+        }
+
+        let reason = format!(
+            "policy rule '{}': {}",
+            worst.triggered_rule.as_deref().unwrap_or_default(),
+            worst.message.as_deref().unwrap_or_default()
+        );
+        let mut result = match worst.action {
+            PolicyAction::Block => HookResult::deny(reason),
+            PolicyAction::RequireApproval => HookResult::ask(reason),
+            PolicyAction::Warn => {
+                tracing::warn!("{reason}");
+                HookResult::allow()
+            }
+            _ => HookResult::allow(),
+        };
+        if !changes.is_empty() {
+            result.modified_input = Some(changes);
+        }
+        Ok(result)
     }
 }
 
@@ -399,7 +642,7 @@ pub fn ssn_rule() -> PolicyRule {
 pub fn credit_card_rule() -> PolicyRule {
     PolicyRule::new("no-credit-card")
         .description("Block credit card numbers")
-        .pattern(r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b")
+        .pattern(r"\b(?:\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5})\b")
         .action(PolicyAction::Redact)
         .replacement("[CARD REDACTED]")
 }
@@ -417,7 +660,7 @@ pub fn email_rule() -> PolicyRule {
 pub fn phone_rule() -> PolicyRule {
     PolicyRule::new("no-phone")
         .description("Block phone numbers")
-        .pattern(r"\b\d{3}[-.]?\d{3}[-.]?\d{4}\b")
+        .pattern(r"(?:\(\d{3}\)|\b\d{3})[-. ]?\d{3}[-. ]?\d{4}\b")
         .action(PolicyAction::Redact)
         .replacement("[PHONE REDACTED]")
 }
@@ -546,5 +789,94 @@ mod tests {
         assert!(result.passed);
         assert!(modified.contains("[SSN REDACTED]"));
         assert!(!modified.contains("123-45-6789"));
+    }
+
+    #[test]
+    fn an_invalid_rule_is_an_error_when_built() {
+        let mut engine = PolicyEngine::new();
+        let error = engine
+            .try_add_rule(PolicyRule::new("broken").pattern("("))
+            .unwrap_err();
+        assert!(error.to_string().contains("broken"));
+        assert!(engine.try_add_rule(PolicyRule::new("e").keyword("")).is_err());
+        assert_eq!(engine.rule_count(), 0);
+    }
+
+    #[test]
+    fn a_pattern_changed_in_place_is_recompiled() {
+        let mut engine = PolicyEngine::new();
+        engine.add_rule(PolicyRule::new("r").pattern("old"));
+        assert!(!engine.check("old").passed);
+        engine.get_rule_mut("r").unwrap().pattern = Some("new".into());
+        assert!(engine.check("old").passed);
+        assert!(!engine.check("new").passed);
+    }
+
+    #[test]
+    fn built_in_rules_cover_common_formats() {
+        let amex = credit_card_rule().apply("3782 822463 10005");
+        assert_eq!(amex.modified_content.as_deref(), Some("[CARD REDACTED]"));
+        for phone in ["(555) 123-4567", "555 123 4567", "555.123.4567"] {
+            let result = phone_rule().apply(phone);
+            assert_eq!(result.modified_content.as_deref(), Some("[PHONE REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn values_are_checked_and_redacted_at_any_depth() {
+        let mut engine = PolicyEngine::new();
+        engine.add_rule(credit_card_rule());
+        let (result, value) = engine.check_value(&serde_json::json!({
+            "a": [{"card": 1234567890123456u64}, "x 1234-5678-9012-3456", 7, null]
+        }));
+        assert_eq!(result.action, PolicyAction::Redact);
+        assert_eq!(
+            value,
+            serde_json::json!({"a": [{"card": "[CARD REDACTED]"}, "x [CARD REDACTED]", 7, null]})
+        );
+
+        let (result, _) = engine.check_value(&serde_json::json!({"1234567890123456": 1}));
+        assert!(!result.passed);
+    }
+
+    #[tokio::test]
+    async fn the_engine_guards_tools_as_a_hook() {
+        use crate::hooks::{HookDecision, HookRegistry};
+        let mut engine = PolicyEngine::new();
+        engine.add_rule(ssn_rule());
+        engine.add_rule(PolicyRule::new("shell").pattern("^bash$").description("no shell"));
+        engine.add_rule(
+            PolicyRule::new("prod").keyword("production").action(PolicyAction::RequireApproval),
+        );
+        let engine = std::sync::Arc::new(engine);
+
+        let mut registry = HookRegistry::new();
+        registry.add_async_hook(HookEvent::BeforeTool, engine.clone());
+        registry.add_async_hook(HookEvent::AfterTool, engine);
+
+        let call = |name: &str, args| {
+            let input = HookInput::new(HookEvent::BeforeTool, "s").with_tool(name, args);
+            registry.run(HookEvent::BeforeTool, input)
+        };
+        let denied = call("bash", serde_json::json!({})).await.result;
+        assert_eq!(denied.decision, HookDecision::Deny);
+        assert!(denied.reason.unwrap().contains("no shell"));
+
+        // The redaction still reaches the input when approval is needed.
+        let ask = call("db", serde_json::json!({"on": "production", "ssn": "123-45-6789"})).await;
+        assert_eq!(ask.result.decision, HookDecision::Ask);
+        assert_eq!(
+            ask.input.tool_args,
+            Some(serde_json::json!({"on": "production", "ssn": "[SSN REDACTED]"}))
+        );
+
+        let input = HookInput::new(HookEvent::AfterTool, "s")
+            .with_tool("db", serde_json::json!({}))
+            .with_tool_result(serde_json::json!({"rows": ["123-45-6789"]}));
+        let after = registry.run(HookEvent::AfterTool, input).await;
+        assert_eq!(
+            after.input.extra["tool_result"],
+            serde_json::json!({"rows": ["[SSN REDACTED]"]})
+        );
     }
 }

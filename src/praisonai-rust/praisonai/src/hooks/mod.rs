@@ -9,33 +9,81 @@
 //! - Event-based hook system (BeforeTool, AfterTool, BeforeAgent, etc.)
 //! - Function hooks for in-process customization
 //! - Matcher patterns for selective hook execution
-//! - Decision outcomes (allow, deny, block)
+//! - Decision outcomes (allow, deny, block, ask)
+//! - Async hooks through the [`Hook`] trait
+//!
+//! # How a chain runs
+//!
+//! Hooks run in the order they were added. Each one sees the input as changed
+//! by the hooks before it. `Deny` and `Block` stop the chain. `Ask` does not:
+//! a later hook may still deny, and the approver should see the final input.
+//!
+//! On the before/after events ([`HookEvent::is_interception`]) a hook that
+//! panics, fails or times out counts as a `Deny`. On the other events, which
+//! only observe, the failure is logged and the chain goes on. (In a build with
+//! `panic = "abort"`, a panic ends the process instead.)
 //!
 //! # Usage
 //!
-//! ```rust,ignore
-//! use praisonai::hooks::{HookRegistry, HookEvent, HookResult};
+//! ```rust
+//! use praisonai::display::{ApprovalGate, RiskLevel};
+//! use praisonai::hooks::{HookEvent, HookInput, HookRegistry, HookResult};
 //!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
 //! let mut registry = HookRegistry::new();
-//!
 //! registry.add_hook(HookEvent::BeforeTool, |input| {
-//!     if input.tool_name == Some("dangerous_tool".to_string()) {
+//!     if input.tool_name.as_deref() == Some("dangerous_tool") {
 //!         return HookResult::deny("Tool blocked by policy");
 //!     }
 //!     HookResult::allow()
 //! });
 //!
-//! let agent = Agent::new()
-//!     .hooks(registry)
-//!     .build()?;
+//! let input = HookInput::new(HookEvent::BeforeTool, "session")
+//!     .with_tool("dangerous_tool", serde_json::json!({}));
+//! let outcome = registry.run(HookEvent::BeforeTool, input).await;
+//! // `Ok(input)` holds the arguments to use; `Err` means do not run the tool.
+//! let gate = ApprovalGate::default();
+//! assert!(outcome.authorize(&gate, RiskLevel::High).await.is_err());
+//! # }
 //! ```
 
-use crate::error::Result;
+use crate::display::{ApprovalGate, ApprovalRequest, RiskLevel};
+use crate::error::{Error, Result};
+use async_trait::async_trait;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Key in [`HookInput::extra`] that holds a tool's result on `AfterTool`.
+pub const TOOL_RESULT: &str = "tool_result";
+
+/// Key in [`HookInput::extra`] that holds the message list on `BeforeLlm`.
+pub const MESSAGES: &str = "messages";
+
+/// How long one hook may take unless [`HookRegistry::with_timeout`] says
+/// otherwise. Same as the Python SDK.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Event names for the hook system
+///
+/// What each interception event carries, and what the keys of
+/// [`HookResult::modified_input`] change:
+///
+/// | Event | Input | `modified_input` keys |
+/// |---|---|---|
+/// | `BeforeTool` | `tool_name`, `tool_args` | argument names, merged into `tool_args` |
+/// | `AfterTool` | `tool_name`, `tool_args`, `extra["tool_result"]` | `tool_result` |
+/// | `BeforeLlm` | `extra["messages"]` | `messages` |
+/// | `AfterLlm` | `message` (the reply text) | `message` |
+/// | `BeforeAgent` | `message` (the prompt) | `message` |
+/// | `AfterAgent` | `message` (the answer) | `message` |
+///
+/// Any other key is stored in `extra`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEvent {
@@ -63,6 +111,22 @@ pub enum HookEvent {
     OnInit,
     /// On shutdown
     OnShutdown,
+}
+
+impl HookEvent {
+    /// Whether hooks on this event decide if something may go ahead. The
+    /// other events only observe.
+    pub fn is_interception(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeTool
+                | Self::AfterTool
+                | Self::BeforeAgent
+                | Self::AfterAgent
+                | Self::BeforeLlm
+                | Self::AfterLlm
+        )
+    }
 }
 
 impl std::fmt::Display for HookEvent {
@@ -170,6 +234,44 @@ impl HookInput {
         self.extra.insert(key.into(), value);
         self
     }
+
+    /// Set the tool's result (for `AfterTool`), under [`TOOL_RESULT`]
+    pub fn with_tool_result(self, result: serde_json::Value) -> Self {
+        self.with_extra(TOOL_RESULT, result)
+    }
+
+    /// Apply a hook's `modified_input`. See [`HookEvent`] for the keys.
+    fn apply(
+        &mut self,
+        event: HookEvent,
+        changes: &HashMap<String, serde_json::Value>,
+    ) -> std::result::Result<(), &'static str> {
+        if event == HookEvent::BeforeTool {
+            let args = self.tool_args.get_or_insert(serde_json::Value::Null);
+            if args.is_null() {
+                *args = serde_json::json!({});
+            }
+            let args = args
+                .as_object_mut()
+                .ok_or("cannot modify tool arguments that are not an object")?;
+            args.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
+            return Ok(());
+        }
+        for (key, value) in changes {
+            if key == "message" {
+                let text = value.as_str().ok_or("modified message is not a string")?;
+                self.message = Some(text.to_string());
+                continue;
+            }
+            // `HookRunner::after_tool` also passes the result as `tool_args`.
+            // Keep both the same, or a redaction would miss one of them.
+            if key == TOOL_RESULT && self.tool_args.as_ref() == self.extra.get(TOOL_RESULT) {
+                self.tool_args = Some(value.clone());
+            }
+            self.extra.insert(key.clone(), value.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Result from a hook execution
@@ -179,11 +281,12 @@ pub struct HookResult {
     pub decision: HookDecision,
     /// Reason for the decision
     pub reason: Option<String>,
-    /// Modified input data (optional)
+    /// Changes to the input (optional). See [`HookEvent`] for the keys.
     pub modified_input: Option<HashMap<String, serde_json::Value>>,
     /// Additional context
     pub additional_context: Option<String>,
     /// Whether to suppress output
+    #[serde(default)]
     pub suppress_output: bool,
 }
 
@@ -281,13 +384,74 @@ impl Default for HookResult {
 /// Hook function type
 pub type HookFn = Arc<dyn Fn(&HookInput) -> HookResult + Send + Sync>;
 
+/// A hook that can wait (call a service, ask a model) and can fail.
+///
+/// An `Err` on a before/after event denies the operation.
+#[async_trait]
+pub trait Hook: Send + Sync {
+    /// Decide about, or change, the operation described by `input`.
+    async fn run(&self, input: &HookInput) -> Result<HookResult>;
+}
+
+/// Lets one hook be shared between events or agents.
+#[async_trait]
+impl<T: Hook + ?Sized> Hook for Arc<T> {
+    async fn run(&self, input: &HookInput) -> Result<HookResult> {
+        (**self).run(input).await
+    }
+}
+
+/// A compiled matcher pattern. `None` matches everything.
+struct Matcher(Option<regex::Regex>);
+
+impl Matcher {
+    fn new(pattern: Option<&str>) -> Self {
+        let Some(pattern) = pattern else {
+            return Self(None);
+        };
+        const REGEX_SYNTAX: &[char] =
+            &['|', '(', ')', '[', ']', '{', '}', '^', '$', '+', '?', '\\'];
+        let source = if pattern.contains(".*") || pattern.contains(REGEX_SYNTAX) {
+            // Anchored at the start only, like Python's `re.match`.
+            format!("^(?:{pattern})")
+        } else {
+            let parts: Vec<_> = pattern.split('*').map(regex::escape).collect();
+            format!("(?s)^{}$", parts.join(".*"))
+        };
+        match regex::Regex::new(&source) {
+            Ok(regex) => Self(Some(regex)),
+            // Running the hook too often is safer than never running it.
+            Err(e) => {
+                tracing::error!(pattern, error = %e, "invalid hook matcher; the hook will run for every target");
+                Self(None)
+            }
+        }
+    }
+
+    /// An event without a target runs every hook, so that a matcher cannot
+    /// silently switch a hook off.
+    fn matches(&self, target: Option<&str>) -> bool {
+        match (&self.0, target) {
+            (Some(regex), Some(target)) => regex.is_match(target),
+            _ => true,
+        }
+    }
+}
+
+fn new_id() -> String {
+    let mut id = uuid::Uuid::new_v4().simple().to_string();
+    id.truncate(8);
+    id
+}
+
 /// Hook definition
 pub struct HookDefinition {
     /// Unique ID
     pub id: String,
     /// Event to hook
     pub event: HookEvent,
-    /// Optional matcher pattern (regex for tool names, etc.)
+    /// Optional matcher for the tool name: an exact name, a glob (`write_*`),
+    /// or a regular expression matched from the start (`write_|delete_`).
     pub matcher: Option<String>,
     /// Hook function
     pub func: HookFn,
@@ -304,7 +468,7 @@ impl HookDefinition {
         func: impl Fn(&HookInput) -> HookResult + Send + Sync + 'static,
     ) -> Self {
         Self {
-            id: uuid::Uuid::new_v4().to_string()[..8].to_string(),
+            id: new_id(),
             event,
             matcher: None,
             func: Arc::new(func),
@@ -327,23 +491,7 @@ impl HookDefinition {
 
     /// Check if this hook matches the target
     pub fn matches(&self, target: &str) -> bool {
-        match &self.matcher {
-            None => true,
-            Some(pattern) => {
-                // Simple glob matching
-                if pattern.contains('*') {
-                    let parts: Vec<&str> = pattern.split('*').collect();
-                    if parts.len() == 2 {
-                        let (prefix, suffix) = (parts[0], parts[1]);
-                        target.starts_with(prefix) && target.ends_with(suffix)
-                    } else {
-                        target.contains(pattern.trim_matches('*'))
-                    }
-                } else {
-                    target == pattern
-                }
-            }
-        }
+        Matcher::new(self.matcher.as_deref()).matches(Some(target))
     }
 
     /// Execute the hook
@@ -355,9 +503,180 @@ impl HookDefinition {
     }
 }
 
+enum Handler {
+    Sync(HookFn),
+    Async(Arc<dyn Hook>),
+}
+
+/// A hook as the registry keeps it, with its matcher compiled once.
+struct Registered {
+    id: String,
+    name: Option<String>,
+    enabled: bool,
+    matcher: Matcher,
+    handler: Handler,
+}
+
+impl Registered {
+    fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// What a hook chain decided, together with the input it ended up with.
+#[must_use = "the operation may only go ahead if the outcome allows it"]
+#[derive(Debug, Clone)]
+pub struct HookOutcome {
+    /// The combined decision. `modified_input` holds the changes of all hooks.
+    pub result: HookResult,
+    /// The input with those changes applied.
+    pub input: HookInput,
+}
+
+impl HookOutcome {
+    /// Turn the outcome into permission to go ahead.
+    ///
+    /// `Ok` carries the input to use from here on. `Ask` is put to the gate's
+    /// approver and is denied when there is none. `risk` is how dangerous the
+    /// caller considers the operation.
+    pub async fn authorize(self, gate: &ApprovalGate, risk: RiskLevel) -> Result<HookInput> {
+        let Self { result, input } = self;
+        match result.decision {
+            HookDecision::Allow => Ok(input),
+            HookDecision::Ask => {
+                let mut request = match &input.tool_name {
+                    Some(tool) => ApprovalRequest::new(
+                        tool,
+                        input.tool_args.clone().unwrap_or_default(),
+                        risk,
+                    ),
+                    None => ApprovalRequest::new(
+                        &input.event_name,
+                        serde_json::json!({ "message": input.message }),
+                        risk,
+                    ),
+                };
+                request.reason = result.reason;
+                request.agent_name = input.agent_name.clone();
+                request.session_id = Some(input.session_id.clone());
+                gate.authorize(&request).await?;
+                Ok(input)
+            }
+            HookDecision::Deny | HookDecision::Block => {
+                let what = input.tool_name.as_deref().unwrap_or(&input.event_name);
+                let reason = result.reason.as_deref().unwrap_or("no reason given");
+                let message = format!("'{what}' was denied by a hook: {reason}");
+                Err(if input.tool_name.is_some() {
+                    Error::tool(message)
+                } else {
+                    Error::agent(message)
+                })
+            }
+        }
+    }
+}
+
+/// Combines the results of a chain. Shared by the sync and async runners.
+struct Fold {
+    event: HookEvent,
+    // Shared so that handing the input to a blocking thread doesn't copy it.
+    input: Arc<HookInput>,
+    result: HookResult,
+}
+
+impl Fold {
+    fn new(event: HookEvent, mut input: HookInput) -> Self {
+        // Hooks shared between events tell them apart by this name.
+        input.event_name = event.to_string();
+        Self {
+            event,
+            input: Arc::new(input),
+            result: HookResult::allow(),
+        }
+    }
+
+    /// Take in one hook's result, or the reason it has none.
+    fn add(
+        &mut self,
+        hook: &Registered,
+        outcome: std::result::Result<HookResult, String>,
+    ) -> ControlFlow<()> {
+        let outcome = outcome.and_then(|result| {
+            if let Some(changes) = &result.modified_input {
+                Arc::make_mut(&mut self.input).apply(self.event, changes)?;
+            }
+            Ok(result)
+        });
+        let next = match outcome {
+            Ok(result) => result,
+            Err(error) if self.event.is_interception() => {
+                tracing::error!(hook = hook.label(), event = %self.event, %error, "hook failed; denying");
+                HookResult::deny(format!("hook '{}' failed: {error}", hook.label()))
+            }
+            Err(error) => {
+                tracing::warn!(hook = hook.label(), event = %self.event, %error, "hook failed");
+                return ControlFlow::Continue(());
+            }
+        };
+
+        let total = &mut self.result;
+        if let Some(changes) = next.modified_input {
+            total
+                .modified_input
+                .get_or_insert_with(HashMap::new)
+                .extend(changes);
+        }
+        if let Some(context) = next.additional_context {
+            append(&mut total.additional_context, context, "\n");
+        }
+        total.suppress_output |= next.suppress_output;
+
+        match next.decision {
+            HookDecision::Deny | HookDecision::Block => {
+                total.decision = next.decision;
+                total.reason = next.reason;
+                return ControlFlow::Break(());
+            }
+            HookDecision::Ask => {
+                if total.decision != HookDecision::Ask {
+                    total.decision = HookDecision::Ask;
+                    total.reason = None;
+                }
+                if let Some(reason) = next.reason {
+                    append(&mut total.reason, reason, "; ");
+                }
+            }
+            HookDecision::Allow => {
+                if total.decision == HookDecision::Allow && next.reason.is_some() {
+                    total.reason = next.reason;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn finish(self) -> HookOutcome {
+        HookOutcome {
+            result: self.result,
+            input: Arc::unwrap_or_clone(self.input),
+        }
+    }
+}
+
+fn append(to: &mut Option<String>, text: String, separator: &str) {
+    match to {
+        Some(existing) => {
+            existing.push_str(separator);
+            existing.push_str(&text);
+        }
+        None => *to = Some(text),
+    }
+}
+
 /// Hook registry for managing hooks
 pub struct HookRegistry {
-    hooks: HashMap<HookEvent, Vec<HookDefinition>>,
+    hooks: HashMap<HookEvent, Vec<Registered>>,
+    timeout: Duration,
 }
 
 impl HookRegistry {
@@ -365,7 +684,14 @@ impl HookRegistry {
     pub fn new() -> Self {
         Self {
             hooks: HashMap::new(),
+            timeout: DEFAULT_TIMEOUT,
         }
+    }
+
+    /// Set how long each hook may take in [`run`](Self::run). Default 60s.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Add a hook
@@ -374,9 +700,7 @@ impl HookRegistry {
         event: HookEvent,
         func: impl Fn(&HookInput) -> HookResult + Send + Sync + 'static,
     ) -> &mut Self {
-        let hook = HookDefinition::new(event, func);
-        self.hooks.entry(event).or_default().push(hook);
-        self
+        self.add_definition(HookDefinition::new(event, func))
     }
 
     /// Add a hook with matcher
@@ -386,14 +710,50 @@ impl HookRegistry {
         matcher: impl Into<String>,
         func: impl Fn(&HookInput) -> HookResult + Send + Sync + 'static,
     ) -> &mut Self {
-        let hook = HookDefinition::new(event, func).with_matcher(matcher);
-        self.hooks.entry(event).or_default().push(hook);
-        self
+        self.add_definition(HookDefinition::new(event, func).with_matcher(matcher))
     }
 
     /// Add a hook definition
     pub fn add_definition(&mut self, hook: HookDefinition) -> &mut Self {
-        self.hooks.entry(hook.event).or_default().push(hook);
+        self.hooks.entry(hook.event).or_default().push(Registered {
+            matcher: Matcher::new(hook.matcher.as_deref()),
+            id: hook.id,
+            name: hook.name,
+            enabled: hook.enabled,
+            handler: Handler::Sync(hook.func),
+        });
+        self
+    }
+
+    /// Add an async hook. It only runs through [`run`](Self::run) and
+    /// [`execute_async`](Self::execute_async).
+    pub fn add_async_hook(&mut self, event: HookEvent, hook: impl Hook + 'static) -> &mut Self {
+        self.add_async(event, None, hook)
+    }
+
+    /// Add an async hook with matcher
+    pub fn add_async_hook_with_matcher(
+        &mut self,
+        event: HookEvent,
+        matcher: impl AsRef<str>,
+        hook: impl Hook + 'static,
+    ) -> &mut Self {
+        self.add_async(event, Some(matcher.as_ref()), hook)
+    }
+
+    fn add_async(
+        &mut self,
+        event: HookEvent,
+        matcher: Option<&str>,
+        hook: impl Hook + 'static,
+    ) -> &mut Self {
+        self.hooks.entry(event).or_default().push(Registered {
+            id: new_id(),
+            name: None,
+            enabled: true,
+            matcher: Matcher::new(matcher),
+            handler: Handler::Async(Arc::new(hook)),
+        });
         self
     }
 
@@ -418,36 +778,76 @@ impl HookRegistry {
         self.hooks.get(&event).map_or(0, |h| h.len())
     }
 
-    /// Execute all hooks for an event
-    pub fn execute(&self, event: HookEvent, input: &HookInput) -> HookResult {
-        let hooks = match self.hooks.get(&event) {
-            Some(h) => h,
-            None => return HookResult::allow(),
-        };
-
-        // Get target for matching (tool name, etc.)
-        let target = input.tool_name.as_deref().unwrap_or("");
-
-        for hook in hooks {
-            if !hook.matches(target) {
-                continue;
-            }
-
-            let result = hook.execute(input);
-
-            // If any hook denies, stop and return
-            if result.is_denied() {
-                return result;
-            }
-        }
-
-        HookResult::allow()
+    fn matching<'a>(
+        &'a self,
+        event: HookEvent,
+        target: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Registered> {
+        self.hooks
+            .get(&event)
+            .into_iter()
+            .flatten()
+            .filter(move |hook| hook.enabled && hook.matcher.matches(target))
     }
 
-    /// Execute hooks asynchronously (for future async hooks)
+    /// Execute all hooks for an event, without async support or timeouts.
+    ///
+    /// Async code should call [`run`](Self::run). An async hook cannot run
+    /// here, so on a before/after event it denies.
+    pub fn execute(&self, event: HookEvent, input: &HookInput) -> HookResult {
+        let mut fold = Fold::new(event, input.clone());
+        for hook in self.matching(event, input.tool_name.as_deref()) {
+            let outcome = match &hook.handler {
+                Handler::Sync(func) => catch_unwind(AssertUnwindSafe(|| func(&fold.input)))
+                    .map_err(|_| "it panicked".to_string()),
+                Handler::Async(_) => Err("it is async; use HookRegistry::run".to_string()),
+            };
+            if fold.add(hook, outcome).is_break() {
+                break;
+            }
+        }
+        fold.finish().result
+    }
+
+    /// Execute all hooks for an event and return the decision together with
+    /// the changed input. This is the entry point for the agent loop.
+    ///
+    /// Must run inside a Tokio runtime. Sync hooks run on its blocking
+    /// threads, so that a slow one neither stalls the runtime nor escapes the
+    /// timeout. (A thread cannot be killed: a sync hook that never returns
+    /// keeps its thread after the timeout.)
+    pub async fn run(&self, event: HookEvent, input: HookInput) -> HookOutcome {
+        let target = input.tool_name.clone();
+        let mut fold = Fold::new(event, input);
+        for hook in self.matching(event, target.as_deref()) {
+            let call = async {
+                match &hook.handler {
+                    Handler::Sync(func) => {
+                        let (func, input) = (func.clone(), fold.input.clone());
+                        tokio::task::spawn_blocking(move || func(&input))
+                            .await
+                            .map_err(|_| "it panicked".to_string())
+                    }
+                    Handler::Async(hook) => AssertUnwindSafe(hook.run(&fold.input))
+                        .catch_unwind()
+                        .await
+                        .map_err(|_| "it panicked".to_string())?
+                        .map_err(|e| e.to_string()),
+                }
+            };
+            let outcome = tokio::time::timeout(self.timeout, call)
+                .await
+                .unwrap_or_else(|_| Err(format!("it took longer than {:?}", self.timeout)));
+            if fold.add(hook, outcome).is_break() {
+                break;
+            }
+        }
+        fold.finish()
+    }
+
+    /// Like [`run`](Self::run), returning only the combined result.
     pub async fn execute_async(&self, event: HookEvent, input: &HookInput) -> HookResult {
-        // For now, just call sync version
-        self.execute(event, input)
+        self.run(event, input.clone()).await.result
     }
 }
 
@@ -457,7 +857,10 @@ impl Default for HookRegistry {
     }
 }
 
-/// Hook runner for executing hooks in a workflow
+/// Hook runner for executing hooks in a workflow, from synchronous code.
+///
+/// It uses [`HookRegistry::execute`], so async hooks deny and `Ask` is
+/// returned to the caller. Async code should call [`HookRegistry::run`].
 pub struct HookRunner {
     registry: Arc<HookRegistry>,
 }
@@ -481,14 +884,17 @@ impl HookRunner {
         Ok(self.registry.execute(HookEvent::BeforeTool, &input))
     }
 
-    /// Run after-tool hooks
+    /// Run after-tool hooks. The result is passed both as `tool_args` and as
+    /// `extra["tool_result"]`; prefer the latter.
     pub fn after_tool(
         &self,
         session_id: &str,
         tool_name: &str,
         result: serde_json::Value,
     ) -> Result<HookResult> {
-        let input = HookInput::new(HookEvent::AfterTool, session_id).with_tool(tool_name, result);
+        let input = HookInput::new(HookEvent::AfterTool, session_id)
+            .with_tool(tool_name, result.clone())
+            .with_tool_result(result);
         Ok(self.registry.execute(HookEvent::AfterTool, &input))
     }
 
@@ -610,5 +1016,196 @@ mod tests {
         assert_eq!(input.agent_name, Some("my-agent".to_string()));
         assert_eq!(input.tool_name, Some("search".to_string()));
         assert!(input.extra.contains_key("custom"));
+    }
+
+    struct Waits(Duration, HookDecision);
+
+    #[async_trait]
+    impl Hook for Waits {
+        async fn run(&self, _: &HookInput) -> Result<HookResult> {
+            tokio::time::sleep(self.0).await;
+            Ok(HookResult {
+                decision: self.1,
+                ..HookResult::allow()
+            })
+        }
+    }
+
+    struct Fails;
+
+    #[async_trait]
+    impl Hook for Fails {
+        async fn run(&self, _: &HookInput) -> Result<HookResult> {
+            Err(Error::agent("policy server is down"))
+        }
+    }
+
+    fn tool_input() -> HookInput {
+        HookInput::new(HookEvent::BeforeTool, "s").with_tool("t", serde_json::json!({"a": 1}))
+    }
+
+    async fn decide(registry: &HookRegistry) -> HookResult {
+        registry
+            .run(HookEvent::BeforeTool, tool_input())
+            .await
+            .result
+    }
+
+    #[tokio::test]
+    async fn async_hooks_run_in_order_with_sync_ones() {
+        let mut registry = HookRegistry::new();
+        registry.add_hook(HookEvent::BeforeTool, |_| {
+            HookResult::allow()
+                .with_modified_input(HashMap::from([("b".to_string(), serde_json::json!(2))]))
+        });
+        registry.add_async_hook(
+            HookEvent::BeforeTool,
+            Waits(Duration::ZERO, HookDecision::Allow),
+        );
+        registry.add_hook(HookEvent::BeforeTool, |input| {
+            HookResult::allow().with_context(input.tool_args.as_ref().unwrap().to_string())
+        });
+
+        let outcome = registry.run(HookEvent::BeforeTool, tool_input()).await;
+        let expected = serde_json::json!({"a": 1, "b": 2});
+        assert!(outcome.result.is_allowed());
+        assert_eq!(outcome.input.tool_args, Some(expected.clone()));
+        assert_eq!(
+            outcome.result.additional_context,
+            Some(expected.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_slow_and_panicking_hooks_deny() {
+        let mut failing = HookRegistry::new();
+        failing.add_async_hook(HookEvent::BeforeTool, Fails);
+        let result = decide(&failing).await;
+        assert!(result.is_denied());
+        assert!(result.reason.unwrap().contains("policy server is down"));
+
+        let short = Duration::from_millis(20);
+        let mut slow = HookRegistry::new().with_timeout(short);
+        slow.add_async_hook(
+            HookEvent::BeforeTool,
+            Waits(Duration::from_secs(30), HookDecision::Allow),
+        );
+        assert!(decide(&slow).await.is_denied());
+
+        let mut slow_sync = HookRegistry::new().with_timeout(short);
+        slow_sync.add_hook(HookEvent::BeforeTool, |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            HookResult::allow()
+        });
+        assert!(decide(&slow_sync).await.is_denied());
+
+        let mut panicking = HookRegistry::new();
+        panicking.add_hook(HookEvent::BeforeTool, |_| panic!("hook bug"));
+        assert!(decide(&panicking).await.is_denied());
+    }
+
+    #[tokio::test]
+    async fn a_failing_observer_does_not_stop_the_others() {
+        let mut registry = HookRegistry::new();
+        registry.add_async_hook(HookEvent::OnError, Fails);
+        registry.add_hook(HookEvent::OnError, |_| {
+            HookResult::allow().with_context("ran")
+        });
+        let input = HookInput::new(HookEvent::OnError, "s").with_error("x");
+        let result = registry.execute_async(HookEvent::OnError, &input).await;
+        assert!(result.is_allowed());
+        assert_eq!(result.additional_context.as_deref(), Some("ran"));
+    }
+
+    #[test]
+    fn hooks_are_told_the_event_that_really_runs() {
+        let mut registry = HookRegistry::new();
+        registry.add_hook(HookEvent::AfterTool, |input| {
+            HookResult::allow().with_context(&input.event_name)
+        });
+        let result = registry.execute(HookEvent::AfterTool, &tool_input());
+        assert_eq!(result.additional_context.as_deref(), Some("after_tool"));
+    }
+
+    #[test]
+    fn an_async_hook_denies_in_the_sync_runner() {
+        let mut registry = HookRegistry::new();
+        registry.add_async_hook_with_matcher(
+            HookEvent::BeforeTool,
+            "t*",
+            Waits(Duration::ZERO, HookDecision::Allow),
+        );
+        let result = registry.execute(HookEvent::BeforeTool, &tool_input());
+        assert!(result.is_denied());
+    }
+
+    #[tokio::test]
+    async fn changes_that_cannot_be_applied_deny() {
+        let changes = |key: &str, value| {
+            HookResult::allow().with_modified_input(HashMap::from([(key.to_string(), value)]))
+        };
+
+        let mut registry = HookRegistry::new();
+        registry.add_hook(HookEvent::BeforeTool, move |_| changes("a", 1.into()));
+        registry.add_hook(HookEvent::BeforeAgent, move |_| {
+            changes("message", 1.into())
+        });
+
+        let input = HookInput::new(HookEvent::BeforeTool, "s").with_tool("t", "text".into());
+        let outcome = registry.run(HookEvent::BeforeTool, input).await;
+        assert!(outcome.result.is_denied());
+
+        let input = HookInput::new(HookEvent::BeforeAgent, "s").with_message("hi");
+        let outcome = registry.run(HookEvent::BeforeAgent, input).await;
+        assert!(outcome.result.is_denied());
+    }
+
+    #[test]
+    fn a_redacted_result_is_not_readable_from_tool_args() {
+        let mut registry = HookRegistry::new();
+        registry.add_hook(HookEvent::AfterTool, |_| {
+            HookResult::allow().with_modified_input(HashMap::from([(
+                TOOL_RESULT.to_string(),
+                "redacted".into(),
+            )]))
+        });
+        registry.add_hook(HookEvent::AfterTool, |input| {
+            HookResult::allow().with_context(serde_json::to_string(input).unwrap())
+        });
+        let result = HookRunner::new(registry)
+            .after_tool("s", "t", "secret".into())
+            .unwrap();
+        assert!(!result.additional_context.unwrap().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn authorize_asks_about_the_final_arguments() {
+        use crate::display::{ApprovalDecision, Approver};
+
+        struct OnlyIfRewritten;
+        #[async_trait]
+        impl Approver for OnlyIfRewritten {
+            async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
+                assert_eq!(request.reason.as_deref(), Some("sure?"));
+                if request.arguments["a"] == 2 {
+                    ApprovalDecision::Approve
+                } else {
+                    ApprovalDecision::Deny
+                }
+            }
+        }
+        let gate = ApprovalGate::new(OnlyIfRewritten);
+        let mut registry = HookRegistry::new();
+        registry.add_hook(HookEvent::BeforeTool, |_| HookResult::ask("sure?"));
+
+        let outcome = registry.run(HookEvent::BeforeTool, tool_input()).await;
+        assert!(outcome.authorize(&gate, RiskLevel::High).await.is_err());
+
+        registry.add_hook(HookEvent::BeforeTool, |_| {
+            HookResult::allow().with_modified_input(HashMap::from([("a".to_string(), 2.into())]))
+        });
+        let outcome = registry.run(HookEvent::BeforeTool, tool_input()).await;
+        let input = outcome.authorize(&gate, RiskLevel::High).await.unwrap();
+        assert_eq!(input.tool_args, Some(serde_json::json!({"a": 2})));
     }
 }
