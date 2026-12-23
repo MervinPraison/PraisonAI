@@ -184,13 +184,14 @@ def _suggest_scope_pattern(request: ApprovalRequest) -> str:
     generalises shell commands into a reusable prefix glob. Never raises —
     falls back to the raw target so the prompt always has something to show.
     """
-    from .utils import build_permission_target
+    from .utils import build_permission_target, escape_literal_read_target
     target = build_permission_target(request.tool_name, request.arguments)
     try:
         from ..permissions import PermissionManager
-        return PermissionManager(agent_name=request.agent_name).suggest_scope_pattern(target)
+        suggested = PermissionManager(agent_name=request.agent_name).suggest_scope_pattern(target)
+        return escape_literal_read_target(suggested)
     except Exception:  # noqa: BLE001 — suggestion is advisory only
-        return target
+        return escape_literal_read_target(target)
 
 class AutoApproveBackend:
     """Always approves.  Use for bots or trusted unattended environments."""

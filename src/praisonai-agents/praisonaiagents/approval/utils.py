@@ -7,7 +7,9 @@ across the approval system.
 
 import hashlib
 import json
-from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
+import os
+import posixpath
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
 
 T = TypeVar('T')
 
@@ -47,13 +49,15 @@ _SHELL_TOOLS = frozenset({
     "acp_execute_command",
 })
 
-# File-mutating tool names -> the permission-target prefix used for their path,
-# so an "always" grant reads naturally (e.g. ``edit:src/app.py``).
+# File tool names -> the permission-target prefix used for their path,
+# so scoped deny/ask/allow rules apply consistently (e.g. ``read:.env``,
+# ``edit:src/app.py``).
 # NOTE: ``apply_patch`` is deliberately absent. It takes ``patch`` (multi-file
 # patch text), not a single path, so there is no stable path to pin a scoped
 # grant to — it falls through to ``tool:apply_patch:<args-hash>`` rather than a misleading
 # ``edit:<...>`` target that could silently cover unrelated files on reuse.
 _FILE_TOOL_PREFIXES: Dict[str, str] = {
+    "read_file": "read",
     "edit_file": "edit",
     "acp_edit_file": "edit",
     "write_file": "write",
@@ -64,12 +68,49 @@ _FILE_TOOL_PREFIXES: Dict[str, str] = {
     "copy_file": "copy",
 }
 
+# Read tool names whose path targets are evaluated across both ``read:`` and
+# ``read_file:`` prefixes (matching ``PermissionManager._READ_PREFIXES``).
+_READ_TOOLS = frozenset({
+    "read_file",
+})
+_READ_TARGET_PREFIXES = ("read:", "read_file:")
+
+
+def escape_literal_read_target(target: str) -> str:
+    """Escape fnmatch metacharacters in a concrete ``read:``/``read_file:`` target."""
+    if target.startswith(_READ_TARGET_PREFIXES):
+        return (
+            target.replace("[", "[[]")
+            .replace("*", "[*]")
+            .replace("?", "[?]")
+        )
+    return target
+
 # Argument keys commonly holding the shell command / file path, in priority order.
 _COMMAND_KEYS = ("command", "cmd", "code", "query")
 # ``src`` covers ``move_file``/``copy_file`` (which take ``src``/``dst``) so a
 # scoped grant is pinned to the concrete source path rather than falling back to
 # a tool-wide ``tool:move_file`` allow-rule.
 _PATH_KEYS = ("file_path", "path", "filename", "file", "target", "filepath", "src")
+
+
+def _coerce_path_str(value: Any) -> Optional[str]:
+    """Return a string path for ``str`` or ``os.PathLike`` values, else ``None``."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, os.PathLike):
+        try:
+            coerced = os.fspath(value)
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(coerced, str):
+            return coerced
+        if isinstance(coerced, bytes):
+            try:
+                return os.fsdecode(coerced)
+            except Exception:  # noqa: BLE001
+                return None
+    return None
 
 
 def build_permission_target(
@@ -81,7 +122,7 @@ def build_permission_target(
     match against (and generalise via ``suggest_scope_pattern``):
 
     * shell tools -> ``bash:<command>``
-    * file tools  -> ``<edit|write|delete|…>:<path>``
+    * file tools  -> ``<read|edit|write|delete|…>:<path>``
 
     The command identity is preserved verbatim so command-specific rules
     (e.g. ``deny: bash:rm *``) still match. The out-of-workspace boundary is
@@ -114,11 +155,106 @@ def build_permission_target(
     prefix = _FILE_TOOL_PREFIXES.get(tool_name)
     if prefix is not None:
         for key in _PATH_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                return f"{prefix}:{value.strip()}"
+            value = _coerce_path_str(args.get(key))
+            if value is not None and value:
+                if tool_name in _READ_TOOLS:
+                    # Preserve leading/trailing whitespace so distinct POSIX
+                    # filenames cannot collide on a single reusable read grant.
+                    return f"{prefix}:{value}"
+                if value.strip():
+                    return f"{prefix}:{value.strip()}"
 
     return f"tool:{tool_name}:{hash_tool_args(args)}" if args else f"tool:{tool_name}"
+
+
+def build_read_permission_targets(
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]] = None,
+    *,
+    base_dir: Optional[str] = None,
+    workspace_root: Optional[str] = None,
+    path_resolver: Optional[Callable[[str], Any]] = None,
+) -> List[str]:
+    """Return all ``read:``/``read_file:`` permission targets for a read tool call.
+
+    Includes the raw path, a POSIX-normalised form (catching ``./.env``,
+    ``dir\\.env``, trailing slashes, etc.), and — when resolvable — the
+    symlink-resolved absolute path (plus forms relative to *base_dir* and, if
+    distinct, *workspace_root*), so alias prefixes and trivial path spellings
+    cannot bypass read rules or the built-in secret-file read gate. When
+    *path_resolver* is supplied (e.g. ``Workspace.resolve``), it is used
+    directly without ``os.path.expanduser`` so resolution matches the active
+    tool's exact path semantics (including literal ``~`` directories).
+    """
+    if tool_name not in _READ_TOOLS or not arguments:
+        return []
+    raw_path: Optional[str] = None
+    for key in _PATH_KEYS:
+        value = _coerce_path_str(arguments.get(key))
+        if value:
+            raw_path = value
+            break
+    if raw_path is None:
+        return []
+
+    path_variants: List[str] = []
+
+    def _add_path(candidate: str) -> None:
+        if candidate and candidate not in path_variants:
+            path_variants.append(candidate)
+
+    backslash_is_sep = os.sep == "\\" or os.altsep == "\\"
+    _add_path(raw_path)
+    norm_source = raw_path.replace("\\", "/") if backslash_is_sep else raw_path
+    _add_path(posixpath.normpath(norm_source))
+
+    try:
+        root = base_dir if base_dir is not None else os.getcwd()
+        real_base = os.path.realpath(root)
+        if path_resolver is not None:
+            try:
+                resolved = os.fspath(path_resolver(raw_path))
+                real_path = os.path.realpath(resolved)
+            except Exception:  # noqa: BLE001 — fall back without expanduser
+                joined = (
+                    raw_path
+                    if os.path.isabs(raw_path)
+                    else os.path.join(real_base, raw_path)
+                )
+                real_path = os.path.realpath(joined)
+        else:
+            expanded = os.path.expanduser(raw_path)
+            joined = (
+                expanded
+                if os.path.isabs(expanded)
+                else os.path.join(real_base, expanded)
+            )
+            real_path = os.path.realpath(joined)
+        _add_path(real_path)
+        if backslash_is_sep:
+            _add_path(real_path.replace("\\", "/"))
+        for candidate_root in (
+            real_base,
+            os.path.realpath(workspace_root) if workspace_root else None,
+        ):
+            if not candidate_root:
+                continue
+            try:
+                if os.path.commonpath([real_path, candidate_root]) == candidate_root:
+                    rel = os.path.relpath(real_path, candidate_root)
+                    _add_path(rel.replace("\\", "/") if backslash_is_sep else rel)
+            except (OSError, ValueError):
+                continue
+    except (OSError, ValueError):
+        pass
+
+    targets: List[str] = []
+    for variant in path_variants:
+        for prefix in _READ_TARGET_PREFIXES:
+            target = f"{prefix}{variant}"
+            if target not in targets:
+                targets.append(target)
+    return targets
 
 
 def build_diff_preview(

@@ -243,7 +243,11 @@ def _invoke_with_approval(
     effective_kwargs = _bind_kwargs(callable_tool, args, kwargs)
     use_kwargs_only = False
 
+    approval_handled = False
     if policy_hook is not None:
+        hook_handles_approval = getattr(policy_hook, "_handles_read_approval", None)
+        if callable(hook_handles_approval):
+            approval_handled = bool(hook_handles_approval(name, dict(effective_kwargs)))
         rewritten = _run_policy_hook(policy_hook, name, dict(effective_kwargs))
         # Only switch to keyword-only redispatch when the hook *actually*
         # changed the arguments. Compare by value (not identity): the hook is
@@ -261,7 +265,7 @@ def _invoke_with_approval(
     # script, so a single approved call must not silently unlock every later call
     # to the same tool with attacker-chosen arguments. Each code-mode call is
     # gated independently (YAML / env auto-approve still apply as configured).
-    needs_gate = is_approval_required(name) and not (
+    needs_gate = (not approval_handled) and is_approval_required(name) and not (
         is_yaml_approved(name)
         or is_env_auto_approve()
     )

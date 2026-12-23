@@ -2229,25 +2229,35 @@ Write the complete compiled report:"""
                 if turn_denial is not None:
                     return turn_denial
 
-            # Check if approval is required for this tool (protocol-driven)
-            try:
-                result = await self._check_tool_approval_async(function_name, arguments)
-                if isinstance(result, dict):
-                    return result  # Error dict
-                _, arguments = result
-            except Exception as e:
-                error_msg = f"Error during approval process: {str(e)}"
-                logger.error(error_msg)
-                return {"error": error_msg, "approval_error": True}
-
-            # Policy/guardrail gate (protocol-driven). Mirrors the sync path in
-            # _execute_tool_impl so async callers cannot bypass a PolicyEngine
-            # deny or a tool-call guardrail. A user-supplied guardrail/policy may
-            # do blocking work (an LLM moderation call, a DB/network lookup), so
-            # offload to a worker thread rather than run it inline and stall the
-            # event loop for every other coroutine sharing it.
+            # Check approval and policy/guardrails. For read tools, re-authorize
+            # if a guardrail rewrites (or mutates in place) the read target so a
+            # rewritten path cannot skip deny rules or the secret-read gate.
+            max_rewrite_rounds = 3
             check = getattr(self, "_check_tool_policy_and_guardrails", None)
-            if check is not None:
+            snapshot_fn = getattr(self, "_snapshot_read_targets", None)
+            changed_fn = getattr(self, "_read_targets_changed", None)
+            bypass_fn = getattr(self, "_is_bypass_mode", None)
+            for _round in range(max_rewrite_rounds):
+                try:
+                    result = await self._check_tool_approval_async(
+                        function_name, arguments, tools_override=tools_override
+                    )
+                    if isinstance(result, dict):
+                        return result  # Error dict
+                    _, arguments = result
+                except Exception as e:
+                    error_msg = f"Error during approval process: {str(e)}"
+                    logger.error(error_msg)
+                    return {"error": error_msg, "approval_error": True}
+
+                if check is None:
+                    break
+
+                pre_guardrail_snap = (
+                    snapshot_fn(function_name, arguments, tools_override=tools_override)
+                    if callable(snapshot_fn) and not (callable(bypass_fn) and bypass_fn())
+                    else (False, frozenset(), "")
+                )
                 # ``tools_override`` is threaded through so a run-scoped tool
                 # list cannot bypass the per-tool guardrails its tools declare.
                 policy_result = await asyncio.to_thread(
@@ -2256,6 +2266,22 @@ Write the complete compiled report:"""
                 if isinstance(policy_result, dict):
                     return policy_result  # Error dict
                 _, arguments = policy_result
+
+                if not (
+                    callable(changed_fn)
+                    and changed_fn(
+                        function_name, pre_guardrail_snap, arguments, tools_override=tools_override
+                    )
+                ):
+                    break
+            else:
+                return {
+                    "error": (
+                        f"Tool '{function_name}' blocked: read target rewritten "
+                        "repeatedly by approval/guardrails"
+                    ),
+                    "permission_denied": True,
+                }
 
             # Use the same progress channel for MCP and native tools.
             _progress_sink = None

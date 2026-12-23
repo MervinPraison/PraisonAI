@@ -11,7 +11,7 @@ import re
 from praisonaiagents._logging import get_logger
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .rules import PermissionRule, PermissionAction, PermissionResult, PersistentApproval
 from .doom_loop import DoomLoopDetector
@@ -362,6 +362,21 @@ class PermissionManager:
         "*.template",
     )
 
+    _SECRET_READ_GATE_REASON = (
+        "Reading a secret file requires approval "
+        "(override with a secret-specific 'read' allow rule, "
+        "e.g. read:*.env, to opt in)"
+    )
+
+    def _is_secret_read_gate_result(self, result: PermissionResult) -> bool:
+        """Return ``True`` when *result* is the built-in secret-file read gate."""
+        return (
+            result.action == PermissionAction.ASK
+            and result.rule is None
+            and result.approved is None
+            and result.reason == self._SECRET_READ_GATE_REASON
+        )
+
     def _is_secret_read_path(self, path: str) -> bool:
         """Return ``True`` if *path* is a secret file that should gate reads."""
         return is_secret_path(path)
@@ -396,7 +411,13 @@ class PermissionManager:
                 return False
         return True
 
-    def check(self, target: str, agent_name: Optional[str] = None) -> PermissionResult:
+    def check(
+        self,
+        target: str,
+        agent_name: Optional[str] = None,
+        *,
+        consume_once: bool = True,
+    ) -> PermissionResult:
         """
         Check permission for a target.
         
@@ -427,10 +448,12 @@ class PermissionManager:
         )
         if prefix is not None:
             command = target[len(prefix):]
-            structured = self._check_shell_command(prefix, command, agent)
+            structured = self._check_shell_command(
+                prefix, command, agent, consume_once=consume_once
+            )
             if structured is not None:
                 return structured
-            return self._check_flat(target, agent)
+            return self._check_flat(target, agent, consume_once=consume_once)
 
         # File-mutating tool targets share the workspace-boundary gate so a
         # broad ``write_file:*`` approval cannot silently escape the workspace.
@@ -440,7 +463,11 @@ class PermissionManager:
             )
             if file_prefix is not None:
                 boundary = self._check_file_boundary(
-                    file_prefix, target[len(file_prefix):], target, agent
+                    file_prefix,
+                    target[len(file_prefix):],
+                    target,
+                    agent,
+                    consume_once=consume_once,
                 )
                 if boundary is not None:
                     return boundary
@@ -456,7 +483,7 @@ class PermissionManager:
         if read_prefix is not None and self._is_secret_read_path(
             target[len(read_prefix):]
         ):
-            flat = self._check_flat(target, agent)
+            flat = self._check_flat(target, agent, consume_once=consume_once)
             # A persistent approval or an explicit *deny* always wins (opt-in or
             # hardening). An *allow* only opts in when it comes from a rule that
             # specifically targets secrets — a broad wildcard (``read:*``) must
@@ -467,23 +494,27 @@ class PermissionManager:
             if flat.rule is not None:
                 if flat.action == PermissionAction.DENY:
                     return flat
+                if flat.action == PermissionAction.ASK:
+                    return flat
                 if self._is_specific_secret_allow(flat.rule):
                     return flat
-                # Broad allow/ask rule: fall through to the secret ASK default.
+                # Broad allow rule: fall through to the secret ASK default.
             return PermissionResult(
                 action=PermissionAction.ASK,
                 target=target,
-                reason=(
-                    "Reading a secret file requires approval "
-                    "(override with a secret-specific 'read' allow rule, "
-                    "e.g. read:*.env, to opt in)"
-                ),
+                reason=self._SECRET_READ_GATE_REASON,
             )
 
-        return self._check_flat(target, agent)
+        return self._check_flat(target, agent, consume_once=consume_once)
 
     def _check_file_boundary(
-        self, prefix: str, path: str, original_target: str, agent: Optional[str]
+        self,
+        prefix: str,
+        path: str,
+        original_target: str,
+        agent: Optional[str],
+        *,
+        consume_once: bool = True,
     ) -> Optional[PermissionResult]:
         """Apply the workspace boundary to a file-tool ``<prefix>:<path>``.
 
@@ -497,8 +528,8 @@ class PermissionManager:
         if ext is None:
             return None
 
-        file_res = self._check_flat(original_target, agent)
-        ext_res = self._check_flat(ext, agent)
+        file_res = self._check_flat(original_target, agent, consume_once=consume_once)
+        ext_res = self._check_flat(ext, agent, consume_once=consume_once)
 
         # Deny wins (either an explicit file-target deny or an external_dir deny).
         for sub_target, res in ((original_target, file_res), (ext, ext_res)):
@@ -520,7 +551,13 @@ class PermissionManager:
         # External path was explicitly pre-authorised; honour the file rule.
         return file_res
 
-    def _check_flat(self, target: str, agent: Optional[str]) -> PermissionResult:
+    def _check_flat(
+        self,
+        target: str,
+        agent: Optional[str],
+        *,
+        consume_once: bool = True,
+    ) -> PermissionResult:
         """Legacy flat matching against approvals and rules for a target."""
         with self._lock:
             # Check persistent approvals first
@@ -534,7 +571,7 @@ class PermissionManager:
                     )
                     # A "once" approval/denial is consumed on first match so it
                     # does not silently become permanent for the process.
-                    if approval.scope == "once":
+                    if approval.scope == "once" and consume_once:
                         self._approvals.remove(approval)
                     return result
             
@@ -559,7 +596,12 @@ class PermissionManager:
         )
 
     def _check_shell_command(
-        self, prefix: str, command: str, agent: Optional[str]
+        self,
+        prefix: str,
+        command: str,
+        agent: Optional[str],
+        *,
+        consume_once: bool = True,
     ) -> Optional[PermissionResult]:
         """Command-structure-aware check for a shell command target.
 
@@ -585,7 +627,7 @@ class PermissionManager:
         # Escalate to ASK (an explicit deny still wins) rather than letting the
         # flat matcher optimistically ALLOW the opaque string.
         if has_parse_error(command):
-            flat = self._check_flat(original_target, agent)
+            flat = self._check_flat(original_target, agent, consume_once=consume_once)
             if flat.action == PermissionAction.DENY:
                 return flat
             return PermissionResult(
@@ -605,7 +647,7 @@ class PermissionManager:
         # explicit deny still wins, but otherwise we escalate to ASK rather than
         # letting the flat matcher optimistically ALLOW it.
         if has_unresolvable_expansion(command):
-            flat = self._check_flat(original_target, agent)
+            flat = self._check_flat(original_target, agent, consume_once=consume_once)
             if flat.action == PermissionAction.DENY:
                 return flat
             return PermissionResult(
@@ -653,13 +695,13 @@ class PermissionManager:
         if not sub_targets or sub_targets == [original_target]:
             return None
 
-        results = [(t, self._check_flat(t, agent)) for t in sub_targets]
+        results = [(t, self._check_flat(t, agent, consume_once=consume_once)) for t in sub_targets]
 
         # Also fold in an explicit match on the *original* compound target so a
         # legacy flat rule/approval (e.g. ``deny: bash:cd /tmp && rm *``) still
         # participates. The default "No matching rule" ASK is intentionally
         # excluded so it does not override allowed sub-operations.
-        original_res = self._check_flat(original_target, agent)
+        original_res = self._check_flat(original_target, agent, consume_once=consume_once)
         if (original_res.rule is not None) or original_res.approved is not None:
             results.append((original_target, original_res))
 
@@ -725,7 +767,14 @@ class PermissionManager:
             )
             return fail_closed
 
-    def is_denied(self, tool_name: str, agent_name: Optional[str] = None) -> bool:
+    def is_denied(
+        self,
+        tool_name: str,
+        agent_name: Optional[str] = None,
+        *,
+        consume_once: bool = False,
+        consume_once_on_deny: bool = False,
+    ) -> bool:
         """Return ``True`` if *tool_name* resolves to a hard ``deny``.
 
         Cheap exposure-time helper used to shape the advertised tool surface:
@@ -738,11 +787,19 @@ class PermissionManager:
         Both the bare tool name (``"write_file"``) and the namespaced
         ``"tool:<name>"`` form are checked so a rule written against either
         convention takes effect. This never consults the interactive approval
-        callback, so it is safe to call while assembling the schema.
+        callback, and by default does not consume one-use approvals so
+        exposure-time checks stay side-effect free. Call-time deny gates pass
+        ``consume_once=True`` for non-read tools (so one-use ``ALLOW`` grants
+        are consumed once per call) or ``consume_once_on_deny=True`` when a
+        subsequent read-approval check will consume any winning ``ALLOW``.
 
         Args:
             tool_name: The tool name to evaluate (native or MCP-namespaced).
             agent_name: Optional agent name for per-agent rule filtering.
+            consume_once: Consume any matched ``scope="once"`` approval/denial
+                during evaluation (for call-time checks without a later pass).
+            consume_once_on_deny: Consume a matched ``scope="once"`` denial
+                when returning ``True`` (used when ``consume_once`` is ``False``).
 
         Returns:
             ``True`` only when a matching rule/approval yields ``DENY``.
@@ -751,7 +808,7 @@ class PermissionManager:
             return False
         for target in (tool_name, f"tool:{tool_name}"):
             try:
-                result = self.check(target, agent_name)
+                result = self.check(target, agent_name, consume_once=consume_once)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "Permission check failed for tool '%s' (target '%s'): %s. "
@@ -759,11 +816,23 @@ class PermissionManager:
                 )
                 continue
             if result.action == PermissionAction.DENY:
+                if not consume_once and consume_once_on_deny and result.approved is False:
+                    try:
+                        self.check(target, agent_name, consume_once=True)
+                    except Exception as consume_err:  # noqa: BLE001
+                        logger.debug(
+                            "Failed to consume one-use denial for '%s': %s",
+                            target, consume_err,
+                        )
                 return True
         return False
 
     def resolve_tool_action(
-        self, tool_name: str, agent_name: Optional[str] = None
+        self,
+        tool_name: str,
+        agent_name: Optional[str] = None,
+        *,
+        consume_once: bool = True,
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -778,32 +847,154 @@ class PermissionManager:
 
         Both the bare tool name and the ``tool:<name>`` form are checked, and
         ``DENY`` wins over ``ASK`` which wins over ``ALLOW`` when the two forms
-        disagree.
+        disagree. When ``consume_once`` is ``True``, only ``scope="once"``
+        approvals matching the winning verdict are consumed.
         """
         if not tool_name:
             return None
+        agent = agent_name or self.agent_name
         best: Optional[PermissionAction] = None
         priority = {
             PermissionAction.ALLOW: 0,
             PermissionAction.ASK: 1,
             PermissionAction.DENY: 2,
         }
-        for target in (tool_name, f"tool:{tool_name}"):
-            try:
-                result = self.check(target, agent_name)
-            except Exception as e:  # noqa: BLE001
-                logger.debug(
-                    "Permission resolve failed for tool '%s' (target '%s'): %s",
-                    tool_name, target, e,
+        once_allow_approvals: List[PersistentApproval] = []
+        once_deny_approvals: List[PersistentApproval] = []
+        with self._lock:
+            for target in (tool_name, f"tool:{tool_name}"):
+                try:
+                    result = self.check(target, agent_name, consume_once=False)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(
+                        "Permission resolve failed for tool '%s' (target '%s'): %s",
+                        tool_name, target, e,
+                    )
+                    continue
+                # Only honour an *explicit* match: a matched rule, a persistent
+                # approval, or the built-in secret-file read gate. The bare
+                # "no matching rule" ASK default has no rule and is skipped.
+                if (
+                    result.action == PermissionAction.ASK
+                    and result.rule is None
+                    and result.approved is None
+                    and not self._is_secret_read_gate_result(result)
+                ):
+                    continue
+                matched_once = (
+                    next(
+                        (a for a in self._approvals if a.matches(target, agent)),
+                        None,
+                    )
+                    if result.approved is not None
+                    else None
                 )
-                continue
-            # Only honour an *explicit* match: a matched rule or a persistent
-            # approval. The bare "no matching rule" ASK default has no rule.
-            if result.action == PermissionAction.ASK and result.rule is None:
-                continue
-            if best is None or priority[result.action] > priority[best]:
-                best = result.action
+                if matched_once is not None and matched_once.scope != "once":
+                    matched_once = None
+                if (
+                    matched_once is not None
+                    and result.action == PermissionAction.ALLOW
+                    and matched_once not in once_allow_approvals
+                ):
+                    once_allow_approvals.append(matched_once)
+                elif (
+                    matched_once is not None
+                    and result.action == PermissionAction.DENY
+                    and matched_once not in once_deny_approvals
+                ):
+                    once_deny_approvals.append(matched_once)
+                if best is None or priority[result.action] > priority[best]:
+                    best = result.action
+            if consume_once:
+                if best == PermissionAction.DENY:
+                    for approval in once_deny_approvals:
+                        if approval in self._approvals:
+                            self._approvals.remove(approval)
+                elif best == PermissionAction.ALLOW:
+                    for approval in once_allow_approvals:
+                        if approval in self._approvals:
+                            self._approvals.remove(approval)
         return best
+
+    def resolve_read_action(
+        self,
+        targets: Sequence[str],
+        agent_name: Optional[str] = None,
+        *,
+        consume_once: bool = True,
+    ) -> Optional[PermissionAction]:
+        """Evaluate a group of read targets for the same file (``read:``/``read_file:``).
+
+        Combines alias prefixes and path variants with ``DENY`` > explicit
+        ``ASK`` > secret-gate ``ASK`` (unless satisfied by an explicit
+        secret-specific ``ALLOW`` or persistent approval on a secret read
+        target) > ``ALLOW``. Returns ``None`` when no rule, approval, or
+        secret-file gate applies. One-use (``scope="once"``) approvals are
+        consumed only for the winning decision so an overridden allow is not
+        lost when another alias target denies or explicitly asks.
+        """
+        agent = agent_name or self.agent_name
+        has_explicit_allow = False
+        has_secret_allow = False
+        has_ask = False
+        has_secret_gate = False
+        once_allow_approvals: List[PersistentApproval] = []
+        once_deny_approvals: List[PersistentApproval] = []
+        with self._lock:
+            for target in targets:
+                try:
+                    result = self.check(target, agent_name, consume_once=False)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug(
+                        "Permission check failed for read target '%s': %s",
+                        target, e,
+                    )
+                    continue
+                matched_once = (
+                    next(
+                        (a for a in self._approvals if a.matches(target, agent)),
+                        None,
+                    )
+                    if result.approved is not None
+                    else None
+                )
+                if matched_once is not None and matched_once.scope != "once":
+                    matched_once = None
+                if result.action == PermissionAction.DENY:
+                    if matched_once is not None:
+                        once_deny_approvals.append(matched_once)
+                    if consume_once:
+                        for approval in once_deny_approvals:
+                            if approval in self._approvals:
+                                self._approvals.remove(approval)
+                    return PermissionAction.DENY
+                read_prefix = next(
+                    (p for p in self._READ_PREFIXES if target.startswith(p)), None
+                )
+                is_secret_target = (
+                    read_prefix is not None
+                    and self._is_secret_read_path(target[len(read_prefix):])
+                )
+                if result.action == PermissionAction.ALLOW:
+                    has_explicit_allow = True
+                    if is_secret_target:
+                        has_secret_allow = True
+                    if matched_once is not None and matched_once not in once_allow_approvals:
+                        once_allow_approvals.append(matched_once)
+                elif result.action == PermissionAction.ASK:
+                    if result.rule is not None or result.approved is not None:
+                        has_ask = True
+                    elif self._is_secret_read_gate_result(result):
+                        has_secret_gate = True
+            if has_ask or (has_secret_gate and not has_secret_allow):
+                return PermissionAction.ASK
+            if has_explicit_allow:
+                if consume_once:
+                    for approval in once_allow_approvals:
+                        if approval in self._approvals:
+                            self._approvals.remove(approval)
+                return PermissionAction.ALLOW
+        return None
 
     def check_path_boundary(
         self, path: str, agent_name: Optional[str] = None

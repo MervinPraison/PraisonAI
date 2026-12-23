@@ -615,9 +615,13 @@ class ApprovalRegistry:
             return
         try:
             from ..permissions import PermissionManager
-            from .utils import build_permission_target
+            from .utils import build_permission_target, escape_literal_read_target
 
             target = build_permission_target(tool_name, arguments)
+            scope_pattern = getattr(decision, "scope_pattern", None)
+            if scope_pattern is None and target.startswith(("read:", "read_file:")):
+                # Escape fnmatch metacharacters so concrete filenames stay literal.
+                scope_pattern = escape_literal_read_target(target)
             manager = PermissionManager(agent_name=agent_name)
             manager.approve(
                 target,
@@ -625,7 +629,7 @@ class ApprovalRegistry:
                 scope=scope,
                 agent_name=agent_name,
                 reusable_scope=True,
-                pattern=getattr(decision, "scope_pattern", None),
+                pattern=scope_pattern,
             )
         except Exception as e:  # noqa: BLE001 — persistence is best-effort
             logger.warning(
@@ -758,6 +762,8 @@ class ApprovalRegistry:
         interactive: bool = True,
         backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
+        use_context_cache: bool = True,
+        persist_scoped: bool = True,
     ) -> ApprovalDecision:
         """Synchronous approval — used by ``Agent._execute_tool_impl``.
 
@@ -795,27 +801,31 @@ class ApprovalRegistry:
             return ApprovalDecision(approved=True, reason="No approval required")
 
         # Already approved in this context
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        if use_context_cache and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
         if self._is_session_scoped(agent_name, tool_name, arguments, scope_id):
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Approved (session)", approver="session")
 
         # Check per-tool auto-approval (G-A fix)
         if self._skill_grant_covers(tool_name, auto_scope):
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (skill)", approver="skill")
 
         # Env auto-approve
         if self.is_env_auto_approve():
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
         # YAML auto-approve
         if self.is_yaml_approved(tool_name):
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
         unattended = (None if backend is not None
@@ -864,9 +874,10 @@ class ApprovalRegistry:
                 decision = stale
                 return stale
 
-            if decision.approved:
+            if decision.approved and use_context_cache:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
-            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
+            if persist_scoped:
+                self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
             return decision
         except BaseException as exc:
             _approval_end(_trace, error=exc)
@@ -889,6 +900,8 @@ class ApprovalRegistry:
         interactive: bool = True,
         backend: Optional[ApprovalProtocol] = None,
         backend_timeout: object = _REGISTRY_TIMEOUT,
+        use_context_cache: bool = True,
+        persist_scoped: bool = True,
     ) -> ApprovalDecision:
         """Asynchronous approval — used by async tool execution path.
 
@@ -901,25 +914,29 @@ class ApprovalRegistry:
         if not force and not self.is_required(tool_name, agent_name):
             return ApprovalDecision(approved=True, reason="No approval required")
 
-        if self.is_already_approved(tool_name, arguments, agent_name, scope_id):
+        if use_context_cache and self.is_already_approved(tool_name, arguments, agent_name, scope_id):
             return ApprovalDecision(approved=True, reason="Already approved in context")
 
         # "This session" scoped grant covers matching calls for the run
         if self._is_session_scoped(agent_name, tool_name, arguments, scope_id):
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Approved (session)", approver="session")
 
         # Check per-tool auto-approval (G-A fix)
         if self._skill_grant_covers(tool_name, auto_scope):
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (skill)", approver="skill")
 
         if self.is_env_auto_approve():
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (env)", approver="env")
 
         if self.is_yaml_approved(tool_name):
-            self.mark_approved(tool_name, arguments, agent_name, scope_id)
+            if use_context_cache:
+                self.mark_approved(tool_name, arguments, agent_name, scope_id)
             return ApprovalDecision(approved=True, reason="Auto-approved (yaml)", approver="yaml")
 
         unattended = (None if backend is not None
@@ -957,9 +974,10 @@ class ApprovalRegistry:
                 decision = stale
                 return stale
 
-            if decision.approved:
+            if decision.approved and use_context_cache:
                 self.mark_approved(tool_name, arguments, agent_name, scope_id)
-            self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
+            if persist_scoped:
+                self._persist_scoped_decision(agent_name, tool_name, arguments, decision, scope_id)
             return decision
         except BaseException as exc:
             _approval_end(_trace, error=exc)

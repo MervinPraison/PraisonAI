@@ -3536,18 +3536,175 @@ Summary:"""
         #   in the tool-capable modes.
         policy_hook = None
         if code_tools and code_execution_mode in _tool_capable:
+            def _code_mode_handles_read_approval(name, arguments) -> bool:
+                if self._is_bypass_mode():
+                    return False
+                manager = getattr(self, "_permission_manager", None)
+                if manager is None or not arguments:
+                    return False
+                try:
+                    return bool(
+                        self._build_read_targets_for_call(name, arguments, manager)
+                    )
+                except Exception:  # noqa: BLE001
+                    return False
+
             def policy_hook(name, arguments):
-                if not self._is_bypass_mode():
+                from ..approval.utils import _READ_TOOLS
+
+                if self._is_bypass_mode():
+                    verdict = self._check_tool_policy_and_guardrails(name, arguments)
+                    if isinstance(verdict, dict):
+                        return verdict.get("error", "denied by policy"), arguments
+                    _, rewritten = verdict
+                    return None, rewritten
+
+                # Non-read tools keep single-pass semantics so non-idempotent
+                # guardrails (e.g. prepending a shell wrapper) still run once.
+                is_read_tool = name in _READ_TOOLS
+                manager = getattr(self, "_permission_manager", None)
+                if not (is_read_tool and manager is not None):
                     deny = self._check_permission_manager_deny(name, arguments)
                     if isinstance(deny, dict):
                         return deny.get("error", "denied by permission policy"), arguments
-                verdict = self._check_tool_policy_and_guardrails(name, arguments)
-                if isinstance(verdict, dict):
-                    return verdict.get("error", "denied by policy"), arguments
-                # ``verdict`` is ``(None, rewritten_args)`` when allowed; hand the
-                # possibly-rewritten args back so the proxy dispatches with them.
-                _, rewritten = verdict
-                return None, rewritten
+                    verdict = self._check_tool_policy_and_guardrails(name, arguments)
+                    if isinstance(verdict, dict):
+                        return verdict.get("error", "denied by policy"), arguments
+                    _, rewritten = verdict
+                    return None, rewritten
+
+                max_rewrite_rounds = 3
+                current_args = arguments
+                resolved_read = None
+                had_read_approval = False
+                authorized_args = None
+                pending_decision = None
+                pending_scope_id = (
+                    getattr(self, "_approval_scope_id", None)
+                    or getattr(self, "name", None)
+                )
+
+                def _persist_pending(decision_obj, target_args):
+                    if decision_obj is None:
+                        return
+                    try:
+                        from ..approval import get_approval_registry
+                        get_approval_registry()._persist_scoped_decision(
+                            getattr(self, "name", None),
+                            name,
+                            target_args,
+                            decision_obj,
+                            pending_scope_id,
+                        )
+                    except Exception as persist_err:  # noqa: BLE001
+                        logger.debug(
+                            "Could not persist deferred approval for %r: %s",
+                            name, persist_err,
+                        )
+
+                for _round in range(max_rewrite_rounds):
+                    if self._is_bypass_mode():
+                        verdict = self._check_tool_policy_and_guardrails(name, current_args)
+                        if isinstance(verdict, dict):
+                            return verdict.get("error", "denied by policy"), current_args
+                        _, rewritten = verdict
+                        return None, rewritten
+
+                    same_read_targets = (
+                        had_read_approval
+                        and authorized_args is not None
+                        and self._same_read_targets(name, authorized_args, current_args)
+                    )
+                    if same_read_targets:
+                        deny = self._reauthorize_modified_args(
+                            name, authorized_args, current_args, resolved_read
+                        )
+                        if isinstance(deny, dict):
+                            return deny.get("error", "denied by permission policy"), current_args
+                    elif _code_mode_handles_read_approval(name, current_args):
+                        deny = self._check_permission_manager_deny_readonly(name, current_args)
+                        if isinstance(deny, dict):
+                            return deny.get("error", "denied by permission policy"), current_args
+                    else:
+                        deny = self._check_permission_manager_deny(name, current_args)
+                        if isinstance(deny, dict):
+                            return deny.get("error", "denied by permission policy"), current_args
+
+                    # Snapshot read targets by value before guardrails run so
+                    # in-place mutations to ``current_args`` cannot bypass re-auth.
+                    pre_guardrail_snap = self._snapshot_read_targets(name, current_args)
+                    verdict = self._check_tool_policy_and_guardrails(name, current_args)
+                    if isinstance(verdict, dict):
+                        return verdict.get("error", "denied by policy"), current_args
+                    _, rewritten = verdict
+                    rewritten_changed = self._read_targets_changed(
+                        name, pre_guardrail_snap, rewritten
+                    )
+                    current_args = rewritten
+
+                    if not _code_mode_handles_read_approval(name, current_args):
+                        return None, current_args
+
+                    if (
+                        had_read_approval
+                        and authorized_args is not None
+                        and self._same_read_targets(name, authorized_args, current_args)
+                        and not rewritten_changed
+                    ):
+                        deny = self._reauthorize_modified_args(
+                            name, authorized_args, current_args, resolved_read
+                        )
+                        if isinstance(deny, dict):
+                            return deny.get("error", "denied by permission policy"), current_args
+                        _persist_pending(pending_decision, current_args)
+                        return None, current_args
+
+                    deny, resolved_read = self._authorize_permission_manager(
+                        name, current_args
+                    )
+                    if isinstance(deny, dict):
+                        return deny.get("error", "denied by permission policy"), current_args
+                    had_read_approval = True
+                    authorized_args = (
+                        dict(current_args) if isinstance(current_args, dict) else current_args
+                    )
+                    captured_decision = []
+                    decision = self._resolve_approval_decision(
+                        name,
+                        current_args,
+                        is_async=False,
+                        use_context_cache=False,
+                        _resolved_read_action=resolved_read,
+                        _persist_scoped=False,
+                        _capture_decision=captured_decision,
+                    )
+                    if not decision.approved:
+                        return f"Tool execution denied: {decision.reason}", current_args
+                    if captured_decision:
+                        pending_decision = decision
+                    if decision.modified_args:
+                        pre_mod = (
+                            dict(current_args)
+                            if isinstance(current_args, dict)
+                            else current_args
+                        )
+                        current_args = dict(decision.modified_args)
+                        deny = self._reauthorize_modified_args(
+                            name, pre_mod, current_args, resolved_read
+                        )
+                        if isinstance(deny, dict):
+                            return deny.get("error", "denied by permission policy"), current_args
+                        continue
+
+                    _persist_pending(pending_decision, current_args)
+                    return None, current_args
+
+                return (
+                    f"Tool '{name}' blocked: arguments rewritten repeatedly by approval/guardrails",
+                    current_args,
+                )
+
+            policy_hook._handles_read_approval = _code_mode_handles_read_approval
 
         # An unknown code_mode raises out of here rather than silently
         # producing nothing, which is the failure this whole change is about.

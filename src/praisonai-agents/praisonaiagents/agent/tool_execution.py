@@ -16,6 +16,7 @@ import json
 import logging
 import asyncio
 import inspect
+import contextlib
 import contextvars
 import concurrent.futures
 import threading
@@ -2637,7 +2638,18 @@ class ToolExecutionMixin:
         tail = text[-tail_limit:] if tail_limit > 0 else ""
         return f"{head}\n...[{len(text):,} chars, showing first/last portions]...\n{tail}"
 
-    def _resolve_approval_decision(self, tool_name: str, tool_args: dict, is_async: bool = False):
+    def _resolve_approval_decision(
+        self,
+        tool_name: str,
+        tool_args: dict,
+        is_async: bool = False,
+        *,
+        use_context_cache: bool = True,
+        _resolved_read_action=None,
+        tools_override=None,
+        _persist_scoped: bool = True,
+        _capture_decision: Optional[list] = None,
+    ):
         """Shared approval logic for both sync and async paths.
         
         Args:
@@ -2657,12 +2669,26 @@ class ToolExecutionMixin:
         # backend/registry approval logic so an explicit ``ask`` rule actually
         # prompts, a ``deny`` rejects, ``PermissionMode.BYPASS`` short-circuits
         # to always-allow, and ``PLAN``/``DONT_ASK`` deny as documented.
+        cached_requires_approval: Dict[str, bool] = {}
         mode_decision = self._resolve_permission_mode_decision(
-            tool_name, is_async=is_async
+            tool_name,
+            is_async=is_async,
+            arguments=tool_args,
+            _manager_approval_cache=cached_requires_approval,
+            _resolved_read_action=_resolved_read_action,
+            tools_override=tools_override,
         )
         if mode_decision is not None:
             return mode_decision
-        manager_forces_approval = self._permission_manager_requires_approval(tool_name)
+        if "value" in cached_requires_approval:
+            manager_forces_approval = cached_requires_approval["value"]
+        else:
+            manager_forces_approval = self._permission_manager_requires_approval(
+                tool_name,
+                tool_args,
+                _resolved_read_action=_resolved_read_action,
+                tools_override=tools_override,
+            )
         mcp_risk = self._mcp_tool_approval_risk(tool_name)
 
         backend = getattr(self, '_approval_backend', None)
@@ -2707,8 +2733,11 @@ class ToolExecutionMixin:
                         approval_registry.is_env_auto_approve()
                         or approval_registry.is_yaml_approved(tool_name)
                         or approval_registry._skill_grant_covers(tool_name, scope_id)
-                        or approval_registry.is_already_approved(
-                            tool_name, tool_args, scope_id
+                        or (
+                            use_context_cache
+                            and approval_registry.is_already_approved(
+                                tool_name, tool_args, scope_id
+                            )
                         )
                         # A "[s] this session" grant is stored by reusable
                         # permission target, not by exact arguments, so a later
@@ -2782,14 +2811,17 @@ class ToolExecutionMixin:
                                 reason="Turn no longer live (stopped or superseded)",
                             )
                     try:
-                        if getattr(decision, "approved", False):
+                        if use_context_cache and getattr(decision, "approved", False):
                             approval_registry.mark_approved(
                                 tool_name, tool_args, agent_name_for_registry, scope_id
                             )
-                        approval_registry._persist_scoped_decision(
-                            agent_name_for_registry, tool_name, tool_args,
-                            decision, scope_id,
-                        )
+                        if _persist_scoped:
+                            approval_registry._persist_scoped_decision(
+                                agent_name_for_registry, tool_name, tool_args,
+                                decision, scope_id,
+                            )
+                        if _capture_decision is not None:
+                            _capture_decision.append(decision)
                     except Exception:  # noqa: BLE001 - bookkeeping only
                         logger.debug("Could not persist approval decision for %r", tool_name, exc_info=True)
                     return decision
@@ -2884,23 +2916,35 @@ class ToolExecutionMixin:
             # name-keyed lookups (per-agent backend, risk level, ask rules,
             # durable "always" persistence).
             if is_async:
-                return get_approval_registry().approve_async(
-                    getattr(self, 'name', None), tool_name, tool_args,
-                    force=manager_forces_approval or bool(mcp_risk),
-                    auto_approve_scope=auto_approve_scope,
-                    scope_id=auto_approve_scope,
-                    liveness=self._current_turn_liveness(),
-                    risk_level=mcp_risk,
-                )
+                async def _approve_registry_async():
+                    decision = await get_approval_registry().approve_async(
+                        getattr(self, 'name', None), tool_name, tool_args,
+                        force=manager_forces_approval or bool(mcp_risk),
+                        auto_approve_scope=auto_approve_scope,
+                        scope_id=auto_approve_scope,
+                        liveness=self._current_turn_liveness(),
+                        risk_level=mcp_risk,
+                        use_context_cache=use_context_cache,
+                        persist_scoped=_persist_scoped,
+                    )
+                    if _capture_decision is not None and getattr(decision, "scope", "once") in ("session", "always"):
+                        _capture_decision.append(decision)
+                    return decision
+                return _approve_registry_async()
             else:
-                return get_approval_registry().approve_sync(
+                decision = get_approval_registry().approve_sync(
                     getattr(self, 'name', None), tool_name, tool_args,
                     force=manager_forces_approval or bool(mcp_risk),
                     auto_approve_scope=auto_approve_scope,
                     scope_id=auto_approve_scope,
                     liveness=self._current_turn_liveness(),
                     risk_level=mcp_risk,
+                    use_context_cache=use_context_cache,
+                    persist_scoped=_persist_scoped,
                 )
+                if _capture_decision is not None and getattr(decision, "scope", "once") in ("session", "always"):
+                    _capture_decision.append(decision)
+                return decision
 
     def _doom_loop_approved(self, function_name, arguments, verdict) -> bool:
         """Resolve a critical loop verdict through the unified approval pipeline.
@@ -3069,24 +3113,231 @@ class ToolExecutionMixin:
         except Exception:  # noqa: BLE001 — fingerprint is best-effort scoping
             return str(function_name)
 
-    def _permission_manager_requires_approval(self, function_name) -> bool:
-        """Return ``True`` when an explicit ``ask`` rule gates *function_name*.
+    @staticmethod
+    def _normalize_permission_args(arguments):
+        """Strip trailing ``=``/whitespace and lowercase keys to match ``_cast_arguments``."""
+        if isinstance(arguments, dict):
+            return {
+                (k.strip().rstrip('=').strip().lower() if isinstance(k, str) else k): v
+                for k, v in arguments.items()
+            }
+        return arguments
 
-        Consults the attached ``PermissionManager`` so a rule with
-        ``action="ask"`` actually drives the approval prompt at execution time
-        (previously only a hard ``deny`` had any effect). ``allow``/``deny`` and
-        the "no matching rule" default are not treated as approval-forcing here
-        (``deny`` is already handled by ``_check_permission_manager_deny``).
+    def _resolve_read_tool_location(self, function_name, tools_override=None):
+        """Return ``(base_dir, path_resolver)`` matching the active read tool.
+
+        Matches ``FileTools._validate_path()`` and ``EditTools._validate_path()``:
+        workspace-bound tools supply ``_workspace.resolve`` (no ``expanduser``),
+        ``EditTools(root=...)`` supplies ``_root``, and bundled ``read_file``
+        falls back to ``os.getcwd()``. When ``tools_override`` is supplied,
+        resolution searches that list only (matching async dispatch).
+        """
+        try:
+            target_tool = None
+            if tools_override is not None:
+                from ..tools.base import BaseTool
+                plugin_owners = getattr(self, "_plugin_tool_owners", None)
+                for tool in tools_override:
+                    if plugin_owners and not self._is_plugin_tool_active(tool):
+                        continue
+                    if isinstance(tool, BaseTool) and getattr(tool, "name", None) == function_name:
+                        target_tool = tool
+                        break
+                    if hasattr(tool, "name") and getattr(tool, "name", None) == function_name:
+                        target_tool = tool
+                        break
+                    if (callable(tool) and getattr(tool, "__name__", "") == function_name) or (
+                        inspect.isclass(tool) and tool.__name__ == function_name
+                    ):
+                        target_tool = tool
+                        break
+            else:
+                for name, tool in self._iter_active_named_tools():
+                    if name == function_name or getattr(tool, "__name__", None) == function_name:
+                        target_tool = tool
+                        break
+                if target_tool is None and getattr(self, "_allow_global_tools", False):
+                    from ..tools.registry import get_registry
+                    target_tool = get_registry().get(function_name)
+            if target_tool is not None:
+                seen = set()
+                current = target_tool
+                while current is not None and id(current) not in seen:
+                    seen.add(id(current))
+                    owner = getattr(current, "__self__", None)
+                    if owner is None:
+                        mod_name = getattr(current, "__module__", None)
+                        mod = sys.modules.get(mod_name) if mod_name else None
+                        if (
+                            mod is not None
+                            and current is getattr(mod, "read_file", None)
+                            and getattr(mod, "_edit_tools", None) is not None
+                        ):
+                            owner = mod._edit_tools
+                    if owner is not None:
+                        ws = getattr(owner, "_workspace", None)
+                        if ws is not None:
+                            ws_root = getattr(ws, "root", None)
+                            resolver = getattr(ws, "resolve", None)
+                            base = os.fspath(ws_root) if ws_root else os.getcwd()
+                            return base, (resolver if callable(resolver) else None)
+                        owner_root = getattr(owner, "_root", None)
+                        validator = getattr(owner, "_validate_path", None)
+                        if owner_root:
+                            return (
+                                os.fspath(owner_root),
+                                validator if callable(validator) else None,
+                            )
+                        if callable(validator):
+                            return os.getcwd(), validator
+                        inner = getattr(owner, "_func", None)
+                        if inner is not None and inner is not current:
+                            current = inner
+                            continue
+                    inner = getattr(current, "__wrapped__", None) or getattr(current, "func", None)
+                    if inner is not None and inner is not current:
+                        current = inner
+                        continue
+                    break
+        except Exception as e:  # noqa: BLE001
+            logger.debug(
+                "could not resolve read tool location for %s: %s",
+                function_name, e,
+            )
+        return os.getcwd(), None
+
+    def _resolve_read_tool_base_dir(self, function_name, tools_override=None) -> str:
+        base_dir, _ = self._resolve_read_tool_location(
+            function_name, tools_override=tools_override
+        )
+        return base_dir
+
+    def _build_read_targets_for_call(
+        self, function_name, arguments, manager, tools_override=None
+    ):
+        """Build read permission targets using the active tool's exact resolver."""
+        from ..approval.utils import build_read_permission_targets
+
+        base_dir, path_resolver = self._resolve_read_tool_location(
+            function_name, tools_override=tools_override
+        )
+        return build_read_permission_targets(
+            function_name,
+            self._normalize_permission_args(arguments),
+            base_dir=base_dir,
+            workspace_root=getattr(manager, "workspace_root", None),
+            path_resolver=path_resolver,
+        )
+
+    def _snapshot_read_targets(self, function_name, arguments, tools_override=None):
+        """Return an immutable snapshot ``(is_read, targets_frozenset, scoped_target)``.
+
+        Compared by value after guardrails run so in-place dict mutations are
+        still detected while non-read tools skip extra authorization rounds.
+        """
+        from ..approval.utils import _READ_TOOLS, build_permission_target
+
+        if function_name not in _READ_TOOLS:
+            return (False, frozenset(), "")
+        norm = self._normalize_permission_args(arguments)
+        scoped = build_permission_target(function_name, norm)
+        manager = getattr(self, "_permission_manager", None)
+        if manager is None:
+            return (True, frozenset(), scoped)
+        try:
+            targets = frozenset(
+                self._build_read_targets_for_call(
+                    function_name, arguments, manager, tools_override=tools_override
+                )
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(
+                "could not snapshot read targets for %s: %s", function_name, e
+            )
+            targets = frozenset()
+        return (True, targets, scoped)
+
+    def _read_targets_changed(
+        self, function_name, pre_snapshot, post_arguments, tools_override=None
+    ) -> bool:
+        """Return ``True`` when a read tool's resolved targets changed from *pre_snapshot*."""
+        pre_is_read, pre_targets, pre_scoped = pre_snapshot
+        if not pre_is_read:
+            return False
+        _, post_targets, post_scoped = self._snapshot_read_targets(
+            function_name, post_arguments, tools_override=tools_override
+        )
+        if post_scoped != pre_scoped:
+            return True
+        if post_targets and not (post_targets <= pre_targets):
+            return True
+        if bool(pre_targets) != bool(post_targets):
+            return True
+        return False
+
+    def _permission_manager_requires_approval(
+        self,
+        function_name,
+        arguments=None,
+        *,
+        _resolved_read_action=None,
+        tools_override=None,
+    ) -> bool:
+        """Return ``True`` when an ``ask`` rule or secret-read gate gates this call.
+
+        Consults the attached ``PermissionManager`` for both tool-name rules and
+        argument-scoped read targets (including both ``read:``/``read_file:``
+        prefixes and the built-in secret-file read gate). ``allow``/``deny``
+        and the bare "no matching rule" default are not treated as
+        approval-forcing here (``deny`` is already handled by
+        ``_authorize_permission_manager`` / ``_check_permission_manager_deny``).
         """
         manager = getattr(self, "_permission_manager", None)
         if manager is None:
             return False
+        agent_name = getattr(self, "name", None)
         try:
             from ..permissions import PermissionAction
-            action = manager.resolve_tool_action(
-                function_name, getattr(self, "name", None)
-            )
-            return action == PermissionAction.ASK
+            tool_action_resolved = False
+            tool_action = None
+            read_action_resolved = False
+            read_action = None
+            if _resolved_read_action is not None:
+                if len(_resolved_read_action) >= 3:
+                    read_action_resolved, read_action, tool_action = _resolved_read_action[:3]
+                    tool_action_resolved = True
+                else:
+                    read_action_resolved, read_action = _resolved_read_action
+            if not tool_action_resolved:
+                tool_action = manager.resolve_tool_action(
+                    function_name, agent_name, consume_once=False
+                )
+            if tool_action == PermissionAction.DENY:
+                return False
+            if tool_action == PermissionAction.ASK:
+                return True
+            if read_action_resolved:
+                return read_action == PermissionAction.ASK
+            if arguments:
+                read_targets = self._build_read_targets_for_call(
+                    function_name, arguments, manager, tools_override=tools_override
+                )
+                if read_targets:
+                    resolve_read = getattr(manager, "resolve_read_action", None)
+                    if callable(resolve_read):
+                        return (
+                            resolve_read(read_targets, agent_name, consume_once=False)
+                            == PermissionAction.ASK
+                        )
+                    for target in read_targets:
+                        if (
+                            manager.resolve_tool_action(
+                                target, agent_name, consume_once=False
+                            )
+                            == PermissionAction.ASK
+                        ):
+                            return True
+            return False
         except Exception as e:  # noqa: BLE001
             logger.debug(
                 "permission manager resolve_tool_action failed for %s: %s",
@@ -3094,7 +3345,16 @@ class ToolExecutionMixin:
             )
             return False
 
-    def _resolve_permission_mode_decision(self, function_name, is_async=False):
+    def _resolve_permission_mode_decision(
+        self,
+        function_name,
+        is_async=False,
+        arguments=None,
+        *,
+        _manager_approval_cache=None,
+        _resolved_read_action=None,
+        tools_override=None,
+    ):
         """Apply ``PermissionMode`` to *function_name*, if a mode is set.
 
         Returns an ``ApprovalDecision`` (or its awaitable in async context) when
@@ -3145,7 +3405,13 @@ class ToolExecutionMixin:
             # registry-required / explicit ``ask`` rule). This closes the gap
             # where a write-capable tool (e.g. ``send_email``) whose name misses
             # the marker list would otherwise be allowed in plan mode.
-            if self._is_read_only_tool(function_name) and not self._tool_would_prompt(function_name):
+            if self._is_read_only_tool(function_name) and not self._tool_would_prompt(
+                function_name,
+                arguments,
+                _manager_approval_cache=_manager_approval_cache,
+                _resolved_read_action=_resolved_read_action,
+                tools_override=tools_override,
+            ):
                 return _wrap(ApprovalDecision(
                     approved=True, reason="PermissionMode.PLAN: read-only tool allowed"
                 ))
@@ -3158,7 +3424,13 @@ class ToolExecutionMixin:
             # Auto-deny anything that would otherwise prompt so a non-interactive
             # run never hangs — including tools that prompt only because of their
             # ``external`` trust level or a registry approval requirement.
-            if self._tool_would_prompt(function_name):
+            if self._tool_would_prompt(
+                function_name,
+                arguments,
+                _manager_approval_cache=_manager_approval_cache,
+                _resolved_read_action=_resolved_read_action,
+                tools_override=tools_override,
+            ):
                 return _wrap(ApprovalDecision(
                     approved=False,
                     reason=f"PermissionMode.DONT_ASK: auto-denied prompt for '{function_name}'",
@@ -3196,19 +3468,39 @@ class ToolExecutionMixin:
                         return "high"
         return None
 
-    def _tool_would_prompt(self, function_name) -> bool:
-        """Return ``True`` when *function_name* would trigger an approval prompt.
+    def _tool_would_prompt(
+        self,
+        function_name,
+        arguments=None,
+        *,
+        _manager_approval_cache=None,
+        _resolved_read_action=None,
+        tools_override=None,
+    ) -> bool:
+        """Return ``True`` when this call would trigger an approval prompt.
 
         Mirrors the ``needs_approval`` criteria in ``_resolve_approval_decision``
-        so ``DONT_ASK`` and ``PLAN`` see the same set of prompt-worthy tools:
-        an explicit ``ask`` rule, a built-in dangerous tool, a registry-required
-        tool, an MCP annotation/override requirement, or an ``external`` trust level.
+        so ``DONT_ASK`` and ``PLAN`` see the same set of prompt-worthy calls:
+        an explicit ``ask`` rule, the built-in secret-file read gate, a built-in
+        dangerous tool, a registry-required tool, an MCP annotation/override
+        requirement, or an ``external`` trust level.
         """
         try:
             from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
             if function_name in DEFAULT_DANGEROUS_TOOLS:
                 return True
-            if self._permission_manager_requires_approval(function_name):
+            if _manager_approval_cache is not None and "value" in _manager_approval_cache:
+                manager_requires = _manager_approval_cache["value"]
+            else:
+                manager_requires = self._permission_manager_requires_approval(
+                    function_name,
+                    arguments,
+                    _resolved_read_action=_resolved_read_action,
+                    tools_override=tools_override,
+                )
+                if _manager_approval_cache is not None:
+                    _manager_approval_cache["value"] = manager_requires
+            if manager_requires:
                 return True
             if self._mcp_tool_approval_risk(function_name):
                 return True
@@ -3260,7 +3552,223 @@ class ToolExecutionMixin:
         )
         return any(marker in name for marker in edit_markers)
 
-    def _check_permission_manager_deny(self, function_name, arguments=None):
+    def _authorize_permission_manager(
+        self, function_name, arguments=None, *, tools_override=None, _consume_allow: bool = True
+    ):
+        """Evaluate PermissionManager deny rules and capture read verdict atomically.
+
+        Returns ``(denial_dict_or_None, resolved_read_action_or_None)``. For read
+        calls where ``manager.resolve_read_action`` is available, path targets
+        are evaluated once under the manager's lock with ``consume_once=True`` so
+        a one-use grant cannot be skipped by a tool-name ``ASK`` rule or race
+        concurrently against a deny rule. When ``_consume_allow`` is ``False``,
+        only winning one-use denials are consumed (used for pre-guardrail checks).
+        """
+        manager = getattr(self, "_permission_manager", None)
+        if manager is None:
+            return None, None
+        agent_name = getattr(self, "name", None)
+        targets = [function_name]
+        read_targets = []
+        legacy_targets = []
+        if arguments:
+            try:
+                from ..approval.utils import build_permission_target, hash_tool_args
+                normalized_args = self._normalize_permission_args(arguments)
+                scoped_target = build_permission_target(function_name, normalized_args)
+                if scoped_target and scoped_target != function_name and scoped_target not in targets:
+                    targets.append(scoped_target)
+                read_targets = self._build_read_targets_for_call(
+                    function_name, arguments, manager, tools_override=tools_override
+                )
+                if read_targets:
+                    for candidate_args in (arguments, normalized_args):
+                        base_legacy = f"tool:{function_name}:{hash_tool_args(candidate_args)}"
+                        for legacy_target in (base_legacy, f"tool:{base_legacy}"):
+                            if legacy_target not in legacy_targets:
+                                legacy_targets.append(legacy_target)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(
+                    "could not build argument-scoped permission target for %s: %s",
+                    function_name, e,
+                )
+
+        if read_targets:
+            resolve_read = getattr(manager, "resolve_read_action", None)
+            if callable(resolve_read):
+                lock = getattr(manager, "_lock", None)
+                lock_ctx = lock if lock is not None else contextlib.nullcontext()
+                try:
+                    from ..permissions import PermissionAction
+                    with lock_ctx:
+                        before_approvals = list(getattr(manager, "_approvals", ()))
+                        tool_action = None
+                        tool_action_resolved = False
+                        resolve_tool = getattr(manager, "resolve_tool_action", None)
+                        if callable(resolve_tool):
+                            try:
+                                tool_action = resolve_tool(
+                                    function_name, agent_name, consume_once=False
+                                )
+                                tool_action_resolved = True
+                            except Exception as e:  # noqa: BLE001
+                                logger.debug(
+                                    "permission manager resolve_tool_action failed for %s: %s",
+                                    function_name, e,
+                                )
+                        else:
+                            try:
+                                if manager.is_denied(
+                                    function_name,
+                                    agent_name,
+                                    consume_once=True,
+                                    consume_once_on_deny=True,
+                                ):
+                                    tool_action = PermissionAction.DENY
+                                tool_action_resolved = True
+                            except Exception as e:  # noqa: BLE001
+                                logger.debug(
+                                    "permission manager is_denied failed for %s: %s",
+                                    function_name, e,
+                                )
+
+                        if tool_action == PermissionAction.DENY:
+                            if callable(resolve_tool):
+                                try:
+                                    resolve_tool(
+                                        function_name, agent_name, consume_once=True
+                                    )
+                                except Exception as consume_err:  # noqa: BLE001
+                                    logger.debug(
+                                        "Failed to consume one-use tool denial for %s: %s",
+                                        function_name, consume_err,
+                                    )
+                            return {
+                                "error": f"Tool '{function_name}' blocked by permission policy",
+                                "permission_denied": True,
+                            }, (True, None, tool_action, {})
+
+                        legacy_allowed_targets = []
+                        for legacy_target in legacy_targets:
+                            legacy_result = manager.check(
+                                legacy_target, agent_name, consume_once=False
+                            )
+                            if legacy_result.action == PermissionAction.DENY:
+                                if legacy_result.approved is False:
+                                    try:
+                                        manager.check(
+                                            legacy_target, agent_name, consume_once=True
+                                        )
+                                    except Exception as consume_err:  # noqa: BLE001
+                                        logger.debug(
+                                            "Failed to consume one-use legacy denial for %s: %s",
+                                            legacy_target, consume_err,
+                                        )
+                                return {
+                                    "error": f"Tool '{function_name}' blocked by permission policy",
+                                    "permission_denied": True,
+                                }, (True, None, PermissionAction.DENY, {})
+                            if legacy_result.action == PermissionAction.ALLOW:
+                                legacy_allowed_targets.append(legacy_target)
+
+                        read_action = resolve_read(
+                            read_targets, agent_name, consume_once=False
+                        )
+                        if read_action == PermissionAction.DENY:
+                            resolve_read(
+                                read_targets, agent_name, consume_once=True
+                            )
+                            return {
+                                "error": f"Tool '{function_name}' blocked by permission policy",
+                                "permission_denied": True,
+                            }, (
+                                (True, read_action, tool_action, {})
+                                if tool_action_resolved
+                                else (True, read_action)
+                            )
+
+                        if not _consume_allow:
+                            return None, (
+                                (True, read_action, tool_action, {})
+                                if tool_action_resolved
+                                else (True, read_action)
+                            )
+
+                        if read_action == PermissionAction.ALLOW:
+                            read_action = resolve_read(
+                                read_targets, agent_name, consume_once=True
+                            )
+
+                        for legacy_target in legacy_allowed_targets:
+                            try:
+                                manager.check(
+                                    legacy_target, agent_name, consume_once=True
+                                )
+                            except Exception as consume_err:  # noqa: BLE001
+                                logger.debug(
+                                    "Failed to consume one-use legacy allow for %s: %s",
+                                    legacy_target, consume_err,
+                                )
+
+                        if callable(resolve_tool) and tool_action == PermissionAction.ALLOW:
+                            try:
+                                resolve_tool(
+                                    function_name, agent_name, consume_once=True
+                                )
+                            except Exception as consume_err:  # noqa: BLE001
+                                logger.debug(
+                                    "Failed to consume one-use tool allow for %s: %s",
+                                    function_name, consume_err,
+                                )
+                        overridden_map = self._capture_overridden_deny_rules(
+                            manager,
+                            (function_name, f"tool:{function_name}", *legacy_targets, *read_targets),
+                            agent_name,
+                            before_approvals,
+                        )
+                        return None, (
+                            (True, read_action, tool_action, overridden_map)
+                            if tool_action_resolved
+                            else (True, read_action)
+                        )
+                except Exception as e:
+                    logger.debug(
+                        "permission manager resolve_read_action failed for %s: %s",
+                        function_name, e,
+                    )
+                    return None, None
+            for read_target in read_targets:
+                if read_target not in targets:
+                    targets.append(read_target)
+
+        for target in targets:
+            try:
+                if manager.is_denied(
+                    target,
+                    agent_name,
+                    consume_once=_consume_allow,
+                    consume_once_on_deny=True,
+                ):
+                    return {
+                        "error": f"Tool '{function_name}' blocked by permission policy",
+                        "permission_denied": True,
+                    }, None
+            except Exception as e:
+                logger.debug("permission manager is_denied failed for %s: %s", target, e)
+        return None, None
+
+    def _check_permission_manager_deny_readonly(
+        self, function_name, arguments=None, *, tools_override=None
+    ):
+        """Return a deny dict without consuming any one-use ALLOW grant."""
+        denial, _ = self._authorize_permission_manager(
+            function_name, arguments, tools_override=tools_override, _consume_allow=False
+        )
+        return denial
+
+    def _check_permission_manager_deny(
+        self, function_name, arguments=None, *, tools_override=None
+    ):
         """Return an error dict if the PermissionManager hard-denies the tool.
 
         Ensures the pattern-based ``PermissionManager`` (rules from
@@ -3277,43 +3785,224 @@ class ToolExecutionMixin:
         narrow it. The argument target reuses ``build_permission_target`` so it
         speaks the same vocabulary as the allow side's scoped grants.
         """
+        denial, _ = self._authorize_permission_manager(
+            function_name, arguments, tools_override=tools_override
+        )
+        return denial
+
+    @staticmethod
+    def _rule_snapshot(rule):
+        return (
+            id(rule),
+            getattr(rule, "id", None),
+            getattr(rule, "pattern", None),
+            getattr(rule, "action", None),
+            getattr(rule, "agent_name", None),
+            getattr(rule, "is_regex", False),
+            getattr(rule, "priority", 0),
+        )
+
+    @classmethod
+    def _capture_overridden_deny_rules(
+        cls, manager, targets, agent_name, before_approvals
+    ):
+        """Record DENY rules overridden by ``scope='once'`` ALLOWs consumed now."""
+        after_ids = {id(a) for a in getattr(manager, "_approvals", ())}
+        consumed_allows = [
+            a
+            for a in before_approvals
+            if id(a) not in after_ids
+            and getattr(a, "approved", None) is True
+            and getattr(a, "scope", None) == "once"
+        ]
+        if not consumed_allows:
+            return {}
+        from ..permissions import PermissionAction
+
+        agent = agent_name or getattr(manager, "agent_name", None)
+        rules = getattr(manager, "_rules", ())
+        overridden = {}
+        for target in targets:
+            if not any(a.matches(target, agent) for a in consumed_allows):
+                continue
+            snaps = set()
+            for rule in rules:
+                if getattr(rule, "action", None) != PermissionAction.DENY:
+                    continue
+                rule_agent = getattr(rule, "agent_name", None)
+                if rule_agent and agent and rule_agent != agent:
+                    continue
+                if rule.matches(target):
+                    snaps.add(cls._rule_snapshot(rule))
+            overridden[target] = snaps
+        return overridden
+
+    def _same_read_targets(
+        self, function_name, original_arguments, new_arguments, *, tools_override=None
+    ) -> bool:
+        """Return ``True`` when both argument dicts resolve to the same read targets."""
+        manager = getattr(self, "_permission_manager", None)
+        if manager is None:
+            return False
+        try:
+            from ..approval.utils import build_permission_target
+
+            orig_targets = self._build_read_targets_for_call(
+                function_name, original_arguments, manager, tools_override=tools_override
+            )
+            new_targets = self._build_read_targets_for_call(
+                function_name, new_arguments, manager, tools_override=tools_override
+            )
+            orig_scoped = build_permission_target(
+                function_name, self._normalize_permission_args(original_arguments)
+            )
+            new_scoped = build_permission_target(
+                function_name, self._normalize_permission_args(new_arguments)
+            )
+            return bool(
+                orig_targets
+                and new_targets
+                and set(new_targets) <= set(orig_targets)
+                and new_scoped == orig_scoped
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(
+                "could not compare read targets for %s: %s", function_name, e
+            )
+            return False
+
+    def _reauthorize_modified_args(
+        self,
+        function_name,
+        original_arguments,
+        modified_arguments,
+        resolved_read=None,
+        *,
+        tools_override=None,
+    ):
+        """Re-check current PermissionManager deny rules after approval rewrites args.
+
+        Always evaluates the manager's current rules and approvals so denies
+        added while awaiting approval still block the call. When the rewritten
+        arguments stay on the exact same read/scoped targets as an earlier
+        authorized read pass, ``DENY`` rules that were already overridden by a
+        one-use ``ALLOW`` consumed for this call are ignored — while any new or
+        modified ``DENY`` rule, any new ``DENY`` approval, or any target change
+        still blocks execution.
+        """
         manager = getattr(self, "_permission_manager", None)
         if manager is None:
             return None
-        agent_name = getattr(self, "name", None)
-        targets = [function_name]
-        if arguments:
+        if resolved_read is not None and len(resolved_read) >= 4:
             try:
+                from ..permissions import PermissionAction
                 from ..approval.utils import build_permission_target
-                # Normalise argument keys the same way ``_cast_arguments`` does
-                # before dispatch (strip trailing '='/whitespace LLMs hallucinate)
-                # so ``command=`` still resolves to the ``command`` command-key
-                # and an argument-scoped deny (``bash:rm *``) cannot be evaded by
-                # a malformed kwarg name that only normalises *after* this gate.
-                normalized_args = arguments
-                if isinstance(arguments, dict):
-                    normalized_args = {
-                        (k.strip().rstrip('=').strip() if isinstance(k, str) else k): v
-                        for k, v in arguments.items()
-                    }
-                scoped_target = build_permission_target(function_name, normalized_args)
-                if scoped_target and scoped_target != function_name:
-                    targets.append(scoped_target)
+
+                read_resolved, read_action, tool_action, overridden_map = resolved_read[:4]
+                if (
+                    read_resolved
+                    and overridden_map
+                    and read_action != PermissionAction.DENY
+                    and tool_action != PermissionAction.DENY
+                ):
+                    orig_targets = self._build_read_targets_for_call(
+                        function_name, original_arguments, manager, tools_override=tools_override
+                    )
+                    new_targets = self._build_read_targets_for_call(
+                        function_name, modified_arguments, manager, tools_override=tools_override
+                    )
+                    orig_scoped = build_permission_target(
+                        function_name,
+                        self._normalize_permission_args(original_arguments),
+                    )
+                    new_scoped = build_permission_target(
+                        function_name,
+                        self._normalize_permission_args(modified_arguments),
+                    )
+                    if (
+                        orig_targets
+                        and new_targets
+                        and set(new_targets) <= set(orig_targets)
+                        and new_scoped == orig_scoped
+                    ):
+                        from ..approval.utils import hash_tool_args
+                        agent_name = getattr(self, "name", None)
+                        agent = agent_name or getattr(manager, "agent_name", None)
+                        norm_modified = self._normalize_permission_args(modified_arguments)
+                        legacy_targets = []
+                        for candidate_args in (modified_arguments, norm_modified):
+                            base_legacy = f"tool:{function_name}:{hash_tool_args(candidate_args)}"
+                            for lt in (base_legacy, f"tool:{base_legacy}"):
+                                if lt not in legacy_targets:
+                                    legacy_targets.append(lt)
+                        targets_to_check = []
+                        for t in (
+                            function_name,
+                            f"tool:{function_name}",
+                            *legacy_targets,
+                            new_scoped,
+                            *new_targets,
+                        ):
+                            if t and t not in targets_to_check:
+                                targets_to_check.append(t)
+                        lock = getattr(manager, "_lock", None)
+                        lock_ctx = lock if lock is not None else contextlib.nullcontext()
+                        with lock_ctx:
+                            if getattr(manager, "_rules_unavailable", False):
+                                return {
+                                    "error": f"Tool '{function_name}' blocked by permission policy",
+                                    "permission_denied": True,
+                                }
+                            rules = getattr(manager, "_rules", ())
+                            for target in targets_to_check:
+                                result = manager.check(
+                                    target, agent_name, consume_once=False
+                                )
+                                if result.action != PermissionAction.DENY:
+                                    continue
+                                if result.approved is False:
+                                    try:
+                                        manager.check(
+                                            target, agent_name, consume_once=True
+                                        )
+                                    except Exception as consume_err:  # noqa: BLE001
+                                        logger.debug(
+                                            "Failed to consume one-use denial for %s: %s",
+                                            target, consume_err,
+                                        )
+                                    return {
+                                        "error": f"Tool '{function_name}' blocked by permission policy",
+                                        "permission_denied": True,
+                                    }
+                                if result.rule is None or target not in overridden_map:
+                                    return {
+                                        "error": f"Tool '{function_name}' blocked by permission policy",
+                                        "permission_denied": True,
+                                    }
+                                allowed_snaps = overridden_map[target]
+                                for rule in rules:
+                                    if getattr(rule, "action", None) != PermissionAction.DENY:
+                                        continue
+                                    rule_agent = getattr(rule, "agent_name", None)
+                                    if rule_agent and agent and rule_agent != agent:
+                                        continue
+                                    if (
+                                        rule.matches(target)
+                                        and self._rule_snapshot(rule) not in allowed_snaps
+                                    ):
+                                        return {
+                                            "error": f"Tool '{function_name}' blocked by permission policy",
+                                            "permission_denied": True,
+                                        }
+                        return None
             except Exception as e:  # noqa: BLE001
                 logger.debug(
-                    "could not build argument-scoped permission target for %s: %s",
+                    "could not re-check modified read targets for %s: %s",
                     function_name, e,
                 )
-        for target in targets:
-            try:
-                if manager.is_denied(target, agent_name):
-                    return {
-                        "error": f"Tool '{function_name}' blocked by permission policy",
-                        "permission_denied": True,
-                    }
-            except Exception as e:
-                logger.debug("permission manager is_denied failed for %s: %s", target, e)
-        return None
+        return self._check_permission_manager_deny(
+            function_name, modified_arguments, tools_override=tools_override
+        )
 
     def _check_permission_manager_doom_loop(self, function_name, arguments=None):
         """Return an error dict if the PermissionManager detects a doom loop.
@@ -3382,12 +4071,28 @@ class ToolExecutionMixin:
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
         # BYPASS mode skips this gate as its contract requires.
+        resolved_read = None
         if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            manager_denial, resolved_read = self._authorize_permission_manager(
+                function_name, arguments
+            )
             if manager_denial is not None:
                 return manager_denial
 
-        decision = self._resolve_approval_decision(function_name, arguments, is_async=False)
+        # Do not cache a call satisfied by a consumed one-use grant in the
+        # per-context cache, or the next identical read would skip prompting.
+        used_once_grant = bool(
+            resolved_read is not None
+            and len(resolved_read) >= 4
+            and resolved_read[3]
+        )
+        decision = self._resolve_approval_decision(
+            function_name,
+            arguments,
+            is_async=False,
+            use_context_cache=not used_once_grant,
+            _resolved_read_action=resolved_read,
+        )
         
         if not decision.approved:
             error_msg = f"Tool execution denied: {decision.reason}"
@@ -3401,6 +4106,7 @@ class ToolExecutionMixin:
             return {"error": error_msg, "approval_denied": True}
         
         if decision.modified_args:
+            original_arguments = arguments
             arguments = decision.modified_args
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize: an approval backend may have rewritten the arguments
@@ -3408,7 +4114,9 @@ class ToolExecutionMixin:
             # earlier gate only saw the original args, so re-run it against the
             # final ones before dispatch. BYPASS still opts out entirely.
             if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
+                manager_denial = self._reauthorize_modified_args(
+                    function_name, original_arguments, arguments, resolved_read
+                )
                 if manager_denial is not None:
                     return manager_denial
 
@@ -3419,14 +4127,15 @@ class ToolExecutionMixin:
             if loop_denial is not None:
                 return loop_denial
 
-        from ..approval import get_approval_registry
-        get_approval_registry().mark_approved(
-            function_name, arguments, agent_name=getattr(self, "name", None),
-            scope_id=getattr(self, "_approval_scope_id", None),
-        )
+        if not used_once_grant:
+            from ..approval import get_approval_registry
+            get_approval_registry().mark_approved(
+                function_name, arguments, agent_name=getattr(self, "name", None),
+                scope_id=getattr(self, "_approval_scope_id", None),
+            )
         return None, arguments
 
-    async def _check_tool_approval_async(self, function_name, arguments):
+    async def _check_tool_approval_async(self, function_name, arguments, tools_override=None):
         """Check tool approval asynchronously. Returns (decision, arguments) or error dict."""
         # Permission tier fast-path (O(1) frozenset lookup, resolved at __init__)
         if self._perm_deny and function_name in self._perm_deny:
@@ -3436,12 +4145,27 @@ class ToolExecutionMixin:
 
         # Pattern-based PermissionManager deny gate (native + MCP, uniform).
         # BYPASS mode skips this gate as its contract requires.
+        resolved_read = None
         if not self._is_bypass_mode():
-            manager_denial = self._check_permission_manager_deny(function_name, arguments)
+            manager_denial, resolved_read = self._authorize_permission_manager(
+                function_name, arguments, tools_override=tools_override
+            )
             if manager_denial is not None:
                 return manager_denial
 
-        decision_coro = self._resolve_approval_decision(function_name, arguments, is_async=True)
+        used_once_grant = bool(
+            resolved_read is not None
+            and len(resolved_read) >= 4
+            and resolved_read[3]
+        )
+        decision_coro = self._resolve_approval_decision(
+            function_name,
+            arguments,
+            is_async=True,
+            use_context_cache=not used_once_grant,
+            _resolved_read_action=resolved_read,
+            tools_override=tools_override,
+        )
         decision = await decision_coro
         
         if not decision.approved:
@@ -3456,12 +4180,19 @@ class ToolExecutionMixin:
             return {"error": error_msg, "approval_denied": True}
         
         if decision.modified_args:
+            original_arguments = arguments
             arguments = decision.modified_args
             logger.info(f"Using modified arguments: {arguments}")
             # Re-authorize modified args against the deny gate — see the sync
             # path for rationale. BYPASS still opts out entirely.
             if not self._is_bypass_mode():
-                manager_denial = self._check_permission_manager_deny(function_name, arguments)
+                manager_denial = self._reauthorize_modified_args(
+                    function_name,
+                    original_arguments,
+                    arguments,
+                    resolved_read,
+                    tools_override=tools_override,
+                )
                 if manager_denial is not None:
                     return manager_denial
 
@@ -3472,11 +4203,12 @@ class ToolExecutionMixin:
             if loop_denial is not None:
                 return loop_denial
 
-        from ..approval import get_approval_registry
-        get_approval_registry().mark_approved(
-            function_name, arguments, agent_name=getattr(self, "name", None),
-            scope_id=getattr(self, "_approval_scope_id", None),
-        )
+        if not used_once_grant:
+            from ..approval import get_approval_registry
+            get_approval_registry().mark_approved(
+                function_name, arguments, agent_name=getattr(self, "name", None),
+                scope_id=getattr(self, "_approval_scope_id", None),
+            )
         return None, arguments
 
     def _execute_tool_with_circuit_breaker(self, function_name, arguments):
@@ -4042,24 +4774,41 @@ class ToolExecutionMixin:
         if turn_denial is not None:
             return turn_denial
 
-        # Check if approval is required for this tool (protocol-driven)
-        try:
-            result = self._check_tool_approval_sync(function_name, arguments)
-            if isinstance(result, dict):
-                return result  # Error dict
-            _, arguments = result
-        except Exception as e:
-            error_msg = f"Error during approval process: {str(e)}"
-            logger.error(error_msg)
-            return {"error": error_msg, "approval_error": True}
+        # Check approval and policy/guardrails. For read tools, re-authorize if
+        # a guardrail rewrites (or mutates in place) the read target so a
+        # rewritten path cannot skip deny rules or the secret-read gate.
+        max_rewrite_rounds = 3
+        for _round in range(max_rewrite_rounds):
+            try:
+                result = self._check_tool_approval_sync(function_name, arguments)
+                if isinstance(result, dict):
+                    return result  # Error dict
+                _, arguments = result
+            except Exception as e:
+                error_msg = f"Error during approval process: {str(e)}"
+                logger.error(error_msg)
+                return {"error": error_msg, "approval_error": True}
 
-        # Policy/guardrail gate (protocol-driven). Runs after approval so an
-        # explicit PolicyEngine deny or a tool-call guardrail can block a tool
-        # before dispatch (native + MCP, uniform). Zero overhead when unset.
-        policy_result = self._check_tool_policy_and_guardrails(function_name, arguments)
-        if isinstance(policy_result, dict):
-            return policy_result  # Error dict
-        _, arguments = policy_result
+            pre_guardrail_snap = (
+                self._snapshot_read_targets(function_name, arguments)
+                if not self._is_bypass_mode()
+                else (False, frozenset(), "")
+            )
+            policy_result = self._check_tool_policy_and_guardrails(function_name, arguments)
+            if isinstance(policy_result, dict):
+                return policy_result  # Error dict
+            _, arguments = policy_result
+
+            if not self._read_targets_changed(function_name, pre_guardrail_snap, arguments):
+                break
+        else:
+            return {
+                "error": (
+                    f"Tool '{function_name}' blocked: read target rewritten "
+                    "repeatedly by approval/guardrails"
+                ),
+                "permission_denied": True,
+            }
 
         # Resolve MCP-backed tools via the shared helper (also used by the async
         # path) so chat()/achat() behave identically for MCP tool calls. MCP
