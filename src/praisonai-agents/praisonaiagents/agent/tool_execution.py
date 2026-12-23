@@ -4118,7 +4118,17 @@ class ToolExecutionMixin:
         return result
 
     def _execute_tool_impl(self, function_name, arguments):
-        """Internal tool execution implementation."""
+        """Internal tool execution implementation.
+
+        Runs the tool under the agent policy's network egress rules
+        (``create_network_policy``), enforced by ``tools/url_safety``.
+        """
+        from ..tools.url_safety import egress_policy_scope
+        with egress_policy_scope(getattr(self, "_policy", None)):
+            return self._execute_tool_impl_scoped(function_name, arguments)
+
+    def _execute_tool_impl_scoped(self, function_name, arguments):
+        """Body of :meth:`_execute_tool_impl`."""
 
         # Gate on the tool that will actually run, not the raw model-emitted name.
         function_name = self._canonical_tool_name(function_name)
