@@ -1925,8 +1925,10 @@ Write the complete compiled report:"""
         import concurrent.futures
         import inspect
         import threading
+        from .tool_execution import _hook_depth, _loop_tool_pool
 
         loop = asyncio.get_running_loop()
+        depth = _hook_depth.get()
         pending = set()
         pending_lock = threading.Lock()
         cancelled = False
@@ -2012,6 +2014,7 @@ Write the complete compiled report:"""
             return ToolResponse(tool_name=req.tool_name, result=result)
 
         def _run_chain():
+            _hook_depth.set(depth + 1)  # in this chain's own context copy, which its tasks inherit
             token = _hook_awaitable_resolver.set(_submit)
             try:
                 return manager.execute_tool_call(request, _final_handler)
@@ -2021,9 +2024,13 @@ Write the complete compiled report:"""
         # run_in_executor does not copy ContextVars (unlike asyncio.to_thread);
         # run the chain in a copy of the caller's context so hooked async tools
         # still see session identity, cancel state and the handoff chain.
+        # The chain blocks its thread until the tool is done, and the tool needs
+        # the default executor (policy checks), so it gets a pool of its own.
+        # A tool may run another agent's hooked tool on this loop: each nesting
+        # level has its own pool, so waiting outer chains never block inner ones.
         import contextvars
         try:
-            response = await loop.run_in_executor(None, contextvars.copy_context().run, _run_chain)
+            response = await loop.run_in_executor(_loop_tool_pool(f"hook{depth or ''}"), contextvars.copy_context().run, _run_chain)
         except asyncio.CancelledError:
             with pending_lock:
                 cancelled = True
@@ -2495,8 +2502,11 @@ Write the complete compiled report:"""
                     # pool (sync-path parity) instead of the shared default
                     # executor, so hung tools cannot starve asyncio.to_thread
                     # callers elsewhere in the process.
+                    # Without a timeout nothing is ever abandoned, so the call goes
+                    # to the loop's shared tool pool, which queues when full.
                     if not (tool_timeout and tool_timeout > 0) or not hasattr(self, "_submit_to_tool_pool"):
-                        return await asyncio.get_running_loop().run_in_executor(None, fn)
+                        from .tool_execution import _loop_tool_pool
+                        return await asyncio.get_running_loop().run_in_executor(_loop_tool_pool(), fn)
                     # spill=True: when every worker is busy the call runs at once
                     # on a counted overflow thread (executor is None) instead of
                     # queueing into its timeout; refused once that cap is hit.
