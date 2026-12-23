@@ -59,7 +59,7 @@ class AutoMemoryExtractor:
         # Name patterns. Not "I'm ...": "I'm Maria" looks the same as "I'm Senior".
         "name": [
             rf"\b(?i:my name is|call me)\s+({_CAPITALIZED})",
-            rf"\b[Nn]ame:\s*({_CAPITALIZED})",
+            rf"\b(?i:name):\s*({_CAPITALIZED})",
         ],
         # Preference patterns
         "preference": [
@@ -71,9 +71,9 @@ class AutoMemoryExtractor:
             r"i (?:am|work as|'m)\s+(?:a|an)\s+([a-z\s]+?)(?:\.|,|$)",
             r"(?:my job|my role|i do)\s+(?:is|as)?\s*(.+?)(?:\.|$)",
         ],
-        # Location patterns
+        # Location patterns. Not "I work in ...": that can be IT as well as Berlin.
         "location": [
-            rf"\b(?i:i live in|i(?: am|'m) (?:from|based in|located in))(?:\s+the)?"
+            rf"\b(?i:i live (?:in|at)|i(?: am|'m) (?:from|(?:based|located) (?:in|at)))(?:\s+the)?"
             rf"\s+({_CAPITALIZED}(?:\s{_CAPITALIZED})*)",
         ],
         # Project/task patterns
