@@ -295,14 +295,23 @@ def _embed_retained_developer(summary: str, texts: List[str]) -> str:
 
 
 def _split_retained_developer(summary: str):
-    """Split a stored summary into (rendered recap, embedded text|None)."""
+    """Split a stored summary into (rendered recap, embedded text|None).
+
+    Writers escape recap text before storing it, so an unescaped
+    closed section is framing this code appended (or a checkpoint
+    stored before escaping, whose embedded copy is the only record
+    of a retained developer row). Rendering unescapes, so a recap
+    that merely quotes the markers round-trips verbatim instead of
+    replaying as developer instructions.
+    """
     start = summary.find(_RETAINED_DEVELOPER_MARKER)
     if start < 0:
-        return summary, None
+        return _unescape_retained_developer(summary), None
     body_start = start + len(_RETAINED_DEVELOPER_MARKER)
     end = summary.find(_RETAINED_DEVELOPER_END, body_start)
     if end < 0:
-        return summary, None  # unclosed marker: ordinary recap text
+        # Unclosed marker: ordinary recap text.
+        return _unescape_retained_developer(summary), None
     rendered = summary[:start] + summary[end + len(_RETAINED_DEVELOPER_END):]
     return (_unescape_retained_developer(rendered),
             _unescape_retained_developer(summary[body_start:end]))
@@ -310,6 +319,32 @@ def _split_retained_developer(summary: str):
 
 def _strip_retained_developer(summary: str) -> str:
     return _split_retained_developer(summary)[0]
+
+
+def _uncovered_embedded(embedded, known_texts):
+    """Embedded developer text not already replayed by reference.
+
+    The embedded copy joins every retained developer row, while
+    references may resolve only some of them (an older writer
+    dropped them, trimming removed a referenced row). Strip the
+    segments already known so the remainder -- and only it -- is
+    recovered, without duplicating a row that replays by reference.
+    """
+    if not embedded:
+        return None
+    rest = embedded
+    for text in known_texts:
+        if not text:
+            continue
+        if rest == text:
+            return None
+        if rest.startswith(text + "\n\n"):
+            rest = rest[len(text) + 2:]
+        elif rest.endswith("\n\n" + text):
+            rest = rest[:-(len(text) + 2)]
+        elif "\n\n" + text + "\n\n" in rest:
+            rest = rest.replace("\n\n" + text + "\n\n", "\n\n", 1)
+    return rest or None
 
 
 @dataclass
@@ -374,10 +409,14 @@ class CompactionCheckpoint:
 
         The embedded retained-developer section is for older readers;
         this version replays those rows by reference, so rendering
-        strips it to avoid duplicating the instruction.
+        strips it to avoid duplicating the instruction. Only a
+        system checkpoint carries that framing: any other role's
+        summary is ordinary recap text and renders verbatim.
         """
-        return {"role": self.role,
-                "content": _strip_retained_developer(self.summary)}
+        content = (_strip_retained_developer(self.summary)
+                   if self.role == "system"
+                   else _unescape_retained_developer(self.summary))
+        return {"role": self.role, "content": content}
 
 
 @dataclass(frozen=True)
@@ -580,11 +619,18 @@ class SessionData:
         systems = checkpoint._retained_systems(self.messages)
         # An older writer may have advanced this checkpoint and dropped
         # the developer references, leaving only the embedded copy in
-        # the summary. Replay it as a developer row rather than
+        # the summary. Replay whatever part of it no surviving
+        # reference already covers as a developer row, rather than
         # stripping it with the section and losing the instruction.
-        embedded = _split_retained_developer(checkpoint.summary)[1]
-        if embedded and not any(row.role == "developer" for row in systems):
-            systems.append(SessionMessage(role="developer", content=embedded))
+        # Only a system checkpoint carries embedded framing; another
+        # role's summary is recap text, never instructions.
+        embedded = (_split_retained_developer(checkpoint.summary)[1]
+                    if checkpoint.role == "system" else None)
+        recovered = _uncovered_embedded(
+            embedded,
+            [row.content for row in systems if row.role == "developer"])
+        if recovered:
+            systems.append(SessionMessage(role="developer", content=recovered))
         tail = self.messages[index:]
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
@@ -2086,6 +2132,12 @@ class DefaultSessionStore:
 
         def _apply(session: SessionData) -> Optional[bool]:
             if summarized_messages is None:
+                # Escape incoming recap text on every write path: a
+                # summary quoting the retained-developer markers is
+                # conversation text, and must not replay as developer
+                # instructions. Rendering unescapes it verbatim.
+                checkpoint.summary = _escape_retained_developer(
+                    checkpoint.summary)
                 checkpoint.message_index = len(session.messages)
             elif not self._anchor_compaction_checkpoint(
                 session, checkpoint, summarized_messages, view, expected_checkpoint, summary_fits,
@@ -2122,6 +2174,7 @@ class DefaultSessionStore:
         # system-only retention.
         internal_roles = ("system", "developer")
         systems = [m for m in messages if m.get("role") in internal_roles]
+        input_systems = list(systems)
         turns = [m for m in messages if m.get("role") not in internal_roles]
         retained_pool = list(retained_messages) if retained_messages is not None else None
         # Async custom LLMs commit the compacted view in memory. Sync paths
@@ -2192,8 +2245,28 @@ class DefaultSessionStore:
         # dropped instruction leaves no stale embedded copy.
         developer_texts = [row.content for row in retained
                            if row.role == "developer" and row.content]
-        if developer_texts:
+        # A developer instruction recovered from the prior
+        # checkpoint's embedded copy has no raw row to reference:
+        # replay materialized it as a temporary row, and rebuilding
+        # only from references would strip it from the prior recap
+        # and lose it on the next resume. Carry it into this
+        # checkpoint when compaction kept it live; when compaction
+        # dropped it, it stays dropped.
+        embedded = (_split_retained_developer(restored.summary)[1]
+                    if restored and restored.role == "system" else None)
+        recovered = _uncovered_embedded(embedded, developer_texts)
+        if recovered:
+            candidates = ({"role": "developer", "content": recovered},
+                          {"role": "developer", "content": embedded})
+            pool = retained_pool if retained_pool is not None else input_systems
+            if any(candidate in pool for candidate in candidates):
+                developer_texts.append(recovered)
+        if developer_texts and checkpoint.role == "system":
             combined = _embed_retained_developer(combined, developer_texts)
+        else:
+            # No framing to append, but the recap itself may quote
+            # the markers; escape it so it cannot forge a section.
+            combined = _escape_retained_developer(combined)
         # Budget-check the rendered summary, not the stored copy:
         # compacted_tokens already counts the retained developer
         # rows, and as_message() strips the embedded copy, so
