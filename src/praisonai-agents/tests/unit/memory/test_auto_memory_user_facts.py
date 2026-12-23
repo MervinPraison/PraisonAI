@@ -47,6 +47,8 @@ def talk(request):
         ("I live in the UK.", {"location": "UK"}),
         ("I live at Baker Street", {"location": "Baker Street"}),
         ("I'm based in São Paulo", {"location": "São Paulo"}),
+        ("I live in Rio de Janeiro and work a lot", {"location": "Rio de Janeiro"}),
+        ("I'm from Frankfurt am Main.", {"location": "Frankfurt am Main"}),
         ("I'm tired of this", {}),
         ("I am Senior now", {}),
         ("I work in IT, at Contoso", {}),
@@ -56,7 +58,9 @@ def talk(request):
     ],
 )
 def test_names_and_places_start_with_a_capital_letter(text, expected):
-    found = {m["type"]: m["content"] for m in AutoMemoryExtractor().extract(text)}
+    extractor = AutoMemoryExtractor()
+    memories = extractor.extract(text) if extractor.should_remember(text) else []
+    found = {m["type"]: m["content"] for m in memories}
 
     assert {kind: found[kind] for kind in ("name", "location") if kind in found} == expected
 

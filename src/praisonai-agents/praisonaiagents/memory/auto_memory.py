@@ -30,6 +30,8 @@ _MAX_PENDING_INTERACTIONS = 1000
 # A name or a place is told from other words by its capital letter. [^\W\d_] is
 # any letter, so "José" is not cut to "Jos".
 _CAPITALIZED = r"[A-ZÀ-ÖØ-Þ][^\W\d_]+"
+# "New York", and also "Rio de Janeiro" or "Frankfurt am Main".
+_PLACE = rf"{_CAPITALIZED}(?:\s(?:(?:am|da|de|del|di|do|of|on|upon)\s)?{_CAPITALIZED})*"
 _CASE_SENSITIVE = ("name", "location")
 
 class AutoMemoryExtractor:
@@ -74,7 +76,7 @@ class AutoMemoryExtractor:
         # Location patterns. Not "I work in ...": that can be IT as well as Berlin.
         "location": [
             rf"\b(?i:i live (?:in|at)|i(?: am|'m) (?:from|(?:based|located) (?:in|at)))(?:\s+the)?"
-            rf"\s+({_CAPITALIZED}(?:\s{_CAPITALIZED})*)",
+            rf"\s+({_PLACE})",
         ],
         # Project/task patterns
         "project": [
@@ -218,7 +220,7 @@ JSON array (no markdown, just the array):"""
         """
         # Quick keyword check
         keywords = [
-            "my name", "i am", "i'm", "i prefer", "i like", "i use",
+            "my name", "name:", "call me", "i am", "i'm", "i prefer", "i like", "i use",
             "i work", "i live", "working on", "building", "my project",
             "favorite", "always use"
         ]
