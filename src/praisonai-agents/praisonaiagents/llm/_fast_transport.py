@@ -462,9 +462,9 @@ class FastTransport:
             timeout = (max(deadline - time.monotonic(), 0.001), timeout[1])
         try:
             inflight = _Inflight(conn.sock if conn is not None else sock)
-        except OSError:
+        except OSError as e:  # e.g. out of file descriptors
             (conn or sock).close()
-            raise
+            raise LLMTransportError("connect", str(e)) from e
         try:
             return await asyncio.to_thread(
                 self._send_once, method, url, headers, body, timeout, inflight, conn, sock)

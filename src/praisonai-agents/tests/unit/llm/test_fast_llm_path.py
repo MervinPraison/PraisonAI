@@ -1106,14 +1106,27 @@ def test_sync_bridge_cancellation_closes_connecting_socket(monkeypatch, tmp_path
 
 
 def test_http_client_still_dials_through_create_connection():
-    """The threaded bridge hands http.client its pre-connected socket through the
-    ``_create_connection`` hook; fail loudly here if a Python release drops it."""
+    """The threaded bridge relies on two http.client behaviours; fail loudly here if a
+    Python release changes them: ``connect()`` dials through ``_create_connection``
+    (how the pre-connected socket is handed in), and ``auto_open = False`` stops a
+    closed connection from redialling (so a cancelled call is never resent)."""
     import http.client
-    import inspect
 
-    conn = http.client.HTTPConnection("127.0.0.1", 9)
-    assert conn._create_connection is socket.create_connection
-    assert "self._create_connection(" in inspect.getsource(http.client.HTTPConnection.connect)
+    listener = socket.create_server(("127.0.0.1", 0))
+    ours = socket.create_connection(listener.getsockname())
+    peer, _ = listener.accept()
+    with listener, ours, peer:
+        conn = http.client.HTTPConnection("127.0.0.1", 9)
+        conn._create_connection = lambda *args, **kwargs: ours
+        conn.connect()
+        assert conn.sock is ours
+        conn.auto_open = False
+        conn.close()
+        dialled = []
+        conn._create_connection = lambda *args, **kwargs: dialled.append(args)
+        with pytest.raises(http.client.NotConnected):
+            conn.request("GET", "/")
+        assert dialled == []
 
 
 def test_sync_bridge_follows_redirects_to_other_hosts_without_aiohttp(monkeypatch, tmp_path):
