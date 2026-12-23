@@ -3065,7 +3065,7 @@ class ChatMixin:
         return retries if retries == 0 or getattr(self, "_openai_base_url", None) else None
 
     def _followup_delay(self, error, attempt):
-        if not self._native_endpoint_retries() or isinstance(error, InterruptedError):
+        if getattr(self, "_using_custom_llm", False) or isinstance(error, InterruptedError):
             return None
         from ..llm.error_classifier import classify_llm_error
         classification = classify_llm_error(error, provider="openai", model=self.llm, retry_depth=attempt)
@@ -3075,6 +3075,10 @@ class ChatMixin:
         delay = self._followup_delay(error, attempt)
         if delay is None:
             return False
+        from ..hooks import HookEvent
+        await self._hook_runner.execute_async(HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request"))
+        await self._aemit_retry_stream_event(attempt=attempt + 1, max_attempts=self._retry_config.max_retries + 1,
+                                             delay=delay, reason=str(error))
         if not await _abackoff(self, delay, cancel_token):
             raise InterruptedError("Cancelled during tool follow-up backoff") from error
         _check_chat_cancelled(cancel_token)
@@ -3093,13 +3097,26 @@ class ChatMixin:
         return (" (Check that the model is available and base_url includes the API path, "
                 "usually /v1. For provider adapters such as Ollama, install praisonaiagents[llm].)")
 
-    def _prevent_endpoint_tool_replay(self, initial_count, error):
+    def _prevent_endpoint_tool_replay(self, initial_count, error, classification=None):
         """After a tool runs, retry only the next request, never the whole turn."""
-        if (initial_count is not None and self._turn_tool_count() != initial_count
-                and getattr(self, "_openai_base_url", None) and not self._using_custom_llm):
-            from ..errors import LLMError
-            raise LLMError(str(error) + self._endpoint_not_found_hint(error),
-                           model_name=self.llm, is_retryable=False) from error
+        if initial_count is None or self._turn_tool_count() == initial_count:
+            return
+        from ..errors import LLMError
+        failure = LLMError(
+            str(error) + self._endpoint_not_found_hint(error),
+            model_name=self.llm, agent_id=self.name, is_retryable=False,
+            context=classification and {
+                "session_id": getattr(self, "_session_id", "unknown"),
+                "error_category": classification.error_category,
+                "user_message": classification.user_message,
+            },
+        )
+        if getattr(self, "on_error", None):
+            try:
+                self.on_error(failure)
+            except Exception as hook_error:
+                logger.debug(f"Error in on_error hook: {hook_error}")
+        raise failure from error
 
     def _loop_usage_kwargs(self, *, sync_rate_limit=False, model=None):
         """OpenAI-client route: have the tool loop report each earlier call (F-07).
@@ -3114,7 +3131,9 @@ class ChatMixin:
         kwargs = {"usage_callback": lambda response: self._record_model_llm_usage(
             *self._extract_llm_usage(response, model=model), model=model
         )}
-        if self._native_endpoint_retries() is not None:
+        # The client drops its live display when given a backoff, so a verbose
+        # agent without its own endpoint budget keeps the display instead.
+        if self._native_endpoint_retries() is not None or not getattr(self, "verbose", False):
             kwargs["_followup_backoff"] = self._wait_for_followup
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
@@ -3819,14 +3838,15 @@ class ChatMixin:
                 retry_depth=_retry_depth,
             )
             
-            self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
+            self._prevent_endpoint_tool_replay(_tool_runs_at_start, e, classification)
             # Execute recovery actions based on classification
             if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
                 try:
                     truncated_messages = self._shrink_after_context_overflow(messages, model_name)
-                    
                     logger.info(f"[{self.name}] {classification.user_message}")
-                    
+                except Exception as compression_error:
+                    logger.error(f"[{self.name}] Context compression failed: {compression_error}")
+                else:
                     # Retry with compressed context (recursive call, bounded by configured policy)
                     if _retry_depth < self._max_retry_depth():
                         return self._chat_completion(
@@ -3838,10 +3858,6 @@ class ChatMixin:
                             _recovery_state=_recovery_state,
                             _skip_accounting=_skip_accounting,
                         )
-                except InterruptedError:
-                    raise
-                except Exception as compression_error:
-                    logger.error(f"[{self.name}] Context compression failed: {compression_error}")
             
             if classification.should_rotate_credential:
                 # TODO: Implement credential rotation when available
@@ -4015,6 +4031,7 @@ class ChatMixin:
         cancel_token=None,
         _sync_rate_limit=False,
         _tool_runs_at_start=None,
+        _dispatcher=None,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -4024,7 +4041,9 @@ class ChatMixin:
         from ..llm.error_classifier import classify_llm_error
         from ..errors import LLMError
         
-        model_name = self.llm if isinstance(self.llm, str) else "unknown"
+        # A fallback attempt runs on its own dispatcher, so self.llm is still the primary.
+        failed_model = getattr(_dispatcher, "model", None) or self.llm
+        model_name = failed_model if isinstance(failed_model, str) else "unknown"
         session_id = getattr(self, '_session_id', 'unknown')
         
         # Determine provider from model name or use default
@@ -4054,39 +4073,26 @@ class ChatMixin:
             retry_depth=_retry_depth,
         )
         
-        self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc)
+        self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc, classification)
         # Execute recovery actions based on classification (async-compatible)
         if classification.should_compress_context and self._can_restart_after_overflow(tools, _tool_runs_at_start):
             try:
                 truncated_messages = self._shrink_after_context_overflow(messages, model_name)
-                
                 logger.info(f"[{self.name}] {classification.user_message}")
-                
-                # Retry with compressed context (recursive call, bounded by configured policy)
-                if _retry_depth < self._max_retry_depth():
-                    # Need to call the full async method that includes error handling
-                    try:
-                        return await self._execute_unified_achat_completion(
-                            truncated_messages, temperature, tools, stream, 
-                            reasoning_steps, task_name, task_description, task_id, response_format,
-                            stream_callback, emit_events, cancel_token=cancel_token,
-                            _sync_rate_limit=_sync_rate_limit,
-                        )
-                    except InterruptedError:
-                        raise
-                    except Exception as retry_error:
-                        return await self._handle_async_llm_error(
-                            retry_error, truncated_messages, temperature, tools, stream,
-                            reasoning_steps, task_name, task_description, task_id, response_format,
-                            stream_callback, emit_events, _retry_depth + 1, _fallback_index,
-                            cancel_token=cancel_token,
-                            _sync_rate_limit=_sync_rate_limit,
-                            _tool_runs_at_start=_tool_runs_at_start,
-                        )
-            except InterruptedError:
-                raise
             except Exception as compression_error:
                 logger.error(f"[{self.name}] Context compression failed: {compression_error}")
+            else:
+                # Retry with compressed context (recursive call, bounded by configured policy)
+                if _retry_depth < self._max_retry_depth():
+                    return await self._execute_unified_achat_completion(
+                        truncated_messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        stream_callback, emit_events,
+                        _dispatcher=_dispatcher,
+                        cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
+                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index,
+                    )
         
         if classification.should_rotate_credential:
             # TODO: Implement credential rotation when available
@@ -4098,7 +4104,7 @@ class ChatMixin:
             # Try next model in the fallback chain
             next_model = self._get_next_fallback_model(_fallback_index)
             if next_model:
-                current_model = self.llm if isinstance(self.llm, str) else str(self.llm)
+                current_model = str(failed_model)
                 logger.info(f"[{self.name}] {current_model} unavailable — falling back to {next_model}")
 
                 # Surface the otherwise-silent switch as an observable event.
@@ -4128,26 +4134,15 @@ class ChatMixin:
                 # the async path. Custom-LLM agents get None here and fall back
                 # to the shared dispatcher, matching prior behaviour.
                 _fallback_dispatcher = self._build_fallback_dispatcher(next_model)
-                try:
-                    return await self._execute_unified_achat_completion(
-                        messages, temperature, tools, stream,
-                        reasoning_steps, task_name, task_description, task_id, response_format,
-                        stream_callback, emit_events,
-                        _dispatcher=_fallback_dispatcher,
-                        cancel_token=cancel_token,
-                        _sync_rate_limit=_sync_rate_limit,
-                    )
-                except InterruptedError:
-                    raise
-                except Exception as retry_error:
-                    return await self._handle_async_llm_error(
-                        retry_error, messages, temperature, tools, stream,
-                        reasoning_steps, task_name, task_description, task_id, response_format,
-                        stream_callback, emit_events, _retry_depth + 1, _fallback_index + 1,
-                        cancel_token=cancel_token,
-                        _sync_rate_limit=_sync_rate_limit,
-                        _tool_runs_at_start=_tool_runs_at_start,
-                    )
+                return await self._execute_unified_achat_completion(
+                    messages, temperature, tools, stream,
+                    reasoning_steps, task_name, task_description, task_id, response_format,
+                    stream_callback, emit_events,
+                    _dispatcher=_fallback_dispatcher,
+                    cancel_token=cancel_token,
+                    _sync_rate_limit=_sync_rate_limit,
+                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1,
+                )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
                 # Continue to error handling without retry
@@ -4390,6 +4385,8 @@ class ChatMixin:
         _dispatcher=None,
         cancel_token=None,
         _sync_rate_limit=False,
+        _retry_depth=0,
+        _fallback_index=0,
     ):
         """
         Execute unified async chat completion using composition instead of runtime class mutation.
@@ -4598,9 +4595,11 @@ class ChatMixin:
             return await self._handle_async_llm_error(
                 e, messages, temperature, tools, stream, reasoning_steps,
                 task_name, task_description, task_id, response_format, stream_callback, emit_events,
+                _retry_depth, _fallback_index,
                 cancel_token=cancel_token,
                 _sync_rate_limit=_sync_rate_limit,
                 _tool_runs_at_start=_tool_runs_at_start,
+                _dispatcher=_dispatcher,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):
@@ -6404,6 +6403,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 cancel_token=_cancel,
                             )
                         
+                        # The streaming client logs a failed request and returns None.
+                        if response is None and not (_cancel is not None and getattr(_cancel, "is_set", lambda: False)()):
+                            from ..errors import LLMError
+                            raise LLMError("The model call returned no response; the log has the cause.",
+                                           model_name=self.llm, agent_id=self.name)
                         # Process response - mirror sync _chat_impl behavior (lines ~1544-1602)
                         if not response:
                             # Rollback chat history on response failure
@@ -7914,7 +7918,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     provider_stream = self._openai_client.sync_client.chat.completions.create(**followup_args)
                                     break
                                 except Exception as exc:
-                                    delay = self._followup_delay(exc, attempt)
+                                    delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
                                     if delay is None:
                                         raise
                                     _sleep_unless_cancelled(delay, _stream_cancel_token)

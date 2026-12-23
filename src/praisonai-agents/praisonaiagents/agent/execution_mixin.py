@@ -445,6 +445,7 @@ class ExecutionMixin:
         import asyncio
         from .run_outcome import RunOutcome
 
+        self._last_error = None  # an earlier turn's failure is not this run's
         enforce_budget = timeout is not None and timeout > 0
 
         # Enforce the run budget with an explicit deadline on a task we own, so
@@ -486,7 +487,8 @@ class ExecutionMixin:
         the LLM ``finish_reason``/refusal signal — in which case the specific,
         actionable terminal reason (``content_filtered | refused |
         length_truncated``) is surfaced instead of a silent empty ``completed``.
-        A failed planned turn also keeps its failure classification. Other
+        A failed planned turn also keeps its failure classification, and a turn
+        that returned ``None`` with an error on ``_last_error`` is ``failed``. Other
         stop reasons (``completed``/``max_steps``/unknown) preserve the existing
         ``completed`` semantics.
         """
@@ -503,7 +505,7 @@ class ExecutionMixin:
             reason = None
         if reason in PROVIDER_BLOCK_REASONS:
             return RunOutcome(reason=reason, output=output)
-        if reason == _PLANNING_FAILED:
+        if reason == _PLANNING_FAILED or (result is None and self._last_error is not None):
             return RunOutcome.from_exception(self._last_error, output=output)
         return RunOutcome.completed(output=output)
 
@@ -584,6 +586,7 @@ class ExecutionMixin:
         it from exception identity.
         """
         from .run_outcome import RunOutcome
+        self._last_error = None  # an earlier turn's failure is not this run's
         try:
             result = executor()
         except BaseException as exc:  # noqa: BLE001 - normalised into outcome
