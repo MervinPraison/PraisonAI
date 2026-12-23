@@ -153,7 +153,7 @@ _LAZY_IMPORTS = {
     
     # Main display utilities (imports rich)
     'TaskOutput': ('praisonaiagents.main', 'TaskOutput'),
-    'ReflectionOutput': ('praisonaiagents.main', 'ReflectionOutput'),
+    'ReflectionOutput': ('praisonaiagents.output.models', 'ReflectionOutput'),
     'display_interaction': ('praisonaiagents.main', 'display_interaction'),
     'display_self_reflection': ('praisonaiagents.main', 'display_self_reflection'),
     'display_instruction': ('praisonaiagents.main', 'display_instruction'),
