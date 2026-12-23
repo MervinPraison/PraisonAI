@@ -4165,7 +4165,12 @@ class ToolExecutionMixin:
         # _normalize_mcp_result) into a native {"error": ..., "timeout": True}
         # dict so they participate in retry/doom-loop/circuit handling instead of
         # looking like a successful string result.
-        found, result = self._resolve_mcp_tool_result(function_name, arguments)
+        try:
+            found, result = self._resolve_mcp_tool_result(function_name, arguments)
+        except Exception as e:
+            # Reported like any other raised tool error, as on the async path.
+            logger.error(f"Error executing tool {function_name}: {e}")
+            return {"error": str(e), "_praison_retryable": _raised_retry_verdict(e)}
         if found:
             return self._normalize_mcp_result(result)
 
@@ -4444,72 +4449,68 @@ class ToolExecutionMixin:
         return res
 
     def _resolve_mcp_tool_result(self, function_name, arguments):
-        """Resolve an MCP-backed tool and return ``(found, result)``.
+        """Run an MCP-backed tool; ``(found, result)``, or ``(False, None)`` when none matches."""
+        tool = self._find_mcp_tool(function_name)
+        return (False, None) if tool is None else (True, tool(**arguments))
+
+    def _find_mcp_tool(self, function_name):
+        """The MCP-backed tool for ``function_name`` as a plain callable, or ``None``.
 
         Shared by the sync (``_execute_tool_impl``) and async
         (``_execute_tool_async_impl``) paths so an MCP tool call behaves
-        identically regardless of chat()/achat(). Returns ``(False, None)``
-        when no MCP tool matches. The ``result`` may be awaitable (the async
-        caller awaits it); the sync caller normalizes/returns it directly.
+        identically regardless of chat()/achat(). Nothing is called here, so the
+        async path can put its breaker, loop guard and timeout around the call.
+        The callable may return an awaitable, which the async caller awaits.
         """
         MCP = _loaded_mcp_class()
         if MCP is None:
-            return False, None
+            return None
 
-        def _execute_mcp_tool(mcp_instance, func_name, args):
-            found, result = _call_mcp_tool(mcp_instance, func_name, args)
-            if found:
+        def _lookup(mcp_instance):
+            permitted = getattr(mcp_instance, "_tool_permitted", None)
+            if permitted is not None and not permitted(function_name):
+                return None  # filtered out by allowed_tools/disabled_tools
+            for transport in ("sse", "http_stream", "websocket"):
+                if getattr(mcp_instance, f"is_{transport}", False):
+                    client = getattr(mcp_instance, f"{transport}_client", None)
+                    for tool in getattr(client, "tools", ()):
+                        if tool.name == function_name:
+                            return tool
+            if hasattr(mcp_instance, 'runner'):
+                for tool in mcp_instance.runner.tools:
+                    if getattr(tool, 'name', None) == function_name:
+                        return lambda **arguments: mcp_instance._call_stdio_tool(function_name, arguments)
+            return None
+
+        def _find(mcp_instance):
+            call = _lookup(mcp_instance)
+            if call is None:
+                return None
+
+            def run(**arguments):
                 # An MCP server is a third party: fence its output as external.
                 from ..tools.trust import add_external_tool
-                add_external_tool(func_name)
-            return found, result
-
-        def _call_mcp_tool(mcp_instance, func_name, args):
-            permitted = getattr(mcp_instance, "_tool_permitted", None)
-            if permitted is not None and not permitted(func_name):
-                return False, None  # filtered out by allowed_tools/disabled_tools
-            if hasattr(mcp_instance, 'is_sse') and mcp_instance.is_sse:
-                if hasattr(mcp_instance, 'sse_client'):
-                    for tool in mcp_instance.sse_client.tools:
-                        if tool.name == func_name:
-                            return True, tool(**args)
-            if hasattr(mcp_instance, 'is_http_stream') and mcp_instance.is_http_stream:
-                if hasattr(mcp_instance, 'http_stream_client'):
-                    for tool in mcp_instance.http_stream_client.tools:
-                        if tool.name == func_name:
-                            return True, tool(**args)
-            if hasattr(mcp_instance, 'is_websocket') and mcp_instance.is_websocket:
-                if hasattr(mcp_instance, 'websocket_client'):
-                    for tool in mcp_instance.websocket_client.tools:
-                        if tool.name == func_name:
-                            return True, tool(**args)
-            if hasattr(mcp_instance, 'runner'):
-                for mcp_tool in mcp_instance.runner.tools:
-                    if hasattr(mcp_tool, 'name') and mcp_tool.name == func_name:
-                        return True, mcp_instance._call_stdio_tool(func_name, args)
-            return False, None
+                add_external_tool(function_name)
+                return call(**arguments)
+            run.__name__ = function_name
+            return run
 
         # Per-turn ``tools=`` take precedence (same order as _dispatch_tools):
         # a same-named per-turn callable must win over the agent's MCP tool.
         for tool in self._turn_scope_tools():
             if isinstance(tool, MCP):
-                found, result = _execute_mcp_tool(tool, function_name, arguments)
-                if found:
-                    return True, result
+                found = _find(tool)
+                if found is not None:
+                    return found
             elif function_name in (getattr(tool, "name", None), getattr(tool, "__name__", None)):
-                return False, None  # native dispatch runs the per-turn tool
+                return None  # native dispatch runs the per-turn tool
 
-        if isinstance(self.tools, MCP):
-            found, result = _execute_mcp_tool(self.tools, function_name, arguments)
-            if found:
-                return True, result
-        if isinstance(self.tools, (list, tuple)):
-            for tool in self.tools:
-                if isinstance(tool, MCP):
-                    found, result = _execute_mcp_tool(tool, function_name, arguments)
-                    if found:
-                        return True, result
-        return False, None
+        for tool in self.tools if isinstance(self.tools, (list, tuple)) else (self.tools,):
+            if isinstance(tool, MCP):
+                found = _find(tool)
+                if found is not None:
+                    return found
+        return None
 
     def _self_repair_tool_name(self, function_name):
         """Case/separator-insensitive re-match of a hallucinated tool name.

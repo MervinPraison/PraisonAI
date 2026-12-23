@@ -101,6 +101,13 @@ def wrap_if_external(tool_name: str, result: Union[str, dict, list, None]) -> Un
     if isinstance(result, (dict, list, tuple)):
         if _is_tool_external(tool_name):
             import json
+            if isinstance(result, dict) and result.get("error"):
+                # Keep an error dict a dict: retry, breaker and loop-guard checks
+                # key off ``error`` and the flags. All its text goes in the fence.
+                flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
+                text = result["error"] if len(flags) == len(result) - 1 else json.dumps(
+                    result, ensure_ascii=False, separators=(',', ':'), default=str)
+                return {**flags, "error": wrap_if_external(tool_name, str(text))}
             result = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
         else:
             return result

@@ -2341,35 +2341,11 @@ Write the complete compiled report:"""
             from ..streaming.events import tool_progress_channel
 
             # MCP tools first — parity with the sync path (_execute_tool_impl).
-            # Without this an MCP-backed tool call hard-fails via achat()/astart().
             # Only consult MCP when searching the agent's own tools (no override),
-            # matching the sync path which resolves MCP against self.tools.
-            if tools_override is None:
-                resolve_mcp = getattr(self, "_resolve_mcp_tool_result", None)
-                if resolve_mcp is not None:
-                    with tool_progress_channel(_progress_sink):
-                        found, mcp_result = resolve_mcp(function_name, arguments)
-                        if found and inspect.isawaitable(mcp_result):
-                            mcp_result = await mcp_result
-                    if found:
-                        # Normalize MCP transport/timeout failures into a native
-                        # error dict — parity with the sync path so an async MCP
-                        # timeout classifies as a retryable failure instead of
-                        # being handed to the model as a bare "Error: ..." string
-                        # that looks like a successful result.
-                        normalize_mcp = getattr(self, "_normalize_mcp_result", None)
-                        if normalize_mcp is not None:
-                            mcp_result = normalize_mcp(mcp_result)
-                        # Tool-result guardrail gate — the native path applies this
-                        # below, but the MCP branch returns early, so gate here too
-                        # or successful MCP output would bypass validation entirely.
-                        # Offloaded to a thread: a user guardrail may block on I/O.
-                        apply_result_guardrails = getattr(self, "_apply_tool_result_guardrails", None)
-                        if apply_result_guardrails is not None:
-                            mcp_result = await asyncio.to_thread(
-                                apply_result_guardrails, function_name, mcp_result
-                            )
-                        return mcp_result
+            # matching the sync path which resolves MCP against self.tools. The
+            # call itself then runs below like any other tool.
+            _find_mcp = getattr(self, "_find_mcp_tool", None) if tools_override is None else None
+            mcp_tool = _find_mcp(function_name) if _find_mcp is not None else None
 
             # Try to find the function in the override tools list first, then agent's tools list.
             # Resolve by BaseTool/FunctionTool ``.name`` (instances like BrowserBaseTool or
@@ -2378,6 +2354,8 @@ Write the complete compiled report:"""
             func = None
             if tools_override is not None:
                 tools_to_search = tools_override
+            elif mcp_tool is not None:
+                tools_to_search = (mcp_tool,)
             elif getattr(self, "_turn_scope_tools", None) and self._turn_scope_tools():
                 # Per-turn ``tools=`` (e.g. ``Task(tools=...)``) are advertised,
                 # so they must be dispatchable too (parity with the sync path).
@@ -2510,7 +2488,9 @@ Write the complete compiled report:"""
                     except Exception:
                         _inject_state = None
                 sig_target = func._signature_target() if isinstance(func, BaseTool) else call_target
-                if hasattr(self, "_cast_arguments"):
+                if mcp_tool is not None:
+                    pass  # the server's schema is the contract: send the arguments as they are
+                elif hasattr(self, "_cast_arguments"):
                     injection = (
                         with_injection_context(_inject_state) if _inject_state is not None else nullcontext()
                     )
@@ -2550,7 +2530,9 @@ Write the complete compiled report:"""
                     async def _invoke_sync():
                         result = await _run_sync(copy_context_to_callable(call))
                         # Sync wrappers such as FunctionTool.run can return an awaitable.
-                        return await result if inspect.isawaitable(result) else result
+                        result = await result if inspect.isawaitable(result) else result
+                        # An MCP transport timeout arrives as text: make it an error dict.
+                        return result if mcp_tool is None else self._normalize_mcp_result(result)
 
                     # copy_context_to_callable snapshots the CURRENT context (incl.
                     # the injection contextvar) into the executor thread, so setting
