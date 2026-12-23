@@ -165,6 +165,7 @@ class ContextCompactor:
         # Iterative summary state
         self._previous_summary: Optional[str] = None
         self._previous_summary_global_idx: int = 0
+        self._previous_summary_unverified: bool = False
         
         # Reset state tracking for each compact() call
         self._used_previous_summary: bool = False
@@ -371,7 +372,7 @@ class ContextCompactor:
             strategy_used=self.strategy,
             tool_results_pruned=tool_results_pruned,
             previous_summary_reused=getattr(self, '_used_previous_summary', False),
-            summary=self._extract_summary_text(compacted),
+            summary=self._extract_summary_text(compacted, messages),
         )
         result.calculate_savings_pct()
         
@@ -431,7 +432,7 @@ class ContextCompactor:
             strategy_used=self.strategy,
             tool_results_pruned=tool_results_pruned,
             previous_summary_reused=getattr(self, '_used_previous_summary', False),
-            summary=self._extract_summary_text(compacted),
+            summary=self._extract_summary_text(compacted, messages),
         )
         result.calculate_savings_pct()
         
@@ -440,7 +441,10 @@ class ContextCompactor:
         
         return compacted, result
 
-    def _extract_summary_text(self, compacted: List[Dict[str, Any]]) -> str:
+    def _extract_summary_text(
+        self, compacted: List[Dict[str, Any]],
+        source: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         """Surface the summary text produced by summarizing strategies.
 
         ``CompactionResult.summary`` was historically left at ``""``, so the
@@ -457,6 +461,21 @@ class ContextCompactor:
         TRUNCATE/SLIDING/PRUNE pass and persist an outdated checkpoint that
         drops intervening turns on resume (Issue #3062 review).
         """
+        # Prefer the summary this pass injected. An older tagged recap
+        # retained in the recent suffix (preserve_system=False) sits
+        # *after* the new summary, so a backward scan reports the stale
+        # recap and a caller persisting only ``result.summary`` loses
+        # the newly compacted work. Identity plus text distinguish the
+        # injected message from retained (or copied) input recaps.
+        source = source or []
+        source_ids = {id(m) for m in source}
+        source_texts = {self._message_text(m) for m in source
+                        if m.get("_compacted")}
+        for msg in compacted:
+            if msg.get("_compacted") and id(msg) not in source_ids:
+                text = self._message_text(msg)
+                if text and text not in source_texts:
+                    return text
         # Summarizing strategies tag their injected message with ``_compacted``.
         for msg in reversed(compacted):
             if msg.get("_compacted"):
@@ -912,8 +931,13 @@ class ContextCompactor:
         system text and its facts are dropped on the next pass.
         """
         body = text
-        prefixes = {getattr(self.config, "compaction_prefix", None),
-                    COMPACTION_PREFIX}
+        # Longest first: a configured prefix that extends the default
+        # must be stripped whole, not leave its tail in front of the
+        # header (set iteration order is not deterministic).
+        prefixes = sorted(
+            {getattr(self.config, "compaction_prefix", None),
+             COMPACTION_PREFIX} - {None},
+            key=len, reverse=True)
         for prefix in prefixes:
             if prefix and body.startswith(prefix):
                 body = body[len(prefix):].lstrip("\n")
@@ -948,6 +972,21 @@ class ContextCompactor:
         if message.get("role") != "system":
             return False
         return self._summary_body(self._message_text(message)) is not None
+
+    def _is_unverified_recap(self, message: Dict[str, Any]) -> bool:
+        """Generated summary whose provenance this code cannot vouch for.
+
+        A recap written before developer text was excluded from naive
+        summaries can embed developer instructions; once restored
+        without its ``_compacted`` tag it is indistinguishable from a
+        genuine recap, so forwarding it to a summarizer callback would
+        disclose that text to a provider. Such recaps (and summaries
+        that carry them, marked ``_unverified_recap``) are carried
+        verbatim in the live history instead of entering a prompt.
+        """
+        return self._is_generated_summary(message) and (
+            not message.get("_compacted")
+            or bool(message.get("_unverified_recap")))
 
     def _summary_matches_cache(
         self, message: Dict[str, Any], cache: Any = _UNSET
@@ -1027,7 +1066,8 @@ class ContextCompactor:
         )
 
     def _drop_superseded_summaries(
-        self, result: List[Dict[str, Any]], cache: Any = _UNSET
+        self, result: List[Dict[str, Any]], cache: Any = _UNSET,
+        replacement: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Remove preserved exact copies of the cached summary.
 
@@ -1042,6 +1082,13 @@ class ContextCompactor:
         if cache is _UNSET:
             cache = self._previous_summary
         if not cache:
+            return result
+        # A surviving recap that merely contains the cache as a
+        # substring suppresses the hint/prepend, so the replacement
+        # may not carry the cached facts at all (the substring can
+        # sit in a recap reporting the opposite). Remove the exact
+        # copy only when the replacement actually carries it.
+        if replacement is not None and cache not in replacement:
             return result
         return [m for m in result
                 if not self._summary_matches_cache(m, cache)]
@@ -1228,11 +1275,14 @@ class ContextCompactor:
 
             if summary_parts:
                 summary = "[Previous conversation summary]\n" + "\n".join(summary_parts)
+                unverified = any(self._is_unverified_recap(m) for m in older)
                 result.append({
                     "role": "system",
                     "content": summary,
                     "_compacted": True,
+                    **({"_unverified_recap": True} if unverified else {}),
                 })
+                self._previous_summary_unverified = unverified
                 self._used_previous_summary = bool(carried_parts)
                 # Bind iterative state to the history actually returned
                 # (this is also the bridge-timeout fallback for
@@ -1439,17 +1489,25 @@ class ContextCompactor:
                 if hasattr(self.config, 'compaction_prefix') and self.config.compaction_prefix:
                     summary = f"{self.config.compaction_prefix}\n\n{summary}"
 
+                unverified = any(
+                    self._is_unverified_recap(m) for m in to_summarize) or (
+                    self._used_previous_summary
+                    and self._previous_summary_unverified
+                    and self._previous_summary in summary)
                 summary_msg = {
                     "role": "system",
                     "content": summary,
                     "_compacted": True,
+                    **({"_unverified_recap": True} if unverified else {}),
                     "_original_count": len(to_summarize),
                     "_iterative": self._used_previous_summary,
                     "_focus_topic": focus_topic
                 }
                 if self._used_previous_summary:
-                    result = self._drop_superseded_summaries(result)
+                    result = self._drop_superseded_summaries(
+                        result, replacement=summary)
                 result.append(summary_msg)
+                self._previous_summary_unverified = unverified
                 
                 # Remember the summary text for the next iterative pass. The
                 # global baseline is set below against the *returned* list length
@@ -1480,6 +1538,7 @@ class ContextCompactor:
         header: str,
         cache: Any = _UNSET,
         used_previous: bool = False,
+        cache_unverified: bool = False,
     ) -> Tuple[List[Dict[str, Any]], bool, Optional[str]]:
         """Append a naive summary of ``older``; return (result, written).
 
@@ -1491,6 +1550,7 @@ class ContextCompactor:
         if cache is _UNSET:
             cache = self._previous_summary
             used_previous = self._used_previous_summary
+            cache_unverified = self._previous_summary_unverified
         carried_parts, excerpt_parts = self._naive_summary_parts(older, 150)
         summary_parts = []
         if (used_previous and cache
@@ -1503,13 +1563,17 @@ class ContextCompactor:
             return result, False, None
         summary = header + "\n" + "\n".join(summary_parts)
         if used_previous:
-            result = self._drop_superseded_summaries(result, cache)
+            result = self._drop_superseded_summaries(
+                result, cache, replacement=summary)
+        unverified = any(self._is_unverified_recap(m) for m in older) or (
+            used_previous and cache_unverified and cache in summary)
         result.append({
             "role": "system",
             "content": summary,
             "_compacted": True,
             "_original_count": len(older),
             "_fallback": True,
+            **({"_unverified_recap": True} if unverified else {}),
         })
         return result, True, summary
 
@@ -1532,8 +1596,10 @@ class ContextCompactor:
         # this call resumes.
         cache = self._previous_summary
         cache_idx = self._previous_summary_global_idx
+        cache_unverified = self._previous_summary_unverified
         used_previous = False
         new_summary = None
+        new_unverified = False
         result = []
         summary_written = False
         
@@ -1588,10 +1654,21 @@ class ContextCompactor:
                 # (iterative off, or a fresh compactor). When the
                 # iterative hint below already carries the cached summary,
                 # skip its message copy so the prompt holds it once.
+                # Unverified recaps (restored without provenance, or
+                # carrying one) may embed developer instructions from
+                # before those were excluded; they never enter the
+                # prompt and are carried verbatim into the result.
+                carried_unverified = []
+                for m in older:
+                    if self._is_unverified_recap(m):
+                        text = self._message_text(m)
+                        if text and text not in carried_unverified:
+                            carried_unverified.append(text)
                 prompt_older = [
                     m for m in older
                     if not self._is_internal(m) or (
                         self._is_generated_summary(m)
+                        and not self._is_unverified_recap(m)
                         and not (used_previous
                                  and self._summary_matches_cache(m, cache)))
                 ]
@@ -1635,7 +1712,7 @@ class ContextCompactor:
                 # Create summarization prompt that preserves important information
                 focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""
                 iterative_hint = ""
-                if (used_previous and cache
+                if (used_previous and cache and not cache_unverified
                         and not self._cache_already_present(
                             result, recent, [], cache)):
                     iterative_hint = f"\n\n[Previous Summary]: {cache}\n[New Activity to Add]:"
@@ -1661,13 +1738,20 @@ class ContextCompactor:
                     summary_content = f"[Iterative conversation summary]\n{summary}"
                 else:
                     summary_content = f"[Previous conversation summary]\n{summary}"
-                
+                if carried_unverified:
+                    summary_content = (
+                        "\n\n".join(carried_unverified)
+                        + "\n\n" + summary_content)
+
                 if used_previous:
-                    result = self._drop_superseded_summaries(result, cache)
+                    result = self._drop_superseded_summaries(
+                        result, cache, replacement=summary_content)
                 result.append({
                     "role": "system",
                     "content": summary_content,
                     "_compacted": True,
+                    **({"_unverified_recap": True}
+                       if carried_unverified else {}),
                     "_original_count": len(older),
                     "_llm_generated": True,
                     "_iterative": used_previous,
@@ -1679,22 +1763,29 @@ class ContextCompactor:
                 # below (not len(messages)) so later passes count only new turns
                 # and never drop intervening conversation from the result.
                 new_summary = summary
+                new_unverified = bool(carried_unverified)
                 summary_written = True
             except Exception as e:
                 # Fallback to naive summarization if LLM call fails
                 logger.warning(f"LLM summarization failed, falling back to naive: {e}")
+                new_unverified = any(
+                    self._is_unverified_recap(m) for m in older) or (
+                    used_previous and cache_unverified)
                 result, summary_written, new_summary = \
                     self._append_naive_fallback(
                         result, recent, older,
                         "[Compacted conversation history - LLM summarization failed]",
-                        cache, used_previous)
+                        cache, used_previous, cache_unverified)
         elif older:
+            new_unverified = any(
+                self._is_unverified_recap(m) for m in older) or (
+                used_previous and cache_unverified)
             # Fallback to naive summarization if no LLM function
             result, summary_written, new_summary = \
                 self._append_naive_fallback(
                     result, recent, older,
                     "[Compacted conversation history - no LLM function]",
-                    cache, used_previous)
+                    cache, used_previous, cache_unverified)
         elif (used_previous and cache
                 and self._previous_summary_in(messages, cache)
                 and not self._previous_summary_in(result + recent, cache)):
@@ -1705,6 +1796,7 @@ class ContextCompactor:
                 "content": f"[Previous conversation summary]\n{cache}",
                 "_compacted": True,
                 "_iterative": True,
+                **({"_unverified_recap": True} if cache_unverified else {}),
             })
             summary_written = True
 
@@ -1718,6 +1810,7 @@ class ContextCompactor:
         if self._previous_summary == cache:
             if new_summary is not None:
                 self._previous_summary = new_summary
+                self._previous_summary_unverified = new_unverified
             if summary_written:
                 # Baseline for the NEXT iterative pass is the length of the
                 # compacted list we return, not len(messages) of the input, so

@@ -1228,15 +1228,17 @@ class TestPreserveSystemFalse:
 
     def test_llm_prompt_keeps_prior_summary_for_fresh_compactor(self):
         # A fresh compactor (no cached summary) receiving previously
-        # compacted history must pass the embedded summary to the callback
-        # even when the _compacted marker was stripped in transit.
+        # compacted history must keep the embedded summary's facts even
+        # when the _compacted marker was stripped in transit. Without
+        # provenance it may embed developer instructions, so it is
+        # carried verbatim in the result, not sent to the callback.
         prompts = []
         async def summarize(prompt):
             prompts.append(prompt)
             return "MERGED"
         compactor = self._compactor(
             CompactionStrategy.LLM_SUMMARIZE, llm_summarize_fn=summarize)
-        asyncio.run(compactor.compact_async([
+        compacted, _ = asyncio.run(compactor.compact_async([
             {"role": "system",
              "content": "[Previous conversation summary]\nEARLIER-FACT"},
             {"role": "system",
@@ -1245,8 +1247,9 @@ class TestPreserveSystemFalse:
             {"role": "assistant", "content": "newer reply " + "w" * 400},
             {"role": "user", "content": "latest"},
         ]))
-        assert prompts and "EARLIER-FACT" in prompts[0]
+        assert prompts and "EARLIER-FACT" not in prompts[0]
         assert "SECRET-INSTRUCTIONS" not in prompts[0]
+        assert any("EARLIER-FACT" in m["content"] for m in compacted)
 
     def test_llm_prompt_does_not_duplicate_summary_with_iterative(self):
         # Iterative on: the hint already carries the cached summary, so the
@@ -1701,6 +1704,110 @@ class TestPreserveSystemFalse:
                        for c in contents)
 
 
+
+
+    def test_longer_configured_prefix_recognized(self):
+        # A configured prefix extending the default must be stripped
+        # whole (longest first), not leave its tail before the header.
+        from praisonaiagents.compaction.config import COMPACTION_PREFIX
+        prefix = COMPACTION_PREFIX + "\nEXTRA-FRAME"
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            config=CompactionConfig(compaction_prefix=prefix))
+        assert compactor._is_generated_summary({
+            "role": "system",
+            "content": prefix + "\n\n[Previous conversation summary]\nFACT"})
+
+    @pytest.mark.parametrize("with_failing_fn", [True, False])
+    def test_substring_recap_does_not_drop_exact_cache(self, with_failing_fn):
+        # A second recap containing the cache as a substring suppresses
+        # the hint/prepend; if the replacement does not carry the cache,
+        # the exact cached copy must survive (substring is not proof
+        # of coverage -- it can report the opposite fact).
+        prompts = []
+
+        async def summarize(prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return "CACHE-FACT"
+            if with_failing_fn:
+                raise RuntimeError("llm down")
+            return "NEW-ONLY"
+
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=True, preserve_recent=1,
+            llm_summarize_fn=summarize)
+        first, _ = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "user", "content": "c " + "z" * 300},
+            {"role": "user", "content": "latest"},
+        ]))
+        history = first + [
+            {"role": "system",
+             "content": "[Previous conversation summary]\n"
+                        "NOT CACHE-FACT, opposite"},
+        ] + [{"role": "user", "content": f"n{i} " + "q" * 300}
+             for i in range(4)] + [{"role": "user", "content": "tail"}]
+        compacted, _ = asyncio.run(compactor.compact_async(history))
+        contents = [m["content"] for m in compacted]
+        assert any(c.endswith("CACHE-FACT") and "NOT" not in c
+                   for c in contents)
+
+    def test_result_summary_is_current_pass_not_retained_recap(self):
+        # An old tagged recap retained in the recent suffix sits after
+        # the new summary; result.summary must be the new one.
+        async def summarize(_prompt):
+            return "NEW-SUMMARY"
+
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=1,
+            llm_summarize_fn=summarize)
+        compacted, result = asyncio.run(compactor.compact_async([
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "system", "_compacted": True,
+             "content": "[Previous conversation summary]\nOLD-RECAP"},
+        ]))
+        assert "NEW-SUMMARY" in result.summary
+        assert "OLD-RECAP" not in result.summary
+
+    def test_unverified_recap_never_reaches_summarizer(self):
+        # A pre-upgrade recap restored without its tag may embed
+        # developer instructions. It is carried verbatim in the live
+        # history, never forwarded to the callback -- including on
+        # the next pass, where the carried copy is tagged.
+        prompts = []
+
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "MERGED"
+
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=1,
+            llm_summarize_fn=summarize)
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system",
+             "content": "[Previous conversation summary]\nDEV-SECRET fact"},
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert "DEV-SECRET" not in prompts[-1]
+        assert any("DEV-SECRET" in m["content"] for m in compacted)
+        history = compacted + [
+            {"role": "user", "content": f"n{i} " + "q" * 300}
+            for i in range(4)] + [{"role": "user", "content": "tail"}]
+        compacted, _ = asyncio.run(compactor.compact_async(history))
+        assert all("DEV-SECRET" not in p for p in prompts)
+        assert any("DEV-SECRET" in m["content"] for m in compacted)
 
 
 if __name__ == "__main__":

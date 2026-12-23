@@ -1381,6 +1381,29 @@ class TestCompactionCheckpoint:
         assert restored.last_compaction is None
         assert [m["content"] for m in restored.get_working_history()] == ["older"]
 
+    @pytest.mark.parametrize("retained", [True, False])
+    def test_developer_row_replays_only_when_compactor_retained_it(
+            self, temp_store, retained):
+        # The compactor keeps developer instructions verbatim and out
+        # of the recap; the checkpoint must replay a retained
+        # developer row on resume, and must not resurrect one the
+        # compactor dropped.
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        for role, text in [("developer", "dev rule"), ("user", "old"),
+                           ("assistant", "older"), ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap"), original[:3], view,
+            view.checkpoint,
+            retained_messages=[original[0]] if retained else [],
+        )
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working] == (
+            ["dev rule", "recap", "last"] if retained else ["recap", "last"])
+
     def test_legacy_assistant_summary_is_an_input_not_a_raw_turn(self, temp_store):
         temp_store.add_user_message("s1", "original")
         temp_store.append_compaction_checkpoint("s1", "old recap", role="assistant")

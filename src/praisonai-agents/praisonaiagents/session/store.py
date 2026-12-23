@@ -311,7 +311,7 @@ class CompactionCheckpoint:
             return []
         by_key = {}
         for row in messages[:self.message_index]:
-            if row.role == "system":
+            if row.role in ("system", "developer"):
                 by_key.setdefault(row._checkpoint_key(), []).append(row)
         return [by_key[key].pop() for key in self._system_refs if by_key.get(key)]
 
@@ -2012,7 +2012,7 @@ class DefaultSessionStore:
 
     def _write_compaction_checkpoint(
         self, session_id, checkpoint, summarized_messages=None, view=None, expected_checkpoint=None,
-        *, summary_fits=None,
+        *, summary_fits=None, retained_messages=None,
     ) -> bool:
         if not checkpoint.summary.strip():
             return False
@@ -2022,6 +2022,7 @@ class DefaultSessionStore:
                 checkpoint.message_index = len(session.messages)
             elif not self._anchor_compaction_checkpoint(
                 session, checkpoint, summarized_messages, view, expected_checkpoint, summary_fits,
+                retained_messages,
             ):
                 return False
             session.last_compaction = checkpoint
@@ -2031,7 +2032,7 @@ class DefaultSessionStore:
         )
 
     @staticmethod
-    def _anchor_compaction_checkpoint(session, checkpoint, messages, view, expected_checkpoint, summary_fits):
+    def _anchor_compaction_checkpoint(session, checkpoint, messages, view, expected_checkpoint, summary_fits, retained_messages=None):
         """Advance only across a contiguous prefix of the actual compaction input."""
         previous = session.last_compaction
         if view is None or previous != expected_checkpoint:
@@ -2042,8 +2043,20 @@ class DefaultSessionStore:
         ):
             return False  # bounded or no longer the same transcript
 
-        systems = [m for m in messages if m.get("role") == "system"]
-        turns = [m for m in messages if m.get("role") != "system"]
+        # The compactor retains system *and* developer instructions
+        # verbatim and excludes both from the recap. Treating a
+        # developer row as an ordinary turn advanced the checkpoint
+        # past it without a replay reference, so resume lost an
+        # instruction the live context kept. ``retained_messages``
+        # is the compactor's actual boundary: internal rows it kept
+        # get replay references; internal rows it dropped (e.g.
+        # preserve_system=False) are covered by the checkpoint and
+        # must not resurrect on resume. Without it, keep the legacy
+        # system-only retention.
+        internal_roles = ("system", "developer")
+        systems = [m for m in messages if m.get("role") in internal_roles]
+        turns = [m for m in messages if m.get("role") not in internal_roles]
+        retained_pool = list(retained_messages) if retained_messages is not None else None
         # Async custom LLMs commit the compacted view in memory. Sync paths
         # may still supply the original prefix even after writing a checkpoint.
         restored = view.checkpoint
@@ -2069,9 +2082,14 @@ class DefaultSessionStore:
         matched = 0
         for row in session.messages[start:]:
             message = row.to_llm_message()
-            if row.role == "system" and message in systems:
+            if row.role in internal_roles and message in systems:
                 systems.remove(message)
-                retained.append(row)
+                if retained_pool is None:
+                    if row.role == "system":
+                        retained.append(row)
+                elif message in retained_pool:
+                    retained_pool.remove(message)
+                    retained.append(row)
             elif matched == len(turns):
                 break
             elif message != turns[matched]:
