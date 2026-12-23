@@ -35,7 +35,8 @@ class RetrievalConfig:
     
     Attributes:
         enabled: Whether retrieval is enabled (default: True if knowledge provided)
-        policy: When to retrieve (auto, always, never)
+        policy: When to retrieve (auto, always, never). Left unset it reads AUTO, but
+            every turn retrieves, as if ALWAYS, unless auto_keywords or auto_min_length is set
         top_k: Number of chunks to retrieve
         min_score: Minimum relevance score threshold (0.0-1.0)
         max_context_tokens: Maximum tokens for retrieved context
@@ -119,6 +120,13 @@ class RetrievalConfig:
 {context}
 </retrieved_context>"""
     system_separation: bool = True  # Use system prompt separation for safety
+
+    def __new__(cls, *args, **kwargs):
+        config = super().__new__(cls)
+        # The field cannot tell a chosen AUTO from the default one.
+        config._policy_chosen = len(args) > 1 or not kwargs.keys().isdisjoint(
+            ("policy", "auto_keywords", "auto_min_length"))
+        return config
 
     def __post_init__(self):
         if self.persist_path is None:
@@ -213,9 +221,9 @@ class RetrievalConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RetrievalConfig":
         """Create from dictionary."""
-        policy = data.get("policy", "auto")
-        if isinstance(policy, str):
-            policy = RetrievalPolicy(policy)
+        chosen = {name: data[name] for name in ("policy", "auto_min_length") if name in data}
+        if isinstance(chosen.get("policy"), str):
+            chosen["policy"] = RetrievalPolicy(chosen["policy"])
         
         citations_mode = data.get("citations_mode", "append")
         if isinstance(citations_mode, str):
@@ -225,12 +233,10 @@ class RetrievalConfig:
         if auto_keywords is not None:
             if isinstance(auto_keywords, (list, set)):
                 auto_keywords = frozenset(auto_keywords)
-        else:
-            auto_keywords = cls.__dataclass_fields__["auto_keywords"].default_factory()
+            chosen["auto_keywords"] = auto_keywords
         
         return cls(
             enabled=data.get("enabled", True),
-            policy=policy,
             top_k=data.get("top_k", 5),
             min_score=data.get("min_score", 0.0),
             max_context_tokens=data.get("max_context_tokens", 4000),
@@ -258,10 +264,9 @@ class RetrievalConfig:
             embedder_provider=data.get("embedder_provider"),
             embedder_model=data.get("embedder_model"),
             embedder_config=data.get("embedder_config"),
-            auto_keywords=auto_keywords,
-            auto_min_length=data.get("auto_min_length", 10),
             context_template=data.get("context_template", cls.__dataclass_fields__["context_template"].default),
             system_separation=data.get("system_separation", True),
+            **chosen,
         )
     
     def to_knowledge_config(self) -> Dict[str, Any]:
@@ -356,7 +361,7 @@ class RetrievalConfig:
         elif self.policy == RetrievalPolicy.NEVER:
             return False
         else:  # AUTO
-            return self._needs_retrieval(query)
+            return not self._policy_chosen or self._needs_retrieval(query)
     
     def _needs_retrieval(self, query: str) -> bool:
         """Check if query needs retrieval based on heuristics."""

@@ -9,6 +9,8 @@ Tests cover:
 5. Heuristic-based auto retrieval
 """
 
+import copy
+
 import pytest
 from praisonaiagents.rag.retrieval_config import (
     RetrievalConfig,
@@ -106,6 +108,22 @@ class TestRetrievalPolicy:
         assert config.should_retrieve("hello") is False
         assert config.should_retrieve("ok") is False
     
+    @pytest.mark.parametrize("make", [
+        RetrievalConfig, lambda: RetrievalConfig(top_k=3), lambda: RetrievalConfig.from_dict({"top_k": 3}),
+        lambda: copy.deepcopy(RetrievalConfig())])
+    def test_unset_policy_always_retrieves(self, make):
+        config = make()
+        assert config.policy is RetrievalPolicy.AUTO
+        assert config.should_retrieve("hi") is True
+        assert config.should_retrieve("hi", skip=True) is False
+
+    @pytest.mark.parametrize("make", [
+        lambda: RetrievalConfig(True, RetrievalPolicy.AUTO), lambda: RetrievalConfig.from_dict({"policy": "auto"}),
+        lambda: RetrievalConfig(auto_min_length=20), lambda: RetrievalConfig(auto_keywords=frozenset({"cite"})),
+        lambda: copy.copy(RetrievalConfig(policy=RetrievalPolicy.AUTO))])
+    def test_chosen_auto_policy_stays_auto(self, make):
+        assert make().should_retrieve("hi") is False
+
     def test_force_retrieval(self):
         """Test force_retrieval overrides policy."""
         config = RetrievalConfig(policy=RetrievalPolicy.NEVER)

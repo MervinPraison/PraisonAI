@@ -820,6 +820,39 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
+    def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
+        """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
+
+        Shared by chat(), achat() and the streams. It may ingest sources and
+        search a vector store, so async callers run it in a thread. The input is
+        not modified: retrieved text is for this request, not the transcript.
+        """
+        if not self._knowledge_sources and self.knowledge is None:
+            return llm_prompt
+        self._ensure_knowledge_processed()
+        # Search for what the user wrote, never the repr of image parts.
+        query = prompt if isinstance(prompt, str) else self._memory_prefetch_query(prompt)
+        config = self._retrieval_config
+        # Without a config, knowledge is always searched unless skipped.
+        wanted = config.should_retrieve(query, force=force, skip=skip) if config is not None else not skip
+        if not wanted or not self.knowledge:
+            return llm_prompt
+        context, _ = self._get_knowledge_context(query, use_rag=True)
+        if not context:
+            return llm_prompt
+        template = (config.context_template if config is not None else "") or (
+            "<retrieved_context>\n{context}\n</retrieved_context>"
+        )
+        block = template.format(context=context)
+        if not isinstance(llm_prompt, list):
+            return f"{llm_prompt}\n\n{block}"
+        parts = list(llm_prompt)
+        for i in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
+                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
+                return parts
+        return [*parts, {"type": "text", "text": block}]
+
     async def _aprefetch_memory(self, prompt: Any) -> str:
         """Best-effort asynchronous turn-start retrieval."""
         if not self.use_system_prompt:
@@ -5279,56 +5312,9 @@ class ChatMixin:
         # guard returns before touching the backend.
         memory_prefetch_context = self._prefetch_memory(prompt)
         
-        # Unified retrieval handling with policy-based decision
-        # Uses token-aware context building (DRY - same path as RAG pipeline)
-        if self._knowledge_sources or self.knowledge is not None:
-            if not self._knowledge_processed:
-                self._ensure_knowledge_processed()
-            
-            # Determine if we should retrieve based on policy
-            should_retrieve = False
-            if self._retrieval_config is not None:
-                should_retrieve = self._retrieval_config.should_retrieve(
-                    prompt if isinstance(prompt, str) else str(prompt),
-                    force=force_retrieval,
-                    skip=skip_retrieval
-                )
-            elif not skip_retrieval:
-                # No config but knowledge exists - retrieve by default unless skipped
-                should_retrieve = True if force_retrieval else (self.knowledge is not None)
-            
-            if should_retrieve and self.knowledge:
-                # Use unified retrieval path with token-aware context building
-                knowledge_context, _ = self._get_knowledge_context(
-                    prompt if isinstance(prompt, str) else str(prompt),
-                    use_rag=True  # Use RAG pipeline for token-aware context
-                )
-                if knowledge_context:
-                    # Format with safety boundaries
-                    if self._retrieval_config and self._retrieval_config.context_template:
-                        formatted_context = self._retrieval_config.context_template.format(
-                            context=knowledge_context
-                        )
-                    else:
-                        formatted_context = f"<retrieved_context>\n{knowledge_context}\n</retrieved_context>"
-                    
-                    if isinstance(llm_prompt, str):
-                        llm_prompt = f"{llm_prompt}\n\n{formatted_context}"
-                    elif isinstance(llm_prompt, list):
-                        # Keep caller-owned content parts available for the transcript.
-                        llm_prompt = list(llm_prompt)
-                        appended = False
-                        for i in range(len(llm_prompt) - 1, -1, -1):
-                            item = llm_prompt[i]
-                            if isinstance(item, dict) and item.get("type") == "text":
-                                updated = dict(item)
-                                updated["text"] = f"{updated.get('text', '')}\n\n{formatted_context}"
-                                llm_prompt[i] = updated
-                                appended = True
-                                break
-                        if not appended:
-                            llm_prompt.append({"type": "text", "text": formatted_context})
-
+        llm_prompt = self._add_knowledge_context(
+            prompt, llm_prompt, force=force_retrieval, skip=skip_retrieval,
+        )
         model_prompt = self._apply_prompt_templates(llm_prompt)
         if self._using_custom_llm:
             # Track messages THIS turn appends so a failure rolls back only our
@@ -6160,36 +6146,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         start_time = time.time()
         reasoning_steps = reasoning_steps or self.reasoning_steps
         chat_history_length = None
-        try:
-            # Async adapters are awaited (sync adapters are offloaded by
-            # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
-            memory_prefetch_context = await self._aprefetch_memory(prompt)
 
+        # Async adapters are awaited (sync adapters are offloaded by
+        # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
+        memory_prefetch_context = await self._aprefetch_memory(prompt)
+        if self._knowledge_sources or self.knowledge is not None:
+            # Ingestion, embedding and vector-store I/O stay off the event loop.
+            # A failed search raises, as in chat(): it is not a failed model call.
+            llm_prompt = await asyncio.to_thread(
+                self._add_knowledge_context, prompt, llm_prompt,
+                force=force_retrieval, skip=skip_retrieval,
+            )
+        try:
             # Default to self.tools if tools argument is None
             if tools is None:
                 tools = self.tools
-
-            # Search for existing knowledge if any knowledge is provided
-            if self._knowledge_sources and not self._knowledge_processed:
-                self._ensure_knowledge_processed()
-            
-            if not skip_retrieval and self.knowledge:
-                # Use the unified, already-correct normalization helper (handles
-                # the SearchResult dataclass, dict, and list shapes). It is
-                # synchronous (Mem0 embedding + vector-store I/O), so offload it
-                # to a thread to avoid blocking the event loop for coroutines
-                # sharing the loop.
-                knowledge_context, _ = await asyncio.to_thread(
-                    self._get_knowledge_context,
-                    prompt if isinstance(prompt, str) else str(prompt),
-                    True
-                )
-                if knowledge_context:
-                    enriched_prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
-                    if attachments:
-                        llm_prompt[0] = {"type": "text", "text": enriched_prompt}
-                    else:
-                        llm_prompt = enriched_prompt
 
             model_prompt = self._apply_prompt_templates(llm_prompt)
             if self._using_custom_llm:
@@ -7262,30 +7233,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             # Ephemeral attachments (images / data URIs) are folded into a
             # multimodal prompt so streaming turns reach vision models too,
-            # matching chat()/achat(). The text prompt is kept intact through
-            # knowledge retrieval below and the multimodal content is built
-            # afterwards, so knowledge augmentation never flattens the image.
-            # Only the text is stored in history.
+            # matching chat()/achat(). Only the text is stored in history.
             attachments = kwargs.get('attachments')
+            actual_prompt = self._add_knowledge_context(
+                prompt,
+                self._build_multimodal_prompt(prompt, attachments) if attachments else prompt,
+                force=kwargs.get('force_retrieval', False),
+                skip=kwargs.get('skip_retrieval', False),
+            )
 
             # For custom LLM path, use the new get_response_stream generator
             if self._using_custom_llm:
-                # Handle knowledge search
-                actual_prompt = prompt
-                if self._knowledge_sources and not self._knowledge_processed:
-                    self._ensure_knowledge_processed()
-                
-                if self.knowledge:
-                    knowledge_context, _ = self._get_knowledge_context(
-                        prompt if isinstance(prompt, str) else str(prompt),
-                        use_rag=True
-                    )
-                    if knowledge_context:
-                        actual_prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
-
-                if attachments:
-                    actual_prompt = self._build_multimodal_prompt(actual_prompt, attachments)
-                
                 # Handle tools properly
                 tools = kwargs.get('tools', self.tools)
                 if tools is None or (isinstance(tools, list) and len(tools) == 0):
@@ -7479,22 +7437,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
             else:
                 # For OpenAI-style models, implement proper streaming without display
-                # Handle knowledge search
-                actual_prompt = prompt
-                if self._knowledge_sources and not self._knowledge_processed:
-                    self._ensure_knowledge_processed()
-                
-                if self.knowledge:
-                    knowledge_context, _ = self._get_knowledge_context(
-                        prompt if isinstance(prompt, str) else str(prompt),
-                        use_rag=True
-                    )
-                    if knowledge_context:
-                        actual_prompt = f"{prompt}\n\nKnowledge: {knowledge_context}"
-
-                if attachments:
-                    actual_prompt = self._build_multimodal_prompt(actual_prompt, attachments)
-                
                 # Handle tools properly
                 tools = kwargs.get('tools', self.tools)
                 if tools is None or (isinstance(tools, list) and len(tools) == 0):
@@ -7532,10 +7474,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
                 
                 # Prevent duplicate messages in chat history
-                if not (self.chat_history and 
-                        self.chat_history[-1].get("role") == "user" and 
-                        self.chat_history[-1].get("content") == normalized_content):
-                    self._append_to_chat_history({"role": "user", "content": normalized_content})
+                if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
                     # Persist the user turn so a recovered partial assistant turn
                     # is paired with its prompt on resume (Issue #5407).
                     self._persist_message("user", normalized_content)
