@@ -209,7 +209,7 @@ def _sdk_patched(resource="openai.resources.chat.completions"):
                 if _foreign_class(cls, attributes, functions):
                     _unpatched = ((), {**known, **checked})  # spare the rest a new look
                     return True
-                seen = attributes, tuple(functions), tuple(functions.values())
+                seen = attributes, tuple(functions), tuple(functions.values()), cls.__mro__
             checked[cls] = seen
     _unpatched = (roots, checked)
     return False
@@ -224,9 +224,10 @@ _code = operator.attrgetter("__code__")
 
 
 def _unchanged(cls, seen):
-    """Whether ``cls`` holds the attributes seen, and their functions still run the code seen then."""
-    attributes, functions, codes = seen
-    return _same(cls.__dict__.values(), attributes) and all(map(operator.is_, map(_code, functions), codes))
+    """Whether ``cls`` has the bases and attributes seen, and their functions still run the code seen then."""
+    attributes, functions, codes, mro = seen
+    # assigning __bases__ builds a new __mro__
+    return cls.__mro__ is mro and _same(cls.__dict__.values(), attributes) and all(map(operator.is_, map(_code, functions), codes))
 
 
 def _foreign_class(cls, attributes, functions):
@@ -250,6 +251,9 @@ def _foreign_class(cls, attributes, functions):
         elif kind is functools.cached_property:
             parts = (value.func,)
         elif issubclass(kind, type):
+            home = value.__module__.partition(".")[0]
+            if home not in _PATCH_POINTS and home not in _PLAIN_TYPES:
+                return True  # a class put in place of a method
             parts = ()
         elif callable(value) or kind.__module__.partition(".")[0] not in _PLAIN_TYPES:
             parts = (value,)
@@ -269,6 +273,8 @@ def _foreign_function(layer, homes, functions):
             return True
         code = functions[layer] = layer.__code__
         file = code.co_filename
+        if code.co_name == "inner" and os.path.basename(file) == "contextlib.py":
+            return True  # a context manager used as a decorator; the SDK has none
         if not file.startswith(homes) and os.path.basename(file) not in _NEUTRAL_FILES:
             # a frozen app has relative file names: ask which module the function runs in instead,
             # and that the code is that module's (assigning __code__ keeps the function's module)
