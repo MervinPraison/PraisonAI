@@ -499,6 +499,11 @@ where
     register_approval_callback(callback);
 }
 
+/// Remove the approval callback. Everything is denied until one is set again.
+pub fn remove_approval_callback() {
+    write_registry().approval_callback = None;
+}
+
 /// Clear all callbacks for a display type
 pub fn clear_display_callbacks(display_type: DisplayType) {
     let mut registry = write_registry();

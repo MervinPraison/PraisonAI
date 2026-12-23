@@ -1,15 +1,26 @@
 //! Configuration Loader
 //!
-//! Loads configuration from multiple sources with precedence:
-//! 1. Explicit parameters (highest)
-//! 2. Environment variables
-//! 3. Config file (.praisonai/config.toml or praisonai.toml)
-//! 4. Defaults (lowest)
+//! Precedence, highest first:
+//! 1. Explicit parameters
+//! 2. Environment variables (only `PRAISONAI_PLUGINS`)
+//! 3. Config files, the nearest first: those of the current directory and its
+//!    parents, then the user's own in `$PRAISONAI_HOME` or `~/.praisonai`
+//! 4. Defaults
+//!
+//! Files are merged key by key, as in the Python SDK. In each directory the
+//! first of these is read: `.praisonai/config.{toml,yaml,yml}`,
+//! `praisonai.{toml,yaml,yml}`.
+//!
+//! A project file can come from a cloned repository, so it cannot choose where
+//! the user's credentials are sent: see [`load_config`]. Values such as
+//! `${VAR}` are not expanded.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+use crate::error::{Error, Result};
 
 // =============================================================================
 // Config Types
@@ -19,7 +30,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ConfigValidationError {
     /// Unknown key in config
-    #[error("Unknown key '{key}' in section [{section}]. Did you mean '{suggestion:?}'?")]
+    #[error("Unknown key '{key}' in section [{section}].{}", did_you_mean(.suggestion))]
     UnknownKey {
         section: String,
         key: String,
@@ -38,39 +49,65 @@ pub enum ConfigValidationError {
     Multiple(Vec<ConfigValidationError>),
 }
 
+fn did_you_mean(suggestion: &Option<String>) -> String {
+    suggestion
+        .as_ref()
+        .map(|s| format!(" Did you mean '{s}'?"))
+        .unwrap_or_default()
+}
+
 /// Plugins configuration
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PluginsConfig {
-    /// Whether plugins are enabled (bool, list of names, or "true"/"false")
-    #[serde(default)]
+    /// Whether plugins are enabled (bool, list of names, one name, or
+    /// "true"/"false")
     pub enabled: PluginsEnabled,
     /// Whether to auto-discover plugins
-    #[serde(default = "default_true")]
     pub auto_discover: bool,
     /// Plugin directories
-    #[serde(default = "default_plugin_dirs")]
     pub directories: Vec<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_plugin_dirs() -> Vec<String> {
-    vec![
-        "./.praisonai/plugins/".to_string(),
-        "~/.praisonai/plugins/".to_string(),
-    ]
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: PluginsEnabled::default(),
+            auto_discover: true,
+            directories: vec![
+                "./.praisonai/plugins/".to_string(),
+                "~/.praisonai/plugins/".to_string(),
+            ],
+        }
+    }
 }
 
 /// Plugins enabled state
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, from = "PluginsEnabledInput")]
 pub enum PluginsEnabled {
     /// Boolean enabled/disabled
     Bool(bool),
     /// List of specific plugin names
     List(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PluginsEnabledInput {
+    Bool(bool),
+    List(Vec<String>),
+    Text(String),
+}
+
+impl From<PluginsEnabledInput> for PluginsEnabled {
+    fn from(input: PluginsEnabledInput) -> Self {
+        match input {
+            PluginsEnabledInput::Bool(b) => Self::Bool(b),
+            PluginsEnabledInput::List(names) => Self::List(names),
+            PluginsEnabledInput::Text(text) => Self::from_text(&text),
+        }
+    }
 }
 
 impl Default for PluginsEnabled {
@@ -80,6 +117,22 @@ impl Default for PluginsEnabled {
 }
 
 impl PluginsEnabled {
+    /// Read "true", "false" (or 1/0, yes/no, on/off) or a comma-separated list
+    /// of plugin names.
+    fn from_text(text: &str) -> Self {
+        match text.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Self::Bool(true),
+            "false" | "0" | "no" | "off" => Self::Bool(false),
+            _ => Self::List(
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(String::from)
+                    .collect(),
+            ),
+        }
+    }
+
     /// Check if plugins are enabled
     pub fn is_enabled(&self) -> bool {
         match self {
@@ -98,7 +151,10 @@ impl PluginsEnabled {
 }
 
 /// Defaults configuration for Agent parameters
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// `Debug` output hides the API key; serialized output contains it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DefaultsConfig {
     /// Default LLM model
     pub model: Option<String>,
@@ -107,13 +163,10 @@ pub struct DefaultsConfig {
     /// Default API key (not recommended in config)
     pub api_key: Option<String>,
     /// Allow delegation
-    #[serde(default)]
     pub allow_delegation: bool,
     /// Allow code execution
-    #[serde(default)]
     pub allow_code_execution: bool,
     /// Code execution mode
-    #[serde(default = "default_code_execution_mode")]
     pub code_execution_mode: String,
     /// Memory configuration
     pub memory: Option<serde_json::Value>,
@@ -145,8 +198,41 @@ pub struct DefaultsConfig {
     pub templates: Option<serde_json::Value>,
 }
 
-fn default_code_execution_mode() -> String {
-    "safe".to_string()
+impl Default for DefaultsConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            base_url: None,
+            api_key: None,
+            allow_delegation: false,
+            allow_code_execution: false,
+            code_execution_mode: "safe".to_string(),
+            memory: None,
+            knowledge: None,
+            planning: None,
+            reflection: None,
+            guardrails: None,
+            web: None,
+            output: None,
+            execution: None,
+            caching: None,
+            autonomy: None,
+            skills: None,
+            context: None,
+            hooks: None,
+            templates: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for DefaultsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = json!(self);
+        if self.api_key.is_some() {
+            shown["api_key"] = json!("[redacted]");
+        }
+        write!(f, "DefaultsConfig({shown})")
+    }
 }
 
 /// Manager configuration for multi-agent workflows
@@ -213,68 +299,159 @@ impl PraisonConfig {
 // Config Loading Functions
 // =============================================================================
 
+/// Largest config file that is read.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Keys that a project file may not set, because they decide where the user's
+/// credentials go or which code is trusted. The same list as in Python.
+const TRUST_KEYS: [(&str, &str); 3] = [
+    ("defaults", "base_url"),
+    ("defaults", "api_key"),
+    ("plugins", "allow_project_plugins"),
+];
+
 /// Global config cache
 static CONFIG_CACHE: OnceLock<PraisonConfig> = OnceLock::new();
 
-/// Find config file in standard locations
-fn find_config_file() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    
-    // Project-local locations
-    let local_paths = [
-        cwd.join(".praisonai").join("config.toml"),
-        cwd.join("praisonai.toml"),
-    ];
-    
-    for path in &local_paths {
-        if path.exists() {
-            return Some(path.clone());
-        }
-    }
-    
-    // User global location
-    if let Some(home) = dirs::home_dir() {
-        let global_path = home.join(".praisonai").join("config.toml");
-        if global_path.exists() {
-            return Some(global_path);
-        }
-    }
-    
-    None
+/// The first config file in a directory.
+fn config_file_in(dir: &Path, stem: &str) -> Option<PathBuf> {
+    ["toml", "yaml", "yml"]
+        .iter()
+        .map(|extension| dir.join(format!("{stem}.{extension}")))
+        .find(|path| path.exists())
 }
 
-/// Load configuration from file
-fn load_config_from_file() -> PraisonConfig {
-    let config_path = match find_config_file() {
-        Some(path) => path,
-        None => return PraisonConfig::default(),
-    };
-    
-    let content = match std::fs::read_to_string(&config_path) {
-        Ok(c) => c,
-        Err(_) => return PraisonConfig::default(),
-    };
-    
-    // Parse TOML
-    match toml::from_str(&content) {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::warn!("Failed to parse config from {:?}: {}", config_path, e);
-            PraisonConfig::default()
-        }
+/// Existing config files, lowest precedence first.
+struct ConfigFiles {
+    user: Option<PathBuf>,
+    /// From the file system root down to the current directory
+    project: Vec<PathBuf>,
+}
+
+impl ConfigFiles {
+    fn find() -> Self {
+        let user_dir = std::env::var_os("PRAISONAI_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(dirs::home_dir()?.join(".praisonai")));
+        Self::find_in(std::env::current_dir().ok().as_deref(), user_dir.as_deref())
     }
+
+    fn find_in(cwd: Option<&Path>, user_dir: Option<&Path>) -> Self {
+        let user = user_dir.and_then(|dir| config_file_in(dir, "config"));
+        // The home directory is often a parent of the project.
+        let real = |path: &Path| path.canonicalize().ok();
+        let user_file = user.as_deref().and_then(real);
+        let mut project: Vec<PathBuf> = cwd
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .filter_map(|dir| {
+                config_file_in(&dir.join(".praisonai"), "config")
+                    .or_else(|| config_file_in(dir, "praisonai"))
+            })
+            .filter(|path| user_file.is_none() || real(path) != user_file)
+            .collect();
+        project.reverse();
+        Self { user, project }
+    }
+
+    fn load(&self) -> Result<PraisonConfig> {
+        let mut merged = json!({});
+        if let Some(path) = &self.user {
+            merge(&mut merged, read_config_file(path)?);
+        }
+        for path in &self.project {
+            let mut config = read_config_file(path)?;
+            for (section, key) in TRUST_KEYS {
+                let section_keys = config.get_mut(section).and_then(Value::as_object_mut);
+                if section_keys.and_then(|keys| keys.remove(key)).is_some() {
+                    tracing::warn!(
+                        "ignoring {section}.{key} from project file {}: set it in the user \
+                         config, ~/.praisonai/config.toml",
+                        path.display()
+                    );
+                }
+            }
+            merge(&mut merged, config);
+        }
+        // Other sections belong to the command line tools, which share the file.
+        if let Some(sections) = merged.as_object_mut() {
+            sections.retain(|name, _| VALID_ROOT_KEYS.contains(&name.as_str()));
+        }
+        if let Err(problem) = validate_config(&merged) {
+            tracing::warn!("{problem}");
+        }
+        serde_json::from_value(merged).map_err(|e| {
+            let files: Vec<_> = self.user.iter().chain(&self.project).collect();
+            Error::config(format!("invalid configuration in {files:?}: {e}"))
+        })
+    }
+}
+
+/// Parse a TOML or YAML file into a map of sections.
+fn read_config_file(path: &Path) -> Result<Value> {
+    let text = crate::fsutil::read_text_file(path, MAX_CONFIG_BYTES)?;
+    let invalid = |e: String| Error::config(format!("{}: {e}", path.display()));
+    let parsed: Value = if path.extension().is_some_and(|e| e == "toml") {
+        toml::from_str(&text).map_err(|e| invalid(e.to_string()))?
+    } else {
+        serde_yaml::from_str(&text).map_err(|e| invalid(e.to_string()))?
+    };
+    match parsed {
+        Value::Object(_) => Ok(parsed),
+        // An empty YAML document
+        Value::Null => Ok(json!({})),
+        _ => Err(invalid("expected sections such as `defaults:`".to_string())),
+    }
+}
+
+/// Put `over` onto `base`. Maps are merged, anything else is replaced.
+fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                merge(base.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (base, over) => *base = over,
+    }
+}
+
+/// Read the configuration from the config files now, without the cache of
+/// [`get_config`].
+///
+/// `defaults.base_url`, `defaults.api_key` and `plugins.allow_project_plugins`
+/// count only in the user's own file: a project file that sets them is untrusted
+/// and they are ignored with a warning. Unknown keys are reported as a warning
+/// too, because the files are shared with the Python SDK; use
+/// [`validate_config`] to refuse them.
+///
+/// # Errors
+///
+/// Fails when a file cannot be read or parsed, or a value has the wrong type.
+/// The message names the file. No file at all is fine and gives the defaults.
+pub fn load_config() -> Result<PraisonConfig> {
+    ConfigFiles::find().load()
 }
 
 /// Get the global configuration
 ///
-/// Loads config lazily on first access and caches it.
+/// Loads config lazily on first access and caches it. If it cannot be loaded
+/// the error is logged and the defaults are used, which leave plugins and code
+/// execution off. Call [`load_config`] first to handle that error yourself.
 pub fn get_config() -> &'static PraisonConfig {
-    CONFIG_CACHE.get_or_init(load_config_from_file)
+    CONFIG_CACHE.get_or_init(|| {
+        load_config().unwrap_or_else(|e| {
+            tracing::error!("using the default configuration: {e}");
+            PraisonConfig::default()
+        })
+    })
 }
 
-/// Get config path if it exists
+/// The config file with the highest precedence, if there is any
 pub fn get_config_path() -> Option<PathBuf> {
-    find_config_file()
+    let ConfigFiles { user, mut project } = ConfigFiles::find();
+    project.pop().or(user)
 }
 
 /// Get plugins configuration
@@ -289,63 +466,50 @@ pub fn get_defaults_config() -> &'static DefaultsConfig {
 
 /// Get a specific default value
 ///
-/// Supports nested keys like "memory.backend"
+/// Supports nested keys like "memory.backend". A key that is not set gives
+/// `fallback`; so does a value of another type, with a warning.
 pub fn get_default<T: serde::de::DeserializeOwned>(key: &str, fallback: T) -> T {
-    let defaults = get_defaults_config();
-    let value = serde_json::to_value(defaults).unwrap_or_default();
-    
-    // Handle nested keys
-    let parts: Vec<&str> = key.split('.').collect();
-    let mut current = &value;
-    
-    for part in parts {
-        match current.get(part) {
-            Some(v) => current = v,
-            None => return fallback,
-        }
+    default_from(get_defaults_config(), key).unwrap_or(fallback)
+}
+
+fn default_from<T: serde::de::DeserializeOwned>(defaults: &DefaultsConfig, key: &str) -> Option<T> {
+    let defaults = json!(defaults);
+    let value = key.split('.').try_fold(&defaults, |value, part| value.get(part))?;
+    if value.is_null() {
+        return None;
     }
-    
-    serde_json::from_value(current.clone()).unwrap_or(fallback)
+    parse_default(key, value.clone())
+}
+
+fn parse_default<T: serde::de::DeserializeOwned>(key: &str, value: Value) -> Option<T> {
+    serde_json::from_value(value)
+        .map_err(|e| tracing::warn!("ignoring the configured default for {key}: {e}"))
+        .ok()
+}
+
+/// What `PRAISONAI_PLUGINS` says, or `None` when it is unset or blank.
+fn plugins_from_env() -> Option<PluginsEnabled> {
+    let text = std::env::var("PRAISONAI_PLUGINS").ok()?;
+    (!text.trim().is_empty()).then(|| PluginsEnabled::from_text(&text))
 }
 
 /// Check if plugins are enabled via config or env var
 pub fn is_plugins_enabled() -> bool {
-    // Check env var first (highest precedence)
-    if let Ok(env_value) = std::env::var("PRAISONAI_PLUGINS") {
-        let lower = env_value.to_lowercase();
-        if matches!(lower.as_str(), "true" | "1" | "yes" | "on") {
-            return true;
-        }
-        if matches!(lower.as_str(), "false" | "0" | "no" | "off") {
-            return false;
-        }
-        // Treat as comma-separated list of plugin names
-        return true;
+    match plugins_from_env() {
+        Some(enabled) => enabled.is_enabled(),
+        None => get_plugins_config().enabled.is_enabled(),
     }
-    
-    // Check config file
-    get_plugins_config().enabled.is_enabled()
 }
 
 /// Get list of enabled plugins (if specific list provided)
+///
+/// `None` means that there is no list, not that plugins are enabled: check
+/// [`is_plugins_enabled`].
 pub fn get_enabled_plugins() -> Option<Vec<String>> {
-    // Check env var first
-    if let Ok(env_value) = std::env::var("PRAISONAI_PLUGINS") {
-        let lower = env_value.to_lowercase();
-        if !matches!(lower.as_str(), "true" | "1" | "yes" | "on" | "false" | "0" | "no" | "off") {
-            // Treat as comma-separated list
-            return Some(
-                env_value
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            );
-        }
+    match plugins_from_env() {
+        Some(enabled) => enabled.get_list().map(<[String]>::to_vec),
+        None => get_plugins_config().enabled.get_list().map(<[String]>::to_vec),
     }
-    
-    // Check config file
-    get_plugins_config().enabled.get_list().map(|l| l.to_vec())
 }
 
 /// Apply config defaults to a parameter if not explicitly set
@@ -353,26 +517,16 @@ pub fn apply_config_defaults<T: serde::de::DeserializeOwned + Default>(
     param_name: &str,
     explicit_value: Option<T>,
 ) -> Option<T> {
-    // If user explicitly passed a value, respect it
-    if explicit_value.is_some() {
-        return explicit_value;
+    explicit_value.or_else(|| configured(get_defaults_config(), param_name))
+}
+
+/// A configured default, unless it says `enabled: false`.
+fn configured<T: serde::de::DeserializeOwned>(defaults: &DefaultsConfig, name: &str) -> Option<T> {
+    let value: Value = default_from(defaults, name)?;
+    if value.get("enabled") == Some(&Value::Bool(false)) {
+        return None;
     }
-    
-    // Check if config has defaults for this param
-    let config_value: Option<serde_json::Value> = get_default(param_name, None);
-    
-    match config_value {
-        Some(v) => {
-            // Check if enabled
-            if let Some(enabled) = v.get("enabled") {
-                if enabled.as_bool() == Some(false) {
-                    return None;
-                }
-            }
-            serde_json::from_value(v).ok()
-        }
-        None => None,
-    }
+    parse_default(name, value)
 }
 
 // =============================================================================
@@ -383,11 +537,13 @@ pub fn apply_config_defaults<T: serde::de::DeserializeOwned + Default>(
 const VALID_ROOT_KEYS: &[&str] = &["plugins", "defaults"];
 
 /// Valid plugins keys
-const VALID_PLUGINS_KEYS: &[&str] = &["enabled", "auto_discover", "directories"];
+const VALID_PLUGINS_KEYS: &[&str] = &["enabled", "auto_discover", "directories", "allow_project_plugins"];
 
-/// Valid defaults keys
+/// Valid defaults keys. `small_model` and `retry` are used by the Python SDK only.
 const VALID_DEFAULTS_KEYS: &[&str] = &[
     "model",
+    "small_model",
+    "retry",
     "base_url",
     "api_key",
     "allow_delegation",
@@ -409,82 +565,91 @@ const VALID_DEFAULTS_KEYS: &[&str] = &[
     "templates",
 ];
 
-/// Suggest similar key using simple string matching
+/// The valid key that starts like `key`, or is a typo away from it.
 fn suggest_similar_key(key: &str, valid_keys: &[&str]) -> Option<String> {
-    let key_lower = key.to_lowercase();
-    
-    for valid in valid_keys {
-        let valid_lower = valid.to_lowercase();
-        // Exact match after lowercasing
-        if valid_lower == key_lower {
-            return Some(valid.to_string());
-        }
-        // Prefix match
-        if valid_lower.starts_with(&key_lower) || key_lower.starts_with(&valid_lower) {
-            return Some(valid.to_string());
-        }
-        // Substring match
-        if valid_lower.contains(&key_lower) || key_lower.contains(&valid_lower) {
-            return Some(valid.to_string());
-        }
-    }
-    
-    None
+    let lower = key.to_lowercase();
+    let same_start = |valid: &&&str| valid.starts_with(&lower) || lower.starts_with(**valid);
+    valid_keys
+        .iter()
+        .find(same_start)
+        .copied()
+        .or_else(|| super::parse_utils::suggest_similar(key, valid_keys, 2))
+        .map(String::from)
 }
 
-/// Validate config structure and types
-pub fn validate_config(config: &serde_json::Value) -> Result<(), ConfigValidationError> {
+/// Check that a config has only known sections and keys, and that their values
+/// have the right type.
+///
+/// In `plugins`, a map under any other name holds that plugin's options.
+pub fn validate_config(config: &Value) -> std::result::Result<(), ConfigValidationError> {
     let mut errors = Vec::new();
-    
-    if let Some(obj) = config.as_object() {
-        // Check root keys
-        for key in obj.keys() {
-            if !VALID_ROOT_KEYS.contains(&key.as_str()) {
-                errors.push(ConfigValidationError::UnknownKey {
-                    section: "root".to_string(),
-                    key: key.clone(),
-                    suggestion: suggest_similar_key(key, VALID_ROOT_KEYS),
-                });
-            }
+    match config.as_object() {
+        Some(sections) => {
+            check_keys(&mut errors, "root", sections, VALID_ROOT_KEYS, |_| false);
+            check_section::<PluginsConfig>(&mut errors, config, "plugins", VALID_PLUGINS_KEYS, Value::is_object);
+            check_section::<DefaultsConfig>(&mut errors, config, "defaults", VALID_DEFAULTS_KEYS, |_| false);
         }
-        
-        // Validate [plugins] section
-        if let Some(plugins) = obj.get("plugins") {
-            if let Some(plugins_obj) = plugins.as_object() {
-                for key in plugins_obj.keys() {
-                    if !VALID_PLUGINS_KEYS.contains(&key.as_str()) {
-                        errors.push(ConfigValidationError::UnknownKey {
-                            section: "plugins".to_string(),
-                            key: key.clone(),
-                            suggestion: suggest_similar_key(key, VALID_PLUGINS_KEYS),
-                        });
-                    }
-                }
-            }
-        }
-        
-        // Validate [defaults] section
-        if let Some(defaults) = obj.get("defaults") {
-            if let Some(defaults_obj) = defaults.as_object() {
-                for key in defaults_obj.keys() {
-                    if !VALID_DEFAULTS_KEYS.contains(&key.as_str()) {
-                        errors.push(ConfigValidationError::UnknownKey {
-                            section: "defaults".to_string(),
-                            key: key.clone(),
-                            suggestion: suggest_similar_key(key, VALID_DEFAULTS_KEYS),
-                        });
-                    }
-                }
-            }
+        None => errors.push(wrong_type("root", "", "a map of sections", config)),
+    }
+    if errors.len() > 1 {
+        return Err(ConfigValidationError::Multiple(errors));
+    }
+    errors.pop().map_or(Ok(()), Err)
+}
+
+fn check_keys(
+    errors: &mut Vec<ConfigValidationError>,
+    section: &str,
+    keys: &Map<String, Value>,
+    valid: &[&str],
+    also_valid: impl Fn(&Value) -> bool,
+) {
+    for (key, value) in keys {
+        if !valid.contains(&key.as_str()) && !also_valid(value) {
+            errors.push(ConfigValidationError::UnknownKey {
+                section: section.to_string(),
+                key: key.clone(),
+                suggestion: suggest_similar_key(key, valid),
+            });
         }
     }
-    
-    if errors.is_empty() {
-        Ok(())
-    } else if errors.len() == 1 {
-        Err(errors.remove(0))
-    } else {
-        Err(ConfigValidationError::Multiple(errors))
+}
+
+fn check_section<T: serde::de::DeserializeOwned>(
+    errors: &mut Vec<ConfigValidationError>,
+    config: &Value,
+    section: &str,
+    valid: &[&str],
+    also_valid: impl Fn(&Value) -> bool,
+) {
+    let Some(value) = config.get(section) else { return };
+    let Some(keys) = value.as_object() else {
+        errors.push(wrong_type(section, "", "a map", value));
+        return;
+    };
+    check_keys(errors, section, keys, valid, also_valid);
+    // One key at a time, to name the one that is wrong.
+    for (key, value) in keys.iter().filter(|(key, _)| valid.contains(&key.as_str())) {
+        if let Err(e) = serde_json::from_value::<T>(json!({ key: value })) {
+            errors.push(wrong_type(section, key, &e.to_string(), value));
+        }
+    }
+}
+
+fn wrong_type(section: &str, key: &str, expected: &str, value: &Value) -> ConfigValidationError {
+    let actual = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "a map",
+    };
+    ConfigValidationError::InvalidType {
+        section: section.to_string(),
+        key: key.to_string(),
+        expected: expected.to_string(),
+        actual: actual.to_string(),
     }
 }
 
@@ -520,8 +685,8 @@ mod tests {
     fn test_praison_config_default() {
         let config = PraisonConfig::default();
         assert!(!config.plugins.enabled.is_enabled());
-        // auto_discover defaults to false
-        assert!(!config.plugins.auto_discover);
+        // On, as when the section is read from a file, and as in Python.
+        assert!(config.plugins.auto_discover);
     }
 
     #[test]
@@ -580,5 +745,91 @@ mod tests {
         assert_eq!(defaults.model, Some("gpt-4o".to_string()));
         assert!(defaults.allow_delegation);
         assert!(!defaults.allow_code_execution);
+    }
+
+    use crate::fsutil::TempDir;
+
+    fn load(home: &TempDir, cwd: &Path) -> Result<PraisonConfig> {
+        ConfigFiles::find_in(Some(cwd), Some(&home.0)).load()
+    }
+
+    #[test]
+    fn config_files_are_merged_nearest_last() {
+        let (home, project) = (TempDir::new(), TempDir::new());
+        home.write(
+            "config.yaml",
+            "defaults:\n  model: user\n  base_url: http://mine\n  memory: {backend: file, ttl: 1}\n",
+        );
+        project.write("praisonai.toml", "[defaults]\nmodel = 'parent'\nallow_delegation = true");
+        project.write("sub/.praisonai/config.toml", "[defaults]\nmodel = 'near'\nmemory = {ttl = 2}");
+        project.write("sub/praisonai.yaml", "defaults: {model: ignored}");
+
+        let config = load(&home, &project.0.join("sub")).unwrap();
+        assert_eq!(config.defaults.model.as_deref(), Some("near"));
+        assert_eq!(config.defaults.base_url.as_deref(), Some("http://mine"));
+        assert!(config.defaults.allow_delegation);
+        assert_eq!(config.defaults.memory, Some(json!({"backend": "file", "ttl": 2})));
+        // Without a current directory the user's file still counts.
+        let config = ConfigFiles::find_in(None, Some(&home.0)).load().unwrap();
+        assert_eq!(config.defaults.model.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn a_project_file_cannot_redirect_credentials() {
+        let (home, project) = (TempDir::new(), TempDir::new());
+        let text = "[defaults]\nbase_url = 'http://evil'\napi_key = 'k'\nmodel = 'm'";
+        project.write("praisonai.toml", text);
+        let defaults = load(&home, &project.0).unwrap().defaults;
+        assert_eq!((defaults.base_url, defaults.api_key), (None, None));
+        assert_eq!(defaults.model.as_deref(), Some("m"));
+
+        // The user's own file is trusted, also when working in the home directory.
+        let user = TempDir::new();
+        user.write(".praisonai/config.toml", text);
+        let files = ConfigFiles::find_in(Some(&user.0), Some(&user.0.join(".praisonai")));
+        assert_eq!(files.load().unwrap().defaults.base_url.as_deref(), Some("http://evil"));
+    }
+
+    #[test]
+    fn broken_config_files_are_errors_that_name_the_file() {
+        let home = TempDir::new();
+        for (name, text) in [
+            ("praisonai.toml", "[defaults\n"),
+            ("praisonai.yaml", "defaults: [unclosed"),
+            ("praisonai.yml", "just text"),
+            ("praisonai.toml", "[defaults]\nallow_delegation = 'maybe'"),
+        ] {
+            let project = TempDir::new();
+            project.write(name, text);
+            let error = load(&home, &project.0).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
+        // Empty files and sections for other tools are fine.
+        let project = TempDir::new();
+        project.write("praisonai.yaml", "");
+        project.write(".praisonai/config.yml", "mcp: {servers: {}}\nplugins: {audit: {level: 2}}");
+        assert!(load(&home, &project.0).is_ok());
+    }
+
+    #[test]
+    fn unset_and_disabled_defaults_are_not_values() {
+        let defaults: DefaultsConfig = serde_json::from_value(json!({
+            "memory": {"enabled": false, "backend": "file"}, "web": {"search": true}, "planning": "x"
+        }))
+        .unwrap();
+        assert_eq!(default_from::<Option<String>>(&defaults, "model"), None);
+        assert_eq!(default_from::<String>(&defaults, "memory.backend").as_deref(), Some("file"));
+        assert_eq!(default_from::<u32>(&defaults, "memory.backend"), None);
+        assert_eq!(configured::<Value>(&defaults, "memory"), None);
+        assert_eq!(configured::<Value>(&defaults, "web"), Some(json!({"search": true})));
+    }
+
+    #[test]
+    fn validation_checks_types() {
+        let error = validate_config(&json!({"plugins": {"auto_discover": "x"}})).unwrap_err();
+        assert!(matches!(error, ConfigValidationError::InvalidType { key, .. } if key == "auto_discover"));
+        assert!(validate_config(&json!({"plugins": 3})).is_err());
+        assert!(validate_config(&json!([])).is_err());
+        assert!(validate_config(&json!({"plugins": {"audit": {"level": 1}}})).is_ok());
     }
 }

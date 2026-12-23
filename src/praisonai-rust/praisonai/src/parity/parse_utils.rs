@@ -24,23 +24,11 @@ use std::collections::HashSet;
 /// assert_eq!(detect_url_scheme("not a url"), None);
 /// ```
 pub fn detect_url_scheme(value: &str) -> Option<String> {
-    if !value.contains("://") {
-        return None;
-    }
-
-    let idx = value.find("://")?;
-    if idx > 0 {
-        let scheme = &value[..idx];
-        // Validate scheme contains only valid characters
-        if scheme
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '+' || c == '-' || c == '.')
-        {
-            return Some(scheme.to_lowercase());
-        }
-    }
-
-    None
+    let (scheme, _) = value.split_once("://")?;
+    // RFC 3986: a letter, then letters, digits, "+", "-" and "."
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then(|| scheme.to_ascii_lowercase())
 }
 
 // =============================================================================
@@ -108,16 +96,13 @@ pub fn is_numeric_string(value: &str) -> bool {
 /// assert!(!is_policy_string("strict"));
 /// ```
 pub fn is_policy_string(value: &str) -> bool {
-    if !value.contains(':') {
+    let Some((policy_type, action)) = value.split_once(':') else {
+        return false;
+    };
+    // A URL
+    if action.starts_with("//") {
         return false;
     }
-
-    let parts: Vec<&str> = value.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return false;
-    }
-
-    let (policy_type, action) = (parts[0], parts[1]);
 
     // Policy type should be short identifier (policy, pii, safety, etc.)
     if policy_type.is_empty() || action.is_empty() {
@@ -216,25 +201,24 @@ fn levenshtein_distance(s1: &str, s2: &str) -> usize {
 
 /// Clean triple backticks from a string (common in LLM outputs)
 ///
-/// Removes markdown code block markers like ```json ... ``` or ```python ... ```
+/// Removes markdown code block markers like ```json ... ``` or ```python ... ```.
+/// Text after the closing marker is dropped too.
 pub fn clean_triple_backticks(text: &str) -> String {
     let text = text.trim();
 
-    // Check if starts with triple backticks
-    if !text.starts_with("```") {
+    let Some(inside) = text.strip_prefix("```") else {
         return text.to_string();
-    }
-
-    // Find the end of the first line (language specifier)
-    let first_newline = text.find('\n').unwrap_or(text.len());
-    let after_opening = &text[first_newline..].trim_start();
-
-    // Find closing backticks
-    if let Some(closing_idx) = after_opening.rfind("```") {
-        after_opening[..closing_idx].trim().to_string()
-    } else {
-        after_opening.to_string()
-    }
+    };
+    let body = match inside.split_once('\n') {
+        // The rest of the first line is the language.
+        Some((_, body)) => body,
+        // All on one line: a word before a space is the language.
+        None => match inside.split_once(' ') {
+            Some((word, body)) if word.chars().all(char::is_alphanumeric) => body,
+            _ => inside,
+        },
+    };
+    body.rfind("```").map_or(body, |end| &body[..end]).trim().to_string()
 }
 
 /// Clean and normalize whitespace in a string
@@ -242,29 +226,20 @@ pub fn clean_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Extract JSON from a string that may contain markdown code blocks
+/// Extract the first complete JSON object or array from a string that may
+/// contain other text, such as a markdown code block
+///
+/// `None` if there is none. What is returned always parses.
 pub fn extract_json(text: &str) -> Option<&str> {
-    let text = text.trim();
-
-    // Try to find JSON object
-    if let Some(start) = text.find('{') {
-        if let Some(end) = text.rfind('}') {
-            if end > start {
-                return Some(&text[start..=end]);
-            }
-        }
-    }
-
-    // Try to find JSON array
-    if let Some(start) = text.find('[') {
-        if let Some(end) = text.rfind(']') {
-            if end > start {
-                return Some(&text[start..=end]);
-            }
-        }
-    }
-
-    None
+    // Text full of unclosed brackets would otherwise take quadratic time.
+    const MAX_ATTEMPTS: usize = 1000;
+    text.match_indices(['{', '[']).take(MAX_ATTEMPTS).find_map(|(start, _)| {
+        let rest = &text[start..];
+        let mut values =
+            serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+        values.next()?.ok()?;
+        Some(&rest[..values.byte_offset()])
+    })
 }
 
 // =============================================================================

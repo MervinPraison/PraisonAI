@@ -214,7 +214,7 @@ pub fn parse_plugin_header(content: &str) -> Result<PluginMetadata, PluginParseE
                 let value = value.trim();
                 
                 match key.as_str() {
-                    "name" | "plugin" => metadata.name = value.to_string(),
+                    "name" | "plugin" | "plugin name" => metadata.name = value.to_string(),
                     "version" => metadata.version = value.to_string(),
                     "description" | "desc" => metadata.description = value.to_string(),
                     "author" => metadata.author = Some(value.to_string()),
@@ -228,7 +228,11 @@ pub fn parse_plugin_header(content: &str) -> Result<PluginMetadata, PluginParseE
                         };
                     }
                     "dependencies" | "deps" => {
-                        metadata.dependencies = value.split(',').map(|s| s.trim().to_string()).collect();
+                        metadata.dependencies = value
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
                     }
                     _ => {}
                 }
@@ -250,19 +254,20 @@ pub fn parse_plugin_header(content: &str) -> Result<PluginMetadata, PluginParseE
     Ok(metadata)
 }
 
-/// Parse plugin header from file
+/// Largest plugin source file that is read.
+const MAX_PLUGIN_BYTES: u64 = 1024 * 1024;
+
+/// Parse plugin header from file. Compiled plugins have no readable header.
 pub fn parse_plugin_header_from_file(path: &Path) -> Result<PluginMetadata, PluginParseError> {
-    let content = std::fs::read_to_string(path)
+    let content = crate::fsutil::read_text_file(path, MAX_PLUGIN_BYTES)
         .map_err(|e| PluginParseError::IoError(e.to_string()))?;
     parse_plugin_header(&content)
 }
 
 /// Get default plugin directories
 pub fn get_default_plugin_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    
     // Current directory plugins
-    dirs.push(PathBuf::from("./.praisonai/plugins/"));
+    let mut dirs = vec![PathBuf::from("./.praisonai/plugins/")];
     
     // Home directory plugins
     if let Some(home) = dirs::home_dir() {
@@ -272,7 +277,7 @@ pub fn get_default_plugin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Discover plugins in a directory
+/// Find plugin files in a directory, sorted by path. Nothing is loaded.
 pub fn discover_plugins(dir: &Path) -> Vec<PathBuf> {
     let mut plugins = Vec::new();
     
@@ -294,17 +299,24 @@ pub fn discover_plugins(dir: &Path) -> Vec<PathBuf> {
         }
     }
     
+    plugins.sort();
     plugins
 }
 
-/// Discover and load plugins from default directories
+/// Read the headers of the plugins in the default directories.
+///
+/// Despite its name this runs no plugin: Rust code cannot be loaded from a file
+/// at run time here. Compile plugins in and register them with
+/// [`crate::plugins::PluginManager`]. Files without a readable header are
+/// skipped with a warning.
 pub fn discover_and_load_plugins() -> Vec<PluginMetadata> {
     let mut plugins = Vec::new();
     
     for dir in get_default_plugin_dirs() {
         for plugin_path in discover_plugins(&dir) {
-            if let Ok(metadata) = parse_plugin_header_from_file(&plugin_path) {
-                plugins.push(metadata);
+            match parse_plugin_header_from_file(&plugin_path) {
+                Ok(metadata) => plugins.push(metadata),
+                Err(e) => tracing::warn!("skipping plugin {}: {e}", plugin_path.display()),
             }
         }
     }
@@ -321,126 +333,96 @@ pub fn ensure_plugin_dir(dir: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Get plugin template content
+///
+/// `name` may be any text; the type is named after its letters and digits.
 pub fn get_plugin_template(plugin_type: PluginType, name: &str) -> String {
-    match plugin_type {
-        PluginType::Tool => format!(
-            r#"//! Name: {name}
-//! Version: 0.1.0
-//! Description: A tool plugin
-//! Type: tool
-
-use praisonai::parity::plugins::{{PluginProtocol, ToolPluginProtocol, PluginMetadata, ToolDefinition}};
-
-pub struct {name}Plugin {{
-    metadata: PluginMetadata,
-}}
-
-impl {name}Plugin {{
-    pub fn new() -> Self {{
-        Self {{
-            metadata: PluginMetadata {{
-                name: "{name}".to_string(),
-                version: "0.1.0".to_string(),
-                description: "A tool plugin".to_string(),
-                ..Default::default()
-            }},
-        }}
-    }}
-}}
-
-impl PluginProtocol for {name}Plugin {{
-    fn metadata(&self) -> &PluginMetadata {{
-        &self.metadata
-    }}
-}}
-
-impl ToolPluginProtocol for {name}Plugin {{
-    fn get_tools(&self) -> Vec<ToolDefinition> {{
+    let (kind, article, variant, protocol, body) = match plugin_type {
+        PluginType::Tool => (
+            "tool",
+            "A",
+            "Tool",
+            "ToolPluginProtocol",
+            r#"    fn get_tools(&self) -> Vec<ToolDefinition> {
         vec![]
-    }}
-    
-    fn execute_tool(&self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {{
-        Err(format!("Unknown tool: {{}}", name))
-    }}
-}}
-"#
-        ),
-        PluginType::Hook => format!(
-            r#"//! Name: {name}
-//! Version: 0.1.0
-//! Description: A hook plugin
-//! Type: hook
-
-use praisonai::parity::plugins::{{PluginProtocol, HookPluginProtocol, PluginMetadata}};
-
-pub struct {name}Plugin {{
-    metadata: PluginMetadata,
-}}
-
-impl {name}Plugin {{
-    pub fn new() -> Self {{
-        Self {{
-            metadata: PluginMetadata {{
-                name: "{name}".to_string(),
-                version: "0.1.0".to_string(),
-                description: "A hook plugin".to_string(),
-                ..Default::default()
-            }},
-        }}
-    }}
-}}
-
-impl PluginProtocol for {name}Plugin {{
-    fn metadata(&self) -> &PluginMetadata {{
-        &self.metadata
-    }}
-}}
-
-impl HookPluginProtocol for {name}Plugin {{
-    // Override hook methods as needed
-}}
-"#
-        ),
-        _ => format!(
-            r#"//! Name: {name}
-//! Version: 0.1.0
-//! Description: A generic plugin
-//! Type: generic
-
-use praisonai::parity::plugins::{{PluginProtocol, PluginMetadata}};
-
-pub struct {name}Plugin {{
-    metadata: PluginMetadata,
-}}
-
-impl {name}Plugin {{
-    pub fn new() -> Self {{
-        Self {{
-            metadata: PluginMetadata {{
-                name: "{name}".to_string(),
-                version: "0.1.0".to_string(),
-                description: "A generic plugin".to_string(),
-                ..Default::default()
-            }},
-        }}
-    }}
-}}
-
-impl PluginProtocol for {name}Plugin {{
-    fn metadata(&self) -> &PluginMetadata {{
-        &self.metadata
-    }}
-}}
-"#
-        ),
     }
+
+    fn execute_tool(&self, name: &str, _args: serde_json::Value) -> Result<serde_json::Value, String> {
+        Err(format!("Unknown tool: {name}"))
+    }
+"#,
+        ),
+        PluginType::Hook => ("hook", "A", "Hook", "HookPluginProtocol", OVERRIDE_NOTE),
+        PluginType::Agent => ("agent", "An", "Agent", "AgentPluginProtocol", OVERRIDE_NOTE),
+        PluginType::Llm => ("llm", "An", "Llm", "LLMPluginProtocol", OVERRIDE_NOTE),
+        PluginType::Generic => ("generic", "A", "Generic", "", ""),
+    };
+    // Not to be pasted into code as it is: it can hold quotes or new lines.
+    let title = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let type_name = type_name(name);
+
+    let mut imports = "PluginMetadata, PluginProtocol, PluginType".to_string();
+    let mut implementation = String::new();
+    if !protocol.is_empty() {
+        let extra = if plugin_type == PluginType::Tool { ", ToolDefinition" } else { "" };
+        imports += &format!(", {protocol}{extra}");
+        implementation = format!("\nimpl {protocol} for {type_name} {{\n{body}}}\n");
+    }
+    format!(
+        r#"//! Name: {title}
+//! Version: 0.1.0
+//! Description: {article} {kind} plugin
+//! Type: {kind}
+
+use praisonai::parity::plugins::{{{imports}}};
+
+pub struct {type_name} {{
+    metadata: PluginMetadata,
+}}
+
+impl {type_name} {{
+    pub fn new() -> Self {{
+        Self {{
+            metadata: PluginMetadata {{
+                name: {title:?}.to_string(),
+                version: "0.1.0".to_string(),
+                description: "{article} {kind} plugin".to_string(),
+                plugin_type: PluginType::{variant},
+                ..Default::default()
+            }},
+        }}
+    }}
+}}
+
+impl PluginProtocol for {type_name} {{
+    fn metadata(&self) -> &PluginMetadata {{
+        &self.metadata
+    }}
+}}
+{implementation}"#
+    )
+}
+
+const OVERRIDE_NOTE: &str = "    // Override the methods you need.\n";
+
+/// "my-tool" -> "MyToolPlugin"
+fn type_name(name: &str) -> String {
+    let words = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    let mut ident: String = words
+        .map(|word| word[..1].to_ascii_uppercase() + &word[1..])
+        .collect();
+    if !ident.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        ident.insert_str(0, "My");
+    }
+    ident + "Plugin"
 }
 
 // =============================================================================
 // Plugin Registry
 // =============================================================================
 
-/// Plugin registry for managing loaded plugins
+/// A list of plugin descriptions, each enabled or not.
+///
+/// It holds no plugin code. [`crate::plugins::PluginManager`] runs plugins.
 #[derive(Default)]
 pub struct PluginRegistry {
     plugins: HashMap<String, PluginMetadata>,
@@ -489,18 +471,18 @@ impl PluginRegistry {
         }
     }
     
-    /// List all registered plugins
+    /// List all registered plugins by name
     pub fn list(&self) -> Vec<&str> {
-        self.plugins.keys().map(|s| s.as_str()).collect()
+        let mut names: Vec<_> = self.plugins.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
     }
     
-    /// List enabled plugins
+    /// List enabled plugins by name
     pub fn list_enabled(&self) -> Vec<&str> {
-        self.plugins
-            .keys()
-            .filter(|name| self.is_enabled(name))
-            .map(|s| s.as_str())
-            .collect()
+        let mut names = self.list();
+        names.retain(|name| self.is_enabled(name));
+        names
     }
     
     /// Get plugin count
@@ -582,6 +564,21 @@ use something;
         let template = get_plugin_template(PluginType::Tool, "MyTool");
         assert!(template.contains("MyTool"));
         assert!(template.contains("ToolPluginProtocol"));
+        assert!(template.contains("pub struct MyToolPlugin"));
+        assert_eq!(type_name("2fa"), "My2faPlugin");
+    }
+
+    #[test]
+    fn plugin_files_are_found_in_order_and_binaries_are_refused() {
+        let dir = crate::fsutil::TempDir::new();
+        dir.write("b.rs", "//! Plugin Name: B\n//! Dependencies: x,, y");
+        dir.write("a.so", [0u8, 159, 146]);
+        dir.write("notes.txt", "");
+        let found = discover_plugins(&dir.0);
+        assert_eq!(found, [dir.0.join("a.so"), dir.0.join("b.rs")]);
+        assert!(matches!(parse_plugin_header_from_file(&found[0]), Err(PluginParseError::IoError(_))));
+        let header = parse_plugin_header_from_file(&found[1]).unwrap();
+        assert_eq!((header.name.as_str(), header.dependencies.len()), ("B", 2));
     }
 
     #[test]

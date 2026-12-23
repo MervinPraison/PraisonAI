@@ -44,6 +44,7 @@
 
 pub mod agent;
 pub mod agents;
+mod blocking;
 pub mod bots;
 pub mod bus;
 pub mod conditions;
