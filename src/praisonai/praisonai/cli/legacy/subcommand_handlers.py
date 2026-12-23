@@ -870,19 +870,15 @@ def _clean_commit_message(raw: str) -> str:
     return msg
 
 def _resolve_legacy_cli_model(explicit_model: str | None = None) -> str:
-    """Preserve configured models and only migrate the native OpenAI fallback."""
-    configured_model = explicit_model or os.getenv("MODEL_NAME") or os.getenv("OPENAI_MODEL_NAME")
-    if configured_model:
-        return configured_model
+    """Return the explicit model, then MODEL_NAME, OPENAI_MODEL_NAME, then the SDK default."""
+    from praisonai.cli.legacy.direct_prompt import _sdk_default_model
 
-    base_url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
-    if base_url and base_url.rstrip("/") != "https://api.openai.com/v1":
-        # A compatible endpoint can still serve this ID after OpenAI retires it.
-        return "gpt-4o-mini"
-
-    from praisonaiagents.llm.model_providers import DEFAULT_MODEL
-
-    return DEFAULT_MODEL
+    return (
+        explicit_model
+        or os.getenv("MODEL_NAME")
+        or os.getenv("OPENAI_MODEL_NAME")
+        or _sdk_default_model()
+    )
 
 
 def handle_commit_command(self, args: list):
@@ -1229,7 +1225,7 @@ def handle_research_command(self, query: str, model: str = None, verbose: bool =
                 goal="Gather relevant information using available tools",
                 backstory="You are an expert at using tools to gather information for research.",
                 tools=tools_list,
-                llm=(model or os.environ.get("MODEL_NAME") or os.environ.get("OPENAI_MODEL_NAME", "gpt-4o-mini")),
+                llm=_resolve_legacy_cli_model(model),
                 output="minimal"
             )
             
