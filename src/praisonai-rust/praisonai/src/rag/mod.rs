@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use crate::agents::text;
 use crate::context::{estimate_tokens_heuristic, get_model_limit};
 use crate::embedding::best_first;
-use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::error::{Error, Result};
 use crate::knowledge::{
     RetrievalStrategy as KnowledgeStrategy, RetrieverProtocol, SearchResultItem,
 };
@@ -514,8 +515,8 @@ impl RAG {
     ///
     /// # Errors
     ///
-    /// Fails if retrieval or the model call fails, and for a configuration that
-    /// this pipeline cannot honour. `sources` must be empty, because they are
+    /// Fails if retrieval or the model call fails, if the answer is empty or was
+    /// cut off, and for a configuration that this pipeline cannot honour. `sources` must be empty, because they are
     /// not read here: add them to the knowledge base first.
     pub async fn aquery(
         &self,
@@ -583,15 +584,7 @@ impl RAG {
             Message::user(format!("Context:\n{context}\n\nQuestion: {question}")),
         ];
 
-        let response = llm.chat(&messages, None).await?;
-        if response.content.trim().is_empty() {
-            let reason = response.finish_reason.as_deref().unwrap_or("unknown");
-            return Err(LlmFailure::new(
-                LlmErrorKind::InvalidResponse,
-                format!("the model returned no answer (finish reason: {reason})"),
-            )
-            .into());
-        }
+        let response = text::complete(llm.chat(&messages, None).await?)?;
         result.answer = response.content;
         result.tokens_used = response.usage.map_or(0, |u| u.total_tokens as usize);
 
@@ -630,6 +623,9 @@ impl RAG {
         }
         if config.top_k == 0 {
             return Err(Error::config("RAG top_k must be at least 1"));
+        }
+        if config.score_threshold.is_nan() {
+            return Err(Error::config("RAG score_threshold is not a number"));
         }
         if !self.sources.is_empty() {
             return Err(Error::unsupported(
@@ -830,6 +826,7 @@ pub fn deduplicate_chunks(chunks: Vec<ContextChunk>, threshold: f32) -> Vec<Cont
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{LlmErrorKind, LlmFailure};
 
     #[test]
     fn test_citation_creation() {
@@ -1098,6 +1095,31 @@ mod tests {
         let llm = MockLlmProvider::with_response(" ");
         let error = ask(&RAG::default(), &llm).await.unwrap_err();
         assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::InvalidResponse);
+    }
+
+    #[tokio::test]
+    async fn a_cut_answer_is_not_passed_off_as_whole() {
+        use crate::llm::test_server::{Reply, TestServer};
+        let server = TestServer::start([Reply::json(serde_json::json!({
+            "choices": [{"message": {"content": "Five d"}, "finish_reason": "length"}]
+        }))])
+        .await;
+        let config = crate::llm::LlmConfig::new("m").base_url(&server.base_url);
+        let llm = crate::llm::OpenAiProvider::new(config);
+        let error = RAG::default()
+            .aquery("refunds take how many days", &handbook(), &llm)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_tokens"), "{error}");
+    }
+
+    /// Every score is below NaN, so the answer would be "nothing found".
+    #[tokio::test]
+    async fn a_threshold_that_is_not_a_number_is_an_error() {
+        let mut rag = RAG::default();
+        rag.config.score_threshold = f32::NAN;
+        let result = ask(&rag, &MockLlmProvider::new()).await;
+        assert!(matches!(result, Err(Error::Config(_))), "{result:?}");
     }
 
     #[tokio::test]

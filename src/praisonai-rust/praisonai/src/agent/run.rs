@@ -491,7 +491,7 @@ impl Engine {
 }
 
 /// Whether the provider stopped the reply before the model was done.
-pub(super) fn is_cut(finish_reason: Option<&str>) -> bool {
+pub(crate) fn is_cut(finish_reason: Option<&str>) -> bool {
     matches!(
         finish_reason,
         Some("length" | "max_tokens" | "content_filter")

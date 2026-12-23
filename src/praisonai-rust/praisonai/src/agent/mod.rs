@@ -24,6 +24,7 @@ mod builder;
 mod controls;
 mod events;
 mod run;
+pub(crate) use run::is_cut;
 #[cfg(test)]
 mod tests;
 

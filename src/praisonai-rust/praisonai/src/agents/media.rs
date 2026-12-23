@@ -556,6 +556,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vision_does_not_pass_off_half_an_answer_as_whole() {
+        let cut = json!({"choices": [{"message": {"content": "Two c"}, "finish_reason": "length"}]});
+        let server = TestServer::start([Reply::json(cut)]).await;
+        let error = vision(&server)
+            .describe_async("https://h/a.png")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_tokens"), "{error}");
+    }
+
+    #[tokio::test]
     async fn ocr_counts_pages_from_one() {
         let page = |index: u32, text: &str| json!({"index": index, "markdown": text, "images": [{"id": "i.png"}]});
         let pages = json!({"pages": [page(1, "two"), page(2, "three")]});

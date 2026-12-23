@@ -12,10 +12,11 @@ use std::sync::{Arc, PoisonError};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::agents::text::{self, unusable};
 use crate::embedding::EmbeddingAgent;
-use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::error::{Error, Result};
 use crate::knowledge::{ChunkingConfig, Knowledge, RetrieverProtocol};
-use crate::llm::{LlmProvider, Message};
+use crate::llm::LlmProvider;
 use crate::rag::{RAGConfig, RAGResult, RAG};
 
 // =============================================================================
@@ -178,18 +179,13 @@ async fn ask_json<T: DeserializeOwned>(
     if task.trim().is_empty() {
         return Err(Error::config("the task is empty"));
     }
-    let messages = [Message::system(instructions), Message::user(task)];
-    let answer = llm.chat(&messages, None).await?.content;
+    let answer = text::ask(llm, instructions, task).await?;
     super::parse_utils::extract_json(&answer)
-        .ok_or_else(|| unusable("the model answered without JSON".to_string()))
+        .ok_or_else(|| unusable("the model answered without JSON"))
         .and_then(|found| {
             serde_json::from_str(found)
                 .map_err(|e| unusable(format!("the model's JSON has the wrong form: {e}")))
         })
-}
-
-fn unusable(message: String) -> Error {
-    LlmFailure::new(LlmErrorKind::InvalidResponse, message).into()
 }
 
 // =============================================================================
@@ -711,7 +707,8 @@ fn wait<T>(
     if calls_api {
         crate::blocking::block_on(instead, future)
     } else {
-        futures::executor::block_on(future)
+        let ready = futures::FutureExt::now_or_never(future);
+        ready.unwrap_or_else(|| Err(Error::unsupported(format!("waiting here; await {instead}"))))
     }
 }
 
@@ -963,6 +960,18 @@ mod tests {
         assert!(agent.query("x").unwrap_err().contains("not indexed"));
     }
 
+    /// The executor of `futures` panics when one runs inside another.
+    #[test]
+    fn auto_rag_sync_calls_work_inside_any_executor() {
+        let dir = crate::fsutil::TempDir::new();
+        let mut agent = AutoRagAgent::new(AutoRagConfig::default());
+        agent.add_source(dir.write("a.txt", "The ferry leaves at nine.").display().to_string());
+        futures::executor::block_on(async {
+            agent.index().unwrap();
+            assert_eq!(agent.query("ferry").unwrap().len(), 1);
+        });
+    }
+
     #[tokio::test]
     async fn auto_rag_answers_with_a_model() {
         let dir = crate::fsutil::TempDir::new();
@@ -1000,7 +1009,7 @@ mod tests {
             mock.add_response(answer);
             let error = agent.create_plan_with("Report", &mock).await.unwrap_err();
             let kind = error.llm_failure().map(|f| f.kind);
-            assert_eq!(kind, Some(LlmErrorKind::InvalidResponse), "{answer}");
+            assert_eq!(kind, Some(crate::LlmErrorKind::InvalidResponse), "{answer}");
         }
         assert_eq!(agent.steps().len(), 2);
     }

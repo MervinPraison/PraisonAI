@@ -256,10 +256,10 @@ fn resolve_string(s: &str, options: &ResolveOptions) -> ResolvedValue {
         }
     }
 
-    // Check for preset (case-insensitive)
-    let s_lower = s.to_lowercase();
+    // Check for preset, as `presets` does: case and separators do not count
+    let key = presets::preset_key(s);
     for (preset_name, preset_value) in &options.presets {
-        if preset_name.to_lowercase() == s_lower {
+        if presets::preset_key(preset_name) == key {
             return ResolvedValue::Json(preset_value.clone());
         }
     }
@@ -513,6 +513,35 @@ mod tests {
         assert_eq!(with_config, json!({"rerank": true, "sources": ["a.md"]}));
         let model = resolve_planning(&json!(["gpt-x", {"read_only": true}])).to_json();
         assert_eq!(model, json!({"llm": "gpt-x", "read_only": true}));
+    }
+
+    /// "read-only" used to be taken for the name of a model, which lost the
+    /// restriction.
+    #[test]
+    fn preset_names_ignore_separators_as_in_presets() {
+        for name in ["read-only", " Read Only ", "READ_ONLY"] {
+            let planning = resolve_planning(&json!(name)).to_json();
+            assert_eq!(planning["read_only"], true, "{name}: {planning}");
+        }
+        let guardrails = resolve_guardrails(&json!(["pii-safe", {"max_retries": 1}])).to_json();
+        assert_eq!(guardrails["policies"][0], "pii:redact");
+        let model = resolve_planning(&json!("gpt-6-luna")).to_json();
+        assert_eq!(model, json!({"llm": "gpt-6-luna"}));
+    }
+
+    /// What a preset says must arrive in the config that it is for.
+    #[test]
+    fn resolved_presets_can_be_read_as_configs() {
+        use crate::config::*;
+        fn read<T: serde::de::DeserializeOwned>(value: ResolvedValue) -> T {
+            serde_json::from_value(value.to_json()).unwrap()
+        }
+        let memory: MemoryConfig = read(resolve_memory(&json!("sqlite")));
+        assert_eq!(memory.provider, "sqlite");
+        let execution: ExecutionConfig = read(resolve_execution(&json!("fast")));
+        assert_eq!(execution.max_iterations, 5);
+        let web: WebConfig = read(resolve_web(&json!("tavily")));
+        assert_eq!(web.search_provider, WebSearchProvider::Tavily);
     }
 
     #[test]

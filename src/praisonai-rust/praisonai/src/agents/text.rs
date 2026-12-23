@@ -1,31 +1,44 @@
 //! One question to a model, one checked answer: shared by the agents that need
-//! nothing but text (`CodeAgent`, `specialized_agents`, `eval::Judge`).
+//! nothing but text (`CodeAgent`, `specialized_agents`, `eval::Judge`, ...).
 
+use crate::agent::is_cut;
 use crate::error::{LlmErrorKind, LlmFailure, Result};
-use crate::llm::{LlmProvider, Message};
+use crate::llm::{LlmProvider, LlmResponse, Message};
 
-/// Ask once, without tools. Fails on an empty answer and on one that was cut
-/// at the token limit: half a program or half a list looks like a whole one.
+/// Ask once, without tools. The answer is [`complete`].
 pub(crate) async fn ask(
     provider: &dyn LlmProvider,
     instructions: impl Into<String>,
     request: impl Into<String>,
 ) -> Result<String> {
     let messages = [Message::system(instructions), Message::user(request)];
-    let reply = provider.chat(&messages, None).await?;
-    if reply.finish_reason.as_deref() == Some("length") {
+    let reply = complete(provider.chat(&messages, None).await?)?;
+    Ok(reply.content.trim().to_string())
+}
+
+/// Refuse an empty answer and one that the provider stopped before its end:
+/// half a program or half a list looks like a whole one.
+pub(crate) fn complete(reply: LlmResponse) -> Result<LlmResponse> {
+    let reason = reply.finish_reason.as_deref();
+    if reason == Some("content_filter") {
+        return Err(LlmFailure::new(
+            LlmErrorKind::ContentFilter,
+            "the provider's content filter stopped the answer",
+        )
+        .into());
+    }
+    if is_cut(reason) {
         return Err(unusable(
             "the answer was cut at the token limit; raise the model's max_tokens",
         ));
     }
-    let answer = reply.content.trim();
-    if answer.is_empty() {
-        let reason = reply.finish_reason.as_deref().unwrap_or("unknown");
+    if reply.content.trim().is_empty() {
         return Err(unusable(format!(
-            "the model returned no answer (finish reason: {reason})"
+            "the model returned no answer (finish reason: {})",
+            reason.unwrap_or("unknown")
         )));
     }
-    Ok(answer.to_string())
+    Ok(reply)
 }
 
 /// The error for an answer that does not have the form that was asked for.
@@ -182,6 +195,22 @@ mod tests {
         let provider = crate::llm::OpenAiProvider::new(config);
         let error = ask(&provider, "s", "u").await.unwrap_err();
         assert!(error.to_string().contains("max_tokens"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_stopped_by_a_filter_is_a_failure() {
+        use crate::llm::test_server::{Reply, TestServer};
+        let server = TestServer::start([Reply::json(serde_json::json!({
+            "choices": [{"message": {"content": "half"}, "finish_reason": "content_filter"}]
+        }))])
+        .await;
+        let config = crate::llm::LlmConfig::new("m").base_url(&server.base_url);
+        let provider = crate::llm::OpenAiProvider::new(config);
+        let error = ask(&provider, "s", "u").await.unwrap_err();
+        assert_eq!(
+            error.llm_failure().unwrap().kind,
+            LlmErrorKind::ContentFilter
+        );
     }
 
     #[test]

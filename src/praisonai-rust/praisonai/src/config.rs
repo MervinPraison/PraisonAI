@@ -18,6 +18,11 @@
 //! - `false`: Feature disabled (zero overhead)
 //! - `true`: Feature enabled with safe defaults
 //! - `Config`: Custom configuration
+//!
+//! These types hold settings; they do nothing by themselves. Of the ones here
+//! only [`MemoryConfig`] is read by the crate, through
+//! [`Memory`](crate::Memory). For the other features give `AgentBuilder` the
+//! working part, such as a [`GuardrailChain`](crate::GuardrailChain).
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -25,7 +30,8 @@ use std::collections::HashMap;
 
 // Every config struct has `#[serde(default)]` on the struct, not on fields: a
 // missing field then takes its value from `Default`, so a config is the same
-// whether it comes from `new()`, `Default` or a file.
+// whether it comes from `new()`, `Default` or a file. The aliases are the names
+// that `presets` uses, so that a resolved preset can be read as its config.
 
 fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
@@ -46,6 +52,7 @@ pub struct MemoryConfig {
     pub use_long_term: bool,
 
     /// Memory provider (e.g., "memory", "chroma", "sqlite")
+    #[serde(alias = "backend")]
     pub provider: String,
 
     /// Maximum number of messages to keep in short-term memory
@@ -165,6 +172,7 @@ impl OutputConfig {
 #[serde(default)]
 pub struct ExecutionConfig {
     /// Maximum number of iterations
+    #[serde(alias = "max_iter")]
     pub max_iterations: usize,
 
     /// Timeout in seconds
@@ -736,6 +744,7 @@ pub struct WebConfig {
     pub fetch: bool,
 
     /// Search provider
+    #[serde(alias = "provider")]
     pub search_provider: WebSearchProvider,
 
     /// Maximum search results
