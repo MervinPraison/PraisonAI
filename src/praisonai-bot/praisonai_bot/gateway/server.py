@@ -8836,6 +8836,18 @@ class WebSocketGateway:
 
     # ── Scheduled delivery ────────────────────────────────────────────
 
+    @staticmethod
+    def _qualify_delivery_channel(channel: str, account: Optional[str]) -> str:
+        """Combine ``channel`` and ``account`` without doubling a ``<channel>/`` prefix."""
+        if not account or not channel or "/" in channel:
+            return channel
+        acct = str(account).strip()
+        if not acct:
+            return channel
+        if acct.lower().startswith(f"{channel.strip().lower()}/"):
+            return acct
+        return f"{channel}/{acct}"
+
     async def _deliver_scheduled_result(
         self, delivery: Any, text: str, authored_by: str = "agent",
     ) -> bool:
@@ -8856,8 +8868,7 @@ class WebSocketGateway:
 
         channel = getattr(delivery, "channel", "") or ""
         account = getattr(delivery, "account", None) or ""
-        if account and channel and "/" not in channel:
-            channel = f"{channel}/{account}"
+        channel = self._qualify_delivery_channel(channel, account)
         channel_id = getattr(delivery, "channel_id", "") or ""
         thread_id = getattr(delivery, "thread_id", None)
         session_id = getattr(delivery, "session_id", None)
@@ -8968,8 +8979,7 @@ class WebSocketGateway:
             return
         channel = getattr(delivery, "channel", "") or ""
         account = getattr(delivery, "account", None) or ""
-        if account and channel and "/" not in channel:
-            channel = f"{channel}/{account}"
+        channel = self._qualify_delivery_channel(channel, account)
         channel_id = getattr(delivery, "channel_id", "") or ""
         if not channel or not channel_id:
             return
@@ -9168,8 +9178,7 @@ class WebSocketGateway:
 
         channel = delivery.channel
         account = getattr(delivery, "account", None) or ""
-        if account and channel and "/" not in channel:
-            channel = f"{channel}/{account}"
+        channel = self._qualify_delivery_channel(channel, account)
         chat_id = str(delivery.channel_id) if delivery.channel_id is not None else ""
         if not channel or not chat_id:
             return self
@@ -10690,8 +10699,8 @@ class WebSocketGateway:
                 # but its crash-recovery (``InboundJournal.replay()``) had no caller,
                 # so polling/socket transports silently lost in-flight messages.
                 self._replay_inbound_journal(bot)
-                self._stamp_channel_account(bot, channel_name)
                 self._channel_bots[channel_name] = bot
+                self._stamp_channel_account(bot, channel_name)
                 # Issue #5146: mount webhook-bearing channels that run in
                 # shared-listener mode (no explicit ``webhook_port``) onto the
                 # gateway's single Starlette listener at ``/webhooks/<channel>``
@@ -11083,27 +11092,45 @@ class WebSocketGateway:
             bot._channel_name = channel_name
         except Exception:  # pragma: no cover - defensive
             pass
+        self._apply_channel_account_stamp(bot, channel_name)
+        # Reconcile any existing qualified sibling whose bare counterpart just
+        # registered (order-independent across start_channels and hot-reload).
+        if "/" not in channel_name:
+            bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
+            if bot_platform:
+                qual_low = f"{bot_platform}/{channel_name.strip().lower()}"
+                for other_name, other_bot in list(self._channel_bots.items()):
+                    if other_bot is not bot and other_name.lower() == qual_low:
+                        self._apply_channel_account_stamp(other_bot, other_name)
+
+    def _apply_channel_account_stamp(self, bot: Any, channel_name: str) -> None:
         sess = (
             getattr(bot, "_session", None)
             or getattr(bot, "_session_mgr", None)
         )
-        if sess is not None:
-            try:
-                from praisonai_bot.bots.delivery import _split_platform_account
+        if sess is None:
+            return
+        try:
+            from praisonai_bot.bots.delivery import _split_platform_account
 
-                platform, account = _split_platform_account(channel_name)
-                bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
-                if account and platform == bot_platform and "/" not in account:
-                    acct_low = account.lower()
-                    has_bare_sibling = any(
-                        name.lower() == acct_low and candidate is not bot
-                        for name, candidate in self._channel_bots.items()
+            platform, account = _split_platform_account(channel_name)
+            bot_platform = str(getattr(bot, "platform", "") or "").strip().lower()
+            if account and platform == bot_platform and "/" not in account:
+                acct_low = account.lower()
+                has_bare_sibling = any(
+                    name.lower() == acct_low
+                    and candidate is not bot
+                    and (
+                        not getattr(candidate, "platform", None)
+                        or str(getattr(candidate, "platform", "")).strip().lower() == bot_platform
                     )
-                    sess._account = channel_name if has_bare_sibling else account
-                else:
-                    sess._account = channel_name
-            except Exception:  # pragma: no cover - defensive
-                pass
+                    for name, candidate in self._channel_bots.items()
+                )
+                sess._account = channel_name if has_bare_sibling else account
+            else:
+                sess._account = channel_name
+        except Exception:  # pragma: no cover - defensive
+            pass
 
     def _stamp_identity_resolver(self, bot: Any, channel_name: Optional[str] = None) -> None:
         """Share the gateway's identity resolver with a channel bot (Issue #3020).
@@ -12673,8 +12700,8 @@ class WebSocketGateway:
             # the hot-reloaded channel too, so recovery isn't limited to full
             # gateway boot.
             self._replay_inbound_journal(bot)
-            self._stamp_channel_account(bot, channel_name)
             self._channel_bots[channel_name] = bot
+            self._stamp_channel_account(bot, channel_name)
             # Issue #5146: a hot-reloaded/restarted webhook channel must be
             # re-mounted on the gateway's shared listener too, otherwise the
             # replacement falls back to its standalone port and

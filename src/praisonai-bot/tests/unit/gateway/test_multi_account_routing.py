@@ -691,3 +691,147 @@ class TestReviewRegressionFixes:
         view = _ChannelBotOS(gw._channel_bots)
         assert view.get_bot("telegram", account=sess._account) is nested
         assert view.get_bot("telegram", account="team/work") is nested
+
+    @pytest.mark.asyncio
+    async def test_signal_native_account_preserved_and_excluded_from_notification_scope(
+        self,
+    ):
+        # Raw adapter with a native transport phone number stored in _account
+        raw_signal = _AccountBot("signal", "work")
+        raw_signal._account = "+15551234567"
+        botos = BotOS()
+        botos.add_bot(raw_signal, account="work")
+        # Native phone identity must NOT be overwritten with routing label "work"
+        assert raw_signal._account == "+15551234567"
+        assert raw_signal._routing_account == "work"
+
+        # Gateway Signal siblings: notification gate scopes by routing label, not phone number
+        sig_work = _AccountBot("signal", "work")
+        sig_work._account = "+15551234567"
+        sig_personal = _AccountBot("signal", "personal")
+        sig_personal._account = "+15559876543"
+        view = _ChannelBotOS({"signal/work": sig_work, "signal/personal": sig_personal})
+        router = DeliveryRouter(
+            view,
+            notifications={
+                "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+                "recipients": {
+                    "signal/work:100": {
+                        "categories": ["agent_finished"],
+                        "detail": "private",
+                    }
+                },
+            },
+        )
+        assert (
+            await router.deliver(
+                "signal/work:100", "secret signal payload", category="agent_finished"
+            )
+            is True
+        )
+        assert sig_work.sends and "secret signal payload" not in sig_work.sends[-1][1]
+
+    @pytest.mark.asyncio
+    async def test_sole_named_account_falls_back_to_legacy_bare_notification_preference(
+        self,
+    ):
+        sole = _AccountBot("telegram", "work")
+        botos = BotOS()
+        botos.add_bot(sole, account="work")
+        router = DeliveryRouter(
+            botos,
+            notifications={
+                "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+                "recipients": {
+                    "telegram:100": {
+                        "categories": ["agent_finished"],
+                        "detail": "private",
+                    }
+                },
+            },
+        )
+        # Qualified send to sole named account honors legacy bare preference.
+        assert (
+            await router.deliver(
+                "telegram/work:100", "secret legacy payload", category="agent_finished"
+            )
+            is True
+        )
+        assert sole.sends and "secret legacy payload" not in sole.sends[-1][1]
+
+    def test_stamp_reconciles_conflicting_qualified_sibling_registered_first(self):
+        qual_work = _AccountBot("telegram", "qual-work")
+        qual_sess = BotSessionManager(platform="telegram")
+        qual_work._session = qual_sess
+
+        bare_work = _AccountBot("telegram", "bare-work")
+        bare_sess = BotSessionManager(platform="telegram")
+        bare_work._session = bare_sess
+
+        gw = WebSocketGateway()
+        # Register qualified channel BEFORE bare sibling (the problematic order)
+        gw._channel_bots["telegram/work"] = qual_work
+        gw._stamp_channel_account(qual_work, "telegram/work")
+        assert qual_sess._account == "work"
+
+        # Later registering bare "work" must reconcile telegram/work's stamp
+        gw._channel_bots["work"] = bare_work
+        gw._stamp_channel_account(bare_work, "work")
+        assert qual_sess._account == "telegram/work"
+
+        view = _ChannelBotOS(gw._channel_bots)
+        assert view.get_bot("telegram", account=qual_sess._account) is qual_work
+        assert view.get_bot("telegram", account="work") is None
+
+    @pytest.mark.asyncio
+    async def test_nested_channel_origin_and_scheduled_routes_do_not_double_prefix(
+        self, tmp_path
+    ):
+        from praisonai_bot.bots import DeadTargetRegistry
+
+        nested = _AccountBot("telegram", "nested")
+        sess = BotSessionManager(platform="telegram")
+        nested._session = sess
+        gw = WebSocketGateway()
+        gw._channel_bots["telegram/team/work"] = nested
+        gw._stamp_channel_account(nested, "telegram/team/work")
+
+        assert (
+            gw._qualify_delivery_channel("telegram", "telegram/team/work")
+            == "telegram/team/work"
+        )
+        assert gw._qualify_delivery_channel("telegram", "tg_work") == "telegram/tg_work"
+
+        dead = DeadTargetRegistry(persist_path=tmp_path / "dead.json")
+        router = DeliveryRouter(
+            _ChannelBotOS(gw._channel_bots),
+            dead_targets=dead,
+            notifications={
+                "defaults": {"categories": ["agent_finished"], "detail": "detailed"},
+                "recipients": {
+                    "telegram/team/work:100": {
+                        "categories": ["agent_finished"],
+                        "detail": "private",
+                    }
+                },
+            },
+        )
+        origin = SessionSource(
+            platform="telegram", channel_id="100", account=sess._account
+        )
+        # Origin notification matches explicit telegram/team/work:100 policy (no double prefix)
+        assert (
+            await router.deliver(
+                "origin", "secret nested", origin, category="agent_finished"
+            )
+            is True
+        )
+        assert nested.sends and "secret nested" not in nested.sends[-1][1]
+
+        # Permanent failure via explicit target suppresses origin send on same canonical scope
+        nested._fail_next = RuntimeError("403 Forbidden: bot was blocked by the user")
+        assert await router.deliver("telegram/team/work:200", "fail") is False
+        origin2 = SessionSource(
+            platform="telegram", channel_id="200", account=sess._account
+        )
+        assert await router.deliver("origin", "suppressed", origin2) is False

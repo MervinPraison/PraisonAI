@@ -171,22 +171,38 @@ def _split_platform_account(spec: str) -> Tuple[str, Optional[str]]:
 
 
 def _format_route_key(platform: str, account: Optional[str]) -> str:
-    """Canonical ``platform`` or ``platform/account`` key for scoping."""
-    return f"{platform}/{account}" if account else platform
+    """Canonical ``platform`` or ``platform/account`` key for scoping.
+
+    Preserves an account that already carries the ``<platform>/`` prefix (e.g.
+    nested gateway channel ``telegram/team/work``) without doubling the prefix,
+    while keeping an explicit account equal to the platform name
+    (``account="telegram"`` -> ``"telegram/telegram"``) distinct from bare
+    ``"telegram"``.
+    """
+    if not account:
+        return platform
+    acct_str = str(account).strip()
+    if not acct_str:
+        return platform
+    if acct_str.lower().startswith(f"{platform.lower()}/"):
+        return acct_str
+    return f"{platform}/{acct_str}"
 
 
 def _bot_scope_key(platform: str, account: Optional[str], bot: Any) -> str:
-    """Canonical scope key for dead-target tracking based on the resolved bot.
+    """Canonical scope key for dead-target and notification tracking based on
+    routing registration metadata (#7863).
 
-    Ensures bare ``telegram`` and qualified ``telegram/work`` resolving to the
-    same sole bot share one dead-target entry while distinct accounts remain
-    isolated (#7863). Explicitly named accounts (including an account named
-    after its platform, e.g. ``account="telegram"``) retain their qualified
-    scope so they never collide with an unnamed default bot's legacy bare key.
+    Uses routing metadata (``_routing_account``, explicit ``account``, or
+    gateway ``_channel_name``) rather than native transport fields such as
+    ``SignalBot._account`` (which stores a phone number). Ensures bare
+    ``telegram`` and qualified ``telegram/work`` resolving to the same sole bot
+    share one scope, while an explicitly named account equal to its platform
+    stays isolated from an unnamed default bot's legacy bare key.
     """
-    bot_acct = getattr(bot, "_account", None)
-    if bot_acct:
-        return _format_route_key(platform, str(bot_acct).strip())
+    routing_acct = getattr(bot, "_routing_account", None)
+    if routing_acct:
+        return _format_route_key(platform, str(routing_acct).strip())
     if account:
         acct_str = str(account).strip()
         if acct_str.lower() != platform.lower():
@@ -973,11 +989,13 @@ class DeliveryRouter:
                 if (
                     isinstance(recipients, dict)
                     and recipient_key not in recipients
-                    and dead_key != route_key
-                    and f"{route_key}:{channel_id}" in recipients
                     and self._lookup_bot(platform, None) is bot
                 ):
-                    recipient_key = f"{route_key}:{channel_id}"
+                    for fallback_scope in (route_key, platform):
+                        fallback_key = f"{fallback_scope}:{channel_id}"
+                        if fallback_key != recipient_key and fallback_key in recipients:
+                            recipient_key = fallback_key
+                            break
                 decision = self._notification_gate.admit(
                     recipient_key, category, text, identity=identity
                 )
@@ -1454,7 +1472,7 @@ class DeliveryRouter:
 
         if account is None and self._lookup_bot(platform, None) is not bot:
             candidate_acct = (
-                getattr(bot, "_account", None)
+                getattr(bot, "_routing_account", None)
                 or getattr(bot, "_channel_name", None)
                 or platform
             )

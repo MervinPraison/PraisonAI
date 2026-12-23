@@ -360,11 +360,19 @@ class BotOS:
             and getattr(bot, "_identity_resolver", None) is None
         ):
             bot._identity_resolver = self._identity_resolver
-        acct = account or getattr(bot, "_account", None) or getattr(bot, "account", None)
+        is_wrapper = isinstance(bot, Bot)
+        acct = (
+            account
+            or getattr(bot, "_routing_account", None)
+            or (getattr(bot, "_account", None) if is_wrapper else None)
+            or (getattr(bot, "account", None) if is_wrapper else None)
+        )
         plat = str(bot.platform).lower()
         if acct:
             acct_str = str(acct).strip()
-            bot._account = acct_str
+            bot._routing_account = acct_str
+            if is_wrapper:
+                bot._account = acct_str
             session = self._find_session_manager(bot)
             if session is not None and hasattr(session, "_account"):
                 session._account = acct_str
