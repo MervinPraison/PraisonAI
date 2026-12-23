@@ -1,4 +1,5 @@
 """On Windows, npx/npm are .cmd scripts that Popen cannot find without a full path."""
+import os
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -14,7 +15,7 @@ NPX_SH = r"C:\Program Files\nodejs\npx"  # extension-less shell script next to n
 def _which(name, *args, **kwargs):
     # Mimics Windows: the bare name finds the extension-less script, the
     # ".CMD" name finds the real launcher.
-    return {"npx": NPX_SH, "npx.CMD": NPX_CMD, "npx.cmd": NPX_CMD}.get(name)
+    return {"npx": NPX_SH, "npx.CMD": NPX_CMD, "npx.cmd": NPX_CMD}.get(Path(name).name)
 
 
 def test_resolve_argv_picks_cmd_not_extensionless_script_on_windows():
@@ -24,11 +25,56 @@ def test_resolve_argv_picks_cmd_not_extensionless_script_on_windows():
         assert probe._resolve_argv(["npx", "-y", "pkg"]) == [NPX_CMD, "-y", "pkg"]
 
 
+
+@pytest.mark.parametrize("exe_in_first_directory", [False, True])
+def test_resolve_argv_checks_path_order_before_extension_order(
+    monkeypatch, tmp_path, exe_in_first_directory
+):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    cmd = first / "server.CMD"
+    exe = (first if exe_in_first_directory else second) / "server.EXE"
+    launchers = {cmd, exe}
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (first, second))))
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(probe, "_is_windows", lambda: True)
+
+    def which(name):
+        candidate = Path(name)
+        paths = (
+            (first / candidate, second / candidate)
+            if candidate.parent == Path(".")
+            else (candidate,)
+        )
+        return next((str(path) for path in paths if path in launchers), None)
+
+    monkeypatch.setattr(probe.shutil, "which", which)
+    expected = exe if exe_in_first_directory else cmd
+    assert probe._resolve_argv(["server", "ordinary value"]) == [
+        str(expected),
+        "ordinary value",
+    ]
+
+
 def test_resolve_argv_keeps_explicit_extension_on_windows():
     with mock.patch.object(probe, "_is_windows", return_value=True), mock.patch.dict(
         probe.os.environ, {"PATHEXT": ".COM;.EXE;.BAT;.CMD"}
     ), mock.patch.object(probe.shutil, "which", side_effect=_which):
         assert probe._resolve_argv(["npx.cmd", "-y"]) == [NPX_CMD, "-y"]
+
+
+
+def test_resolve_argv_keeps_explicit_directory_on_windows(monkeypatch, tmp_path):
+    command = str(tmp_path / "MCP probe" / "server")
+    found = command + ".CMD"
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    monkeypatch.setattr(probe, "_is_windows", lambda: True)
+    which = mock.Mock(side_effect=lambda name: found if name == found else None)
+    monkeypatch.setattr(probe.shutil, "which", which)
+
+    assert probe._resolve_argv([command]) == [found]
+    assert which.call_args_list == [mock.call(command + ".EXE"), mock.call(found)]
 
 
 def test_resolve_argv_keeps_command_when_not_found():
@@ -48,11 +94,13 @@ def test_resolve_argv_ignores_extensions_that_need_an_interpreter(monkeypatch, t
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATHEXT", ".Ps1;.EXE;.cmd")
     monkeypatch.setattr(probe, "_is_windows", lambda: True)
-    which = mock.Mock(side_effect=lambda name: {"npx.Ps1": "npx.ps1", "npx.cmd": NPX_CMD}.get(name))
+    which = mock.Mock(
+        side_effect=lambda name: {"npx.Ps1": "npx.ps1", "npx.cmd": NPX_CMD}.get(Path(name).name)
+    )
     monkeypatch.setattr(probe.shutil, "which", which)
 
     assert probe._resolve_argv(["npx", "-y", "pkg"]) == [NPX_CMD, "-y", "pkg"]
-    assert mock.call("npx.Ps1") not in which.call_args_list
+    assert all(Path(call.args[0]).suffix.lower() != ".ps1" for call in which.call_args_list)
 
 
 def test_probe_rejects_ambiguous_batch_arguments_before_launch(monkeypatch, tmp_path):

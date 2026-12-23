@@ -75,22 +75,30 @@ def _resolve_argv(argv: List[str]) -> List[str]:
     ``subprocess.Popen`` does not search ``PATHEXT``, so ``["npx", ...]``
     fails with ``WinError 2``. A bare ``shutil.which("npx")`` can also return
     the extension-less shell script that ships next to ``npx.cmd``, which
-    fails with ``WinError 193``. So an extension-less command is looked up
-    with each directly launchable ``PATHEXT`` extension in turn. Elsewhere,
-    or when nothing is found, the command is left unchanged.
+    fails with ``WinError 193``. For a bare name, search each PATH directory
+    in order, considering directly launchable PATHEXT extensions within it.
+    Elsewhere, or when nothing is found, the command is left unchanged.
     """
     if not _is_windows() or not argv or not argv[0]:
         return argv
     cmd = argv[0]
     suffix = os.path.splitext(cmd)[1].upper()
     if suffix in _WINDOWS_LAUNCHER_EXTENSIONS:
-        candidates = [cmd]
+        candidates = iter((cmd,))
     else:
-        candidates = [
+        names = [
             cmd + ext
             for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
             if ext.upper() in _WINDOWS_LAUNCHER_EXTENSIONS
         ]
+        if os.path.dirname(cmd):
+            candidates = iter(names)
+        else:
+            candidates = (
+                os.path.join(directory or os.curdir, name)
+                for directory in os.get_exec_path()
+                for name in names
+            )
     for candidate in candidates:
         found = shutil.which(candidate)
         if found and os.path.splitext(found)[1].upper() == os.path.splitext(candidate)[1].upper():

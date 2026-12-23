@@ -249,14 +249,19 @@ def test_verify_stdio_windows_batch_exits_on_eof(tmp_path, monkeypatch):
     server_dir.mkdir()
     script = server_dir / "fake.py"
     marker = server_dir / "closed.txt"
+    args = ("folder with spaces", "")
     script.write_text(
-        FAKE_SERVER + '\nfrom pathlib import Path\nPath(__file__).with_name("closed.txt").touch()\n',
+        f"import sys\nassert sys.argv[1:] == {list(args)!r}, sys.argv[1:]\n"
+        + FAKE_SERVER
+        + '\nfrom pathlib import Path\nPath(__file__).with_name("closed.txt").touch()\n',
         encoding="utf-8",
     )
     launcher = server_dir / "probe.cmd"
-    launcher.write_text(f'@echo off\n"{sys.executable}" "%~dp0fake.py"\n', encoding="utf-8")
+    launcher.write_text(f'@echo off\n"{sys.executable}" "%~dp0fake.py" %*\n', encoding="utf-8")
 
-    result = probe.verify(cat.ServerSpec(command=str(launcher.with_suffix(""))), timeout=20)
+    result = probe.verify(
+        cat.ServerSpec(command=str(launcher.with_suffix("")), args=args), timeout=20
+    )
 
     assert result.ok, result.error
     assert result.names == ["a", "x", "b"]
