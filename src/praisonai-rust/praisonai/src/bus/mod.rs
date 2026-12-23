@@ -326,8 +326,11 @@ impl EventBus {
         };
 
         NESTED_PUBLISH.set(depth + 1);
+        let event = &event;
         for handler in handlers {
-            if let Err(error) = catch_panic(|| handler(&event)) {
+            // Moved in, because this can be the last copy of a handler that
+            // unsubscribed itself, and dropping it can panic too.
+            if let Err(error) = catch_panic(move || handler(event)) {
                 tracing::error!(event_type = ?event.event_type, %error, "event handler failed");
             }
         }
@@ -571,5 +574,32 @@ mod tests {
 
         assert_eq!(agent_counter.load(Ordering::SeqCst), 2);
         assert_eq!(tool_counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_handler_that_panics_when_dropped_stops_nothing() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("dropped");
+            }
+        }
+        let bus = Arc::new(EventBus::new());
+        let id = Arc::new(AtomicUsize::new(0));
+        let (bomb, own_bus, own_id) = (Bomb, Arc::clone(&bus), Arc::clone(&id));
+        let subscription = bus.subscribe_all(move |_| {
+            let _ = &bomb;
+            own_bus.unsubscribe(own_id.load(Ordering::SeqCst));
+        });
+        id.store(subscription, Ordering::SeqCst);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&seen);
+        bus.subscribe_all(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+
+        bus.publish(Event::agent_start("a"));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(NESTED_PUBLISH.get(), 0);
     }
 }

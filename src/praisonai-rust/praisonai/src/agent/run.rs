@@ -84,16 +84,24 @@ impl Engine {
             .controls
             .check_text(event, || self.about(event), prompt)
             .await?;
+        let checked = prompt.clone();
         // A prompt cannot be produced again, so there is no retry.
         let chain = &self.controls.input_guardrails;
         match controls::guard(chain, "input", prompt, usize::MAX).await? {
             GuardrailVerdict::Accept { content, ignored } => {
                 output.guardrail_failures.extend(ignored);
-                Ok(Some(content))
+                self.controls
+                    .check_replaced(event, || self.about(event), &checked, content)
+                    .await
+                    .map(Some)
             }
             GuardrailVerdict::Fallback { content, error } => {
                 output.guardrail_failures.push(error);
-                output.content = content;
+                let event = HookEvent::AfterAgent;
+                output.content = self
+                    .controls
+                    .check_replaced(event, || self.about(event), "", content)
+                    .await?;
                 Ok(None)
             }
             GuardrailVerdict::Retry { error } | GuardrailVerdict::Reject { error } => {
@@ -154,9 +162,11 @@ impl Engine {
         };
         let event = HookEvent::AfterAgent;
         let about = || self.about(event);
-        Ok(Answer::Use(
-            self.controls.check_text(event, about, content).await?,
-        ))
+        let content = self.controls.check_text(event, about, content).await?;
+        self.controls
+            .check_replaced(event, about, answer, content)
+            .await
+            .map(Answer::Use)
     }
 
     /// Before a known tool runs with valid arguments. May change them, also when
@@ -455,6 +465,7 @@ impl Engine {
         notes: &mut Vec<String>,
     ) -> Result<Arc<dyn Tool>> {
         if was_cut {
+            self.controls.redact_refused(arguments);
             // Even arguments that parse may be incomplete, and calls may be missing.
             return Err(Error::tool(
                 "the reply was cut off while calling tools, so none of its tools were run. \
@@ -464,12 +475,23 @@ impl Engine {
         // The lock is released before the tool runs, so tools may use the agent.
         let tool = {
             let tools = self.tools.read().await;
-            tools
-                .get(call.name())
-                .ok_or_else(|| unknown_tool(call.name(), &tools))?
+            match tools.get(call.name()) {
+                Some(tool) => tool,
+                None => {
+                    self.controls.redact_refused(arguments);
+                    let mut name = Value::from(call.name());
+                    self.controls.redact_refused(&mut name);
+                    return Err(unknown_tool(name.as_str().unwrap_or_default(), &tools));
+                }
+            }
         };
         if !arguments.is_object() {
-            parse_arguments(call.arguments())?; // says what is wrong
+            self.controls.redact_refused(arguments);
+            // Says what is wrong, and quotes them.
+            parse_arguments(arguments.as_str().unwrap_or_default())?;
+            return Err(Error::tool(
+                "the arguments are not a JSON object, so the tool was not run",
+            ));
         }
         self.before_tool(call, arguments, notes).await?;
         Ok(tool)

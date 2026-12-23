@@ -169,11 +169,11 @@ pub(super) fn reply_too_large() -> LlmFailure {
 
 /// Read the start of an error body. Never fails: the status is already known,
 /// so a body that is slow, cut or endless only costs detail.
-pub(super) async fn read_error_body(response: &mut Response) -> Vec<u8> {
+pub(super) async fn read_error_body(response: &mut Response, limit: Duration) -> Vec<u8> {
     const MAX_BYTES: usize = 64 * 1024;
     const MAX_WAIT: Duration = Duration::from_secs(5);
     let mut body = Vec::new();
-    let _ = tokio::time::timeout(MAX_WAIT, async {
+    let _ = tokio::time::timeout(MAX_WAIT.min(limit), async {
         while let Ok(Some(chunk)) = response.chunk().await {
             let room = MAX_BYTES - body.len();
             body.extend_from_slice(&chunk[..chunk.len().min(room)]);

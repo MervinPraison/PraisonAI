@@ -184,6 +184,9 @@ pub struct SessionData {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Field of the Python SDK that refers to a position in the messages.
+const LAST_COMPACTION: &str = "last_compaction";
+
 /// Index where the last `max` messages start, moved so that it never lands
 /// between an assistant's tool calls and their results.
 fn tail_start(messages: &[SessionMessage], max: usize) -> usize {
@@ -234,9 +237,26 @@ impl SessionData {
         self.updated_at = chrono::Utc::now().to_rfc3339();
     }
 
+    /// Drop all but the newest `max` messages.
+    fn keep_newest(&mut self, max: usize) {
+        let dropped = tail_start(&self.messages, max);
+        self.messages.drain(..dropped);
+        // The Python SDK stores the index up to which it has summarized.
+        let index = self
+            .extra
+            .get_mut(LAST_COMPACTION)
+            .and_then(|checkpoint| checkpoint.get_mut("message_index"));
+        if let Some(index) = index {
+            if let Some(old) = index.as_u64() {
+                *index = old.saturating_sub(dropped as u64).into();
+            }
+        }
+    }
+
     /// Clear all messages
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.extra.remove(LAST_COMPACTION);
         self.updated_at = chrono::Utc::now().to_rfc3339();
     }
 }
@@ -368,6 +388,9 @@ fn is_reserved_name(stem: &str) -> bool {
         })
 }
 
+/// File systems allow names of 255 bytes: this, `~`, 16 digits and `.json`.
+const MAX_PREFIX_BYTES: usize = 255 - 1 - 16 - 5;
+
 /// A file name that belongs to this id alone: the id itself when it is safe,
 /// otherwise a readable prefix plus a digest. Same scheme as the Python SDK.
 fn file_stem(session_id: &str) -> String {
@@ -376,7 +399,14 @@ fn file_stem(session_id: &str) -> String {
         return readable;
     }
     let digest = format!("{:x}", Sha256::digest(session_id.as_bytes()));
-    let prefix: String = readable.chars().take(64).collect();
+    // 64 characters can be too many bytes for a file name.
+    let mut prefix = String::new();
+    for c in readable.chars().take(64) {
+        if prefix.len() + c.len_utf8() > MAX_PREFIX_BYTES {
+            break;
+        }
+        prefix.push(c);
+    }
     format!("{prefix}~{}", &digest[..16])
 }
 
@@ -522,15 +552,21 @@ impl SessionStore for FileSessionStore {
             return Err(Error::config("session id must not be empty"));
         }
         let _guard = lock_session(session_id);
-        let path = match self.find(session_id) {
-            Ok(Some((path, _))) => path,
-            Ok(None) => return Ok(()),
-            // Deleting is how to get rid of a damaged file.
-            Err(_) => self.path(&file_stem(session_id)),
+        let remove = |path: &Path| {
+            fs::remove_file(path).map_err(|e| {
+                Error::from(e)
+                    .with_context(format!("cannot delete session file {}", path.display()))
+            })
         };
-        fs::remove_file(&path).map_err(|e| {
-            Error::from(e).with_context(format!("cannot delete session file {}", path.display()))
-        })
+        // Deleting is how to get rid of a damaged file.
+        if self.find(session_id).is_err() {
+            remove(&self.path(&file_stem(session_id)))?;
+        }
+        // A copy under the old name may be left, and would be read next.
+        while let Some((path, _)) = self.find(session_id)? {
+            remove(&path)?;
+        }
+        Ok(())
     }
 
     fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
@@ -567,8 +603,7 @@ impl SessionStore for FileSessionStore {
 
         change(&mut session);
         session.session_id = session_id.to_string();
-        let start = tail_start(&session.messages, self.max_messages);
-        session.messages.drain(..start);
+        session.keep_newest(self.max_messages);
 
         let json = serde_json::to_vec_pretty(&session)?;
         if found_at.as_ref() != Some(&path) {
@@ -749,6 +784,11 @@ impl Session {
     /// Save what `history` (usually `agent.history()`) gained since the last
     /// [`restore_into`](Self::restore_into) or `sync_history`. Messages the
     /// memory has since dropped stay in the session.
+    ///
+    /// Messages have no identity, so this compares their text. If the memory is
+    /// so small that a repeated turn leaves it looking exactly as before, that
+    /// turn is not noticed: keep room for more than one turn
+    /// ([`MemoryConfig::max_messages`](crate::memory::MemoryConfig)).
     pub fn sync_history(&mut self, history: &[Message]) -> Result<()> {
         let keys = history_keys(history);
         let new = new_since(&self.synced, &keys, history);
@@ -1092,6 +1132,56 @@ mod tests {
         assert_eq!(file_stem("my-session_1"), "my-session_1");
         // hashlib.sha256(b"a/b").hexdigest()[:16]
         assert_eq!(file_stem("a/b"), "a_b~c14cddc033f64b9d");
+    }
+
+    #[test]
+    fn long_ids_in_any_script_can_be_stored() {
+        let dir = TestDir::new();
+        // One, two, three and four bytes per character.
+        for letter in ["a", "é", "語", "𠀀"] {
+            let id = letter.repeat(300);
+            Session::with_store(&id, dir.store())
+                .add_user_message(letter)
+                .unwrap();
+            let stored = dir.store().load(&id).unwrap();
+            assert_eq!(stored.messages[0].content, letter);
+        }
+        // 64 characters, as in the Python SDK, wherever that fits.
+        assert_eq!(file_stem(&"語".repeat(300)).chars().count(), 64 + 17);
+    }
+
+    #[test]
+    fn a_deleted_session_does_not_come_back_from_its_old_file() {
+        let dir = TestDir::new();
+        dir.put("a_b.json", &file_json("a/b", "old"));
+        dir.put("a_b~c14cddc033f64b9d.json", &file_json("a/b", "new"));
+        dir.store().delete("a/b").unwrap();
+        assert!(!dir.store().exists("a/b"));
+
+        // Another session's file is left alone.
+        dir.put("a_b.json", &file_json("a_b", "other"));
+        dir.store().delete("a/b").unwrap();
+        assert!(dir.store().exists("a_b"));
+    }
+
+    #[test]
+    fn the_python_summary_position_moves_with_the_messages() {
+        let dir = TestDir::new();
+        let store = FileSessionStore::with_dir(&dir.0).max_messages(2);
+        let mut data = SessionData::new("s");
+        for text in ["1", "2", "3", "4", "5"] {
+            data.add_message(SessionMessage::user(text));
+        }
+        let checkpoint = serde_json::json!({"summary": "1-4", "message_index": 4});
+        data.extra.insert(LAST_COMPACTION.into(), checkpoint);
+        store.save(&data).unwrap();
+        let stored = store.load("s").unwrap();
+        assert_eq!(stored.messages.len(), 2);
+        let checkpoint = serde_json::json!({"summary": "1-4", "message_index": 1});
+        assert_eq!(stored.extra[LAST_COMPACTION], checkpoint);
+
+        data.clear();
+        assert!(!data.extra.contains_key(LAST_COMPACTION));
     }
 
     #[test]

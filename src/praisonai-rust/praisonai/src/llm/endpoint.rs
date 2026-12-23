@@ -2,13 +2,13 @@
 //! for chat completions and for embeddings.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::{Response, Url};
 use serde_json::Value;
 
-use super::failure::{failure_from_response, sanitize, ResponseMeta};
+use super::failure::{failure_from_response, redact, sanitize, ResponseMeta};
 use super::http::{
     api_url, http_client, is_openai_host, read_reply, resolve_base_url, transport_failure,
 };
@@ -63,6 +63,17 @@ impl Endpoint {
                 Some(value)
             }
         };
+        if key.is_some() && url.scheme() == "http" && !is_loopback(&url) {
+            // Not refused: gateways on private networks are often set up so.
+            // Once, because this runs for every call.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    host = url.host_str(),
+                    "the API key is sent without encryption; use https unless you trust the network"
+                );
+            });
+        }
         Ok(Self {
             client: http_client(connect_timeout).map_err(transport_failure)?,
             url,
@@ -96,30 +107,45 @@ impl Endpoint {
     }
 
     /// Send the request and return the response once its headers are in.
-    pub async fn send(&self, body: &Value) -> Result<Response, LlmFailure> {
+    /// Failures do not contain the API key.
+    pub async fn send(
+        &self,
+        body: &Value,
+        deadline: Deadline,
+        waiting_for: &str,
+    ) -> Result<Response, LlmFailure> {
         let mut request = self.client.post(self.url.clone()).json(body);
         if let Some(value) = &self.authorization {
             request = request.header(AUTHORIZATION, value.clone());
         }
-        let response = request.send().await.map_err(transport_failure)?;
+        let sent = async { request.send().await.map_err(transport_failure) };
+        let response = deadline.enforce(waiting_for, sent).await?;
         if !response.status().is_success() {
-            return Err(failure_from_response(response).await);
+            let failure = failure_from_response(response, deadline.left()).await;
+            return Err(redact(failure, self.key()));
         }
         Ok(response)
     }
 
-    /// Send the request and read the whole reply with `parse`, within `limit`.
+    /// Send the request and read the whole reply with `parse`. Failures do not
+    /// contain the API key.
     pub async fn call<T>(
         &self,
         body: &Value,
-        limit: Duration,
+        deadline: Deadline,
         parse: impl Fn(&[u8]) -> Result<T, LlmFailure>,
     ) -> Result<T, LlmFailure> {
-        within(limit, "complete reply", async {
-            read_whole(self.send(body).await?, parse).await
-        })
-        .await
+        const WHAT: &str = "complete reply";
+        let response = self.send(body, deadline, WHAT).await?;
+        let reply = deadline.enforce(WHAT, read_whole(response, parse)).await;
+        reply.map_err(|failure| redact(failure, self.key()))
     }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Read a reply, up to a size limit. Failures keep the response's details.
@@ -132,14 +158,35 @@ pub(super) async fn read_whole<T>(
     reply.map_err(|failure| meta.stamp(failure))
 }
 
-pub(super) async fn within<T>(
+/// The time that one attempt may take, with everything it has to send.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    started: Instant,
     limit: Duration,
-    waiting_for: &str,
-    work: impl Future<Output = Result<T, LlmFailure>>,
-) -> Result<T, LlmFailure> {
-    tokio::time::timeout(limit, work)
-        .await
-        .unwrap_or_else(|_| Err(timed_out(limit, waiting_for)))
+}
+
+impl Deadline {
+    /// `limit` from now.
+    pub fn after(limit: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            limit,
+        }
+    }
+
+    pub fn left(&self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+
+    pub async fn enforce<T>(
+        &self,
+        waiting_for: &str,
+        work: impl Future<Output = Result<T, LlmFailure>>,
+    ) -> Result<T, LlmFailure> {
+        tokio::time::timeout(self.left(), work)
+            .await
+            .unwrap_or_else(|_| Err(timed_out(self.limit, waiting_for)))
+    }
 }
 
 pub(super) fn timed_out(limit: Duration, waiting_for: &str) -> LlmFailure {

@@ -136,7 +136,9 @@ impl Agent {
     /// delegated task should not see the previous ones.
     ///
     /// Agents may be tools of each other. How deep they can nest is limited, see
-    /// [`AgentTool::max_depth`].
+    /// [`AgentTool::max_depth`]. The tool keeps this agent alive, so agents that
+    /// are tools of each other, or of themselves, are never freed: set them up
+    /// once, not per request.
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;

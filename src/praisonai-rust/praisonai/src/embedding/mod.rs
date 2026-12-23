@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::llm::{
-    printable_url, with_retries, Endpoint, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RETRIES,
+    printable_url, with_retries, Deadline, Endpoint, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RETRIES,
 };
 
 /// Turns text into vectors. Implemented by [`EmbeddingAgent`]; implement it to
@@ -353,7 +353,9 @@ impl EmbeddingAgent {
             for batch in split_batches(texts, MAX_BATCH_INPUTS, MAX_BATCH_BYTES) {
                 let (vectors, batch_usage) = self.request(batch, &endpoint).await?;
                 embeddings.extend(vectors);
-                usage.prompt_tokens = usage.prompt_tokens.saturating_add(batch_usage.prompt_tokens);
+                usage.prompt_tokens = usage
+                    .prompt_tokens
+                    .saturating_add(batch_usage.prompt_tokens);
                 usage.total_tokens = usage.total_tokens.saturating_add(batch_usage.total_tokens);
             }
             self.check_dimensions(&embeddings)?;
@@ -386,7 +388,7 @@ impl EmbeddingAgent {
         let timeout = Duration::from_secs(self.config.timeout);
         let parse = |bytes: &[u8]| read_vectors(bytes, texts.len());
         with_retries(DEFAULT_MAX_RETRIES, timeout, |limit| {
-            endpoint.call(&body, limit, parse)
+            endpoint.call(&body, Deadline::after(limit), parse)
         })
         .await
         .map_err(|failure| {
@@ -613,7 +615,9 @@ fn in_input_order(
         // Some compatible servers leave the number out.
         let index = item.index.unwrap_or(position);
         if item.embedding.is_empty() || item.embedding.iter().any(|v| !v.is_finite()) {
-            return Err(invalid_response(format!("vector {index} is empty or not finite")));
+            return Err(invalid_response(format!(
+                "vector {index} is empty or not finite"
+            )));
         }
         match slots.get_mut(index) {
             Some(slot @ None) => *slot = Some(item.embedding),
@@ -646,7 +650,10 @@ pub fn cosine_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
     }
     // f64, because the square of a large f32 overflows f32.
     let dot = |a: &[f32], b: &[f32]| -> f64 {
-        a.iter().zip(b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum()
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| f64::from(*x) * f64::from(*y))
+            .sum()
     };
     let similarity = dot(vec1, vec2) / (dot(vec1, vec1).sqrt() * dot(vec2, vec2).sqrt());
     if similarity.is_finite() {
@@ -659,7 +666,13 @@ pub fn cosine_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
 /// Sort order for scores: highest first, NaN last. A total order, which
 /// `sort_by` needs: it may panic on `partial_cmp(..).unwrap_or(Equal)`.
 pub(crate) fn best_first(a: f32, b: f32) -> Ordering {
-    let key = |score: f32| if score.is_nan() { f32::NEG_INFINITY } else { score };
+    let key = |score: f32| {
+        if score.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            score
+        }
+    };
     key(b).total_cmp(&key(a))
 }
 
@@ -839,7 +852,10 @@ mod tests {
                         "usage":{"prompt_tokens":3,"total_tokens":4}}"#;
         let result = embed_ab(agent(""), reply).await.unwrap();
         assert_eq!(result.embeddings, [[1.0, 1.0], [2.0, 2.5]]);
-        assert_eq!((result.usage.prompt_tokens, result.usage.total_tokens), (3, 4));
+        assert_eq!(
+            (result.usage.prompt_tokens, result.usage.total_tokens),
+            (3, 4)
+        );
     }
 
     #[tokio::test]
@@ -879,7 +895,10 @@ mod tests {
         let mut agent = agent("");
         agent.config.dimensions = Some(3);
         let error = embed_ab(agent, reply).await.unwrap_err();
-        assert!(error.to_string().contains("expected 3 dimensions, got 2"), "{error}");
+        assert!(
+            error.to_string().contains("expected 3 dimensions, got 2"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -965,7 +984,10 @@ mod tests {
                 .map(|i| serde_json::json!({ "embedding": [i as f32] }))
                 .collect();
             let usage = serde_json::json!({ "prompt_tokens": 5, "total_tokens": 5 });
-            ("200 OK", serde_json::json!({ "data": data, "usage": usage }).to_string())
+            (
+                "200 OK",
+                serde_json::json!({ "data": data, "usage": usage }).to_string(),
+            )
         };
         let last = MAX_BATCH_INPUTS;
         let (url, server) = mock_server(vec![reply(0..last), reply(last..last + 1)]).await;
@@ -975,7 +997,10 @@ mod tests {
         assert_eq!(result.embeddings[last], [last as f32]);
         assert_eq!(result.usage.total_tokens, 10);
         let requests = server.await.unwrap();
-        assert_eq!(requests[0]["input"].as_array().unwrap().len(), MAX_BATCH_INPUTS);
+        assert_eq!(
+            requests[0]["input"].as_array().unwrap().len(),
+            MAX_BATCH_INPUTS
+        );
         assert_eq!(requests[1]["input"], serde_json::json!(["2048"]));
     }
 

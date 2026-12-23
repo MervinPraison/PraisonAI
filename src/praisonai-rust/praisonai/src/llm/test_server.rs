@@ -44,6 +44,15 @@ impl Reply {
         }
     }
 
+    /// Send the headers of an error and never the body.
+    pub fn without_body(status: &str) -> Self {
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: 99\r\n\r\n");
+        Self {
+            parts: vec![head.into_bytes()],
+            hang: true,
+        }
+    }
+
     /// Accept the request and never answer.
     pub fn silence() -> Self {
         Self {

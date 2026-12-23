@@ -188,9 +188,16 @@ impl BudgetAllocation {
 
     fn split(total: usize, output_reserve: usize, ratios: [f64; 3]) -> Self {
         let available = total.saturating_sub(output_reserve) as f64;
-        let ratios = ratios.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
+        // The limit only keeps the sum of absurd ratios finite.
+        let ratios = ratios.map(|r| {
+            if r.is_finite() {
+                r.clamp(0.0, 1e100)
+            } else {
+                0.0
+            }
+        });
         let scale = ratios.iter().sum::<f64>().max(1.0);
-        let [system, history, tools] = ratios.map(|r| (available * r / scale) as usize);
+        let [system, history, tools] = ratios.map(|r| (available * (r / scale)) as usize);
         Self {
             total,
             system,
@@ -1400,6 +1407,8 @@ mod tests {
             (0.9, 0.9, 0.9),
             (f64::NAN, -1.0, 5.0),
             (f64::INFINITY, 1.0, 1.0),
+            (1e308, 0.0, 0.0),
+            (1e308, 1e308, 1e308),
         ] {
             let b = BudgetAllocation::with_ratios(1_000, ratios.0, ratios.1, ratios.2);
             assert!(

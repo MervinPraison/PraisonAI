@@ -537,7 +537,11 @@ async fn a_policy_covers_the_reasoning() {
     let llm = calling("t", json!({}));
     let build = |rule: PolicyRule| {
         let agent = Agent::new().llm_provider(Arc::new(Reasoning(llm.clone())));
-        agent.policy(policy([rule])).tool(echo("t").0).build().unwrap()
+        agent
+            .policy(policy([rule]))
+            .tool(echo("t").0)
+            .build()
+            .unwrap()
     };
     let agent = build(redact("zebra"));
     agent.chat("go").await.unwrap();
@@ -549,10 +553,226 @@ async fn a_policy_covers_the_reasoning() {
     }
     assert!(!format!("{:?}", llm.requests()).contains("zebra"));
 
-    let block = PolicyRule::new("no").keyword("zebra").action(PolicyAction::Block);
+    let block = PolicyRule::new("no")
+        .keyword("zebra")
+        .action(PolicyAction::Block);
     let agent = build(block);
     agent.chat("go").await.unwrap_err();
     assert!(agent.history().await.unwrap().is_empty());
+}
+
+/// Answers whatever the mock does, but says that the reply was cut off when it
+/// calls tools.
+struct Cut(Arc<MockLlmProvider>);
+
+#[async_trait::async_trait]
+impl LlmProvider for Cut {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> praisonai::Result<LlmResponse> {
+        let mut reply = self.0.chat(messages, tools).await?;
+        if !reply.tool_calls.is_empty() {
+            reply.finish_reason = Some("length".into());
+        }
+        Ok(reply)
+    }
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> praisonai::Result<Box<dyn futures::Stream<Item = praisonai::Result<String>> + Send + Unpin>>
+    {
+        self.0.chat_stream(messages, tools).await
+    }
+    fn model(&self) -> &str {
+        "cut"
+    }
+}
+
+/// Calls that never get as far as the check before a tool runs.
+#[tokio::test]
+async fn a_policy_covers_calls_that_are_refused_unseen() {
+    let valid = json!({"who": "zebra"}).to_string();
+    for (tool, arguments, cut) in [
+        ("db", valid.as_str(), true),
+        ("missing", valid.as_str(), false),
+        ("missing_zebra", "{}", false),
+        ("db", "{\"who\": \"zebra\"", false),
+        ("db", "\"zebra\"", false),
+    ] {
+        for action in [
+            PolicyAction::Redact,
+            PolicyAction::Block,
+            PolicyAction::RequireApproval,
+        ] {
+            let llm = mock(&["", "done"]);
+            llm.add_tool_calls(vec![ToolCall::new("c1", tool, arguments)]);
+            let approver = Fixed::new(ApprovalDecision::ApproveAll);
+            let builder = if cut {
+                Agent::new().llm_provider(Arc::new(Cut(llm.clone())))
+            } else {
+                Agent::new().llm_provider(llm.clone())
+            };
+            let (db, seen) = echo("db");
+            let agent = builder
+                .name("tester")
+                .tool(db)
+                .approver(approver.clone())
+                .policy(policy([redact("zebra").action(action)]))
+                .build()
+                .unwrap();
+            let output = agent.execute("go").await.unwrap();
+
+            let what = format!("{tool} {arguments} {action:?}");
+            assert!(seen.lock().unwrap().is_empty(), "{what}");
+            assert!(approver.asked().is_empty(), "{what}");
+            let call = &output.tool_calls[0];
+            assert!(!call.started, "{what}");
+            assert!(!call.arguments.to_string().contains("zebra"), "{what}");
+            let error = call.result.error.as_deref().unwrap();
+            assert!(!error.contains("zebra"), "{what}: {error}");
+            assert!(!last_sent(&llm).contains("zebra"), "{what}");
+            if tool != "missing_zebra" {
+                let history = as_text(&agent.history().await.unwrap());
+                assert!(!history.contains("zebra"), "{what}: {history}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_policy_covers_answers_and_prompts_that_were_replaced() {
+    let replacing = || {
+        hook(HookEvent::AfterAgent, |_| {
+            change("message", "a zebra".into())
+        })
+    };
+    let llm = mock(&["fine"]);
+    let build = |rule| {
+        agent(&llm)
+            .hooks(replacing())
+            .policy(policy([rule]))
+            .build()
+            .unwrap()
+    };
+    let changed = build(redact("zebra"));
+    assert_eq!(changed.chat("go").await.unwrap(), "a [X]");
+    assert!(!as_text(&changed.history().await.unwrap()).contains("zebra"));
+
+    llm.add_response("fine");
+    let blocked = build(
+        PolicyRule::new("no")
+            .keyword("zebra")
+            .action(PolicyAction::Block),
+    );
+    blocked.chat("go").await.unwrap_err();
+    assert!(blocked.history().await.unwrap().is_empty());
+
+    // By guardrails: the answer, and the answer given instead of a run.
+    let fallback = || {
+        at_least(
+            9,
+            on_failure(GuardrailAction::Fallback).fallback_response("zebra"),
+        )
+    };
+    let llm = mock(&["short"]);
+    let output = agent(&llm)
+        .output_guardrails(fallback())
+        .policy(policy([redact("zebra")]));
+    assert_eq!(output.build().unwrap().chat("go").await.unwrap(), "[X]");
+    let input = agent(&llm)
+        .input_guardrails(fallback())
+        .policy(policy([redact("zebra")]));
+    assert_eq!(input.build().unwrap().chat("go").await.unwrap(), "[X]");
+}
+
+#[tokio::test]
+async fn a_policy_covers_what_hooks_add_for_the_model() {
+    for event in [HookEvent::BeforeTool, HookEvent::AfterTool] {
+        let run = |action: PolicyAction, decision| {
+            let llm = calling("t", json!({}));
+            let (tool, seen) = echo("t");
+            let approver = Fixed::new(decision);
+            let agent = agent(&llm)
+                .tool(tool)
+                .hooks(hook(event, |_| {
+                    HookResult::allow().with_context("note: zebra")
+                }))
+                .policy(policy([redact("zebra").action(action)]))
+                .approver(approver.clone())
+                .build()
+                .unwrap();
+            async move {
+                agent.chat("go").await.unwrap();
+                let ran = seen.lock().unwrap().len();
+                (last_sent(&llm), ran, approver.asked().len())
+            }
+        };
+        let ran_if_denied = usize::from(event == HookEvent::AfterTool);
+
+        let (sent, ran, asked) = run(PolicyAction::Redact, ApprovalDecision::Deny).await;
+        assert!(sent.contains("note: [X]"), "{sent}");
+        assert_eq!((ran, asked), (1, 0));
+
+        let (sent, ran, asked) = run(PolicyAction::Block, ApprovalDecision::Approve).await;
+        assert!(!sent.contains("zebra"), "{sent}");
+        assert_eq!((ran, asked), (ran_if_denied, 0));
+
+        let ask = PolicyAction::RequireApproval;
+        let (sent, ran, asked) = run(ask, ApprovalDecision::Deny).await;
+        assert!(!sent.contains("zebra"), "{sent}");
+        assert_eq!((ran, asked), (ran_if_denied, 1));
+
+        let (sent, ran, asked) = run(ask, ApprovalDecision::Approve).await;
+        assert!(sent.contains("note: zebra"), "{sent}");
+        assert_eq!((ran, asked), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn approving_every_call_ends_when_the_tool_is_replaced() {
+    let llm = calling("t", json!({}));
+    let approver = Fixed::new(ApprovalDecision::ApproveAll);
+    let agent = agent(&llm)
+        .tool(echo("t").0)
+        .require_approval("t", RiskLevel::High)
+        .approver(approver.clone())
+        .build()
+        .unwrap();
+    for (replace, asked) in [(false, 1), (false, 1), (true, 2)] {
+        if replace {
+            agent.add_tool(echo("t").0).await;
+        }
+        agent.chat("go").await.unwrap();
+        assert_eq!(approver.asked().len(), asked);
+        llm.add_response("");
+        llm.add_response("done");
+        llm.add_tool_calls(vec![ToolCall::new("c", "t", "{}")]);
+    }
+}
+
+/// An `OnError` hook that has to wait.
+struct SlowHook;
+
+#[async_trait::async_trait]
+impl praisonai::hooks::Hook for SlowHook {
+    async fn run(&self, _: &HookInput) -> praisonai::Result<HookResult> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(HookResult::allow())
+    }
+}
+
+#[tokio::test]
+async fn a_stream_reports_the_error_after_a_slow_error_hook() {
+    let llm = mock(&[]);
+    llm.add_error(praisonai::Error::llm("down"));
+    let mut hooks = HookRegistry::new();
+    hooks.add_async_hook(HookEvent::OnError, SlowHook);
+    let agent = agent(&llm).hooks(Arc::new(hooks)).build().unwrap();
+    let error = streamed(&agent, "go").await.1.unwrap_err();
+    assert!(error.contains("down"), "{error}");
 }
 
 #[tokio::test]

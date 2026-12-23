@@ -230,7 +230,11 @@ impl DisplayEvent {
 pub type SyncDisplayCallback = Box<dyn Fn(&DisplayEvent) + Send + Sync>;
 
 /// Asynchronous display callback function type
-pub type AsyncDisplayCallback = Box<dyn Fn(&DisplayEvent) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+pub type AsyncDisplayCallback = Box<
+    dyn Fn(&DisplayEvent) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Approval decision for dangerous operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +265,8 @@ pub enum RiskLevel {
 }
 
 /// Approval callback function type
-pub type ApprovalCallback = Box<dyn Fn(&str, &serde_json::Value, RiskLevel) -> ApprovalDecision + Send + Sync>;
+pub type ApprovalCallback =
+    Box<dyn Fn(&str, &serde_json::Value, RiskLevel) -> ApprovalDecision + Send + Sync>;
 
 // =============================================================================
 // APPROVAL
@@ -390,9 +395,7 @@ impl ApprovalGate {
                 ApprovalDecision::Deny => false,
                 ApprovalDecision::ApproveAll => {
                     let mut remembered = self.remembered();
-                    let entry = remembered
-                        .entry(scope)
-                        .or_insert(Some(request.risk_level));
+                    let entry = remembered.entry(scope).or_insert(Some(request.risk_level));
                     // A "deny all" given meanwhile stands.
                     *entry = entry.map(|risk| risk.max(request.risk_level));
                     true
@@ -410,11 +413,22 @@ impl ApprovalGate {
             Some(reason) => format!(" ({reason})"),
             None => String::new(),
         };
-        Err(Error::tool(format!("approval for '{tool}' was denied{reason}")))
+        Err(Error::tool(format!(
+            "approval for '{tool}' was denied{reason}"
+        )))
+    }
+
+    /// Ask again about `tool`, because another one has taken its name. A "deny
+    /// all" stands.
+    pub(crate) fn forget_approvals(&self, tool: &str) {
+        self.remembered()
+            .retain(|(_, name), approved| name != tool || approved.is_none());
     }
 
     fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<Scope, Option<RiskLevel>>> {
-        self.remembered.lock().unwrap_or_else(PoisonError::into_inner)
+        self.remembered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -452,11 +466,15 @@ static CALLBACK_REGISTRY: Lazy<RwLock<CallbackRegistry>> =
     Lazy::new(|| RwLock::new(CallbackRegistry::new()));
 
 fn read_registry() -> RwLockReadGuard<'static, CallbackRegistry> {
-    CALLBACK_REGISTRY.read().unwrap_or_else(PoisonError::into_inner)
+    CALLBACK_REGISTRY
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write_registry() -> RwLockWriteGuard<'static, CallbackRegistry> {
-    CALLBACK_REGISTRY.write().unwrap_or_else(PoisonError::into_inner)
+    CALLBACK_REGISTRY
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 // =============================================================================
@@ -611,9 +629,7 @@ pub fn display_interaction(agent_name: &str, content: &str, response_type: Optio
         .agent(agent_name)
         .meta("response_type", response_type.unwrap_or("response"));
 
-    emit(&event, |out| {
-        writeln!(out, "[{}] {}", agent_name, content)
-    });
+    emit(&event, |out| writeln!(out, "[{}] {}", agent_name, content));
 }
 
 /// Display an instruction
@@ -642,7 +658,11 @@ pub fn display_tool_call(
     }
 
     emit(&event, |out| {
-        writeln!(out, "🔧 [{}] Tool: {} with args: {}", agent_name, tool_name, arguments)?;
+        writeln!(
+            out,
+            "🔧 [{}] Tool: {} with args: {}",
+            agent_name, tool_name, arguments
+        )?;
         if let Some(r) = result {
             writeln!(out, "   Result: {}", r)?;
         }
@@ -695,8 +715,12 @@ pub fn display_reasoning_steps(agent_name: &str, steps: &[String]) {
 
 /// Display working status with animation frame
 pub fn display_working_status(agent_name: &str, phase_index: usize, frame_index: usize) {
-    let phase = WORKING_PHASES.get(phase_index % WORKING_PHASES.len()).unwrap_or(&"Working...");
-    let frame = WORKING_FRAMES.get(frame_index % WORKING_FRAMES.len()).unwrap_or(&"...");
+    let phase = WORKING_PHASES
+        .get(phase_index % WORKING_PHASES.len())
+        .unwrap_or(&"Working...");
+    let frame = WORKING_FRAMES
+        .get(frame_index % WORKING_FRAMES.len())
+        .unwrap_or(&"...");
 
     let event = DisplayEvent::new(DisplayType::Working, format!("{} {}", frame, phase))
         .agent(agent_name)
@@ -716,7 +740,11 @@ pub fn display_self_reflection(agent_name: &str, reflection: &str, iteration: us
         .meta("iteration", iteration);
 
     emit(&event, |out| {
-        writeln!(out, "🔄 [{}] Reflection (iteration {}): {}", agent_name, iteration, reflection)
+        writeln!(
+            out,
+            "🔄 [{}] Reflection (iteration {}): {}",
+            agent_name, iteration, reflection
+        )
     });
 }
 
@@ -887,9 +915,18 @@ mod tests {
         let medium = request("write", RiskLevel::Medium);
         assert!(gate.authorize(&medium).await.is_ok());
         assert!(gate.authorize(&medium).await.is_ok());
-        assert!(gate.authorize(&request("write", RiskLevel::Low)).await.is_ok());
-        assert!(gate.authorize(&request("write", RiskLevel::High)).await.is_err());
-        assert!(gate.authorize(&request("delete", RiskLevel::Low)).await.is_err());
+        assert!(gate
+            .authorize(&request("write", RiskLevel::Low))
+            .await
+            .is_ok());
+        assert!(gate
+            .authorize(&request("write", RiskLevel::High))
+            .await
+            .is_err());
+        assert!(gate
+            .authorize(&request("delete", RiskLevel::Low))
+            .await
+            .is_err());
         // Another agent has its own gate.
         assert!(self::gate(&[Deny]).authorize(&medium).await.is_err());
     }

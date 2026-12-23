@@ -18,7 +18,7 @@ use crate::hooks::{
     TOOL_RESULT,
 };
 use crate::llm::Message;
-use crate::policy::PolicyEngine;
+use crate::policy::{PolicyAction, PolicyEngine};
 use crate::tools::{ToolDefinition, ToolResult};
 
 /// The risk of an operation nobody rated, and the least risk of one that a hook
@@ -40,6 +40,10 @@ pub(super) struct Controls {
     /// Run in this order, as one chain. The policy comes last, so that it sees
     /// what the other hooks made of the input.
     hooks: Vec<Arc<HookRegistry>>,
+    /// The same policies, for what does not pass through a hook event.
+    policies: Vec<Arc<PolicyEngine>>,
+    /// The same policies, for text that replaced one they had checked.
+    replaced: HookRegistry,
     pub(super) gate: ApprovalGate,
     /// Tools that always need approval, and how risky they are.
     pub(super) approvals: HashMap<String, RiskLevel>,
@@ -65,7 +69,7 @@ impl Controls {
             return Ok(());
         }
         let mut registry = HookRegistry::new();
-        for policy in policies {
+        for policy in &policies {
             for rule in policy.list_rules() {
                 rule.validate()?;
             }
@@ -77,10 +81,14 @@ impl Controls {
                 HookEvent::AfterTool,
                 HookEvent::AfterLlm,
             ] {
-                registry.add_async_hook(event, Arc::clone(&policy));
+                registry.add_async_hook(event, Arc::clone(policy));
+            }
+            for event in [HookEvent::BeforeAgent, HookEvent::AfterAgent] {
+                self.replaced.add_async_hook(event, Arc::clone(policy));
             }
         }
         self.hooks.push(Arc::new(registry));
+        self.policies = policies;
         Ok(())
     }
 
@@ -151,6 +159,28 @@ impl Controls {
                 reasons.extend(next.result.reason);
             }
         }
+        if !result.is_denied() {
+            // Policies ran as hooks above, but those cannot see these notes.
+            'notes: for note in &mut notes {
+                for policy in &self.policies {
+                    let (found, redacted) = policy.check_and_redact(note);
+                    *note = redacted;
+                    match found.action {
+                        PolicyAction::Block => {
+                            reasons.clear();
+                            result = HookResult::deny(found.reason());
+                            break 'notes;
+                        }
+                        PolicyAction::RequireApproval => {
+                            result.decision = HookDecision::Ask;
+                            risk = risk.max(DEFAULT_RISK);
+                            reasons.push(found.reason());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if !reasons.is_empty() {
             result.reason = Some(reasons.join("; "));
         }
@@ -184,6 +214,40 @@ impl Controls {
         let (input, checked) = self.authorize(event, input, None).await;
         checked?;
         Ok(input.message.unwrap_or_default())
+    }
+
+    /// Check `text` against the policies if it is no longer the `approved` text:
+    /// a guardrail or hook that ran after them has replaced it.
+    pub(super) async fn check_replaced(
+        &self,
+        event: HookEvent,
+        about: impl FnOnce() -> HookInput,
+        approved: &str,
+        text: String,
+    ) -> Result<String> {
+        if text == approved || !self.replaced.has_hooks(event) {
+            return Ok(text);
+        }
+        let outcome = self.replaced.run(event, about().with_message(text)).await;
+        outcome.check(&self.gate, DEFAULT_RISK).await?;
+        Ok(outcome.input.message.unwrap_or_default())
+    }
+
+    /// Make what a model sent for a call that will not run fit to record and to
+    /// send back. Nobody is asked: what would need approval is left out.
+    pub(super) fn redact_refused(&self, value: &mut Value) {
+        for policy in &self.policies {
+            let (result, redacted) = policy.check_value(value);
+            *value = match result.action {
+                PolicyAction::Block | PolicyAction::RequireApproval if value.is_object() => {
+                    Value::Object(Default::default())
+                }
+                PolicyAction::Block | PolicyAction::RequireApproval => {
+                    Value::String(format!("[withheld by {}]", result.reason()))
+                }
+                _ => redacted,
+            };
+        }
     }
 
     /// Hooks may rewrite the messages; then they are fitted to the window.

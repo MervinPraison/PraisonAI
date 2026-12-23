@@ -31,7 +31,7 @@ mod retry;
 #[cfg(test)]
 pub(crate) mod test_server;
 
-pub(crate) use endpoint::Endpoint;
+pub(crate) use endpoint::{Deadline, Endpoint};
 pub(crate) use failure::{failure_from_error, failure_from_response, find_error, sanitize};
 pub(crate) use http::{
     http_client, is_openai_host, printable_url, read_reply, resolve_base_url, transport_failure,

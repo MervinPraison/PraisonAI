@@ -43,9 +43,12 @@ impl ResponseMeta {
 }
 
 /// The failure for a response with a non-2xx status.
-pub(crate) async fn failure_from_response(mut response: Response) -> LlmFailure {
+///
+/// Waits at most `limit` for the body: the status is known, and must not turn
+/// into a timeout.
+pub(crate) async fn failure_from_response(mut response: Response, limit: Duration) -> LlmFailure {
     let meta = ResponseMeta::new(&response);
-    let body = read_error_body(&mut response).await;
+    let body = read_error_body(&mut response, limit).await;
     let text = String::from_utf8_lossy(&body);
     let failure = match serde_json::from_str::<Value>(&text) {
         Ok(json) => failure_from_error(find_error(&json).unwrap_or(&json), Some(meta.status)),
@@ -110,20 +113,27 @@ fn describe(
     LlmFailure::new(kind, message)
 }
 
-/// Make a failure fit to show: without the API key, which some servers repeat
-/// in their messages, and cut to a readable length. In that order, so that a
-/// cut cannot leave half a key behind.
-pub(crate) fn sanitize(mut failure: LlmFailure, key: Option<&str>) -> LlmFailure {
+/// Make a failure fit to show: see [`redact`], and cut to a readable length. In
+/// that order, so that a cut cannot leave half a key behind.
+pub(crate) fn sanitize(failure: LlmFailure, key: Option<&str>) -> LlmFailure {
+    let mut failure = redact(failure, key);
+    if let Some((end, _)) = failure.message.char_indices().nth(MAX_MESSAGE_CHARS) {
+        failure.message.truncate(end);
+        failure.message.push_str("...");
+    }
+    failure
+}
+
+/// Take out the API key, which some servers repeat in their answers.
+pub(super) fn redact(mut failure: LlmFailure, key: Option<&str>) -> LlmFailure {
     // A shorter key is a placeholder for a local server ("none", "x"), and
     // replacing it would garble ordinary words.
     const MIN_SECRET_LEN: usize = 8;
     if let Some(key) = key.filter(|key| key.len() >= MIN_SECRET_LEN) {
-        failure.message = failure.message.replace(key, "[redacted]");
-        failure.code = failure.code.map(|code| code.replace(key, "[redacted]"));
-    }
-    if let Some((end, _)) = failure.message.char_indices().nth(MAX_MESSAGE_CHARS) {
-        failure.message.truncate(end);
-        failure.message.push_str("...");
+        let clean = |text: String| text.replace(key, "[redacted]");
+        failure.message = clean(failure.message);
+        failure.code = failure.code.map(clean);
+        failure.request_id = failure.request_id.map(clean);
     }
     failure
 }
@@ -200,15 +210,15 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     // Callers may add this to a clock, so keep absurd values representable.
     const MAX_SECONDS: f64 = 365.0 * 24.0 * 3600.0;
-    let seconds = |value: &str| {
-        let seconds = value.parse::<f64>().ok().filter(|s| *s >= 0.0)?;
-        Duration::try_from_secs_f64(seconds.min(MAX_SECONDS)).ok()
+    let wait = |value: &str, per_second: f64| {
+        let number = value.parse::<f64>().ok().filter(|n| *n >= 0.0)?;
+        Duration::try_from_secs_f64((number / per_second).min(MAX_SECONDS)).ok()
     };
-    if let Some(wait) = header(headers, "retry-after-ms").and_then(seconds) {
-        return Some(wait / 1000);
+    if let Some(wait) = header(headers, "retry-after-ms").and_then(|ms| wait(ms, 1000.0)) {
+        return Some(wait);
     }
     let value = header(headers, RETRY_AFTER.as_str())?;
-    seconds(value).or_else(|| {
+    wait(value, 1.0).or_else(|| {
         let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
         let wait = when.signed_duration_since(chrono::Utc::now());
         Some(wait.to_std().unwrap_or_default())
@@ -304,6 +314,9 @@ mod tests {
         for bad in ["", "soon", "-1", "NaN"] {
             assert_eq!(read("retry-after", bad), None, "{bad}");
         }
+        let year = Duration::from_secs(365 * 24 * 3600);
+        assert_eq!(read("retry-after-ms", "31536000000"), Some(year));
+        assert_eq!(read("retry-after-ms", "1e300"), Some(year));
         let huge = read("retry-after", "1e300").unwrap();
         assert!(std::time::Instant::now().checked_add(huge).is_some());
     }
@@ -313,6 +326,11 @@ mod tests {
         let message = format!("{}sk-secret", "a".repeat(MAX_MESSAGE_CHARS - 4));
         let shown = sanitize(LlmFailure::new(Server, message), Some("sk-secret"));
         assert!(!shown.message.contains("sk-"), "{}", shown.message);
+
+        let mut echoed = LlmFailure::new(Server, "no");
+        echoed.request_id = Some("req-sk-secret".into());
+        let shown = redact(echoed, Some("sk-secret"));
+        assert_eq!(shown.request_id.as_deref(), Some("req-[redacted]"));
 
         let plain = LlmFailure::new(Server, "next text");
         assert_eq!(sanitize(plain, Some("x")).message, "next text");

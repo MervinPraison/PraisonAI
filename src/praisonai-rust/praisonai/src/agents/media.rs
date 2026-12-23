@@ -128,7 +128,7 @@ impl Endpoint {
                 .await
                 .map_err(llm::transport_failure)?;
             if !response.status().is_success() {
-                return Err(llm::failure_from_response(response).await);
+                return Err(llm::failure_from_response(response, self.timeout).await);
             }
             llm::read_reply(response).await
         };
@@ -558,7 +558,8 @@ mod tests {
 
     #[tokio::test]
     async fn vision_does_not_pass_off_half_an_answer_as_whole() {
-        let cut = json!({"choices": [{"message": {"content": "Two c"}, "finish_reason": "length"}]});
+        let cut =
+            json!({"choices": [{"message": {"content": "Two c"}, "finish_reason": "length"}]});
         let server = TestServer::start([Reply::json(cut)]).await;
         let error = vision(&server)
             .describe_async("https://h/a.png")

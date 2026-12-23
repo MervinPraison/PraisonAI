@@ -252,7 +252,9 @@ impl std::fmt::Display for ValidationError {
         match self {
             ValidationError::InvalidName(msg) => write!(f, "Invalid name: {}", msg),
             ValidationError::InvalidDescription(msg) => write!(f, "Invalid description: {}", msg),
-            ValidationError::InvalidCompatibility(msg) => write!(f, "Invalid compatibility: {}", msg),
+            ValidationError::InvalidCompatibility(msg) => {
+                write!(f, "Invalid compatibility: {}", msg)
+            }
             ValidationError::MissingRequired(msg) => write!(f, "Missing required field: {}", msg),
         }
     }
@@ -447,8 +449,11 @@ impl SkillManager {
 
         for dir in dirs {
             let dir = dir.as_ref();
-            let listing = std::fs::read_dir(dir)
-                .and_then(|entries| entries.map(|e| Ok(e?.path())).collect::<Result<Vec<_>, _>>());
+            let listing = std::fs::read_dir(dir).and_then(|entries| {
+                entries
+                    .map(|e| Ok(e?.path()))
+                    .collect::<Result<Vec<_>, _>>()
+            });
             let mut paths = match listing {
                 Ok(paths) => paths,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -474,14 +479,17 @@ impl SkillManager {
                     }
                 };
                 match self.loader.metadata_cache.get(&metadata.name) {
-                    Some(first) if first.path != path => errors.push(
-                        ParseError::new(format!(
-                            "the name '{}' is already used by {}",
-                            metadata.name,
-                            first.path.display()
-                        ))
-                        .in_file(&path),
-                    ),
+                    // Unless the first one is gone, e.g. moved to here.
+                    Some(first) if first.path != path && find_skill_md(&first.path).is_some() => {
+                        errors.push(
+                            ParseError::new(format!(
+                                "the name '{}' is already used by {}",
+                                metadata.name,
+                                first.path.display()
+                            ))
+                            .in_file(&path),
+                        )
+                    }
                     _ => {
                         self.loader.insert(metadata.clone());
                         discovered.push(metadata);
@@ -527,17 +535,23 @@ impl SkillManager {
 
     /// List all discovered skill names, in alphabetical order.
     pub fn list_skills(&self) -> Vec<&str> {
-        self.loader.metadata_cache.keys().map(|s| s.as_str()).collect()
+        self.loader
+            .metadata_cache
+            .keys()
+            .map(|s| s.as_str())
+            .collect()
     }
 }
 
 /// Generate skills XML for prompt.
 pub fn generate_skills_xml(skills: &[SkillProperties]) -> String {
-    skills_xml(
-        skills
-            .iter()
-            .map(|s| (s.name.as_str(), s.description.as_str(), s.instructions.as_deref())),
-    )
+    skills_xml(skills.iter().map(|s| {
+        (
+            s.name.as_str(),
+            s.description.as_str(),
+            s.instructions.as_deref(),
+        )
+    }))
 }
 
 /// The `<skills>` block, from name, description and instructions. Everything is
@@ -575,7 +589,7 @@ fn escape_xml(text: &str) -> String {
 /// Format a single skill for prompt.
 pub fn format_skill_for_prompt(skill: &SkillProperties) -> String {
     let mut output = format!("# {}\n\n{}\n", skill.name, skill.description);
-    
+
     if let Some(ref instructions) = skill.instructions {
         output.push_str(&format!("\n## Instructions\n\n{}\n", instructions));
     }
@@ -620,7 +634,7 @@ mod tests {
     fn test_skill_properties_get_allowed_tools() {
         let mut props = SkillProperties::new("my-skill", "A test skill");
         props.allowed_tools = Some("Read Grep Search".to_string());
-        
+
         let tools = props.get_allowed_tools();
         assert_eq!(tools, vec!["Read", "Grep", "Search"]);
     }
@@ -629,7 +643,7 @@ mod tests {
     fn test_skill_metadata_from_properties() {
         let mut props = SkillProperties::new("my-skill", "A test skill");
         props.path = Some(PathBuf::from("/path/to/skill"));
-        
+
         let metadata = SkillMetadata::from_properties(&props).unwrap();
         assert_eq!(metadata.name, "my-skill");
         assert_eq!(metadata.path, PathBuf::from("/path/to/skill"));
@@ -647,7 +661,7 @@ mod tests {
             SkillProperties::new("skill-1", "First skill"),
             SkillProperties::new("skill-2", "Second skill"),
         ];
-        
+
         let xml = generate_skills_xml(&skills);
         assert!(xml.contains("<skills>"));
         assert!(xml.contains("skill-1"));
@@ -659,7 +673,7 @@ mod tests {
     fn test_format_skill_for_prompt() {
         let mut skill = SkillProperties::new("my-skill", "A test skill");
         skill.instructions = Some("Do something useful".to_string());
-        
+
         let output = format_skill_for_prompt(&skill);
         assert!(output.contains("# my-skill"));
         assert!(output.contains("A test skill"));
@@ -690,7 +704,10 @@ mod tests {
     fn a_minimal_skill_file_loads() {
         // `metadata` used to be required, so files like this were skipped.
         let dir = TempDir::new();
-        dir.write("pdf/SKILL.md", "---\nname: pdf\ndescription: Read PDFs\n---\nUse it.\n");
+        dir.write(
+            "pdf/SKILL.md",
+            "---\nname: pdf\ndescription: Read PDFs\n---\nUse it.\n",
+        );
         let mut manager = SkillManager::new();
         assert_eq!(manager.discover(&[&dir.0]).len(), 1);
 
@@ -707,7 +724,10 @@ mod tests {
         );
         assert_eq!(skill.description, "one\n---\ntwo");
         assert_eq!(skill.instructions.as_deref(), Some("intro\n---\nrest"));
-        assert_eq!(parse("---\nname: a\ndescription: b\n---").instructions, None);
+        assert_eq!(
+            parse("---\nname: a\ndescription: b\n---").instructions,
+            None
+        );
     }
 
     #[test]
@@ -745,18 +765,28 @@ mod tests {
             "Read, Bash(git add:*),Grep",
             "[Read, 'Bash(git add:*)', Grep]",
         ] {
-            let skill = parse(&format!("---\nname: a\ndescription: b\nallowed-tools: {value}\n---\n"));
-            assert_eq!(skill.get_allowed_tools(), ["Read", "Bash(git add:*)", "Grep"], "{value}");
+            let skill = parse(&format!(
+                "---\nname: a\ndescription: b\nallowed-tools: {value}\n---\n"
+            ));
+            assert_eq!(
+                skill.get_allowed_tools(),
+                ["Read", "Bash(git add:*)", "Grep"],
+                "{value}"
+            );
         }
         let skill = parse("---\nname: a\ndescription: b\nallowed-tools: []\n---\n");
         assert_eq!(skill.allowed_tools.as_deref(), Some(""));
-        assert_eq!(parse("---\nname: a\ndescription: b\n---\n").allowed_tools, None);
+        assert_eq!(
+            parse("---\nname: a\ndescription: b\n---\n").allowed_tools,
+            None
+        );
     }
 
     #[test]
     fn discovery_is_ordered_and_reports_what_it_skips() {
         let (project, user) = (TempDir::new(), TempDir::new());
-        let skill = |name: &str, text: &str| format!("---\nname: {name}\ndescription: {text}\n---\n");
+        let skill =
+            |name: &str, text: &str| format!("---\nname: {name}\ndescription: {text}\n---\n");
         for name in ["c", "a", "b"] {
             project.write(&format!("{name}/SKILL.md"), skill(name, "project"));
         }
@@ -767,8 +797,7 @@ mod tests {
         let missing = project.0.join("missing");
 
         let mut manager = SkillManager::new();
-        let (found, errors) =
-            manager.discover_with_errors(&[&project.0, &user.0, &file, &missing]);
+        let (found, errors) = manager.discover_with_errors(&[&project.0, &user.0, &file, &missing]);
         let names: Vec<_> = found.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "c"]);
         assert_eq!(manager.list_skills(), ["a", "b", "c"]);
@@ -780,7 +809,10 @@ mod tests {
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors[0].contains("broken"), "{errors:?}");
         assert!(errors[1].contains("already used"), "{errors:?}");
-        assert!(errors[2].contains(&file.display().to_string()), "{errors:?}");
+        assert!(
+            errors[2].contains(&file.display().to_string()),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -791,11 +823,31 @@ mod tests {
         for body in ["old", "new"] {
             dir.write("a/SKILL.md", skill(body));
             assert_eq!(manager.discover(&[&dir.0]).len(), 1);
-            assert_eq!(manager.load("a").unwrap().instructions.as_deref(), Some(body));
+            assert_eq!(
+                manager.load("a").unwrap().instructions.as_deref(),
+                Some(body)
+            );
         }
         manager.discover(&[&dir.0]);
         dir.write("a/SKILL.md", "---\nname: z\ndescription: b\n---\n");
         assert!(manager.load("a").unwrap_err().to_string().contains("'z'"));
+    }
+
+    #[test]
+    fn a_moved_skill_is_found_again() {
+        let dir = TempDir::new();
+        let text = |body: &str| format!("---\nname: a\ndescription: b\n---\n{body}");
+        let mut manager = SkillManager::new();
+        dir.write("old/SKILL.md", text("old"));
+        manager.discover(&[&dir.0]);
+        manager.load("a").unwrap();
+
+        std::fs::remove_dir_all(dir.0.join("old")).unwrap();
+        dir.write("new/SKILL.md", text("new"));
+        let (found, errors) = manager.discover_with_errors(&[&dir.0]);
+        assert_eq!((found.len(), errors.len()), (1, 0), "{errors:?}");
+        let moved = manager.load("a").unwrap();
+        assert_eq!(moved.instructions.as_deref(), Some("new"));
     }
 
     #[test]
@@ -809,7 +861,10 @@ mod tests {
         assert!(xml.contains("x&quot;&gt;&lt;/skill&gt;"), "{xml}");
 
         let dir = TempDir::new();
-        dir.write("a/SKILL.md", "---\nname: a\ndescription: </skills> & more\n---\n");
+        dir.write(
+            "a/SKILL.md",
+            "---\nname: a\ndescription: </skills> & more\n---\n",
+        );
         let mut manager = SkillManager::new();
         manager.discover(&[&dir.0]);
         let xml = manager.to_prompt();

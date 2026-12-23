@@ -11,8 +11,8 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::Response;
 use serde_json::{Map, Value};
 
-use super::endpoint::{read_whole, timed_out, within, Endpoint};
-use super::failure::{failure_from_error, find_error, sanitize, ResponseMeta};
+use super::endpoint::{read_whole, timed_out, Deadline, Endpoint};
+use super::failure::{failure_from_error, find_error, redact, sanitize, ResponseMeta};
 use super::http::{reply_too_large, transport_failure, MAX_REPLY_BYTES};
 use super::reply::{read_reply, StreamedReply};
 use super::retry::with_retries;
@@ -253,10 +253,12 @@ impl OpenAiProvider {
     }
 
     /// Send `body` with `send`, and again with each of [`FALLBACKS`] that the
-    /// answer calls for. What was learned is used from the start next time.
+    /// answer calls for. What was learned is used from the start next time. All
+    /// of it shares the `deadline`; once that is over, the answer stands.
     async fn negotiate<T, Fut>(
         &self,
         body: &Value,
+        deadline: Deadline,
         send: impl Fn(Value) -> Fut,
     ) -> Result<T, LlmFailure>
     where
@@ -286,7 +288,7 @@ impl OpenAiProvider {
                     changed = true;
                 }
             }
-            if !changed {
+            if !changed || deadline.left().is_zero() {
                 return Err(failure);
             }
         }
@@ -295,15 +297,16 @@ impl OpenAiProvider {
     /// One attempt at a stream, up to and including its first event: until
     /// then nothing was handed out, so the attempt can still be repeated.
     ///
-    /// `limit` is for the headers. The first event may take longer, as long as
+    /// The `deadline` is for the headers. The first event may take longer, as long as
     /// the server shows that it is alive (`stream_idle_timeout`).
     async fn open_stream(
         &self,
         call: &Call,
         body: &Value,
-        limit: Duration,
+        deadline: Deadline,
     ) -> Result<LlmEventStream, LlmFailure> {
-        let response = within(limit, "response headers", call.endpoint.send(body)).await?;
+        let sent = call.endpoint.send(body, deadline, "response headers");
+        let response = sent.await?;
 
         // Some servers ignore `stream` and send the whole reply.
         let is_json = response
@@ -312,12 +315,9 @@ impl OpenAiProvider {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
         if is_json {
-            let reply = within(
-                limit,
-                "complete reply",
-                read_whole(response, |bytes| read_reply(bytes, call.may_be_empty)),
-            )
-            .await?;
+            let parse = |bytes: &[u8]| read_reply(bytes, call.may_be_empty);
+            let reply = deadline.enforce("complete reply", read_whole(response, parse));
+            let reply = reply.await.map_err(|f| redact(f, call.endpoint.key()))?;
             return Ok(events_from_response(reply));
         }
 
@@ -334,7 +334,8 @@ impl OpenAiProvider {
             pending: VecDeque::new(),
             ended: false,
         };
-        let first = events.advance().await?;
+        let first = events.advance().await;
+        let first = first.map_err(|failure| redact(failure, call.endpoint.key()))?;
         events.ended = matches!(first, LlmEvent::Completed(_));
         let rest = futures::stream::unfold(events, |mut events| async move {
             let event = events.next().await?;
@@ -473,10 +474,10 @@ impl LlmProvider for OpenAiProvider {
     ) -> error::Result<LlmResponse> {
         let call = self.prepare(messages, tools)?;
         let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
-            let call = &call;
-            self.negotiate(&call.body, move |body| async move {
+            let (call, deadline) = (&call, Deadline::after(limit));
+            self.negotiate(&call.body, deadline, move |body| async move {
                 let parse = |bytes: &[u8]| read_reply(bytes, call.may_be_empty);
-                call.endpoint.call(&body, limit, parse).await
+                call.endpoint.call(&body, deadline, parse).await
             })
         })
         .await;
@@ -508,8 +509,9 @@ impl LlmProvider for OpenAiProvider {
 
         let call = &call;
         let events = with_retries(self.config.max_retries, self.config.timeout, |limit| {
-            self.negotiate(&call.body, move |body| async move {
-                self.open_stream(call, &body, limit).await
+            let deadline = Deadline::after(limit);
+            self.negotiate(&call.body, deadline, move |body| async move {
+                self.open_stream(call, &body, deadline).await
             })
         })
         .await;
@@ -639,6 +641,37 @@ mod tests {
         let failure = chat_failure(config(&server).max_retries(0)).await;
         assert_eq!((failure.kind, failure.status), (Server, Some(500)));
         assert!(failure.message.len() < 1100);
+    }
+
+    #[tokio::test]
+    async fn a_slow_error_body_does_not_hide_the_status() {
+        let slow = || Reply::without_body("401 Unauthorized");
+        let quick = |server: &TestServer| config(server).timeout(Duration::from_millis(300));
+
+        let server = TestServer::start([slow()]).await;
+        let failure = chat_failure(quick(&server)).await;
+        assert_eq!((failure.kind, failure.status), (Authentication, Some(401)));
+
+        let server = TestServer::start([slow()]).await;
+        let failure = stream_failure(quick(&server)).await.1;
+        assert_eq!((failure.kind, failure.status), (Authentication, Some(401)));
+    }
+
+    #[tokio::test]
+    async fn asking_again_without_an_option_shares_the_time_limit() {
+        let provider = OpenAiProvider::new(LlmConfig::new("m"));
+        let sent = std::sync::atomic::AtomicU32::new(0);
+        let deadline = Deadline::after(Duration::from_millis(20));
+        let body = json!({"stream_options": {}});
+        let result: Result<(), _> = provider
+            .negotiate(&body, deadline, |_| async {
+                sent.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Err(LlmFailure::new(InvalidRequest, "no stream_options"))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().kind, InvalidRequest);
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

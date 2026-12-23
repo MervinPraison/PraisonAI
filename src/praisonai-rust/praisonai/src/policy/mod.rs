@@ -85,6 +85,15 @@ pub struct PolicyResult {
 }
 
 impl PolicyResult {
+    /// Which rule was triggered, and what it says.
+    pub(crate) fn reason(&self) -> String {
+        format!(
+            "policy rule '{}': {}",
+            self.triggered_rule.as_deref().unwrap_or_default(),
+            self.message.as_deref().unwrap_or_default()
+        )
+    }
+
     /// Create a passing result.
     pub fn pass() -> Self {
         Self {
@@ -604,11 +613,7 @@ impl Hook for PolicyEngine {
             }
         }
 
-        let reason = format!(
-            "policy rule '{}': {}",
-            worst.triggered_rule.as_deref().unwrap_or_default(),
-            worst.message.as_deref().unwrap_or_default()
-        );
+        let reason = worst.reason();
         let mut result = match worst.action {
             PolicyAction::Block => HookResult::deny(reason),
             PolicyAction::RequireApproval => HookResult::ask(reason),
@@ -670,11 +675,11 @@ pub fn profanity_rule(words: Vec<String>) -> PolicyRule {
     let mut rule = PolicyRule::new("no-profanity")
         .description("Block profanity")
         .action(PolicyAction::Block);
-    
+
     for word in words {
         rule = rule.keyword(word);
     }
-    
+
     rule
 }
 
@@ -723,13 +728,20 @@ mod tests {
         let result = rule.apply("My SSN is 123-45-6789");
         assert!(result.passed);
         assert_eq!(result.action, PolicyAction::Redact);
-        assert_eq!(result.modified_content, Some("My SSN is [REDACTED]".to_string()));
+        assert_eq!(
+            result.modified_content,
+            Some("My SSN is [REDACTED]".to_string())
+        );
     }
 
     #[test]
     fn test_policy_engine() {
         let mut engine = PolicyEngine::new();
-        engine.add_rule(PolicyRule::new("test").keyword("blocked").action(PolicyAction::Block));
+        engine.add_rule(
+            PolicyRule::new("test")
+                .keyword("blocked")
+                .action(PolicyAction::Block),
+        );
 
         let result = engine.check("This is blocked content");
         assert!(!result.passed);
@@ -741,8 +753,18 @@ mod tests {
     #[test]
     fn test_policy_engine_priority() {
         let mut engine = PolicyEngine::new();
-        engine.add_rule(PolicyRule::new("low").keyword("test").action(PolicyAction::Warn).priority(1));
-        engine.add_rule(PolicyRule::new("high").keyword("test").action(PolicyAction::Block).priority(10));
+        engine.add_rule(
+            PolicyRule::new("low")
+                .keyword("test")
+                .action(PolicyAction::Warn)
+                .priority(1),
+        );
+        engine.add_rule(
+            PolicyRule::new("high")
+                .keyword("test")
+                .action(PolicyAction::Block)
+                .priority(10),
+        );
 
         let result = engine.check("This is a test");
         assert!(!result.passed);
@@ -752,7 +774,11 @@ mod tests {
     #[test]
     fn test_policy_engine_disabled() {
         let mut engine = PolicyEngine::new();
-        engine.add_rule(PolicyRule::new("test").keyword("blocked").action(PolicyAction::Block));
+        engine.add_rule(
+            PolicyRule::new("test")
+                .keyword("blocked")
+                .action(PolicyAction::Block),
+        );
         engine.disable();
 
         let result = engine.check("This is blocked content");
@@ -798,7 +824,9 @@ mod tests {
             .try_add_rule(PolicyRule::new("broken").pattern("("))
             .unwrap_err();
         assert!(error.to_string().contains("broken"));
-        assert!(engine.try_add_rule(PolicyRule::new("e").keyword("")).is_err());
+        assert!(engine
+            .try_add_rule(PolicyRule::new("e").keyword(""))
+            .is_err());
         assert_eq!(engine.rule_count(), 0);
     }
 
@@ -844,9 +872,15 @@ mod tests {
         use crate::hooks::{HookDecision, HookRegistry};
         let mut engine = PolicyEngine::new();
         engine.add_rule(ssn_rule());
-        engine.add_rule(PolicyRule::new("shell").pattern("^bash$").description("no shell"));
         engine.add_rule(
-            PolicyRule::new("prod").keyword("production").action(PolicyAction::RequireApproval),
+            PolicyRule::new("shell")
+                .pattern("^bash$")
+                .description("no shell"),
+        );
+        engine.add_rule(
+            PolicyRule::new("prod")
+                .keyword("production")
+                .action(PolicyAction::RequireApproval),
         );
         let engine = std::sync::Arc::new(engine);
 
@@ -863,7 +897,11 @@ mod tests {
         assert!(denied.reason.unwrap().contains("no shell"));
 
         // The redaction still reaches the input when approval is needed.
-        let ask = call("db", serde_json::json!({"on": "production", "ssn": "123-45-6789"})).await;
+        let ask = call(
+            "db",
+            serde_json::json!({"on": "production", "ssn": "123-45-6789"}),
+        )
+        .await;
         assert_eq!(ask.result.decision, HookDecision::Ask);
         assert_eq!(
             ask.input.tool_args,

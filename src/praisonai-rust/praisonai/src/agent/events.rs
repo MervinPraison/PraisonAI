@@ -132,7 +132,14 @@ where
                     run = None;
                 }
                 // It may have reported something before it had to wait.
-                Poll::Pending => return events.poll_recv(cx).map(|event| event.map(Ok)),
+                Poll::Pending => {
+                    return match events.poll_recv(cx) {
+                        Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(event))),
+                        // No more events, but the outcome is still to come: the
+                        // run may be waiting for an `OnError` hook.
+                        _ => Poll::Pending,
+                    };
+                }
             }
         }
     }))

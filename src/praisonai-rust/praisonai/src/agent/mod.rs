@@ -99,7 +99,10 @@ impl Agent {
     ///
     /// The conversation history is only changed by a run that succeeds, and
     /// then by the whole turn, tool calls and results included. Dropping the
-    /// future cancels the run and the tools it started. Runs on one agent may
+    /// future cancels the run and the tools it started. If that happens while a
+    /// slow memory backend is already storing the finished turn, the turn is
+    /// still stored as a whole: read [`history`](Self::history) to find out
+    /// before you repeat the prompt. Runs on one agent may
     /// overlap: each sees the history as it was when that run started.
     ///
     /// Problems with a tool call (unknown tool, unusable arguments, an error, a
@@ -164,6 +167,8 @@ impl Agent {
     /// its next call.
     pub async fn add_tool(&self, tool: impl Tool + 'static) {
         let mut tools = self.engine.tools.write().await;
+        // "Approve all" was said about the tool that had this name until now.
+        self.engine.controls.gate.forget_approvals(tool.name());
         tools.register(tool);
     }
 
