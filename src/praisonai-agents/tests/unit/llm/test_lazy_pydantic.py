@@ -105,7 +105,8 @@ def test_lazy_names_are_the_real_classes():
     from praisonaiagents.main import BaseModel, ConfigDict, ReflectionOutput, TaskOutput
     from praisonaiagents.output import models
 
-    assert (TaskOutput, ReflectionOutput) == (models.TaskOutput, models.ReflectionOutput)
+    assert TaskOutput is models.TaskOutput
+    assert ReflectionOutput is main.ReflectionOutput
     assert (BaseModel, ConfigDict) == (pydantic.BaseModel, pydantic.ConfigDict)
     assert (openai_client.BaseModel, openai_client.ConfigDict) == (BaseModel, ConfigDict)
     assert _get_display_functions()["ReflectionOutput"] is ReflectionOutput
@@ -186,3 +187,31 @@ def test_reflection_schema_sent_to_the_model_is_unchanged():
         "title": "ReflectionOutput", "type": "object", "required": ["reflection", "satisfactory"],
         "properties": {"reflection": {"title": "Reflection", "type": "string"},
                        "satisfactory": {"title": "Satisfactory", "type": "string", "enum": ["yes", "no"]}}}
+
+
+def test_reflection_imports_preserve_distinct_schema_and_pickle_paths():
+    from praisonaiagents import ReflectionOutput, main
+    from praisonaiagents.output import models
+
+    assert models.ReflectionOutput.model_json_schema()["description"] == (
+        "Output model for self-reflection results."
+    )
+    assert ReflectionOutput is main.ReflectionOutput
+    assert ReflectionOutput is not models.ReflectionOutput
+    assert ReflectionOutput.__module__ == "praisonaiagents.main"
+    assert models.ReflectionOutput.__module__ == "praisonaiagents.output.models"
+    assert pickle.loads(pickle.dumps(ReflectionOutput)) is ReflectionOutput
+    assert pickle.loads(pickle.dumps(models.ReflectionOutput)) is models.ReflectionOutput
+
+
+def test_openai_client_wildcard_keeps_lazy_public_imports(tmp_path):
+    assert _run(tmp_path, """
+        from praisonaiagents.llm import openai_client
+        pydantic_loaded_before = "pydantic" in sys.modules
+        exports = {}
+        exec("from praisonaiagents.llm.openai_client import *", exports)
+        import pydantic
+        print(pydantic_loaded_before, exports.get("BaseModel") is pydantic.BaseModel,
+              exports.get("ConfigDict") is pydantic.ConfigDict,
+              exports["OpenAIClient"] is openai_client.OpenAIClient)
+    """) == "False True True True"

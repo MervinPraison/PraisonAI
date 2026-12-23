@@ -6,7 +6,7 @@ supporting both synchronous and asynchronous operations.
 """
 
 import os
-import sys
+import sys as _sys
 import base64
 import logging
 import mimetypes
@@ -27,7 +27,7 @@ from datetime import date, time as datetime_time
 import inspect
 from pathlib import Path
 
-from .._lazy import LazyModule, create_lazy_getattr
+from .._lazy import LazyModule as _LazyModule, create_lazy_getattr as _create_lazy_getattr
 from ..errors import ToolExecutionError
 from ..secrets import redact_outbound
 from ..model_harness.guard import check_model_request
@@ -42,8 +42,8 @@ if TYPE_CHECKING:
     import pydantic as _pydantic
     from pydantic import BaseModel, ConfigDict
 else:  # Hidden from type checkers: a visible __getattr__ makes them accept any name.
-    _pydantic = LazyModule("pydantic")
-    __getattr__ = create_lazy_getattr({
+    _pydantic = _LazyModule("pydantic")
+    __getattr__ = _create_lazy_getattr({
         'BaseModel': ('pydantic', 'BaseModel'),
         'ConfigDict': ('pydantic', 'ConfigDict'),
     }, __name__, lock=False)
@@ -52,7 +52,7 @@ else:  # Hidden from type checkers: a visible __getattr__ makes them accept any 
 def _loaded_base_model():
     """``BaseModel`` for isinstance/issubclass, or ``()`` (matches nothing) while
     pydantic is not loaded: no value can be a model before then."""
-    return getattr(sys.modules.get("pydantic.main"), "BaseModel", ())
+    return getattr(_sys.modules.get("pydantic.main"), "BaseModel", ())
 
 
 def _responses_error_should_fallback(error: Exception) -> bool:
@@ -3479,3 +3479,7 @@ def get_openai_client(api_key: Optional[str] = None, base_url: Optional[str] = N
             _global_client = OpenAIClient(api_key=api_key, base_url=base_url, max_retries=max_retries)
             _global_client_params = current_params
         return _global_client
+
+
+# Preserve wildcard exports while loading Pydantic on explicit use.
+__all__ = [name for name in globals() if not name.startswith("_")] + ["BaseModel", "ConfigDict"]

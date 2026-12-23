@@ -54,7 +54,7 @@ class TaskOutput(BaseModel):
 
 
 class ReflectionOutput(BaseModel):
-    # A comment, not a docstring: pydantic would add it to the schema sent to the model.
+    """Output model for self-reflection results."""
     reflection: str
     satisfactory: Literal["yes", "no"]
 
