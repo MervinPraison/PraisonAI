@@ -124,7 +124,7 @@ _PLAIN_TYPES = frozenset(("builtins", "typing", "_abc", "openai", "httpx", "http
 # Loaders outside the standard library that do not patch the SDK (beartype.claw replaces the
 # loader of every package but only changes registered ones; PyInstaller loads frozen apps).
 _PLAIN_LOADERS = frozenset(("beartype", "pyimod02_importers", "pyimod03_importers"))
-_unpatched = ((), {})  # the classes last found unpatched, and the attributes of each and of its bases
+_unpatched = ((), {})  # the classes last found unpatched, and what each and its bases held (see _unchanged)
 _probed = ((), False)  # sys.meta_path when last asked, and whether it hooks the SDK's import
 
 
@@ -163,8 +163,8 @@ def _sdk_patched():
 
     Runs per request and imports nothing: a module that is not loaded can only
     have a patch waiting in an import hook. Classes already found unpatched only
-    have their attributes compared with those seen then, so patches applied or
-    removed later are noticed.
+    have their attributes and code compared with those seen then, so patches
+    applied or removed later are noticed.
     """
     global _unpatched
     import sys
@@ -181,7 +181,7 @@ def _sdk_patched():
     if not roots:
         return False
     last_roots, known = _unpatched
-    if _same(roots, last_roots) and all(_same(cls.__dict__.values(), seen) for cls, seen in known.items()):
+    if _same(roots, last_roots) and all(_unchanged(cls, seen) for cls, seen in known.items()):
         return False
     checked = {}
     for root in roots:
@@ -192,12 +192,13 @@ def _sdk_patched():
         for cls in root.__mro__[:-1]:
             if cls in checked:
                 continue
-            seen = known.get(cls, ())
-            if not _same(cls.__dict__.values(), seen):
-                seen = tuple(cls.__dict__.values())
-                if _foreign_class(cls, seen):
+            seen = known.get(cls)
+            if seen is None or not _unchanged(cls, seen):
+                attributes, functions = tuple(cls.__dict__.values()), {}
+                if _foreign_class(cls, attributes, functions):
                     _unpatched = ((), {**known, **checked})  # spare the rest a new look
                     return True
+                seen = attributes, tuple(functions), tuple(functions.values())
             checked[cls] = seen
     _unpatched = (roots, checked)
     return False
@@ -208,8 +209,20 @@ def _same(values, seen):
     return len(values) == len(seen) and all(map(operator.is_, values, seen))
 
 
-def _foreign_class(cls, attributes):
-    """Whether ``cls`` or anything callable in it comes from outside the SDK and its http client."""
+_code = operator.attrgetter("__code__")
+
+
+def _unchanged(cls, seen):
+    """Whether ``cls`` holds the attributes seen, and their functions still run the code seen then."""
+    attributes, functions, codes = seen
+    return _same(cls.__dict__.values(), attributes) and all(map(operator.is_, map(_code, functions), codes))
+
+
+def _foreign_class(cls, attributes, functions):
+    """Whether ``cls`` or anything callable in it comes from outside the SDK and its http client.
+
+    Adds each function it looks at to ``functions``, with its code.
+    """
     import functools
     import sys
     package = cls.__module__.partition(".")[0]
@@ -231,23 +244,27 @@ def _foreign_class(cls, attributes):
             parts = (value,)
         else:
             parts = ()
-        if any(part is not None and _foreign_function(part, homes) for part in parts):
+        if any(part is not None and _foreign_function(part, homes, functions) for part in parts):
             return True
     return False
 
 
-def _foreign_function(layer, homes):
+def _foreign_function(layer, homes, functions):
     """Whether any layer of a ``functools.wraps`` chain is not a plain function from ``homes``."""
     import sys
     import types
     for _ in range(32):  # outermost wrapper first
         if type(layer) is not types.FunctionType:
             return True
-        file = layer.__code__.co_filename
+        code = functions[layer] = layer.__code__
+        file = code.co_filename
         if not file.startswith(homes) and os.path.basename(file) not in _NEUTRAL_FILES:
-            # a frozen app has relative file names: ask which module the code runs in instead
+            # a frozen app has relative file names: ask which module the function runs in instead,
+            # and that the code is that module's (assigning __code__ keeps the function's module)
             name = layer.__globals__.get("__name__") or ""
+            own = name.replace(".", "/")
             if name.partition(".")[0] not in _PATCH_POINTS \
+                    or not file.replace(os.sep, "/").endswith((f"{own}.py", f"{own}/__init__.py")) \
                     or getattr(sys.modules.get(name), "__dict__", None) is not layer.__globals__:
                 return True
         layer = getattr(layer, "__wrapped__", None)
