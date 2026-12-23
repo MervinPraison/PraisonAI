@@ -1507,6 +1507,72 @@
       "default": null,
       "description": "Record a replay trace for each run (praisonai replay)",
       "title": "Save Replay"
+    },
+    "session": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stable session id for this YAML run (alias: session_id)",
+      "title": "Session"
+    },
+    "session_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stable session id; resume-or-create unless require_existing_session is true",
+      "title": "Session Id"
+    },
+    "create_session": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "When true, create session id if missing; default true when session id is set",
+      "title": "Create Session"
+    },
+    "require_existing_session": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "If true, error when session id is not already on disk (strict resume)",
+      "title": "Require Existing Session"
+    },
+    "run": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional nested run settings (session id, create_session, etc.)",
+      "title": "Run"
     }
   },
   "title": "PraisonAI Agents Configuration",
