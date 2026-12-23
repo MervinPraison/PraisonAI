@@ -147,6 +147,15 @@ def test_scenarios_are_compared_per_level_and_reported():
     assert "**2 wrong or failed**" in report.render(res)
 
 
+def test_wrong_replies_are_compared_by_share_when_repeats_differ():
+    def res(bad, tasks):
+        m = {"value": 1.0, "samples": [1.0], "bad_replies": {"all": bad}, "bad_share": {"all": bad / tasks}}
+        return {"label": "x", "metrics": {"x_task_stock_ms": m}, "workloads": {}}
+    worse, better = res(1, 5), res(2, 20)
+    assert not [r for r in report.health(worse, better) if "wrong" in r[1]]
+    assert [r for r in report.health(better, worse) if "wrong" in r[1]]
+
+
 def test_results_from_before_the_scenarios_still_render_and_compare():
     old = {"label": "x", "metrics": {"m09_cold_start_ms": {"value": 1.0}, "m13_memory_growth_mib_per_1000": {
         "value": 0.1, "samples": [{"tasks": 1}]}}, "workloads": {}}
@@ -179,7 +188,8 @@ def oneshot(tmp_path, mock):
             exe.write_text("#!/bin/sh\n" + script)
             exe.chmod(0o755)
         t = type("T", (), {"dir": tmp_path, "venv": tmp_path / "venv", "cwd": tmp_path, "mock": mock,
-                           "spec": {"oneshot": ["x"]}, "base_env": lambda self: bench.env_with()})()
+                           "spec": {"oneshot": ["x"]}, "target_env": {"PRAISONAI_NATIVE": "1"},
+                           "base_env": lambda self: bench.env_with(self.target_env)})()
         return scenarios.run_oneshot(t, "custom", tmp_path / "log", **kw)
     return run
 
@@ -188,6 +198,14 @@ def oneshot(tmp_path, mock):
 def test_exit_time_is_the_commands_own_even_when_a_child_keeps_the_terminal_open(oneshot):
     res = oneshot("echo Hello world\nsleep 3 &\nsleep 0.6\nexit 0\n")
     assert res["status"] == "ok" and res["answer_ms"] < 600 <= res["exit_ms"] < 950, res
+
+
+@posix_only
+def test_a_developers_own_settings_do_not_reach_the_command(oneshot, monkeypatch, tmp_path):
+    for k in ("PRAISONAI_CONFIG", "PRAISONAI_CONFIG_CONTENT", "PRAISONAI_HOME", "PRAISONAI_NATIVE"):
+        monkeypatch.setenv(k, "mine")
+    oneshot("env | grep ^PRAISONAI_ > seen\necho Hello world\n")
+    assert (tmp_path / "seen").read_text().split() == ["PRAISONAI_NATIVE=1"]
 
 
 @posix_only

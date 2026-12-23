@@ -156,6 +156,8 @@ def run_oneshot(t, route: str, blocked_log: Path, timeout: float = 120) -> dict:
     home = t.dir / "home"
     home.mkdir(exist_ok=True)
     env = route_env(t.base_env(), route, t.mock, blocked_log)
+    # A developer's own settings (config file, home folder, model...) would change what is timed.
+    env = {k: v for k, v in env.items() if not k.startswith("PRAISONAI_") or k in t.target_env}
     env.update(HOME=str(home), TERM="xterm", COLUMNS="100", LINES="40")
     if route == "custom":
         env["OPENAI_BASE_URL"] = t.mock.base_url
@@ -256,10 +258,14 @@ def derive(t) -> None:
             t.m(MANY[wl], {n: statistics.median(xs) for n, xs in samples.items()}, samples=samples,
                 ideal_ms=by[0][0]["ideal_ms"], delay_ms=ok[0]["delay_ms"],
                 bad_replies={str(ls[0]["agents"]): max(x["errors"] + x["wrong_replies"] for x in ls) for ls in by},
+                bad_share={str(ls[0]["agents"]): sum(x["errors"] + x["wrong_replies"] for x in ls)
+                           / (ls[0]["agents"] * len(ls)) for ls in by},
                 peak_inflight={str(ls[0]["agents"]): statistics.median(x["peak_inflight"] for x in ls) for ls in by},
                 **common)
             continue
         for key, field in fields.items():
             xs = [r[field]["median"] if field == "task_ms" else r[field] for r in ok]
             failed = sum(r["failures"] if "failures" in r else int(not r.get("success", True)) for r in ok)
-            t.m(key, statistics.median(xs), samples=xs, bad_replies={"all": failed}, **common)
+            tasks = sum(r.get("tasks", 1) for r in ok)
+            t.m(key, statistics.median(xs), samples=xs, bad_replies={"all": failed},
+                bad_share={"all": failed / tasks}, **common)

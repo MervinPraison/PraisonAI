@@ -572,7 +572,9 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
         gb, gc = _metric(b, key) or {}, _metric(c, key) or {}
         for lvl, x in (gb.get("bad_replies") or {}).items():
             y = (gc.get("bad_replies") or {}).get(lvl) or 0
-            if y > x and "_exit" not in key:
+            # Shares, as the two runs may have different --repeats; older results only have counts.
+            sx, sy = (gb.get("bad_share") or {}).get(lvl), (gc.get("bad_share") or {}).get(lvl)
+            if (y > x if sx is None or sy is None else sy > sx) and "_exit" not in key:
                 out.append(("+", f"{name}: wrong or failed replies ({lvl})", str(x), str(y)))
         fb, fc = gb.get("failed_runs") or 0, gc.get("failed_runs") or 0
         # Left out of the median, so a higher failure share counts, as for the core workloads above.
