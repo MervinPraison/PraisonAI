@@ -414,24 +414,9 @@ def _branch_prompt_position(step: Any, block_position: int) -> int:
     workflow input plus the previous output. A specialized agent takes only the
     previous output when there is one, so it never reads the request aloud, say.
     """
+    if getattr(step, "_yaml_default_action", False):
+        step = step.agent  # a YAML step with settings but no prompt of its own
     return block_position if type(step).__name__ in _SPECIALIZED_AGENTS else 0
-
-
-def _with_branch_prompt(step: Any, has_previous: bool) -> Any:
-    """``step``, or a copy whose default prompt suits a specialized Parallel branch.
-
-    The YAML parser binds a default prompt before anyone knows whether the
-    branch will have a previous output (the block may open an ``if`` or a loop).
-    """
-    if not (
-        has_previous
-        and getattr(step, "_yaml_default_action", False)
-        and type(getattr(step, "agent", None)).__name__ in _SPECIALIZED_AGENTS
-    ):
-        return step
-    step = copy.copy(step)
-    step.action = step.description = "{{previous_output}}"
-    return step
 
 
 def _nested_record(name: str, output: Any, failure: Optional[dict] = None) -> dict:
@@ -3339,6 +3324,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         - Strings (used as action)
         """
         if isinstance(step, Task):
+            if position and getattr(step, "_yaml_default_action", False):
+                # The parser could not know that there would be earlier output.
+                step = copy.copy(step)
+                step.action = step.description = "{{previous_output}}"
             return step
         
         # Check for standard Agent (has chat method) or specialized agents
@@ -4310,8 +4299,7 @@ CONCISE SUMMARY:"""
                     token = _enter_branch(shared_agents)
                     try:
                         return self._execute_single_step_internal(
-                            _with_branch_prompt(step, _has_value(opt_prev)),
-                            opt_prev, input, branch_vars, model, False, idx, stream, depth=depth+1,
+                            step, opt_prev, input, branch_vars, model, False, idx, stream, depth=depth+1,
                             position=_branch_prompt_position(step, 1 if _has_value(opt_prev) else 0),
                         )
                     finally:
