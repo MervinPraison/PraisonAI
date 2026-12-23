@@ -31,7 +31,9 @@ _MAX_PENDING_INTERACTIONS = 1000
 # any letter, so "José" is not cut to "Jos".
 _CAPITALIZED = r"[A-ZÀ-ÖØ-Þ][^\W\d_]+"
 # "New York", and also "Rio de Janeiro" or "Frankfurt am Main".
-_PLACE = rf"{_CAPITALIZED}(?:\s(?:(?:am|da|de|del|di|do|of|on|upon)\s)?{_CAPITALIZED})*"
+_PLACE = rf"{_CAPITALIZED}(?:\s(?:(?:am|da|de|del|di|do|of|upon)\s)?{_CAPITALIZED})*"
+# "Call me ASAP" and "call me Monday" ask for a call.
+_NOT_A_NAME = r"(?:ASAP|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day)\b"
 _CASE_SENSITIVE = ("name", "location")
 
 class AutoMemoryExtractor:
@@ -60,8 +62,9 @@ class AutoMemoryExtractor:
     PATTERNS = {
         # Name patterns. Not "I'm ...": "I'm Maria" looks the same as "I'm Senior".
         "name": [
-            rf"\b(?i:my name is|call me)\s+({_CAPITALIZED})",
-            rf"\b(?i:name):\s*({_CAPITALIZED})",
+            rf"\b(?i:my name is|call me)\s+(?!{_NOT_A_NAME})({_CAPITALIZED})",
+            # Not "file name: Dockerfile"
+            rf"(?<!\w\s)\b(?i:(?:my )?name):\s*({_CAPITALIZED})",
         ],
         # Preference patterns
         "preference": [
@@ -220,8 +223,8 @@ JSON array (no markdown, just the array):"""
         """
         # Quick keyword check
         keywords = [
-            "my name", "name:", "call me", "i am", "i'm", "i prefer", "i like", "i use",
-            "i work", "i live", "working on", "building", "my project",
+            "my name", "call me", "i am", "i'm", "i prefer", "i like", "i love", "i enjoy",
+            "i use", "i work", "i live", "my role", "my job", "working on", "building", "my project",
             "favorite", "always use"
         ]
         
@@ -301,13 +304,13 @@ class AutoMemory:
         Args:
             user_message: User's message
             assistant_response: Not searched: only the user can state facts
-                about the user. Kept for existing callers.
+                about the user. It only tells two turns with the same message apart.
             store: Whether to store extracted memories
             
         Returns:
             List of extracted memories
         """
-        result = self._process_interaction(user_message, store)
+        result = self._process_interaction(user_message, assistant_response, store)
         if not store:
             from copy import deepcopy
             return deepcopy(result)
@@ -330,14 +333,18 @@ class AutoMemory:
         self._pending_memories.pop(pending_hash)
         self._stored_offsets.pop(pending_hash, None)
 
-    def _process_interaction(self, text: str, store: bool) -> List[Dict[str, Any]]:
+    def _process_interaction(
+        self, text: str, assistant_response: Optional[str], store: bool
+    ) -> List[Dict[str, Any]]:
         if not self.enabled:
             return []
+        
+        turn = f"{text}\n{assistant_response}" if assistant_response else text
         
         # Previews must not consume dedup, so only the hash is checked (not
         # recorded) when store is False.
         import hashlib
-        text_hash = hashlib.sha256(text.encode()).hexdigest()[:16]
+        text_hash = hashlib.sha256(turn.encode()).hexdigest()[:16]
         with self._processing_lock:
             if text_hash in self._processed_hashes:
                 return []

@@ -3,7 +3,7 @@
 import pytest
 
 from praisonaiagents import Agent, MemoryConfig
-from praisonaiagents.memory.auto_memory import AutoMemoryExtractor
+from praisonaiagents.memory.auto_memory import AutoMemory, AutoMemoryExtractor
 from praisonaiagents.model_harness import ScriptedModel
 
 
@@ -42,13 +42,16 @@ def talk(request):
         ("My name is Maria and I live in New York.", {"name": "Maria", "location": "New York"}),
         ("my name is José", {"name": "José"}),
         ("Please call me Al.", {"name": "Al"}),
-        ("NAME: Maria", {"name": "Maria"}),
+        ("I'm new here. NAME: Maria", {"name": "Maria"}),
         ("I'm from Berlin, and I'm late", {"location": "Berlin"}),
         ("I live in the UK.", {"location": "UK"}),
         ("I live at Baker Street", {"location": "Baker Street"}),
         ("I'm based in São Paulo", {"location": "São Paulo"}),
         ("I live in Rio de Janeiro and work a lot", {"location": "Rio de Janeiro"}),
         ("I'm from Frankfurt am Main.", {"location": "Frankfurt am Main"}),
+        ("I live in Berlin on Monday.", {"location": "Berlin"}),
+        ("Please call me ASAP.", {}),
+        ("I'm building an image. File name: Dockerfile", {}),
         ("I'm tired of this", {}),
         ("I am Senior now", {}),
         ("I work in IT, at Contoso", {}),
@@ -63,6 +66,27 @@ def test_names_and_places_start_with_a_capital_letter(text, expected):
     found = {m["type"]: m["content"] for m in memories}
 
     assert {kind: found[kind] for kind in ("name", "location") if kind in found} == expected
+
+
+@pytest.mark.parametrize("text", ["I love jazz.", "I enjoy jazz.", "My role is editor.", "My job is editing."])
+def test_quick_filter_knows_the_words_the_patterns_look_for(text):
+    extractor = AutoMemoryExtractor()
+
+    assert extractor.extract(text) and extractor.should_remember(text)
+
+
+def test_a_fact_can_be_stated_again_later():
+    class Store:
+        facts = []
+
+        def store_long_term(self, text, **_):
+            self.facts.append(text)
+
+    auto = AutoMemory(Store())
+    for place, reply in [("Paris", "Nice!"), ("Rome", "Oh!"), ("Paris", "Welcome back!")]:
+        auto.process_interaction(f"I live in {place}.", reply)
+
+    assert [fact.split()[-1] for fact in Store.facts] == ["Paris", "Rome", "Paris"]
 
 
 def test_the_reply_of_the_assistant_is_not_a_fact_about_the_user(talk):
