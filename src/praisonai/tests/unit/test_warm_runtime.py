@@ -173,7 +173,7 @@ def test_run_skips_warm_runtime_when_auto_save_enabled(monkeypatch):
 
     mock_praison = type("P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"})()
     main_mod = importlib.import_module("praisonai.cli.main")
-    monkeypatch.setattr(main_mod, "PraisonAI", lambda: mock_praison)
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
 
     mock_output = type("O", (), {
         "is_json_mode": False,
@@ -201,7 +201,7 @@ def test_run_attaches_warm_runtime_when_no_save(monkeypatch):
 
     mock_praison = type("P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"})()
     main_mod = importlib.import_module("praisonai.cli.main")
-    monkeypatch.setattr(main_mod, "PraisonAI", lambda: mock_praison)
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
 
     mock_output = type("O", (), {
         "is_json_mode": False,
@@ -234,7 +234,7 @@ def test_run_skips_warm_runtime_when_thinking_budget_set(monkeypatch):
 
     mock_praison = type("P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"})()
     main_mod = importlib.import_module("praisonai.cli.main")
-    monkeypatch.setattr(main_mod, "PraisonAI", lambda: mock_praison)
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
 
     mock_output = type("O", (), {
         "is_json_mode": False,
