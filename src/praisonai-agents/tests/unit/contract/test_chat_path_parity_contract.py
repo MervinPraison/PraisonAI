@@ -12,6 +12,7 @@ import threading
 
 import pytest
 
+from praisonaiagents.config.feature_configs import ExecutionConfig
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     REQUESTS, STATE, _agent, _cells, _drift, _tool_outputs, _turn, stub,
 )
@@ -29,6 +30,32 @@ def _counting_lookup(calls):
         calls.append(query)
         return "found it"
     return lookup
+
+
+# --- limits -------------------------------------------------------------------
+
+@pytest.mark.parametrize("rounds,batch,least", [
+    # Whether an oversized reply runs in part or not at all is not settled, so only the cap is.
+    pytest.param(1, 5, 0, id="one-reply"), pytest.param(5, 1, 2, id="across-replies")])
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_calls_stop_at_the_turn_cap(stub, mode, route, rounds, batch, least):
+    """``max_tool_calls_per_turn`` bounds the turn, in one reply or over several."""
+    STATE.update(tool_rounds=rounds, tool_batch=batch)
+    calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)],
+                   execution=ExecutionConfig(max_tool_calls_per_turn=2))
+    _turn(agent, mode)
+    assert least <= len(calls) <= 2
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_rounds_stop_at_max_steps(stub, mode, route):
+    """``max_steps`` bounds the tool rounds. What the caller gets back then is not settled here."""
+    STATE["tool_rounds"] = 5
+    calls = []
+    agent = _agent(route, stub, tools=[_counting_lookup(calls)], execution=ExecutionConfig(max_steps=2))
+    _turn(agent, mode)
+    assert len(calls) == 2
 
 
 # --- gates around a tool call ---------------------------------------------------
@@ -129,6 +156,45 @@ def test_output_guardrail_rewrites_or_warns_on_stream(stub, mode, route, caplog)
         result = _turn(agent, mode)
     warned = "output guardrail is not applied to streamed responses" in caplog.text
     assert (result, warned) == (("hello", True) if mode == "stream" else ("HELLO", False))
+
+
+# --- live control -----------------------------------------------------------------
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_steering_during_a_tool_reaches_the_next_request(stub, mode, route):
+    def lookup(query: str) -> str:
+        """Look something up (while the user steers)."""
+        agent.steer("focus on cost")
+        return "found it"
+
+    agent = _agent(route, stub, tools=[lookup], message_steering=True)
+    assert _turn(agent, mode) == "hello"
+    assert "focus on cost" in str(REQUESTS[1][1])
+
+
+# --- display callbacks --------------------------------------------------------------
+
+@pytest.fixture
+def display_events(monkeypatch):
+    from praisonaiagents import main
+    events = []
+    for kind in ("llm_start", "tool_call"):
+        monkeypatch.setitem(main.sync_display_callbacks, kind,
+                            lambda _kind=kind, **kwargs: events.append((_kind, kwargs)))
+    return events
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_llm_start_callback_fires_for_every_request(stub, mode, route, display_events):
+    assert _turn(_agent(route, stub, tools=[_counting_lookup([])]), mode) == "hello"
+    assert [k for k, _ in display_events].count("llm_start") == len(REQUESTS) == 2
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_tool_call_callback_fires_once_per_tool(stub, mode, route, display_events):
+    STATE["tool_rounds"] = 3
+    assert _turn(_agent(route, stub, tools=[_counting_lookup([])]), mode) == "hello"
+    assert [kw.get("tool_name") for k, kw in display_events if k == "tool_call"] == ["lookup"] * 3
 
 
 # --- retrieval ------------------------------------------------------------------------

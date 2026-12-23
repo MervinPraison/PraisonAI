@@ -7364,8 +7364,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'task_id': kwargs.get('task_id'),
                         'execute_tool_fn': execute_stream_tool,
                         'parallel_tool_calls': getattr(getattr(self, "execution", None), "parallel_tool_calls", False),
+                        'max_iterations': self._resolve_max_steps(),
                         'max_tool_calls_per_turn': self._resolve_max_tool_calls(),
                     }
+                    if getattr(self, '_message_steering', None) is not None:
+                        stream_llm_kwargs['steering_drain'] = self._drain_steering_messages
                     stream_llm_kwargs.update(stream_sampling_kwargs)
                     _custom_llm_started = time.time()
                     _custom_llm_tally = []
