@@ -1,9 +1,9 @@
 """Default transport for the opt-in fast path (``PRAISONAI_NATIVE=1``).
 
 Sync requests use ``http.client`` and async requests generally use aiohttp.
-The sync bridge also uses ``http.client`` for direct numeric loopback HTTP,
-sharing the sync connection pool and closing active sockets on cancellation.
-Both follow redirects and keep idle connections the way the openai
+A lone sync caller on the sync bridge (``agent.start()``) also uses
+``http.client``, sharing the sync connection pool: its socket is connected on
+the event loop and shut down if the call is cancelled. Both follow redirects and keep idle connections the way the openai
 SDK's httpx client does, verify TLS against the same roots, and report
 failures as :class:`LLMTransportError` kinds. Imported only when the flag is
 set; ``http.client``, ``ssl`` and aiohttp load on first use.
@@ -15,11 +15,9 @@ supported subset so the caller can use the SDK instead.
 """
 
 import asyncio
-import errno
 import ipaddress
 import os
 import socket
-import sys
 import threading
 import time
 from contextlib import suppress
@@ -319,43 +317,68 @@ class FastTransport:
             for conn, _ in conns:
                 conn.close()
 
-    def _send_once(self, method, url, headers, body, timeout):
-        import http.client
-        parts = urlsplit(url)
+    def _route_key(self, parts):
+        """Pool key for a request: a pooled TLS socket stays with the CA settings that verified it."""
         scheme, host, port = _origin(parts)
+        return scheme, host, port, self._proxy_for(parts), self._ssl_context() if scheme == "https" else None
+
+    @staticmethod
+    def _connection(parts, key, connect_timeout, sock=None):
+        """A connected ``http.client`` connection for ``key``; ``sock`` is an already
+        connected TCP socket to use instead of connecting here (TLS and CONNECT still run here)."""
+        import http.client
+        scheme, _, port, proxy, ctx = key
+        if proxy is not None and scheme == "https":  # CONNECT tunnel, then TLS to the target
+            conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=connect_timeout, context=ctx)
+            conn.set_tunnel(parts.hostname, port, headers={"Proxy-Authorization": proxy[2]} if proxy[2] else None)
+        elif proxy is not None:
+            conn = http.client.HTTPConnection(proxy[0], proxy[1], timeout=connect_timeout)
+        elif scheme == "https":
+            conn = http.client.HTTPSConnection(parts.hostname, port, timeout=connect_timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(parts.hostname, port, timeout=connect_timeout)
+        dial = conn._create_connection
+        if sock is not None:
+            sock.settimeout(connect_timeout)
+            conn._create_connection = lambda *_args, **_kwargs: sock
+        try:
+            conn.connect()
+        except TimeoutError as e:
+            conn.close()
+            raise LLMTransportError("connect_timeout", str(e) or "timed out") from e
+        except OSError as e:
+            conn.close()
+            raise LLMTransportError("connect", str(e)) from e
+        finally:
+            conn._create_connection = dial  # a later reconnect dials normally
+        return conn
+
+    def _send_once(self, method, url, headers, body, timeout, inflight=None, conn=None, sock=None):
+        parts = urlsplit(url)
+        key = self._route_key(parts)
         connect_timeout, read_timeout = timeout
-        proxy = self._proxy_for(parts)
-        ctx = self._ssl_context() if scheme == "https" else None
-        key = (scheme, host, port, proxy, ctx)  # a pooled TLS socket stays with the CA settings that verified it
-        conn = self._checkout(key)
+        if inflight is not None and not inflight.begin():  # cancelled before it started
+            raise LLMTransportError("connect", "cancelled before the request was sent")
+        if conn is None and sock is None:
+            conn = self._checkout(key)
         if conn is None:
-            if proxy is not None and scheme == "https":  # CONNECT tunnel, then TLS to the target
-                conn = http.client.HTTPSConnection(proxy[0], proxy[1], timeout=connect_timeout, context=ctx)
-                conn.set_tunnel(parts.hostname, port, headers={"Proxy-Authorization": proxy[2]} if proxy[2] else None)
-            elif proxy is not None:
-                conn = http.client.HTTPConnection(proxy[0], proxy[1], timeout=connect_timeout)
-            elif scheme == "https":
-                conn = http.client.HTTPSConnection(parts.hostname, port, timeout=connect_timeout, context=ctx)
-            else:
-                conn = http.client.HTTPConnection(parts.hostname, port, timeout=connect_timeout)
-            try:
-                conn.connect()
-            except TimeoutError as e:
-                conn.close()
-                raise LLMTransportError("connect_timeout", str(e) or "timed out") from e
-            except OSError as e:
-                conn.close()
-                raise LLMTransportError("connect", str(e)) from e
+            conn = self._connection(parts, key, connect_timeout, sock)
+        if inflight is not None:
+            conn.auto_open = False  # a connection shut down by a cancel must never redial and resend
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         send_headers = {**_BASE_HEADERS, **headers}
-        if proxy is not None and scheme == "http":  # forward proxy: absolute-form target
+        proxy = key[3]
+        if proxy is not None and key[0] == "http":  # forward proxy: absolute-form target
             target = url.split("#")[0]
             if proxy[2]:
                 send_headers["Proxy-Authorization"] = proxy[2]
         response, data = self._exchange(conn, method, target, send_headers, body, read_timeout)
-        if response.will_close:
+        if inflight is not None and not inflight.finish():  # cancelled meanwhile: socket was shut down
+            conn.close()
+        elif response.will_close:
             conn.close()
         else:
+            conn.auto_open = True
             self._checkin(key, conn)
         response_headers, data = _decoded(response.getheaders(), data)
         return response.status, response_headers, data
@@ -389,88 +412,65 @@ class FastTransport:
 
     # -- async ----------------------------------------------------------------
 
-    async def _asend_bridge_local(self, method, parts, address, headers, body, timeout):
-        import http.client
-
-        connect_timeout, read_timeout = timeout
-        _, host, port = _origin(parts)
-        key = ("http", host, port, None, None)
-        conn = self._checkout(key)
-        if conn is None:
-            conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
-            family = socket.AF_INET if address.version == 4 else socket.AF_INET6
-            sys.audit("http.client.connect", conn, host, port)
+    async def _connect_on_loop(self, parts, key, connect_timeout):
+        """A TCP socket to the request's first hop (the proxy, if any), connected on the
+        event loop so that cancelling the call stops the connect at once."""
+        loop = asyncio.get_running_loop()
+        _, host, port, proxy, _ = key
+        if proxy is not None:
+            host, port = proxy[0], proxy[1]
+        try:
+            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as e:
+            raise LLMTransportError("connect", str(e)) from e
+        error = LLMTransportError("connect", f"no address for {host}")
+        for family, kind, proto, _, address in infos:
+            sock = socket.socket(family, kind, proto)
             try:
-                conn.sock = socket.socket(family, socket.SOCK_STREAM)
-                conn.sock.setblocking(False)
-                await asyncio.wait_for(
-                    asyncio.get_running_loop().sock_connect(conn.sock, (host, port)), connect_timeout
-                )
-                try:
-                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError as e:
-                    if e.errno != errno.ENOPROTOOPT:
-                        raise
+                sock.setblocking(False)
+                await asyncio.wait_for(loop.sock_connect(sock, address), connect_timeout)
+                return sock
             except TimeoutError as e:
-                conn.close()
-                raise LLMTransportError("connect_timeout", str(e) or "timed out") from e
+                sock.close()
+                error = LLMTransportError("connect_timeout", str(e) or "timed out")
             except OSError as e:
-                conn.close()
-                raise LLMTransportError("connect", str(e)) from e
+                sock.close()
+                error = LLMTransportError("connect", str(e))
             except BaseException:
-                conn.close()
+                sock.close()
                 raise
+        raise error
 
-        sock = conn.sock
-        # This connection belongs to one call until its exchange has finished.
-        # A cancelled or already-closed connection may never start a new send.
-        conn.auto_open = False
-        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    async def _asend_threaded_once(self, method, url, headers, body, timeout):
+        parts = urlsplit(url)
+        key = self._route_key(parts)
+        conn = self._checkout(key)
+        sock = None if conn is not None else await self._connect_on_loop(parts, key, timeout[0])
         try:
-            response, data = await asyncio.to_thread(
-                self._exchange, conn, method, target, {**_BASE_HEADERS, **headers}, body, read_timeout
-            )
-        except BaseException as e:
-            if isinstance(e, asyncio.CancelledError):
-                # Close alone does not interrupt a blocking socket read.
-                with suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-            conn.close()
+            inflight = _Inflight(conn.sock if conn is not None else sock)
+        except OSError:
+            (conn or sock).close()
             raise
-
-        if response.will_close:
-            conn.close()
-        else:
-            conn.auto_open = True
-            self._checkin(key, conn)
-        return response.status, response.getheaders(), data
-
-    @staticmethod
-    def _bridge_address(parts, proxy, timeout):
-        if parts.scheme != "http" or proxy is not None:
-            return None
-        if any(t is None or not 0 < t < float("inf") for t in timeout):
-            return None
         try:
-            address = ipaddress.ip_address(parts.hostname or "")
-        except ValueError:
-            return None
-        return address if address.is_loopback and "%" not in str(address) else None
+            return await asyncio.to_thread(
+                self._send_once, method, url, headers, body, timeout, inflight, conn, sock)
+        except asyncio.CancelledError:
+            # Close alone does not interrupt a blocking read in the worker thread.
+            if not inflight.cancel():  # the worker never started: nobody else will close these
+                (conn or sock).close()
+            raise
+        finally:
+            inflight.close()
 
     async def asend(self, method, url, headers, json_body, timeout):
-        if not _sync_caller_alone():
+        # A lone sync caller (agent.start()) runs the sync client in a thread instead of
+        # loading aiohttp. Only with finite timeouts, so that every worker thread ends
+        # by itself too, whatever a cancel could not reach.
+        if not _sync_caller_alone() or any(t is None or not 0 < t < float("inf") for t in timeout):
             return await self._asend_aiohttp(method, url, headers, json_body, timeout)
-
         body = json_body
-        for hops in range(_MAX_REDIRECTS + 1):
-            parts = urlsplit(url)
-            address = self._bridge_address(parts, self._proxy_for(parts), timeout)
-            if address is None:
-                return await self._asend_aiohttp(method, url, headers, body, timeout, _MAX_REDIRECTS - hops)
-            status, response_headers, data = await self._asend_bridge_local(
-                method, parts, address, headers, body, timeout
-            )
-            response_headers, data = _decoded(response_headers, data)
+        for _ in range(_MAX_REDIRECTS + 1):
+            status, response_headers, data = await self._asend_threaded_once(method, url, headers, body, timeout)
             nxt = _redirect(method, url, headers, body, status, response_headers)
             if nxt is None:
                 return status, response_headers, data
@@ -544,6 +544,48 @@ def _discard(session):
             connector._close()
         except Exception:  # noqa: BLE001 - best effort on a dead loop
             logger.debug("Could not close a fast-path session", exc_info=True)
+
+
+class _Inflight:
+    """Lets a cancel on the event loop stop one threaded send at once.
+
+    It holds a duplicate of the connection's socket for the whole call: a TLS wrap
+    detaches the original socket object, but a shutdown of the duplicate still ends
+    the shared connection, so the worker's blocking handshake, read or write fails
+    at once and it closes the connection. The worker's own socket objects are never
+    touched from the event loop thread."""
+
+    __slots__ = ("_lock", "_dup", "_started", "_done", "_cancelled")
+
+    def __init__(self, sock):
+        self._lock = threading.Lock()
+        self._dup = socket.socket(sock.family, sock.type, sock.proto, fileno=socket.dup(sock.fileno()))
+        self._started = self._done = self._cancelled = False
+
+    def begin(self):
+        """Called by the worker before it uses the connection; False if already cancelled."""
+        with self._lock:
+            self._started = True
+            return not self._cancelled
+
+    def finish(self):
+        """Called by the worker once the exchange is over; False if it was cancelled meanwhile."""
+        with self._lock:
+            self._done = True
+            return not self._cancelled
+
+    def cancel(self):
+        """Stop the worker's connection if it is in use; True if the worker had started."""
+        with self._lock:
+            self._cancelled = True
+            if self._started and not self._done:
+                with suppress(OSError):
+                    self._dup.shutdown(socket.SHUT_RDWR)
+            return self._started
+
+    def close(self):
+        with self._lock:
+            self._dup.close()
 
 
 def _reusable(conn):
