@@ -167,6 +167,27 @@ pub(super) fn reply_too_large() -> LlmFailure {
     )
 }
 
+/// Warn about credentials that go over plain http to another host. They are not
+/// refused: gateways on private networks are often set up so.
+pub(crate) fn warn_if_unencrypted(url: &Url) {
+    // Once per process, because some callers come here for every request.
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() == "http" && !is_loopback(host) {
+        WARNED.call_once(|| {
+            tracing::warn!(
+                host,
+                "credentials are sent without encryption; use https unless you trust the network"
+            );
+        });
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Read the start of an error body. Never fails: the status is already known,
 /// so a body that is slow, cut or endless only costs detail.
 pub(super) async fn read_error_body(response: &mut Response, limit: Duration) -> Vec<u8> {
@@ -189,6 +210,21 @@ pub(super) async fn read_error_body(response: &mut Response, limit: Duration) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_machine_is_loopback() {
+        for (url, expected) in [
+            ("http://localhost:1/v1", true),
+            ("http://127.0.0.1/", true),
+            ("http://[::1]:8/", true),
+            ("http://gateway.lan/", false),
+            ("http://10.0.0.1/", false),
+            ("http://localhost.example.com/", false),
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(is_loopback(url.host_str().unwrap()), expected, "{url}");
+        }
+    }
 
     #[test]
     fn endpoint_is_built_from_the_base_url() {

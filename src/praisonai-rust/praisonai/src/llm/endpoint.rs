@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::failure::{failure_from_response, redact, sanitize, ResponseMeta};
 use super::http::{
     api_url, http_client, is_openai_host, read_reply, resolve_base_url, transport_failure,
+    warn_if_unencrypted,
 };
 use crate::error::{LlmErrorKind, LlmFailure};
 
@@ -63,16 +64,8 @@ impl Endpoint {
                 Some(value)
             }
         };
-        if key.is_some() && url.scheme() == "http" && !is_loopback(&url) {
-            // Not refused: gateways on private networks are often set up so.
-            // Once, because this runs for every call.
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!(
-                    host = url.host_str(),
-                    "the API key is sent without encryption; use https unless you trust the network"
-                );
-            });
+        if key.is_some() {
+            warn_if_unencrypted(&url);
         }
         Ok(Self {
             client: http_client(connect_timeout).map_err(transport_failure)?,
@@ -140,12 +133,6 @@ impl Endpoint {
         let reply = deadline.enforce(WHAT, read_whole(response, parse)).await;
         reply.map_err(|failure| redact(failure, self.key()))
     }
-}
-
-fn is_loopback(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
-    host == "localhost" || address.is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Read a reply, up to a size limit. Failures keep the response's details.

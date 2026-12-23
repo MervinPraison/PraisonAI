@@ -35,7 +35,7 @@ pub(crate) use endpoint::{Deadline, Endpoint};
 pub(crate) use failure::{failure_from_error, failure_from_response, find_error, sanitize};
 pub(crate) use http::{
     http_client, is_openai_host, printable_url, read_reply, resolve_base_url, transport_failure,
-    DEFAULT_CONNECT_TIMEOUT,
+    warn_if_unencrypted, DEFAULT_CONNECT_TIMEOUT,
 };
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
