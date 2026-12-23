@@ -29,7 +29,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, RunOutput, ToolCallRecord};
 use crate::display;
 use crate::error::{AgentFailure, Error, Result};
 use crate::handoff::{self, ContextPolicy, Handoff, HandoffConfig};
@@ -149,6 +149,9 @@ struct Runner {
     context: WorkflowContext,
     verbose: bool,
     max_parallel: usize,
+    /// Tool calls of the agents that succeeded. An agent that failed has its own
+    /// in its error.
+    tool_calls: Vec<ToolCallRecord>,
 }
 
 impl Runner {
@@ -162,24 +165,24 @@ impl Runner {
             context,
             verbose: false,
             max_parallel: DEFAULT_MAX_PARALLEL,
+            tool_calls: Vec::new(),
         };
         (runner, task)
     }
 
     fn finish(self, outcome: Result<String>) -> WorkflowRun {
         WorkflowRun {
-            outcome,
+            outcome: outcome.map_err(|error| with_effects(error, self.tool_calls)),
             context: self.context,
         }
     }
 
     /// Run one agent without recording it.
-    async fn ask(&self, agent: &Agent, prompt: &str) -> Result<String> {
+    async fn ask(&self, agent: &Agent, prompt: &str) -> Result<RunOutput> {
         self.report(|| display::display_generating(agent.name(), "started"));
         let outcome = handoff::run_contained(agent, prompt).await;
-        let outcome = outcome.map(|output| output.content);
         self.report(|| match &outcome {
-            Ok(output) => display::display_interaction(agent.name(), output, None),
+            Ok(output) => display::display_interaction(agent.name(), &output.content, None),
             Err(error) => display::display_error(Some(agent.name()), &error.to_string()),
         });
         outcome
@@ -198,8 +201,12 @@ impl Runner {
     fn record(
         &mut self,
         agent: &Agent,
-        outcome: Result<String>,
+        outcome: Result<RunOutput>,
     ) -> std::result::Result<String, AgentFailure> {
+        let outcome = outcome.map(|output| {
+            self.tool_calls.extend(output.tool_calls);
+            output.content
+        });
         self.context.add_result(match &outcome {
             Ok(output) => StepResult::success(agent.name(), output),
             Err(error) => StepResult::failure(agent.name(), error.to_string()),
@@ -236,6 +243,29 @@ impl Runner {
         } else {
             Err(Error::AgentFailures(failures))
         }
+    }
+}
+
+/// Say in the error of a failed workflow that agents which succeeded had started
+/// tools, so that nobody runs it again, and with it their effects, unaware.
+fn with_effects(error: Error, tool_calls: Vec<ToolCallRecord>) -> Error {
+    if !tool_calls.iter().any(|call| call.started) {
+        return error;
+    }
+    match error {
+        Error::AgentFailures(mut failures) => {
+            for failure in &mut failures {
+                failure.others_had_effects = true;
+            }
+            Error::AgentFailures(failures)
+        }
+        other => Error::RunInterrupted {
+            source: Box::new(other),
+            run: Box::new(RunOutput {
+                tool_calls,
+                ..RunOutput::default()
+            }),
+        },
     }
 }
 
@@ -760,7 +790,7 @@ mod tests {
     use crate::error::{LlmErrorKind, LlmFailure};
     use crate::handoff::tests::SlowProvider;
     use crate::llm::{LlmProvider, LlmResponse, Message, MockLlmProvider, ToolCall};
-    use crate::tools::ToolDefinition;
+    use crate::tools::{FunctionTool, ToolDefinition};
     use std::sync::atomic::Ordering;
 
     fn mock(replies: &[&str]) -> Arc<MockLlmProvider> {
@@ -884,6 +914,42 @@ mod tests {
             team.start("go").await.unwrap(),
             "## a\nMock response\n\n## b\nMock response"
         );
+    }
+
+    /// Running it again would repeat what the tools of the first agent did.
+    #[tokio::test]
+    async fn a_failure_after_another_agents_tools_is_not_retryable() {
+        let payer = || {
+            let llm = mock(&["", "paid"]);
+            llm.add_tool_calls(vec![ToolCall::new("1", "pay", "{}")]);
+            let pay = FunctionTool::new("pay", "", serde_json::json!({"type": "object"}), |_| {
+                std::future::ready(Ok("ok".into()))
+            });
+            let payer = Agent::new().name("payer").llm_provider(llm).tool(pay);
+            payer.build().unwrap()
+        };
+        let failing = || {
+            let llm = mock(&[]);
+            llm.add_error(rate_limited());
+            agent("writer", &llm)
+        };
+        for process in [Process::Sequential, Process::Parallel] {
+            let team = AgentTeam::new().agent(payer()).agent(failing());
+            let error = team.process(process).build().start("go").await.unwrap_err();
+            assert!(error.llm_failure().unwrap().kind.is_retryable());
+            assert!(error.has_effects() && !error.is_retryable(), "{error}");
+        }
+
+        let flow = AgentFlow::new()
+            .step(FlowStep::Agent(Arc::new(payer())))
+            .step(FlowStep::Route(Route {
+                condition: Box::new(|_| panic!("bug")),
+                if_true: Arc::new(failing()),
+                if_false: None,
+            }));
+        let error = flow.run("go").await.unwrap_err();
+        assert!(error.has_effects(), "{error}");
+        assert_eq!(error.partial_run().unwrap().tool_calls.len(), 1);
     }
 
     #[tokio::test]

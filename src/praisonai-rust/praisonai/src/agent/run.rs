@@ -29,7 +29,7 @@ use super::{as_tool, AgentConfig};
 use crate::context::drop_incomplete_tool_turns;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::guardrails::GuardrailVerdict;
-use crate::hooks::{HookEvent, HookInput};
+use crate::hooks::{HookEvent, HookInput, IS_REASONING};
 use crate::llm::{LlmEvent, LlmProvider, LlmResponse, Message, ToolCall, Usage};
 use crate::memory::Memory;
 use crate::tools::{validate_tool_name, Tool, ToolDefinition, ToolRegistry, ToolResult};
@@ -113,18 +113,17 @@ impl Engine {
         self.controls.check_request(about, messages, tools).await
     }
 
-    /// After each model reply, before it is used. May change its text. An
-    /// error ends the run.
+    /// After each model reply, before it is used. May change its text and its
+    /// reasoning, which is stored and sent again too. An error ends the run.
     async fn after_model(&self, reply: &mut LlmResponse) -> Result<()> {
         let event = HookEvent::AfterLlm;
+        let about = || self.about(event);
         let text = std::mem::take(&mut reply.content);
-        reply.content = self
-            .controls
-            .check_text(event, || self.about(event), text.clone())
-            .await?;
-        if reply.content != text {
-            // It may repeat what was taken out of the text.
-            reply.reasoning_content = None;
+        reply.content = self.controls.check_text(event, about, text).await?;
+        if let Some(reasoning) = reply.reasoning_content.take().filter(|r| !r.is_empty()) {
+            let about = || about().with_extra(IS_REASONING, true.into());
+            let checked = self.controls.check_text(event, about, reasoning).await?;
+            reply.reasoning_content = Some(checked);
         }
         Ok(())
     }
@@ -291,7 +290,8 @@ impl Engine {
                         // Providers reject an empty message, and once stored it
                         // would be part of every later request.
                         if !content.trim().is_empty() {
-                            // Reasoning may repeat what a check took out.
+                            // Checks of the answer do not see the reasoning,
+                            // which may repeat what they took out.
                             let unchanged = content == reply.content;
                             let mut answer = Message::assistant(content);
                             answer.reasoning_content =

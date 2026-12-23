@@ -172,6 +172,8 @@ fn mock_server_process() {
                 send(json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {}}));
                 send(json!({"jsonrpc": "2.0", "id": 999_999, "result": "nobody asked"}));
             }
+            Some(_) if mode == "odd" => answer(id, json!(true)),
+            Some("prompts/get") if mode == "odd items" => answer(id, json!({"messages": [true]})),
             Some("notifications/cancelled") => cancelled.push(params["requestId"].clone()),
             Some("tools/list") if mode == "loop" => {
                 answer(id, json!({"tools": [], "nextCursor": "again"}));
@@ -319,6 +321,24 @@ async fn test_mcp_call_tool() {
     let error = call(&mcp, "nope", json!({})).await.unwrap_err();
     assert!(error.to_string().contains("Unknown tool"), "{error}");
     assert!(call(&mcp, "echo", json!([1])).await.is_err());
+}
+
+/// Valid JSON-RPC, but no MCP result.
+#[tokio::test]
+async fn answers_of_the_wrong_shape_are_errors() {
+    fn unusable<T>(answer: Result<T>) {
+        let error = answer.err().unwrap();
+        assert!(error.to_string().contains("unusable answer"), "{error}");
+    }
+    let mcp = connect_mock("odd").await;
+    unusable(call(&mcp, "echo", json!({})).await);
+    unusable(mcp.list_tools().await);
+    unusable(mcp.read_resource_parts("mem://a").await);
+    unusable(mcp.get_prompt("greet", HashMap::new()).await);
+
+    let mcp = connect_mock("odd items").await;
+    let text = mcp.get_prompt("greet", HashMap::new()).await.unwrap();
+    assert_eq!(text, "[untyped content is not supported]");
 }
 
 #[tokio::test]

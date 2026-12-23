@@ -65,6 +65,11 @@ pub const TOOL_RESULT: &str = "tool_result";
 /// Key in [`HookInput::extra`] that holds the message list on `BeforeLlm`.
 pub const MESSAGES: &str = "messages";
 
+/// Key in [`HookInput::extra`] that is `true` on `AfterLlm` when `message` is
+/// not the text of the reply but the model's reasoning behind it. That is not
+/// shown, but stored and sent back to the model.
+pub const IS_REASONING: &str = "is_reasoning";
+
 /// How long one hook may take unless [`HookRegistry::with_timeout`] says
 /// otherwise. Same as the Python SDK.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -79,7 +84,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// | `BeforeTool` | `tool_name`, `tool_args` | argument names, merged into `tool_args` |
 /// | `AfterTool` | `tool_name`, `tool_args`, `extra["tool_result"]` | `tool_result` |
 /// | `BeforeLlm` | `extra["messages"]` | `messages` |
-/// | `AfterLlm` | `message` (the reply text) | `message` |
+/// | `AfterLlm` | `message` (the reply text, or its reasoning: see [`IS_REASONING`]) | `message` |
 /// | `BeforeAgent` | `message` (the prompt) | `message` |
 /// | `AfterAgent` | `message` (the answer) | `message` |
 ///

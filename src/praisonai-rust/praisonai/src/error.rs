@@ -113,6 +113,9 @@ pub struct AgentFailure {
     pub agent: String,
     /// The agent's own error.
     pub error: Error,
+    /// Whether agents that succeeded in the same workflow run had started tools.
+    /// Running the workflow again can then repeat what those did.
+    pub others_had_effects: bool,
 }
 
 impl AgentFailure {
@@ -121,6 +124,7 @@ impl AgentFailure {
         Self {
             agent: agent.into(),
             error,
+            others_had_effects: false,
         }
     }
 }
@@ -130,7 +134,11 @@ fn describe_failures(failures: &[AgentFailure]) -> String {
         .iter()
         .map(|f| format!("agent {} failed: {}", f.agent, f.error))
         .collect();
-    each.join("; ")
+    let mut text = each.join("; ");
+    if failures.iter().any(|f| f.others_had_effects) {
+        text.push_str(" (tools of other agents had already run)");
+    }
+    text
 }
 
 /// Main error type for PraisonAI Core
@@ -292,11 +300,13 @@ impl Error {
         }
     }
 
-    /// Whether an agent run started tools before it failed. Repeating the
-    /// prompt can then repeat what they did.
+    /// Whether an agent run, or any agent of a workflow, started tools before
+    /// the failure. Repeating the prompt can then repeat what they did.
     pub fn has_effects(&self) -> bool {
         match self {
-            Self::AgentFailures(failures) => failures.iter().any(|f| f.error.has_effects()),
+            Self::AgentFailures(failures) => failures
+                .iter()
+                .any(|f| f.others_had_effects || f.error.has_effects()),
             Self::WithContext { source, .. } => source.has_effects(),
             _ => (self.partial_run()).is_some_and(|run| run.tool_calls.iter().any(|c| c.started)),
         }

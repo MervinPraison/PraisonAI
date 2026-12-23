@@ -326,8 +326,8 @@ impl MCP {
         let several = messages.len() > 1;
         let texts: Vec<_> = messages
             .into_iter()
-            .map(|mut message| {
-                let text = MCPContent::from_wire(message["content"].take()).to_text();
+            .map(|message| {
+                let text = MCPContent::from_wire(message["content"].clone()).to_text();
                 match message["role"].as_str() {
                     Some(role) if several => format!("{role}: {text}"),
                     _ => text,

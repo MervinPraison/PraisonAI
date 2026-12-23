@@ -173,7 +173,11 @@ impl Session {
         match answer {
             Ok(answer) => {
                 cancel.armed = false;
-                answer
+                // Every MCP result is an object. Its readers rely on that.
+                answer.and_then(|result| match result {
+                    Value::Object(_) => Ok(result),
+                    _ => Err(Error::tool(format!("{method}: unusable answer")).into()),
+                })
             }
             Err(_) => Err(self.timed_out(method).into()),
         }

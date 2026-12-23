@@ -81,7 +81,7 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     /// The model's reasoning behind an assistant message, returned to the
-    /// provider unchanged. DeepSeek rejects a conversation with tools without it.
+    /// provider as it came or as `AfterLlm` hooks left it. DeepSeek rejects a conversation with tools without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }

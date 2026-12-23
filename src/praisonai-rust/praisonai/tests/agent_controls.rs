@@ -17,8 +17,10 @@ use praisonai::guardrails::{
     GuardrailResult, LengthGuardrail,
 };
 use praisonai::hooks::{HookEvent, HookInput, HookRegistry, HookResult, MESSAGES, TOOL_RESULT};
+use praisonai::llm::{LlmProvider, LlmResponse};
 use praisonai::policy::{PolicyAction, PolicyEngine, PolicyRule};
 use praisonai::skills::SkillProperties;
+use praisonai::tools::ToolDefinition;
 use praisonai::{
     Agent, AgentBuilder, AgentEvent, Error, FunctionTool, InMemorySessionStore, LlmConfig,
     LlmErrorKind, Memory, MemoryConfig, Message, MockLlmProvider, Role, Session, Tool, ToolCall,
@@ -500,6 +502,57 @@ async fn a_policy_redacts_everything_that_passes_through() {
     assert_eq!(history[0].content, "what is [X]?");
     let everything = format!("{}{:?}", as_text(&history), llm.requests());
     assert!(!everything.contains("zebra"), "{everything}");
+}
+
+/// Answers with reasoning: first with a tool call, then with "done".
+struct Reasoning(Arc<MockLlmProvider>);
+
+#[async_trait::async_trait]
+impl LlmProvider for Reasoning {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> praisonai::Result<LlmResponse> {
+        let mut reply = self.0.chat(messages, tools).await?;
+        reply.reasoning_content = Some("the user said zebra".into());
+        Ok(reply)
+    }
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> praisonai::Result<Box<dyn futures::Stream<Item = praisonai::Result<String>> + Send + Unpin>>
+    {
+        self.0.chat_stream(messages, tools).await
+    }
+    fn model(&self) -> &str {
+        "reasoning"
+    }
+}
+
+/// It is stored and sent again, also when the text beside it is harmless.
+#[tokio::test]
+async fn a_policy_covers_the_reasoning() {
+    let llm = calling("t", json!({}));
+    let build = |rule: PolicyRule| {
+        let agent = Agent::new().llm_provider(Arc::new(Reasoning(llm.clone())));
+        agent.policy(policy([rule])).tool(echo("t").0).build().unwrap()
+    };
+    let agent = build(redact("zebra"));
+    agent.chat("go").await.unwrap();
+
+    let history = agent.history().await.unwrap();
+    for message in [&history[1], &history[3]] {
+        let reasoning = message.reasoning_content.as_deref();
+        assert_eq!(reasoning, Some("the user said [X]"));
+    }
+    assert!(!format!("{:?}", llm.requests()).contains("zebra"));
+
+    let block = PolicyRule::new("no").keyword("zebra").action(PolicyAction::Block);
+    let agent = build(block);
+    agent.chat("go").await.unwrap_err();
+    assert!(agent.history().await.unwrap().is_empty());
 }
 
 #[tokio::test]
