@@ -9,6 +9,8 @@ operator explicitly grants ``allow_conversation``. Non-conversation hooks
 (tools/channels/utilities) are unaffected.
 """
 
+import pytest
+
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo, PluginHook
 from praisonaiagents.plugins.manager import (
     PluginManager,
@@ -209,24 +211,31 @@ class GuardrailPlugin(Plugin):
         return "REDACTED"
 
 
-def test_ungranted_conversation_hook_is_reported_and_warned(monkeypatch):
+@pytest.fixture
+def warnings(monkeypatch):
     from praisonaiagents.plugins import manager as manager_module
 
+    captured = []
+    monkeypatch.setattr(
+        manager_module.logger, "warning",
+        lambda msg, *args, **kw: captured.append(msg % args),
+    )
+    return captured
+
+
+def test_ungranted_conversation_hook_is_warned_once(warnings):
     manager = PluginManager()
     manager.register(GuardrailPlugin())
 
-    # Declared surfaces are reviewable before any dispatch.
-    assert manager.requested_but_ungranted() == {"guard": ["after_llm", "before_llm"]}
-
-    warnings = []
-    monkeypatch.setattr(
-        manager_module.logger, "warning",
-        lambda msg, *args, **kw: warnings.append(msg % args),
-    )
     assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "secret"
     manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={})
     inert = [w for w in warnings if "after_llm" in w and "inert" in w]
     assert len(inert) == 1  # warned once, not on every call
+
+    # New options start a new round of warnings.
+    manager.set_plugin_options({"guard": {"allow_surfaces": ["before_llm"]}})
+    manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={})
+    assert len([w for w in warnings if "after_llm" in w and "inert" in w]) == 2
 
 
 def test_per_surface_grant_allows_only_listed_hook():
@@ -238,7 +247,6 @@ def test_per_surface_grant_allows_only_listed_hook():
     messages = [{"role": "user", "content": "hi"}]
     assert manager.execute_hook(PluginHook.BEFORE_LLM, messages, {}) == messages
     assert not manager._granted_conversation_access("guard")
-    assert manager.requested_but_ungranted() == {"guard": ["before_llm"]}
 
     registry = HookRegistry()
     manager.wire_into_hook_registry(registry)
@@ -251,15 +259,73 @@ def test_allow_conversation_shorthand_still_grants_everything():
     manager.register(GuardrailPlugin())
     manager.set_plugin_options({"guard": {"allow_conversation": True}})
 
-    assert manager.requested_but_ungranted() == {}
+    assert manager._granted_conversation_access("guard")
+    assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "REDACTED"
 
 
-def test_invalid_surface_entry_is_ignored():
+@pytest.mark.parametrize(
+    ("value", "expected_warnings"),
+    [
+        (["before_tool", "bogus"], 2),
+        ([None, {"after_llm": True}], 2),
+        (True, 1),
+        (3, 1),
+        ({"after_llm": True}, 1),
+        ([], 0),
+        (None, 0),
+    ],
+)
+def test_invalid_surfaces_grant_nothing_and_warn_once(warnings, value, expected_warnings):
     manager = PluginManager()
     manager.register(GuardrailPlugin())
-    manager.set_plugin_options({"guard": {"allow_surfaces": ["before_tool", "bogus"]}})
+    manager.set_plugin_options({"guard": {"allow_surfaces": value}})
 
+    for _ in range(3):
+        assert manager.execute_hook(PluginHook.AFTER_LLM, "secret", usage={}) == "secret"
+    registry = HookRegistry()
+    manager.wire_into_hook_registry(registry)
+
+    assert not registry.has_hooks(HookEvent.AFTER_LLM)
     assert manager._granted_surfaces("guard") == frozenset()
+    assert len([w for w in warnings if "allow_surfaces" in w and "ignored" in w]) == expected_warnings
+
+
+def test_single_surface_name_and_merged_options():
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    manager.set_plugin_options({"guard": {"allow_surfaces": " After_LLM "}})
+    manager.set_plugin_options({"other": {"allow_surfaces": ["before_llm"]}}, replace=False)
+
+    assert manager._granted_surfaces("guard") == {PluginHook.AFTER_LLM}
+    assert manager._granted_surfaces("other") == {PluginHook.BEFORE_LLM}
+
+    # Replacing the options drops the earlier grants.
+    manager.set_plugin_options({})
+    assert manager._granted_surfaces("guard") == frozenset()
+
+
+def test_plugin_registry_lists_granted_surfaces(monkeypatch):
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    from praisonaiagents import plugins
+    from praisonaiagents.plugins import discovery, manager as manager_module
+
+    manager = PluginManager()
+    manager.register(GuardrailPlugin())
+    manager.set_plugin_options({
+        name: {"allow_surfaces": ["before_llm", "after_llm"]}
+        for name in ("guard", "installed", "on_disk")
+    })
+    monkeypatch.setattr(manager_module, "get_plugin_manager", lambda: manager)
+    monkeypatch.setattr(metadata, "entry_points", lambda **_: [SimpleNamespace(name="installed")])
+    monkeypatch.setattr(discovery, "discover_plugins", lambda: [{"name": "on_disk"}])
+
+    entries = {e["name"]: e for e in plugins.get_plugin_registry()}
+
+    for name in ("guard", "installed", "on_disk"):
+        assert entries[name]["granted_surfaces"] == ["after_llm", "before_llm"]
+        assert entries[name]["conversation_granted"] is False
 
 
 def test_ungranted_tool_only_plugin_unaffected():

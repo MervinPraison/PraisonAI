@@ -348,7 +348,8 @@ def get_plugin_registry() -> list:
 
     Each entry is a dict with ``name``, ``version``, ``source``
     (``entry_point`` | ``registered`` | ``single_file``), ``enabled`` state,
-    ``hooks`` and ``description``. Enabled state reflects both the live manager
+    ``hooks``, ``description`` and ``granted_surfaces`` (the conversation hooks
+    the plugin may use; ``conversation_granted`` means all of them). Enabled state reflects both the live manager
     and the persisted config allow-list, so a truthful CLI can render it
     without a running agent.
 
@@ -388,6 +389,9 @@ def get_plugin_registry() -> list:
                     return True
         return False
 
+    def _granted(name) -> list:
+        return sorted(h.value for h in manager._granted_surfaces(name))
+
     entries: list = []
     seen: set = set()
 
@@ -412,6 +416,7 @@ def get_plugin_registry() -> list:
             "hooks": hooks,
             "requests_conversation": _requests_conversation(declared),
             "conversation_granted": manager._granted_conversation_access(name),
+            "granted_surfaces": _granted(name),
         })
 
     # 2. Entry-point plugins present on the system but not yet loaded, so
@@ -441,6 +446,7 @@ def get_plugin_registry() -> list:
                 "hooks": [],
                 "requests_conversation": None,
                 "conversation_granted": manager._granted_conversation_access(ep.name),
+                "granted_surfaces": _granted(ep.name),
             })
     except Exception as e:
         import logging
@@ -466,6 +472,7 @@ def get_plugin_registry() -> list:
                 "path": meta.get("path"),
                 "requests_conversation": _requests_conversation(single_hooks),
                 "conversation_granted": manager._granted_conversation_access(name),
+                "granted_surfaces": _granted(name),
             })
     except Exception as e:
         import logging

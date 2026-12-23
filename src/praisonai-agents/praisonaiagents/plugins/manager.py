@@ -248,7 +248,9 @@ class PluginManager:
         # Per-plugin option maps sourced from the unified project config,
         # delivered to each plugin's on_config hook. {plugin_name: options}.
         self._plugin_options: Dict[str, Dict[str, Any]] = {}
-        # Conversation hooks dropped by the capability gate: {plugin_name: {hook}}.
+        # Conversation hooks each plugin's options grant: {plugin_name: {hook}}.
+        self._option_surfaces: Dict[str, frozenset] = {}
+        # Blocked conversation hooks already warned about: {plugin_name: {hook}}.
         self._ungranted_hooks: Dict[str, set] = {}
         self._configuration_started = False
         self._lock = threading.RLock()  # Thread safety for multi-agent environments
@@ -488,17 +490,22 @@ class PluginManager:
         """
         if not isinstance(options_by_name, dict):
             return
+        new_options = {
+            name: dict(opts)
+            for name, opts in options_by_name.items()
+            if isinstance(opts, dict)
+        }
+        # Parse grants here, not at dispatch, so a bad entry warns once.
+        new_surfaces = {
+            name: self._parse_surfaces(name, opts) for name, opts in new_options.items()
+        }
         with self._lock:
-            if replace:
-                self._plugin_options = {
-                    name: dict(opts)
-                    for name, opts in options_by_name.items()
-                    if isinstance(opts, dict)
-                }
-            else:
-                for name, opts in options_by_name.items():
-                    if isinstance(opts, dict):
-                        self._plugin_options[name] = dict(opts)
+            if not replace:
+                new_options = {**self._plugin_options, **new_options}
+                new_surfaces = {**self._option_surfaces, **new_surfaces}
+            self._plugin_options = new_options
+            self._option_surfaces = new_surfaces
+            self._ungranted_hooks.clear()
 
     def get_plugin_options(self, name: str) -> Dict[str, Any]:
         """Return the configured option map for a plugin (empty if none)."""
@@ -659,30 +666,39 @@ class PluginManager:
         plugin = self._plugins.get(name)
         if plugin is not None and _is_first_party(plugin):
             return CONVERSATION_HOOKS
-        options = self._plugin_options.get(name) or {}
+        return self._option_surfaces.get(name, frozenset())
+
+    @staticmethod
+    def _parse_surfaces(name: str, options: Dict[str, Any]) -> frozenset:
+        """Conversation hooks granted by one plugin's options; warns on bad entries."""
         if options.get("allow_conversation") is True:
             return CONVERSATION_HOOKS
-        surfaces = options.get("allow_surfaces") or []
+        surfaces = options.get("allow_surfaces")
+        if surfaces is None:
+            return frozenset()
         if isinstance(surfaces, str):
             surfaces = [surfaces]
+        if not isinstance(surfaces, (list, tuple, set, frozenset)):
+            logger.warning(
+                "Plugin %r: allow_surfaces must be a list of hook names, not %s; "
+                "ignored", name, type(surfaces).__name__,
+            )
+            return frozenset()
         granted = set()
         for surface in surfaces:
-            value = getattr(surface, "value", surface)
-            try:
-                hook = PluginHook(str(value).strip().lower())
-            except ValueError:
-                hook = None
-            if hook in CONVERSATION_HOOKS:
-                granted.add(hook)
-            else:
+            value = str(getattr(surface, "value", surface)).strip().lower()
+            hook = next((h for h in CONVERSATION_HOOKS if h.value == value), None)
+            if hook is None:
                 logger.warning(
                     "Plugin %r: allow_surfaces entry %r is not a conversation "
                     "hook; ignored", name, surface,
                 )
+            else:
+                granted.add(hook)
         return frozenset(granted)
 
     def _note_ungranted(self, name: str, hook: Any) -> None:
-        """Record and warn (once) that a requested conversation hook is inert."""
+        """Warn once that a plugin's conversation hook is blocked."""
         hook = PluginHook(getattr(hook, "value", hook))
         with self._lock:
             dropped = self._ungranted_hooks.setdefault(name, set())
@@ -694,32 +710,6 @@ class PluginManager:
             "hook is inert. Grant it with plugins.%s.allow_surfaces: [%s]",
             name, hook.value, name, hook.value,
         )
-
-    def requested_but_ungranted(self) -> Dict[str, List[str]]:
-        """Conversation hooks each plugin requested but may not use.
-
-        Combines the hooks declared in ``PluginInfo.hooks`` with any hook that
-        was dropped at dispatch or wiring time. Returns
-        ``{plugin_name: [hook_value, ...]}`` for review by operators and tools.
-        """
-        with self._lock:
-            names = list(self._plugins)
-            dropped = {n: set(h) for n, h in self._ungranted_hooks.items()}
-        report: Dict[str, List[str]] = {}
-        for name in names:
-            plugin = self._plugins.get(name)
-            if plugin is None:
-                continue
-            try:
-                declared = set(plugin.info.hooks or [])
-            except Exception:
-                logger.debug("Could not read hooks of plugin %r", name, exc_info=True)
-                declared = set()
-            requested = (declared & CONVERSATION_HOOKS) | dropped.get(name, set())
-            missing = requested - self._granted_surfaces(name)
-            if missing:
-                report[name] = sorted(h.value for h in missing)
-        return report
 
     def get_plugin(self, name: str) -> Optional[Plugin]:
         """Get a plugin by name."""
