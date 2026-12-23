@@ -1140,6 +1140,21 @@ class TestPreserveSystemFalse:
         ]))
         assert any("EARLIER-FACT" in m["content"] for m in compacted)
 
+    def test_llm_no_older_activity_does_not_duplicate_summary(self):
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=True, preserve_recent=3)
+        compactor._previous_summary = "EARLIER-FACT"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "content": "EARLIER-FACT", "_compacted": True},
+            {"role": "user", "content": "a " + "x" * 200},
+            {"role": "assistant", "content": "b " + "y" * 200},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert sum("EARLIER-FACT" in m["content"] for m in compacted) == 1
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

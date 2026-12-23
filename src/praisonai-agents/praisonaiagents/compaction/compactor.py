@@ -1365,7 +1365,7 @@ class ContextCompactor:
                 self._previous_summary = summary
                 summary_written = True
         elif (self._used_previous_summary and self._previous_summary
-                and not any(m.get("_compacted") for m in recent)):
+                and not any(m.get("_compacted") for m in result + recent)):
             # No older activity: retain the previous summary instead of
             # dropping it with the older slice.
             result.append({
