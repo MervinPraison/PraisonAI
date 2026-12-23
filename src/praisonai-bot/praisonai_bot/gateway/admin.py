@@ -593,13 +593,13 @@ class _GatewayConfigVersionHealthCheck:
                 context={"unsupported": True},
             )]
         reasons, from_version, to_version = migration
+        message = "gateway config is out of date"
+        if from_version != to_version:
+            message += f" (config_version {from_version} -> {to_version})"
         return [Finding(
             rule_id=self.check_id,
             severity="warning",
-            message=(
-                "gateway config is out of date "
-                f"(config_version {from_version} -> {to_version})"
-            ),
+            message=message,
             fix_description="Apply safe migrations and stamp config_version",
             context={
                 "reasons": list(reasons),
@@ -627,17 +627,19 @@ class _GatewayConfigVersionHealthCheck:
         to_version = details.get("to_version", "current")
         if context.get("dry_run"):
             lines = [f"config: would {reason}" for reason in reasons]
-            lines.append(
-                "config: would stamp config_version "
-                f"{from_version} -> {to_version} (--dry-run)"
-            )
+            if from_version != to_version:
+                lines.append(
+                    "config: would stamp config_version "
+                    f"{from_version} -> {to_version} (--dry-run)"
+                )
             return HealthRepairResult(changed=False, message="\n".join(lines))
 
         applied = _repair_config_version(
             str(config_path), repair_backup=context.get("_gateway_repair_backup"),
         )
         lines = [f"config: {reason}" for reason in applied]
-        lines.append(f"config: config_version {from_version} -> {to_version}")
+        if from_version != to_version:
+            lines.append(f"config: config_version {from_version} -> {to_version}")
         return HealthRepairResult(changed=True, message="\n".join(lines))
 
 

@@ -73,6 +73,8 @@ def test_start_and_doctor_migrate_inherited_settings_with_root_overrides(tmp_pat
     preview = repair_gateway_config(doctor, fix=True, dry_run=True)
     assert any("migrating allowed_users" in reason for reason in preview.changes)
     assert any("group_policy" in reason for reason in preview.changes)
+    version_changes = base_version < config.GATEWAY_CONFIG_VERSION
+    assert any("stamp config_version" in reason for reason in preview.changes) == version_changes
     assert doctor.read_bytes() == original
     runner = CliRunner()
     fix = runner.invoke(gateway.app, ["doctor", "--config", str(doctor), "--fix"])
@@ -81,6 +83,7 @@ def test_start_and_doctor_migrate_inherited_settings_with_root_overrides(tmp_pat
         gateway.app, ["start", "--config", str(start), "--no-preflight", "--no-verify-turn"],
     )
     assert launched.exit_code == 0, launched.output
+    assert ("migrated config_version" in launched.output) == version_changes
 
     expected = {
         "$include": "middle.yaml",

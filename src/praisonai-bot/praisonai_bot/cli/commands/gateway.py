@@ -123,7 +123,8 @@ def _ensure_config_current(config_path: str) -> None:
         raise typer.Exit(78) from exc
     for reason in applied:
         print(f"config: {reason}")
-    print(f"config: migrated config_version {from_version} -> {to_version}")
+    if from_version != to_version:
+        print(f"config: migrated config_version {from_version} -> {to_version}")
 
 
 @app.command("start")
@@ -1334,11 +1335,11 @@ def gateway_doctor(
         if gateway_secret_error:
             print(gateway_secret_error)
         if config_migration:
-            print(
-                "config: out of date (config_version "
-                f"{config_migration[1]} -> {config_migration[2]}); "
-                "run 'gateway doctor --fix'"
-            )
+            _, from_version, to_version = config_migration
+            message = "config: out of date"
+            if from_version != to_version:
+                message += f" (config_version {from_version} -> {to_version})"
+            print(f"{message}. Run 'gateway doctor --fix'.")
 
     if health_failed:
         if json_output:
