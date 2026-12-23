@@ -927,7 +927,7 @@ class YAMLWorkflowParser:
         if 'route' in step_data:
             return self._parse_route_step(step_data)
         elif 'parallel' in step_data:
-            return self._parse_parallel_step(step_data)
+            return self._parse_parallel_step(step_data, index)
         elif 'loop' in step_data:
             return self._parse_loop_step(step_data)
         elif 'repeat' in step_data:
@@ -944,8 +944,13 @@ class YAMLWorkflowParser:
     
     def _parse_agent_step(
         self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+        position: Optional[int] = None,
     ) -> Union[Agent, Task]:
-        """Bind step settings to a Task while retaining the configured agent."""
+        """Bind step settings to a Task while retaining the configured agent.
+
+        ``position`` picks the default prompt when it differs from ``index``
+        (a parallel branch is prompted by where its parallel block stands).
+        """
         agent_id = step_data["agent"]
         if agent_id not in self._agents:
             raise ValueError(f"Agent '{agent_id}' not defined in agents section")
@@ -971,7 +976,7 @@ class YAMLWorkflowParser:
         if not (name or action or options):
             return agent
 
-        default_action = "{{previous_output}}" if index > 0 else "{{input}}"
+        default_action = "{{previous_output}}" if (index if position is None else position) > 0 else "{{input}}"
         task = Task(
             name=name or default_name,
             agent=agent,
@@ -1075,12 +1080,13 @@ class YAMLWorkflowParser:
         
         return route(routes)
     
-    def _parse_parallel_step(self, step_data: Dict) -> Dict:
+    def _parse_parallel_step(self, step_data: Dict, index: int = 0) -> Dict:
         """
         Parse a parallel pattern step.
         
         Args:
             step_data: Step definition with 'parallel' key
+            index: Position of this parallel block among its sibling steps
             
         Returns:
             Parallel pattern object
@@ -1091,7 +1097,7 @@ class YAMLWorkflowParser:
         parallel_steps = []
         for item in parallel_config:
             if isinstance(item, dict) and item.get('agent') in self._agents:
-                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps)))
+                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=index))
 
         # Forward optional fan-out controls so YAML has parity with the Python
         # API. context defaults to "full" (exact pass-through, no data loss);
