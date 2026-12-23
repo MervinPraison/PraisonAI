@@ -131,6 +131,9 @@ _PATCH_POINTS = {
 _NEUTRAL_FILES = ("contextlib.py", "typing_extensions.py", "warnings.py")
 # Where the types of ordinary class attributes come from; a SimpleNamespace or mock is not one.
 _PLAIN_TYPES = frozenset(("builtins", "typing", "_abc", "openai", "httpx", "httpx2", "httpcore", "httpcore2"))
+# Loaders outside the standard library that do not patch the SDK (beartype.claw replaces the
+# loader of every package but only changes registered ones; PyInstaller loads frozen apps).
+_PLAIN_LOADERS = frozenset(("beartype", "pyimod02_importers", "pyimod03_importers"))
 _unpatched = ((), {})  # the classes last found unpatched, and the attributes of each and of its bases
 _probed = ((), False)  # sys.meta_path when last asked, and whether it hooks the SDK's import
 
@@ -139,18 +142,30 @@ def _import_hooked():
     """Whether an import hook waits for the SDK to load, as ddtrace and New Relic set up to patch it then."""
     global _probed
     import sys
+    sdk = ("openai", "httpx", "httpx2")
+    # wrapt and New Relic also hook submodules, which cannot be located without importing openai
+    for registry, attr in (("wrapt.importer", "_post_import_hooks"), ("newrelic.api.import_hook", "_import_hooks")):
+        pending = getattr(sys.modules.get(registry), attr, None) or ()
+        if any(name.partition(".")[0] in sdk and name not in sys.modules for name in tuple(pending)):
+            return True
     finders, hooked = _probed
     if not _same(sys.meta_path, finders):
-        from importlib.util import find_spec
         finders = tuple(sys.meta_path)
-        specs = [find_spec(name) for name in ("openai", "httpx", "httpx2")]  # locates, does not import
-        hooked = any(spec and type(spec.loader).__module__.partition(".")[0] not in sys.stdlib_module_names
-                     for spec in specs)
-        # New Relic hooks submodules, which cannot be located without importing openai
-        pending = getattr(sys.modules.get("newrelic.api.import_hook"), "_import_hooks", None) or ()
-        hooked = hooked or any(name.partition(".")[0] in ("openai", "httpx", "httpx2") for name in tuple(pending))
+        hooked = any(_hooked_loader(name) for name in sdk if name not in sys.modules)
         _probed = (finders, hooked)
     return hooked
+
+
+def _hooked_loader(name):
+    """Whether module ``name`` would be loaded by a third-party loader; locates it without importing."""
+    import sys
+    from importlib.util import find_spec
+    try:
+        spec = find_spec(name)
+    except Exception:  # noqa: BLE001 - a finder that blocks it: the SDK could not load it either
+        return False
+    package = type(spec.loader).__module__.partition(".")[0] if spec else "builtins"
+    return package not in sys.stdlib_module_names and package not in _PLAIN_LOADERS
 
 
 def _sdk_patched():
@@ -163,12 +178,15 @@ def _sdk_patched():
     """
     global _unpatched
     import sys
-    if "openai" not in sys.modules and _import_hooked():
+    # openai loads its resources lazily, so a hook can still wait for them once openai is loaded
+    if "openai.resources.chat.completions" not in sys.modules and _import_hooked():
         return True  # the SDK route loads it; from then on its classes are checked
     roots = []
     for module_name, class_names in _PATCH_POINTS.items():
         module = sys.modules.get(module_name)
         if module is not None:
+            if getattr(getattr(module, "__spec__", None), "_initializing", False):
+                return True  # another thread is importing it: a hook may not have patched it yet
             roots += [getattr(module, name, None) for name in class_names]
     if not roots:
         return False
@@ -230,13 +248,18 @@ def _foreign_class(cls, attributes):
 
 def _foreign_function(layer, homes):
     """Whether any layer of a ``functools.wraps`` chain is not a plain function from ``homes``."""
+    import sys
     import types
     for _ in range(32):  # outermost wrapper first
         if type(layer) is not types.FunctionType:
             return True
         file = layer.__code__.co_filename
         if not file.startswith(homes) and os.path.basename(file) not in _NEUTRAL_FILES:
-            return True
+            # a frozen app has relative file names: ask which module the code runs in instead
+            name = layer.__globals__.get("__name__") or ""
+            if name.partition(".")[0] not in _PATCH_POINTS \
+                    or getattr(sys.modules.get(name), "__dict__", None) is not layer.__globals__:
+                return True
         layer = getattr(layer, "__wrapped__", None)
         if layer is None:
             return False
