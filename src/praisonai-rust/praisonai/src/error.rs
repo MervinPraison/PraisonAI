@@ -290,7 +290,9 @@ impl Error {
     }
 
     /// What an agent run had done when it hit its iteration limit, or when it
-    /// failed after tools had started, looking through added context and through a workflow in which one agent failed.
+    /// failed after tools had started, looking through added context and through
+    /// a workflow in which one agent failed. For a workflow that failed outside
+    /// an agent: the calls of all its agents, without the returned values.
     pub fn partial_run(&self) -> Option<&crate::agent::RunOutput> {
         match self {
             Self::AgentFailures(f) => Self::only_agent_failure(f)?.partial_run(),

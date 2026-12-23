@@ -149,8 +149,9 @@ struct Runner {
     context: WorkflowContext,
     verbose: bool,
     max_parallel: usize,
-    /// Tool calls of the agents that succeeded. An agent that failed has its own
-    /// in its error.
+    /// Tool calls that the agents that succeeded had started, without the values
+    /// they returned: a long loop would pile those up. An agent that failed has
+    /// its own calls in its error.
     tool_calls: Vec<ToolCallRecord>,
 }
 
@@ -204,7 +205,11 @@ impl Runner {
         outcome: Result<RunOutput>,
     ) -> std::result::Result<String, AgentFailure> {
         let outcome = outcome.map(|output| {
-            self.tool_calls.extend(output.tool_calls);
+            let started = output.tool_calls.into_iter().filter(|call| call.started);
+            self.tool_calls.extend(started.map(|mut call| {
+                call.result.value = serde_json::Value::Null;
+                call
+            }));
             output.content
         });
         self.context.add_result(match &outcome {
@@ -249,7 +254,7 @@ impl Runner {
 /// Say in the error of a failed workflow that agents which succeeded had started
 /// tools, so that nobody runs it again, and with it their effects, unaware.
 fn with_effects(error: Error, tool_calls: Vec<ToolCallRecord>) -> Error {
-    if !tool_calls.iter().any(|call| call.started) {
+    if tool_calls.is_empty() {
         return error;
     }
     match error {
@@ -949,7 +954,9 @@ mod tests {
             }));
         let error = flow.run("go").await.unwrap_err();
         assert!(error.has_effects(), "{error}");
-        assert_eq!(error.partial_run().unwrap().tool_calls.len(), 1);
+        let calls = &error.partial_run().unwrap().tool_calls;
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].result.success && calls[0].result.value.is_null());
     }
 
     #[tokio::test]
