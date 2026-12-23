@@ -1809,6 +1809,99 @@ class TestPreserveSystemFalse:
         assert all("DEV-SECRET" not in p for p in prompts)
         assert any("DEV-SECRET" in m["content"] for m in compacted)
 
+    def test_unverified_cache_carried_into_returned_history(self):
+        # Iterative slice excludes the cache message and the prompt
+        # must not receive it: carry it verbatim, provenance intact.
+        prompts = []
+
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "NEW-SUMMARY"
+
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=1,
+            llm_summarize_fn=summarize)
+        compactor._previous_summary = "UNVERIFIED-CACHE-FACT"
+        compactor._previous_summary_unverified = True
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "_compacted": True, "_unverified_recap": True,
+             "content": "[Previous conversation summary]\nUNVERIFIED-CACHE-FACT"},
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "user", "content": "c " + "z" * 300},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert all("UNVERIFIED-CACHE-FACT" not in p for p in prompts)
+        carried = [m for m in compacted
+                   if "UNVERIFIED-CACHE-FACT" in m["content"]]
+        assert carried and carried[0].get("_unverified_recap")
+
+    def test_paraphrased_replacement_drops_exact_cache_copy(self):
+        # Trusted cache reached the prompt via the hint, so a
+        # paraphrasing callback still replaces the exact copy.
+        async def summarize(_prompt):
+            return "PARAPHRASED-FACTS"
+
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=True, preserve_recent=1,
+            llm_summarize_fn=summarize)
+        compactor._previous_summary = "CACHE-FACT"
+        compactor._previous_summary_global_idx = 1
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "content": "CACHE-FACT", "_compacted": True},
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "user", "content": "c " + "z" * 300},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert not any(m["content"] == "CACHE-FACT" for m in compacted)
+        assert any("PARAPHRASED-FACTS" in m["content"] for m in compacted)
+
+    def test_legacy_tagged_recap_never_reaches_summarizer(self):
+        # The pre-upgrade writer tagged recaps that excerpted
+        # developer text; the tag alone is not provenance.
+        prompts = []
+
+        async def summarize(prompt):
+            prompts.append(prompt)
+            return "MERGED"
+
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            preserve_system=False, preserve_recent=1,
+            llm_summarize_fn=summarize)
+        compacted, _ = asyncio.run(compactor.compact_async([
+            {"role": "system", "_compacted": True,
+             "content": "[Compacted conversation history - summarize "
+                        "key points]\nDEV-SECRET excerpt"},
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "user", "content": "latest"},
+        ]))
+        assert all("DEV-SECRET" not in p for p in prompts)
+        assert any("DEV-SECRET" in m["content"] for m in compacted)
+
+    def test_sliding_pass_reports_no_summary(self):
+        # A retained old recap is not this pass's summary.
+        compactor = ContextCompactor(
+            max_tokens=50, target_tokens=40,
+            strategy=CompactionStrategy.SLIDING,
+            preserve_system=False, preserve_recent=2)
+        _, result = compactor.compact([
+            {"role": "user", "content": "a " + "x" * 300},
+            {"role": "assistant", "content": "b " + "y" * 300},
+            {"role": "system", "_compacted": True,
+             "content": "[Previous conversation summary]\nOLD-RECAP"},
+            {"role": "user", "content": "latest"},
+        ])
+        assert result.summary == ""
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

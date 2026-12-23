@@ -258,6 +258,19 @@ class SessionMessage:
             msg["tool_call_id"] = self.tool_call_id
         return msg
 
+# Retained developer instructions are embedded in the persisted summary
+# under this marker so a reader that only replays system references
+# (an older version resuming a newer session) still recovers them.
+# This version replays the developer row itself via its reference and
+# strips the embedded copy when rendering, so it never appears twice.
+_RETAINED_DEVELOPER_MARKER = "\n\n[Retained developer instructions — checkpoint replay]\n"
+
+
+def _strip_retained_developer(summary: str) -> str:
+    head, sep, _ = summary.partition(_RETAINED_DEVELOPER_MARKER)
+    return head if sep else summary
+
+
 @dataclass
 class CompactionCheckpoint:
     """A durable checkpoint of an in-run context compaction (Issue #2741).
@@ -316,8 +329,14 @@ class CompactionCheckpoint:
         return [by_key[key].pop() for key in self._system_refs if by_key.get(key)]
 
     def as_message(self) -> Dict[str, str]:
-        """Render this checkpoint's summary as an LLM-compatible message."""
-        return {"role": self.role, "content": self.summary}
+        """Render this checkpoint's summary as an LLM-compatible message.
+
+        The embedded retained-developer section is for older readers;
+        this version replays those rows by reference, so rendering
+        strips it to avoid duplicating the instruction.
+        """
+        return {"role": self.role,
+                "content": _strip_retained_developer(self.summary)}
 
 
 @dataclass(frozen=True)
@@ -2064,6 +2083,18 @@ class DefaultSessionStore:
             restored = previous
             start = previous.message_index
         retained = restored._retained_systems(session.messages) if restored else []
+        if retained_pool is not None:
+            # Seeded references must survive this pass too: a later
+            # compaction that dropped an internal row (e.g.
+            # preserve_system=False) must not resurrect it on resume
+            # just because an earlier checkpoint referenced it.
+            survivors = []
+            for row in retained:
+                message = row.to_llm_message()
+                if message in retained_pool:
+                    retained_pool.remove(message)
+                    survivors.append(row)
+            retained = survivors
         if restored and restored.role == "system":
             if restored.as_message() not in systems:
                 return False
@@ -2100,8 +2131,19 @@ class DefaultSessionStore:
         if matched != len(turns) or (previous and end <= previous.message_index):
             return False
 
-        prior = restored.summary if restored and restored.role == "system" else ""
+        prior = (_strip_retained_developer(restored.summary)
+                 if restored and restored.role == "system" else "")
         combined = f"{prior}\n\n{checkpoint.summary}" if prior else checkpoint.summary
+        # Embed retained developer instructions in the persisted
+        # summary: a reader that replays only system references
+        # would otherwise resume past the checkpoint without them.
+        # Rebuilt from the current survivor set each write, so a
+        # dropped instruction leaves no stale embedded copy.
+        developer_texts = [row.content for row in retained
+                           if row.role == "developer" and row.content]
+        if developer_texts:
+            combined += (_RETAINED_DEVELOPER_MARKER
+                         + "\n\n".join(developer_texts))
         if summary_fits is not None and not summary_fits(combined, prior):
             return False  # keep the previous checkpoint and the unrepresented transcript
         checkpoint.summary = combined

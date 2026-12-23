@@ -476,9 +476,14 @@ class ContextCompactor:
                 text = self._message_text(msg)
                 if text and text not in source_texts:
                     return text
-        # Summarizing strategies tag their injected message with ``_compacted``.
-        for msg in reversed(compacted):
-            if msg.get("_compacted"):
+        # A summarizing pass may inject a recap whose text happens to
+        # equal a retained one; identity still marks it as new work.
+        # Retained input recaps (same objects) are never reported: a
+        # sliding/truncate pass that produced no recap must not
+        # advertise an old one as this pass's summary to hooks or a
+        # checkpoint writer.
+        for msg in compacted:
+            if msg.get("_compacted") and id(msg) not in source_ids:
                 text = self._message_text(msg)
                 if text:
                     return text
@@ -486,9 +491,11 @@ class ContextCompactor:
         for msg in reversed(compacted):
             content = msg.get("content")
             if (
-                msg.get("role") == "system"
+                id(msg) not in source_ids
+                and msg.get("role") == "system"
                 and isinstance(content, str)
                 and content.startswith("[Previous conversation summary]")
+                and content not in source_texts
             ):
                 return content
         return ""
@@ -977,16 +984,26 @@ class ContextCompactor:
         """Generated summary whose provenance this code cannot vouch for.
 
         A recap written before developer text was excluded from naive
-        summaries can embed developer instructions; once restored
-        without its ``_compacted`` tag it is indistinguishable from a
-        genuine recap, so forwarding it to a summarizer callback would
-        disclose that text to a provider. Such recaps (and summaries
-        that carry them, marked ``_unverified_recap``) are carried
-        verbatim in the live history instead of entering a prompt.
+        summaries can embed developer instructions. The legacy
+        ``_compacted`` tag alone does not prove otherwise — the old
+        provider-free writer tagged recaps that excerpted developer
+        text, and its callback path kept them out of the prompt. Only
+        recaps this code wrote clean carry ``_verified_recap``; every
+        other generated summary (legacy tagged, restored untagged, or
+        carrying an unverified recap) is carried verbatim in the live
+        history instead of entering a prompt, so forwarding it cannot
+        disclose embedded instructions to a provider.
         """
         return self._is_generated_summary(message) and (
-            not message.get("_compacted")
+            not message.get("_verified_recap")
             or bool(message.get("_unverified_recap")))
+
+    @staticmethod
+    def _recap_tags(unverified: bool) -> Dict[str, bool]:
+        """Provenance tags for a summary this pass writes."""
+        if unverified:
+            return {"_unverified_recap": True}
+        return {"_verified_recap": True}
 
     def _summary_matches_cache(
         self, message: Dict[str, Any], cache: Any = _UNSET
@@ -1068,6 +1085,7 @@ class ContextCompactor:
     def _drop_superseded_summaries(
         self, result: List[Dict[str, Any]], cache: Any = _UNSET,
         replacement: Optional[str] = None,
+        replacement_covers: bool = False,
     ) -> List[Dict[str, Any]]:
         """Remove preserved exact copies of the cached summary.
 
@@ -1087,8 +1105,11 @@ class ContextCompactor:
         # substring suppresses the hint/prepend, so the replacement
         # may not carry the cached facts at all (the substring can
         # sit in a recap reporting the opposite). Remove the exact
-        # copy only when the replacement actually carries it.
-        if replacement is not None and cache not in replacement:
+        # copy only when the replacement actually carries it — either
+        # verbatim, or because the trusted cache was included in the
+        # summarizer prompt and the callback's paraphrase replaces it.
+        if (replacement is not None and not replacement_covers
+                and cache not in replacement):
             return result
         return [m for m in result
                 if not self._summary_matches_cache(m, cache)]
@@ -1280,7 +1301,7 @@ class ContextCompactor:
                     "role": "system",
                     "content": summary,
                     "_compacted": True,
-                    **({"_unverified_recap": True} if unverified else {}),
+                    **self._recap_tags(unverified),
                 })
                 self._previous_summary_unverified = unverified
                 self._used_previous_summary = bool(carried_parts)
@@ -1498,7 +1519,7 @@ class ContextCompactor:
                     "role": "system",
                     "content": summary,
                     "_compacted": True,
-                    **({"_unverified_recap": True} if unverified else {}),
+                    **self._recap_tags(unverified),
                     "_original_count": len(to_summarize),
                     "_iterative": self._used_previous_summary,
                     "_focus_topic": focus_topic
@@ -1573,7 +1594,7 @@ class ContextCompactor:
             "_compacted": True,
             "_original_count": len(older),
             "_fallback": True,
-            **({"_unverified_recap": True} if unverified else {}),
+            **self._recap_tags(unverified),
         })
         return result, True, summary
 
@@ -1742,16 +1763,35 @@ class ContextCompactor:
                     summary_content = (
                         "\n\n".join(carried_unverified)
                         + "\n\n" + summary_content)
+                # An unverified cache is excluded from the prompt, and
+                # the iterative slice may not contain its message at
+                # all: carry it verbatim into the returned history
+                # (provenance intact) instead of dropping its facts.
+                cache_carried = bool(
+                    used_previous and cache and cache_unverified
+                    and cache not in summary_content
+                    and not self._previous_summary_in(result + recent, cache))
+                if cache_carried:
+                    summary_content = cache + "\n\n" + summary_content
+                summary_unverified = bool(carried_unverified) or cache_carried
 
                 if used_previous:
+                    # The replacement covers the cache when the trusted
+                    # cache reached the prompt (hint, or its message in
+                    # the older slice) even if the callback paraphrased
+                    # it; when a substring recap suppressed the hint,
+                    # coverage is unproven and the exact copy stays.
+                    cache_in_prompt = bool(iterative_hint) or any(
+                        self._summary_matches_cache(m, cache)
+                        for m in prompt_older)
                     result = self._drop_superseded_summaries(
-                        result, cache, replacement=summary_content)
+                        result, cache, replacement=summary_content,
+                        replacement_covers=cache_in_prompt)
                 result.append({
                     "role": "system",
                     "content": summary_content,
                     "_compacted": True,
-                    **({"_unverified_recap": True}
-                       if carried_unverified else {}),
+                    **self._recap_tags(summary_unverified),
                     "_original_count": len(older),
                     "_llm_generated": True,
                     "_iterative": used_previous,
@@ -1762,8 +1802,11 @@ class ContextCompactor:
                 # global baseline is set against the *returned* list length
                 # below (not len(messages)) so later passes count only new turns
                 # and never drop intervening conversation from the result.
-                new_summary = summary
-                new_unverified = bool(carried_unverified)
+                # Bind the cache to the message actually returned when
+                # unverified text was carried into it, so the next
+                # iterative pass recognises its own history.
+                new_summary = summary_content if summary_unverified else summary
+                new_unverified = summary_unverified
                 summary_written = True
             except Exception as e:
                 # Fallback to naive summarization if LLM call fails
@@ -1796,7 +1839,7 @@ class ContextCompactor:
                 "content": f"[Previous conversation summary]\n{cache}",
                 "_compacted": True,
                 "_iterative": True,
-                **({"_unverified_recap": True} if cache_unverified else {}),
+                **self._recap_tags(cache_unverified),
             })
             summary_written = True
 

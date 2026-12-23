@@ -1404,6 +1404,43 @@ class TestCompactionCheckpoint:
         assert [m["content"] for m in working] == (
             ["dev rule", "recap", "last"] if retained else ["recap", "last"])
 
+    def test_dropped_developer_row_not_resurrected_by_prior_checkpoint(
+            self, temp_store):
+        # First checkpoint retains the developer row (embedded in the
+        # persisted summary for older readers, replayed once here);
+        # a later pass that drops it must not resurrect it from the
+        # prior checkpoint's references or embedded copy.
+        from praisonaiagents.session.store import CompactionCheckpoint
+
+        for role, text in [("developer", "dev rule"), ("user", "old"),
+                           ("assistant", "older"), ("user", "last")]:
+            temp_store.add_message("s1", role, text)
+        original = temp_store.get_chat_history("s1")
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap"), original[:3], view,
+            view.checkpoint, retained_messages=[original[0]])
+        session = temp_store._read_session_fresh("s1")
+        assert "dev rule" in session.last_compaction.summary
+        working = temp_store.get_working_history("s1")
+        assert [m["content"] for m in working] == ["dev rule", "recap", "last"]
+
+        for role, text in [("user", "newer"), ("assistant", "newer reply"),
+                           ("user", "latest")]:
+            temp_store.add_message("s1", role, text)
+        messages = working + [
+            {"role": "user", "content": "newer"},
+            {"role": "assistant", "content": "newer reply"},
+            {"role": "user", "content": "latest"},
+        ]
+        _, view = temp_store._working_history_view("s1")
+        assert temp_store._write_compaction_checkpoint(
+            "s1", CompactionCheckpoint("recap two"), messages[:5], view,
+            view.checkpoint, retained_messages=[])
+        working = temp_store.get_working_history("s1")
+        assert all("dev rule" not in m["content"] for m in working)
+        assert working[-1]["content"] == "latest"
+
     def test_legacy_assistant_summary_is_an_input_not_a_raw_turn(self, temp_store):
         temp_store.add_user_message("s1", "original")
         temp_store.append_compaction_checkpoint("s1", "old recap", role="assistant")
