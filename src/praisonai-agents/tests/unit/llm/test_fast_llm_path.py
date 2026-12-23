@@ -2119,6 +2119,7 @@ def test_connect_on_loop_closes_a_socket_that_connects_as_it_is_cancelled():
         with pytest.raises(asyncio.CancelledError):
             await native._connect_on_loop(key, time.monotonic() + 5)
 
+    gc.collect()  # sockets left by earlier tests must not be counted
     try:
         with warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always", ResourceWarning)
