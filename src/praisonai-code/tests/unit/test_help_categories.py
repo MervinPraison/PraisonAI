@@ -150,22 +150,26 @@ def test_lazy_commands_help_strings_are_ascii():
 
 def test_help_table_does_not_build_subcommands(monkeypatch):
     """``--help`` builds a group without its subcommands' options (they are not shown)."""
-    from praisonai_code.cli import app as cli_app
+    import typer.main
     from praisonai_code.cli.commands.session import app as session_app
 
-    built_in_full = []
-    build = cli_app.typer_get_command
-    monkeypatch.setattr(
-        cli_app, "typer_get_command", lambda sub: built_in_full.append(sub) or build(sub)
-    )
+    children = {info.callback for info in session_app.registered_commands}
+    built = set()
+    build = typer.main.get_command_from_info
+
+    def spy(command_info, **kwargs):
+        built.add(command_info.callback)
+        return build(command_info, **kwargs)
+
+    monkeypatch.setattr(typer.main, "get_command_from_info", spy)
     result = _invoke_help()
     assert result.exit_code == 0, result.exception
-    assert session_app not in built_in_full
+    assert not children & built
 
     # The module's own app is untouched: running the command still has them all.
     ctx = _root_context()
     session = ctx.command.get_command(ctx, "session")
-    assert session_app in built_in_full
+    assert children and children <= built
     assert set(session.list_commands(ctx)) >= {"list", "resume"}
 
 
