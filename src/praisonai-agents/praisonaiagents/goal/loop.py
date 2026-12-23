@@ -71,25 +71,29 @@ class GoalLoopMixin:
             logger.debug("Persisting goal state failed: %s", exc)
 
     def _ensure_goal_session_store(self, *, required: bool = False) -> None:
-        """Resolve session storage before accessing goal metadata."""
-        if required:
-            # Generic history initialisation may repair malformed files. A
-            # durable resume must validate the saved deadline before that.
-            if (
-                getattr(self, "_session_store", None) is None
-                and getattr(self, "session_store", None) is None
-                and getattr(self, "_session_id", None) is not None
-                and getattr(self, "_db", None) is None
-            ):
-                from ..session import get_default_session_store
+        """Resolve storage before generic history recovery can modify a checkpoint."""
+        store = getattr(self, "_session_store", None) or getattr(
+            self, "session_store", None
+        )
+        if (
+            store is None
+            and getattr(self, "_session_id", None) is not None
+            and getattr(self, "_db", None) is None
+        ):
+            from ..session import get_default_session_store
 
-                self._session_store = get_default_session_store()
+            try:
+                store = get_default_session_store()
+            except OSError as exc:
+                raise RuntimeError("Could not open goal session storage") from exc
+            self._session_store = store
+        if store is not None and (required or callable(getattr(store, "get_session_strict", None))):
             return
         init_store = getattr(self, "_init_session_store", None)
         if init_store is not None:
             try:
                 init_store()
-            except Exception as exc:  # pragma: no cover - best-effort
+            except Exception as exc:  # pragma: no cover - legacy best-effort initialization
                 logger.debug("Initialising session store failed: %s", exc)
 
     def _load_goal_state(self, *, required: bool = False) -> Optional["GoalState"]:
@@ -102,18 +106,22 @@ class GoalLoopMixin:
             if required:
                 raise RuntimeError("deadline_utc requires session persistence. Configure a memory session_id.")
             return None
+        strict_reader = getattr(store, "get_session_strict", None)
+        strict = callable(strict_reader)
+        if required and not strict:
+            raise RuntimeError("deadline_utc requires storage with strict session reads")
         try:
-            read_session = store.get_session_strict if required else store.get_session
+            read_session = strict_reader if strict else store.get_session
             session = read_session(self._goal_state_key().split(":", 1)[1])
             data = getattr(session, "metadata", {}).get("goal_state")
         except Exception as exc:
-            if required:
-                raise RuntimeError("Could not read goal state before setting a deadline") from exc
+            if strict:
+                raise RuntimeError("Could not read goal state before resuming") from exc
             logger.debug("Loading goal state failed: %s", exc)
             return None
-        if data is None or (not required and not data):
+        if data is None or (not strict and not data):
             return None
-        if required and (not isinstance(data, dict) or not isinstance(data.get("goal"), str)):
+        if strict and (not isinstance(data, dict) or not isinstance(data.get("goal"), str)):
             raise RuntimeError("Could not read goal state. The saved goal state is invalid.")
         from .models import GoalState
 
@@ -418,7 +426,8 @@ class GoalLoopMixin:
             judge_model: Independent judge model (defaults to gpt-6-luna).
             resume: When ``True`` (default), a previously persisted ``paused``
                 (or crashed, still ``active``) run for the same goal is resumed (turns are not reset) instead
-                of restarting at ``turns_used=0``.
+                of restarting at ``turns_used=0``. If the store supports strict
+                reads, an unreadable checkpoint raises an error before dispatch.
             deadline_utc: Optional ISO 8601 deadline with a time zone. Requires
                 session storage that supports confirmed metadata writes and
                 strict reads. Supply the same deadline on resume to require

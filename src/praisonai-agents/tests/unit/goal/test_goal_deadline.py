@@ -231,9 +231,12 @@ def test_a_shorter_per_call_timeout_is_respected_on_resume():
     assert _persisted(agent)["deadline_utc"] == deadline
 
 
+@pytest.mark.parametrize("explicit_deadline", [False, True])
 @pytest.mark.parametrize("warm_cache", [False, True])
 @pytest.mark.parametrize("async_mode", [False, True])
-def test_unreadable_previous_goal_blocks_dispatch(monkeypatch, warm_cache, async_mode):
+def test_unreadable_previous_goal_blocks_dispatch(
+    monkeypatch, explicit_deadline, warm_cache, async_mode
+):
     from praisonaiagents.session import store as session_store
 
     deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
@@ -243,9 +246,8 @@ def test_unreadable_previous_goal_blocks_dispatch(monkeypatch, warm_cache, async
     )
     monkeypatch.setattr(session_store, "_default_store", store)
     agent = _make_agent()
-    agent._init_session_store()
-    if not warm_cache:
-        store._cache.clear()
+    if warm_cache:
+        agent._init_session_store()
     session_path = store._session_file_path(SESSION_ID)
     real_open = builtins.open
     failed = False
@@ -259,18 +261,20 @@ def test_unreadable_previous_goal_blocks_dispatch(monkeypatch, warm_cache, async
 
     agent.run_autonomous = lambda *a, **k: pytest.fail("work without a confirmed deadline")
     agent.run_autonomous_async = agent.run_autonomous
+    options = {"deadline_utc": deadline} if explicit_deadline else {}
     with monkeypatch.context() as patch:
         patch.setattr(builtins, "open", transient_read)
         with pytest.raises(RuntimeError, match="Could not read goal state"):
             if async_mode:
-                asyncio.run(agent.run_goal_async("Fix tests", goal=GOAL, deadline_utc=deadline))
+                asyncio.run(agent.run_goal_async("Fix tests", goal=GOAL, **options))
             else:
-                agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
+                agent.run_goal("Fix tests", goal=GOAL, **options)
     assert agent._goal_state is None
     assert store.get_session(SESSION_ID).metadata["goal_state"]["turns_used"] == 2
 
 
-def test_invalid_session_file_blocks_explicit_resume_without_replacing_it():
+@pytest.mark.parametrize("explicit_deadline", [False, True])
+def test_invalid_session_file_blocks_resume_without_replacing_it(explicit_deadline):
     deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
     _seed(deadline)
     from praisonaiagents.session import get_default_session_store
@@ -279,13 +283,17 @@ def test_invalid_session_file_blocks_explicit_resume_without_replacing_it():
     session_path.write_text("{incomplete", encoding="utf-8")
     agent = _make_agent()
     agent.run_autonomous = lambda *a, **k: pytest.fail("work without a valid checkpoint")
+    options = {"deadline_utc": deadline} if explicit_deadline else {}
     with pytest.raises(RuntimeError, match="Could not read goal state"):
-        agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
+        agent.run_goal("Fix tests", goal=GOAL, **options)
     assert session_path.read_text(encoding="utf-8") == "{incomplete"
 
 
+@pytest.mark.parametrize("explicit_deadline", [False, True])
 @pytest.mark.parametrize("invalid_row", ["{incomplete", "null"])
-def test_invalid_sqlite_checkpoint_blocks_explicit_resume(monkeypatch, tmp_path, invalid_row):
+def test_invalid_sqlite_checkpoint_blocks_resume(
+    monkeypatch, tmp_path, invalid_row, explicit_deadline
+):
     from praisonaiagents.session import SqliteTranscriptStore, store as session_store
 
     store = SqliteTranscriptStore(session_dir=str(tmp_path / "sqlite"))
@@ -297,8 +305,9 @@ def test_invalid_sqlite_checkpoint_blocks_explicit_resume(monkeypatch, tmp_path,
 
     agent = _make_agent()
     agent.run_autonomous = lambda *a, **k: pytest.fail("work without a valid checkpoint")
+    options = {"deadline_utc": deadline} if explicit_deadline else {}
     with pytest.raises(RuntimeError, match="Could not read goal state"):
-        agent.run_goal("Fix tests", goal=GOAL, deadline_utc=deadline)
+        agent.run_goal("Fix tests", goal=GOAL, **options)
     row = conn.execute("SELECT data FROM sessions WHERE session_id = ?", (SESSION_ID,)).fetchone()
     assert row[0] == invalid_row
 
@@ -451,3 +460,25 @@ async def test_async_goal_store_read_does_not_block_loop_and_joins_on_cancellati
     else:
         assert await task == "ok"
     assert agent._goal_state is None
+
+
+def test_legacy_store_retains_untimed_goal_resume():
+    from praisonaiagents.session import get_default_session_store
+
+    _seed(None, turns_used=2)
+    inner = get_default_session_store()
+
+    class LegacyStore:
+        get_session = staticmethod(inner.get_session)
+        update_session_metadata = staticmethod(inner.update_session_metadata)
+
+    agent = _make_agent()
+    agent._session_store = LegacyStore()
+    agent._session_store_initialized = True
+
+    def dispatch(task, **kwargs):
+        assert agent._goal_state.turns_used == 2
+        return "ok"
+
+    agent.run_autonomous = dispatch
+    assert agent.run_goal("Fix tests", goal=GOAL) == "ok"
