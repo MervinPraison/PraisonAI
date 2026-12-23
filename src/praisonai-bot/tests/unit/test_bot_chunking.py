@@ -49,6 +49,58 @@ class TestChunkMessage:
         # Fence must be properly closed
         assert fence_chunk[0].count("```") == 2
 
+    def test_code_fence_with_blank_lines_stays_whole(self):
+        """A blank line inside a code fence is not a split point."""
+        code = "```python\nimport os\n\n\ndef cwd():\n    return os.getcwd()\n```"
+        text = f"Use this helper to read the folder:\n{code}\nThen call it from main."
+        chunks = self._chunk(text, max_length=90)
+        assert chunks == [
+            "Use this helper to read the folder:",
+            f"{code}\nThen call it from main.",
+        ]
+
+    def test_deeper_indented_fence_line_is_code(self):
+        """Backticks indented four spaces do not close a top-level fence."""
+        code = "```text\n" + "x" * 50 + "\n    ```\n\nstill code\n```"
+        text = f"{code}\n\nThis is prose after the block."
+        assert self._chunk(text, max_length=90) == [code, "This is prose after the block."]
+
+    @pytest.mark.parametrize(
+        "opening, indent",
+        [("   ```sh", "   "), ("      ```sh", "      "), ("- ```sh", "  "), ("10. ```sh", "    ")],
+    )
+    def test_fence_in_a_list_ends_at_its_own_close(self, opening, indent):
+        """The indented close is found, so the prose after it stays prose."""
+        from praisonai_bot.bots._chunk import enforce_hard_cap
+
+        code = [f"{indent}echo step {i}" for i in range(12)]
+        text = "\n".join([opening, *code, f"{indent}```", "", "This is prose. " * 5])
+        chunks = enforce_hard_cap(self._chunk(text, max_length=80), 80)
+
+        assert chunks[-1] == ("This is prose. " * 5).strip()
+        lines = [line for piece in chunks[:-1] for line in piece.split("\n")]
+        assert [line for line in lines if "```" not in line] == code
+        assert all(len(piece) <= 80 and piece.count("```") == 2 for piece in chunks[:-1])
+
+    def test_long_code_fence_with_blank_lines_is_split_into_valid_fences(self):
+        """A fence over the cap keeps its lines, and every piece is a fence."""
+        from praisonai_bot.bots._chunk import enforce_hard_cap
+
+        code = "\n\n".join(
+            f"def step_{i}():\n    # Run step {i}.\n    return {i}" for i in range(8)
+        )
+        text = f"Here are the steps.\n\n```python\n{code}\n```\n\nDone."
+        chunks = enforce_hard_cap(self._chunk(text, max_length=120), 120)
+
+        assert chunks[0] == "Here are the steps."
+        assert chunks[-1] == "Done."
+        pieces = chunks[1:-1]
+        for piece in pieces:
+            assert len(piece) <= 120
+            assert piece.startswith("```python\n") and piece.endswith("\n```")
+        body = "\n".join(p[len("```python\n"):-len("\n```")] for p in pieces)
+        assert body == code
+
     def test_split_at_sentence_boundary_fallback(self):
         """If no paragraph breaks, split at sentence boundaries."""
         text = "First sentence. Second sentence. Third sentence. Fourth sentence. Fifth sentence."
@@ -164,6 +216,41 @@ class TestEnforceHardCap:
         assert len(result) >= 2
         for piece in result:
             assert len(piece) <= 4096
+
+    def test_over_cap_fence_around_other_fences_keeps_its_lines(self):
+        """A longer fence is repeated as is; the fences inside it are code."""
+        body = "\n".join(f"```sh\n# Step {i}.\nrun {i}\n```" for i in range(10))
+        result = self._cap([f"````markdown\n{body}\n````"], 80)
+        for piece in result:
+            assert len(piece) <= 80
+            assert piece.startswith("````markdown\n") and piece.endswith("\n````")
+        assert "\n".join(p[len("````markdown\n"):-len("\n````")] for p in result) == body
+
+    def test_blank_line_between_full_pieces_is_kept(self):
+        """A blank line is not dropped when both lines around it fill a piece."""
+        result = self._cap(["```\n" + "a" * 12 + "\n\n" + "b" * 12 + "\n```"], 20)
+        assert all(len(piece) <= 20 for piece in result)
+        assert "".join(p[len("```\n"):-len("\n```")] for p in result) == "a" * 12 + "\n" + "b" * 12
+
+    @pytest.mark.parametrize("unit", ["codepoints", "utf16"])
+    def test_split_lines_fill_each_piece(self, unit):
+        """The running length counts the newlines, so a piece is full but never over."""
+        from praisonai_bot.bots._chunk import _calculate_length, _split_lines
+
+        lines = ["\U0001f600" * (i % 7) + "x" for i in range(200)]
+        pieces = _split_lines("\n".join(lines), 40, unit)
+
+        assert "\n".join(pieces) == "\n".join(lines)
+        for piece, following in zip(pieces, pieces[1:]):
+            assert _calculate_length(piece, unit) <= 40
+            next_line = following.split("\n", 1)[0]
+            assert _calculate_length(f"{piece}\n{next_line}", unit) > 40
+
+    def test_over_cap_line_starting_with_backticks_is_not_lost(self):
+        """Backticks with the whole text on the same line are split as text."""
+        text = "```" + "x = 1; " * 60 + "```"
+        result = self._cap([text], 100)
+        assert "".join(result) == text
 
     def test_mixed_fence_and_prose_not_corrupted(self):
         """A closed fence followed by prose must NOT be re-wrapped as code.
