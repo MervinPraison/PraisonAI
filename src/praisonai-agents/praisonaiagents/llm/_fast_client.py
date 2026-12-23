@@ -1,10 +1,10 @@
-"""Opt-in fast path for OpenAI chat completions (``PRAISONAI_NATIVE=1``).
+"""Opt-in fast path for OpenAI chat completions and responses (``PRAISONAI_NATIVE=1``).
 
 With the flag set, ``OpenAIClient.sync_client``/``async_client`` return a
 :class:`FastOpenAIClient` over the registered :class:`LLMTransportProtocol`
 (the built-in ``_fast_transport`` unless another one is registered).
-Eligible non-streaming ``chat.completions.create`` calls go through the
-transport; every other call goes to a real openai client built on first use.
+Eligible non-streaming ``chat.completions.create`` and ``responses.create``
+calls go through the transport; every other call goes to a real openai client built on first use.
 The flag and the registered transport are re-read on every call.
 Eligibility is decided before any byte is sent, and a request the transport
 started is never re-sent through the SDK. Errors, retry rules and printed
@@ -13,8 +13,8 @@ responses come from the installed openai SDK, imported only when needed.
 Differences a caller can see when the flag is on:
 
 * Responses are ``FastView`` objects. Attribute access, ``str``/``repr``,
-  ``model_dump``, ``==``, copy and pickle match the SDK's ``ChatCompletion``,
-  but ``isinstance(resp, ChatCompletion)`` is False.
+  ``model_dump``, ``==``, copy and pickle match the SDK's ``ChatCompletion`` or
+  ``Response``, but ``isinstance(resp, ChatCompletion)`` is False.
 * Requests carry ``User-Agent: praisonaiagents`` and no ``X-Stainless-*`` headers.
 """
 
@@ -28,7 +28,7 @@ import threading
 import time
 
 from .._logging import get_logger
-from ._fast_views import FastView, parse_completion, to_sdk
+from ._fast_views import FastView, parse_completion, parse_response, to_sdk
 from .protocols import LLMTransportError
 
 logger = get_logger(__name__)
@@ -43,6 +43,11 @@ _CHAT_FIELDS = frozenset((
     "parallel_tool_calls", "prediction", "presence_penalty", "reasoning_effort", "response_format",
     "seed", "service_tier", "stop", "store", "stream", "stream_options", "temperature",
     "tool_choice", "tools", "top_logprobs", "top_p", "user", "web_search_options"))
+# The same for responses.create.
+_RESPONSES_FIELDS = frozenset((
+    "include", "input", "instructions", "max_output_tokens", "metadata", "model", "parallel_tool_calls",
+    "previous_response_id", "reasoning", "store", "stream", "temperature", "text", "tool_choice", "tools",
+    "top_p", "truncation", "user"))
 # OPENAI_* variables this path honours (or the SDK ignores); any other one set means "use the SDK".
 _OPENAI_ENV = frozenset(("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_MAX_RETRIES",
                          "OPENAI_TIMEOUT", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_MODEL_NAME"))
@@ -111,6 +116,7 @@ class _Ineligible(Exception):
 _PATCH_POINTS = {
     "openai": ("OpenAI", "AsyncOpenAI"),
     "openai.resources.chat.completions": ("Completions", "AsyncCompletions"),
+    "openai.resources.responses.responses": ("Responses", "AsyncResponses"),
     "openai._base_client": ("SyncHttpxClientWrapper", "AsyncHttpxClientWrapper"),
     **dict.fromkeys(("httpx", "httpx2"), ("Client", "AsyncClient", "HTTPTransport", "AsyncHTTPTransport")),
     **dict.fromkeys(("httpcore", "httpcore2"), (
@@ -368,21 +374,45 @@ _SDK_TOOLS = None
 _sleep = time.sleep  # tests replace this, not time.sleep for the whole process
 
 
-class _Completions:
-    def __init__(self, owner):
+class _Endpoint:
+    """One ``create`` call this path can send."""
+
+    __slots__ = ("path", "fields", "required", "parse", "sdk_resource")
+
+    def __init__(self, path, fields, required, parse, sdk_resource):
+        self.path = path
+        self.fields = fields
+        self.required = frozenset(required)
+        self.parse = parse  # decoded JSON -> what the SDK's create returns
+        self.sdk_resource = sdk_resource  # SDK client -> the resource holding ``create``
+
+
+_CHAT = _Endpoint("chat/completions", _CHAT_FIELDS, ("model", "messages"), parse_completion,
+                  lambda client: client.chat.completions)
+_RESPONSES = _Endpoint("responses", _RESPONSES_FIELDS, ("model", "input"), parse_response,
+                       lambda client: client.responses)
+
+
+class _Resource:
+    """``client.chat.completions`` or ``client.responses``: ``create`` here, the rest on the SDK's."""
+
+    def __init__(self, owner, endpoint):
         self._owner = owner
+        self._endpoint = endpoint
 
     def create(self, **kwargs):
-        return self._owner._create(kwargs)
+        return self._owner._create(kwargs, self._endpoint)
 
     def __getattr__(self, name):
-        return getattr(self._owner._sdk().chat.completions, name)
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._endpoint.sdk_resource(self._owner._sdk()), name)
 
 
 class _Chat:
     def __init__(self, owner):
         self._owner = owner
-        self.completions = _Completions(owner)
+        self.completions = _Resource(owner, _CHAT)
 
     def __getattr__(self, name):
         return getattr(self._owner._sdk().chat, name)
@@ -435,6 +465,7 @@ class _FastClientBase:
         self._closed = False
         self._sdk_lock = threading.Lock()
         self.chat = _Chat(self)
+        self.responses = _Resource(self, _RESPONSES)
 
     def _sdk(self):
         with self._sdk_lock:
@@ -460,17 +491,17 @@ class _FastClientBase:
         """True after :meth:`close`, as on the SDK client."""
         return self._closed or (self._sdk_client is not None and self._sdk_client.is_closed())
 
-    def _prepare(self, kwargs):
+    def _prepare(self, kwargs, endpoint):
         """``(transport, request)`` to send, or raise ``_Ineligible`` (nothing sent yet)."""
         transport = get_llm_transport()  # re-read: the flag or the registration may have changed
         if transport is None or self._closed:
             raise _Ineligible("flag off or no transport" if transport is None else "client closed")
-        if kwargs.get("stream") or not {"model", "messages"} <= kwargs.keys():
+        if kwargs.get("stream") or not endpoint.required <= kwargs.keys():
             raise _Ineligible("stream or missing args")
         options = dict(self._options)
         body = dict(kwargs)
         timeout = _timeout_pair(body.pop("timeout") if "timeout" in body else options["timeout"])
-        if not body.keys() <= _CHAT_FIELDS:
+        if not body.keys() <= endpoint.fields:
             raise _Ineligible("unknown kwarg")
         api_key, base, max_retries = options["api_key"], options["base_url"] or "https://api.openai.com/v1", \
             options["max_retries"]
@@ -479,7 +510,7 @@ class _FastClientBase:
             raise _Ineligible("client options")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise _Ineligible("max_retries")  # the SDK rejects or reads it its own way
-        url = _escape_url((base if base.endswith("/") else base + "/") + "chat/completions")
+        url = _escape_url((base if base.endswith("/") else base + "/") + endpoint.path)
         reason = _env_reason(transport) or (_sdk_patched() and "patched openai SDK") \
             or (hasattr(transport, "env_reason") and transport.env_reason(url))
         if reason:
@@ -493,7 +524,7 @@ class _FastClientBase:
         return transport, (url, headers, data, timeout, max_retries)
 
     @staticmethod
-    def _step(attempt, url, max_retries, outcome):
+    def _step(attempt, url, max_retries, outcome, endpoint):
         """The result, or a ``_Retry`` with the SDK's wait; raises the SDK's error."""
         remaining = max_retries - attempt
         if not isinstance(outcome, tuple):
@@ -510,7 +541,7 @@ class _FastClientBase:
             raise err_cls(request=request) from cause
         status, headers, body = outcome
         if 200 <= status < 300:
-            return _parse(headers, body)
+            return _parse(headers, body, endpoint.parse)
         tools = _sdk_tools()
         hx = tools.hx
         response = hx.Response(status, headers=list(headers.items()) if isinstance(headers, dict) else list(headers),
@@ -541,18 +572,18 @@ class FastOpenAIClient(_FastClientBase):
     def __exit__(self, *exc_info):
         self.close()
 
-    def _create(self, kwargs):
+    def _create(self, kwargs, endpoint):
         try:
-            transport, (url, headers, data, timeout, max_retries) = self._prepare(kwargs)
+            transport, (url, headers, data, timeout, max_retries) = self._prepare(kwargs, endpoint)
         except _Ineligible as why:
             logger.debug("Fast LLM path not used: %s", why)
-            return self._sdk().chat.completions.create(**to_sdk(kwargs))
+            return endpoint.sdk_resource(self._sdk()).create(**to_sdk(kwargs))
         for attempt in range(max_retries + 1):
             try:
                 outcome = transport.send("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
-            result = self._step(attempt, url, max_retries, outcome)
+            result = self._step(attempt, url, max_retries, outcome, endpoint)
             if not isinstance(result, _Retry):
                 return result
             _sleep(result.delay)
@@ -578,21 +609,21 @@ class AsyncFastOpenAIClient(_FastClientBase):
     async def __aexit__(self, *exc_info):
         await self.close()
 
-    async def _create(self, kwargs):
+    async def _create(self, kwargs, endpoint):
         try:
-            transport, (url, headers, data, timeout, max_retries) = self._prepare(kwargs)
+            transport, (url, headers, data, timeout, max_retries) = self._prepare(kwargs, endpoint)
         except _Ineligible as why:
             logger.debug("Fast LLM path not used: %s", why)
             client = self._sdk()
             if self._closed and not client.is_closed():
                 await client.close()  # used after close(): fail as a closed SDK client does
-            return await client.chat.completions.create(**to_sdk(kwargs))
+            return await endpoint.sdk_resource(client).create(**to_sdk(kwargs))
         for attempt in range(max_retries + 1):
             try:
                 outcome = await transport.asend("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
-            result = self._step(attempt, url, max_retries, outcome)
+            result = self._step(attempt, url, max_retries, outcome, endpoint)
             if not isinstance(result, _Retry):
                 return result
             await asyncio.sleep(result.delay)
@@ -600,14 +631,14 @@ class AsyncFastOpenAIClient(_FastClientBase):
                 raise RuntimeError("Cannot send a request, as the client has been closed.")
 
 
-def _parse(headers, body):
-    """What the SDK returns for a 2xx body: a ChatCompletion (a view when one fits), or the text."""
+def _parse(headers, body, parse=parse_completion):
+    """What the SDK returns for a 2xx body: its object (a view when one fits), or the text."""
     items = headers.items() if isinstance(headers, dict) else headers
     content_type, *params = next((v for k, v in items if k.lower() == "content-type"), "*").split(";")
     if content_type.strip().endswith("json"):
-        return parse_completion(json.loads(body))  # invalid JSON raises, as in the SDK
+        return parse(json.loads(body))  # invalid JSON raises, as in the SDK
     try:
-        return parse_completion(json.loads(body))
+        return parse(json.loads(body))
     except ValueError:
         charset = next((p.split("=", 1)[1].strip().strip('"') for p in map(str.strip, params)
                         if p.lower().startswith("charset=")), "utf-8")

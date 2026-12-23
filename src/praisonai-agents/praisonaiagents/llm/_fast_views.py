@@ -1,4 +1,4 @@
-"""Attribute views over a chat completion's JSON for the opt-in fast path.
+"""Attribute views over a chat completion's or response's JSON for the opt-in fast path.
 
 Reading a field never imports openai, and neither does a plain ``model_dump()``
 of a choice, message or tool call (the tool loop's call). ``str``/``repr`` and
@@ -6,6 +6,8 @@ the other ``model_*`` methods build the real openai object the SDK would have
 returned and delegate to it, so hooks and history see exactly what they see today.
 Views cover the usual shape of a completion; :func:`parse_completion` returns
 the real SDK object for anything else (logprobs, annotations, audio, ...).
+:class:`ResponseView` does the same for the Responses API, reading only the fields
+the agent loop needs from the JSON and every other field from the SDK object.
 """
 
 # Fields every supported openai SDK (1.68.2 .. 3.x) declares per type: one missing
@@ -35,11 +37,26 @@ _CHILD = {
     ("Message", "function_call"): "Function", ("ToolCall", "function"): "Function",
     ("Usage", "completion_tokens_details"): "CompletionTokensDetails",
     ("Usage", "prompt_tokens_details"): "PromptTokensDetails",
+    ("Response", "output"): "OutputItem", ("Response", "usage"): "ResponseUsage",
+    ("Response", "error"): "ResponseError", ("Response", "incomplete_details"): "IncompleteDetails",
+    ("OutputItem", "content"): "OutputPart",
 }
-_LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls")))
+_LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls"),
+                    ("Response", "output"), ("OutputItem", "content")))
 # Declared fields whose SDK type has no view here: a response with a value in one is
 # returned as the SDK object.
 _SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Message": ("annotations", "audio")}
+# Response fields read from the JSON, whose value there is what the SDK object holds. Any other
+# field (tools, reasoning, annotations, created_at, output_text, ...) is read from the SDK object.
+_RESPONSE_FIELDS = {
+    "Response": ("id", "error", "incomplete_details", "model", "object", "output", "status", "usage"),
+    "ResponseError": ("code", "message"),
+    "IncompleteDetails": ("reason",),
+    "ResponseUsage": ("input_tokens", "output_tokens", "total_tokens"),
+    "OutputItem": ("type", "id", "status", "role", "content", "call_id", "name", "arguments"),
+    "OutputPart": ("type", "text", "refusal"),
+}
+_BY_TYPE = frozenset(("OutputItem", "OutputPart"))  # unions: which fields exist depends on "type"
 _DELEGATED = ("to_dict", "to_json")
 # Kinds whose declared fields are the same in every supported SDK, all the way down, so a
 # plain model_dump() can be built from the JSON without importing openai (the tool loop calls it).
@@ -72,6 +89,14 @@ def parse_completion(data):
     return FastView(data) if _viewable(data, "ChatCompletion") else build_sdk_object(data)
 
 
+def parse_response(data):
+    """What the SDK returns for a Responses API answer's decoded JSON: a view when one fits."""
+    if _viewable(data, "Response"):
+        return ResponseView(data, "Response")
+    from openai.types.responses import Response
+    return build_sdk_object(data, Response)
+
+
 class _Tree:
     """What a completion's views (and their shallow copies) share: the lists handed out."""
 
@@ -96,24 +121,42 @@ class _Tree:
         return _Tree, ()
 
 
+def _models(annotation):
+    """The pydantic model classes named anywhere in a field's type."""
+    import typing
+    import pydantic
+    if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
+        return [annotation]
+    return [m for arg in typing.get_args(annotation) for m in _models(arg)]
+
+
 def _child_class(parent_cls, name):
     """The SDK model class of ``parent_cls.<name>`` (for a union, the function tool call)."""
     key = (parent_cls, name)
     cls = _CLASSES.get(key)
     if cls is None:
-        import typing
-        import pydantic
-
-        def models(annotation):
-            if isinstance(annotation, type) and issubclass(annotation, pydantic.BaseModel):
-                return [annotation]
-            return [m for arg in typing.get_args(annotation) for m in models(arg)]
-        found = models(parent_cls.model_fields[name].annotation)
+        found = _models(parent_cls.model_fields[name].annotation)
         cls = _CLASSES[key] = next((m for m in found if "function" in m.model_fields), found[0])
     return cls
 
 
 _CLASSES = {}
+
+
+def _item_type(annotation):
+    """``X`` for a field typed ``List[X]`` or ``Optional[List[X]]``."""
+    import typing
+    if typing.get_origin(annotation) is list:
+        return typing.get_args(annotation)[0]
+    return next(filter(None, map(_item_type, typing.get_args(annotation))), None)
+
+
+def _model_for(annotation, data):
+    """The model class for ``data`` in a field's type: by its ``type`` tag in a union."""
+    import typing
+    found, tag = _models(annotation), data.get("type") if isinstance(data, dict) else None
+    return next((m for m in found if "type" in m.model_fields
+                 and tag in typing.get_args(m.model_fields["type"].annotation)), found[0])
 
 
 def build_sdk_object(data, cls=None):
@@ -124,6 +167,7 @@ def build_sdk_object(data, cls=None):
     try:
         from openai._models import construct_type
     except ImportError:  # a later SDK moved it: build the model through pydantic's public API
+        cls = _model_for(cls, data)
         try:
             return cls.model_validate(data)
         except ValueError:  # construct_type never validates; keep a response it would have accepted
@@ -154,9 +198,9 @@ class FastView:
             return value  # extras and non-model fields stay plain JSON, as on the SDK object
         origin = (self, name)
         if isinstance(value, dict):
-            return FastView(value, kind, self._tree, origin)
+            return type(self)(value, kind, self._tree, origin)
         if isinstance(value, list):
-            items = [FastView(v, kind, self._tree, origin) if isinstance(v, dict) else v for v in value]
+            items = [type(self)(v, kind, self._tree, origin) if isinstance(v, dict) else v for v in value]
             self._tree.lists.append((self._raw, name, items))  # in-place edits reach model_dump()
             return items
         return value
@@ -189,7 +233,7 @@ class FastView:
 
     def __reduce__(self):
         self._tree.flush()
-        return FastView, (self._raw, self._kind, self._tree, self._origin)
+        return type(self), (self._raw, self._kind, self._tree, self._origin)
 
     def __copy__(self):
         """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
@@ -197,7 +241,7 @@ class FastView:
             if _CHILD.get((self._kind, name)) and name not in self._kids:
                 getattr(self, name)
         self._tree.flush()
-        new = FastView(dict(self._raw), self._kind, self._tree, self._origin)  # same tree: shared edits count
+        new = type(self)(dict(self._raw), self._kind, self._tree, self._origin)  # same tree: shared edits count
         object.__setattr__(new, "_kids", dict(self._kids))
         for name, value in new._kids.items():
             if isinstance(value, list) and _CHILD.get((self._kind, name)):
@@ -245,6 +289,46 @@ class FastView:
 
     def __str__(self):
         return str(self._sdk_object())
+
+
+class ResponseView(FastView):
+    """One node of a Responses API answer; see :data:`_RESPONSE_FIELDS`."""
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        raw, kind = self._raw, self._kind
+        if name.startswith("_") or name in self._kids:
+            return super().__getattr__(name)
+        if name in _RESPONSE_FIELDS[kind]:
+            if name in raw:
+                if name != "content" or raw.get("type") == "message":  # other items' parts are other types
+                    return super().__getattr__(name)
+            elif kind not in _BY_TYPE:
+                return None
+            elif kind == "OutputPart" and raw.get("type") in ("output_text", "refusal"):
+                if name != ("text" if raw["type"] == "output_text" else "refusal"):
+                    raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
+        value = getattr(self._sdk_object(), name)
+        if name in raw and not isinstance(value, _JSON_SCALARS):
+            raw[name] = self._kids[name] = value  # keep what was handed out, so edits to it count
+        return value
+
+    def __eq__(self, other):
+        same = super().__eq__(other)
+        if same is False and isinstance(other, ResponseView) and self._kind == other._kind:
+            return self._sdk_object() == other._sdk_object()  # one side may hold SDK objects it handed out
+        return same
+
+    __hash__ = None
+
+    def _sdk_class(self):
+        if self._origin is None:
+            from openai.types.responses import Response
+            return Response
+        parent, name = self._origin
+        annotation = type(parent._sdk_object()).model_fields[name].annotation
+        return _item_type(annotation) if (parent._kind, name) in _LISTS else annotation
 
 
 _NO_NATIVE = object()
