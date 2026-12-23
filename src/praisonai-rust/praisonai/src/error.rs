@@ -141,6 +141,10 @@ fn describe_failures(failures: &[AgentFailure]) -> String {
     text
 }
 
+/// Ends the text of an error after which a repeat can do things twice. The
+/// manager of a team looks for it.
+const TOOLS_HAD_RUN: &str = " (tools had already run)";
+
 /// Main error type for PraisonAI Core
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -151,14 +155,18 @@ pub enum Error {
 
     /// The model was still calling tools when the run reached its limit of
     /// model calls. Holds what was done so far. See [`Error::partial_run`].
-    #[error("Agent error: Max iterations ({}) exceeded", .0.iterations)]
+    #[error(
+        "Agent error: Max iterations ({}) exceeded{}",
+        .0.iterations,
+        if .0.has_effects() { TOOLS_HAD_RUN } else { "" }
+    )]
     MaxIterations(Box<crate::agent::RunOutput>),
 
     /// An agent run failed, panicked or timed out after at least one of its tools
     /// had started, or its result could not be used. Running the prompt again can
     /// repeat their effects. `run` says what was done. [`Error::llm_failure`] and
     /// [`Error::handoff_error`] still give the reason.
-    #[error("{source} (tools had already run)")]
+    #[error("{source}{TOOLS_HAD_RUN}")]
     RunInterrupted {
         /// Why the run failed.
         #[source]
@@ -322,7 +330,7 @@ impl Error {
     pub(crate) fn after_run(self, run: crate::agent::RunOutput) -> Self {
         // `MaxIterations` holds its run already.
         let is_known = matches!(self, Self::MaxIterations(_));
-        if is_known || !run.tool_calls.iter().any(|call| call.started) {
+        if is_known || !run.has_effects() {
             return self;
         }
         Self::RunInterrupted {
@@ -339,7 +347,7 @@ impl Error {
                 .iter()
                 .any(|f| f.others_had_effects || f.error.has_effects()),
             Self::WithContext { source, .. } => source.has_effects(),
-            _ => (self.partial_run()).is_some_and(|run| run.tool_calls.iter().any(|c| c.started)),
+            _ => self.partial_run().is_some_and(|run| run.has_effects()),
         }
     }
 

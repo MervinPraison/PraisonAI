@@ -621,8 +621,12 @@ impl SessionStore for FileSessionStore {
         })?;
         if let Some(old_path) = found_at.filter(|found| *found != path) {
             // Now stored under its own name. A leftover copy is never read
-            // again, so failing to remove it is not an error.
-            if let Err(e) = fs::remove_file(&old_path) {
+            // again, so failing to remove it is not an error. Another process can
+            // have moved it and given its name to the session it belongs to.
+            let ours = matches!(Self::read(&old_path), Ok(Some(d)) if d.session_id == session_id);
+            if !ours {
+                tracing::warn!("{} is no longer this session's", old_path.display());
+            } else if let Err(e) = fs::remove_file(&old_path) {
                 tracing::warn!("old session file {} remains: {e}", old_path.display());
             }
         }
@@ -1215,6 +1219,17 @@ mod tests {
             .unwrap();
         assert_eq!(dir.store().load("c/d").unwrap().messages.len(), 2);
         assert!(!dir.0.join("c_d.json").exists());
+
+        // Unless another process gave the old name to its owner meanwhile.
+        dir.put("e_f.json", &file_json("e/f", "old"));
+        dir.store()
+            .update("e/f", &mut |_| {
+                dir.put("e_f.json", &file_json("e_f", "theirs"));
+            })
+            .unwrap();
+        let theirs = dir.store().load("e_f").unwrap();
+        assert_eq!(theirs.messages[0].content, "theirs");
+        assert_eq!(dir.store().load("e/f").unwrap().messages[0].content, "old");
     }
 
     #[test]

@@ -58,7 +58,9 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::error::{Error, Result};
-use crate::hooks::{HookDefinition, HookEvent, HookInput, HookRegistry, HookResult};
+use crate::hooks::{
+    caller_gave_up, HookDefinition, HookEvent, HookInput, HookRegistry, HookResult,
+};
 use crate::sync::{catch_panic, read, write};
 
 // =============================================================================
@@ -349,6 +351,8 @@ struct State {
     phase: Phase,
     /// Calls of `execute` that have not returned.
     running: usize,
+    /// Another plugin took its name while it was enabled.
+    replaced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,6 +373,7 @@ impl Entry {
             state: Mutex::new(State {
                 phase: Phase::Off,
                 running: 0,
+                replaced: false,
             }),
         }
     }
@@ -437,10 +442,18 @@ impl Entry {
     }
 
     /// Run the plugin, unless it was disabled after the chain was put together.
+    /// If it was replaced since then, an operation that it could have stopped
+    /// fails: neither it nor its successor has checked it.
     fn run(&self, hook: PluginHook, data: &Value) -> Result<Option<Value>> {
         {
             let mut state = self.state();
             if state.phase != Phase::On {
+                if state.replaced && hook.is_interception() {
+                    return Err(Error::agent(format!(
+                        "plugin '{}' was replaced before it could check this; try again",
+                        self.info.name
+                    )));
+                }
                 return Ok(None);
             }
             state.running += 1;
@@ -503,10 +516,19 @@ impl PluginManager {
     ///
     /// A plugin with the same name is stopped and replaced, with a warning in
     /// the log. Use [`try_register`](Self::try_register) to refuse that.
+    ///
+    /// If the old one was enabled, a before/after hook that was about to run it
+    /// fails, because nothing would have checked that operation. Names are all
+    /// that [`disable`](Self::disable) goes by: a call of the old plugin that is
+    /// still running and disables "itself" disables the new one.
     pub fn register(&mut self, plugin: impl Plugin + 'static) {
         let new = Arc::new(Entry::new(plugin));
         let name = &new.info.name;
-        if self.entry(name).is_some() {
+        if let Some(old) = self.entry(name) {
+            {
+                let mut state = old.state();
+                state.replaced = state.phase == Phase::On;
+            }
             tracing::warn!(plugin = %name, "replacing a plugin with the same name");
             self.disable(name);
         }
@@ -663,6 +685,10 @@ fn log_failure(name: &str, result: Result<()>) -> bool {
 
 fn run_chain(plugins: Vec<Arc<Entry>>, hook: PluginHook, mut data: Value) -> Result<Value> {
     for entry in plugins {
+        // The timeout of a hook cannot stop a plugin, but it stops the chain.
+        if caller_gave_up() {
+            return Err(Error::agent("the plugins took too long"));
+        }
         let result = entry.run(hook, &data);
         match result {
             Ok(Some(changed)) => data = changed,
@@ -1231,6 +1257,62 @@ mod tests {
         assert_eq!(plugins.len(), 2);
         run_chain(plugins, PluginHook::BeforeTool, json!({})).unwrap();
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["init", "shutdown"]);
+    }
+
+    #[test]
+    fn replacing_a_plugin_before_its_turn_stops_the_operation() {
+        for (hook, enabled, stops) in [
+            (PluginHook::BeforeTool, true, true),
+            // It was switched off on purpose before.
+            (PluginHook::BeforeTool, false, false),
+            (PluginHook::OnError, true, false),
+        ] {
+            let mut manager = PluginManager::new();
+            let plugin = || FunctionPlugin::new("p", vec![hook], |_, _| Ok(None));
+            manager.register(plugin());
+            manager.try_enable("p").unwrap();
+            let plugins = manager.active(hook);
+            if !enabled {
+                manager.try_disable("p").unwrap();
+            }
+            manager.register(plugin());
+            manager.try_enable("p").unwrap();
+
+            let result = run_chain(plugins, hook, json!({}));
+
+            assert_eq!(result.is_err(), stops, "{hook:?} {enabled} {result:?}");
+            assert!(manager.execute_hook(hook, json!({})).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_further_plugin_starts_after_the_hook_timed_out() {
+        let mut manager = PluginManager::new();
+        let (go_on, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let hooks = || vec![PluginHook::BeforeTool];
+        manager.register(FunctionPlugin::new("slow", hooks(), move |_, _| {
+            wait.lock().unwrap().recv_timeout(SOON).unwrap();
+            Ok(None)
+        }));
+        // Both ends of this channel go when the chain is dropped.
+        let (second, second_ran) = mpsc::channel();
+        manager.register(FunctionPlugin::new("second", hooks(), move |_, _| {
+            second.send(()).unwrap();
+            Ok(None)
+        }));
+        let manager = Arc::new(RwLock::new(manager));
+        enable_all(&manager);
+        let mut registry = HookRegistry::new().with_timeout(Duration::from_millis(50));
+        connect_plugins(&manager, &mut registry);
+
+        let event = HookEvent::BeforeTool;
+        assert!(run(&registry, event, tool_input(event)).await.is_err());
+
+        drop((registry, manager));
+        go_on.send(()).unwrap();
+        let end = second_ran.recv_timeout(SOON);
+        assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     fn enable_all(manager: &RwLock<PluginManager>) {

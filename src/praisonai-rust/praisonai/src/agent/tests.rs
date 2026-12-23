@@ -238,7 +238,7 @@ async fn max_iterations_error_keeps_what_was_done() {
 
     assert_eq!(
         error.to_string(),
-        "Agent error: Max iterations (2) exceeded"
+        "Agent error: Max iterations (2) exceeded (tools had already run)"
     );
     let error = error.with_context("team");
     let partial = error.partial_run().unwrap();

@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// Key in [`HookInput::extra`] that holds a tool's result on `AfterTool`.
@@ -69,6 +69,19 @@ pub const MESSAGES: &str = "messages";
 /// not the text of the reply but the model's reasoning behind it. That is not
 /// shown, but stored and sent back to the model.
 pub const IS_REASONING: &str = "is_reasoning";
+
+tokio::task_local! {
+    /// Alive while someone waits for the sync hook that runs on this thread.
+    static CALLER: Weak<()>;
+}
+
+/// Whether the sync hook on this thread runs on although its caller gave up, so
+/// that it must not begin anything new.
+pub(crate) fn caller_gave_up() -> bool {
+    CALLER
+        .try_with(|caller| caller.strong_count() == 0)
+        .unwrap_or(false)
+}
 
 /// How long one hook may take unless [`HookRegistry::with_timeout`] says
 /// otherwise. Same as the Python SDK.
@@ -871,9 +884,14 @@ impl HookRegistry {
                 match &hook.handler {
                     Handler::Sync(func) => {
                         let (func, input) = (func.clone(), fold.input.clone());
-                        tokio::task::spawn_blocking(move || func(&input))
-                            .await
-                            .map_err(|_| "it panicked".to_string())
+                        // Dropped with this future, also on a timeout.
+                        let waiting = Arc::new(());
+                        let caller = Arc::downgrade(&waiting);
+                        tokio::task::spawn_blocking(move || {
+                            CALLER.sync_scope(caller, || func(&input))
+                        })
+                        .await
+                        .map_err(|_| "it panicked".to_string())
                     }
                     Handler::Async(hook) => AssertUnwindSafe(hook.run(&fold.input))
                         .catch_unwind()

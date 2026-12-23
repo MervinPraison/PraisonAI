@@ -35,6 +35,13 @@ pub struct RunOutput {
     pub guardrail_failures: Vec<String>,
 }
 
+impl RunOutput {
+    /// Whether a tool was started, so that a repeat can do things twice.
+    pub(crate) fn has_effects(&self) -> bool {
+        self.tool_calls.iter().any(|call| call.started)
+    }
+}
+
 /// A tool call the model asked for, and what came of it.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
