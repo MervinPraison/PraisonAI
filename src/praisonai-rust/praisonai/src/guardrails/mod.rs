@@ -542,7 +542,12 @@ impl AsyncGuardrail for LlmGuardrail {
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(answer.len());
         let (verdict, rest) = answer.split_at(end);
-        if verdict.eq_ignore_ascii_case("PASS") {
+        // "PASS/FAIL: FAIL" repeats the question before it answers.
+        let says_fail = || {
+            rest.split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == "FAIL")
+        };
+        if verdict.eq_ignore_ascii_case("PASS") && !says_fail() {
             GuardrailResult::pass()
         } else if verdict.eq_ignore_ascii_case("FAIL") {
             let reason = rest.trim_start_matches([':', ' ', '-']).trim();
@@ -1101,6 +1106,9 @@ mod tests {
             (" pass. All good", true),
             ("FAIL: rude", false),
             ("PASSABLE at best", false),
+            ("PASS/FAIL: FAIL", false),
+            ("PASS or FAIL? It insults the user, so FAIL", false),
+            ("PASS: it does not fail any criterion", true),
             ("I think it could PASS", false),
             ("", false),
         ] {

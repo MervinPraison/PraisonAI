@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::config::{MCPConfig, TransportType};
 use super::http::HttpConnection;
-use super::jsonrpc::{self, PROTOCOL_VERSIONS};
+use super::jsonrpc::{self, MAX_MESSAGE_BYTES, PROTOCOL_VERSIONS};
 use super::stdio::StdioConnection;
 use crate::error::{Error, Result};
 
@@ -195,7 +195,7 @@ impl Session {
     }
 
     /// All pages of `<capability>/list`. Empty when the server does not have
-    /// the capability.
+    /// the capability. All pages together may be as large as one message.
     pub async fn list<T: DeserializeOwned>(&self, capability: &str) -> CallResult<Vec<T>> {
         let mut items = Vec::new();
         if !self.offers(capability) {
@@ -204,8 +204,14 @@ impl Session {
         let method = format!("{capability}/list");
         let mut params = json!({});
         let mut seen = HashSet::new();
+        let mut size = 0;
         for _ in 0..MAX_PAGES {
             let mut page = self.request(&method, params).await?;
+            size += page.to_string().len();
+            if size > MAX_MESSAGE_BYTES {
+                let message = format!("{method}: larger than {MAX_MESSAGE_BYTES} bytes");
+                return Err(Error::tool(message).into());
+            }
             let parsed: Vec<T> = serde_json::from_value(page[capability].take())
                 .map_err(|e| Error::tool(format!("{method}: unusable answer: {e}")))?;
             items.extend(parsed);
