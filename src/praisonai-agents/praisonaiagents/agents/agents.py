@@ -713,8 +713,10 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
-    from ..agent.chat_mixin import _turn_counters, _turn_error
+    from ..agent.chat_mixin import _cut_by_limit, _turn_counters, _turn_error
     turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
+    if _cut_by_limit(turns, executor_agent, agent_output):
+        raise InterruptedError(str(agent_output or "Task interrupted: timeout"))
     task._last_agent_error = None if agent_output is not None else (
         _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
     )
@@ -2241,6 +2243,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..llm import LLMResponseError
         from ..llm.error_classifier import is_replay_unsafe_chain
 
+        if isinstance(exc, InterruptedError):
+            from ..agent.chat_mixin import _cut_by_limit, _run_is_over, _turn_counters
+            turns = (_turn_counters.get() or ((),))[-1]
+            if _cut_by_limit(turns, None, exc) and not _run_is_over():
+                return self._end_attempts(task, exc)  # the agent's own time limit
         if isinstance(exc, (BudgetExceededError, InterruptedError)):
             raise exc
 

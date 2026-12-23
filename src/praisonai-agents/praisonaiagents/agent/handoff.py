@@ -701,9 +701,12 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
+        from .chat_mixin import _record_turns
+
         def _call():
-            response = self.agent.chat(prompt, tools=effective_tools)
-            return self._raise_if_target_failed(response)
+            with _record_turns() as turns:
+                response = self.agent.chat(prompt, tools=effective_tools)
+            return self._raise_if_target_failed(response, turns)
 
         return self._run_with_limits(source_agent, _call, prior_messages)
 
@@ -793,6 +796,10 @@ class Handoff:
 
         try:
             ctx = contextvars.copy_context()
+            # The abandoned target must not send a request or start a tool later.
+            from ..utils.turn_limit import run_deadline
+            outer = run_deadline.get()
+            ctx.run(run_deadline.set, deadline if outer is None else min(deadline, outer))
             worker = threading.Thread(
                 target=_worker, name=f"handoff-{self.agent.name}", daemon=True
             )
@@ -805,19 +812,24 @@ class Handoff:
         # A running target cannot be killed. It keeps its slot and history
         # lock until it exits; only queued work is prevented from starting.
         worker.join(remaining())
-        if worker.is_alive():
+        if worker.is_alive() or remaining() == 0.0:
             raise timeout_error()
         if "error" in outcome:
             raise outcome["error"]
         return outcome["response"]
 
-    def _raise_if_target_failed(self, response: Any) -> Any:
+    def _raise_if_target_failed(self, response: Any, turns: Any = ()) -> Any:
         """Re-raise the target's failed turn so every caller reports failure.
 
         ``chat()``/``achat()`` return None and keep the cause on
         ``agent._last_error`` when the LLM call fails; treating that as a
-        successful handoff hid the failure from the source agent.
+        successful handoff hid the failure from the source agent. A turn cut
+        by its time limit is a failure too.
         """
+        from .chat_mixin import _cut_by_limit
+
+        if _cut_by_limit(turns, self.agent, response):
+            raise InterruptedError(str(response or "Task interrupted: timeout"))
         if response is not None:
             return response
         err = getattr(self.agent, '_last_error', None)
@@ -841,16 +853,19 @@ class Handoff:
             target_model_ref,
             _get_handoff_depth(),
         )
+        from .chat_mixin import _record_turns
+
         async with self._seed_target_history_async(prior_messages):
             async_chat = getattr(self.agent, 'achat', None)
-            if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
-                response = await async_chat(prompt, tools=effective_tools)
-            else:
-                loop = asyncio.get_running_loop()
-                response = await loop.run_in_executor(
-                    None, lambda: self.agent.chat(prompt, tools=effective_tools)
-                )
-            return self._raise_if_target_failed(response)
+            with _record_turns() as turns:
+                if callable(async_chat) and inspect.iscoroutinefunction(async_chat):
+                    response = await async_chat(prompt, tools=effective_tools)
+                else:
+                    loop = asyncio.get_running_loop()
+                    response = await loop.run_in_executor(
+                        None, lambda: self.agent.chat(prompt, tools=effective_tools)
+                    )
+            return self._raise_if_target_failed(response, turns)
     
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""
