@@ -14,11 +14,15 @@ Differences a caller can see when the flag is on:
 
 * Responses are ``FastView`` objects. Attribute access, ``str``/``repr``,
   ``model_dump``, ``==``, copy and pickle match the SDK's ``ChatCompletion`` or
-  ``Response``, but ``isinstance(resp, ChatCompletion)`` is False.
+  ``Response``, but ``isinstance(resp, ChatCompletion)`` is False. A view sent back through
+  ``with_options()``, ``with_raw_response`` or another openai client must be dumped first
+  (``item.model_dump()``): the SDK only serialises its own objects.
 * Requests carry ``User-Agent: praisonaiagents`` and no ``X-Stainless-*`` headers.
 """
 
 import asyncio
+import functools
+import inspect
 import json
 import logging
 import math
@@ -406,7 +410,14 @@ class _Resource:
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
-        return getattr(self._endpoint.sdk_resource(self._owner._sdk()), name)
+        value = getattr(self._endpoint.sdk_resource(self._owner._sdk()), name)
+        if not inspect.ismethod(value):
+            return value
+
+        @functools.wraps(value)
+        def call(*args, **kwargs):  # parse(), stream(), ...: the SDK cannot serialise a view
+            return value(*to_sdk(args), **to_sdk(kwargs))
+        return call
 
 
 class _Chat:

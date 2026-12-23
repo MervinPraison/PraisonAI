@@ -208,6 +208,28 @@ def test_output_items_replay_as_input(monkeypatch, transport):  # noqa: F811
     assert s1.requests[1][2] == s2.requests[1][2] and len(transport.calls) == 2
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+def test_output_items_replay_through_parse(monkeypatch, transport, use_async):  # noqa: F811
+    """Methods only the SDK has take the views ``create`` returned, as they take its own objects."""
+    result = {"type": "function_call_output", "call_id": "call_1", "output": "sunny"}
+
+    def run(url):
+        client = OpenAIClient(base_url=url)
+        if not use_async:
+            first = client.sync_client.responses.create(model=MODEL, input="hi")
+            return client.sync_client.responses.parse(model=MODEL, input=[*first.output, result]).id
+
+        async def go():
+            responses = client.async_client.responses
+            first = await responses.create(model=MODEL, input="hi")
+            return (await responses.parse(model=MODEL, input=[*first.output, result])).id
+        return asyncio.run(go())
+    script = [(200, {}, response(REASONING, call())), (200, {}, ANSWERS["text"])]
+    (sdk, s1), (fast, s2) = _both(monkeypatch, transport, script, run)
+    assert sdk == fast == "resp_1"
+    assert s1.requests[1][2] == s2.requests[1][2]
+
+
 @pytest.mark.parametrize("status,headers", [
     (400, {}), (401, {}), (403, {}), (404, {}), (429, {"retry-after-ms": "5"}), (429, {"retry-after": "0.01"}),
     (500, {"retry-after-ms": "5"}), (503, {"x-should-retry": "false"}),
