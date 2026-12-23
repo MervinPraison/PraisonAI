@@ -6,6 +6,7 @@ Each had its own copy (G-30); this keeps one. Stdlib only, so importing it is fr
 from asyncio import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
@@ -83,16 +84,37 @@ class _StreamToolCalls:
         ]
 
 
-def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callable[[], Any]]) -> None:
-    """Append queued steering notes as user messages; a failing drain is ignored."""
+def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callable[[], Any]]) -> List[Dict[str, Any]]:
+    """Append queued steering notes as user messages and return them; a failing drain is ignored."""
     if steering_drain is None:
-        return
+        return []
+    start = len(msgs)
     try:
         for note in (steering_drain() or []):
             if note:
                 msgs.append({"role": "user", "content": f"[steering] {note}"})
     except Exception as err:  # noqa: BLE001 - steering must never break a turn
         logger.debug("Steering drain failed (ignored): %s", err)
+    return msgs[start:]
+
+
+def split_at_tool_limit(calls: List[Any], limit: Optional[int], used: int) -> tuple:
+    """Split one reply's calls into (to run, over ``limit``), after ``used`` calls this turn."""
+    if limit is None:
+        return calls, []
+    room = max(int(limit) - used, 0)
+    if len(calls) > room:
+        logger.warning("Tool call limit reached (%s); skipping %d tool call(s).", limit, len(calls) - room)
+    return calls[:room], calls[room:]
+
+
+def tool_limit_message(name: str, tool_call_id: Optional[str], limit: int) -> Dict[str, Any]:
+    """The tool reply for a call over the limit, so no tool_call_id is left unanswered."""
+    return {
+        "role": "tool",
+        "tool_call_id": tool_call_id,
+        "content": json.dumps({"error": f"Tool call limit reached ({limit} calls); '{name}' was not run."}),
+    }
 
 
 def usage_value(usage: Any, *names: str) -> int:

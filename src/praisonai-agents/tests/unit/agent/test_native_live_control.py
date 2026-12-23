@@ -1,0 +1,244 @@
+"""Steering, the tool-call cap and the llm callbacks on the native OpenAI route."""
+
+import asyncio
+import threading
+
+import pytest
+
+from praisonaiagents.config.feature_configs import ExecutionConfig
+from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
+    MODES, REQUESTS, STATE, USAGE_IN, USAGE_OUT, _agent, _turn, stub,
+)
+
+ROUTE = "openai_client"
+modes = pytest.mark.parametrize("mode", MODES)
+
+
+def _messages(n):
+    return REQUESTS[n][1]["messages"]
+
+
+def _with(text, messages):
+    return [i for i, m in enumerate(messages) if text in str(m.get("content"))]
+
+
+def _steering_tool(notes, before=lambda: None):
+    """A tool that steers its own agent (set as ``.agent``) while it runs."""
+    def lookup(query: str) -> str:
+        """Look something up."""
+        before()
+        for note in notes:
+            lookup.agent.steer(note)
+        return "found it"
+    return lookup
+
+
+def _steered_agent(stub, notes, before=lambda: None, **kwargs):
+    tool = _steering_tool(notes, before)
+    tool.agent = _agent(ROUTE, stub, tools=[tool], message_steering=True, **kwargs)
+    return tool.agent
+
+
+def _assert_every_call_answered(messages):
+    called = [c["id"] for m in messages for c in m.get("tool_calls") or ()]
+    assert called and called == [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+
+
+# --- steering ---------------------------------------------------------------------
+
+@modes
+def test_steering_sent_before_the_turn_reaches_the_first_request(stub, mode):
+    """chat() folds the first waiting note into the prompt; the rest follow as messages."""
+    agent = _agent(ROUTE, stub, message_steering=True)
+    agent.steer("focus on cost")
+    agent.steer("use euros")
+    assert _turn(agent, mode) == "hello"
+    for messages in (_messages(0), agent.chat_history):
+        assert str(messages).count("focus on cost") == str(messages).count("use euros") == 1
+    assert [m["role"] for m in agent.chat_history][-1] == "assistant"
+
+
+@modes
+def test_queued_notes_follow_the_tool_result_and_are_kept_once(stub, mode):
+    """Several notes, over two tool rounds and into the next turn."""
+    STATE["tool_rounds"] = 2
+    notes = ["focus on cost", "use euros"]
+    agent = _steered_agent(stub, notes)
+    assert _turn(agent, mode) == "hello"
+    second = _messages(1)
+    assert [m["role"] for m in second[-4:]] == ["assistant", "tool", "user", "user"]
+    assert _with("focus on cost", second) and _with("use euros", second)
+    # Each of the two tool runs queued both notes; none is lost or repeated.
+    assert len(_with("focus on cost", _messages(2))) == len(_with("use euros", _messages(2))) == 2
+    assert [m["role"] for m in agent.chat_history] == [
+        "user", "assistant", "tool", "user", "user", "assistant", "tool", "user", "user", "assistant"]
+    REQUESTS.clear()
+    assert _turn(agent, mode, "next") == "hello"
+    assert len(_with("focus on cost", _messages(0))) == 2
+
+
+@modes
+def test_steering_in_the_last_round_is_not_lost(stub, mode):
+    """It reaches this turn's closing request if there is one, else the next turn."""
+    STATE["tool_rounds"] = 3
+    agent = _steered_agent(stub, ["focus on cost"], execution=ExecutionConfig(max_steps=1))
+    _turn(agent, mode)
+    STATE["tool_rounds"] = 1
+    _turn(agent, mode, "next")
+    assert any(_with("focus on cost", r["messages"]) for _, r in REQUESTS)
+
+
+@modes
+def test_steering_is_kept_when_the_turn_is_cancelled(stub, mode):
+    """A stop wins: no further request, and the unsent note waits for the next turn."""
+    from praisonaiagents.agent.interrupt import InterruptController
+    token = InterruptController()
+    agent = _steered_agent(stub, ["focus on cost"], before=lambda: token.request("stop"))
+    try:
+        _turn(agent, mode, cancel_token=token)
+    except InterruptedError:
+        pass
+    assert len(REQUESTS) == 1
+    assert agent.get_steering_status()["pending_count"] == 1
+
+
+def test_streamed_steering_passes_the_before_llm_gate(stub):
+    """A hook that redacts the messages also sees a steering note."""
+    from praisonaiagents.hooks import HookEvent, HookResult
+
+    def redact(event):
+        for message in event.messages:
+            if isinstance(message.get("content"), str):
+                message.update(content=message["content"].replace("s3cret", "[redacted]"))
+        return HookResult.allow()
+
+    agent = _steered_agent(stub, ["the key is s3cret"])
+    agent.steer("also s3cret")
+    agent._hook_runner.registry.register_function(event=HookEvent.BEFORE_LLM, func=redact)
+    assert _turn(agent, "stream") == "hello"
+    assert "s3cret" not in str(REQUESTS)
+    assert "[redacted]" in str(_messages(0)) and "the key is [redacted]" in str(_messages(1))
+
+
+def test_steering_survives_the_fallback_to_a_plain_request(stub):
+    """A server that rejects streaming gets the turn again without it, notes included."""
+    STATE["reject_stream"] = True
+    agent = _agent(ROUTE, stub, message_steering=True)
+    agent.steer("focus on cost")
+    assert _turn(agent, "stream").strip() == "hello"
+    assert not REQUESTS[-1][1].get("stream")
+    assert str(_messages(-1)).count("focus on cost") == str(agent.chat_history).count("focus on cost") == 1
+
+
+@modes
+def test_parallel_turns_deliver_a_note_once(stub, mode):
+    agent = _agent(ROUTE, stub, message_steering=True)
+    agent.steer("focus on cost")
+    results = []
+    if mode == "achat":
+        async def both():
+            return await asyncio.gather(agent.achat("a"), agent.achat("b"))
+        results = asyncio.run(both())
+    else:
+        threads = [threading.Thread(target=lambda p=p: results.append(_turn(agent, mode, p))) for p in "ab"]
+        [t.start() for t in threads]
+        [t.join(30) for t in threads]
+    assert list(results) == ["hello", "hello"]
+    assert len(_with("focus on cost", agent.chat_history)) == 1
+    assert all(len(_with("focus on cost", r["messages"])) <= 1 for _, r in REQUESTS)
+
+
+@modes
+def test_steering_note_is_persisted_once_in_order(stub, mode):
+    from praisonaiagents import MemoryConfig
+    from tests.unit.contract.test_chat_path_contract import _Recorder
+    db = _Recorder()
+    agent = _steered_agent(stub, ["focus on cost"], memory=MemoryConfig(db=db, user_id="u"))
+    assert _turn(agent, mode) == "hello"
+    users = [text for role, text in db.rows if role == "user"]
+    assert users[0] == "go" and len(users) == 2 and "focus on cost" in users[1]
+    assert db.rows[-1] == ("assistant", "hello")
+
+
+# --- tool-call cap ------------------------------------------------------------------
+
+@modes
+def test_calls_over_the_cap_are_answered_but_not_run(stub, mode):
+    STATE["tool_batch"] = 4
+    calls = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        calls.append(query)
+        return "found it"
+
+    agent = _agent(ROUTE, stub, tools=[lookup], execution=ExecutionConfig(max_tool_calls_per_turn=2))
+    assert _turn(agent, mode) == "hello"
+    assert len(calls) == 2
+    _assert_every_call_answered(_messages(1))
+    outputs = [m["content"] for m in _messages(1) if m["role"] == "tool"]
+    assert ["Tool call limit reached (2 calls)" in o for o in outputs] == [False, False, True, True]
+    assert REQUESTS[1][1]["tool_choice"] == "none"
+    _assert_every_call_answered(agent.chat_history)
+    assert agent.last_stop_reason == "max_steps"
+    # The cap is per turn: the next turn starts with a full budget.
+    REQUESTS.clear()
+    agent.clear_history()
+    assert _turn(agent, mode, "again") == "hello"
+    assert len(calls) == 4
+
+
+@modes
+def test_a_turn_within_the_cap_is_unchanged(stub, mode):
+    STATE["tool_batch"] = 2
+    agent = _agent(ROUTE, stub, tools=[_steering_tool([])], execution=ExecutionConfig(max_tool_calls_per_turn=3))
+    assert _turn(agent, mode) == "hello"
+    assert "tool_choice" not in REQUESTS[1][1] or REQUESTS[1][1]["tool_choice"] != "none"
+    assert "limit reached" not in str(REQUESTS)
+    assert agent.last_stop_reason == "completed"
+
+
+def test_streamed_turn_ends_when_the_server_ignores_the_cap(stub):
+    """A server that keeps calling tools past the cap cannot run them or loop for ever."""
+    STATE.update(tool_rounds=50, ignore_tools=True)
+    calls = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        calls.append(query)
+        return "found it"
+
+    agent = _agent(ROUTE, stub, tools=[lookup],
+                   execution=ExecutionConfig(max_tool_calls_per_turn=1, max_steps=3))
+    with pytest.raises(RuntimeError, match="no answer"):
+        _turn(agent, "stream")
+    assert len(calls) == 1
+    assert len(REQUESTS) == 4  # the first request and one per allowed round
+
+
+# --- display callbacks ----------------------------------------------------------------
+
+@modes
+def test_llm_callbacks_are_paired_and_carry_usage(stub, mode, monkeypatch):
+    from praisonaiagents import main
+    events = []
+    for kind in ("llm_start", "llm_end"):
+        monkeypatch.setitem(main.sync_display_callbacks, kind,
+                            lambda _kind=kind, **kwargs: events.append((_kind, kwargs)))
+    assert _turn(_agent(ROUTE, stub, tools=[_steering_tool([])]), mode) == "hello"
+    assert [k for k, _ in events] == ["llm_start", "llm_end"] * 2
+    assert all(kw["model"] == "gpt-4o-mini" for _, kw in events)
+    ends = [kw for k, kw in events if k == "llm_end"]
+    assert [(e["tokens_in"], e["tokens_out"]) for e in ends] == [(USAGE_IN, USAGE_OUT)] * 2
+    assert all(e["latency_ms"] >= 0 for e in ends)
+
+
+def test_a_failing_llm_callback_does_not_break_the_stream(stub, monkeypatch):
+    from praisonaiagents import main
+
+    def broken(**kwargs):
+        raise RuntimeError("display down")
+
+    monkeypatch.setitem(main.sync_display_callbacks, "llm_start", broken)
+    assert _turn(_agent(ROUTE, stub), "stream") == "hello"
+    assert len(REQUESTS) == 1

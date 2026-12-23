@@ -20,7 +20,7 @@ import warnings
 from praisonaiagents._logging import get_logger
 from ..errors import BudgetExceededError, ToolExecutionError
 from ..llm._helpers import (
-    usage_value,
+    inject_steering, split_at_tool_limit, tool_limit_message, usage_value,
     _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
     _tool_turns_for_response,
 )
@@ -3258,7 +3258,7 @@ class ChatMixin:
             *self._extract_llm_usage(response, model=model), model=model)
 
     def _loop_usage_kwargs(self, *, sync_rate_limit=False, model=None):
-        """OpenAI-client route: have the tool loop report each earlier call (F-07).
+        """OpenAI-client route: agent hooks for the tool loop (usage F-07, retries, limiter, steering).
 
         The loop makes one billed request per tool round; the agent records the
         final response itself, so the loop reports only the calls before it.
@@ -3268,6 +3268,8 @@ class ChatMixin:
             return {}
         model = model or self.llm
         kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup}
+        if getattr(self, "_message_steering", None) is not None:
+            kwargs["steering_drain"] = self._drain_steering_messages
 
         def unused(response):
             self._openai_client._track_token_usage(response, model)
@@ -3282,6 +3284,16 @@ class ChatMixin:
             if sync_rate_limit:
                 kwargs["_use_sync_rate_limiter"] = True
         return kwargs
+
+    def _record_steering(self, notes):
+        """Keep steering notes sent with a streamed request in the history and the store."""
+        for note in notes:
+            self._append_to_chat_history(note)
+            self._persist_message("user", note["content"])
+
+    def _notify_llm(self, event, **metrics):
+        """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
+        _get_display_functions()['execute_sync_callback'](event, model=self.llm, agent_name=self.name, **metrics)
 
     def _extract_llm_usage(self, response, model=None):
         """Return ``(prompt_tokens, completion_tokens, cost_usd)`` for one LLM response priced as ``model``."""
@@ -7460,6 +7472,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
+                _steering_drain = (
+                    self._drain_steering_messages
+                    if getattr(self, "_message_steering", None) is not None else None
+                )
+                _steering_notes = inject_steering(messages, _steering_drain)
 
                 # Trigger BEFORE_LLM before the first streamed request. The
                 # shared gate gives the stream the same payload, message
@@ -7484,6 +7501,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Persist the user turn so a recovered partial assistant turn
                     # is paired with its prompt on resume (Issue #5407).
                     self._persist_message("user", normalized_content)
+                self._record_steering(_steering_notes)
                 
                 # (emitter, start) of an llm_request with no llm_response yet,
                 # so a failed stream still closes its trace pair (F-11).
@@ -7573,6 +7591,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         model=self.llm if isinstance(self.llm, str) else None, messages=messages,
                     )
                     _open_llm_call = (_stream_trace, request_start_perf)
+                    self._notify_llm('llm_start')
                     # Local setup errors can still fall back before this first request.
                     _no_replay = self._native_endpoint_retries() == 0
                     provider_stream = self._openai_client.sync_client.chat.completions.create(**request_args)
@@ -7659,6 +7678,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
                     check_stream_end(_chunks, self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
+                    _stream_cost = None
                     _stream_budget_error = None
                     if _stream_usage is not None:  # one billed call (F-08)
                         _stream_prompt_tokens, _stream_completion_tokens, _stream_cost = (
@@ -7687,6 +7707,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         response_content=response_text,
                     )
                     _open_llm_call = None
+                    self._notify_llm(
+                        'llm_end', tokens_in=_stream_prompt_tokens, tokens_out=_stream_completion_tokens,
+                        cost=_stream_cost, usage=getattr(_stream_usage, "usage", None),
+                        latency_ms=(time_module.perf_counter() - request_start_perf) * 1000,
+                    )
                     self._emit_after_llm_hook(
                         messages, response_text, request_start_perf,
                         _stream_prompt_tokens, _stream_completion_tokens,
@@ -7706,6 +7731,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # tool, bounded by the same step budget as chat() (Issue #6748).
                         _max_tool_rounds = self._resolve_max_steps()
                         _tool_round = 0
+                        _max_tool_calls = self._resolve_max_tool_calls()
+                        _tool_call_count = 0
                         while True:
                             _tool_round += 1
                             # Drop any partial record for this turn before writing
@@ -7744,7 +7771,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # tool replies for this turn are appended, keeping the
                             # tool replies consecutive (provider contract).
                             _deferred_media_followups = []
-                            for tool_call in tool_calls_data:
+                            # Same per-turn cap as chat(): calls over it only get a reply.
+                            _run_calls, _over_limit = split_at_tool_limit(
+                                tool_calls_data, _max_tool_calls, _tool_call_count)
+                            _tool_call_count += len(_run_calls)
+                            for tool_call in _run_calls:
                                 if tool_call['id'] and tool_call['function']['name']:
                                     try:
                                         # Parse JSON arguments safely. A parse failure
@@ -7880,6 +7911,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             tool_call_id=tool_call['id'],
                                         )
 
+                            for tool_call in _over_limit:
+                                self._last_stop_reason = "max_steps"
+                                _limit_msg = tool_limit_message(
+                                    tool_call['function']['name'], tool_call['id'], _max_tool_calls)
+                                self._append_to_chat_history(_limit_msg)
+                                self._persist_message("tool", _limit_msg["content"], tool_call_id=tool_call['id'])
+
                             # Flush deferred media follow-ups after all tool replies.
                             for _m in _deferred_media_followups:
                                 self._append_to_chat_history(_m)
@@ -7907,6 +7945,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             followup_args['messages'] = (
                                 list(messages) + self.chat_history[tool_turn_start:]
                             )
+                            self._record_steering(inject_steering(followup_args['messages'], _steering_drain))
                             followup_args['stream'] = True
                             # A tool follow-up is another streamed request, so
                             # it goes through the same BEFORE_LLM gate: a deny
@@ -7916,6 +7955,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                             if _followup_block is not None:
                                 return "failed"
+                            if _tool_call_count >= _max_tool_calls and 'tools' in followup_args:
+                                followup_args['tool_choice'] = "none"  # budget spent: answer now
                             # Keep the tools so the model can take further steps, as
                             # chat() does; drop them only on the last allowed round
                             # so the turn ends with an answer (Issue #6748).
@@ -7951,6 +7992,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 messages=followup_args['messages'],
                             )
                             _open_llm_call = (_stream_trace, _followup_started)
+                            self._notify_llm('llm_start')
                             _followup_usage = None
                             _next_stream_calls = _StreamToolCalls()
                             # Retry only creation, never the tool or a partial stream.
@@ -8013,6 +8055,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     yield piece
                             check_stream_end(_chunks, self._openai_client)
                             _followup_prompt_tokens = _followup_completion_tokens = 0
+                            _followup_cost = None
                             _followup_budget_error = None
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 _followup_prompt_tokens, _followup_completion_tokens, _followup_cost = (
@@ -8040,6 +8083,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_content=followup_text,
                             )
                             _open_llm_call = None
+                            self._notify_llm(
+                                'llm_end', tokens_in=_followup_prompt_tokens, tokens_out=_followup_completion_tokens,
+                                cost=_followup_cost, usage=getattr(_followup_usage, "usage", None),
+                                latency_ms=(time_module.perf_counter() - _followup_started) * 1000,
+                            )
                             self._emit_after_llm_hook(
                                 followup_args['messages'], followup_text, _followup_started,
                                 _followup_prompt_tokens, _followup_completion_tokens,
@@ -8117,6 +8165,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
+                    if _steering_notes and isinstance(prompt, str):
+                        # Rolled back above; fold them into the prompt as chat() does.
+                        prompt = "\n\n".join([prompt, *(note["content"] for note in _steering_notes)])
                     response = self._stream_fallback_chat(prompt, kwargs, e)
                     if response:
                         tokens = re.findall(r'\S+\s*|\s+', str(response))
