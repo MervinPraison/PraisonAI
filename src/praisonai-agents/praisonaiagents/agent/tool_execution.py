@@ -19,6 +19,7 @@ import inspect
 import contextvars
 import concurrent.futures
 import threading
+import weakref
 import random
 from uuid import uuid4
 from typing import List, Optional, Any, Dict, Union, TYPE_CHECKING
@@ -137,6 +138,89 @@ _TOOL_POOL_MAX_WORKERS = 5
 # cannot be reclaimed, so without this cap leaked threads would grow with
 # concurrency instead of staying bounded (#5356).
 _MAX_SPILL_TOOL_THREADS = 8
+
+# Threads one event loop may use for sync tools called from async agents. Tools
+# mostly wait on I/O, so this is well above asyncio's default executor
+# (cpu + 4, at most 32); threads start on demand and are reused.
+_LOOP_TOOL_POOL_MAX_WORKERS = 64
+
+_loop_tool_pools: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_loop_tool_pools_lock = threading.Lock()
+
+
+# How many tool middleware chains the current task runs inside of.
+_hook_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("_hook_depth", default=0)
+
+
+class _LoopOpen:
+    """Marker owned by a loop's timer queue; it is freed when the loop closes."""
+
+
+def _hold_while_open(loop, marker) -> None:
+    """Keep ``marker`` alive exactly as long as ``loop`` is open.
+
+    asyncio has no close callback, but ``loop.close()`` drops every pending
+    timer. One idle daily timer therefore tells us about the close, without
+    patching the loop. It never delays the loop's exit and runs no user code.
+    """
+    # Empty context: the timer must not retain the caller's context variables.
+    loop.call_later(86400, _hold_while_open, loop, marker, context=contextvars.Context())
+
+
+def _shutdown_loop_tool_pools(pools) -> None:
+    """Let idle threads exit; running and queued tools still finish.
+
+    May run inside garbage collection, so it must not take our lock.
+    """
+    for pool in list(pools.values()):
+        pool.shutdown(wait=False)
+
+
+def _loop_tool_pool(kind: str = "tool"):
+    """Return the running loop's thread pool for sync tools, creating it once.
+
+    Shared by all agents on the loop, so threads stay bounded however many
+    agents there are, and separate from the loop's default executor, so slow
+    tools cannot block the ``asyncio.to_thread`` calls other agents depend on.
+
+    One pool per loop, like asyncio's own default executor: a sync tool may run
+    a sub-agent on a new loop and wait for it, which would deadlock if both had
+    to share one full pool. The pools shut down when their loop closes.
+
+    ``kind="hook"`` is a second pool for tool middleware chains. A chain blocks
+    its thread until the tool finishes, so it must not take threads from the
+    tool pool or the default executor, both of which the tool needs. Chains
+    nested inside a tool use ``"hook1"``, ``"hook2"`` and so on.
+    """
+    loop = asyncio.get_running_loop()
+    with _loop_tool_pools_lock:
+        pools = _loop_tool_pools.get(loop)
+        if pools is None:
+            # Safety net for loop types that keep their timers after close().
+            for old in [known for known in _loop_tool_pools if known.is_closed()]:
+                _shutdown_loop_tool_pools(_loop_tool_pools.pop(old))
+            pools = {}
+            marker = _LoopOpen()
+            # atexit=False: concurrent.futures already joins its threads at exit.
+            weakref.finalize(marker, _shutdown_loop_tool_pools, pools).atexit = False
+            _hold_while_open(loop, marker)
+            _loop_tool_pools[loop] = pools
+        if kind not in pools:
+            pools[kind] = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_LOOP_TOOL_POOL_MAX_WORKERS, thread_name_prefix=f"praisonai-{kind}",
+            )
+        return pools[kind]
+
+
+def _reset_loop_tool_pools_after_fork() -> None:
+    """A forked child has none of the parent's threads; start with no pools."""
+    global _loop_tool_pools, _loop_tool_pools_lock
+    _loop_tool_pools = weakref.WeakKeyDictionary()
+    _loop_tool_pools_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_loop_tool_pools_after_fork)
 
 # Sentinel returned as the "arguments" value when a tool call's argument string
 # cannot be parsed (e.g. truncated by max_tokens or a dropped connection).
