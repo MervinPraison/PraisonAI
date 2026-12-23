@@ -113,6 +113,11 @@ pub enum Error {
     #[error("Agent error: {0}")]
     Agent(String),
 
+    /// The model was still calling tools when the run reached its limit of
+    /// model calls. Holds what was done so far. See [`Error::partial_run`].
+    #[error("Agent error: Max iterations ({}) exceeded", .0.iterations)]
+    MaxIterations(Box<crate::agent::RunOutput>),
+
     /// Tool execution errors
     #[error("Tool error: {0}")]
     Tool(String),
@@ -212,6 +217,16 @@ impl Error {
         match self {
             Self::LlmFailure(failure) => Some(failure),
             Self::WithContext { source, .. } => source.llm_failure(),
+            _ => None,
+        }
+    }
+
+    /// What an agent run had done when it hit its iteration limit, looking
+    /// through added context.
+    pub fn partial_run(&self) -> Option<&crate::agent::RunOutput> {
+        match self {
+            Self::MaxIterations(output) => Some(output),
+            Self::WithContext { source, .. } => source.partial_run(),
             _ => None,
         }
     }
