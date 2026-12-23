@@ -1,5 +1,70 @@
 //! CLI command implementations
 
 pub mod chat;
+pub mod jobs;
 pub mod prompt;
 pub mod run;
+
+use anyhow::Result;
+use futures::StreamExt;
+use praisonai::{Agent, AgentEvent, RunOutput};
+
+use crate::output;
+
+/// Where the text of a run goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// To stdout, as it arrives.
+    Stream,
+    /// Nowhere. The caller uses the returned output.
+    Nothing,
+}
+
+/// Run one prompt. Every command that talks to a model goes through here.
+///
+/// Warns on stderr when the answer is incomplete.
+pub async fn ask(agent: &Agent, prompt: &str, show: Show, verbose: bool) -> Result<RunOutput> {
+    let mut events = agent.execute_stream(prompt);
+    let mut line_open = false;
+    let outcome = loop {
+        match events.next().await {
+            Some(Ok(AgentEvent::TextDelta(text))) if show == Show::Stream => {
+                output::answer(&text)?;
+                if !text.is_empty() {
+                    line_open = !text.ends_with('\n');
+                }
+            }
+            Some(Ok(AgentEvent::Completed(output))) => break Ok(output),
+            Some(Ok(_)) => {}
+            Some(Err(error)) => break Err(error.into()),
+            None => break Err(anyhow::anyhow!("the run ended without a result")),
+        }
+    };
+    // Also after a failure, so that the error starts on a line of its own.
+    if line_open {
+        output::answer("\n")?;
+    }
+    let run = outcome?;
+
+    let name = agent.name();
+    match run.finish_reason.as_deref() {
+        Some("length" | "max_tokens") => output::note_line(&format!(
+            "warning: the answer of {name:?} is incomplete: it was cut off at the token limit"
+        )),
+        Some("content_filter") => output::note_line(&format!(
+            "warning: the answer of {name:?} is incomplete: the provider's content filter stopped it"
+        )),
+        _ => {}
+    }
+    if verbose {
+        let tokens = match &run.usage {
+            Some(usage) => format!(
+                "{} prompt + {} completion tokens",
+                usage.prompt_tokens, usage.completion_tokens
+            ),
+            None => "token usage not reported".to_string(),
+        };
+        output::note_line(&format!("[{name}] {}: {tokens}", agent.model()));
+    }
+    Ok(run)
+}

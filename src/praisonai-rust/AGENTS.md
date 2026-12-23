@@ -644,19 +644,17 @@ agents:
   - name: researcher
     role: Research Assistant
     instructions: Find accurate information
-    tools:
-      - web_search
   - name: writer
     role: Content Writer
     instructions: Write clear, engaging content
 
-workflow:
-  - step: research
+steps:
+  - name: research
     agent: researcher
-    task: Research the topic
-  - step: write
+    action: Research the Rust borrow checker
+  - name: write
     agent: writer
-    task: Write article based on research
+    action: Write an article based on the research
 ```
 
 ---

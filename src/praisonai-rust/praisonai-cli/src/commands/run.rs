@@ -1,149 +1,231 @@
 //! Run workflow from YAML file
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
-use praisonai::{Agent, AgentTeam, Process};
+use futures::future::join_all;
+use praisonai::{Agent, Process};
 use serde::Deserialize;
-use std::fs;
-use std::path::Path;
 
-/// Workflow definition from YAML
+use super::{ask, Show};
+use crate::output;
+
+/// What agents are asked when the file has no steps.
+const DEFAULT_ACTION: &str = "Execute the workflow";
+
+/// Workflow definition from YAML. Unknown keys are errors: a misspelled key
+/// would otherwise change what runs without anybody noticing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkflowYaml {
-    /// Workflow name
-    #[serde(default)]
     name: Option<String>,
-
-    /// Process type
     #[serde(default)]
-    process: Option<String>,
-
-    /// Agents in the workflow
+    process: Process,
     agents: Vec<AgentYaml>,
-
-    /// Steps (optional, for explicit ordering)
-    #[serde(default)]
+    /// What to do, in order. Without it every agent runs once, in the order listed.
+    #[serde(default, alias = "workflow")]
     steps: Vec<StepYaml>,
 }
 
 /// Agent definition from YAML
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AgentYaml {
-    /// Agent name
     name: String,
-
-    /// Agent role/description
-    #[serde(default)]
     role: Option<String>,
-
-    /// Agent instructions
-    #[serde(default)]
     instructions: Option<String>,
-
-    /// Model to use
-    #[serde(default)]
     model: Option<String>,
-
-    /// Tools (names) - reserved for future tool integration
     #[serde(default)]
-    #[allow(dead_code)]
     tools: Vec<String>,
 }
 
 /// Step definition from YAML
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StepYaml {
-    /// Agent name for this step - reserved for explicit step ordering
-    #[allow(dead_code)]
+    /// Label for messages
+    #[serde(alias = "step")]
+    name: Option<String>,
+    /// Name of the agent that does it
     agent: String,
-
-    /// Action/task for this step
-    #[serde(default)]
-    action: Option<String>,
+    #[serde(alias = "task")]
+    action: String,
 }
 
-/// Run a workflow from a YAML file
-pub async fn run(file: String, verbose: bool) -> Result<()> {
-    let path = Path::new(&file);
+/// A step that is ready to run.
+struct Step<'a> {
+    label: String,
+    agent: &'a Agent,
+    action: &'a str,
+}
 
-    if !path.exists() {
-        anyhow::bail!("File not found: {}", file);
+impl WorkflowYaml {
+    fn parse(content: &str) -> Result<Self> {
+        let is_blank = |line: &str| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#') || line == "---"
+        };
+        anyhow::ensure!(!content.lines().all(is_blank), "the file is empty");
+        let workflow: Self = serde_yaml::from_str(content)?;
+        anyhow::ensure!(!workflow.agents.is_empty(), "`agents` is empty");
+        Ok(workflow)
     }
 
-    let content =
-        fs::read_to_string(path).with_context(|| format!("Failed to read file: {}", file))?;
+    /// Build the agents, by name.
+    fn agents(&self, default_model: &str) -> Result<HashMap<&str, Agent>> {
+        let mut agents = HashMap::new();
+        for (index, spec) in self.agents.iter().enumerate() {
+            let name = spec.name.as_str();
+            anyhow::ensure!(!name.trim().is_empty(), "agents[{index}]: `name` is blank");
+            anyhow::ensure!(
+                spec.tools.is_empty(),
+                "agent {name:?}: tools {:?} are not available: praisonai-rust has no built-in \
+                 tools. Remove `tools`, or build the agent in Rust with `.tool(..)`",
+                spec.tools
+            );
+            let agent = Agent::new()
+                .name(name)
+                .instructions(spec.system_prompt())
+                .model(spec.model.as_deref().unwrap_or(default_model))
+                .build()
+                .with_context(|| format!("agent {name:?}"))?;
+            anyhow::ensure!(
+                agents.insert(name, agent).is_none(),
+                "agent {name:?} is defined twice"
+            );
+        }
+        Ok(agents)
+    }
 
-    let workflow: WorkflowYaml = serde_yaml::from_str(&content)
-        .with_context(|| format!("Failed to parse YAML: {}", file))?;
+    /// Match every step with its agent.
+    fn plan<'a>(&'a self, agents: &'a HashMap<&str, Agent>) -> Result<Vec<Step<'a>>> {
+        let find = |name: &str| {
+            agents.get(name).with_context(|| {
+                let known: Vec<_> = self.agents.iter().map(|agent| &agent.name).collect();
+                format!("there is no agent {name:?}; `agents` has {known:?}")
+            })
+        };
+        if self.steps.is_empty() {
+            return self
+                .agents
+                .iter()
+                .map(|spec| {
+                    Ok(Step {
+                        label: spec.name.clone(),
+                        agent: find(&spec.name)?,
+                        action: DEFAULT_ACTION,
+                    })
+                })
+                .collect();
+        }
+        self.steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let number = index + 1;
+                let label = match &step.name {
+                    Some(name) => format!("step {number} ({name})"),
+                    None => format!("step {number} ({})", step.agent),
+                };
+                anyhow::ensure!(!step.action.trim().is_empty(), "{label}: `action` is blank");
+                let agent = find(&step.agent).with_context(|| label.clone())?;
+                Ok(Step {
+                    label,
+                    agent,
+                    action: &step.action,
+                })
+            })
+            .collect()
+    }
+}
+
+impl AgentYaml {
+    fn system_prompt(&self) -> String {
+        match (&self.role, &self.instructions) {
+            (Some(role), Some(instructions)) => format!("Your role: {role}\n\n{instructions}"),
+            (Some(role), None) => format!("Your role: {role}"),
+            (None, Some(instructions)) => instructions.clone(),
+            (None, None) => format!("You are {}.", self.name),
+        }
+    }
+}
+
+/// Run a workflow from a YAML file. `model` is for agents that name none.
+pub async fn run(file: String, model: String, verbose: bool) -> Result<()> {
+    let content = tokio::fs::read_to_string(&file)
+        .await
+        .with_context(|| format!("cannot read {file}"))?;
+    let workflow =
+        WorkflowYaml::parse(&content).with_context(|| format!("invalid workflow file {file}"))?;
+    let agents = workflow
+        .agents(&model)
+        .with_context(|| format!("invalid workflow file {file}"))?;
+    let steps = workflow
+        .plan(&agents)
+        .with_context(|| format!("invalid workflow file {file}"))?;
 
     if verbose {
-        println!(
-            "Loaded workflow: {}",
-            workflow.name.as_deref().unwrap_or("unnamed")
-        );
-        println!("Agents: {}", workflow.agents.len());
+        output::note_line(&format!(
+            "Workflow {:?}: {} agents, {} steps, {:?}",
+            workflow.name.as_deref().unwrap_or("unnamed"),
+            agents.len(),
+            steps.len(),
+            workflow.process
+        ));
     }
 
-    // Build agents
-    let mut team_builder = AgentTeam::new();
+    match workflow.process {
+        Process::Sequential => run_in_order(&steps, verbose).await,
+        Process::Parallel => run_together(&steps, verbose).await,
+        Process::Hierarchical => anyhow::bail!(
+            "invalid workflow file {file}: `process: hierarchical` is not supported by \
+             `run`, because no manager agent can be named. Use `sequential` or `parallel`"
+        ),
+    }
+}
 
-    for agent_yaml in &workflow.agents {
-        let instructions = agent_yaml
-            .instructions
-            .clone()
-            .or_else(|| agent_yaml.role.clone())
-            .unwrap_or_else(|| format!("You are {}.", agent_yaml.name));
-
-        let model = agent_yaml
-            .model
-            .clone()
-            .unwrap_or_else(|| "gpt-6-luna".to_string());
-
-        let agent = Agent::new()
-            .name(&agent_yaml.name)
-            .instructions(&instructions)
-            .model(&model)
-            .build()?;
-
+/// Each step gets the output of the one before. The last answer is the result.
+async fn run_in_order(steps: &[Step<'_>], verbose: bool) -> Result<()> {
+    let mut previous: Option<String> = None;
+    for (index, step) in steps.iter().enumerate() {
         if verbose {
-            println!("  - {} ({})", agent_yaml.name, model);
+            output::note_line(&format!("Running {}", step.label));
         }
-
-        team_builder = team_builder.agent(agent);
+        let prompt = match &previous {
+            None => step.action.to_string(),
+            Some(output) => format!("{}\n\nPrevious output:\n{output}", step.action),
+        };
+        let show = if index + 1 == steps.len() {
+            Show::Stream
+        } else {
+            Show::Nothing
+        };
+        let run = ask(step.agent, &prompt, show, verbose)
+            .await
+            .with_context(|| format!("{} failed", step.label))?;
+        previous = Some(run.content);
     }
+    Ok(())
+}
 
-    // Set process type
-    let process = match workflow.process.as_deref() {
-        Some("parallel") => Process::Parallel,
-        Some("hierarchical") => Process::Hierarchical,
-        _ => Process::Sequential,
-    };
-
-    let team = team_builder.process(process).verbose(verbose).build();
-
-    if verbose {
-        println!("Process: {:?}", process);
-        println!("Running workflow...\n");
-    }
-
-    // Get the task from the first step or use a default
-    let task = workflow
-        .steps
-        .first()
-        .and_then(|s| s.action.clone())
-        .unwrap_or_else(|| "Execute the workflow".to_string());
-
-    // Run the workflow
-    match team.start(&task).await {
-        Ok(result) => {
-            if verbose {
-                println!("\n--- Result ---\n");
+/// Steps do not see each other. Prints what succeeded, and fails if any did not.
+async fn run_together(steps: &[Step<'_>], verbose: bool) -> Result<()> {
+    let runs = steps
+        .iter()
+        .map(|step| ask(step.agent, step.action, Show::Nothing, verbose));
+    let mut failed = Vec::new();
+    let mut printed = Ok(());
+    for (step, outcome) in steps.iter().zip(join_all(runs).await) {
+        match outcome {
+            Ok(run) if printed.is_ok() => {
+                printed =
+                    output::answer_line(&format!("## {}\n{}\n", step.agent.name(), run.content));
             }
-            println!("{}", result);
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("Workflow failed: {}", e);
-            std::process::exit(1);
+            Ok(_) => {}
+            Err(error) => failed.push(format!("{} failed: {error:#}", step.label)),
         }
     }
+    anyhow::ensure!(failed.is_empty(), "{}", failed.join("\n"));
+    // Reported last: a closed stdout must not hide a failed step.
+    printed
 }

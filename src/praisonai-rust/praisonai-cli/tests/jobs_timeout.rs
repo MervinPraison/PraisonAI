@@ -1,56 +1,15 @@
-use std::{
-    process::{Output, Stdio},
-    time::Duration,
-};
+mod support;
+
+use std::{process::Output, time::Duration};
+use support::TEST_DEADLINE;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
-    process::Command,
     time::{sleep, timeout},
 };
 
-const TEST_DEADLINE: Duration = Duration::from_secs(10);
-
 async fn cli_output(args: &[&str]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_praisonai-rust"))
-        .env_remove("PRAISONAI_JOBS_API_KEY")
-        .env("NO_PROXY", "127.0.0.1")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdout_pipe = child.stdout.take().unwrap();
-    let mut stderr_pipe = child.stderr.take().unwrap();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let result = timeout(TEST_DEADLINE, async {
-        tokio::join!(
-            child.wait(),
-            stdout_pipe.read_to_end(&mut stdout),
-            stderr_pipe.read_to_end(&mut stderr),
-        )
-    })
-    .await;
-    let (status, stdout_result, stderr_result) = match result {
-        Ok(results) => results,
-        Err(_) => {
-            child
-                .kill()
-                .await
-                .expect("failed to terminate the Jobs CLI");
-            panic!("Jobs CLI exceeded {TEST_DEADLINE:?} for {args:?}");
-        }
-    };
-    stdout_result.unwrap();
-    stderr_result.unwrap();
-    Output {
-        status: status.unwrap(),
-        stdout,
-        stderr,
-    }
+    support::finish(support::cli(args).spawn().unwrap()).await
 }
 
 async fn run_with_delayed_body(
