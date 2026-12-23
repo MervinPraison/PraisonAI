@@ -146,3 +146,42 @@ def test_lazy_commands_help_strings_are_ascii():
         assert all(ord(c) < 128 for c in help_text), (
             f"non-ASCII in help for command {name!r}: {help_text!r}"
         )
+
+
+def test_help_table_does_not_build_subcommands(monkeypatch):
+    """``--help`` builds a group without its subcommands' options (they are not shown)."""
+    from praisonai_code.cli import app as cli_app
+    from praisonai_code.cli.commands.session import app as session_app
+
+    built_in_full = []
+    build = cli_app.typer_get_command
+    monkeypatch.setattr(
+        cli_app, "typer_get_command", lambda sub: built_in_full.append(sub) or build(sub)
+    )
+    result = _invoke_help()
+    assert result.exit_code == 0, result.exception
+    assert session_app not in built_in_full
+
+    # The module's own app is untouched: running the command still has them all.
+    ctx = _root_context()
+    session = ctx.command.get_command(ctx, "session")
+    assert session_app in built_in_full
+    assert set(session.list_commands(ctx)) >= {"list", "resume"}
+
+
+def test_help_table_shows_what_the_full_command_says():
+    """Every row must be the same as if the command had been built in full."""
+    from praisonai_code.cli import app as cli_app
+
+    full, listing = _root_context(), _root_context()
+    listing.meta[cli_app._LISTING_KEY] = True
+
+    def _row(ctx, name):
+        cmd = ctx.command.get_command(ctx, name)
+        return cmd and (
+            cmd.name, cmd.help, cmd.short_help, cmd.hidden, cmd.deprecated,
+            cmd.rich_help_panel, cmd.get_short_help_str(),
+        )
+
+    for name in full.command.list_commands(full):
+        assert _row(listing, name) == _row(full, name), name

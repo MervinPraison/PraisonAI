@@ -4,6 +4,7 @@ PraisonAI CLI Typer Application.
 Main Typer app that registers all command groups and handles global options.
 """
 
+import copy
 import importlib
 from enum import Enum
 from typing import Optional, Dict, Tuple, List
@@ -11,7 +12,7 @@ from typing import Optional, Dict, Tuple, List
 import typer
 import click
 from typer.core import TyperGroup
-from typer.main import get_command as typer_get_command
+from typer.main import get_command as typer_get_command, get_group as typer_get_group
 
 from .output.console import OutputController, OutputMode, set_output_controller
 from .state.identifiers import create_context
@@ -379,9 +380,45 @@ def _install_hint_command(name: str, package: str, description: str = "") -> cli
     )
 
 
+# ``ctx.meta`` key set while the group prints its own command table.
+_LISTING_KEY = f"{__name__}.listing"
+
+
+def _to_click_command(ctx: Optional[click.Context], sub_app) -> click.Command:
+    """Turn a loaded ``sub_app`` into the click command to run or list.
+
+    Building every subcommand's options is about a fifth of ``praisonai --help``,
+    and the table shows none of them. So while listing, a group is built by Typer
+    from the same app without its children: the name, help and flags still come
+    from the command itself. An app Typer collapses to its only command has to be
+    built in full, as that command's help is what the table shows.
+    """
+    if isinstance(sub_app, click.Command):
+        return sub_app
+    if (
+        ctx is not None
+        and ctx.meta.get(_LISTING_KEY)
+        and isinstance(sub_app, typer.Typer)  # ``computer`` is a proxy object
+        and (sub_app.registered_callback or len(sub_app.registered_commands) > 1)
+    ):
+        childless = copy.copy(sub_app)
+        childless.registered_commands = []
+        childless.registered_groups = []
+        return typer_get_group(childless)
+    return typer_get_command(sub_app)
+
+
 class LazyCommandGroup(TyperGroup):
     """Click Group that lazily loads subcommands from registry."""
     
+    def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """Print the help, loading commands only as far as the table needs."""
+        ctx.meta[_LISTING_KEY] = True
+        try:
+            super().format_help(ctx, formatter)
+        finally:
+            del ctx.meta[_LISTING_KEY]
+
     def list_commands(self, ctx: click.Context) -> List[str]:
         """Return list of available commands without importing them."""
         # Start with commands from parent (already registered commands)
@@ -450,9 +487,7 @@ class LazyCommandGroup(TyperGroup):
             try:
                 module = importlib.import_module(f"praisonai_deploy.cli.commands.{name}")
                 sub_app = getattr(module, "app")
-                if isinstance(sub_app, click.Command):
-                    return sub_app
-                return typer_get_command(sub_app)
+                return _to_click_command(ctx, sub_app)
             except (ImportError, AttributeError) as e:
                 typer.echo(f"Error loading command '{name}': {e}", err=True)
                 return None
@@ -468,9 +503,7 @@ class LazyCommandGroup(TyperGroup):
                 # this same way so a dangling path fails in CI, not at first use.
                 module = importlib.import_module(module_path, __package__)
                 sub_app = getattr(module, attr_name)
-                if isinstance(sub_app, click.Command):
-                    return sub_app
-                return typer_get_command(sub_app)
+                return _to_click_command(ctx, sub_app)
             except (ImportError, AttributeError) as e:
                 typer.echo(f"Error loading command '{name}': {e}", err=True)
                 return None
@@ -483,9 +516,7 @@ class LazyCommandGroup(TyperGroup):
                 create_func = getattr(module, func_name)
                 sub_app = create_func()
                 if sub_app:
-                    if isinstance(sub_app, click.Command):
-                        return sub_app
-                    return typer_get_command(sub_app)
+                    return _to_click_command(ctx, sub_app)
             except (ImportError, AttributeError) as e:
                 typer.echo(f"Error loading command '{name}': {e}", err=True)
                 return None
@@ -500,9 +531,7 @@ class LazyCommandGroup(TyperGroup):
                 try:
                     module = importlib.import_module("praisonai.cli.commands.app")
                     sub_app = getattr(module, "app")
-                    if isinstance(sub_app, click.Command):
-                        return sub_app
-                    return typer_get_command(sub_app)
+                    return _to_click_command(ctx, sub_app)
                 except (ImportError, AttributeError):
                     pass
             return self._get_app_command()
