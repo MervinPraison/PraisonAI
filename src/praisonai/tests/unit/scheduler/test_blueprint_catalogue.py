@@ -355,3 +355,30 @@ class TestBlueprintCatalogueInit:
         from praisonaiagents.scheduler.blueprint_defs import BlueprintStoreProtocol
         cat = BlueprintCatalogue()
         assert isinstance(cat, BlueprintStoreProtocol)
+
+
+class TestFormSchema:
+    """Tests for the catalogue's form/UI schema convenience methods."""
+
+    def test_form_schema_for_known_blueprint(self):
+        schema = BlueprintCatalogue().form_schema("morning-brief")
+        assert schema is not None
+        assert schema["name"] == "morning-brief"
+        assert [f["name"] for f in schema["fields"]] == [
+            "hour", "minute", "weekdays", "focus",
+        ]
+        hour = schema["fields"][0]
+        assert hour["label"] == "Delivery hour (0-23)"
+        assert hour["type"] == "int"
+        assert hour["default"] == 8
+
+    def test_form_schema_for_unknown_blueprint(self):
+        assert BlueprintCatalogue().form_schema("missing") is None
+
+    def test_deeplink_for_known_and_unknown_blueprint(self):
+        cat = BlueprintCatalogue()
+        assert cat.deeplink("morning-brief") == "praisonai://blueprint/morning-brief"
+        assert cat.deeplink("morning-brief", {"hour": 9}) == (
+            "praisonai://blueprint/morning-brief?hour=9"
+        )
+        assert cat.deeplink("missing") is None

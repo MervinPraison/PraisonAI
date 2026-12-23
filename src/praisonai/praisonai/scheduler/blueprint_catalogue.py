@@ -15,6 +15,7 @@ Usage::
     from praisonai.scheduler.blueprint_catalogue import BlueprintCatalogue
 
     catalogue = BlueprintCatalogue()
+    schema = catalogue.form_schema("morning-brief")   # render-ready form schema
     bp = catalogue.get_blueprint("morning-brief")
     resolved = catalogue.resolve_slots(bp, {"hour": 8, "weekdays": "mon-fri"})
     prompt  = catalogue.materialize_prompt(bp, resolved)
@@ -273,6 +274,20 @@ class BlueprintCatalogue:
         """Register (or replace) a blueprint in the catalogue."""
         self._ensure_loaded()
         self._blueprints[bp.name] = bp
+
+    # -- form / UI surface ---------------------------------------------------
+
+    def form_schema(self, name: str) -> Optional[Dict[str, Any]]:
+        """Return the render-ready form schema for *name*, or ``None``."""
+        bp = self.get_blueprint(name)
+        return bp.form_schema() if bp is not None else None
+
+    def deeplink(
+        self, name: str, slots: Optional[Dict[str, Any]] = None
+    ) -> Optional[str]:
+        """Return a shareable ``praisonai://blueprint`` link, or ``None``."""
+        bp = self.get_blueprint(name)
+        return bp.deeplink(slots) if bp is not None else None
 
     # -- slot resolution -----------------------------------------------------
 

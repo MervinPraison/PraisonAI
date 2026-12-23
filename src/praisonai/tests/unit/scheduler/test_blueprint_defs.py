@@ -94,6 +94,54 @@ class TestBlueprint:
         bp = Blueprint(name="custom-bp", builtin=False)
         assert bp.builtin is False
 
+    def test_form_schema_preserves_slot_order_and_metadata(self):
+        bp = Blueprint(
+            name="morning-brief",
+            description="Daily briefing",
+            category="daily",
+            slots=[
+                BlueprintSlot(
+                    name="hour", type="int", label="Delivery hour",
+                    default=8, description="Hour in 24h format",
+                ),
+                BlueprintSlot(
+                    name="weekdays", type="choice", default="mon-fri",
+                    choices=["mon-fri", "daily"], description="Which days",
+                ),
+                BlueprintSlot(name="focus", type="str", description="Focus area"),
+            ],
+        )
+        schema = bp.form_schema()
+        assert schema["name"] == "morning-brief"
+        assert schema["description"] == "Daily briefing"
+        assert schema["category"] == "daily"
+        assert [f["name"] for f in schema["fields"]] == ["hour", "weekdays", "focus"]
+
+        hour, weekdays, focus = schema["fields"]
+        assert hour["label"] == "Delivery hour"
+        assert hour["type"] == "int"
+        assert hour["default"] == 8
+        assert hour["required"] is False
+        assert hour["choices"] is None
+        assert hour["description"] == hour["help"] == "Hour in 24h format"
+        assert weekdays["label"] == "weekdays"  # falls back to slot name
+        assert weekdays["required"] is False  # default satisfies requirement
+        assert weekdays["choices"] == ["mon-fri", "daily"]
+        assert focus["required"] is True
+        assert focus["default"] is None
+
+    def test_form_schema_is_json_serialisable(self):
+        import json
+
+        bp = Blueprint(name="x", slots=[BlueprintSlot(name="a", choices=["y"])])
+        json.dumps(bp.form_schema())
+
+    def test_deeplink(self):
+        bp = Blueprint(name="morning-brief")
+        assert bp.deeplink() == "praisonai://blueprint/morning-brief"
+        link = bp.deeplink({"hour": 8, "focus": "tech news", "minute": None})
+        assert link == "praisonai://blueprint/morning-brief?hour=8&focus=tech+news"
+
 
 class TestBlueprintStoreProtocol:
     """Tests for BlueprintStoreProtocol."""

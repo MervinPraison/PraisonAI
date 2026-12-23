@@ -13,7 +13,7 @@ import asyncio
 import pytest
 from starlette.testclient import TestClient
 
-from praisonai_bot.integration.pages import bot_health, workflow_runs
+from praisonai_bot.integration.pages import automations, bot_health, workflow_runs
 from praisonai_bot.integration.pages._blocks import clip, duration
 
 # Components the dashboard renders through innerHTML: only fixed text and
@@ -172,20 +172,119 @@ def test_helpers():
     assert duration(0) == "—" and duration(59) == "59s" and duration(90061) == "1d 1h"
 
 
+# ── Automations ──────────────────────────────────────────────────────
+
+
+def test_automations_page_renders_a_form_per_blueprint():
+    from praisonai.scheduler.blueprint_catalogue import BlueprintCatalogue
+
+    schemas = automations.list_schemas(BlueprintCatalogue())
+    layout = automations.build_automations(schemas)
+    forms = [c for c in layout["_components"] if c["type"] == "form_action"]
+    names = [f["actions"][0]["id"] for f in forms]
+    assert "morning-brief" in names and "important-mail" in names and "weekly-review" in names
+
+    form = forms[names.index("morning-brief")]
+    children = {c.get("name"): c for c in form["children"]}
+    assert children["hour"]["type"] == "number_input"
+    assert children["hour"]["value"] == 8
+    assert children["weekdays"]["type"] == "select_input"
+    assert "mon-fri" in children["weekdays"]["options"]
+    assert children["focus"]["type"] == "select_input"
+
+
+def test_automations_action_submits_through_blueprint_path(monkeypatch):
+    from praisonai_bot.bots import _automations
+
+    calls = []
+
+    def _create(name, **kwargs):
+        calls.append((name, kwargs))
+        return f"✅ Automation scheduled from '{name}'. ok"
+
+    monkeypatch.setattr(_automations, "create_from_blueprint", _create)
+    result = asyncio.run(automations.automations_action({
+        "action": "morning-brief",
+        "hour": "9",
+        "minute": "30",
+        "weekdays": "daily",
+        "focus": "tech",
+    }))
+    assert result["message"].startswith("✅")
+    assert calls == [(
+        "morning-brief",
+        {"slots": {"hour": 9, "minute": 30, "weekdays": "daily", "focus": "tech"}},
+    )]
+
+
+def test_automations_action_reports_validation_errors(monkeypatch):
+    from praisonai_bot.bots import _automations
+
+    result = asyncio.run(automations.automations_action({
+        "action": "morning-brief", "hour": "not-an-int",
+    }))
+    assert "must be an integer" in result["error"]
+
+    monkeypatch.setattr(_automations, "create_from_blueprint",
+                        lambda *a, **kw: "❌ Slot 'weekdays' value 'bad' is not in allowed choices")
+    result = asyncio.run(automations.automations_action({
+        "action": "morning-brief", "weekdays": "bad",
+    }))
+    assert "not in allowed choices" in result["error"]
+
+
+def test_automations_states():
+    assert _types(automations.build_automations(None)) == ["alert", "empty"]
+    assert _types(automations.build_automations([])) == ["empty"]
+    assert _types(automations.build_automations(None, error="boom")) == ["alert", "caption"]
+
+
 # ── Served through aiui ──────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("page_id", ["bot-health", "workflow-runs"])
+@pytest.mark.parametrize("page_id", ["bot-health", "workflow-runs", "automations"])
 def test_pages_are_served_as_components(isolated_host, page_id):
     import importlib
 
     # reset_state() cleared aiui's page registry; re-register the pages.
     importlib.reload(bot_health)
     importlib.reload(workflow_runs)
+    importlib.reload(automations)
     isolated_host.configure_host(pages=["chat"])
     client = TestClient(isolated_host.create_host_app())
     data = client.get(f"/api/pages/{page_id}/data").json()
     assert isinstance(data.get("_components"), list) and data["_components"]
+
+
+def test_automations_action_endpoint_creates_from_form(isolated_host, monkeypatch):
+    import importlib
+
+    from praisonai_bot.bots import _automations
+
+    seen = {}
+
+    def _create(name, **kwargs):
+        seen["name"] = name
+        seen["kwargs"] = kwargs
+        return f"✅ Automation scheduled from '{name}'."
+
+    monkeypatch.setattr(_automations, "create_from_blueprint", _create)
+    importlib.reload(automations)
+    isolated_host.configure_host(pages=["chat"])
+    client = TestClient(isolated_host.create_host_app())
+    response = client.post("/api/pages/automations/action", json={
+        "action": "morning-brief",
+        "hour": "7",
+        "minute": "15",
+        "weekdays": "mon-fri",
+        "focus": "general",
+    })
+    assert response.status_code == 200
+    assert response.json()["message"].startswith("✅")
+    assert seen["name"] == "morning-brief"
+    assert seen["kwargs"]["slots"] == {
+        "hour": 7, "minute": 15, "weekdays": "mon-fri", "focus": "general",
+    }
 
 
 def test_workflow_runs_page_lists_runs_recorded_by_aiui(isolated_host):

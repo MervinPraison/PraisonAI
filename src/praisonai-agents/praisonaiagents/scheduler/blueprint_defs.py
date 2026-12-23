@@ -17,6 +17,8 @@ Usage::
         prompt_template="Provide a briefing. Focus: {focus}",
         schedule_template="cron:{minute} {hour} * * {weekdays_expression}",
     )
+    schema = bp.form_schema()      # render-ready form/UI schema
+    link = bp.deeplink({"hour": 8})
 """
 
 from __future__ import annotations
@@ -67,9 +69,9 @@ class Blueprint:
     """A parameterized automation template.
 
     Blueprints are named templates with fillable slots.  They carry
-    enough metadata for CLI, YAML, and Python surfaces to present a
-    consistent authoring experience.  The catalogue layer resolves
-    slots, materializes prompts, and produces concrete schedule
+    enough metadata for CLI, YAML, Python, and dashboard/form surfaces
+    to present a consistent authoring experience.  The catalogue layer
+    resolves slots, materializes prompts, and produces concrete schedule
     expressions.
 
     This is a protocol-level dataclass — no execution logic here.
@@ -111,6 +113,49 @@ class Blueprint:
 
     builtin: bool = True
     """True for the built-in catalogue; False for user-provided YAML blueprints."""
+
+    def form_schema(self) -> Dict[str, Any]:
+        """Render-ready form schema derived from this blueprint's slots.
+
+        The returned dict is JSON-serialisable and ordered by the blueprint's
+        slot order.  Every surface (CLI, dashboard, Python) can render the
+        same form and submit values back through the catalogue's existing
+        ``resolve_slots`` / ``materialize_*`` path.
+        """
+        return {
+            "name": self.name,
+            "description": self.description,
+            "category": self.category,
+            "fields": [
+                {
+                    "name": s.name,
+                    "label": s.label or s.name,
+                    "type": s.type,
+                    "default": s.default,
+                    "required": s.required and s.default is None,
+                    "choices": list(s.choices) if s.choices is not None else None,
+                    "description": s.description,
+                    "help": s.description,
+                }
+                for s in self.slots
+            ],
+        }
+
+    def deeplink(self, slots: Optional[Dict[str, Any]] = None) -> str:
+        """Return a shareable ``praisonai://blueprint/<name>`` link.
+
+        Slot values supplied in *slots* are encoded as query parameters so
+        the link opens the blueprint form pre-filled.
+        """
+        from urllib.parse import urlencode
+
+        base = f"praisonai://blueprint/{self.name}"
+        if not slots:
+            return base
+        query = urlencode(
+            {str(k): str(v) for k, v in slots.items() if v is not None}
+        )
+        return f"{base}?{query}" if query else base
 
 
 # ── Store protocol ───────────────────────────────────────────────────────────
