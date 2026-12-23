@@ -7,17 +7,27 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::planning::{Plan, PlanStep, TodoList, PlanStorage};
+//! ```
+//! use praisonai::planning::{Plan, PlanStep};
 //!
 //! let mut plan = Plan::new("Implement feature X");
-//! plan.add_step(PlanStep::new("Research requirements"));
-//! plan.add_step(PlanStep::new("Write tests"));
-//! plan.add_step(PlanStep::new("Implement code"));
+//! let research = PlanStep::new("Research requirements");
+//! let code = PlanStep::new("Implement code").depends_on(&research.id);
+//! plan.add_step(research);
+//! plan.add_step(code);
+//! plan.validate()?;
+//!
+//! while let Some(id) = plan.next_step().map(|step| step.id.clone()) {
+//!     plan.start_step(&id)?;
+//!     plan.complete_step(&id, None)?;
+//! }
+//! assert!(plan.is_complete());
+//! # Ok::<(), praisonai::Error>(())
 //! ```
 
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 // =============================================================================
@@ -41,6 +51,13 @@ impl Default for StepStatus {
     }
 }
 
+impl StepStatus {
+    /// Completed or skipped: no more work to do.
+    fn is_finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Skipped)
+    }
+}
+
 /// A single step in a plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanStep {
@@ -49,8 +66,10 @@ pub struct PlanStep {
     /// Step description
     pub description: String,
     /// Step status
+    #[serde(default)]
     pub status: StepStatus,
     /// Dependencies (step IDs)
+    #[serde(default)]
     pub dependencies: Vec<String>,
     /// Output from this step
     pub output: Option<String>,
@@ -92,12 +111,14 @@ impl PlanStep {
     /// Mark as in progress.
     pub fn start(&mut self) {
         self.status = StepStatus::InProgress;
+        self.error = None;
     }
 
     /// Mark as completed.
     pub fn complete(&mut self, output: Option<String>) {
         self.status = StepStatus::Completed;
         self.output = output;
+        self.error = None;
     }
 
     /// Mark as failed.
@@ -138,6 +159,7 @@ pub struct Plan {
     /// Updated timestamp
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// Plan metadata
+    #[serde(default)]
     pub metadata: HashMap<String, String>,
 }
 
@@ -187,26 +209,116 @@ impl Plan {
             .collect()
     }
 
-    /// Get next ready step.
-    pub fn next_step(&self) -> Option<&PlanStep> {
-        let completed = self.completed_steps();
-        self.steps.iter().find(|s| s.is_ready(&completed))
+    /// IDs of steps that need no more work and so no longer hold others back.
+    fn finished_steps(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .filter(|s| s.status.is_finished())
+            .map(|s| s.id.clone())
+            .collect()
     }
 
-    /// Get progress percentage.
+    /// Get next ready step. A skipped dependency counts as satisfied.
+    ///
+    /// `None` does not mean the plan is done: a failed step holds back the
+    /// steps that depend on it. Check [`is_complete`](Self::is_complete).
+    pub fn next_step(&self) -> Option<&PlanStep> {
+        let finished = self.finished_steps();
+        self.steps.iter().find(|s| s.is_ready(&finished))
+    }
+
+    /// Check that step IDs are unique and that dependencies exist and have no
+    /// cycle, so that every step can be reached.
+    pub fn validate(&self) -> Result<()> {
+        let mut ids = HashSet::new();
+        for step in &self.steps {
+            if !ids.insert(step.id.as_str()) {
+                return Err(Error::config(format!("plan has two steps with ID '{}'", step.id)));
+            }
+        }
+        for step in &self.steps {
+            if let Some(unknown) = step.dependencies.iter().find(|d| !ids.contains(d.as_str())) {
+                return Err(Error::config(format!(
+                    "step '{}' depends on unknown step '{unknown}'",
+                    step.id
+                )));
+            }
+        }
+        // Take away steps whose dependencies are gone until nothing changes.
+        // What is left waits for itself.
+        let mut waiting: Vec<_> = self.steps.iter().collect();
+        loop {
+            let before = waiting.len();
+            let done = |id: &String| !waiting.iter().any(|s| s.id == *id);
+            let blocked: Vec<_> = waiting
+                .iter()
+                .copied()
+                .filter(|s| !s.dependencies.iter().all(done))
+                .collect();
+            if blocked.is_empty() {
+                return Ok(());
+            }
+            if blocked.len() == before {
+                let ids: Vec<_> = blocked.iter().map(|s| s.id.as_str()).collect();
+                return Err(Error::config(format!(
+                    "plan has a dependency cycle; these steps can never start: {}",
+                    ids.join(", ")
+                )));
+            }
+            waiting = blocked;
+        }
+    }
+
+    /// Start a pending step whose dependencies are finished.
+    pub fn start_step(&mut self, id: &str) -> Result<()> {
+        let finished = self.finished_steps();
+        let step = self.step_in(id, StepStatus::Pending)?;
+        if !step.is_ready(&finished) {
+            return Err(Error::config(format!("step '{id}' has unfinished dependencies")));
+        }
+        step.start();
+        Ok(())
+    }
+
+    /// Complete a step that is in progress.
+    pub fn complete_step(&mut self, id: &str, output: Option<String>) -> Result<()> {
+        self.step_in(id, StepStatus::InProgress)?.complete(output);
+        Ok(())
+    }
+
+    /// Fail a step that is in progress.
+    pub fn fail_step(&mut self, id: &str, error: impl Into<String>) -> Result<()> {
+        self.step_in(id, StepStatus::InProgress)?.fail(error);
+        Ok(())
+    }
+
+    /// The step to change, if it is in the state the change starts from.
+    fn step_in(&mut self, id: &str, expected: StepStatus) -> Result<&mut PlanStep> {
+        let Some(step) = self.steps.iter_mut().find(|s| s.id == id) else {
+            return Err(Error::config(format!("plan has no step '{id}'")));
+        };
+        if step.status != expected {
+            return Err(Error::config(format!(
+                "step '{id}' is {:?}, expected {expected:?}",
+                step.status
+            )));
+        }
+        self.updated_at = chrono::Utc::now();
+        Ok(step)
+    }
+
+    /// Get progress percentage. Skipped steps count as done.
     pub fn progress(&self) -> f64 {
         if self.steps.is_empty() {
             return 0.0;
         }
-        let completed = self.steps.iter().filter(|s| s.status == StepStatus::Completed).count();
+        let completed = self.steps.iter().filter(|s| s.status.is_finished()).count();
         completed as f64 / self.steps.len() as f64 * 100.0
     }
 
     /// Check if plan is complete.
     pub fn is_complete(&self) -> bool {
-        self.steps.iter().all(|s| {
-            s.status == StepStatus::Completed || s.status == StepStatus::Skipped
-        })
+        self.steps.iter().all(|s| s.status.is_finished())
     }
 
     /// Check if plan has failed.
@@ -299,7 +411,7 @@ impl TodoItem {
     /// Check if overdue.
     pub fn is_overdue(&self) -> bool {
         if let Some(due) = self.due_date {
-            chrono::Utc::now() > due && self.status != StepStatus::Completed
+            chrono::Utc::now() > due && !self.status.is_finished()
         } else {
             false
         }
@@ -365,7 +477,7 @@ impl TodoList {
 
     /// Get items by tag.
     pub fn by_tag(&self, tag: &str) -> Vec<&TodoItem> {
-        self.items.iter().filter(|i| i.tags.contains(&tag.to_string())).collect()
+        self.items.iter().filter(|i| i.tags.iter().any(|t| t == tag)).collect()
     }
 
     /// Get items by priority.
@@ -440,9 +552,11 @@ impl PlanStorage {
         self.plans.remove(id)
     }
 
-    /// List all plans.
+    /// List all plans, oldest first.
     pub fn list(&self) -> Vec<&Plan> {
-        self.plans.values().collect()
+        let mut plans: Vec<_> = self.plans.values().collect();
+        plans.sort_by_key(|p| p.created_at);
+        plans
     }
 
     /// Get plan count.
@@ -450,24 +564,30 @@ impl PlanStorage {
         self.plans.len()
     }
 
-    /// Save to file.
+    /// Save to file. Fails if the storage was created without a path.
     pub fn persist(&self) -> std::io::Result<()> {
-        if let Some(ref path) = self.path {
-            let json = serde_json::to_string_pretty(&self.plans)?;
-            std::fs::write(path, json)?;
+        let json = serde_json::to_vec_pretty(&self.plans)?;
+        crate::session::write_private_atomic(self.file()?, &json)
+    }
+
+    /// Load from file. A file that does not exist yet leaves the storage as it
+    /// is. Fails if the storage was created without a path.
+    pub fn restore(&mut self) -> std::io::Result<()> {
+        match std::fs::read(self.file()?) {
+            Ok(json) => self.plans = serde_json::from_slice(&json)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         Ok(())
     }
 
-    /// Load from file.
-    pub fn restore(&mut self) -> std::io::Result<()> {
-        if let Some(ref path) = self.path {
-            if path.exists() {
-                let json = std::fs::read_to_string(path)?;
-                self.plans = serde_json::from_str(&json)?;
-            }
-        }
-        Ok(())
+    fn file(&self) -> std::io::Result<&std::path::Path> {
+        self.path.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "plan storage has no file; create it with PlanStorage::with_path",
+            )
+        })
     }
 }
 
@@ -530,14 +650,17 @@ pub const RESEARCH_TOOLS: &[&str] = &[
     "find_files",
 ];
 
-/// Check if a tool is read-only.
+/// Check if a tool is read-only, and so allowed in plan mode. Only the exact
+/// names in [`READ_ONLY_TOOLS`] are; anything unknown is not.
 pub fn is_read_only_tool(name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&name)
 }
 
-/// Check if a tool is restricted.
+/// Check if a tool must be blocked in plan mode: every tool that is not known
+/// to be safe. [`RESTRICTED_TOOLS`] lists common examples, but a tool missing
+/// from it is not thereby safe.
 pub fn is_restricted_tool(name: &str) -> bool {
-    RESTRICTED_TOOLS.contains(&name)
+    !is_read_only_tool(name) && !is_research_tool(name)
 }
 
 /// Check if a tool is a research tool.
@@ -679,5 +802,91 @@ mod tests {
     fn test_is_restricted_tool() {
         assert!(is_restricted_tool("write_file"));
         assert!(!is_restricted_tool("read_file"));
+    }
+
+    fn step(id: &str, dependencies: &[&str]) -> PlanStep {
+        let mut step = PlanStep::new(id);
+        step.id = id.to_string();
+        step.dependencies = dependencies.iter().map(|d| d.to_string()).collect();
+        step
+    }
+
+    fn plan(steps: Vec<PlanStep>) -> Plan {
+        let mut plan = Plan::new("test");
+        steps.into_iter().for_each(|s| plan.add_step(s));
+        plan
+    }
+
+    #[test]
+    fn unlisted_tools_are_restricted() {
+        for name in ["WRITE_FILE", "write_file ", "bash", "drop_database", ""] {
+            assert!(is_restricted_tool(name), "{name:?}");
+            assert!(!is_read_only_tool(name), "{name:?}");
+        }
+        assert!(!is_restricted_tool("tavily_search"));
+        for name in RESTRICTED_TOOLS {
+            assert!(is_restricted_tool(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_dependency_does_not_block_the_plan() {
+        let mut plan = plan(vec![step("a", &[]), step("b", &["a"])]);
+        plan.get_step_mut("a").unwrap().skip();
+        assert_eq!(plan.next_step().unwrap().id, "b");
+        assert_eq!(plan.progress(), 50.0);
+    }
+
+    #[test]
+    fn broken_dependencies_are_found() {
+        let error = |steps| plan(steps).validate().unwrap_err().to_string();
+        assert!(error(vec![step("a", &["ghost"])]).contains("unknown step 'ghost'"));
+        assert!(error(vec![step("a", &[]), step("a", &[])]).contains("two steps"));
+        assert!(error(vec![step("a", &["a"])]).contains("cycle"));
+        let cycle = error(vec![step("ok", &[]), step("a", &["b", "ok"]), step("b", &["a"])]);
+        assert!(cycle.ends_with("never start: a, b"), "{cycle}");
+        // Order in the list does not matter.
+        plan(vec![step("b", &["a"]), step("a", &[])]).validate().unwrap();
+    }
+
+    #[test]
+    fn steps_only_change_in_order() {
+        let mut plan = plan(vec![step("a", &[]), step("b", &["a"])]);
+        assert!(plan.start_step("b").is_err());
+        assert!(plan.start_step("ghost").is_err());
+        assert!(plan.complete_step("a", None).is_err());
+        plan.start_step("a").unwrap();
+        plan.fail_step("a", "boom").unwrap();
+        assert!(plan.next_step().is_none());
+        assert!(!plan.is_complete());
+
+        // A retry clears the old error.
+        plan.get_step_mut("a").unwrap().start();
+        plan.complete_step("a", None).unwrap();
+        assert!(plan.get_step("a").unwrap().error.is_none());
+        assert!(plan.start_step("a").is_err());
+        plan.start_step("b").unwrap();
+    }
+
+    #[test]
+    fn persist_needs_a_path_and_survives_a_damaged_file() {
+        assert!(PlanStorage::new().persist().is_err());
+        assert!(PlanStorage::new().restore().is_err());
+
+        let dir = std::env::temp_dir().join(format!("praisonai-plan-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("plans.json");
+        let mut storage = PlanStorage::with_path(&file);
+        storage.restore().unwrap();
+        storage.save(plan(vec![step("a", &[])]));
+        storage.persist().unwrap();
+
+        let mut loaded = PlanStorage::with_path(&file);
+        loaded.restore().unwrap();
+        assert_eq!(loaded.count(), 1);
+
+        std::fs::write(&file, "{").unwrap();
+        assert!(loaded.restore().is_err());
+        assert_eq!(loaded.count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

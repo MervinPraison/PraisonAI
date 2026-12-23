@@ -8,17 +8,23 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::{ContextManager, ContextConfig, OptimizerStrategy};
+//! ```
+//! use praisonai::{ContextConfig, ContextManager, Message, OptimizerStrategy};
 //!
-//! let config = ContextConfig::new()
-//!     .model("gpt-6-luna")
-//!     .strategy(OptimizerStrategy::Smart);
-//!
-//! let manager = ContextManager::new(config);
-//! let budget = manager.allocate_budget();
+//! let manager = ContextManager::new(
+//!     ContextConfig::new()
+//!         .model("gpt-6-luna")
+//!         .strategy(OptimizerStrategy::Smart),
+//! );
+//! let messages = vec![Message::system("Be brief."), Message::user("Hello")];
+//! let to_send = manager.fit(&messages, &[])?;
+//! assert_eq!(to_send.len(), 2);
+//! # Ok::<(), praisonai::Error>(())
 //! ```
 
+use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::llm::{Message, Role};
+use crate::tools::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -28,19 +34,24 @@ use std::collections::HashMap;
 
 /// Strategy for optimizing context when it exceeds limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum OptimizerStrategy {
-    /// Truncate oldest messages
+    /// Drop the oldest messages, one at a time
     Truncate,
-    /// Sliding window of recent messages
+    /// Drop the oldest whole turns (a user message and everything that
+    /// answered it), so the window starts with a user message
+    #[serde(alias = "slidingwindow")]
     SlidingWindow,
-    /// Summarize older messages
+    /// Summarize older messages. Needs a model, so [`OptimizerStrategy::fit`]
+    /// returns an error when the messages do not fit.
     Summarize,
-    /// Prune tool-related messages
+    /// Blank the oldest tool outputs; fail if that is not enough
+    #[serde(alias = "prunetools")]
     PruneTools,
     /// Non-destructive (fail if over limit)
+    #[serde(alias = "nondestructive", alias = "full")]
     NonDestructive,
-    /// Smart combination of strategies
+    /// Blank old tool outputs first, then drop the oldest whole turns
     #[default]
     Smart,
 }
@@ -113,7 +124,7 @@ impl ContextLedger {
 
     /// Add a segment to the ledger
     pub fn add(&mut self, segment: ContextSegment) {
-        self.total_tokens += segment.tokens;
+        self.total_tokens = self.total_tokens.saturating_add(segment.tokens);
         self.segments.push(segment);
     }
 
@@ -127,10 +138,15 @@ impl ContextLedger {
         self.total_tokens > self.max_tokens
     }
 
-    /// Get utilization percentage
+    /// Get utilization as a fraction (1.0 = full)
     pub fn utilization(&self) -> f64 {
         if self.max_tokens == 0 {
-            0.0
+            // Nothing fits, so anything at all fills it.
+            if self.total_tokens == 0 {
+                0.0
+            } else {
+                1.0
+            }
         } else {
             self.total_tokens as f64 / self.max_tokens as f64
         }
@@ -157,33 +173,36 @@ pub struct BudgetAllocation {
 }
 
 impl BudgetAllocation {
-    /// Create a new budget allocation
+    /// Create a new budget allocation, with 20% of `total` reserved for output
     pub fn new(total: usize) -> Self {
-        // Default allocation: 10% system, 60% history, 10% tools, 20% output
-        let output_reserve = total / 5;
-        let available = total - output_reserve;
-        Self {
-            total,
-            system: available / 10,
-            history: available * 6 / 10,
-            tools: available / 10,
-            output_reserve,
-        }
+        Self::split(total, total / 5, DEFAULT_RATIOS)
     }
 
-    /// Create with custom ratios
+    /// Create with custom ratios of what remains after the 20% output reserve.
+    ///
+    /// Negative and non-finite ratios count as 0. Ratios that add up to more
+    /// than 1 are scaled down so that the parts never exceed the whole.
     pub fn with_ratios(total: usize, system_pct: f64, history_pct: f64, tools_pct: f64) -> Self {
-        let output_reserve = total / 5;
-        let available = total - output_reserve;
+        Self::split(total, total / 5, [system_pct, history_pct, tools_pct])
+    }
+
+    fn split(total: usize, output_reserve: usize, ratios: [f64; 3]) -> Self {
+        let available = total.saturating_sub(output_reserve) as f64;
+        let ratios = ratios.map(|r| if r.is_finite() { r.max(0.0) } else { 0.0 });
+        let scale = ratios.iter().sum::<f64>().max(1.0);
+        let [system, history, tools] = ratios.map(|r| (available * r / scale) as usize);
         Self {
             total,
-            system: (available as f64 * system_pct) as usize,
-            history: (available as f64 * history_pct) as usize,
-            tools: (available as f64 * tools_pct) as usize,
+            system,
+            history,
+            tools,
             output_reserve,
         }
     }
 }
+
+/// System, history and tools share of the input budget
+const DEFAULT_RATIOS: [f64; 3] = [0.1, 0.6, 0.1];
 
 // =============================================================================
 // CONTEXT CONFIG
@@ -191,34 +210,22 @@ impl BudgetAllocation {
 
 /// Configuration for context management.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ContextConfig {
     /// Model name for token limits
-    #[serde(default = "default_model")]
     pub model: String,
 
     /// Maximum context tokens (0 = auto from model)
-    #[serde(default)]
     pub max_tokens: usize,
 
     /// Optimization strategy
-    #[serde(default)]
     pub strategy: OptimizerStrategy,
 
     /// Enable context monitoring
-    #[serde(default)]
     pub monitoring: bool,
 
-    /// Output reserve percentage
-    #[serde(default = "default_output_reserve_pct")]
+    /// Share of the window kept free for the answer (0.0 up to, not including, 1.0)
     pub output_reserve_pct: f64,
-}
-
-fn default_model() -> String {
-    "gpt-6-luna".to_string()
-}
-
-fn default_output_reserve_pct() -> f64 {
-    0.2
 }
 
 impl Default for ContextConfig {
@@ -268,101 +275,314 @@ impl ContextConfig {
         self.output_reserve_pct = pct;
         self
     }
+
+    /// Check that the values make sense together
+    pub fn validate(&self) -> Result<()> {
+        if !(0.0..1.0).contains(&self.output_reserve_pct) {
+            return Err(Error::config(format!(
+                "output_reserve_pct must be at least 0.0 and below 1.0, got {}",
+                self.output_reserve_pct
+            )));
+        }
+        Ok(())
+    }
 }
 
 // =============================================================================
 // MODEL LIMITS
 // =============================================================================
 
+/// Context window and output reserve by model name prefix. The longest
+/// matching prefix wins, so dated and sized variants need no entry.
+const MODEL_LIMITS: &[(&str, usize, usize)] = &[
+    ("gpt-6", 922_000, 32_768),
+    ("gpt-5", 272_000, 32_768),
+    ("gpt-4.1", 1_047_576, 32_768),
+    ("gpt-4o", 128_000, 16_384),
+    ("chatgpt-4o", 128_000, 16_384),
+    ("gpt-4-turbo", 128_000, 4_096),
+    ("gpt-4-1106", 128_000, 4_096),
+    ("gpt-4-0125", 128_000, 4_096),
+    ("gpt-4-32k", 32_768, 4_096),
+    ("gpt-4", 8_192, 2_048),
+    ("gpt-3.5-turbo", 16_385, 4_096),
+    ("o1", 200_000, 32_768),
+    ("o1-mini", 128_000, 32_768),
+    ("o1-preview", 128_000, 32_768),
+    ("o3", 200_000, 32_768),
+    ("o4", 200_000, 32_768),
+    ("claude-", 200_000, 8_192),
+    ("claude-3-", 200_000, 4_096),
+    ("claude-2", 100_000, 4_096),
+    ("claude-instant", 100_000, 4_096),
+    ("gemini-", 1_000_000, 8_192),
+    ("gemini-pro", 32_760, 2_048),
+    ("gemini-1.0-pro", 32_760, 2_048),
+];
+
+/// Used for models that are not in the table.
+const UNKNOWN_MODEL_LIMITS: (usize, usize) = (8_192, 2_048);
+
+fn known_limits(model: &str) -> Option<(usize, usize)> {
+    let name = model.to_ascii_lowercase();
+    let bare = name.rsplit('/').next().unwrap_or(&name);
+    // Fine-tuned OpenAI models and Bedrock model IDs wrap the base name.
+    let bare = bare.strip_prefix("ft:").unwrap_or(bare);
+    let bare = bare.rsplit("anthropic.").next().unwrap_or(bare);
+    MODEL_LIMITS
+        .iter()
+        .filter(|(prefix, ..)| bare.starts_with(prefix))
+        .max_by_key(|(prefix, ..)| prefix.len())
+        .map(|&(_, limit, reserve)| (limit, reserve))
+}
+
+/// Context limit for a model, or `None` if the model is not known.
+pub fn known_model_limit(model: &str) -> Option<usize> {
+    known_limits(model).map(|(limit, _)| limit)
+}
+
 /// Get context limit for a model.
+///
+/// Unknown models get a small, safe 8,192. Use [`known_model_limit`] to tell
+/// the two apart, and [`ContextConfig::max_tokens`] to set the real one.
 pub fn get_model_limit(model: &str) -> usize {
-    let bare = model.rsplit('/').next().unwrap_or(model);
-    match bare {
-        // GPT-6 / GPT-5 / GPT-4.1 / o3 / o4 variants
-        m if m.starts_with("gpt-6") => 922_000,
-        m if m.starts_with("gpt-5") => 272_000,
-        m if m.starts_with("gpt-4.1") => 1_047_576,
-        m if m.starts_with("o3") || m.starts_with("o4") => 200_000,
-        // GPT-4 variants
-        "gpt-4o" | "gpt-4o-2024-05-13" | "gpt-4o-2024-08-06" => 128_000,
-        "gpt-4o-mini" | "gpt-4o-mini-2024-07-18" => 128_000,
-        "gpt-4-turbo" | "gpt-4-turbo-preview" | "gpt-4-1106-preview" => 128_000,
-        "gpt-4" | "gpt-4-0613" => 8_192,
-        "gpt-4-32k" | "gpt-4-32k-0613" => 32_768,
-        // GPT-3.5 variants
-        "gpt-3.5-turbo" | "gpt-3.5-turbo-0125" => 16_385,
-        "gpt-3.5-turbo-16k" => 16_385,
-        // Claude variants
-        "claude-3-opus" | "claude-3-opus-20240229" => 200_000,
-        "claude-3-sonnet" | "claude-3-sonnet-20240229" => 200_000,
-        "claude-3-haiku" | "claude-3-haiku-20240307" => 200_000,
-        "claude-3-5-sonnet" | "claude-3-5-sonnet-20240620" => 200_000,
-        // Gemini variants
-        "gemini-pro" | "gemini-1.0-pro" => 32_760,
-        "gemini-1.5-pro" => 1_000_000,
-        "gemini-1.5-flash" => 1_000_000,
-        // Default
-        _ => 8_192,
-    }
+    known_limits(model).unwrap_or(UNKNOWN_MODEL_LIMITS).0
 }
 
 /// Get recommended output reserve for a model.
 pub fn get_output_reserve(model: &str) -> usize {
-    let bare = model.rsplit('/').next().unwrap_or(model);
-    match bare {
-        m if m.starts_with("gpt-6")
-            || m.starts_with("gpt-5")
-            || m.starts_with("gpt-4.1")
-            || m.starts_with("o3")
-            || m.starts_with("o4") =>
-        {
-            32_768
-        }
-        "gpt-4o" | "gpt-4o-mini" => 16_384,
-        "gpt-4-turbo" => 4_096,
-        "gpt-4" => 2_048,
-        "claude-3-opus" | "claude-3-sonnet" | "claude-3-5-sonnet" => 4_096,
-        _ => 2_048,
-    }
+    known_limits(model).unwrap_or(UNKNOWN_MODEL_LIMITS).1
 }
 
 // =============================================================================
 // TOKEN ESTIMATION
 // =============================================================================
 
-/// Estimate tokens for a string using heuristic (4 chars ≈ 1 token).
+/// Estimate tokens for a string: 4 ASCII characters per token, and 1.3 tokens
+/// per other character (CJK and most other scripts are much denser). Same
+/// ratios as the Python SDK.
 pub fn estimate_tokens_heuristic(text: &str) -> usize {
-    // Rough heuristic: 4 characters per token on average
-    (text.len() + 3) / 4
+    let chars = text.chars().count();
+    let ascii = text.bytes().filter(u8::is_ascii).count();
+    // In twentieths of a token, rounded up.
+    (ascii * 5 + (chars - ascii) * 26).div_ceil(20)
+}
+
+/// Estimate tokens for one content part or tool call.
+fn estimate_part(part: &serde_json::Value) -> usize {
+    match part.get("type").and_then(|t| t.as_str()) {
+        Some("text") => part["text"].as_str().map_or(0, estimate_tokens_heuristic),
+        // Billed by size in pixels, not by the length of the encoded data.
+        Some("image" | "image_url") => 1_000,
+        _ => estimate_tokens_heuristic(&part.to_string()),
+    }
+}
+
+/// Estimate tokens for one message in the Chat Completions format: text, tool
+/// calls, IDs and the per-message overhead.
+fn estimate_message_value(msg: &serde_json::Value) -> usize {
+    let text = |value: &serde_json::Value| match value {
+        serde_json::Value::Null => 0,
+        serde_json::Value::String(s) => estimate_tokens_heuristic(s),
+        serde_json::Value::Array(parts) => parts.iter().map(estimate_part).sum(),
+        other => estimate_tokens_heuristic(&other.to_string()),
+    };
+    // Base overhead per message
+    4 + ["role", "name", "content", "tool_call_id", "tool_calls"]
+        .iter()
+        .filter_map(|field| msg.get(field))
+        .map(text)
+        .sum::<usize>()
 }
 
 /// Estimate tokens for messages.
 pub fn estimate_messages_tokens(messages: &[serde_json::Value]) -> usize {
-    let mut total = 0;
-    for msg in messages {
-        // Base overhead per message
-        total += 4;
-        if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
-            total += estimate_tokens_heuristic(content);
+    messages.iter().map(estimate_message_value).sum()
+}
+
+/// Estimate tokens for one LLM message.
+pub fn estimate_message_tokens(message: &Message) -> usize {
+    // Serializing a message cannot fail: it holds only strings.
+    serde_json::to_value(message).map_or(0, |value| estimate_message_value(&value))
+}
+
+/// Estimate tokens for tool schemas.
+pub fn estimate_tool_schema_tokens(tools: &[serde_json::Value]) -> usize {
+    tools
+        .iter()
+        .map(|tool| estimate_tokens_heuristic(&tool.to_string()))
+        .sum()
+}
+
+// =============================================================================
+// FITTING MESSAGES INTO A BUDGET
+// =============================================================================
+
+/// Replaces a tool output that was removed to save space.
+const PRUNED_TOOL_OUTPUT: &str = "[tool output removed to save context]";
+
+/// Split messages into groups that providers only accept as a whole: an
+/// assistant message with tool calls and the results that follow it, or any
+/// other single message.
+fn message_groups(messages: &[Message]) -> Vec<&[Message]> {
+    let mut groups = Vec::new();
+    let mut rest = messages;
+    while let Some(first) = rest.first() {
+        let results = if calls_tools(first) {
+            rest[1..]
+                .iter()
+                .take_while(|m| m.role == Role::Tool)
+                .count()
+        } else {
+            0
+        };
+        let (group, tail) = rest.split_at(1 + results);
+        groups.push(group);
+        rest = tail;
+    }
+    groups
+}
+
+fn calls_tools(message: &Message) -> bool {
+    message.role == Role::Assistant && message.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+}
+
+/// Remove what providers reject in a history that was cut off or trimmed:
+/// tool results without their call, and tool calls without all their results.
+/// Text that came with such a call is kept.
+pub fn drop_incomplete_tool_turns(messages: &[Message]) -> Vec<Message> {
+    let mut kept = Vec::with_capacity(messages.len());
+    for group in message_groups(messages) {
+        let (first, results) = (&group[0], &group[1..]);
+        let calls = match &first.tool_calls {
+            Some(calls) if calls_tools(first) => calls,
+            _ => {
+                if first.role != Role::Tool {
+                    kept.push(first.clone());
+                }
+                continue;
+            }
+        };
+        let answers = |m: &Message, id: &str| m.tool_call_id.as_deref() == Some(id);
+        if calls
+            .iter()
+            .all(|c| results.iter().any(|m| answers(m, &c.id)))
+        {
+            kept.push(first.clone());
+            let wanted = |m: &&Message| calls.iter().any(|c| answers(m, &c.id));
+            kept.extend(results.iter().filter(wanted).cloned());
+        } else if !first.content.is_empty() {
+            kept.push(Message::assistant(&first.content));
         }
-        if let Some(role) = msg.get("role").and_then(|r| r.as_str()) {
-            total += estimate_tokens_heuristic(role);
+    }
+    kept
+}
+
+/// Return the messages to send so that they take at most `budget` tokens
+/// (estimated), using the default [`OptimizerStrategy`].
+///
+/// See [`OptimizerStrategy::fit`] for what is kept.
+pub fn fit(messages: &[Message], budget: usize) -> Result<Vec<Message>> {
+    OptimizerStrategy::default().fit(messages, budget)
+}
+
+impl OptimizerStrategy {
+    /// Return the messages to send so that they take at most `budget` tokens
+    /// (estimated).
+    ///
+    /// Always kept: system messages, the newest user message, and the newest
+    /// message or tool exchange. A tool call is never separated from its
+    /// results. If that alone is over the budget, the error is a
+    /// [`LlmErrorKind::ContextLength`] failure.
+    pub fn fit(self, messages: &[Message], budget: usize) -> Result<Vec<Message>> {
+        let mut messages = drop_incomplete_tool_turns(messages);
+        let total: usize = messages.iter().map(estimate_message_tokens).sum();
+        if total <= budget {
+            return Ok(messages);
         }
-        if let Some(name) = msg.get("name").and_then(|n| n.as_str()) {
-            total += estimate_tokens_heuristic(name);
+        let (total, whole_turns) = match self {
+            Self::NonDestructive => return Err(over_budget(total, budget)),
+            Self::Summarize => {
+                return Err(Error::unsupported(
+                    "summarizing the context needs a model call; summarize the older messages \
+                     yourself or use the smart, sliding_window or truncate strategy",
+                ))
+            }
+            Self::PruneTools => {
+                let total = prune_tool_outputs(&mut messages, total, budget);
+                return if total <= budget {
+                    Ok(messages)
+                } else {
+                    Err(over_budget(total, budget))
+                };
+            }
+            Self::Truncate => (total, false),
+            Self::SlidingWindow => (total, true),
+            Self::Smart => (prune_tool_outputs(&mut messages, total, budget), true),
+        };
+        drop_oldest(&messages, total, budget, whole_turns)
+    }
+}
+
+fn over_budget(needed: usize, budget: usize) -> Error {
+    LlmFailure::new(
+        LlmErrorKind::ContextLength,
+        format!("the messages need about {needed} tokens, but only {budget} are available"),
+    )
+    .into()
+}
+
+/// Blank tool outputs, oldest first, until the messages fit. The newest
+/// exchange is left alone: the model has not seen its results yet.
+fn prune_tool_outputs(messages: &mut [Message], mut total: usize, budget: usize) -> usize {
+    let newest = message_groups(messages).last().map_or(0, |g| g.len());
+    let older = messages.len() - newest;
+    for message in &mut messages[..older] {
+        if total <= budget {
+            break;
+        }
+        if message.role != Role::Tool {
+            continue;
+        }
+        let before = estimate_tokens_heuristic(&message.content);
+        let after = estimate_tokens_heuristic(PRUNED_TOOL_OUTPUT);
+        if after < before {
+            message.content = PRUNED_TOOL_OUTPUT.to_string();
+            total -= before - after;
         }
     }
     total
 }
 
-/// Estimate tokens for tool schemas.
-pub fn estimate_tool_schema_tokens(tools: &[serde_json::Value]) -> usize {
-    let mut total = 0;
-    for tool in tools {
-        let json_str = serde_json::to_string(tool).unwrap_or_default();
-        total += estimate_tokens_heuristic(&json_str);
+/// Drop the oldest groups until the rest fits.
+fn drop_oldest(
+    messages: &[Message],
+    mut total: usize,
+    budget: usize,
+    whole_turns: bool,
+) -> Result<Vec<Message>> {
+    let groups = message_groups(messages);
+    let newest_user = groups.iter().rposition(|g| g[0].role == Role::User);
+    let mut kept = Vec::with_capacity(messages.len());
+    let mut in_dropped_turn = false;
+    for (i, group) in groups.iter().enumerate() {
+        let protected =
+            group[0].role == Role::System || Some(i) == newest_user || i + 1 == groups.len();
+        if group[0].role == Role::User || newest_user.is_some_and(|n| i > n) {
+            in_dropped_turn = false;
+        }
+        if protected || (total <= budget && !in_dropped_turn) {
+            kept.extend_from_slice(group);
+            continue;
+        }
+        in_dropped_turn = whole_turns;
+        total -= group.iter().map(estimate_message_tokens).sum::<usize>();
     }
-    total
+    if total <= budget {
+        Ok(kept)
+    } else {
+        Err(over_budget(total, budget))
+    }
 }
 
 // =============================================================================
@@ -409,7 +629,7 @@ impl ContextBudgeter {
 
     /// Allocate budget
     pub fn allocate(&self) -> BudgetAllocation {
-        BudgetAllocation::new(self.available())
+        BudgetAllocation::split(self.max_tokens, self.output_reserve, DEFAULT_RATIOS)
     }
 
     /// Allocate with custom ratios
@@ -419,7 +639,11 @@ impl ContextBudgeter {
         history_pct: f64,
         tools_pct: f64,
     ) -> BudgetAllocation {
-        BudgetAllocation::with_ratios(self.available(), system_pct, history_pct, tools_pct)
+        BudgetAllocation::split(
+            self.max_tokens,
+            self.output_reserve,
+            [system_pct, history_pct, tools_pct],
+        )
     }
 }
 
@@ -455,6 +679,23 @@ impl ContextManager {
             budgeter,
             ledger,
         }
+    }
+
+    /// Return the messages to send with `tools`, trimmed by the configured
+    /// strategy to leave room for the tool schemas and the answer.
+    ///
+    /// See [`OptimizerStrategy::fit`] for what is kept.
+    pub fn fit(&self, messages: &[Message], tools: &[ToolDefinition]) -> Result<Vec<Message>> {
+        self.config.validate()?;
+        let schemas = tools
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let budget = self
+            .budgeter
+            .available()
+            .saturating_sub(estimate_tool_schema_tokens(&schemas));
+        self.config.strategy.fit(messages, budget)
     }
 
     /// Create with default config
@@ -532,7 +773,10 @@ impl MultiAgentContextManager {
 
     /// Register an agent
     pub fn register_agent(&mut self, agent_id: impl Into<String>, config: ContextConfig) {
-        let manager = ContextManager::new(config);
+        let mut manager = ContextManager::new(config);
+        for segment in &self.shared_segments {
+            manager.add_segment(segment.clone());
+        }
         self.managers.insert(agent_id.into(), manager);
     }
 
@@ -546,8 +790,12 @@ impl MultiAgentContextManager {
         self.managers.get_mut(agent_id)
     }
 
-    /// Add shared segment
+    /// Add shared segment. It counts against every agent's budget, including
+    /// agents registered later.
     pub fn add_shared(&mut self, segment: ContextSegment) {
+        for manager in self.managers.values_mut() {
+            manager.add_segment(segment.clone());
+        }
         self.shared_segments.push(segment);
     }
 
@@ -556,10 +804,6 @@ impl MultiAgentContextManager {
         self.managers.keys().collect()
     }
 }
-
-// =============================================================================
-// TESTS
-// =============================================================================
 
 // =============================================================================
 // FAST CONTEXT TYPES
@@ -603,7 +847,10 @@ impl LineRange {
 
     /// Get line count.
     pub fn line_count(&self) -> usize {
-        self.end.saturating_sub(self.start) + 1
+        // Both ends are included; a reversed range is empty.
+        self.end
+            .checked_sub(self.start)
+            .map_or(0, |lines| lines.saturating_add(1))
     }
 }
 
@@ -690,7 +937,11 @@ impl FastContextResult {
 
         let mut lines = vec![
             format!("# Relevant Code Context for: {}", self.query),
-            format!("Found {} file(s) in {}ms\n", self.files.len(), self.search_time_ms),
+            format!(
+                "Found {} file(s) in {}ms\n",
+                self.files.len(),
+                self.search_time_ms
+            ),
         ];
 
         for file in &self.files {
@@ -710,6 +961,7 @@ impl FastContextResult {
 
 /// Configuration for FastContext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FastContextConfig {
     /// Workspace path
     pub workspace_path: Option<String>,
@@ -917,5 +1169,266 @@ mod tests {
         assert_eq!(segment.tokens, 100);
         assert_eq!(segment.priority, 50);
         assert_eq!(segment.content, Some("Test content".to_string()));
+    }
+
+    use crate::llm::ToolCall;
+
+    fn call(ids: &[&str]) -> Message {
+        let mut message = Message::assistant("");
+        message.tool_calls = Some(
+            ids.iter()
+                .map(|id| ToolCall::new(*id, "search", "{}"))
+                .collect(),
+        );
+        message
+    }
+
+    /// Two finished turns, then a turn that is still running tools.
+    fn conversation() -> Vec<Message> {
+        let long = "word ".repeat(200);
+        vec![
+            Message::system("Be brief."),
+            Message::user(format!("first {long}")),
+            call(&["1", "2"]),
+            Message::tool("1", &long),
+            Message::tool("2", &long),
+            Message::assistant(&long),
+            Message::user(format!("second {long}")),
+            Message::assistant(&long),
+            Message::user("newest question"),
+            call(&["3"]),
+            Message::tool("3", &long),
+            call(&["4"]),
+            Message::tool("4", "short"),
+        ]
+    }
+
+    fn tokens(messages: &[Message]) -> usize {
+        messages.iter().map(estimate_message_tokens).sum()
+    }
+
+    fn assert_no_split_exchange(messages: &[Message]) {
+        let intact = drop_incomplete_tool_turns(messages);
+        assert_eq!(intact.len(), messages.len());
+    }
+
+    #[test]
+    fn fit_honours_every_budget_and_keeps_what_matters() {
+        use OptimizerStrategy::*;
+        let messages = conversation();
+        let full = tokens(&messages);
+        for strategy in [
+            Truncate,
+            SlidingWindow,
+            Smart,
+            PruneTools,
+            NonDestructive,
+            Summarize,
+        ] {
+            let mut fitted = 0;
+            for budget in 0..=full {
+                let Ok(kept) = strategy.fit(&messages, budget) else {
+                    continue;
+                };
+                fitted += 1;
+                assert!(tokens(&kept) <= budget, "{strategy:?} {budget}");
+                assert_eq!(kept[0].role, Role::System);
+                assert!(kept.iter().any(|m| m.content == "newest question"));
+                assert_eq!(kept.last().unwrap().content, "short");
+                assert_no_split_exchange(&kept);
+            }
+            assert!(
+                fitted > 0,
+                "{strategy:?} must at least accept messages that fit"
+            );
+            assert_eq!(strategy.fit(&messages, full).unwrap().len(), messages.len());
+        }
+    }
+
+    #[test]
+    fn trimming_strategies_reach_the_smallest_possible_budget() {
+        let messages = conversation();
+        let keep: Vec<_> = [0, 8, 11, 12]
+            .iter()
+            .map(|&i| messages[i].clone())
+            .collect();
+        let smallest = tokens(&keep);
+        for strategy in [
+            OptimizerStrategy::Truncate,
+            OptimizerStrategy::SlidingWindow,
+            OptimizerStrategy::Smart,
+        ] {
+            assert_eq!(strategy.fit(&messages, smallest).unwrap().len(), 4);
+            let err = strategy.fit(&messages, smallest - 1).unwrap_err();
+            assert_eq!(err.llm_failure().unwrap().kind, LlmErrorKind::ContextLength);
+        }
+    }
+
+    #[test]
+    fn strategies_differ_in_what_goes_first() {
+        let messages = conversation();
+        let slightly_less = tokens(&messages) - 1;
+        let first_content = |s: OptimizerStrategy| s.fit(&messages, slightly_less).unwrap();
+
+        // Only the first user message is dropped.
+        let truncated = first_content(OptimizerStrategy::Truncate);
+        assert_eq!(truncated.len(), messages.len() - 1);
+        // The whole first turn is dropped, so the window starts with a question.
+        let window = first_content(OptimizerStrategy::SlidingWindow);
+        assert!(window[1].content.starts_with("second"));
+        // Nothing is dropped, one old tool output is blanked.
+        let smart = first_content(OptimizerStrategy::Smart);
+        assert_eq!(smart.len(), messages.len());
+        assert_eq!(smart[3].content, PRUNED_TOOL_OUTPUT);
+        assert_ne!(smart[4].content, PRUNED_TOOL_OUTPUT);
+
+        let err = OptimizerStrategy::Summarize
+            .fit(&messages, slightly_less)
+            .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+    }
+
+    #[test]
+    fn broken_tool_exchanges_are_removed() {
+        let mut interrupted = call(&["b", "c"]);
+        interrupted.content = "Let me look".to_string();
+        let messages = [
+            Message::tool("a", "orphan"),
+            Message::user("hi"),
+            interrupted,
+            Message::tool("b", "only one of two"),
+            Message::user("still there?"),
+            call(&["d"]),
+        ];
+        let kept = fit(&messages, 1_000).unwrap();
+        let contents: Vec<_> = kept.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, ["hi", "Let me look", "still there?"]);
+        assert!(kept.iter().all(|m| m.tool_calls.is_none()));
+        assert!(fit(&[], 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn estimates_cover_other_scripts_and_tool_calls() {
+        // About one token per character with real tokenizers.
+        assert!(estimate_tokens_heuristic(&"漢".repeat(100)) >= 100);
+        assert_eq!(estimate_tokens_heuristic("abcd"), 1);
+        assert_eq!(estimate_tokens_heuristic(""), 0);
+
+        let mut with_call = Message::assistant("");
+        with_call.tool_calls = Some(vec![ToolCall::new("1", "write", "x".repeat(4_000))]);
+        assert!(estimate_message_tokens(&with_call) > 1_000);
+
+        let image = serde_json::json!([{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "A".repeat(1_000_000)}},
+        ]}]);
+        let estimate = estimate_messages_tokens(image.as_array().unwrap());
+        assert!((1_000..1_100).contains(&estimate), "{estimate}");
+    }
+
+    #[test]
+    fn model_variants_use_the_longest_matching_prefix() {
+        assert_eq!(get_model_limit("gpt-4-turbo-2024-04-09"), 128_000);
+        assert_eq!(get_model_limit("gpt-4-32k-0314"), 32_768);
+        assert_eq!(get_model_limit("GPT-4o-2024-11-20"), 128_000);
+        assert_eq!(get_output_reserve("gpt-4o-2024-11-20"), 16_384);
+        assert_eq!(get_model_limit("ft:gpt-4o-mini:acme::1"), 128_000);
+        assert_eq!(
+            get_model_limit("us.anthropic.claude-3-5-sonnet-20241022-v2:0"),
+            200_000
+        );
+        assert_eq!(get_model_limit("gemini-2.0-flash"), 1_000_000);
+        assert_eq!(known_model_limit("gpt-4"), Some(8_192));
+        assert_eq!(known_model_limit("my-local-model"), None);
+    }
+
+    #[test]
+    fn manager_fit_leaves_room_for_tools_and_output() {
+        let config = ContextConfig::new()
+            .max_tokens(1_000)
+            .output_reserve_pct(0.5);
+        let tool = ToolDefinition {
+            name: "big".to_string(),
+            description: "d".repeat(1_600),
+            parameters: serde_json::json!({}),
+        };
+        let messages = [
+            Message::user("old ".repeat(100)),
+            Message::assistant("ok"),
+            Message::user("new"),
+        ];
+        let manager = ContextManager::new(config.clone());
+        assert_eq!(manager.fit(&messages, &[]).unwrap().len(), 3);
+        assert_eq!(
+            manager
+                .fit(&messages, std::slice::from_ref(&tool))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        for pct in [1.0, 1.5, -0.1, f64::NAN] {
+            let manager = ContextManager::new(config.clone().output_reserve_pct(pct));
+            assert!(
+                matches!(manager.fit(&messages, &[]), Err(Error::Config(_))),
+                "{pct}"
+            );
+        }
+    }
+
+    #[test]
+    fn budgets_never_exceed_the_window() {
+        // The output reserve is taken once, not again from what remains.
+        let budget = ContextBudgeter::with_limits("m", 10_000, 2_000).allocate();
+        assert_eq!(
+            (budget.total, budget.output_reserve, budget.history),
+            (10_000, 2_000, 4_800)
+        );
+
+        let small = ContextBudgeter::with_limits("m", 100, 2_000);
+        assert_eq!(small.available(), 0);
+        assert_eq!(small.allocate().history, 0);
+
+        for ratios in [
+            (0.9, 0.9, 0.9),
+            (f64::NAN, -1.0, 5.0),
+            (f64::INFINITY, 1.0, 1.0),
+        ] {
+            let b = BudgetAllocation::with_ratios(1_000, ratios.0, ratios.1, ratios.2);
+            assert!(
+                b.system + b.history + b.tools + b.output_reserve <= 1_000,
+                "{b:?}"
+            );
+        }
+        BudgetAllocation::new(usize::MAX);
+    }
+
+    #[test]
+    fn shared_segments_count_for_every_agent() {
+        let mut multi = MultiAgentContextManager::new();
+        multi.register_agent("early", ContextConfig::new());
+        multi.add_shared(ContextSegment::new("docs", 500));
+        multi.register_agent("late", ContextConfig::new());
+        for agent in ["early", "late"] {
+            assert_eq!(
+                multi.get(agent).unwrap().ledger.total_tokens,
+                500,
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn strategy_names_match_presets_and_old_files() {
+        let parse = |s: &str| serde_json::from_value::<OptimizerStrategy>(s.into()).unwrap();
+        assert_eq!(parse("sliding_window"), OptimizerStrategy::SlidingWindow);
+        assert_eq!(parse("slidingwindow"), OptimizerStrategy::SlidingWindow);
+    }
+
+    #[test]
+    fn reversed_line_range_is_empty() {
+        assert_eq!(LineRange::new(10, 2).line_count(), 0);
+        assert_eq!(LineRange::new(3, 3).line_count(), 1);
+        assert_eq!(LineRange::new(0, usize::MAX).line_count(), usize::MAX);
     }
 }

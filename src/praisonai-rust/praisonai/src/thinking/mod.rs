@@ -27,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 // =============================================================================
 // BUDGET LEVEL
@@ -77,6 +77,7 @@ impl Default for BudgetLevel {
 /// Controls how much thinking/reasoning the LLM can do
 /// before producing a response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThinkingBudget {
     /// Maximum tokens for thinking
     pub max_tokens: usize,
@@ -148,20 +149,22 @@ impl ThinkingBudget {
     /// Get token budget based on task complexity.
     ///
     /// # Arguments
-    /// * `complexity` - Complexity score (0.0 to 1.0)
+    /// * `complexity` - Complexity score (0.0 to 1.0). Values outside are
+    ///   clamped, and NaN counts as 0.
     ///
     /// # Returns
-    /// Adjusted token budget
+    /// Adjusted token budget, never above `max_tokens`
     pub fn get_tokens_for_complexity(&self, complexity: f64) -> usize {
         if !self.adaptive {
             return self.max_tokens;
         }
 
         let range_tokens = self.max_tokens.saturating_sub(self.min_tokens);
-        let adjusted = self.min_tokens
-            + (range_tokens as f64 * complexity * self.complexity_multiplier) as usize;
+        // A float-to-integer cast saturates, and turns NaN into 0.
+        let extra =
+            (range_tokens as f64 * complexity.clamp(0.0, 1.0) * self.complexity_multiplier) as usize;
 
-        adjusted.min(self.max_tokens)
+        self.min_tokens.saturating_add(extra).min(self.max_tokens)
     }
 
     /// Convert to HashMap for serialization.
@@ -228,14 +231,12 @@ impl ThinkingBudgetBuilder {
     /// Build the ThinkingBudget.
     pub fn build(self) -> ThinkingBudget {
         let level = self.level;
-        let max_tokens = if let Some(l) = level {
-            l.tokens()
-        } else {
-            self.max_tokens.unwrap_or(8000)
-        };
-
         ThinkingBudget {
-            max_tokens,
+            // An explicit limit is more specific than the level's.
+            max_tokens: self
+                .max_tokens
+                .or(level.map(|l| l.tokens()))
+                .unwrap_or(8000),
             max_time_seconds: self.max_time_seconds,
             adaptive: self.adaptive.unwrap_or(true),
             level,
@@ -251,6 +252,7 @@ impl ThinkingBudgetBuilder {
 
 /// Configuration for thinking behavior.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThinkingConfig {
     /// Whether thinking is enabled
     pub enabled: bool,
@@ -298,6 +300,7 @@ impl ThinkingConfig {
 
 /// Usage statistics for a single thinking session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThinkingUsage {
     /// Tokens used in this session
     pub tokens_used: usize,
@@ -342,10 +345,11 @@ impl ThinkingUsage {
         self.budget_time.map(|bt| (bt - self.time_seconds).max(0.0))
     }
 
-    /// Get token utilization percentage.
+    /// Get token utilization as a fraction (1.0 = budget used up).
     pub fn token_utilization(&self) -> f64 {
         if self.budget_tokens == 0 {
-            return 0.0;
+            // Any use of an empty budget uses it up.
+            return if self.tokens_used == 0 { 0.0 } else { 1.0 };
         }
         self.tokens_used as f64 / self.budget_tokens as f64
     }
@@ -358,7 +362,8 @@ impl ThinkingUsage {
     /// Check if over time budget.
     pub fn is_over_time(&self) -> bool {
         match self.budget_time {
-            Some(bt) => self.time_seconds > bt,
+            // NaN on either side is not "within budget".
+            Some(bt) => self.time_seconds > bt || self.time_seconds.is_nan() || bt.is_nan(),
             None => false,
         }
     }
@@ -432,16 +437,26 @@ impl ThinkingTracker {
     /// # Arguments
     /// * `session_idx` - Index of the session to end
     /// * `tokens_used` - Actual tokens used
-    /// * `time_seconds` - Actual time taken
+    /// * `time_seconds` - Actual time taken. Negative or non-finite values
+    ///   count as 0.
+    ///
+    /// Ending a session again replaces its earlier figures. An unknown index
+    /// is logged and ignored.
     pub fn end_session(&mut self, session_idx: usize, tokens_used: usize, time_seconds: f64) {
-        if let Some(usage) = self.sessions.get_mut(session_idx) {
-            usage.tokens_used = tokens_used;
-            usage.time_seconds = time_seconds;
-            usage.ended_at = Some(Instant::now());
+        let Some(usage) = self.sessions.get_mut(session_idx) else {
+            tracing::warn!("thinking session {session_idx} does not exist; usage not recorded");
+            return;
+        };
+        let time_seconds = if time_seconds.is_finite() { time_seconds.max(0.0) } else { 0.0 };
+        self.total_tokens_used = self
+            .total_tokens_used
+            .saturating_sub(usage.tokens_used)
+            .saturating_add(tokens_used);
+        self.total_time_seconds += time_seconds - usage.time_seconds;
 
-            self.total_tokens_used += tokens_used;
-            self.total_time_seconds += time_seconds;
-        }
+        usage.tokens_used = tokens_used;
+        usage.time_seconds = time_seconds;
+        usage.ended_at = Some(Instant::now());
     }
 
     /// Get the number of sessions.
@@ -632,5 +647,49 @@ mod tests {
         let config = ThinkingConfig::with_level(BudgetLevel::High);
         assert!(config.enabled);
         assert_eq!(config.budget.max_tokens, 16000);
+    }
+
+    #[test]
+    fn complexity_can_not_overflow_or_exceed_the_budget() {
+        let budget = ThinkingBudget::new().max_tokens(10_000).min_tokens(2_000).build();
+        assert_eq!(budget.get_tokens_for_complexity(f64::INFINITY), 10_000);
+        assert_eq!(budget.get_tokens_for_complexity(-5.0), 2_000);
+        assert_eq!(budget.get_tokens_for_complexity(f64::NAN), 2_000);
+
+        let steep = ThinkingBudget { complexity_multiplier: f64::INFINITY, ..budget };
+        assert_eq!(steep.get_tokens_for_complexity(0.5), 10_000);
+    }
+
+    #[test]
+    fn explicit_max_tokens_wins_over_the_level() {
+        let budget = ThinkingBudget::new().level(BudgetLevel::High).max_tokens(500).build();
+        assert_eq!(budget.max_tokens, 500);
+    }
+
+    #[test]
+    fn unusable_figures_do_not_pass_as_within_budget() {
+        let usage = ThinkingUsage {
+            tokens_used: 5,
+            time_seconds: 1.0,
+            budget_time: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(usage.is_over_time());
+        assert_eq!(usage.token_utilization(), 1.0);
+    }
+
+    #[test]
+    fn ending_a_session_twice_does_not_count_it_twice() {
+        let mut tracker = ThinkingTracker::new();
+        let idx = tracker.start_session(1_000, None, 0.5);
+        tracker.end_session(idx, 100, 2.0);
+        tracker.end_session(idx, 300, f64::NAN);
+        tracker.end_session(99, 1, 1.0);
+        assert_eq!(tracker.total_tokens_used, 300);
+        assert_eq!(tracker.total_time_seconds, 0.0);
+
+        let other = tracker.start_session(1_000, None, 0.5);
+        tracker.end_session(other, usize::MAX, 1.0);
+        assert_eq!(tracker.total_tokens_used, usize::MAX);
     }
 }
