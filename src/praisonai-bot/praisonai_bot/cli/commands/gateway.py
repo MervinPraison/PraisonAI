@@ -115,8 +115,12 @@ def _ensure_config_current(config_path: str) -> None:
     if isinstance(result, str):
         print(f"config: {result}")
         raise typer.Exit(78)
-    reasons, from_version, to_version = result
-    applied = _repair_config_version(config_path)
+    _, from_version, to_version = result
+    try:
+        applied = _repair_config_version(config_path)
+    except (OSError, ValueError) as exc:
+        print(f"config: {exc}")
+        raise typer.Exit(78) from exc
     for reason in applied:
         print(f"config: {reason}")
     print(f"config: migrated config_version {from_version} -> {to_version}")

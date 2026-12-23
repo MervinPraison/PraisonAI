@@ -151,39 +151,53 @@ def _persist_yaml_auth_token(
         _atomic_write_yaml(config_path, cfg, repair_backup=repair_backup)
 
 
-def _validate_composed_version(config_path: str, root: dict) -> None:
-    """Reject an unsupported effective stamp before repairing the root file."""
-    from praisonai_bot.bots._config_compose import INCLUDE_KEY, load_composed_yaml
+def _migration_overrides(before: dict, after: dict) -> dict:
+    """Return the changes a higher-priority YAML layer can express."""
+    if before.keys() - after.keys():
+        raise ValueError(
+            "This gateway migration removes a setting. Please edit the source YAML "
+            "that defines it and retry."
+        )
 
-    if isinstance(root, dict) and INCLUDE_KEY in root:
-        from praisonaiagents.gateway.config import migrate_config_with_doctor
+    overrides = {}
+    for key, value in after.items():
+        if key not in before:
+            overrides[key] = value
+        elif isinstance(before[key], dict) and isinstance(value, dict):
+            nested = _migration_overrides(before[key], value)
+            if nested:
+                overrides[key] = nested
+        elif before[key] != value:
+            overrides[key] = value
+    return overrides
 
-        # The canonical migrator validates the stamp even when it is inherited.
-        # Keep the effective mapping in memory so repairs never flatten includes.
-        migrate_config_with_doctor(load_composed_yaml(config_path))
+
+def _plan_config_migration(config_path: str, root: dict) -> tuple[dict, List[str], Union[int, str]]:
+    """Plan a migration of the effective config without flattening included files."""
+    from praisonaiagents.gateway.config import migrate_config_with_doctor
+    from praisonai_bot.bots._config_compose import INCLUDE_KEY, deep_merge, load_composed_yaml
+
+    if INCLUDE_KEY in root:
+        from copy import deepcopy
+
+        effective = load_composed_yaml(config_path)
+        migrated, reasons = migrate_config_with_doctor(deepcopy(effective))
+        # Keep shared files unchanged. Pin only the migrated values in the root.
+        updated_root = deep_merge(root, _migration_overrides(effective, migrated))
+        return updated_root, reasons, effective.get("config_version", "unstamped")
+
+    migrated, reasons = migrate_config_with_doctor(root)
+    return migrated, reasons, root.get("config_version", "unstamped")
 
 
 def _check_config_version(config_path: str):
-    """Return applied-migration reasons if gateway.yaml is out of date (#3841).
-
-    Reads the raw YAML and asks the canonical core migrator whether any
-    declarative rule fires or the ``config_version`` stamp is missing/stale.
-    Returns ``(reasons, from_version, to_version)`` when a migration would run,
-    else ``None`` — so ``doctor`` can surface "your config is out of date, run
-    --fix" without writing anything. A single ``str`` error is returned when the
-    config was written by a newer build or carries a malformed stamp, so doctor
-    can warn without attempting a (downgrading) migration.
-
-    Older core installs that predate the migration API (praisonaiagents without
-    ``migrate_config_with_doctor``) make this a graceful no-op rather than
-    crashing ``doctor`` with an ``ImportError``.
-    """
+    """Return the planned migration, an error message, or None when current."""
     import yaml
 
     if not os.path.exists(config_path):
         return None
     try:
-        with open(config_path) as fh:
+        with open(config_path, encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh) or {}
     except Exception:  # pragma: no cover — defensive
         return None
@@ -191,52 +205,29 @@ def _check_config_version(config_path: str):
         return None
 
     try:
-        from praisonaiagents.gateway.config import (
-            GATEWAY_CONFIG_VERSION,
-            is_config_current,
-            migrate_config_with_doctor,
-        )
+        updated_root, reasons, from_version = _plan_config_migration(config_path, cfg)
     except ImportError:
         # Core too old to know about config versioning; nothing to migrate.
         return None
-
-    try:
-        _validate_composed_version(config_path, cfg)
-        current = is_config_current(cfg)
-        _, reasons = migrate_config_with_doctor(cfg)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         return str(exc)
-    if current and not reasons:
+    if updated_root == cfg:
         return None
-    from_version = cfg.get("config_version", "unstamped")
-    return reasons, from_version, GATEWAY_CONFIG_VERSION
+    return reasons, from_version, updated_root.get("config_version", from_version)
 
 
 def _repair_config_version(config_path: str, *, repair_backup: Optional[_RepairBackup] = None):
-    """Migrate gateway.yaml forward once and stamp ``config_version`` (#3841).
-
-    Applies the canonical declarative migration rules via the core executor and
-    rewrites the YAML, preserving key order. Returns the list of operator-facing
-    reasons for the applied rules (may be empty when only the version stamp
-    needed writing).
-
-    The rewrite is atomic: the migrated YAML is serialised to a temporary file
-    in the same directory and ``os.replace``'d over the live ``gateway.yaml``, so
-    an interruption, full disk, or I/O error during ``doctor --fix`` can never
-    leave the config truncated or half-written.
-    """
+    """Apply the migration to the root with an atomic write and backup."""
     import yaml
 
     config_path = os.path.realpath(config_path)
     with _config_edit_lock(config_path):
-        with open(config_path) as fh:
+        with open(config_path, encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh) or {}
 
-        from praisonaiagents.gateway.config import migrate_config_with_doctor
-
-        _validate_composed_version(config_path, cfg)
-        migrated, reasons = migrate_config_with_doctor(cfg)
-        _atomic_write_yaml(config_path, migrated, repair_backup=repair_backup)
+        updated_root, reasons, _ = _plan_config_migration(config_path, cfg)
+        if updated_root != cfg:
+            _atomic_write_yaml(config_path, updated_root, repair_backup=repair_backup)
         return reasons
 
 
@@ -629,10 +620,7 @@ class _GatewayConfigVersionHealthCheck:
         if details.get("unsupported"):
             return HealthRepairResult(
                 changed=False,
-                message=(
-                    "config: written by a newer build; left untouched to avoid "
-                    "a downgrade"
-                ),
+                message=f"config: {findings[0].message} Version migration made no changes.",
             )
         reasons = list(details.get("reasons", []))
         from_version = details.get("from_version", "unstamped")
