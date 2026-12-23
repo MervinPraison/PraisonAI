@@ -192,10 +192,11 @@ def test_any_length_is_shown_in_full_or_deny_only(chat, character):
             assert decision.reason == APPROVAL_TRUNCATED_NOTE
 
 
+@pytest.mark.parametrize("letter", ["A", "\N{GRINNING FACE}"])
 @pytest.mark.parametrize("chat", CHATS)
-def test_a_long_agent_name_does_not_make_the_chat_refuse_the_message(chat):
+def test_a_long_agent_name_does_not_make_the_chat_refuse_the_message(chat, letter):
     for length in range(2300, 3900, 100):
-        decision = ask(chat("yes"), {"command": "x" * length}, agent_name="A" * 600)
+        decision = ask(chat("yes"), {"command": "x" * length}, agent_name=letter * 300)
 
         assert decision.approved or decision.reason == APPROVAL_TRUNCATED_NOTE
 

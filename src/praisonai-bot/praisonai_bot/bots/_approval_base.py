@@ -105,13 +105,14 @@ def format_arguments(request: Any, limit: int = 3900, escape=str) -> tuple[str, 
     *limit*, only its start is shown and the caller must neither offer nor accept an
     approval. The default fits a Telegram message or a Discord embed (4096 characters).
     """
-    limit -= len(request.tool_name) + len(request.agent_name or "")  # they are in the message too
     # Indented, the further lines of a value can't pass for another argument.
     lines = [visible(f"{key}: {value}").replace("\n", "\n  ") for key, value in request.arguments.items()]
     # A ``` in a value must not end the code block.
     text = "\n".join(lines).replace("``", "`\u200b`") or "(none)"
     block = f"```\n{escape(text)}\n```"
-    if len(block.encode("utf-16-le")) // 2 <= limit:  # Telegram counts UTF-16 units
+    # The two names are in the message as well. Telegram counts UTF-16 units.
+    counted = f"{request.tool_name}{request.agent_name or ''}{block}"
+    if len(counted.encode("utf-16-le", "surrogatepass")) // 2 <= limit:
         return block, False
     from praisonaiagents.bots.presentation import APPROVAL_TRUNCATED_NOTE
     return f"```\n{escape(text[:500])}...\n```\n{APPROVAL_TRUNCATED_NOTE}", True
