@@ -413,8 +413,7 @@ def resolve_display_policy(
     policy = DisplayPolicy()
 
     # Layer 3: platform-tier default.
-    builtin_tier = _PLATFORM_TIERS.get((platform or "").lower())
-    tier = builtin_tier or registered_tier
+    tier = _PLATFORM_TIERS.get((platform or "").lower()) or registered_tier
     if isinstance(tier, str) and tier in _TIER_DEFAULTS:
         policy = _merge_policy(policy, _TIER_DEFAULTS[tier].to_dict())
 
@@ -430,11 +429,12 @@ def resolve_display_policy(
     if isinstance(platform_overrides, dict):
         policy = _merge_policy(policy, platform_overrides)
 
-    # Registered work adapters use the shared progress streamer. Resolve the
-    # default here, where explicit display settings are still distinguishable.
+    # A registered work adapter uses the shared progress streamer even when
+    # its platform already has a tier. Unregistered built-ins keep their defaults.
     if (
-        builtin_tier is None
-        and tier == "work"
+        tier == "work"
+        and isinstance(registered_tier, str)
+        and registered_tier in _TIER_DEFAULTS
         and policy.streaming == "off"
         and policy.tool_progress == "inline"
     ):

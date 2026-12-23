@@ -57,22 +57,23 @@ def isolate_gateway_state(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("entry", ["gateway", "bot"])
 @pytest.mark.parametrize(
-    "tier, options, expected",
+    "display_channel, tier, options, expected",
     [
-        ("edit", None, "draft"),
-        ("work", None, "progress"),
-        ("noedit", None, "off"),
-        ("batch", None, "off"),
-        ("edit", {"mode": "off"}, "off"),
-        ("edit", {"min_interval": 2.5}, "draft"),
-        (None, None, None),
-        ("invalid", None, "off"),
+        ("display_test", "edit", None, "draft"),
+        ("display_test", "work", None, "progress"),
+        ("display_test", "noedit", None, "off"),
+        ("display_test", "batch", None, "off"),
+        ("display_test", "edit", {"mode": "off"}, "off"),
+        ("display_test", "edit", {"min_interval": 2.5}, "draft"),
+        ("display_test", None, None, None),
+        ("display_test", "invalid", None, "off"),
+        ("teams", "work", None, "progress"),
+        ("mattermost", "work", None, "progress"),
+        ("teams", "work", {"mode": "off"}, "off"),
     ],
 )
-def test_display_tier_configures_channel_streaming(entry, tier, options, expected):
+def test_display_tier_configures_channel_streaming(entry, display_channel, tier, options, expected):
     from praisonai_bot.bots.bot import Bot
-
-    display_channel = "display_test"
 
     class Descriptor:
         config_fields = []

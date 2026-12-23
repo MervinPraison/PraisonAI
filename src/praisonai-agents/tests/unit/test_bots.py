@@ -160,14 +160,19 @@ class TestDisplayPolicy:
             )
 
     def test_registered_work_default_respects_explicit_mode_and_tool_visibility(self):
-        assert resolve_display_policy("line", None, registered_tier="work").streaming == "progress"
-        assert resolve_display_policy(
-            "line", {"streaming": "off"}, registered_tier="work",
-        ).streaming == "off"
-        assert resolve_display_policy(
-            "line", {"tool_progress": "off"}, registered_tier="work",
-        ).streaming == "off"
-        assert resolve_display_policy("slack", None, registered_tier="work").streaming == "off"
+        for platform in ("line", "teams", "mattermost"):
+            assert resolve_display_policy(
+                platform, None, registered_tier="work",
+            ).streaming == "progress"
+            assert resolve_display_policy(
+                platform, {"streaming": "off"}, registered_tier="work",
+            ).streaming == "off"
+            assert resolve_display_policy(
+                platform, {"tool_progress": "off"}, registered_tier="work",
+            ).streaming == "off"
+
+        for platform in ("slack", "teams", "mattermost"):
+            assert resolve_display_policy(platform, None).streaming == "off"
 
     def test_registered_tier_yields_to_operator_overrides(self):
         display = {"streaming": "progress", "platforms": {"LINE": {"streaming": "off"}}}
