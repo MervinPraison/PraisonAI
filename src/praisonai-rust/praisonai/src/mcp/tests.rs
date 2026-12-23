@@ -176,6 +176,16 @@ fn mock_server_process() {
             Some("tools/list") if mode == "loop" => {
                 answer(id, json!({"tools": [], "nextCursor": "again"}));
             }
+            // Pages that are fine one by one, but not together.
+            Some("tools/list") if mode == "flood" => {
+                let page: usize = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
+                let tool = json!({"name": "t", "description": "x".repeat(9 << 20)});
+                let mut result = json!({"tools": [tool]});
+                if page < 4 {
+                    result["nextCursor"] = json!((page + 1).to_string());
+                }
+                answer(id, result);
+            }
             Some("tools/list") => {
                 let page: usize = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
                 let names = [["echo", "a.b"], ["a/b", "echo"]][page];
@@ -424,6 +434,13 @@ async fn lists_follow_pages_and_capabilities() {
 
     let error = connect_mock("loop").await.list_tools().await.unwrap_err();
     assert!(error.to_string().contains("repeats a page"), "{error}");
+}
+
+#[tokio::test]
+async fn all_pages_together_are_limited_in_size() {
+    let mcp = connect_mock("flood").await;
+    let error = mcp.list_tools().await.unwrap_err();
+    assert!(error.to_string().contains("larger than"), "{error}");
 }
 
 #[tokio::test]

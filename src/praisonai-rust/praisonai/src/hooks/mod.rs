@@ -240,6 +240,18 @@ impl HookInput {
         self.with_extra(TOOL_RESULT, result)
     }
 
+    /// Everything the operation is about, for an approver to look at.
+    fn content(&self) -> serde_json::Value {
+        let mut content: serde_json::Map<_, _> = self.extra.clone().into_iter().collect();
+        if let Some(message) = &self.message {
+            content.insert("message".to_string(), message.clone().into());
+        }
+        if let Some(args) = &self.tool_args {
+            content.insert("tool_args".to_string(), args.clone());
+        }
+        content.into()
+    }
+
     /// Apply a hook's `modified_input`. See [`HookEvent`] for the keys.
     fn apply(
         &mut self,
@@ -540,27 +552,31 @@ impl HookOutcome {
     /// approver and is denied when there is none. `risk` is how dangerous the
     /// caller considers the operation.
     pub async fn authorize(self, gate: &ApprovalGate, risk: RiskLevel) -> Result<HookInput> {
+        self.check(gate, risk).await?;
+        Ok(self.input)
+    }
+
+    /// Like [`authorize`](Self::authorize), for callers that need the input of
+    /// a denied operation too.
+    pub(crate) async fn check(&self, gate: &ApprovalGate, risk: RiskLevel) -> Result<()> {
         let Self { result, input } = self;
         match result.decision {
-            HookDecision::Allow => Ok(input),
+            HookDecision::Allow => Ok(()),
             HookDecision::Ask => {
-                let mut request = match &input.tool_name {
-                    Some(tool) => ApprovalRequest::new(
-                        tool,
-                        input.tool_args.clone().unwrap_or_default(),
-                        risk,
-                    ),
-                    None => ApprovalRequest::new(
-                        &input.event_name,
-                        serde_json::json!({ "message": input.message }),
-                        risk,
-                    ),
+                let subject = input.tool_name.as_ref().unwrap_or(&input.event_name);
+                let may_run = input.tool_name.is_some()
+                    && input.event_name == HookEvent::BeforeTool.to_string();
+                let mut request = if may_run {
+                    let arguments = input.tool_args.clone().unwrap_or_default();
+                    ApprovalRequest::new(subject, arguments, risk)
+                } else {
+                    ApprovalRequest::new(subject, input.content(), risk)
                 };
-                request.reason = result.reason;
+                request.event = (!may_run).then(|| input.event_name.clone());
+                request.reason = result.reason.clone();
                 request.agent_name = input.agent_name.clone();
                 request.session_id = Some(input.session_id.clone());
-                gate.authorize(&request).await?;
-                Ok(input)
+                gate.authorize(&request).await
             }
             HookDecision::Deny | HookDecision::Block => {
                 let what = input.tool_name.as_deref().unwrap_or(&input.event_name);

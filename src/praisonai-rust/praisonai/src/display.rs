@@ -275,7 +275,8 @@ pub type ApprovalCallback = Box<dyn Fn(&str, &serde_json::Value, RiskLevel) -> A
 pub struct ApprovalRequest {
     /// The tool, or the hook event when it is not about a tool
     pub tool_name: String,
-    /// The exact arguments it will run with
+    /// The exact arguments it will run with. If `event` is set, what is to be
+    /// let through instead: a message, a tool's result.
     pub arguments: serde_json::Value,
     /// How dangerous it is
     pub risk_level: RiskLevel,
@@ -285,6 +286,9 @@ pub struct ApprovalRequest {
     pub agent_name: Option<String>,
     /// The session it belongs to
     pub session_id: Option<String>,
+    /// The hook event that asks, such as `after_tool`. `None` when the question
+    /// is whether the tool may run.
+    pub event: Option<String>,
 }
 
 impl ApprovalRequest {
@@ -301,9 +305,19 @@ impl ApprovalRequest {
             reason: None,
             agent_name: None,
             session_id: None,
+            event: None,
         }
     }
+
+    /// What "all" means in an answer to this request.
+    fn scope(&self) -> Scope {
+        (self.event.clone(), self.tool_name.clone())
+    }
 }
+
+/// The asking event and the tool. Letting a tool run says nothing about letting
+/// its results through.
+type Scope = (Option<String>, String);
 
 /// Decides about operations that need approval.
 ///
@@ -344,12 +358,13 @@ impl Approver for CallbackApprover {
 /// One agent's approver, together with its "approve all" and "deny all"
 /// answers.
 ///
-/// Those answers apply to later calls of the same tool. "Approve all" covers
-/// calls up to the risk level it was given for; riskier ones are asked again.
+/// Those answers apply to later calls of the same tool, but not to its results,
+/// which are a question of their own. "Approve all" covers calls up to the risk
+/// level it was given for; riskier ones are asked again.
 pub struct ApprovalGate {
     approver: Arc<dyn Approver>,
-    /// Per tool: the highest approved risk, or `None` when always denied.
-    remembered: Mutex<HashMap<String, Option<RiskLevel>>>,
+    /// The highest approved risk, or `None` when always denied.
+    remembered: Mutex<HashMap<Scope, Option<RiskLevel>>>,
 }
 
 impl ApprovalGate {
@@ -365,7 +380,8 @@ impl ApprovalGate {
     /// was denied.
     pub async fn authorize(&self, request: &ApprovalRequest) -> Result<()> {
         let tool = &request.tool_name;
-        let known = self.remembered().get(tool).copied();
+        let scope = request.scope();
+        let known = self.remembered().get(&scope).copied();
         let approved = match known {
             Some(None) => false,
             Some(Some(risk)) if request.risk_level <= risk => true,
@@ -375,14 +391,14 @@ impl ApprovalGate {
                 ApprovalDecision::ApproveAll => {
                     let mut remembered = self.remembered();
                     let entry = remembered
-                        .entry(tool.clone())
+                        .entry(scope)
                         .or_insert(Some(request.risk_level));
                     // A "deny all" given meanwhile stands.
                     *entry = entry.map(|risk| risk.max(request.risk_level));
                     true
                 }
                 ApprovalDecision::DenyAll => {
-                    self.remembered().insert(tool.clone(), None);
+                    self.remembered().insert(scope, None);
                     false
                 }
             },
@@ -397,7 +413,7 @@ impl ApprovalGate {
         Err(Error::tool(format!("approval for '{tool}' was denied{reason}")))
     }
 
-    fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<RiskLevel>>> {
+    fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<Scope, Option<RiskLevel>>> {
         self.remembered.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
