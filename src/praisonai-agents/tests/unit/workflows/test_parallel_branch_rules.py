@@ -132,10 +132,11 @@ def test_a_failed_loop_item_is_not_joined_as_text():
     assert result["variables"]["parallel_outputs"] == ["one", "good-out"]
 
 
-def test_every_item_failing_under_continue_is_not_fed_on_as_text():
+@pytest.mark.parametrize("make_pattern", [lambda t: loop(t, over="items"), lambda t: parallel([t])])
+def test_every_item_failing_under_continue_is_not_fed_on_as_text(make_pattern):
     after = _Agent("after")
     task = Task(name="t", agent=_Agent("bad", ok=False), action="go", on_error="continue")
-    result = _run(loop(task, over="items"), after, items=[1, 2])
+    result = _run(make_pattern(task), after, items=[1, 2])
     assert result["status"] == "failed"
     assert after.prompts == ["INPUT"], "as after a plain step that continued with no output"
 
@@ -373,5 +374,9 @@ def test_named_yaml_voices_opening_an_if_read_only_the_earlier_output(monkeypatc
     heard = []
     monkeypatch.setattr(Agent, "chat", lambda self, prompt, **kw: "lead-out")
     monkeypatch.setattr(AudioAgent, "speech", lambda self, text, **kw: heard.append(text) or "file.mp3")
-    YAMLWorkflowParser().parse_string(_VOICES % lead).start("INPUT")
+    flow = YAMLWorkflowParser().parse_string(_VOICES % lead)
+    voices = flow.steps[-1].then_steps[0].steps
+    assert flow.start("INPUT")["status"] == "completed"
     assert heard == [spoken] * 2
+    assert [voice.to_dict()["status"] for voice in voices] == ["completed", "completed"]
+    assert [voice.action for voice in voices] == ["{{input}}", "{{input}}"]

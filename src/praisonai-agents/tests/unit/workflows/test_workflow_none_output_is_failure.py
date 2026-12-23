@@ -283,13 +283,14 @@ class TestHierarchicalRunsAreJudgedToo:
         assert "haiku" in result["error"]
 
     @pytest.mark.parametrize("on_error", ["stop", "continue"])
-    def test_a_step_that_raises_keeps_its_own_error(self, monkeypatch, on_error):
+    @pytest.mark.parametrize("message, expected", [("disk is full", "disk is full"), ("", "ValueError")])
+    def test_a_step_that_raises_keeps_its_own_error(self, monkeypatch, on_error, message, expected):
         """The no-output message must not replace the exception's text."""
         from praisonaiagents.llm import LLM
 
         class _RaisingAgent(_NullAgent):
             def chat(self, *a, **k):
-                raise ValueError("disk is full")
+                raise ValueError(message)
 
         monkeypatch.setattr(
             LLM, "get_response", lambda self, *a, **k: "", raising=False
@@ -298,7 +299,7 @@ class TestHierarchicalRunsAreJudgedToo:
         wf.steps[0].on_error = on_error
         result = wf.start("go")
         assert result["status"] == "failed"
-        assert "disk is full" in result["error"]
+        assert expected in result["error"]
 
     def test_a_manager_outage_does_not_report_success(self, monkeypatch):
         """If the gate cannot run, the gate has not passed."""

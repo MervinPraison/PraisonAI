@@ -620,7 +620,8 @@ class Parallel:
     A branch whose agent produces no output (its model call failed) is a failed
     branch. Under "partial_ok" the later steps still run with the other branches'
     outputs, and the run reports "failed" with the branch's error in ``steps``. If
-    no branch produced anything, the workflow stops there.
+    no branch produced anything, a missing-output stop still halts the workflow.
+    An explicit on_error="continue" step does not request that stop.
     A nested pattern holding a failed step is a failed branch too: "partial_ok"
     keeps whatever output it has, "fail_fast" and "fail_all" raise. A handler's
     ``stop_workflow=True`` always stops the workflow.
@@ -3491,7 +3492,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 f"Maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded. "
                 "Simplify your workflow or reduce pattern nesting."
             )
+        original_step = step
         step = self._normalize_single_step(step, index, position)
+        # A named YAML task can use a per-call copy for its prompt.
+        copied_task = isinstance(original_step, Task) and original_step is not step
         if step.should_run:
             context = WorkflowContext(
                 input=input,
@@ -3505,6 +3509,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 should_run = True  # Preserve the linear executor's error policy.
             if not should_run:
                 step.status = "skipped"
+                if copied_task and self._is_current_run_generation():
+                    original_step.status = step.status
                 self.step_statuses[step.name] = "skipped"
                 return {
                     "step": step.name, "output": previous_output,
@@ -3534,6 +3540,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             step, (previous_output, input, all_variables), _run_uncached,
             verbose=verbose, on_hit=_on_hit,
         )
+        if copied_task and self._is_current_run_generation():
+            original_step.status = step.status
         # Older successful cache entries predate the failure discriminator.
         if not result.get("error"):
             result.setdefault("failed", False)
@@ -3727,6 +3735,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         # on_error == "stop" (the Task default), signal a stop and do NOT hand the
         # error string forward as this step's output.
         if step_error is not None:
+            error_text = str(step_error) or type(step_error).__name__
             if hasattr(normalized, 'status'):
                 normalized.status = "failed"
             # Suppress shared-status writes from a branch that outlived its run: a
@@ -3744,7 +3753,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     "stop": True,
                     "no_output_stop": produced_nothing,
                     "failed": True,
-                    "error": str(step_error),
+                    "error": error_text,
                     "variables": all_variables
                 }
             # on_error == "continue": the run is still marked failed above, but we
@@ -3756,7 +3765,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 "output": output,
                 "stop": state["stop"],
                 "failed": True,
-                "error": str(step_error),
+                "error": error_text,
                 "variables": all_variables
             }
 
