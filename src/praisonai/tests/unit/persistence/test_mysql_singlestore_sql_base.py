@@ -230,16 +230,23 @@ def _exercise_full_crud(store, raw_conn: sqlite3.Connection, table_prefix: str =
 
     sess.name = "Renamed"
     sess.state = {"step": 2}
-    store.update_session(sess)
+    sess.updated_at = 150.0
+    returned = store.update_session(sess)
+    assert returned.updated_at == 150.0
     updated = store.get_session("s1")
     assert updated is not None
     assert updated.name == "Renamed"
     assert updated.state == {"step": 2}
+    assert updated.updated_at == 150.0
+
+    # Ordering respects caller-supplied updated_at (s2=200.0 ahead of s1=150.0)
+    ordered = store.list_sessions(agent_id="a1")
+    assert [s.session_id for s in ordered] == ["s2", "s1"]
 
     by_user = store.list_sessions(user_id="u1")
     assert [s.session_id for s in by_user] == ["s1"]
     by_agent = store.list_sessions(agent_id="a1", limit=1, offset=0)
-    assert len(by_agent) == 1
+    assert [s.session_id for s in by_agent] == ["s2"]
     with pytest.raises(ValueError):
         store.list_sessions(limit=-1)
 
@@ -416,6 +423,8 @@ class TestSingleStoreConversationStoreSQLBase:
 
 
 def test_registry_still_routes_mysql_and_singlestore(monkeypatch):
+    import inspect
+
     _install_fake_mysql(monkeypatch)
     _install_fake_singlestore(monkeypatch)
     from praisonai.persistence.conversation.mysql import MySQLConversationStore
@@ -424,6 +433,12 @@ def test_registry_still_routes_mysql_and_singlestore(monkeypatch):
     )
     from praisonai.persistence.factory import create_conversation_store
     from praisonai.persistence.registry import get_default_registry
+
+    assert _SQLConversationStoreBase._auto_touch_updated_at is True
+    for cls in (MySQLConversationStore, SingleStoreConversationStore):
+        params = inspect.signature(cls.__init__).parameters
+        assert "max_retries" not in params
+        assert "retry_delay" not in params
 
     registry = get_default_registry("conversation")
     registered = registry.list_registered()

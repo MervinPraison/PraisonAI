@@ -29,6 +29,7 @@ class SingleStoreConversationStore(_SQLConversationStoreBase):
     _json_type = "JSON"
     _float_type = "DOUBLE"
     _param = "%s"
+    _auto_touch_updated_at = False
 
     def __init__(
         self,
@@ -40,8 +41,6 @@ class SingleStoreConversationStore(_SQLConversationStoreBase):
         password: str = "",
         table_prefix: str = "praison_",
         auto_create_tables: bool = True,
-        max_retries: int = 3,
-        retry_delay: float = 0.5,
     ):
         try:
             import singlestoredb as s2
@@ -63,8 +62,6 @@ class SingleStoreConversationStore(_SQLConversationStoreBase):
         super().__init__(
             table_prefix=table_prefix,
             auto_create_tables=auto_create_tables,
-            max_retries=max_retries,
-            retry_delay=retry_delay,
             url=url,
         )
 

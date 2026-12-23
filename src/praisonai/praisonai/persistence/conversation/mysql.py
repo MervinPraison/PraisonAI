@@ -28,6 +28,7 @@ class MySQLConversationStore(_SQLConversationStoreBase):
     _json_type = "JSON"
     _float_type = "DOUBLE"
     _param = "%s"
+    _auto_touch_updated_at = False
 
     def __init__(
         self,
@@ -40,8 +41,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
         table_prefix: str = "praison_",
         auto_create_tables: bool = True,
         pool_size: int = 5,
-        max_retries: int = 3,
-        retry_delay: float = 0.5,
     ):
         """
         Initialize MySQL conversation store.
@@ -56,8 +55,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
             table_prefix: Prefix for table names
             auto_create_tables: Create tables if they don't exist
             pool_size: Connection pool size
-            max_retries: Max retries on transient connection errors
-            retry_delay: Base delay between retries in seconds
         """
         try:
             import mysql.connector
@@ -91,8 +88,6 @@ class MySQLConversationStore(_SQLConversationStoreBase):
         super().__init__(
             table_prefix=table_prefix,
             auto_create_tables=auto_create_tables,
-            max_retries=max_retries,
-            retry_delay=retry_delay,
             url=url,
         )
 
