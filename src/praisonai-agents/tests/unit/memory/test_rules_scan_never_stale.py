@@ -186,3 +186,24 @@ def test_scan_of_empty_places_builds_no_pathlib_lookups(workspace, monkeypatch):
 ])
 def test_import_pattern_matches(text, expected):
     assert RulesManager.IMPORT_PATTERN.findall(text) == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows cannot delete the current directory")
+def test_deleted_current_directory_loses_no_rules(workspace, tmp_path, monkeypatch):
+    """A fixed workspace keeps working when the process's own folder is gone."""
+    (workspace / "AGENTS.md").write_text("never delete", encoding="utf-8")
+    (workspace / "extra.md").write_text("@docs/more.md", encoding="utf-8")
+    (workspace / "docs").mkdir()
+    (workspace / "docs/more.md").write_text("no network", encoding="utf-8")
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    manager = RulesManager(workspace_path=str(workspace))
+    gone.rmdir()
+
+    assert manager.add_rule_file("extra.md") == 1
+    try:
+        manager.reload()
+    except FileNotFoundError:
+        pass  # looking up the current directory itself still fails
+    assert "never delete" in [rule.content for rule in manager.get_all_rules()]

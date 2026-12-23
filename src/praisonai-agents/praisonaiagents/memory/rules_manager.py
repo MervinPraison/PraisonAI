@@ -74,8 +74,11 @@ def _resolve(path: Path) -> Path:
 
     POSIX ``getcwd`` never contains symlinks, and agents default to it.
     """
-    if os.name == "posix" and str(path) == os.getcwd():
-        return path
+    try:
+        if os.name == "posix" and str(path) == os.getcwd():
+            return path
+    except OSError:
+        pass  # The current directory was deleted; ``path`` may still be fine.
     return path.resolve()
 
 
