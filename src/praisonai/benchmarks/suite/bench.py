@@ -319,7 +319,8 @@ class Mock:
         self.proc = subprocess.Popen([str(a) for a in args], stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         atexit.register(self.close)  # also stopped when the suite aborts with an exception
-        for _ in range(100):
+        deadline = time.monotonic() + 30  # by the clock: a try is instant while nothing listens
+        while time.monotonic() < deadline and self.proc.poll() is None:
             try:
                 http_json(self.root + "/stats", timeout=2)
                 return
