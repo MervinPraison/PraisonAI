@@ -333,7 +333,10 @@ class BotHandler:
         
         streaming = channel.streaming
         if capabilities.stream and streaming and (
-            streaming.show_todos or streaming.stream_min_initial_chars or streaming.stream_min_preview_dwell_ms
+            platform in ("telegram", "discord", "slack")
+            or streaming.show_todos
+            or streaming.stream_min_initial_chars
+            or streaming.stream_min_preview_dwell_ms
         ):
             capabilities.streaming_config = StreamingConfig.from_dict(streaming.model_dump())
 
