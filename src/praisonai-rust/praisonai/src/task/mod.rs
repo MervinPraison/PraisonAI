@@ -303,23 +303,23 @@ impl Task {
 
         let mut result = String::with_capacity(self.description.len());
         let mut rest = self.description.as_str();
-        while let Some((before, after)) = rest.split_once("{{") {
-            result.push_str(before);
-            match after
-                .split_once("}}")
-                .and_then(|(key, tail)| lookup(key).map(|value| (value, tail)))
-            {
-                Some((value, tail)) => {
+        // Look for the end first, then for the nearest start before it: each
+        // part of the text is read once, whatever braces it has.
+        while let Some((inside, tail)) = rest.split_once("}}") {
+            let found = inside
+                .rsplit_once("{{")
+                .and_then(|(before, key)| Some((before, lookup(key)?)));
+            match found {
+                Some((before, value)) => {
+                    result.push_str(before);
                     result.push_str(&value);
-                    rest = tail;
                 }
                 None => {
-                    // Not a placeholder: move on by one brace, as `{{{a}}` has
-                    // one starting at the second.
-                    result.push('{');
-                    rest = &rest[before.len() + 1..];
+                    result.push_str(inside);
+                    result.push_str("}}");
                 }
             }
+            rest = tail;
         }
         result.push_str(rest);
         result
@@ -442,7 +442,11 @@ impl Task {
         }
         let Some(failure) = error.llm_failure() else {
             // Wrong setup stays wrong; anything else may work the next time.
-            return (!matches!(error, Error::Config(_) | Error::Unsupported(_))).then_some(delay);
+            let mut cause = error;
+            while let Error::WithContext { source, .. } = cause {
+                cause = source;
+            }
+            return (!matches!(cause, Error::Config(_) | Error::Unsupported(_))).then_some(delay);
         };
         let asked = failure.retry_after.unwrap_or_default();
         (failure.kind.is_retryable() && asked <= MAX_PROVIDER_WAIT).then_some(delay.max(asked))
@@ -695,6 +699,25 @@ mod tests {
             task.substitute_variables(&context),
             "<{{b}}> 2 {{unknown}} {<{{b}}>} {{ open"
         );
+        let nested = Task::new("{{x {{b}} }} }}{{b}}")
+            .variable("b", serde_json::json!(2))
+            .build();
+        assert_eq!(nested.substitute_variables(&HashMap::new()), "{{x 2 }} }}2");
+    }
+
+    #[test]
+    fn substitution_takes_linear_time() {
+        // The text can come from outside. Quadratic work would take minutes.
+        for text in [
+            "{".repeat(1_000_000),
+            "{{".repeat(500_000) + "x}}",
+            "}}".repeat(500_000),
+        ] {
+            let task = Task::new(text.clone()).build();
+            let started = Instant::now();
+            assert_eq!(task.substitute_variables(&HashMap::new()), text);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 
     mod execute {
@@ -809,6 +832,7 @@ mod tests {
                 Error::from(LlmFailure::new(LlmErrorKind::Authentication, "bad key")),
                 Error::from(slow),
                 Error::config("wrong"),
+                Error::config("wrong").with_context("model a"),
             ] {
                 let (agent, provider) = agent();
                 provider.add_error(error);

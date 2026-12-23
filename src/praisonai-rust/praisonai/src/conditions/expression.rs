@@ -80,7 +80,13 @@ impl<'a> Expression<'a> {
             Some(operand) => (operand, rest),
             None => {
                 let end = find_operator(rest).unwrap_or(rest.len());
-                (bare(&rest[..end]).map_err(fail)?, &rest[end..])
+                let operand = bare(&rest[..end]).map_err(fail)?;
+                // Else `x not in {{list}}` would look for the text "x not".
+                let last_word = rest[..end].trim_end().rsplit_once(char::is_whitespace);
+                if end < rest.len() && last_word.is_some_and(|(_, word)| word == "not") {
+                    return Err(fail("`not` is not supported".to_string()));
+                }
+                (operand, &rest[end..])
             }
         };
         let after_space = rest.starts_with(char::is_whitespace);
