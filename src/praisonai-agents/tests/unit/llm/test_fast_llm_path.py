@@ -573,8 +573,10 @@ def test_plain_chat_never_imports_openai(tmp_path, register, run, tools):
     done = subprocess.run([sys.executable, "-c", script], env=env, cwd=tmp_path, capture_output=True,
                           text=True, timeout=120)
     # A lone sync caller on the built-in transport never loads aiohttp (any host); a plain
-    # asyncio caller, or 3.10 without the thread-loop Runner, takes the aiohttp path.
-    aiohttp = "built-in" in register and ("asyncio" in run or sys.version_info < (3, 11))
+    # asyncio caller, 3.10 without the thread-loop Runner, or Windows (no threaded route
+    # there yet) takes the aiohttp path.
+    aiohttp = "built-in" in register and ("asyncio" in run or sys.version_info < (3, 11)
+                                          or sys.platform == "win32")
     assert done.stdout.strip().splitlines()[-1] == f"pong False {aiohttp}", done.stderr[-2000:]
 
 
@@ -1037,6 +1039,10 @@ def test_async_base_url_path_is_escaped_as_the_sdk_does(monkeypatch, transport):
     assert s2.requests[0][0] == s1.requests[0][0]
 
 
+_threaded_route = pytest.mark.skipif(sys.platform == "win32", reason="Windows keeps the aiohttp route")
+
+
+@_threaded_route
 def test_sync_bridge_cancellation_disconnects_in_progress_request(monkeypatch, tmp_path):
     """Cancelling the bridge closes its connection before returning to the caller."""
     import http.client
@@ -1075,6 +1081,7 @@ def test_sync_bridge_cancellation_disconnects_in_progress_request(monkeypatch, t
     asyncio.run(request())
 
 
+@_threaded_route
 def test_sync_bridge_cancellation_closes_connecting_socket(monkeypatch, tmp_path):
     from praisonaiagents.llm import _fast_transport
 
@@ -1129,6 +1136,7 @@ def test_http_client_still_dials_through_create_connection():
         assert dialled == []
 
 
+@_threaded_route
 def test_sync_bridge_follows_redirects_to_other_hosts_without_aiohttp(monkeypatch, tmp_path):
     """Every hop of a lone sync caller stays on the threaded sync client, https included."""
     from praisonaiagents.llm import _fast_transport
@@ -1274,6 +1282,8 @@ def threaded(monkeypatch, tmp_path):
     """A FastTransport whose asend always takes the threaded path (aiohttp forbidden),
     with no proxy from the environment, a trusted local CA, and the http.client
     connections it creates recorded in ``native.opened``."""
+    if sys.platform == "win32":
+        pytest.skip("Windows keeps the aiohttp route; the threaded route is off there")
     from praisonaiagents.llm import _fast_transport
     from ._fake_llm_transport import tls_files
 
