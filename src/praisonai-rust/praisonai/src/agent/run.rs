@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 
 use super::events::{AgentEvent, Emitter, RunOutput, ToolCallRecord};
-use super::AgentConfig;
+use super::{as_tool, AgentConfig};
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::llm::{LlmEvent, LlmProvider, LlmResponse, Message, Role, ToolCall, Usage};
 use crate::memory::Memory;
@@ -50,6 +50,8 @@ impl Default for ToolLimits {
 
 /// What a run needs. Shared by all runs of an agent.
 pub(super) struct Engine {
+    pub(super) id: String,
+    pub(super) name: String,
     pub(super) instructions: String,
     pub(super) llm: Arc<dyn LlmProvider>,
     pub(super) tools: RwLock<ToolRegistry>,
@@ -92,6 +94,11 @@ impl Engine {
         tokio::runtime::Handle::try_current()
             .map_err(|_| Error::config("an agent must be run inside a Tokio runtime"))?;
 
+        let id = self.id.clone();
+        as_tool::within(&id, self.drive(prompt, events)).await
+    }
+
+    async fn drive(self: Arc<Self>, prompt: String, events: Emitter) -> Result<RunOutput> {
         let mut context = vec![Message::system(&self.instructions)];
         context.extend(replayable(self.memory.read().await.history().await?));
         let mut turn = vec![Message::user(prompt)];
@@ -244,7 +251,7 @@ impl Engine {
     async fn run_tool(&self, tool: Arc<dyn Tool>, arguments: Value) -> Result<Value> {
         // A JoinSet aborts its task when dropped, i.e. on timeout or cancellation.
         let mut task = JoinSet::new();
-        task.spawn(async move { tool.execute(arguments).await }.in_current_span());
+        task.spawn(as_tool::carry(async move { tool.execute(arguments).await }).in_current_span());
 
         let joined = match self.limits.timeout {
             Some(limit) => tokio::time::timeout(limit, task.join_next())
@@ -274,20 +281,14 @@ impl Engine {
     /// leave part of a turn; [`replayable`] keeps that from breaking later runs.
     async fn commit(&self, turn: Vec<Message>) -> Result<()> {
         let memory = Arc::clone(&self.memory);
-        tokio::spawn(async move {
-            let mut memory = memory.write().await;
-            for message in turn {
-                memory.store(message).await?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| Error::memory(format!("storing the turn failed: {e}")))?
+        tokio::spawn(async move { memory.write().await.store_turn(turn).await })
+            .await
+            .map_err(|e| Error::memory(format!("storing the turn failed: {e}")))?
     }
 }
 
 /// Whether the provider stopped the reply before the model was done.
-fn is_cut(finish_reason: Option<&str>) -> bool {
+pub(super) fn is_cut(finish_reason: Option<&str>) -> bool {
     matches!(
         finish_reason,
         Some("length" | "max_tokens" | "content_filter")

@@ -5,13 +5,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::RwLock;
+
 use crate::config::MemoryConfig;
 use crate::error::{Error, Result};
 use crate::llm::{LlmConfig, LlmProvider, OpenAiProvider};
 use crate::memory::Memory;
 use crate::tools::{Tool, ToolRegistry};
 
-use super::run::ToolLimits;
+use super::run::{Engine, ToolLimits};
 use super::Agent;
 
 /// Configuration for an agent
@@ -56,7 +58,7 @@ pub struct AgentBuilder {
     llm_config: LlmConfig,
     provider: Option<Arc<dyn LlmProvider>>,
     memory: Option<Memory>,
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Arc<dyn Tool>>,
     memory_config: MemoryConfig,
     config: AgentConfig,
     limits: ToolLimits,
@@ -149,14 +151,14 @@ impl AgentBuilder {
 
     /// Add a tool
     pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
-        self.tools.push(Box::new(tool));
+        self.tools.push(Arc::new(tool));
         self
     }
 
     /// Add multiple tools
     pub fn tools(mut self, tools: impl IntoIterator<Item = impl Tool + 'static>) -> Self {
         for tool in tools {
-            self.tools.push(Box::new(tool));
+            self.tools.push(Arc::new(tool));
         }
         self
     }
@@ -259,56 +261,35 @@ impl AgentBuilder {
             .provider
             .unwrap_or_else(|| Arc::new(OpenAiProvider::new(self.llm_config)));
 
-        // Create tool registry
-        let mut tool_registry = ToolRegistry::new();
+        // Fails on duplicate names and on names that providers reject.
+        let mut tools = ToolRegistry::new();
         for tool in self.tools {
-            // We need to register the boxed tool
-            // This is a bit awkward but necessary for the builder pattern
-            tool_registry.register(BoxedTool(tool));
+            tools.try_register(tool)?;
         }
 
-        // Create memory
-        let memory = self
-            .memory
-            .unwrap_or_else(|| Memory::in_memory(self.memory_config));
+        let memory = match self.memory {
+            Some(memory) => memory,
+            None => Memory::try_in_memory(self.memory_config)?,
+        };
 
-        Ok(Agent::from_builder(
-            name,
-            instructions,
-            llm,
-            tool_registry,
-            memory,
-            self.config,
-            self.limits,
-        ))
+        Ok(Agent {
+            engine: Arc::new(Engine {
+                id: uuid::Uuid::new_v4().to_string(),
+                name,
+                instructions,
+                llm,
+                tools: RwLock::new(tools),
+                memory: Arc::new(RwLock::new(memory)),
+                config: self.config,
+                limits: self.limits,
+            }),
+        })
     }
 }
 
 impl Default for AgentBuilder {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Wrapper to make Box<dyn Tool> implement Tool
-struct BoxedTool(Box<dyn Tool>);
-
-#[async_trait::async_trait]
-impl crate::tools::Tool for BoxedTool {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn description(&self) -> &str {
-        self.0.description()
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
-        self.0.parameters_schema()
-    }
-
-    async fn execute(&self, args: serde_json::Value) -> Result<serde_json::Value> {
-        self.0.execute(args).await
     }
 }
 

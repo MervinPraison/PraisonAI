@@ -87,7 +87,8 @@ pub mod parity;
 
 // Re-export core types for simple API
 pub use agent::{
-    Agent, AgentBuilder, AgentConfig, AgentEvent, AgentEventStream, RunOutput, ToolCallRecord,
+    delegation_chain, Agent, AgentBuilder, AgentConfig, AgentEvent, AgentEventStream, AgentTool,
+    RunOutput, ToolCallRecord,
 };
 pub use config::{
     // Feature configs

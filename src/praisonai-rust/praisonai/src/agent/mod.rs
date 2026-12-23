@@ -19,26 +19,25 @@
 //! # }
 //! ```
 
+mod as_tool;
 mod builder;
 mod events;
 mod run;
 #[cfg(test)]
 mod tests;
 
+pub use as_tool::{delegation_chain, AgentTool};
 pub use builder::{AgentBuilder, AgentConfig};
 pub use events::{AgentEvent, AgentEventStream, RunOutput, ToolCallRecord};
 
 use std::sync::Arc;
-use tokio::sync::RwLock;
-use uuid::Uuid;
 
 use crate::error::Result;
-use crate::llm::{LlmProvider, Message};
-use crate::memory::Memory;
-use crate::tools::{Tool, ToolRegistry};
+use crate::llm::Message;
+use crate::tools::Tool;
 
 use events::Emitter;
-use run::{Engine, ToolLimits};
+use run::Engine;
 
 /// The core Agent struct
 ///
@@ -48,10 +47,6 @@ use run::{Engine, ToolLimits};
 /// - Memory for conversation history
 /// - Instructions for behavior
 pub struct Agent {
-    /// Unique agent ID
-    id: String,
-    /// Agent name
-    name: String,
     /// Everything a run needs, shared with the runs in progress
     engine: Arc<Engine>,
 }
@@ -70,12 +65,12 @@ impl Agent {
 
     /// Get the agent ID
     pub fn id(&self) -> &str {
-        &self.id
+        &self.engine.id
     }
 
     /// Get the agent name
     pub fn name(&self) -> &str {
-        &self.name
+        &self.engine.name
     }
 
     /// Get the instructions
@@ -199,35 +194,9 @@ impl Default for Agent {
 impl std::fmt::Debug for Agent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Agent")
-            .field("id", &self.id)
-            .field("name", &self.name)
+            .field("id", &self.engine.id)
+            .field("name", &self.engine.name)
             .field("model", &self.engine.llm.model())
             .finish()
-    }
-}
-
-// Internal constructor used by builder
-impl Agent {
-    fn from_builder(
-        name: String,
-        instructions: String,
-        llm: Arc<dyn LlmProvider>,
-        tools: ToolRegistry,
-        memory: Memory,
-        config: AgentConfig,
-        limits: ToolLimits,
-    ) -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            name,
-            engine: Arc::new(Engine {
-                instructions,
-                llm,
-                tools: RwLock::new(tools),
-                memory: Arc::new(RwLock::new(memory)),
-                config,
-                limits,
-            }),
-        }
     }
 }
