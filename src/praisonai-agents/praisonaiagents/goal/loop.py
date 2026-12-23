@@ -278,11 +278,13 @@ class GoalLoopMixin:
                     await asyncio.shield(worker)
                 except asyncio.CancelledError:
                     continue
-                except Exception as exc:
-                    logger.debug("Goal worker failed during cancellation: %s", exc)
+                except Exception:
+                    # Inspect the settled task below for both join outcomes.
                     break
             if not worker.cancelled():
-                worker.exception()
+                error = worker.exception()
+                if error is not None:
+                    logger.debug("Goal worker failed during cancellation: %s", error, exc_info=error)
             raise
 
     async def _goal_gate_async(self, response: str) -> Optional[Tuple[str, str]]:
