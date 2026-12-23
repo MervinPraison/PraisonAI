@@ -76,6 +76,7 @@ pub mod skills;
 pub mod specialized_agents;
 mod sse;
 pub mod streaming;
+mod sync;
 pub mod task;
 pub mod telemetry;
 pub mod thinking;
@@ -153,7 +154,7 @@ pub use context::{
 
 // Plugin system
 pub use plugins::{
-    FunctionPlugin, Plugin, PluginHook, PluginInfo, PluginManager, PluginType,
+    connect_plugins, FunctionPlugin, Plugin, PluginHook, PluginInfo, PluginManager, PluginType,
 };
 
 // Event bus
@@ -203,7 +204,7 @@ pub use knowledge::{
 
 // Streaming system
 pub use streaming::{
-    AsyncStreamCallback, StreamCallback, StreamCollector, StreamEvent, StreamEventType,
+    AsyncStreamCallback, StreamCallback, StreamCollector, StreamConverter, StreamEvent, StreamEventType,
     StreamHandler, StreamMetrics, ToolCallData,
 };
 
@@ -257,7 +258,7 @@ pub use policy::{
 
 // Trace system
 pub use trace::{
-    ConsoleExporter, ContextEvent, ContextEventType, ContextListSink, ContextNoOpSink,
+    AgentRunRecorder, ConsoleExporter, ContextEvent, ContextEventType, ContextListSink, ContextNoOpSink,
     ContextTraceEmitter, ContextTraceSinkProtocol, JsonFileExporter, Span, SpanEvent, SpanKind,
     SpanStatus, TraceContext, TraceExporter, Tracer,
 };
@@ -287,7 +288,7 @@ pub use sandbox::{
 
 // Conditions system
 pub use conditions::{
-    evaluate_condition, ClosureCondition, ConditionProtocol, DictCondition, ExpressionCondition,
+    evaluate_condition, try_evaluate_condition, ClosureCondition, ConditionProtocol, DictCondition, ExpressionCondition,
     If, RoutingConditionProtocol,
 };
 

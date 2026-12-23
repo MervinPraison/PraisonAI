@@ -2,20 +2,95 @@
 //!
 //! Provides performance monitoring and telemetry capabilities.
 //!
+//! Everything is kept in memory, in this process. Nothing is written or sent
+//! anywhere; a caller that wants to export data reads it from here.
+//!
+//! The global monitor and collector stay off when the user opted out through
+//! the environment ([`is_opted_out`]).
+//!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::telemetry::{PerformanceMonitor, FunctionStats};
+//! ```
+//! use praisonai::telemetry::PerformanceMonitor;
+//! use std::time::Duration;
 //!
 //! let monitor = PerformanceMonitor::new();
 //! monitor.track_function("my_function", Duration::from_millis(100));
-//! let stats = monitor.get_stats("my_function");
+//! let stats = monitor.get_function_stats("my_function").unwrap();
+//! assert_eq!(stats.call_count, 1);
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+use crate::sync::{read, write};
+
+/// Environment variables that turn telemetry off. Same as the Python SDK.
+const OPT_OUT_VARS: [&str; 4] = [
+    "DO_NOT_TRACK",
+    "PRAISONAI_TELEMETRY_DISABLED",
+    "PRAISONAI_DISABLE_TELEMETRY",
+    "PRAISONAI_PERFORMANCE_DISABLED",
+];
+
+/// Whether the user opted out of telemetry: `DO_NOT_TRACK`,
+/// `PRAISONAI_TELEMETRY_DISABLED`, `PRAISONAI_DISABLE_TELEMETRY` or
+/// `PRAISONAI_PERFORMANCE_DISABLED` is `true`, `1`, `yes` or `on`.
+pub fn is_opted_out() -> bool {
+    opted_out(|name| std::env::var(name).ok())
+}
+
+fn opted_out(var: impl Fn(&str) -> Option<String>) -> bool {
+    OPT_OUT_VARS.iter().any(|name| {
+        var(name).is_some_and(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            matches!(value.as_str(), "true" | "1" | "yes" | "on")
+        })
+    })
+}
+
+/// Names a monitor keeps apart. Calls under further names are counted together
+/// as [`OTHER`], so that names with an ID in them cannot fill the memory.
+const MAX_NAMES: usize = 10_000;
+
+/// Name that collects the calls beyond [`MAX_NAMES`].
+const OTHER: &str = "(other)";
+
+fn average(total: Duration, count: usize) -> Duration {
+    match total.as_nanos().checked_div(count as u128) {
+        // Not above `total`, so the seconds fit.
+        Some(nanos) => Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        ),
+        None => Duration::ZERO,
+    }
+}
+
+/// The entry for `name`, or the shared one when there are too many names.
+fn entry<'a, T>(
+    stats: &'a mut HashMap<String, T>,
+    name: &str,
+    new: impl FnOnce(String) -> T,
+) -> &'a mut T {
+    let name = if stats.len() >= MAX_NAMES && !stats.contains_key(name) {
+        OTHER
+    } else {
+        name
+    };
+    stats
+        .entry(name.to_string())
+        .or_insert_with(|| new(name.to_string()))
+}
+
+/// An endpoint without its query string, which can hold keys and would make
+/// every call a new endpoint.
+fn endpoint_name(endpoint: &str) -> &str {
+    endpoint.split(['?', '#']).next().unwrap_or_default()
+}
 
 // =============================================================================
 // FUNCTION STATS
@@ -30,7 +105,7 @@ pub struct FunctionStats {
     pub call_count: usize,
     /// Total duration
     pub total_duration: Duration,
-    /// Minimum duration
+    /// Minimum duration. `Duration::MAX` until the first call.
     pub min_duration: Duration,
     /// Maximum duration
     pub max_duration: Duration,
@@ -53,8 +128,8 @@ impl FunctionStats {
 
     /// Record a call.
     pub fn record(&mut self, duration: Duration) {
-        self.call_count += 1;
-        self.total_duration += duration;
+        self.call_count = self.call_count.saturating_add(1);
+        self.total_duration = self.total_duration.saturating_add(duration);
         self.last_duration = duration;
         
         if duration < self.min_duration {
@@ -65,13 +140,9 @@ impl FunctionStats {
         }
     }
 
-    /// Get average duration.
+    /// Get average duration. Zero without calls.
     pub fn average_duration(&self) -> Duration {
-        if self.call_count == 0 {
-            Duration::ZERO
-        } else {
-            self.total_duration / self.call_count as u32
-        }
+        average(self.total_duration, self.call_count)
     }
 
     /// Get calls per second.
@@ -120,23 +191,30 @@ impl ApiStats {
 
     /// Record a successful call.
     pub fn record_success(&mut self, duration: Duration, status_code: u16) {
-        self.call_count += 1;
-        self.success_count += 1;
-        self.total_duration += duration;
-        *self.status_codes.entry(status_code).or_insert(0) += 1;
+        self.record(duration, true, Some(status_code));
     }
 
     /// Record a failed call.
     pub fn record_error(&mut self, duration: Duration, status_code: Option<u16>) {
-        self.call_count += 1;
-        self.error_count += 1;
-        self.total_duration += duration;
+        self.record(duration, false, status_code);
+    }
+
+    fn record(&mut self, duration: Duration, success: bool, status_code: Option<u16>) {
+        let add = |count: &mut usize| *count = count.saturating_add(1);
+        add(&mut self.call_count);
+        add(if success {
+            &mut self.success_count
+        } else {
+            &mut self.error_count
+        });
+        self.total_duration = self.total_duration.saturating_add(duration);
         if let Some(code) = status_code {
-            *self.status_codes.entry(code).or_insert(0) += 1;
+            add(self.status_codes.entry(code).or_insert(0));
         }
     }
 
-    /// Get success rate.
+    /// Get success rate, from 0.0 to 1.0. Without calls it is 1.0: nothing
+    /// failed. Check `call_count` to tell that from a real success rate.
     pub fn success_rate(&self) -> f64 {
         if self.call_count == 0 {
             1.0
@@ -145,19 +223,54 @@ impl ApiStats {
         }
     }
 
-    /// Get average duration.
+    /// Get average duration. Zero without calls.
     pub fn average_duration(&self) -> Duration {
-        if self.call_count == 0 {
-            Duration::ZERO
-        } else {
-            self.total_duration / self.call_count as u32
-        }
+        average(self.total_duration, self.call_count)
     }
 }
 
 // =============================================================================
 // PERFORMANCE MONITOR
 // =============================================================================
+
+/// An on/off switch that works through a shared reference, because the global
+/// instances can only be reached that way.
+#[derive(Debug)]
+struct Switch {
+    on: AtomicBool,
+    /// Locked in the off position.
+    locked: bool,
+}
+
+impl Switch {
+    fn on() -> Self {
+        Self {
+            on: AtomicBool::new(true),
+            locked: false,
+        }
+    }
+
+    fn get(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, on: bool) {
+        if on && self.locked {
+            tracing::warn!("telemetry stays off: an environment variable opts out of it");
+            return;
+        }
+        self.on.store(on, Ordering::Relaxed);
+    }
+
+    /// The switch of a global instance: off for good if the user opted out.
+    fn global() -> Self {
+        let locked = is_opted_out();
+        Self {
+            on: AtomicBool::new(!locked),
+            locked,
+        }
+    }
+}
 
 /// Performance monitor for tracking function and API performance.
 #[derive(Debug)]
@@ -169,7 +282,7 @@ pub struct PerformanceMonitor {
     /// Start time
     start_time: Instant,
     /// Whether monitoring is enabled
-    enabled: bool,
+    enabled: Switch,
 }
 
 impl Default for PerformanceMonitor {
@@ -185,90 +298,80 @@ impl PerformanceMonitor {
             functions: Arc::new(RwLock::new(HashMap::new())),
             apis: Arc::new(RwLock::new(HashMap::new())),
             start_time: Instant::now(),
-            enabled: true,
+            enabled: Switch::on(),
         }
     }
 
-    /// Enable monitoring.
-    pub fn enable(&mut self) {
-        self.enabled = true;
+    /// Enable monitoring. The global instance stays off if the user opted out.
+    pub fn enable(&self) {
+        self.enabled.set(true);
     }
 
     /// Disable monitoring.
-    pub fn disable(&mut self) {
-        self.enabled = false;
+    pub fn disable(&self) {
+        self.enabled.set(false);
     }
 
     /// Check if enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.enabled.get()
     }
 
     /// Track a function call.
     pub fn track_function(&self, name: &str, duration: Duration) {
-        if !self.enabled {
+        if !self.enabled.get() {
             return;
         }
 
-        let mut functions = self.functions.write().unwrap();
-        functions
-            .entry(name.to_string())
-            .or_insert_with(|| FunctionStats::new(name))
-            .record(duration);
+        entry(&mut write(&self.functions), name, FunctionStats::new).record(duration);
     }
 
-    /// Track an API call.
+    /// Track an API call. The query string of `endpoint` is not kept.
     pub fn track_api(&self, endpoint: &str, duration: Duration, success: bool, status_code: Option<u16>) {
-        if !self.enabled {
+        if !self.enabled.get() {
             return;
         }
 
-        let mut apis = self.apis.write().unwrap();
-        let stats = apis
-            .entry(endpoint.to_string())
-            .or_insert_with(|| ApiStats::new(endpoint));
-
-        if success {
-            stats.record_success(duration, status_code.unwrap_or(200));
-        } else {
-            stats.record_error(duration, status_code);
-        }
+        entry(
+            &mut write(&self.apis),
+            endpoint_name(endpoint),
+            ApiStats::new,
+        )
+        .record(duration, success, status_code);
     }
 
     /// Get function stats.
     pub fn get_function_stats(&self, name: &str) -> Option<FunctionStats> {
-        self.functions.read().unwrap().get(name).cloned()
+        read(&self.functions).get(name).cloned()
     }
 
     /// Get API stats.
     pub fn get_api_stats(&self, endpoint: &str) -> Option<ApiStats> {
-        self.apis.read().unwrap().get(endpoint).cloned()
+        read(&self.apis).get(endpoint_name(endpoint)).cloned()
     }
 
     /// Get all function stats.
     pub fn all_function_stats(&self) -> Vec<FunctionStats> {
-        self.functions.read().unwrap().values().cloned().collect()
+        read(&self.functions).values().cloned().collect()
     }
 
     /// Get all API stats.
     pub fn all_api_stats(&self) -> Vec<ApiStats> {
-        self.apis.read().unwrap().values().cloned().collect()
+        read(&self.apis).values().cloned().collect()
     }
 
     /// Get slowest functions.
     pub fn slowest_functions(&self, limit: usize) -> Vec<FunctionStats> {
-        let mut stats: Vec<_> = self.all_function_stats();
-        stats.sort_by(|a, b| b.average_duration().cmp(&a.average_duration()));
-        stats.truncate(limit);
-        stats
+        slowest(
+            self.all_function_stats(),
+            limit,
+            FunctionStats::average_duration,
+        )
     }
 
     /// Get slowest APIs.
     pub fn slowest_apis(&self, limit: usize) -> Vec<ApiStats> {
-        let mut stats: Vec<_> = self.all_api_stats();
-        stats.sort_by(|a, b| b.average_duration().cmp(&a.average_duration()));
-        stats.truncate(limit);
-        stats
+        slowest(self.all_api_stats(), limit, ApiStats::average_duration)
     }
 
     /// Get elapsed time since start.
@@ -278,22 +381,35 @@ impl PerformanceMonitor {
 
     /// Clear all data.
     pub fn clear(&self) {
-        self.functions.write().unwrap().clear();
-        self.apis.write().unwrap().clear();
+        write(&self.functions).clear();
+        write(&self.apis).clear();
     }
 
     /// Get performance report.
     pub fn get_report(&self) -> PerformanceReport {
+        // One snapshot of each, so that the numbers fit together.
+        let functions = self.all_function_stats();
+        let apis = self.all_api_stats();
         PerformanceReport {
             elapsed: self.elapsed(),
-            function_count: self.functions.read().unwrap().len(),
-            api_count: self.apis.read().unwrap().len(),
-            total_function_calls: self.functions.read().unwrap().values().map(|s| s.call_count).sum(),
-            total_api_calls: self.apis.read().unwrap().values().map(|s| s.call_count).sum(),
-            slowest_functions: self.slowest_functions(5),
-            slowest_apis: self.slowest_apis(5),
+            function_count: functions.len(),
+            api_count: apis.len(),
+            total_function_calls: total(functions.iter().map(|s| s.call_count)),
+            total_api_calls: total(apis.iter().map(|s| s.call_count)),
+            slowest_functions: slowest(functions, 5, FunctionStats::average_duration),
+            slowest_apis: slowest(apis, 5, ApiStats::average_duration),
         }
     }
+}
+
+fn slowest<T>(mut stats: Vec<T>, limit: usize, duration: fn(&T) -> Duration) -> Vec<T> {
+    stats.sort_by_key(|s| std::cmp::Reverse(duration(s)));
+    stats.truncate(limit);
+    stats
+}
+
+fn total(counts: impl Iterator<Item = usize>) -> usize {
+    counts.fold(0, usize::saturating_add)
 }
 
 /// Performance report.
@@ -320,7 +436,7 @@ pub struct PerformanceReport {
 // =============================================================================
 
 /// Event types for telemetry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryEventType {
     AgentStart,
@@ -369,23 +485,29 @@ impl TelemetryEvent {
     }
 }
 
-/// Telemetry collector.
-#[derive(Debug, Default)]
+/// Telemetry collector. Keeps the most recent events.
+#[derive(Debug)]
 pub struct TelemetryCollector {
     /// Collected events
-    events: Arc<RwLock<Vec<TelemetryEvent>>>,
+    events: Arc<RwLock<VecDeque<TelemetryEvent>>>,
     /// Whether collection is enabled
-    enabled: bool,
+    enabled: Switch,
     /// Maximum events to keep
     max_events: usize,
+}
+
+impl Default for TelemetryCollector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TelemetryCollector {
     /// Create a new collector.
     pub fn new() -> Self {
         Self {
-            events: Arc::new(RwLock::new(Vec::new())),
-            enabled: true,
+            events: Arc::default(),
+            enabled: Switch::on(),
             max_events: 10000,
         }
     }
@@ -396,56 +518,51 @@ impl TelemetryCollector {
         self
     }
 
-    /// Enable collection.
-    pub fn enable(&mut self) {
-        self.enabled = true;
+    /// Enable collection. The global instance stays off if the user opted out.
+    pub fn enable(&self) {
+        self.enabled.set(true);
     }
 
     /// Disable collection.
-    pub fn disable(&mut self) {
-        self.enabled = false;
+    pub fn disable(&self) {
+        self.enabled.set(false);
     }
 
     /// Record an event.
     pub fn record(&self, event: TelemetryEvent) {
-        if !self.enabled {
+        if !self.enabled.get() {
             return;
         }
 
-        let mut events = self.events.write().unwrap();
-        events.push(event);
-
-        // Trim if over limit
-        if events.len() > self.max_events {
-            let excess = events.len() - self.max_events;
-            events.drain(0..excess);
+        let mut events = write(&self.events);
+        events.push_back(event);
+        while events.len() > self.max_events {
+            events.pop_front();
         }
     }
 
     /// Get all events.
     pub fn events(&self) -> Vec<TelemetryEvent> {
-        self.events.read().unwrap().clone()
+        read(&self.events).iter().cloned().collect()
     }
 
     /// Get events by type.
     pub fn events_by_type(&self, event_type: &TelemetryEventType) -> Vec<TelemetryEvent> {
-        self.events
-            .read()
-            .unwrap()
+        read(&self.events)
             .iter()
-            .filter(|e| std::mem::discriminant(&e.event_type) == std::mem::discriminant(event_type))
+            .filter(|e| e.event_type == *event_type)
             .cloned()
             .collect()
     }
 
     /// Get event count.
     pub fn event_count(&self) -> usize {
-        self.events.read().unwrap().len()
+        read(&self.events).len()
     }
 
     /// Clear all events.
     pub fn clear(&self) {
-        self.events.write().unwrap().clear();
+        write(&self.events).clear();
     }
 }
 
@@ -460,12 +577,18 @@ static GLOBAL_COLLECTOR: OnceLock<TelemetryCollector> = OnceLock::new();
 
 /// Get the global performance monitor.
 pub fn get_monitor() -> &'static PerformanceMonitor {
-    GLOBAL_MONITOR.get_or_init(PerformanceMonitor::new)
+    GLOBAL_MONITOR.get_or_init(|| PerformanceMonitor {
+        enabled: Switch::global(),
+        ..PerformanceMonitor::new()
+    })
 }
 
 /// Get the global telemetry collector.
 pub fn get_collector() -> &'static TelemetryCollector {
-    GLOBAL_COLLECTOR.get_or_init(TelemetryCollector::new)
+    GLOBAL_COLLECTOR.get_or_init(|| TelemetryCollector {
+        enabled: Switch::global(),
+        ..TelemetryCollector::new()
+    })
 }
 
 /// Track a function call on the global monitor.
@@ -539,7 +662,7 @@ mod tests {
 
     #[test]
     fn test_performance_monitor_disabled() {
-        let mut monitor = PerformanceMonitor::new();
+        let monitor = PerformanceMonitor::new();
         monitor.disable();
         
         monitor.track_function("func1", Duration::from_millis(100));
@@ -579,6 +702,34 @@ mod tests {
         }
         
         assert_eq!(collector.event_count(), 5);
+    }
+
+    #[test]
+    fn opt_out_variables_match_the_python_sdk() {
+        let set = |name: &'static str, value: &'static str| {
+            move |asked: &str| (asked == name).then(|| value.to_string())
+        };
+        for name in OPT_OUT_VARS {
+            for value in ["true", "1", "YES", " on "] {
+                assert!(opted_out(set(name, value)), "{name}={value}");
+            }
+            for value in ["", "0", "false"] {
+                assert!(!opted_out(set(name, value)), "{name}={value}");
+            }
+        }
+        assert!(!opted_out(set("PRAISONAI_TELEMETRY_ENABLED", "true")));
+    }
+
+    #[test]
+    fn names_are_bounded_and_no_call_is_lost() {
+        let monitor = PerformanceMonitor::new();
+        for i in 0..MAX_NAMES + 5 {
+            monitor.track_function(&format!("f{i}"), Duration::ZERO);
+        }
+        let report = monitor.get_report();
+        assert_eq!(report.function_count, MAX_NAMES + 1);
+        assert_eq!(report.total_function_calls, MAX_NAMES + 5);
+        assert_eq!(monitor.get_function_stats(OTHER).unwrap().call_count, 5);
     }
 
     #[test]
