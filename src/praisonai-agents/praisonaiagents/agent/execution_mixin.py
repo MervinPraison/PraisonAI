@@ -444,8 +444,8 @@ class ExecutionMixin:
         """
         import asyncio
         from .run_outcome import RunOutcome
+        from .chat_mixin import _record_turns, _turn_error
 
-        self._last_error = None  # an earlier turn's failure is not this run's
         enforce_budget = timeout is not None and timeout > 0
 
         # Enforce the run budget with an explicit deadline on a task we own, so
@@ -455,7 +455,8 @@ class ExecutionMixin:
         # ``failed`` rather than be misreported as a run-budget ``hard_timeout``.
         try:
             if enforce_budget:
-                task = asyncio.ensure_future(self.astart(prompt, **kwargs))
+                with _record_turns() as turns:  # the task copies this context
+                    task = asyncio.ensure_future(self.astart(prompt, **kwargs))
                 try:
                     done, _ = await asyncio.wait({task}, timeout=timeout)
                 except asyncio.CancelledError:
@@ -469,7 +470,8 @@ class ExecutionMixin:
                     return RunOutcome(reason="hard_timeout")
                 result = task.result()
             else:
-                result = await self.astart(prompt, **kwargs)
+                with _record_turns() as turns:
+                    result = await self.astart(prompt, **kwargs)
         except asyncio.CancelledError:
             # External cancellation of the awaiting task: honour asyncio
             # cancellation / host shutdown by propagating instead of converting
@@ -477,9 +479,9 @@ class ExecutionMixin:
             raise
         except Exception as exc:  # noqa: BLE001 - normalised into outcome
             return RunOutcome.from_exception(exc)
-        return self._outcome_for_result(result)
+        return self._outcome_for_result(result, _turn_error(turns, self))
 
-    def _outcome_for_result(self, result):
+    def _outcome_for_result(self, result, error=None):
         """Map a normally-returned run result into a canonical RunOutcome.
 
         A run that returned without raising is ``completed`` *unless* the core
@@ -488,7 +490,7 @@ class ExecutionMixin:
         actionable terminal reason (``content_filtered | refused |
         length_truncated``) is surfaced instead of a silent empty ``completed``.
         A failed planned turn also keeps its failure classification, and a turn
-        that returned ``None`` with an error on ``_last_error`` is ``failed``. Other
+        that returned ``None`` because of an ``error`` is ``failed``. Other
         stop reasons (``completed``/``max_steps``/unknown) preserve the existing
         ``completed`` semantics.
         """
@@ -505,8 +507,8 @@ class ExecutionMixin:
             reason = None
         if reason in PROVIDER_BLOCK_REASONS:
             return RunOutcome(reason=reason, output=output)
-        if reason == _PLANNING_FAILED or (result is None and self._last_error is not None):
-            return RunOutcome.from_exception(self._last_error, output=output)
+        if reason == _PLANNING_FAILED or (result is None and error is not None):
+            return RunOutcome.from_exception(error or self._last_error, output=output)
         return RunOutcome.completed(output=output)
 
     def run(self, prompt: str, **kwargs: Any) -> Optional[Union[str, "BaseModel"]]:
@@ -586,12 +588,13 @@ class ExecutionMixin:
         it from exception identity.
         """
         from .run_outcome import RunOutcome
-        self._last_error = None  # an earlier turn's failure is not this run's
+        from .chat_mixin import _record_turns, _turn_error
         try:
-            result = executor()
+            with _record_turns() as turns:
+                result = executor()
         except BaseException as exc:  # noqa: BLE001 - normalised into outcome
             return RunOutcome.from_exception(exc)
-        return self._outcome_for_result(result)
+        return self._outcome_for_result(result, _turn_error(turns, self))
 
     def _delegate_to_backend(self, prompt: str, **kwargs) -> Optional[str]:
         """Delegate execution to external managed backend (e.g., ManagedAgentIntegration).

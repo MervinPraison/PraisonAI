@@ -9,8 +9,8 @@ no real waits). The assertions are engine-neutral:
 * a failure is never reported as success,
 * the next turn works and sends a valid history.
 
-Cells that fail today are strict xfails, listed in ``KNOWN``: whoever fixes one
-removes its entry.
+Cells that fail today are listed in ``KNOWN`` with the checks they fail, and xfail
+only if exactly those fail: whoever fixes one removes its entry.
 """
 
 import asyncio
@@ -208,15 +208,18 @@ CASES = {  # name: (fault, outcome, how often the tool runs; None = agent withou
     "401": (_always(_status(401)), FAILS, None),
 }
 
-# Strict xfails, as (case, modes, routes): reason.
+# Expected failures, as (case, modes, routes): (failing checks, reason).
 KNOWN = {
-    ("500_forever_after_tool", "stream", "litellm_chat"): "the error text is streamed as the answer",
-    ("stream_cut", "stream", "native_chat native_responses"): "half an answer is reported as complete",
-    ("error_in_200", "stream", "native_chat litellm_chat native_responses"): "an error body is an empty answer",
-    ("error_in_200", "chat achat", "native_responses"): "an error body is an empty answer",
-    ("non_object_args", "chat stream", "native_chat litellm_chat native_responses"):
-        "the turn aborts in the loop guard",
-    ("empty_reply", "stream", "native_chat litellm_chat native_responses"): "the user message stays unanswered",
+    ("500_forever_after_tool", "stream", "litellm_chat"): ("outcome", "the error text is streamed as the answer"),
+    ("stream_cut", "stream", "native_chat native_responses"): ("outcome", "half an answer is reported as complete"),
+    ("error_in_200", "stream", "native_chat litellm_chat native_responses"):
+        ("outcome answered", "an error body is an empty answer"),
+    ("error_in_200", "chat achat", "native_responses"): ("outcome", "an error body is an empty answer"),
+    ("non_object_args", "chat", "native_chat litellm_chat native_responses"):
+        ("outcome tool_seen answered", "the turn aborts in the loop guard"),
+    ("non_object_args", "stream", "native_chat litellm_chat native_responses"):
+        ("outcome tool_seen", "the turn aborts in the loop guard"),
+    ("empty_reply", "stream", "native_chat litellm_chat native_responses"): ("answered", "the user message stays unanswered"),
 }
 
 
@@ -224,16 +227,21 @@ def _cells():
     for case in CASES:
         for mode in ["stream"] if case == "stream_cut" else MODES:
             for route in ROUTES:
-                marks = [pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
-                         for (name, modes, routes), reason in KNOWN.items()
+                known = [value for (name, modes, routes), value in KNOWN.items()
                          if name == case and mode in modes.split() and route in routes.split()]
-                yield pytest.param(case, mode, route, marks=marks, id=f"{case}-{mode}-{route}")
+                yield pytest.param(case, mode, route, *(known or [("", "")]), id=f"{case}-{mode}-{route}")
 
 
-@pytest.mark.parametrize("case,mode,route", _cells())
-def test_failure_contract(server, monkeypatch, case, mode, route):
+@pytest.mark.parametrize("case,mode,route,known", _cells())
+def test_failure_contract(server, monkeypatch, case, mode, route, known):
+    if route == "litellm_chat":
+        pytest.importorskip("litellm")
     fault, outcome, tool_runs = CASES[case]
-    ran = []
+    ran, failed = [], {}
+
+    def check(name, passed, detail):
+        if not passed:
+            failed[name] = detail
 
     def lookup(query: str) -> str:
         """Look something up."""
@@ -248,19 +256,24 @@ def test_failure_contract(server, monkeypatch, case, mode, route):
 
     if mode != "stream":
         assert REQUESTS[0][0] == ("/responses" if route == "native_responses" else "/chat/completions")
-    assert len(REQUESTS) <= MAX_REQUESTS, "the turn was still sending requests at the limit"
-    assert len(ran) == (tool_runs or 0), f"the tool ran {len(ran)} times"
+    check("bounded", len(REQUESTS) <= MAX_REQUESTS, "the turn was still sending requests at the limit")
+    check("tool_runs", len(ran) == (tool_runs or 0), f"the tool ran {len(ran)} times")
     if outcome == RECOVERS:
-        assert (turn.text, turn.error) == ("hello", None)
+        check("outcome", (turn.text, turn.error) == ("hello", None), f"{turn.text!r}, {turn.error!r}")
     elif outcome == FAILS:
-        assert turn.error is not None, f"failure reported as success: {turn.text!r}"
+        check("outcome", turn.error is not None, f"failure reported as success: {turn.text!r}")
     else:
-        assert not turn.text
+        check("outcome", not turn.text, f"{turn.text!r}")
     if tool_runs is not None and outcome == RECOVERS:
-        assert _tool_outputs(), "the model never saw the tool result or error"
+        check("tool_seen", _tool_outputs(), "the model never saw the tool result or error")
 
     after = _turn(agent, mode, _always(None), "again")
-    assert (after.text, after.error) == ("hello", None)
+    check("next_turn", (after.text, after.error) == ("hello", None), f"{after.text!r}, {after.error!r}")
     calls, results, roles = _history(REQUESTS[0][1])
-    assert calls == results, "a tool call without its result, or the reverse"
-    assert ("user", "user") not in zip(roles, roles[1:]), "the failed turn left an unanswered user message"
+    check("tool_pairs", calls == results, "a tool call without its result, or the reverse")
+    check("answered", ("user", "user") not in zip(roles, roles[1:]), "the failed turn left an unanswered user message")
+
+    expected, reason = known
+    assert set(failed) == set(expected.split()), failed or f"fixed, remove it from KNOWN: {reason}"
+    if failed:
+        pytest.xfail(reason)

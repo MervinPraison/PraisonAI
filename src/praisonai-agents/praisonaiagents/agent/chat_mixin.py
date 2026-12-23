@@ -46,9 +46,31 @@ _turns_lock = threading.Lock()
 # overlapping turns on a shared agent never exhaust each other's limits.
 _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=None)
 
-# A caller (AgentTeam) binds a list here to read the tool counts of the turns it
-# started, also after they ended. Copied contexts share the list.
-_turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=None)
+# One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
+_turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
+
+
+@contextlib.contextmanager
+def _record_turns():
+    """Yield a list that receives the counters of each turn started in this block."""
+    turns = []
+    token = _turn_counters.set((*_turn_counters.get(), turns))
+    try:
+        yield turns
+    finally:
+        _turn_counters.reset(token)
+
+
+def _turn_error(turns, agent):
+    """Why the last of ``agent``'s own ``turns`` failed, or None.
+
+    ``agent._last_error`` may already belong to an overlapping run. A turn nested
+    in another one here, such as an agent used as a tool, is not the caller's result.
+    """
+    own = [t for t in turns if t["agent"] is agent and not any(t["outer"] is o for o in turns)]
+    return own[-1]["error"] if own else None
+
+
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
@@ -123,9 +145,11 @@ def _enter_turn(agent, cancel):
     """Mark a ``chat``/``achat`` turn in flight and bind its cancel token to this context."""
     with _turns_lock:
         agent._turns_in_flight = getattr(agent, "_turns_in_flight", 0) + 1
-    counters = {"tools": 0}
-    if (started := _turn_counters.get()) is not None:
-        started.append(counters)
+    outer = _active_turn_cancel.get()
+    counters = {"tools": 0, "error": None, "agent": agent,
+                "outer": outer[2] if outer and len(outer) > 2 else None}
+    for turns in _turn_counters.get():
+        turns.append(counters)
     return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set([agent, None])
 
 
@@ -348,6 +372,9 @@ class ChatMixin:
         callers can detect the failure today. Raising instead is a 2.0 decision.
         """
         self._last_error = exc
+        turn = _active_turn_cancel.get()
+        if turn and turn[0] is self and len(turn) > 2:
+            turn[2]["error"] = exc
         from ..llm.error_classifier import is_shutdown_error
         if is_shutdown_error(exc):  # cut off by Ctrl-C/exit: nobody is waiting for this turn
             return False
@@ -3855,6 +3882,8 @@ class ChatMixin:
                 try:
                     truncated_messages = self._shrink_after_context_overflow(messages, model_name)
                     logger.info(f"[{self.name}] {classification.user_message}")
+                except InterruptedError:
+                    raise
                 except Exception as compression_error:
                     logger.error(f"[{self.name}] Context compression failed: {compression_error}")
                 else:
@@ -4043,6 +4072,7 @@ class ChatMixin:
         _sync_rate_limit=False,
         _tool_runs_at_start=None,
         _dispatcher=None,
+        _resume=None,
     ):
         """
         Handle LLM errors in async context using structured classification.
@@ -4090,6 +4120,8 @@ class ChatMixin:
             try:
                 truncated_messages = self._shrink_after_context_overflow(messages, model_name)
                 logger.info(f"[{self.name}] {classification.user_message}")
+            except InterruptedError:
+                raise
             except Exception as compression_error:
                 logger.error(f"[{self.name}] Context compression failed: {compression_error}")
             else:
@@ -4102,7 +4134,7 @@ class ChatMixin:
                         _dispatcher=_dispatcher,
                         cancel_token=cancel_token,
                         _sync_rate_limit=_sync_rate_limit,
-                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index,
+                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index, _resume=_resume,
                     )
         
         if classification.should_rotate_credential:
@@ -4152,7 +4184,7 @@ class ChatMixin:
                     _dispatcher=_fallback_dispatcher,
                     cancel_token=cancel_token,
                     _sync_rate_limit=_sync_rate_limit,
-                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1,
+                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
                 )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
@@ -4189,8 +4221,9 @@ class ChatMixin:
         )
         
         # Where the retry loop continues: fallbacks spend its budget, as on sync.
-        error._resume = {"_retry_depth": _retry_depth + 1, "_fallback_index": _fallback_index,
-                         "_dispatcher": _dispatcher}
+        if _resume is not None:
+            _resume.update(messages=messages, _retry_depth=_retry_depth + 1,
+                           _fallback_index=_fallback_index, _dispatcher=_dispatcher)
 
         # Call error hook if available for error interception
         if hasattr(self, 'on_error') and self.on_error:
@@ -4403,6 +4436,7 @@ class ChatMixin:
         _sync_rate_limit=False,
         _retry_depth=0,
         _fallback_index=0,
+        _resume=None,
     ):
         """
         Execute unified async chat completion using composition instead of runtime class mutation.
@@ -4615,7 +4649,7 @@ class ChatMixin:
                 cancel_token=cancel_token,
                 _sync_rate_limit=_sync_rate_limit,
                 _tool_runs_at_start=_tool_runs_at_start,
-                _dispatcher=_dispatcher,
+                _dispatcher=_dispatcher, _resume=_resume,
             )
 
     def _execute_callback_and_display(self, prompt: str, response: str, generation_time: float, task_name=None, task_description=None, task_id=None):
@@ -8900,15 +8934,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         max_attempts = retry_config.max_retries + 1
         
-        attempt, resume = 0, {}
-        while True:
+        resume = {}  # filled in by _handle_async_llm_error
+        for attempt in range(max_attempts):
             try:
                 # Call the underlying unified chat completion directly to avoid infinite recursion
                 return await self._execute_unified_achat_completion(
                     messages, temperature, tools, stream, reasoning_steps,
                     task_name, task_description, task_id, response_format,
                     stream_callback=stream_callback, emit_events=emit_events,
-                    cancel_token=cancel_token, **resume,
+                    cancel_token=cancel_token, _resume=resume, **resume,
                 )
             
             except Exception as e:
@@ -8922,8 +8956,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # tier before re-raising exactly as before. The first attempt walks
                 # fallback_models and later ones stay on the last model, so
                 # reaching here means retries and fallbacks are both spent.
-                resume = getattr(e, "_resume", {})
-                attempt = resume.get("_retry_depth", attempt + 1) - 1
+                messages = resume.pop("messages", messages)
+                attempt = max(attempt, resume.get("_retry_depth", 0) - 1)
                 if attempt >= max_attempts - 1:
                     recovered = await self._abounded_transient_recovery(
                         e,
@@ -8992,4 +9026,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 if not await interruptible_sleep(delay, interrupt_fn=interrupt_fn):
                     raise RuntimeError("Agent interrupted during retry backoff")
-                attempt += 1
+        
+        # This should never be reached, but just in case
+        raise RuntimeError("Async retry loop completed without returning or raising an exception")

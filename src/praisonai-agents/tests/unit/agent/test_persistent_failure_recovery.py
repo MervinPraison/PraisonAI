@@ -282,9 +282,61 @@ def test_shrinking_stays_on_the_fallback_model(llm, mode):
     assert [b["model"] for b in llm.bodies] == ["gpt-4o-mini", "gpt-4o", "gpt-4o"]
 
 
+@MODES
+def test_retry_after_shrinking_keeps_the_shrunk_messages_and_the_fallback(llm, mode):
+    replies = {1: 503, 2: OVERFLOW, 3: 429}
+    llm.answer = lambda n, body: replies.get(n, "done")
+    agent = _agent(model=_models("gpt-4o"))
+    agent.chat_history = [{"role": role, "content": "word " * 200} for role in ("user", "assistant") * 10]
+    seen = []
+    agent.on_error = seen.append
+    assert _ask(agent, mode) == "done"
+    assert [b["model"] for b in llm.bodies] == ["gpt-4o-mini"] + ["gpt-4o"] * 3
+    sizes = [len(json.dumps(b["messages"])) for b in llm.bodies]
+    assert sizes[3] == sizes[2] < sizes[1]
+    assert not any("_resume" in vars(error) for error in seen)
+
+
+def test_async_retry_loop_is_bounded_whatever_the_error_says(monkeypatch):
+    agent, calls = _agent(), []
+
+    async def fail(*args, _resume=None, **kwargs):
+        calls.append(1)
+        error = LLMError("busy", is_retryable=len(calls) < CAP)
+        # A handler that never advances the depth.
+        error._resume = {"_retry_depth": 1}
+        if _resume is not None:
+            _resume.update(_retry_depth=1)
+        raise error
+
+    async def no_wait(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(agent, "_execute_unified_achat_completion", fail)
+    monkeypatch.setattr(retry_utils, "interruptible_sleep", no_wait)
+    with pytest.raises(LLMError, match="busy"):
+        asyncio.run(agent._achat_completion_with_retry_core([{"role": "user", "content": "hi"}]))
+    assert len(calls) == FAST["max_retries"] + 1
+
+
+@MODES
+def test_cancelling_while_the_context_shrinks_ends_the_turn(llm, monkeypatch, mode):
+    llm.answer = lambda n, body: OVERFLOW
+    agent = _agent()
+
+    def cancelled(*args):
+        raise InterruptedError("cancelled")
+
+    monkeypatch.setattr(agent, "_shrink_after_context_overflow", cancelled)
+    with pytest.raises(InterruptedError):
+        _ask(agent, mode)
+    assert len(llm.bodies) == 1
+
+
 @pytest.mark.parametrize("message, calls", [("503 service unavailable", 3), (OVERFLOW["message"], 4)])
 def test_litellm_route_retries_end_too(message, calls):
     """A custom LLM has no per-call dispatcher: the shared one is retried, a bounded number of times."""
+    pytest.importorskip("litellm")
     agent = _agent(model=LLMConfig(model="openai/m", base_url="http://127.0.0.1:9/v1", api_key="k",
                                    fallback_models=["openai/a", "openai/b"]))
     assert agent._using_custom_llm
@@ -343,3 +395,57 @@ def test_old_error_does_not_fail_a_run_that_returned_none(monkeypatch, mode):
     monkeypatch.setattr(agent, "chat", lambda *a, **k: None)
     monkeypatch.setattr(agent, "achat", nothing)
     assert _outcome(agent, mode).reason == "completed"
+
+
+@pytest.mark.parametrize("options", [{}, {"timeout": 20}], ids=["async", "timeout"])
+def test_a_run_started_during_a_failure_does_not_hide_it(llm, options):
+    llm.answer = lambda n, body: 500 if n == 1 else "done"
+
+    async def main():
+        failing, hooks = asyncio.Event(), HookRegistry()
+
+        async def on_error(data):
+            failing.set()
+            await asyncio.sleep(0.05)  # the second run starts now and waits for its turn
+
+        hooks.register_function(HookEvent.ON_ERROR, on_error)
+        agent = _agent(retry=False, hooks=hooks)
+
+        async def second():
+            await failing.wait()
+            return await agent.astart("two", return_outcome=True, **options)
+
+        return await asyncio.gather(agent.astart("one", return_outcome=True, **options), second())
+
+    failed, good = asyncio.run(main())
+    assert (failed.reason, good.reason, good.error) == ("failed", "completed", None)
+    assert "500" in str(failed.error)
+
+
+def test_another_turns_failure_does_not_fail_this_run(llm, monkeypatch):
+    llm.answer = lambda n, body: 500
+    agent = _agent(retry=False)
+    monkeypatch.setattr(agent, "_prepare_before_agent_prompt", lambda prompt, tools: (prompt != "blocked", prompt))
+
+    def overlapping_turn():
+        other = threading.Thread(target=agent.chat, args=("hi",))
+        other.start()
+        other.join()
+
+    monkeypatch.setattr(agent, "_auto_save_session", overlapping_turn)  # runs between the turn and the outcome
+    assert agent.run("blocked", return_outcome=True).reason == "completed"
+    assert agent._last_error is not None
+
+
+def test_nested_run_failure_belongs_to_the_nested_run(llm):
+    llm.answer = lambda n, body: "done" if _after_tool(body) else 500 if n == 2 else CALL_PAY
+    inner, seen = _agent(retry=False), []
+
+    def pay() -> str:
+        """Pay the bill."""
+        seen.append(inner.run("hi", return_outcome=True))
+        return "paid"
+
+    outer = _agent(tools=[pay])
+    assert outer.run("hi", return_outcome=True).reason == "completed"
+    assert [outcome.reason for outcome in seen] == ["failed"]

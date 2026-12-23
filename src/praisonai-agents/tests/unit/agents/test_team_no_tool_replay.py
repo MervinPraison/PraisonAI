@@ -11,6 +11,7 @@ import json
 import pytest
 
 from praisonaiagents import Agent, AgentTeam, Task
+from praisonaiagents.agents import agents as agents_module
 from praisonaiagents.agent.chat_mixin import _enter_turn, _exit_turn
 from praisonaiagents.errors import LLMError, ToolExecutionError
 from praisonaiagents.llm import LLMResponseError
@@ -56,22 +57,26 @@ def scripted_agent(name, *turns):
     def chat(*args, **kwargs):
         runs, outcome = next_turn()
         turn = _enter_turn(agent, None)
-        for _ in range(runs):
-            agent.execute_tool("pay", {"bill": "1"})
-        _exit_turn(agent, turn)
-        if isinstance(outcome, _Raise):
-            raise outcome.error
-        return agent._none_after_failed_turn(outcome) if isinstance(outcome, Exception) else outcome
+        try:
+            for _ in range(runs):
+                agent.execute_tool("pay", {"bill": "1"})
+            if isinstance(outcome, _Raise):
+                raise outcome.error
+            return agent._none_after_failed_turn(outcome) if isinstance(outcome, Exception) else outcome
+        finally:
+            _exit_turn(agent, turn)
 
     async def achat(*args, **kwargs):
         runs, outcome = next_turn()
         turn = _enter_turn(agent, None)
-        for _ in range(runs):
-            await agent.execute_tool_async("pay", {"bill": "1"})
-        _exit_turn(agent, turn)
-        if isinstance(outcome, _Raise):
-            raise outcome.error
-        return await agent._anone_after_failed_turn(outcome) if isinstance(outcome, Exception) else outcome
+        try:
+            for _ in range(runs):
+                await agent.execute_tool_async("pay", {"bill": "1"})
+            if isinstance(outcome, _Raise):
+                raise outcome.error
+            return await agent._anone_after_failed_turn(outcome) if isinstance(outcome, Exception) else outcome
+        finally:
+            _exit_turn(agent, turn)
 
     agent.chat, agent.achat = chat, achat
     return agent
@@ -183,6 +188,34 @@ def test_provider_failure_without_a_tool_is_retried(entry, error):
     assert (agent.turns, agent.paid) == (2, ["1"])
     assert task.status == "completed"
     assert result["task_errors"] == {}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_retry_rule_ignores_the_error_of_an_overlapping_turn(monkeypatch, entry):
+    agent = scripted_agent("payer", (0, PROVIDER_DOWN), (0, "never reached"))
+    task = make_task(agent, entry)
+    record = agents_module._process_task_result
+
+    def after_another_turn(team, context, output):
+        agent._last_error = LLMError("busy", is_retryable=True)
+        return record(team, context, output)
+
+    monkeypatch.setattr(agents_module, "_process_task_result", after_another_turn)
+    result = run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry)
+
+    assert agent.turns == 1
+    assert result["task_errors"] == {task.id: REPORTED}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_task_errors_hides_a_key_the_provider_echoed(entry):
+    agent = scripted_agent("payer", (0, LLMError("Incorrect API key provided: sk-proj-abcd****wxyz")))
+    task = make_task(agent, entry)
+
+    result = run(AgentTeam(agents=[agent], tasks=[task], output="silent"), entry)
+
+    assert "Incorrect API key" in result["task_errors"][task.id]
+    assert "sk-proj" not in result["task_errors"][task.id]
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -307,6 +340,7 @@ def test_error_is_cleared_when_the_team_runs_again(entry):
 
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_empty_reply_after_a_tool_with_a_real_agent_turn(entry):
+    pytest.importorskip("litellm")  # ScriptedModel drives the LiteLLM route
     paid = []
 
     def pay(bill: str) -> str:
@@ -327,6 +361,7 @@ def test_empty_reply_after_a_tool_with_a_real_agent_turn(entry):
 @pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
 def test_tool_of_a_parallel_task_does_not_block_a_safe_retry(order):
     """Two tasks share the agent: only the one that ran the tool is final."""
+    pytest.importorskip("litellm")  # ScriptedModel drives the LiteLLM route
     paid, asked = [], []
 
     def pay(bill: str) -> str:

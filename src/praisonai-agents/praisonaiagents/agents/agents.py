@@ -390,14 +390,10 @@ _TERMINAL_ATTEMPT = object()
 @contextlib.contextmanager
 def _attempt_tool_check():
     """Yield a check for whether a turn started in this block ran a tool."""
-    from ..agent.chat_mixin import _turn_counters
+    from ..agent.chat_mixin import _record_turns
 
-    turns = []
-    token = _turn_counters.set(turns)
-    try:
+    with _record_turns() as turns:
         yield lambda: any(turn["tools"] for turn in turns)
-    finally:
-        _turn_counters.reset(token)
 
 
 def _may_start_turn_again(error) -> bool:
@@ -717,10 +713,10 @@ def _process_task_result(agents_instance, context, agent_output):
     task_id = context.task_id
     executor_agent = context.executor_agent
     llm = context.llm
-    # Record the error for this task before another turn on the same agent
-    # can overwrite the agent's legacy failure state.
-    task._last_agent_error = (
-        getattr(executor_agent, "_last_error", None) if agent_output is None else None
+    from ..agent.chat_mixin import _turn_counters, _turn_error
+    turns = (_turn_counters.get() or ((),))[-1]  # empty: a custom agent, or execute_task() called directly
+    task._last_agent_error = None if agent_output is not None else (
+        _turn_error(turns, executor_agent) if turns else getattr(executor_agent, "_last_error", None)
     )
     
     # Agent.chat returns a model instance when output_pydantic is set; the
@@ -3000,11 +2996,12 @@ class AgentTeam(SpawnAnnounceProtocol):
             tid: getattr(t, "_last_error", None)
             for tid, t in tasks.items() if getattr(t, "status", None) == "failed"
         }
+        from ..secrets import redact_outbound
         return {
             "task_status": {tid: getattr(t, "status", "not started") for tid, t in tasks.items()},
             "task_results": {tid: self.get_task_result(tid, tasks) for tid in tasks},
             # Text, so the dict stays JSON-friendly; the exception is on the task.
-            "task_errors": {tid: f"{type(e).__name__}: {e}" for tid, e in errors.items() if e is not None},
+            "task_errors": {tid: redact_outbound(f"{type(e).__name__}: {e}") for tid, e in errors.items() if e is not None},
         }
 
     def get_task_details(self, task_id):
