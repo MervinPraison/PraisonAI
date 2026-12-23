@@ -333,7 +333,10 @@ def test_agent_does_not_retry_a_refused_connection(monkeypatch, transport, reque
     sock = socket.socket()
     request.addfinalizer(sock.close)
     sock.bind(("127.0.0.1", 0))
-    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{sock.getsockname()[1]}/v1")
+    port = sock.getsockname()[1]
+    if sys.platform == "darwin":
+        sock.close()  # macOS may ignore a connection to such a port instead of refusing it
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{port}/v1")
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
     errors = []
     for fast in (False, True):
