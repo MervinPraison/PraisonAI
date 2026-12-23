@@ -459,12 +459,14 @@ impl Entry {
             state.running += 1;
         }
         let result = guard(&self.info.name, || {
+            // The timeout of a hook cannot stop a plugin, but none starts after it.
+            let in_time = || match caller_gave_up() {
+                true => Err(Error::agent("the hook timed out before its turn")),
+                false => Ok(()),
+            };
+            in_time()?;
             let plugin = read(&self.plugin);
-            // The timeout of a hook cannot stop a plugin, but none starts after
-            // it, not even one that waited for the lock.
-            if caller_gave_up() {
-                return Err(Error::agent("the hook timed out before its turn"));
-            }
+            in_time()?; // Getting the lock can take long.
             if plugin.handles(hook) {
                 plugin.execute(hook, data.clone())
             } else {
