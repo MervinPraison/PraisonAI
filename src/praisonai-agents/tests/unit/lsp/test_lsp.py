@@ -581,5 +581,48 @@ class TestConfigurableRegistry:
         assert "eclipse.jdt.ls" in client.last_error
 
 
+class TestReadResponsesFraming:
+    """The reader must reassemble a body that the pipe delivers in pieces."""
+
+    @staticmethod
+    def _frame(message):
+        import json
+        body = json.dumps(message).encode()
+        return b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+
+    def _run(self, chunks):
+        import asyncio
+        from types import SimpleNamespace
+
+        async def scenario():
+            client = LSPClient(language="python")
+            reader = asyncio.StreamReader()
+            client._process = SimpleNamespace(stdout=reader)
+            loop = asyncio.get_running_loop()
+            futures = {1: loop.create_future(), 2: loop.create_future()}
+            client._pending_requests.update(futures)
+            task = asyncio.create_task(client._read_responses())
+            for chunk in chunks:
+                reader.feed_data(chunk)
+                await asyncio.sleep(0)
+            reader.feed_eof()
+            await asyncio.wait_for(task, timeout=5)
+            return {k: f.result() if f.done() and not f.exception() else None
+                    for k, f in futures.items()}
+
+        return asyncio.run(scenario())
+
+    def test_large_response_split_across_pipe_reads(self):
+        # documentSymbol results for big files exceed one 64 KiB pipe read
+        symbols = [{"name": f"sym_{i}", "kind": 12} for i in range(6000)]
+        data = self._frame({"jsonrpc": "2.0", "id": 1, "result": symbols})
+        data += self._frame({"jsonrpc": "2.0", "id": 2, "result": "next"})
+        assert len(data) > 100_000
+        chunks = [data[i:i + 4096] for i in range(0, len(data), 4096)]
+        results = self._run(chunks)
+        assert results[1] == symbols
+        assert results[2] == "next"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

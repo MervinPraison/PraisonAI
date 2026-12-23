@@ -45,6 +45,14 @@ def test_committed_artefact_matches_model():
     )
 
 
+def test_published_schema_defines_nested_run_session_settings():
+    properties = generate_agents_schema()["properties"]
+    run = next(branch for branch in properties["run"]["anyOf"] if branch["type"] == "object")
+    keys = {"session", "session_id", "create_session", "require_existing_session"}
+    assert run["properties"] == {key: properties[key] for key in keys}
+    assert run["additionalProperties"] is False
+
+
 def test_published_schema_matches_runtime_contract():
     """Editor schema must accept runtime-normalised YAML shapes (issue #3427).
 

@@ -719,7 +719,9 @@ class LSPClient:
                     continue
                 
                 # Read content
-                content = await self._process.stdout.read(content_length)
+                # read(n) returns whatever is buffered (<= n); a body larger than one
+                # pipe read would be cut short and desync the stream
+                content = await self._process.stdout.readexactly(content_length)
                 message = json.loads(content.decode())
                 
                 await self._handle_message(message)

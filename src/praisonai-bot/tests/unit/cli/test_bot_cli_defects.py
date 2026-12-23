@@ -600,6 +600,78 @@ class TestGenericForwardsAdapterConfig:
         assert fwd.get("bridge_url") == "http://localhost:9090"
 
 
+@pytest.mark.parametrize(
+    "options, display, supports_streaming, expected",
+    [
+        ({"mode": "off"}, None, True, "off"),
+        ({"mode": "progress"}, None, True, "progress"),
+        ({"min_interval": 2.5}, None, True, "draft"),
+        (None, None, True, "draft"),
+        (None, {"streaming": "off"}, True, "off"),
+        (None, {"platforms": {"Streaming_Plugin": {"streaming": "progress"}}}, True, "progress"),
+        ({"mode": "progress"}, {"streaming": "off"}, True, "progress"),
+        ({"mode": "off"}, None, False, None),
+        ({"mode": "progress", "show_todos": True}, None, False, None),
+        (None, {"streaming": "off"}, False, None),
+    ],
+)
+def test_plugin_bot_start_preserves_streaming_overrides(
+    clean_env, tmp_path, options, display, supports_streaming, expected,
+):
+    from types import SimpleNamespace
+
+    import yaml
+    from praisonai_bot.bots import _registry
+    from praisonai_bot.cli.features import bots_cli
+
+    class Adapter:
+        streaming_config = None
+
+        def __init__(self, token):
+            self.token = token
+
+    class StreamingAdapter(Adapter):
+        def configure_streaming(self, config):
+            self.streaming_config = config
+
+    clean_env.setenv("PRAISONAI_HOME", str(tmp_path))
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_entry_points", lambda self: None)
+    clean_env.setattr(_registry.BotPlatformRegistry, "_discover_channel_files", lambda self: None)
+    registry = _registry.BotPlatformRegistry()
+    clean_env.setattr(_registry, "_default_registry", registry)
+    clean_env.setattr(_registry, "_bot_registry", registry)
+    _registry.register_platform(
+        "streaming_plugin",
+        StreamingAdapter if supports_streaming else Adapter,
+        descriptor=SimpleNamespace(config_fields=[], system_prompt_hint="", display_tier="edit"),
+    )
+
+    adapters = []
+    clean_env.setattr(BotHandler, "_load_agent", lambda *args, **kwargs: None)
+    clean_env.setattr(bots_cli, "_run_bot", lambda bot: adapters.append(bot._build_adapter()))
+
+    channel = {"token": "test-token"}
+    if options is not None:
+        channel["streaming"] = options
+    config_file = tmp_path / "bot.yaml"
+    config_file.write_text(yaml.safe_dump({
+        "auto_enable_from_env": False,
+        "agent": {"name": "assistant", "instructions": "Be helpful."},
+        "channels": {"streaming_plugin": channel},
+        **({"display": display} if display else {}),
+    }), encoding="utf-8")
+
+    result = CliRunner().invoke(bot_app, ["start", "--config", str(config_file)])
+    assert result.exit_code == 0, result.output
+    config = adapters[0].streaming_config
+    if expected is None:
+        assert config is None
+    else:
+        assert config.mode.value == expected
+        if options and "min_interval" in options:
+            assert config.min_interval == options["min_interval"]
+
+
 class TestSecurityBannerMatchesPolicy:
     """The startup security banner must match the resolved unknown_user_policy.
 

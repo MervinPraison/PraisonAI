@@ -2336,6 +2336,19 @@
       "default": null,
       "title": "Mcp Servers"
     },
+    "display": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Display"
+    },
     "gateway": {
       "anyOf": [
         {
