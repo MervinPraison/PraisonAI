@@ -19,6 +19,11 @@ _ROOT = get_command(cli_app.app)
 _NAMES = _ROOT.list_commands(typer.Context(_ROOT))
 
 
+@pytest.fixture(autouse=True)
+def _no_background_update_check(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_NO_UPDATE_CHECK", "1")
+
+
 def _run(args, **kwargs):
     return CliRunner().invoke(cli_app.app, args, **kwargs)
 
