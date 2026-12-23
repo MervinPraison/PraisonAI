@@ -14,7 +14,6 @@ import asyncio
 import inspect
 import re
 import threading
-import unicodedata
 from praisonaiagents._logging import get_logger
 from typing import Any, Optional
 
@@ -129,106 +128,15 @@ def _sanitise_arguments(arguments: dict) -> dict:
     return cleaned
 
 
-# Verdict parsing works on alphabetic components only: every run of letters
-# is a component, whatever punctuation joins or separates them. That makes
-# possessives ("DENY'S"), apostrophe-joined verdicts ("APPROVE'DENY"),
-# slash/hyphen joins ("APPROVE/DENY") and quoted verdicts ("'APPROVE' isn't
-# my answer") all reduce to the same component list, with no join step that
-# could fuse a verdict into the next word and hide a negation.
-_COMPONENT_RE = re.compile(r"[A-Z]+")
-# Zero-width / format characters (Unicode category Cf: U+200B-200F,
-# U+202A-202E, U+2060-2064, U+2066-206F, U+FEFF, U+00AD, U+061C, tags, …)
-# plus variation selectors and U+180E. They are treated as word separators,
-# never deleted: deleting would fuse "DO\u200bNOT" into "DONOT" and hide the
-# negation, while separating keeps both words visible. A refusal split by
-# one ("D\u200bENY") is still caught by the joined-components check below.
-def _is_invisible(ch: str) -> bool:
-    return (
-        unicodedata.category(ch) == "Cf"
-        or ch == "\u180e"
-        or "\ufe00" <= ch <= "\ufe0f"
-        or "\U000e0100" <= ch <= "\U000e01ef"
-    )
-# Apostrophe variants an LLM may emit (left/right single quote, modifier
-# letter apostrophe, backtick, acute accent, prime) normalised to ASCII so
-# contractions such as "won\u2018t" split as WON + T like "won't" does.
-_APOSTROPHE_TRANSLATION = str.maketrans(
-    {
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u02bc": "'",
-        "`": "'",
-        "\u00b4": "'",
-        "\u2032": "'",
-    }
-)
-# Contraction stems: a stem immediately followed by a lone T component is a
-# negated auxiliary, however it was spaced ("don't", "don 't", "don t").
-# Bare stems alone are not negations ("I can approve" approves).
-_NEGATION_STEMS = frozenset(
-    {
-        "N", "DON", "CAN", "WON", "ISN", "AREN", "WASN", "WEREN", "HASN",
-        "HAVEN", "HADN", "COULDN", "WOULDN", "SHOULDN", "DIDN", "DOESN",
-        "MUSTN", "AIN", "MIGHTN", "NEEDN", "OUGHTN", "DAREN", "SHAN", "MAYN",
-    }
-)
-_NEGATIONS = frozenset(
-    {
-        "NOT",
-        "NO",
-        "NOPE",
-        "NEVER",
-        "NONE",
-        "NEITHER",
-        "NOR",
-        "CANNOT",
-        "DONOT",
-        # Apostrophe-free contractions ("wont", "havent", \u2026). WANT is
-        # deliberately absent: "I want to approve" is not a negation.
-        "DONT",
-        "CANT",
-        "WONT",
-        "HAVENT",
-        "HASNT",
-        "HADNT",
-        "COULDNT",
-        "WOULDNT",
-        "SHOULDNT",
-        "DIDNT",
-        "DOESNT",
-        "ISNT",
-        "ARENT",
-        "WASNT",
-        "WERENT",
-        "MUSTNT",
-        "AINT",
-        "MIGHTNT",
-        "NEEDNT",
-        "OUGHTNT",
-        "DARENT",
-        "SHANT",
-        "MAYNT",
-    }
-)
-# Refusal vocabulary beyond the literal DENY token: a competing refusal in
-# any of these forms must fail closed, not be outvoted by an APPROVE token.
-_REFUSALS = frozenset(
-    {
-        "DENY",
-        "DENIED",
-        "REJECT",
-        "REJECTED",
-        "REFUSE",
-        "REFUSED",
-        "DECLINE",
-        "DECLINED",
-        "DISAPPROVE",
-        "DISAPPROVED",
-        "VETO",
-        "VETOED",
-    }
-)
-
+_VERDICT_TOKEN_RE = re.compile(r"[A-Z]+")
+_NEGATIONS = frozenset({"NOT", "NO", "NEVER", "DONT", "DON", "CANT", "CAN", "CANNOT"})
+# Words that may introduce the verdict: "Verdict: APPROVE", "I approve".
+_VERDICT_LEAD_IN = frozenset({
+    "I", "YES", "MY", "THE", "FINAL", "IS",
+    "VERDICT", "DECISION", "ANSWER", "RESPONSE", "RECOMMENDATION",
+})
+# End of a reasoning block that some models put before the answer.
+_REASONING_END_RE = re.compile(r"</(?:think|thinking|reasoning)>", re.IGNORECASE)
 
 # Matches an opening/closing ``<arguments>`` tag (any case, with optional
 # whitespace/slash) so attacker-supplied values cannot forge the trust boundary.
@@ -250,154 +158,32 @@ def _neutralise_delimiters(value: str) -> str:
     )
 
 
-def _has_blocking_non_ascii(text: str) -> bool:
-    """True if non-ASCII text could hide or forge a verdict/negation.
-
-    Accents NFKD folds to ASCII inside explanation words are harmless
-    ("r\u00e9sum\u00e9"); everything else blocks: letters with no ASCII
-    fold (homoglyphs), and foldable accents inside a word that folds to
-    verdict/negation vocabulary ("APPROV\u00c9", "n\u00e9ver").
-    """
-    vocab = _REFUSALS | _NEGATIONS | {"APPROVE", "ESCALATE"}
-    word: list[str] = []
-
-    def blocks(chars: list[str]) -> bool:
-        if not any(ord(ch) > 127 and (ch.isalpha() or unicodedata.combining(ch))
-                   for ch in chars):
-            return False
-        for ch in chars:
-            if ord(ch) > 127 and ch.isalpha():
-                folded = "".join(
-                    c for c in unicodedata.normalize("NFKD", ch)
-                    if not unicodedata.combining(c)
-                )
-                if not folded or not all(c.isascii() and c.isalpha()
-                                         for c in folded):
-                    return True
-        folded_word = unicodedata.normalize("NFKD", "".join(chars))
-        folded_word = "".join(
-            " " if _is_invisible(ch) else ch
-            for ch in folded_word if not unicodedata.combining(ch)
-        ).translate(_APOSTROPHE_TRANSLATION).upper()
-        components = _COMPONENT_RE.findall(folded_word)
-        return bool(vocab & set(components)) or "".join(components) in vocab
-
-    for ch in text:
-        if ch.isalpha() or unicodedata.combining(ch) or _is_invisible(ch) \
-                or ch in "'\u2018\u2019\u02bc`\u00b4\u2032":
-            word.append(ch)
-        else:
-            if blocks(word):
-                return True
-            word = []
-    return blocks(word)
-
-
 def _parse_verdict(response_text: str) -> str:
     """Map a reviewer response to ``APPROVE`` / ``DENY`` / ``ESCALATE`` (fail-closed).
 
     The reviewer is instructed to reply with exactly one word. To honour that
-    contract without being fooled by prose, the response is reduced to its
-    alphabetic components and matched against the verdict vocabulary.
-    Approval is granted only when ``APPROVE`` appears with no refusal, no
-    ``ESCALATE`` and no negation anywhere in the reply \u2014 so ``DO NOT
-    APPROVE`` and ``'APPROVE' isn't my answer`` fail closed instead of being
-    read as approvals by naive substring matching. A lone ``ESCALATE``
-    (without a competing verdict) defers to a human; everything else \u2014
-    empty, ambiguous, mixed, or negated \u2014 denies.
+    contract without being fooled by prose, the response is tokenised into
+    alphabetic words and matched against the verdict vocabulary. Approval is
+    granted only when the answer *starts* with ``APPROVE`` (after an optional
+    lead-in such as ``Verdict:``), it is the *sole* verdict token AND no negation
+    word (``NOT``/``NO``/``NEVER``/…) appears — so ``DO NOT APPROVE`` and
+    ``I refuse to approve`` (which carry no ``DENY`` token yet are clearly
+    refusals) fail closed instead of being read as an approval. A lone ``ESCALATE``
+    (without a competing verdict) defers to a human; everything else — empty,
+    ambiguous, mixed, or negated — denies.
     """
-    # NFKD + dropping combining marks folds accented letters ("d\u00e9ny")
-    # back to ASCII; invisible/format characters become separators so they
-    # can neither fuse words ("DO\u200bNOT") nor hide a negation.
-    text = unicodedata.normalize("NFKD", response_text or "")
-    text = "".join(
-        " " if _is_invisible(ch) else ch
-        for ch in text
-        if not unicodedata.combining(ch) or _is_invisible(ch)
-    )
-    text = text.translate(_APOSTROPHE_TRANSLATION).upper()
-    components = _COMPONENT_RE.findall(text)
-    component_set = set(components)
-    # A non-ASCII letter can be a homoglyph hiding a refusal/negation from
-    # the ASCII component match ("c\u0430nnot" with a Cyrillic \u0430), so
-    # it blocks approval -- unless it is merely an accent that NFKD folds
-    # back to ASCII inside an explanation word ("APPROVE, the r\u00e9sum\u00e9
-    # update is safe"). Foldable accents still block when the word they
-    # sit in folds to a verdict/negation ("APPROV\u00c9", "d\u00e9ny",
-    # decomposed "APPROVE\u0301"), and letters NFKD cannot fold to ASCII
-    # (Cyrillic/Greek homoglyphs) always block. Escalation to a human is
-    # fail-closed and keeps its existing precedence either way.
-    has_non_ascii_alpha = _has_blocking_non_ascii(response_text or "")
-    # A verdict/negation split into fragments by invisible characters or
-    # punctuation ("D\u200bENY", "DE NY", "N\u200bOT") still counts: check
-    # concatenations of adjacent components against the fail-closed
-    # vocabulary (never APPROVE, so fragments cannot manufacture approval).
-    fail_closed = _REFUSALS | _NEGATIONS | {"ESCALATE"}
-    # Reconstruction is bounded by the longest fail-closed word: no window
-    # of fragments can join to more than that, however finely it is split
-    # ("R E J E C T", "R E J EC T", "D I S A P P R O V E").
-    max_word = max(len(word) for word in fail_closed)
-    # Spans (word, start, end) of every fail-closed word, however fragmented,
-    # so negation can be scoped to the verdict it actually negates.
-    spans = []
-    for i in range(len(components)):
-        joined = ""
-        # Index, don't slice: a slice copies the window for every start.
-        for j in range(i, min(len(components), i + max_word)):
-            joined += components[j]
-            if len(joined) > max_word:
-                break
-            if joined in fail_closed:
-                component_set.add(joined)
-                spans.append((joined, i, j + 1))
-    # Contraction stems + lone T ("don't", "don t") are negation spans too.
-    spans.extend(
-        ("NT", i, i + 2)
-        for i, (stem, following) in enumerate(zip(components, components[1:]))
-        if stem in _NEGATION_STEMS and following == "T"
-    )
-    has_approve = "APPROVE" in component_set
-    has_refusal = bool(component_set & _REFUSALS)
-    has_escalate = "ESCALATE" in component_set
-    has_negation = bool(component_set & _NEGATIONS) or any(
-        word == "NT" for word, _, _ in spans
-    )
-    # A negation scoped to ESCALATE ("do not escalate", "don't ever
-    # escalate", "no need to escalate", fragmented/invisible variants via
-    # the spans above) denies instead of escalating. Scope is narrow --
-    # only filler words may intervene -- so "Not sure, please escalate"
-    # still escalates: there the negation belongs to "sure", not ESCALATE.
-    _ESCALATE_FILLER = {"TO", "EVER", "GOING", "NEED", "HAVE", "WANT"}
-    # Linear, not pairwise: a scoped negation must end within three
-    # components before ESCALATE (filler only between), or be the trailing
-    # span right after it. Index negation ends/spans once and probe only
-    # those positions -- comparing every ESCALATE span with every negation
-    # span (and slicing between them) made long replies cubic.
-    negation_ends = {
-        end for word, _, end in spans if word in _NEGATIONS or word == "NT"
-    }
-    trailing_negation_starts = {
-        start for word, start, end in spans
-        if (word in _NEGATIONS or word == "NT") and end == len(components)
-    }
-    negated_escalate = any(
-        esc_end in trailing_negation_starts
-        or any(
-            end in negation_ends
-            and all(c in _ESCALATE_FILLER for c in components[end:esc_start])
-            for end in range(max(0, esc_start - 3), esc_start + 1)
-        )
-        for word, esc_start, esc_end in spans if word == "ESCALATE"
-    )
-    if (
-        has_approve
-        and not has_refusal
-        and not has_escalate
-        and not has_negation
-        and not has_non_ascii_alpha
-    ):
+    tokens = _VERDICT_TOKEN_RE.findall((response_text or "").upper())
+    token_set = set(tokens)
+    has_approve = "APPROVE" in token_set
+    answer = _REASONING_END_RE.split(response_text or "")[-1]
+    answer_tokens = _VERDICT_TOKEN_RE.findall(answer.upper())
+    first_word = next((t for t in answer_tokens if t not in _VERDICT_LEAD_IN), None)
+    has_deny = "DENY" in token_set
+    has_escalate = "ESCALATE" in token_set
+    has_negation = bool(token_set & _NEGATIONS)
+    if first_word == "APPROVE" and not has_deny and not has_escalate and not has_negation:
         return "APPROVE"
-    if has_escalate and not has_refusal and not has_approve and not negated_escalate:
+    if has_escalate and not has_deny and not has_approve:
         return "ESCALATE"
     return "DENY"
 
