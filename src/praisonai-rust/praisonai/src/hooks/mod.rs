@@ -550,6 +550,25 @@ pub struct HookOutcome {
     pub input: HookInput,
 }
 
+/// What an approver must know beside the outcome of the hooks.
+pub(crate) struct Asking {
+    pub(crate) risk: RiskLevel,
+    /// See [`ApprovalRequest::notes`].
+    pub(crate) notes: Vec<String>,
+    /// The version of the tool the call is for, see [`ApprovalGate::version`].
+    pub(crate) tool_version: Option<u64>,
+}
+
+impl Asking {
+    pub(crate) fn with_risk(risk: RiskLevel) -> Self {
+        Self {
+            risk,
+            notes: Vec::new(),
+            tool_version: None,
+        }
+    }
+}
+
 impl HookOutcome {
     /// Turn the outcome into permission to go ahead.
     ///
@@ -557,17 +576,22 @@ impl HookOutcome {
     /// approver and is denied when there is none. `risk` is how dangerous the
     /// caller considers the operation.
     pub async fn authorize(self, gate: &ApprovalGate, risk: RiskLevel) -> Result<HookInput> {
-        self.check(gate, risk).await?;
+        self.check(gate, Asking::with_risk(risk)).await?;
         Ok(self.input)
     }
 
     /// Like [`authorize`](Self::authorize), for callers that need the input of
     /// a denied operation too.
-    pub(crate) async fn check(&self, gate: &ApprovalGate, risk: RiskLevel) -> Result<()> {
+    pub(crate) async fn check(&self, gate: &ApprovalGate, asking: Asking) -> Result<()> {
         let Self { result, input } = self;
         match result.decision {
             HookDecision::Allow => Ok(()),
             HookDecision::Ask => {
+                let Asking {
+                    risk,
+                    notes,
+                    tool_version,
+                } = asking;
                 let subject = input.tool_name.as_ref().unwrap_or(&input.event_name);
                 let may_run = input.tool_name.is_some()
                     && input.event_name == HookEvent::BeforeTool.to_string();
@@ -581,6 +605,8 @@ impl HookOutcome {
                 request.reason = result.reason.clone();
                 request.agent_name = input.agent_name.clone();
                 request.session_id = Some(input.session_id.clone());
+                request.notes = notes;
+                request.tool_version = tool_version;
                 gate.authorize(&request).await
             }
             HookDecision::Deny | HookDecision::Block => {

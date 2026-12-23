@@ -175,25 +175,27 @@ impl Engine {
     async fn before_tool(
         &self,
         call: &ToolCall,
+        version: u64,
         arguments: &mut Value,
         notes: &mut Vec<String>,
     ) -> Result<()> {
         let about = || self.about(HookEvent::BeforeTool);
         self.controls
-            .check_call(about, call.name(), arguments, notes)
+            .check_call(about, (call.name(), version), arguments, notes)
             .await
     }
 
     /// After a tool ran, also if it failed. May change the result.
     async fn after_tool(
         &self,
+        version: u64,
         arguments: &Value,
         result: &mut ToolResult,
         notes: &mut Vec<String>,
     ) {
         let about = || self.about(HookEvent::AfterTool);
         self.controls
-            .check_result(about, arguments, result, notes)
+            .check_result(about, version, arguments, result, notes)
             .await;
     }
 
@@ -424,7 +426,7 @@ impl Engine {
         let prepared = prepared.await;
         let started = prepared.is_ok();
         let result = match prepared {
-            Ok(tool) => {
+            Ok((tool, version)) => {
                 events
                     .emit(|| AgentEvent::ToolStarted {
                         id: call.id.clone(),
@@ -442,7 +444,8 @@ impl Engine {
                     Ok(value) => ToolResult::success(call.name(), value),
                     Err(error) => ToolResult::failure(call.name(), error.to_string()),
                 };
-                self.after_tool(&arguments, &mut result, &mut notes).await;
+                self.after_tool(version, &arguments, &mut result, &mut notes)
+                    .await;
                 result
             }
             Err(reason) => ToolResult::failure(call.name(), reason.to_string()),
@@ -466,15 +469,15 @@ impl Engine {
         message
     }
 
-    /// Decide whether a call may run, and with what `arguments`. An error says
-    /// why not.
+    /// Decide whether a call may run, and with what `arguments`. Returns the tool
+    /// and which one of its name it is. An error says why not.
     async fn prepare_tool(
         &self,
         call: &ToolCall,
         was_cut: bool,
         arguments: &mut Value,
         notes: &mut Vec<String>,
-    ) -> Result<Arc<dyn Tool>> {
+    ) -> Result<(Arc<dyn Tool>, u64)> {
         if was_cut {
             self.controls.redact_refused(arguments);
             // Even arguments that parse may be incomplete, and calls may be missing.
@@ -484,10 +487,11 @@ impl Engine {
             ));
         }
         // The lock is released before the tool runs, so tools may use the agent.
-        let tool = {
+        let (tool, version) = {
             let tools = self.tools.read().await;
             match tools.get(call.name()) {
-                Some(tool) => tool,
+                // Under the same lock, so that the two belong together.
+                Some(tool) => (tool, self.controls.gate.version(call.name())),
                 None => {
                     self.controls.redact_refused(arguments);
                     let mut name = Value::from(call.name());
@@ -504,8 +508,8 @@ impl Engine {
                 "the arguments are not a JSON object, so the tool was not run",
             ));
         }
-        self.before_tool(call, arguments, notes).await?;
-        Ok(tool)
+        self.before_tool(call, version, arguments, notes).await?;
+        Ok((tool, version))
     }
 
     /// Run a tool in its own task: a panic stays inside it, and a tool that
@@ -539,11 +543,13 @@ impl Engine {
 
     /// Store a finished turn as one unit.
     ///
-    /// A run cancelled at this very moment still stores all of it. Only a memory backend that fails halfway can
-    /// leave part of a turn; [`drop_incomplete_tool_turns`] keeps that from breaking later runs.
-    async fn commit(&self, turn: Vec<Message>) -> Result<()> {
-        let memory = Arc::clone(&self.memory);
-        let mut storing = Box::pin(async move { memory.write().await.store_turn(turn).await });
+    /// A run cancelled while it waits for its turn to write stores nothing, so
+    /// what is cleared afterwards stays cleared. Once writing has begun, all of
+    /// it is stored. Only a memory backend that fails halfway can leave part of a
+    /// turn; [`drop_incomplete_tool_turns`] keeps that from breaking later runs.
+    pub(super) async fn commit(&self, turn: Vec<Message>) -> Result<()> {
+        let mut memory = Arc::clone(&self.memory).write_owned().await;
+        let mut storing = Box::pin(async move { memory.store_turn(turn).await });
         // In-process memory finishes at once. Only a store that has to wait can
         // be cancelled halfway, and only that is worth a task of its own.
         if let std::task::Poll::Ready(stored) = futures::poll!(&mut storing) {

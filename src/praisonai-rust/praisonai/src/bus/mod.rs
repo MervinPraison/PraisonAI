@@ -328,9 +328,11 @@ impl EventBus {
         NESTED_PUBLISH.set(depth + 1);
         let event = &event;
         for handler in handlers {
-            // Moved in, because this can be the last copy of a handler that
-            // unsubscribed itself, and dropping it can panic too.
-            if let Err(error) = catch_panic(move || handler(event)) {
+            let called = catch_panic(|| handler(event));
+            // This can be the last copy of a handler that unsubscribed itself.
+            // Dropping it can panic too, which would abort during another panic.
+            let dropped = catch_panic(move || drop(handler));
+            for error in [called, dropped].into_iter().filter_map(Result::err) {
                 tracing::error!(event_type = ?event.event_type, %error, "event handler failed");
             }
         }
@@ -590,6 +592,7 @@ mod tests {
         let subscription = bus.subscribe_all(move |_| {
             let _ = &bomb;
             own_bus.unsubscribe(own_id.load(Ordering::SeqCst));
+            panic!("called");
         });
         id.store(subscription, Ordering::SeqCst);
         let seen = Arc::new(AtomicUsize::new(0));

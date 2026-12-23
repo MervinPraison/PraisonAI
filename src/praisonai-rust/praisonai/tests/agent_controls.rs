@@ -99,11 +99,13 @@ fn on_failure(action: GuardrailAction) -> GuardrailConfig {
 struct Fixed(
     ApprovalDecision,
     Arc<Mutex<Vec<(String, Value, RiskLevel)>>>,
+    /// The notes of each request.
+    Arc<Mutex<Vec<Vec<String>>>>,
 );
 
 impl Fixed {
     fn new(decision: ApprovalDecision) -> Self {
-        Self(decision, Default::default())
+        Self(decision, Default::default(), Default::default())
     }
     fn asked(&self) -> Vec<(String, Value, RiskLevel)> {
         self.1.lock().unwrap().clone()
@@ -116,6 +118,7 @@ impl Approver for Fixed {
         assert_eq!(r.agent_name.as_deref(), Some("tester"));
         let asked = (r.tool_name.clone(), r.arguments.clone(), r.risk_level);
         self.1.lock().unwrap().push(asked);
+        self.2.lock().unwrap().push(r.notes.clone());
         self.0
     }
 }
@@ -707,6 +710,9 @@ async fn a_policy_covers_what_hooks_add_for_the_model() {
             async move {
                 agent.chat("go").await.unwrap();
                 let ran = seen.lock().unwrap().len();
+                for notes in approver.2.lock().unwrap().iter() {
+                    assert_eq!(*notes, ["note: zebra"]);
+                }
                 (last_sent(&llm), ran, approver.asked().len())
             }
         };
@@ -747,6 +753,45 @@ async fn approving_every_call_ends_when_the_tool_is_replaced() {
         }
         agent.chat("go").await.unwrap();
         assert_eq!(approver.asked().len(), asked);
+        llm.add_response("");
+        llm.add_response("done");
+        llm.add_tool_calls(vec![ToolCall::new("c", "t", "{}")]);
+    }
+}
+
+/// Approves every call, but only after the tool was replaced.
+#[derive(Default)]
+struct Late {
+    agent: std::sync::OnceLock<std::sync::Weak<Agent>>,
+    asked: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Approver for Late {
+    async fn approve(&self, _: &ApprovalRequest) -> ApprovalDecision {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            let agent = self.agent.get().unwrap().upgrade().unwrap();
+            agent.add_tool(echo("t").0).await;
+        }
+        ApprovalDecision::ApproveAll
+    }
+}
+
+#[tokio::test]
+async fn a_late_approval_does_not_cover_the_new_tool() {
+    let llm = calling("t", json!({}));
+    let approver = Arc::new(Late::default());
+    let agent = agent(&llm)
+        .tool(echo("t").0)
+        .require_approval("t", RiskLevel::High)
+        .approver(approver.clone())
+        .build()
+        .unwrap();
+    let agent = Arc::new(agent);
+    approver.agent.set(Arc::downgrade(&agent)).unwrap();
+    for asked in [1, 2, 2] {
+        agent.chat("go").await.unwrap();
+        assert_eq!(approver.asked.load(Ordering::SeqCst), asked);
         llm.add_response("");
         llm.add_response("done");
         llm.add_tool_calls(vec![ToolCall::new("c", "t", "{}")]);

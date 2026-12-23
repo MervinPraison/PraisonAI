@@ -377,10 +377,15 @@ fn readable_stem(session_id: &str) -> String {
         .collect()
 }
 
-/// Device names that Windows does not allow as a file name.
+/// Device names that Windows does not allow as a file name. Ordinary names on
+/// other systems, where the Python SDK uses them as they are.
 fn is_reserved_name(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    cfg!(windows) && is_device_name(&upper)
+}
+
+fn is_device_name(upper: &str) -> bool {
+    matches!(upper, "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|prefix| {
             upper
                 .strip_prefix(prefix)
@@ -388,14 +393,16 @@ fn is_reserved_name(stem: &str) -> bool {
         })
 }
 
-/// File systems allow names of 255 bytes: this, `~`, 16 digits and `.json`.
-const MAX_PREFIX_BYTES: usize = 255 - 1 - 16 - 5;
+/// File systems allow names of 255 bytes, `.json` included.
+const MAX_STEM_BYTES: usize = 255 - 5;
+/// What is left of that beside `~` and 16 digits.
+const MAX_PREFIX_BYTES: usize = MAX_STEM_BYTES - 1 - 16;
 
 /// A file name that belongs to this id alone: the id itself when it is safe,
 /// otherwise a readable prefix plus a digest. Same scheme as the Python SDK.
 fn file_stem(session_id: &str) -> String {
     let readable = readable_stem(session_id);
-    if readable == session_id && !is_reserved_name(&readable) && readable.len() <= 200 {
+    if readable == session_id && !is_reserved_name(&readable) && readable.len() <= MAX_STEM_BYTES {
         return readable;
     }
     let digest = format!("{:x}", Sha256::digest(session_id.as_bytes()));
@@ -429,7 +436,7 @@ fn lock_session(session_id: &str) -> MutexGuard<'static, ()> {
 /// is reported and never overwritten; [`delete`](SessionStore::delete) it to
 /// start again. Updates from several threads are serialised. Other processes
 /// see whole files, but two processes changing one session at the same moment
-/// can still lose an update.
+/// can still lose an update, or bring back one that the other just deleted.
 pub struct FileSessionStore {
     session_dir: PathBuf,
     max_messages: usize,
@@ -1118,10 +1125,8 @@ mod tests {
             assert_eq!(session.messages()[0].content, id);
         }
         assert_eq!(dir.names().len(), ids.len());
-        assert!(!dir
-            .names()
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case("nul.json")));
+        let is_device = |name: &String| name.eq_ignore_ascii_case("nul.json");
+        assert_ne!(dir.names().iter().any(is_device), cfg!(windows));
         assert!(Session::with_store("", dir.store())
             .add_user_message("x")
             .is_err());
@@ -1132,6 +1137,11 @@ mod tests {
         assert_eq!(file_stem("my-session_1"), "my-session_1");
         // hashlib.sha256(b"a/b").hexdigest()[:16]
         assert_eq!(file_stem("a/b"), "a_b~c14cddc033f64b9d");
+        // Used as they are for as long as the system allows.
+        let longest = "x".repeat(250);
+        assert_eq!(file_stem(&longest), longest);
+        assert_ne!(file_stem("COM1") == "COM1", cfg!(windows));
+        assert!(is_device_name("COM1") && !is_device_name("COM10"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::display::{ApprovalGate, RiskLevel};
 use crate::error::{Error, Result};
 use crate::guardrails::{GuardrailChain, GuardrailVerdict};
 use crate::hooks::{
-    HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, MESSAGES,
+    Asking, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, MESSAGES,
     TOOL_RESULT,
 };
 use crate::llm::Message;
@@ -130,17 +130,22 @@ impl Controls {
     /// if this is a call of a tool that is `rated`. Returns the changed input,
     /// also when it is denied, and what hooks want to add.
     ///
-    /// The approver is asked once, after all hooks, about the final input.
+    /// The approver is asked once, after all hooks, about the final input and
+    /// the notes that need approval.
     async fn authorize(
         &self,
         event: HookEvent,
         mut input: HookInput,
         rated: Option<RiskLevel>,
+        tool_version: Option<u64>,
     ) -> (HookInput, Result<Vec<String>>) {
         let mut result = HookResult::allow();
         let mut reasons = Vec::new();
         let mut notes = Vec::new();
-        let mut risk = rated.unwrap_or(DEFAULT_RISK);
+        let mut asking = Asking {
+            tool_version,
+            ..Asking::with_risk(rated.unwrap_or(DEFAULT_RISK))
+        };
         if rated.is_some() && event == HookEvent::BeforeTool {
             result.decision = HookDecision::Ask;
         }
@@ -155,13 +160,14 @@ impl Controls {
             notes.extend(next.result.additional_context);
             if next.result.decision == HookDecision::Ask {
                 result.decision = HookDecision::Ask;
-                risk = risk.max(DEFAULT_RISK);
+                asking.risk = asking.risk.max(DEFAULT_RISK);
                 reasons.extend(next.result.reason);
             }
         }
         if !result.is_denied() {
             // Policies ran as hooks above, but those cannot see these notes.
             'notes: for note in &mut notes {
+                let mut needs_approval = false;
                 for policy in &self.policies {
                     let (found, redacted) = policy.check_and_redact(note);
                     *note = redacted;
@@ -173,11 +179,15 @@ impl Controls {
                         }
                         PolicyAction::RequireApproval => {
                             result.decision = HookDecision::Ask;
-                            risk = risk.max(DEFAULT_RISK);
+                            needs_approval = true;
                             reasons.push(found.reason());
                         }
                         _ => {}
                     }
+                }
+                if needs_approval {
+                    asking.risk = asking.risk.max(DEFAULT_RISK);
+                    asking.notes.push(note.clone());
                 }
             }
         }
@@ -185,7 +195,7 @@ impl Controls {
             result.reason = Some(reasons.join("; "));
         }
         let outcome = HookOutcome { result, input };
-        let checked = outcome.check(&self.gate, risk).await;
+        let checked = outcome.check(&self.gate, asking).await;
         (outcome.input, checked.map(|()| notes))
     }
 
@@ -211,7 +221,7 @@ impl Controls {
             return Ok(text);
         }
         let input = about().with_message(text);
-        let (input, checked) = self.authorize(event, input, None).await;
+        let (input, checked) = self.authorize(event, input, None, None).await;
         checked?;
         Ok(input.message.unwrap_or_default())
     }
@@ -229,7 +239,9 @@ impl Controls {
             return Ok(text);
         }
         let outcome = self.replaced.run(event, about().with_message(text)).await;
-        outcome.check(&self.gate, DEFAULT_RISK).await?;
+        outcome
+            .check(&self.gate, Asking::with_risk(DEFAULT_RISK))
+            .await?;
         Ok(outcome.input.message.unwrap_or_default())
     }
 
@@ -260,7 +272,9 @@ impl Controls {
         let mut messages = Cow::Borrowed(messages);
         if self.has(HookEvent::BeforeLlm) {
             let input = about().with_extra(MESSAGES, serde_json::to_value(&*messages)?);
-            let (mut input, checked) = self.authorize(HookEvent::BeforeLlm, input, None).await;
+            let (mut input, checked) = self
+                .authorize(HookEvent::BeforeLlm, input, None, None)
+                .await;
             checked?;
             let changed = input.extra.remove(MESSAGES).unwrap_or_default();
             messages = Cow::Owned(serde_json::from_value(changed).map_err(|error| {
@@ -278,7 +292,7 @@ impl Controls {
     pub(super) async fn check_call(
         &self,
         about: impl FnOnce() -> HookInput,
-        tool: &str,
+        (tool, tool_version): (&str, u64),
         arguments: &mut Value,
         notes: &mut Vec<String>,
     ) -> Result<()> {
@@ -287,7 +301,9 @@ impl Controls {
             return Ok(());
         }
         let input = about().with_tool(tool, std::mem::take(arguments));
-        let (input, checked) = self.authorize(HookEvent::BeforeTool, input, rated).await;
+        let (input, checked) = self
+            .authorize(HookEvent::BeforeTool, input, rated, Some(tool_version))
+            .await;
         // Hooks can only merge into the arguments, so they are still an object.
         *arguments = input.tool_args.unwrap_or_default();
         notes.extend(checked?);
@@ -298,6 +314,7 @@ impl Controls {
     pub(super) async fn check_result(
         &self,
         about: impl FnOnce() -> HookInput,
+        tool_version: u64,
         arguments: &Value,
         result: &mut ToolResult,
         notes: &mut Vec<String>,
@@ -315,7 +332,9 @@ impl Controls {
         };
         let input = input.with_tool_result(shown);
         let rated = self.approvals.get(&result.name).copied();
-        let (mut input, checked) = self.authorize(HookEvent::AfterTool, input, rated).await;
+        let (mut input, checked) = self
+            .authorize(HookEvent::AfterTool, input, rated, Some(tool_version))
+            .await;
         match checked {
             Ok(more) => {
                 let shown = input.extra.remove(TOOL_RESULT).unwrap_or_default();

@@ -80,7 +80,8 @@ async fn main() -> praisonai::Result<()> {
 ```
 
 Dropping the future or the stream cancels the run. History changes only when a
-run succeeds.
+run succeeds. A run dropped while it stores its finished turn still stores all of
+it, so check `history()` before you repeat a prompt.
 
 ## Limits, retries and errors
 

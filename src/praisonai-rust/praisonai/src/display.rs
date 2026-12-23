@@ -294,6 +294,13 @@ pub struct ApprovalRequest {
     /// The hook event that asks, such as `after_tool`. `None` when the question
     /// is whether the tool may run.
     pub event: Option<String>,
+    /// Texts that hooks want the model to read, if a policy demands approval for
+    /// them. Approving lets them through too, this once: such a request is never
+    /// answered by an earlier "approve all", nor does its answer become one.
+    pub notes: Vec<String>,
+    /// Which tool of this name it is about, see [`ApprovalGate::version`].
+    /// `None` for the current one.
+    pub(crate) tool_version: Option<u64>,
 }
 
 impl ApprovalRequest {
@@ -311,6 +318,8 @@ impl ApprovalRequest {
             agent_name: None,
             session_id: None,
             event: None,
+            notes: Vec::new(),
+            tool_version: None,
         }
     }
 
@@ -353,7 +362,17 @@ impl Approver for CallbackApprover {
         // The callback may wait for keyboard input, which would stall the
         // runtime. A panic in it denies.
         tokio::task::spawn_blocking(move || {
-            request_approval(&request.tool_name, &request.arguments, request.risk_level)
+            let ask = |what: &serde_json::Value| {
+                request_approval(&request.tool_name, what, request.risk_level)
+            };
+            let decision = ask(&request.arguments);
+            let denied = matches!(decision, ApprovalDecision::Deny | ApprovalDecision::DenyAll);
+            if denied || request.notes.is_empty() {
+                return decision;
+            }
+            // The callback has no parameter for notes, so they are a question of
+            // their own.
+            ask(&serde_json::json!({ "notes": request.notes }))
         })
         .await
         .unwrap_or(ApprovalDecision::Deny)
@@ -368,8 +387,21 @@ impl Approver for CallbackApprover {
 /// level it was given for; riskier ones are asked again.
 pub struct ApprovalGate {
     approver: Arc<dyn Approver>,
+    remembered: Mutex<Remembered>,
+}
+
+#[derive(Default)]
+struct Remembered {
     /// The highest approved risk, or `None` when always denied.
-    remembered: Mutex<HashMap<Scope, Option<RiskLevel>>>,
+    answers: HashMap<Scope, Option<RiskLevel>>,
+    /// How often another tool has taken a name.
+    versions: HashMap<String, u64>,
+}
+
+impl Remembered {
+    fn version(&self, tool: &str) -> u64 {
+        self.versions.get(tool).copied().unwrap_or_default()
+    }
 }
 
 impl ApprovalGate {
@@ -377,7 +409,7 @@ impl ApprovalGate {
     pub fn new(approver: impl Approver + 'static) -> Self {
         Self {
             approver: Arc::new(approver),
-            remembered: Mutex::new(HashMap::new()),
+            remembered: Mutex::default(),
         }
     }
 
@@ -386,7 +418,15 @@ impl ApprovalGate {
     pub async fn authorize(&self, request: &ApprovalRequest) -> Result<()> {
         let tool = &request.tool_name;
         let scope = request.scope();
-        let known = self.remembered().get(&scope).copied();
+        let (version, known) = {
+            let remembered = self.remembered();
+            let current = remembered.version(tool);
+            let version = request.tool_version.unwrap_or(current);
+            let applies = version == current && request.notes.is_empty();
+            let known = remembered.answers.get(&scope).copied();
+            // A "deny all" always applies.
+            (version, known.filter(|risk| applies || risk.is_none()))
+        };
         let approved = match known {
             Some(None) => false,
             Some(Some(risk)) if request.risk_level <= risk => true,
@@ -395,13 +435,17 @@ impl ApprovalGate {
                 ApprovalDecision::Deny => false,
                 ApprovalDecision::ApproveAll => {
                     let mut remembered = self.remembered();
-                    let entry = remembered.entry(scope).or_insert(Some(request.risk_level));
-                    // A "deny all" given meanwhile stands.
-                    *entry = entry.map(|risk| risk.max(request.risk_level));
+                    // Not if another tool took the name while this was decided.
+                    if request.notes.is_empty() && remembered.version(tool) == version {
+                        let answers = &mut remembered.answers;
+                        let entry = answers.entry(scope).or_insert(Some(request.risk_level));
+                        // A "deny all" given meanwhile stands.
+                        *entry = entry.map(|risk| risk.max(request.risk_level));
+                    }
                     true
                 }
                 ApprovalDecision::DenyAll => {
-                    self.remembered().insert(scope, None);
+                    self.remembered().answers.insert(scope, None);
                     false
                 }
             },
@@ -421,11 +465,20 @@ impl ApprovalGate {
     /// Ask again about `tool`, because another one has taken its name. A "deny
     /// all" stands.
     pub(crate) fn forget_approvals(&self, tool: &str) {
-        self.remembered()
+        let mut remembered = self.remembered();
+        *remembered.versions.entry(tool.to_string()).or_default() += 1;
+        remembered
+            .answers
             .retain(|(_, name), approved| name != tool || approved.is_none());
     }
 
-    fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<Scope, Option<RiskLevel>>> {
+    /// Tells the tools apart that have had this name. Read it together with the
+    /// tool: a decision about an earlier one must not count for a later one.
+    pub(crate) fn version(&self, tool: &str) -> u64 {
+        self.remembered().version(tool)
+    }
+
+    fn remembered(&self) -> std::sync::MutexGuard<'_, Remembered> {
         self.remembered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1001,6 +1054,37 @@ mod tests {
         assert!(once.authorize(&low).await.is_err());
     }
 
+    #[tokio::test]
+    async fn approve_all_is_only_for_the_tool_it_was_asked_about() {
+        use ApprovalDecision::*;
+        let gate = gate(&[ApproveAll, ApproveAll, Deny]);
+        let mut old = request("write", RiskLevel::Low);
+        old.tool_version = Some(gate.version("write"));
+        gate.forget_approvals("write");
+        // Asked about the old tool, answered after the new one took its name.
+        assert!(gate.authorize(&old).await.is_ok());
+        let new = request("write", RiskLevel::Low);
+        assert!(gate.authorize(&new).await.is_ok());
+        assert!(gate.authorize(&new).await.is_ok());
+        // Nor does the approval of the new tool count for the old one.
+        assert!(gate.authorize(&old).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn notes_are_always_asked_about() {
+        use ApprovalDecision::*;
+        let gate = gate(&[ApproveAll, ApproveAll, Deny, DenyAll]);
+        let plain = request("write", RiskLevel::Low);
+        let mut noted = plain.clone();
+        noted.notes.push("note".into());
+        assert!(gate.authorize(&noted).await.is_ok());
+        assert!(gate.authorize(&plain).await.is_ok());
+        assert!(gate.authorize(&noted).await.is_err());
+        assert!(gate.authorize(&plain).await.is_ok());
+        assert!(gate.authorize(&noted).await.is_err());
+        assert!(gate.authorize(&noted).await.is_err());
+    }
+
     #[test]
     fn the_default_gate_uses_the_callback_and_denies_without_one() {
         let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1016,6 +1100,16 @@ mod tests {
         assert!(ask().is_ok());
         register_approval_callback(|_, _, _| panic!("callback bug"));
         assert!(ask().is_err());
+
+        register_approval_callback(|_, what, _| match what.get("notes") {
+            Some(_) => ApprovalDecision::Deny,
+            None => ApprovalDecision::Approve,
+        });
+        assert!(ask().is_ok());
+        let mut noted = request("rm", RiskLevel::High);
+        noted.notes.push("note".into());
+        let answer = runtime.block_on(async { ApprovalGate::default().authorize(&noted).await });
+        assert!(answer.is_err());
         clear_all_callbacks();
     }
 }

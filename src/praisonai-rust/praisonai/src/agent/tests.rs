@@ -659,6 +659,21 @@ async fn cancelling_while_storing_does_not_leave_half_a_turn() {
 }
 
 #[tokio::test]
+async fn cancelling_before_storing_leaves_nothing_to_come_back() {
+    let agent = agent(&Script::new([])).build().unwrap();
+    let writing = agent.engine.memory.write().await;
+    let mut commit = Box::pin(agent.engine.commit(vec![Message::user("late")]));
+    assert!(futures::poll!(&mut commit).is_pending());
+    drop(commit);
+    drop(writing);
+
+    agent.clear_memory().await.unwrap();
+    // A task left behind would write now.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(agent.history().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn broken_tool_groups_in_the_history_are_not_sent() {
     let mut unanswered = Message::assistant("thinking");
     unanswered.tool_calls = Some(vec![
