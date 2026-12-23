@@ -3,23 +3,41 @@
 //! Provides condition protocols and implementations for workflow routing.
 //! Enables unified condition evaluation across AgentFlow and AgentTeam.
 //!
+//! `evaluate` answers `false` when a condition cannot be evaluated, and logs a
+//! warning. `try_evaluate` returns the reason instead; use it wherever an error
+//! can be reported.
+//!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::conditions::{ExpressionCondition, DictCondition};
+//! ```
+//! use praisonai::conditions::{ConditionProtocol, DictCondition, ExpressionCondition};
+//! use praisonai::conditions::RoutingConditionProtocol;
+//! use std::collections::HashMap;
+//!
+//! let context = HashMap::from([
+//!     ("score".to_string(), serde_json::json!(90)),
+//!     ("decision".to_string(), serde_json::json!("approved")),
+//! ]);
 //!
 //! // Expression-based condition
-//! let cond = ExpressionCondition::new("score > 80");
-//! let result = cond.evaluate(&context);
+//! let passed = ExpressionCondition::new("score > 80");
+//! assert!(passed.evaluate(&context));
+//! // A typo is an error, not just `false`
+//! assert!(ExpressionCondition::new("scroe > 80").try_evaluate(&context).is_err());
 //!
 //! // Dictionary-based condition
-//! let cond = DictCondition::new()
-//!     .when("approved", vec!["review_task"])
-//!     .when("rejected", vec!["revision_task"]);
+//! let route = DictCondition::new("decision")
+//!     .when("approved", vec!["publish".to_string()])
+//!     .when("rejected", vec!["revise".to_string()]);
+//! assert_eq!(route.get_target(&context), ["publish"]);
 //! ```
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+use crate::error::Result;
+
+mod expression;
 
 /// Protocol trait for condition implementations.
 ///
@@ -39,6 +57,13 @@ pub trait ConditionProtocol: Send + Sync {
     /// Boolean result of condition evaluation.
     /// Returns false on evaluation errors (fail-safe).
     fn evaluate(&self, context: &HashMap<String, serde_json::Value>) -> bool;
+
+    /// Evaluate the condition, or say why it cannot be evaluated.
+    ///
+    /// Conditions that cannot fail keep this default.
+    fn try_evaluate(&self, context: &HashMap<String, serde_json::Value>) -> Result<bool> {
+        Ok(self.evaluate(context))
+    }
 }
 
 /// Extended protocol for conditions that support routing to targets.
@@ -61,7 +86,21 @@ pub trait RoutingConditionProtocol: ConditionProtocol {
 
 /// Simple expression-based condition.
 ///
-/// Evaluates simple expressions like "score > 80" or "status == 'approved'".
+/// A condition is one comparison, or one boolean variable:
+///
+/// | Form | Example |
+/// |---|---|
+/// | comparison: `==` `!=` `<` `<=` `>` `>=` | `score > 80`, `status == 'approved'` |
+/// | text or list search, ignoring case | `'error' in message`, `tags contains 'new'` |
+/// | boolean variable | `is_valid` |
+/// | nested value | `user.age >= 18` |
+/// | Python SDK syntax | `{{status}} == approved`, `{{message}}` |
+///
+/// - Text needs quotes, except next to a `{{placeholder}}`. A quoted text has no
+///   escapes; use the other kind of quote inside it.
+/// - `<`, `<=`, `>` and `>=` compare as numbers when both sides are numbers or
+///   text that is a number, else as text. `==` compares two texts as text.
+/// - `and`, `or` and parentheses are not supported, and are an error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExpressionCondition {
     /// The expression to evaluate
@@ -76,117 +115,30 @@ impl ExpressionCondition {
         }
     }
 
-    /// Parse and evaluate a simple comparison expression.
-    fn evaluate_expression(&self, context: &HashMap<String, serde_json::Value>) -> bool {
-        let expr = self.expression.trim();
-
-        // Handle simple boolean variable
-        if !expr.contains('>') && !expr.contains('<') && !expr.contains('=') && !expr.contains("!=") {
-            return context
-                .get(expr)
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        }
-
-        // Parse comparison operators
-        let operators = [">=", "<=", "!=", "==", ">", "<"];
-        for op in operators {
-            if let Some(pos) = expr.find(op) {
-                let left = expr[..pos].trim();
-                let right = expr[pos + op.len()..].trim();
-                return self.compare(left, op, right, context);
-            }
-        }
-
-        false
-    }
-
-    /// Compare two values with an operator.
-    fn compare(
-        &self,
-        left: &str,
-        op: &str,
-        right: &str,
-        context: &HashMap<String, serde_json::Value>,
-    ) -> bool {
-        // Get left value from context
-        let left_val = context.get(left);
-
-        // Parse right value (could be literal or variable)
-        let right_val = if right.starts_with('\'') || right.starts_with('"') {
-            // String literal
-            let s = right.trim_matches(|c| c == '\'' || c == '"');
-            Some(serde_json::json!(s))
-        } else if let Ok(n) = right.parse::<f64>() {
-            // Number literal
-            Some(serde_json::json!(n))
-        } else if right == "true" {
-            Some(serde_json::json!(true))
-        } else if right == "false" {
-            Some(serde_json::json!(false))
-        } else {
-            // Variable reference
-            context.get(right).cloned()
-        };
-
-        match (left_val, right_val) {
-            (Some(l), Some(r)) => {
-                // Try numeric comparison first
-                if let (Some(ln), Some(rn)) = (l.as_f64(), r.as_f64()) {
-                    return match op {
-                        ">" => ln > rn,
-                        "<" => ln < rn,
-                        ">=" => ln >= rn,
-                        "<=" => ln <= rn,
-                        "==" => (ln - rn).abs() < f64::EPSILON,
-                        "!=" => (ln - rn).abs() >= f64::EPSILON,
-                        _ => false,
-                    };
-                }
-
-                // String comparison
-                if let (Some(ls), Some(rs)) = (l.as_str(), r.as_str()) {
-                    return match op {
-                        "==" => ls == rs,
-                        "!=" => ls != rs,
-                        ">" => ls > rs,
-                        "<" => ls < rs,
-                        ">=" => ls >= rs,
-                        "<=" => ls <= rs,
-                        _ => false,
-                    };
-                }
-
-                // Boolean comparison
-                if let (Some(lb), Some(rb)) = (l.as_bool(), r.as_bool()) {
-                    return match op {
-                        "==" => lb == rb,
-                        "!=" => lb != rb,
-                        _ => false,
-                    };
-                }
-
-                // Generic equality
-                match op {
-                    "==" => l == &r,
-                    "!=" => l != &r,
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
+    /// Check the syntax without a context, for example when a workflow is
+    /// built.
+    pub fn validate(&self) -> Result<()> {
+        expression::Expression::parse(&self.expression).map(drop)
     }
 }
 
 impl ConditionProtocol for ExpressionCondition {
     fn evaluate(&self, context: &HashMap<String, serde_json::Value>) -> bool {
-        self.evaluate_expression(context)
+        self.try_evaluate(context).unwrap_or_else(|error| {
+            tracing::warn!(condition = %self.expression, %error, "condition counts as false");
+            false
+        })
+    }
+
+    fn try_evaluate(&self, context: &HashMap<String, serde_json::Value>) -> Result<bool> {
+        expression::Expression::parse(&self.expression)?.evaluate(context)
     }
 }
 
 /// Dictionary-based condition for routing.
 ///
-/// Maps values to target tasks/steps.
+/// Maps values to target tasks/steps. A value without a route of its own is
+/// also tried in lower case, so that a model's "Approved" finds `approved`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DictCondition {
     /// Variable name to check
@@ -220,35 +172,31 @@ impl DictCondition {
     }
 }
 
+impl DictCondition {
+    /// The route for the variable's value, not counting the default.
+    fn route(&self, context: &HashMap<String, serde_json::Value>) -> Option<&Vec<String>> {
+        let key = match context.get(&self.variable)? {
+            serde_json::Value::String(s) => s.clone(),
+            value @ (serde_json::Value::Bool(_) | serde_json::Value::Number(_)) => {
+                value.to_string()
+            }
+            _ => return None,
+        };
+        self.routes
+            .get(&key)
+            .or_else(|| self.routes.get(&key.trim().to_lowercase()))
+    }
+}
+
 impl ConditionProtocol for DictCondition {
     fn evaluate(&self, context: &HashMap<String, serde_json::Value>) -> bool {
-        if let Some(value) = context.get(&self.variable) {
-            let key = match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Number(n) => n.to_string(),
-                _ => return !self.default.is_empty(),
-            };
-            self.routes.contains_key(&key) || !self.default.is_empty()
-        } else {
-            !self.default.is_empty()
-        }
+        self.route(context).is_some() || !self.default.is_empty()
     }
 }
 
 impl RoutingConditionProtocol for DictCondition {
     fn get_target(&self, context: &HashMap<String, serde_json::Value>) -> Vec<String> {
-        if let Some(value) = context.get(&self.variable) {
-            let key = match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Number(n) => n.to_string(),
-                _ => return self.default.clone(),
-            };
-            self.routes.get(&key).cloned().unwrap_or_else(|| self.default.clone())
-        } else {
-            self.default.clone()
-        }
+        self.route(context).unwrap_or(&self.default).clone()
     }
 }
 
@@ -289,6 +237,14 @@ pub fn evaluate_condition(
     context: &HashMap<String, serde_json::Value>,
 ) -> bool {
     ExpressionCondition::new(expression).evaluate(context)
+}
+
+/// Like [`evaluate_condition`], but says why a condition cannot be evaluated.
+pub fn try_evaluate_condition(
+    expression: &str,
+    context: &HashMap<String, serde_json::Value>,
+) -> Result<bool> {
+    ExpressionCondition::new(expression).try_evaluate(context)
 }
 
 /// Builder for creating conditions.
@@ -475,5 +431,116 @@ mod tests {
 
         let ctx = make_context(&[("score", serde_json::json!(60))]);
         assert!(!cond.evaluate(&ctx));
+    }
+
+    #[test]
+    fn a_condition_that_cannot_be_evaluated_says_why() {
+        let ctx = make_context(&[
+            ("a", serde_json::json!(1)),
+            ("b", serde_json::json!(true)),
+            ("text", serde_json::json!("private")),
+            ("list", serde_json::json!([1])),
+        ]);
+        for (expression, reason) in [
+            ("", "a value is missing"),
+            ("a >", "a value is missing"),
+            ("== 1", "a value is missing"),
+            ("a = 1", "unknown operator"),
+            ("a === 1", "unknown operator"),
+            ("a => 1", "unknown operator"),
+            ("a > 0 and b == true", "second or unknown operator"),
+            ("text == 'x' or b", "without `and` or `or`"),
+            ("0 < a < 2", "second or unknown operator"),
+            ("text == 'x", "no closing '"),
+            ("text == 'x\"", "no closing '"),
+            ("{{a > 1", "no closing `}}`"),
+            ("{{ }} > 1", "empty"),
+            ("{{a}}-{{b}} == 1", "expected an operator"),
+            ("x{{a}} == 1", "mixes text and a placeholder"),
+            ("missing > 1", "`missing`"),
+            ("{{missing}} == x", "`missing`"),
+            ("text == unquoted", "`unquoted`"),
+            ("a.b > 1", "`a.b`"),
+            ("a", "a number, not a boolean"),
+            ("not b", "`not b`"),
+            ("text > 1", "cannot order text and a number"),
+            ("b < 2", "cannot order a boolean and a number"),
+            ("1 < inf", "`inf`"),
+            ("a contains 1 2", "`1 2`"),
+            ("'x' in {{a.b}}", "`a.b`"),
+        ] {
+            let error = try_evaluate_condition(expression, &ctx)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{expression}: {error}");
+            assert!(!error.contains("private"), "{error}");
+            assert!(!evaluate_condition(expression, &ctx), "{expression}");
+        }
+        assert!(ExpressionCondition::new("later > 1").validate().is_ok());
+        assert!(ExpressionCondition::new("later >").validate().is_err());
+    }
+
+    #[test]
+    fn search_text_and_python_syntax() {
+        let ctx = make_context(&[
+            ("message", serde_json::json!("An ERROR in parsing")),
+            ("tags", serde_json::json!(["new", 7])),
+            ("status", serde_json::json!("in review")),
+            ("flag", serde_json::json!(true)),
+            ("empty", serde_json::json!("")),
+            ("no", serde_json::json!("False")),
+            ("zero", serde_json::json!(0)),
+            ("begin", serde_json::json!("é")),
+        ]);
+        for expression in [
+            "'error' in message",
+            "message\tcontains 'error'",
+            "tags contains 'new'",
+            "7 in tags",
+            "error in {{message}}",
+            "{{message}} contains ERROR in pars",
+            "{{status}} == in review",
+            "{{flag}} == true",
+            "{{flag}}",
+            "{{message}}",
+            "begin == 'é'",
+            "'é'==begin",
+        ] {
+            assert!(
+                try_evaluate_condition(expression, &ctx).unwrap(),
+                "{expression}"
+            );
+        }
+        for expression in [
+            "'warning' in message",
+            "'ne' in tags",
+            "{{empty}}",
+            "{{no}}",
+            "{{zero}}",
+            "{{flag}} != true",
+        ] {
+            assert!(
+                !try_evaluate_condition(expression, &ctx).unwrap(),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_input_is_refused_quickly() {
+        for unit in ["(", "'", "{{", ">", " in ", "\u{1F600}", "a and "] {
+            let expression = unit.repeat(100_000);
+            assert!(try_evaluate_condition(&expression, &HashMap::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_decision_finds_its_route_in_any_case() {
+        let route = If::dict("decision").when("approved", vec!["publish".to_string()]);
+        let ctx = make_context(&[("decision", serde_json::json!("Approved "))]);
+        assert_eq!(route.get_target(&ctx), ["publish"]);
+        assert!(route.evaluate(&ctx));
+        let ctx = make_context(&[("decision", serde_json::json!(["approved"]))]);
+        assert!(!route.evaluate(&ctx));
     }
 }

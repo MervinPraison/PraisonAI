@@ -5,13 +5,17 @@
 //! # Features
 //!
 //! - Type-safe event publishing and subscription
-//! - Async event handlers
-//! - Multi-agent event isolation
-//! - Event filtering and routing
+//! - Filtering by event type
+//! - A bounded history of recent events
+//!
+//! Handlers run on the publisher's thread, one after another, before `publish`
+//! returns. A slow handler slows the publisher down, so do slow work elsewhere:
+//! send the event to a channel. No lock is held while a handler runs, so it may
+//! use the bus itself. A handler that panics is logged and skipped.
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```
 //! use praisonai::{EventBus, Event, EventType};
 //!
 //! let bus = EventBus::new();
@@ -22,8 +26,20 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+
+use crate::sync::{catch_panic, read, write};
+
+/// How deep handlers may publish from within handlers. Deeper than this is a
+/// loop, which would otherwise end the process with a stack overflow.
+const MAX_NESTED_PUBLISH: usize = 16;
+
+thread_local! {
+    static NESTED_PUBLISH: Cell<usize> = const { Cell::new(0) };
+}
 
 // =============================================================================
 // EVENT TYPE
@@ -138,8 +154,7 @@ impl Event {
 
     /// Create tool error event
     pub fn tool_error(tool_name: impl Into<String>, error: impl Into<String>) -> Self {
-        Self::new(EventType::ToolError, tool_name)
-            .data(serde_json::json!({"error": error.into()}))
+        Self::new(EventType::ToolError, tool_name).data(serde_json::json!({"error": error.into()}))
     }
 
     /// Create LLM request event
@@ -170,8 +185,7 @@ impl Event {
 
     /// Create handoff end event
     pub fn handoff_end(source: impl Into<String>, target: impl Into<String>) -> Self {
-        Self::new(EventType::HandoffEnd, source)
-            .data(serde_json::json!({"target": target.into()}))
+        Self::new(EventType::HandoffEnd, source).data(serde_json::json!({"target": target.into()}))
     }
 
     /// Create custom event
@@ -187,9 +201,10 @@ impl Event {
 /// Type alias for event handler function
 pub type EventHandler = Arc<dyn Fn(&Event) + Send + Sync>;
 
-/// Subscription to an event type
+/// Subscription to an event type, or to all events
 struct Subscription {
     id: usize,
+    event_type: Option<EventType>,
     handler: EventHandler,
 }
 
@@ -199,14 +214,12 @@ struct Subscription {
 
 /// Event bus for publish-subscribe messaging.
 pub struct EventBus {
-    /// Subscriptions by event type
-    subscriptions: RwLock<HashMap<EventType, Vec<Subscription>>>,
-    /// Global subscriptions (receive all events)
-    global_subscriptions: RwLock<Vec<Subscription>>,
+    /// In the order they were added
+    subscriptions: RwLock<Vec<Subscription>>,
     /// Next subscription ID
-    next_id: RwLock<usize>,
-    /// Event history (optional)
-    history: RwLock<Vec<Event>>,
+    next_id: AtomicUsize,
+    /// Most recent events, oldest first
+    history: RwLock<VecDeque<Event>>,
     /// Max history size
     max_history: usize,
 }
@@ -221,15 +234,14 @@ impl EventBus {
     /// Create a new event bus
     pub fn new() -> Self {
         Self {
-            subscriptions: RwLock::new(HashMap::new()),
-            global_subscriptions: RwLock::new(Vec::new()),
-            next_id: RwLock::new(0),
-            history: RwLock::new(Vec::new()),
+            subscriptions: RwLock::default(),
+            next_id: AtomicUsize::new(0),
+            history: RwLock::default(),
             max_history: 1000,
         }
     }
 
-    /// Create with custom history size
+    /// Create with custom history size. 0 keeps no history.
     pub fn with_history(max_history: usize) -> Self {
         Self {
             max_history,
@@ -242,26 +254,7 @@ impl EventBus {
     where
         F: Fn(&Event) + Send + Sync + 'static,
     {
-        let id = {
-            let mut next_id = self.next_id.write().unwrap();
-            let id = *next_id;
-            *next_id += 1;
-            id
-        };
-
-        let subscription = Subscription {
-            id,
-            handler: Arc::new(handler),
-        };
-
-        self.subscriptions
-            .write()
-            .unwrap()
-            .entry(event_type)
-            .or_default()
-            .push(subscription);
-
-        id
+        self.add(Some(event_type), Arc::new(handler))
     }
 
     /// Subscribe to all events
@@ -269,78 +262,86 @@ impl EventBus {
     where
         F: Fn(&Event) + Send + Sync + 'static,
     {
-        let id = {
-            let mut next_id = self.next_id.write().unwrap();
-            let id = *next_id;
-            *next_id += 1;
-            id
-        };
+        self.add(None, Arc::new(handler))
+    }
 
-        let subscription = Subscription {
+    fn add(&self, event_type: Option<EventType>, handler: EventHandler) -> usize {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        write(&self.subscriptions).push(Subscription {
             id,
-            handler: Arc::new(handler),
-        };
-
-        self.global_subscriptions.write().unwrap().push(subscription);
-
+            event_type,
+            handler,
+        });
         id
     }
 
     /// Unsubscribe by ID
+    ///
+    /// An event that is being published at this moment can still reach the
+    /// handler once.
     pub fn unsubscribe(&self, subscription_id: usize) -> bool {
-        // Check type-specific subscriptions
-        let mut subs = self.subscriptions.write().unwrap();
-        for handlers in subs.values_mut() {
-            if let Some(pos) = handlers.iter().position(|s| s.id == subscription_id) {
-                handlers.remove(pos);
-                return true;
-            }
-        }
-
-        // Check global subscriptions
-        let mut global = self.global_subscriptions.write().unwrap();
-        if let Some(pos) = global.iter().position(|s| s.id == subscription_id) {
-            global.remove(pos);
-            return true;
-        }
-
-        false
+        // Dropped after the lock is released: what the handler captured may
+        // use the bus when it is dropped.
+        let removed = {
+            let mut subscriptions = write(&self.subscriptions);
+            subscriptions
+                .iter()
+                .position(|s| s.id == subscription_id)
+                .map(|index| subscriptions.remove(index))
+        };
+        removed.is_some()
     }
 
     /// Publish an event
+    ///
+    /// Handlers for the event's type run first, then those for all events,
+    /// each group in the order it subscribed.
     pub fn publish(&self, event: Event) {
-        // Store in history
-        {
-            let mut history = self.history.write().unwrap();
-            history.push(event.clone());
-            if history.len() > self.max_history {
-                history.remove(0);
-            }
+        let depth = NESTED_PUBLISH.get();
+        if depth >= MAX_NESTED_PUBLISH {
+            tracing::error!(
+                event_type = ?event.event_type,
+                "event dropped: handlers keep publishing from within handlers"
+            );
+            return;
         }
 
-        // Notify type-specific subscribers
-        if let Some(handlers) = self.subscriptions.read().unwrap().get(&event.event_type) {
-            for subscription in handlers {
-                (subscription.handler)(&event);
+        if self.max_history > 0 {
+            let mut history = write(&self.history);
+            while history.len() >= self.max_history {
+                history.pop_front();
             }
+            history.push_back(event.clone());
         }
 
-        // Notify global subscribers
-        for subscription in self.global_subscriptions.read().unwrap().iter() {
-            (subscription.handler)(&event);
+        let handlers: Vec<EventHandler> = {
+            let subscriptions = read(&self.subscriptions);
+            let of = |event_type: Option<EventType>| {
+                subscriptions
+                    .iter()
+                    .filter(move |s| s.event_type == event_type)
+                    .map(|s| Arc::clone(&s.handler))
+            };
+            of(Some(event.event_type)).chain(of(None)).collect()
+        };
+
+        NESTED_PUBLISH.set(depth + 1);
+        for handler in handlers {
+            if let Err(error) = catch_panic(|| handler(&event)) {
+                tracing::error!(event_type = ?event.event_type, %error, "event handler failed");
+            }
         }
+        NESTED_PUBLISH.set(depth);
     }
 
     /// Get event history
     pub fn history(&self) -> Vec<Event> {
-        self.history.read().unwrap().clone()
+        read(&self.history).iter().cloned().collect()
     }
 
     /// Get events by type
     pub fn events_by_type(&self, event_type: EventType) -> Vec<Event> {
-        self.history
-            .read()
-            .unwrap()
+        read(&self.history)
             .iter()
             .filter(|e| e.event_type == event_type)
             .cloned()
@@ -349,9 +350,7 @@ impl EventBus {
 
     /// Get events by source
     pub fn events_by_source(&self, source: &str) -> Vec<Event> {
-        self.history
-            .read()
-            .unwrap()
+        read(&self.history)
             .iter()
             .filter(|e| e.source == source)
             .cloned()
@@ -360,30 +359,20 @@ impl EventBus {
 
     /// Clear history
     pub fn clear_history(&self) {
-        self.history.write().unwrap().clear();
+        write(&self.history).clear();
     }
 
     /// Get subscription count for an event type
     pub fn subscription_count(&self, event_type: EventType) -> usize {
-        self.subscriptions
-            .read()
-            .unwrap()
-            .get(&event_type)
-            .map(|v| v.len())
-            .unwrap_or(0)
+        read(&self.subscriptions)
+            .iter()
+            .filter(|s| s.event_type == Some(event_type))
+            .count()
     }
 
     /// Get total subscription count
     pub fn total_subscriptions(&self) -> usize {
-        let type_subs: usize = self
-            .subscriptions
-            .read()
-            .unwrap()
-            .values()
-            .map(|v| v.len())
-            .sum();
-        let global_subs = self.global_subscriptions.read().unwrap().len();
-        type_subs + global_subs
+        read(&self.subscriptions).len()
     }
 }
 

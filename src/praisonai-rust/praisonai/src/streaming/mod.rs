@@ -6,24 +6,48 @@
 //! - `StreamMetrics` - Timing metrics for streaming
 //! - `StreamCallback` - Callback trait for handling events
 //!
+//! - `StreamHandler` - Runs an agent and reports its events to callbacks
+//! - `StreamConverter` - Turns engine events into `StreamEvent`s
+//!
+//! The engine itself reports [`AgentEvent`]s and [`LlmEvent`]s. Use those for new
+//! Rust code; use this module where one flat, serializable event is wanted, as in
+//! the Python SDK.
+//!
 //! # Example
 //!
-//! ```ignore
-//! use praisonai::streaming::{StreamEvent, StreamEventType, StreamMetrics};
+//! ```
+//! use praisonai::streaming::{StreamCollector, StreamHandler};
+//! use praisonai::{Agent, MockLlmProvider};
+//! use std::sync::{Arc, Mutex};
 //!
-//! let event = StreamEvent::new(StreamEventType::DeltaText)
-//!     .content("Hello");
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> praisonai::Result<()> {
+//! let agent = Agent::new()
+//!     .llm_provider(Arc::new(MockLlmProvider::with_response("Hello")))
+//!     .build()?;
+//! let collector = Arc::new(Mutex::new(StreamCollector::new()));
+//! let mut handler = StreamHandler::new();
+//! handler.add_callback(Arc::clone(&collector));
 //!
-//! let mut metrics = StreamMetrics::default();
-//! metrics.update_from_event(&event);
+//! let output = handler.run_agent(&agent, "Hi").await?;
+//! assert_eq!(output.content, "Hello");
+//! assert_eq!(collector.lock().unwrap().get_content(), "Hello");
+//! # Ok(())
+//! # }
 //! ```
 
 use async_trait::async_trait;
+use futures::{FutureExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-// Note: Result is available for future async implementations
+use crate::agent::{Agent, AgentEvent, RunOutput};
+use crate::error::{Error, Result};
+use crate::llm::{LlmEvent, ToolCall, Usage};
+use crate::sync::catch_panic;
 
 // =============================================================================
 // STREAM EVENT TYPE
@@ -37,7 +61,8 @@ pub enum StreamEventType {
     RequestStart,
     /// When HTTP headers arrive
     HeadersReceived,
-    /// First content delta received (TTFT marker)
+    /// First content delta received (TTFT marker). Carries its text, which is
+    /// not repeated in a `DeltaText`.
     FirstToken,
     /// Text content delta
     DeltaText,
@@ -76,7 +101,7 @@ impl std::fmt::Display for StreamEventType {
 /// Tool call data for streaming events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallData {
-    /// Tool name
+    /// Tool name. Empty in a delta that does not carry it.
     pub name: String,
     /// Tool arguments (partial JSON)
     pub arguments: String,
@@ -108,11 +133,24 @@ impl ToolCallData {
         self.id = Some(id.into());
         self
     }
+
+    /// Set index
+    pub fn index(mut self, index: usize) -> Self {
+        self.index = Some(index);
+        self
+    }
 }
 
 // =============================================================================
 // STREAM EVENT
 // =============================================================================
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 /// A single streaming event emitted during LLM response streaming.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,10 +182,7 @@ impl StreamEvent {
     pub fn new(event_type: StreamEventType) -> Self {
         Self {
             event_type,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
+            timestamp: epoch_ms(),
             content: None,
             tool_call: None,
             metadata: HashMap::new(),
@@ -238,6 +273,9 @@ impl StreamEvent {
 // =============================================================================
 
 /// Timing metrics for a streaming response.
+///
+/// A time of 0 means that it did not happen. Durations that are unknown, or
+/// negative because the system clock was set back, are 0.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamMetrics {
     /// Request start time (ms)
@@ -250,7 +288,8 @@ pub struct StreamMetrics {
     pub last_token: u64,
     /// Stream end time (ms)
     pub stream_end: u64,
-    /// Token count
+    /// Number of text deltas. Providers often send one token per delta, but
+    /// not always; the exact count is in the usage they report.
     pub token_count: usize,
     /// Internal start instant for precise timing
     #[serde(skip)]
@@ -269,7 +308,7 @@ impl StreamMetrics {
     /// Time To First Token in milliseconds
     pub fn ttft_ms(&self) -> u64 {
         if self.first_token > 0 && self.request_start > 0 {
-            self.first_token - self.request_start
+            self.first_token.saturating_sub(self.request_start)
         } else {
             0
         }
@@ -278,7 +317,7 @@ impl StreamMetrics {
     /// Stream duration in milliseconds
     pub fn stream_duration_ms(&self) -> u64 {
         if self.last_token > 0 && self.first_token > 0 {
-            self.last_token - self.first_token
+            self.last_token.saturating_sub(self.first_token)
         } else {
             0
         }
@@ -287,13 +326,13 @@ impl StreamMetrics {
     /// Total time in milliseconds
     pub fn total_time_ms(&self) -> u64 {
         if self.stream_end > 0 && self.request_start > 0 {
-            self.stream_end - self.request_start
+            self.stream_end.saturating_sub(self.request_start)
         } else {
             0
         }
     }
 
-    /// Tokens per second
+    /// Text deltas per second (see `token_count`)
     pub fn tokens_per_second(&self) -> f64 {
         let duration_ms = self.stream_duration_ms();
         if duration_ms > 0 && self.token_count > 0 {
@@ -314,10 +353,17 @@ impl StreamMetrics {
             }
             StreamEventType::FirstToken => {
                 self.first_token = event.timestamp;
+                self.last_token = event.timestamp;
                 self.token_count = 1;
             }
             StreamEventType::DeltaText => {
-                self.token_count += 1;
+                // The marker events are optional: a cut stream has no
+                // `LastToken`, and some producers send no `FirstToken`.
+                if self.first_token == 0 {
+                    self.first_token = event.timestamp;
+                }
+                self.last_token = event.timestamp;
+                self.increment_tokens();
             }
             StreamEventType::LastToken => {
                 self.last_token = event.timestamp;
@@ -331,36 +377,40 @@ impl StreamMetrics {
 
     /// Mark request start
     pub fn mark_request_start(&mut self) {
-        self.request_start = Self::now_ms();
+        self.request_start = epoch_ms();
         self.start_instant = Some(Instant::now());
     }
 
     /// Mark first token
     pub fn mark_first_token(&mut self) {
-        self.first_token = Self::now_ms();
+        self.first_token = self.now_ms();
         self.token_count = 1;
     }
 
     /// Mark last token
     pub fn mark_last_token(&mut self) {
-        self.last_token = Self::now_ms();
+        self.last_token = self.now_ms();
     }
 
     /// Mark stream end
     pub fn mark_stream_end(&mut self) {
-        self.stream_end = Self::now_ms();
+        self.stream_end = self.now_ms();
     }
 
     /// Increment token count
     pub fn increment_tokens(&mut self) {
-        self.token_count += 1;
+        self.token_count = self.token_count.saturating_add(1);
     }
 
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
+    /// Now, measured from the marked start so that a change of the system
+    /// clock does not distort the durations.
+    fn now_ms(&self) -> u64 {
+        match self.start_instant {
+            Some(start) if self.request_start > 0 => self
+                .request_start
+                .saturating_add(start.elapsed().as_millis() as u64),
+            _ => epoch_ms(),
+        }
     }
 }
 
@@ -374,6 +424,13 @@ pub trait StreamCallback: Send + Sync {
     fn on_event(&self, event: &StreamEvent);
 }
 
+/// Lets a callback be shared, so that its owner can read what it gathered.
+impl<T: StreamCallback + ?Sized> StreamCallback for Arc<T> {
+    fn on_event(&self, event: &StreamEvent) {
+        (**self).on_event(event);
+    }
+}
+
 /// Trait for asynchronous stream event callbacks.
 #[async_trait]
 pub trait AsyncStreamCallback: Send + Sync {
@@ -385,10 +442,18 @@ pub trait AsyncStreamCallback: Send + Sync {
 // STREAM HANDLER
 // =============================================================================
 
+enum Callback {
+    Sync(Box<dyn StreamCallback>),
+    Async(Box<dyn AsyncStreamCallback>),
+}
+
 /// Handler for managing stream callbacks.
+///
+/// Callbacks run in the order they were added, one after another. One that
+/// panics is logged and does not affect the others or the run.
 #[derive(Default)]
 pub struct StreamHandler {
-    callbacks: Vec<Box<dyn StreamCallback>>,
+    callbacks: Vec<Callback>,
 }
 
 impl StreamHandler {
@@ -397,16 +462,86 @@ impl StreamHandler {
         Self::default()
     }
 
-    /// Add a callback
+    /// Add a callback. It runs on the thread that runs the agent, so it should
+    /// not block; use an async callback to wait for something.
     pub fn add_callback(&mut self, callback: impl StreamCallback + 'static) {
-        self.callbacks.push(Box::new(callback));
+        self.callbacks.push(Callback::Sync(Box::new(callback)));
     }
 
-    /// Emit an event to all callbacks
+    /// Add an async callback. The run waits for it, so a slow one slows the
+    /// run down instead of letting events pile up.
+    pub fn add_async_callback(&mut self, callback: impl AsyncStreamCallback + 'static) {
+        self.callbacks.push(Callback::Async(Box::new(callback)));
+    }
+
+    /// Emit an event to all callbacks. Async callbacks cannot run here and are
+    /// skipped with a warning; see [`emit_async`](Self::emit_async).
     pub fn emit(&self, event: &StreamEvent) {
         for callback in &self.callbacks {
-            callback.on_event(event);
+            match callback {
+                Callback::Sync(callback) => {
+                    log_panic(catch_panic(|| callback.on_event(event)));
+                }
+                Callback::Async(_) => {
+                    tracing::warn!("async stream callback skipped; use StreamHandler::emit_async");
+                }
+            }
         }
+    }
+
+    /// Emit an event to all callbacks, and wait for the async ones.
+    pub async fn emit_async(&self, event: &StreamEvent) {
+        for callback in &self.callbacks {
+            log_panic(match callback {
+                Callback::Sync(callback) => catch_panic(|| callback.on_event(event)),
+                Callback::Async(callback) => AssertUnwindSafe(callback.on_event(event))
+                    .catch_unwind()
+                    .await
+                    .map_err(|_| "it panicked".to_string()),
+            });
+        }
+    }
+
+    /// Run an agent and report its progress to the callbacks.
+    ///
+    /// The same run as [`Agent::execute`], which it returns the output of. All
+    /// events carry the agent's ID and one run ID.
+    pub async fn run_agent(&self, agent: &Agent, prompt: &str) -> Result<RunOutput> {
+        let converter = StreamConverter::new()
+            .agent_id(agent.id())
+            .run_id(uuid::Uuid::new_v4().to_string());
+        self.drive(agent.execute_stream(prompt), converter).await
+    }
+
+    /// Report the events of a stream to the callbacks, for example one from
+    /// [`Agent::execute_stream`] with something else attached to it.
+    ///
+    /// The callbacks see `RequestStart` first, and `StreamEnd` or `Error` last.
+    pub async fn drive(
+        &self,
+        events: impl Stream<Item = Result<AgentEvent>>,
+        mut converter: StreamConverter,
+    ) -> Result<RunOutput> {
+        let mut events = std::pin::pin!(events);
+        self.emit_async(&converter.event(StreamEventType::RequestStart))
+            .await;
+        let error = loop {
+            match events.next().await {
+                Some(Ok(event)) => {
+                    for event in converter.agent_event(&event) {
+                        self.emit_async(&event).await;
+                    }
+                    if let AgentEvent::Completed(output) = event {
+                        return Ok(output);
+                    }
+                }
+                Some(Err(error)) => break error,
+                None => break Error::agent("the event stream ended before the run completed"),
+            }
+        };
+        let event = converter.event(StreamEventType::Error);
+        self.emit_async(&event.error(error.to_string())).await;
+        Err(error)
     }
 
     /// Get callback count
@@ -415,16 +550,171 @@ impl StreamHandler {
     }
 }
 
+fn log_panic(result: std::result::Result<(), String>) {
+    if let Err(error) = result {
+        tracing::error!(%error, "stream callback failed");
+    }
+}
+
+// =============================================================================
+// STREAM CONVERTER
+// =============================================================================
+
+/// Turns the engine's events into [`StreamEvent`]s, for one run or reply.
+///
+/// | Engine event | Stream events |
+/// |---|---|
+/// | first text delta | `FirstToken` |
+/// | more text | `DeltaText` |
+/// | [`LlmEvent::ToolCallDelta`], [`AgentEvent::ToolStarted`] | `DeltaToolCall` |
+/// | tool call in [`LlmEvent::Completed`], [`AgentEvent::ToolFinished`] | `ToolCallEnd` |
+/// | `Completed` | `LastToken` if there was text, then `StreamEnd` |
+///
+/// The end of a tool that an agent ran has `success`, and `error` if it failed,
+/// in its metadata. `StreamEnd` has `finish_reason`, `prompt_tokens`,
+/// `completion_tokens` and `total_tokens` there, as far as they are known.
+#[derive(Debug, Clone, Default)]
+pub struct StreamConverter {
+    agent_id: Option<String>,
+    run_id: Option<String>,
+    /// When the latest text arrived.
+    last_text: Option<u64>,
+}
+
+impl StreamConverter {
+    /// Create a new converter
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the agent ID of every event
+    pub fn agent_id(mut self, id: impl Into<String>) -> Self {
+        self.agent_id = Some(id.into());
+        self
+    }
+
+    /// Set the run ID of every event
+    pub fn run_id(mut self, id: impl Into<String>) -> Self {
+        self.run_id = Some(id.into());
+        self
+    }
+
+    /// Convert an event of an agent run
+    pub fn agent_event(&mut self, event: &AgentEvent) -> Vec<StreamEvent> {
+        match event {
+            AgentEvent::TextDelta(text) => vec![self.text(text)],
+            AgentEvent::ToolStarted {
+                id,
+                name,
+                arguments,
+            } => {
+                let call = ToolCallData::new(name)
+                    .arguments(arguments.to_string())
+                    .id(id);
+                vec![self.event(StreamEventType::DeltaToolCall).tool_call(call)]
+            }
+            AgentEvent::ToolFinished(record) => {
+                let call = ToolCallData::new(&record.result.name)
+                    .arguments(record.arguments.to_string())
+                    .id(&record.id);
+                let mut event = self
+                    .event(StreamEventType::ToolCallEnd)
+                    .tool_call(call)
+                    .metadata("success", record.result.success.to_string());
+                if let Some(error) = &record.result.error {
+                    event = event.metadata("error", error);
+                }
+                vec![event]
+            }
+            AgentEvent::Completed(output) => self.end(&output.finish_reason, &output.usage),
+        }
+    }
+
+    /// Convert an event of a single model reply
+    pub fn llm_event(&mut self, event: &LlmEvent) -> Vec<StreamEvent> {
+        match event {
+            LlmEvent::TextDelta(text) => vec![self.text(text)],
+            LlmEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
+                let mut call = ToolCallData::new(name.clone().unwrap_or_default())
+                    .arguments(arguments)
+                    .index(*index);
+                call.id = id.clone();
+                vec![self.event(StreamEventType::DeltaToolCall).tool_call(call)]
+            }
+            LlmEvent::Completed(reply) => {
+                let ended = |(index, call): (usize, &ToolCall)| {
+                    let data = ToolCallData::new(&call.function.name)
+                        .arguments(&call.function.arguments)
+                        .id(&call.id)
+                        .index(index);
+                    self.event(StreamEventType::ToolCallEnd).tool_call(data)
+                };
+                let mut events: Vec<_> = reply.tool_calls.iter().enumerate().map(ended).collect();
+                events.extend(self.end(&reply.finish_reason, &reply.usage));
+                events
+            }
+        }
+    }
+
+    /// An event of this run
+    fn event(&self, event_type: StreamEventType) -> StreamEvent {
+        StreamEvent {
+            agent_id: self.agent_id.clone(),
+            run_id: self.run_id.clone(),
+            ..StreamEvent::new(event_type)
+        }
+    }
+
+    fn text(&mut self, text: &str) -> StreamEvent {
+        let event = self.event(match self.last_text {
+            None => StreamEventType::FirstToken,
+            Some(_) => StreamEventType::DeltaText,
+        });
+        self.last_text = Some(event.timestamp);
+        event.content(text)
+    }
+
+    fn end(&self, finish_reason: &Option<String>, usage: &Option<Usage>) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if let Some(timestamp) = self.last_text {
+            events.push(StreamEvent {
+                timestamp,
+                ..self.event(StreamEventType::LastToken)
+            });
+        }
+        let mut end = self.event(StreamEventType::StreamEnd);
+        if let Some(reason) = finish_reason {
+            end = end.metadata("finish_reason", reason);
+        }
+        if let Some(usage) = usage {
+            end = end
+                .metadata("prompt_tokens", usage.prompt_tokens.to_string())
+                .metadata("completion_tokens", usage.completion_tokens.to_string())
+                .metadata("total_tokens", usage.total_tokens.to_string());
+        }
+        events.push(end);
+        events
+    }
+}
+
 // =============================================================================
 // STREAM COLLECTOR
 // =============================================================================
 
 /// Collects stream events and accumulated content.
+///
+/// To use it as a callback, add an `Arc<Mutex<StreamCollector>>` to a
+/// [`StreamHandler`]. It keeps every event, so use one per run.
 #[derive(Debug, Default)]
 pub struct StreamCollector {
     /// Collected events
     pub events: Vec<StreamEvent>,
-    /// Accumulated content
+    /// Accumulated answer text, without reasoning
     pub content: String,
     /// Metrics
     pub metrics: StreamMetrics,
@@ -445,7 +735,7 @@ impl StreamCollector {
         self.metrics.update_from_event(&event);
 
         // Accumulate content
-        if let Some(content) = &event.content {
+        if let (Some(content), false) = (&event.content, event.is_reasoning) {
             self.content.push_str(content);
         }
 
@@ -486,10 +776,19 @@ impl StreamCollector {
     }
 }
 
+impl StreamCallback for Mutex<StreamCollector> {
+    fn on_event(&self, event: &StreamEvent) {
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .process(event.clone());
+    }
+}
+
+/// Does nothing, because a callback cannot change what it is not allowed to
+/// lock. Use `Mutex<StreamCollector>` instead.
 impl StreamCallback for StreamCollector {
     fn on_event(&self, _event: &StreamEvent) {
-        // Note: This is a read-only callback for the trait
-        // Use process() method for mutable operations
+        tracing::warn!("a StreamCollector without a Mutex collects nothing as a callback");
     }
 }
 
@@ -654,5 +953,155 @@ mod tests {
         assert_eq!(metrics.stream_duration_ms(), 900);
         assert_eq!(metrics.total_time_ms(), 1100);
         assert!((metrics.tokens_per_second() - 111.11).abs() < 1.0);
+    }
+
+    use crate::llm::{LlmResponse, MockLlmProvider};
+    use crate::tools::Tool;
+    use serde_json::{json, Value};
+
+    struct Echo;
+
+    #[async_trait]
+    impl Tool for Echo {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "Echo"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn execute(&self, args: Value) -> Result<Value> {
+            Ok(args)
+        }
+    }
+
+    fn agent(provider: MockLlmProvider) -> Agent {
+        Agent::new()
+            .tool(Echo)
+            .llm_provider(Arc::new(provider))
+            .build()
+            .unwrap()
+    }
+
+    fn collecting() -> (StreamHandler, Arc<Mutex<StreamCollector>>) {
+        let collector = Arc::new(Mutex::new(StreamCollector::new()));
+        let mut handler = StreamHandler::new();
+        handler.add_callback(collector.clone());
+        (handler, collector)
+    }
+
+    fn types(events: &[StreamEvent]) -> Vec<StreamEventType> {
+        events.iter().map(|event| event.event_type).collect()
+    }
+
+    #[tokio::test]
+    async fn an_agent_run_reaches_the_callbacks() {
+        use StreamEventType::*;
+        let provider = MockLlmProvider::new();
+        provider.add_tool_calls(vec![ToolCall::new("c1", "echo", r#"{"x":1}"#)]);
+        provider.add_response("Let me see. ");
+        provider.add_response("Done");
+        let agent = agent(provider);
+
+        struct Slow(Arc<Mutex<usize>>);
+        #[async_trait]
+        impl AsyncStreamCallback for Slow {
+            async fn on_event(&self, event: &StreamEvent) {
+                tokio::task::yield_now().await;
+                *self.0.lock().unwrap() += 1;
+                assert_ne!(event.event_type, FirstToken, "panics are isolated");
+            }
+        }
+        let count = Arc::new(Mutex::new(0));
+        let (mut handler, collector) = collecting();
+        handler.add_async_callback(Slow(count.clone()));
+
+        let output = handler.run_agent(&agent, "hi").await.unwrap();
+        assert_eq!(output.content, "Done");
+        let collector = collector.lock().unwrap();
+        assert_eq!(
+            types(&collector.events),
+            [
+                RequestStart,
+                FirstToken,
+                DeltaToolCall,
+                ToolCallEnd,
+                DeltaText,
+                LastToken,
+                StreamEnd
+            ]
+        );
+        assert_eq!(*count.lock().unwrap(), 7);
+        assert_eq!(collector.content, "Let me see. Done");
+        assert!(collector.metrics.first_token > 0 && collector.metrics.stream_end > 0);
+        let tool = collector.events[3].tool_call.as_ref().unwrap();
+        assert_eq!(
+            (tool.name.as_str(), tool.id.as_deref()),
+            ("echo", Some("c1"))
+        );
+        assert_eq!(collector.events[3].metadata["success"], "true");
+        assert_eq!(collector.events[6].metadata["finish_reason"], "stop");
+        assert_eq!(collector.events[6].metadata["total_tokens"], "60");
+        let run = &collector.events[0].run_id;
+        assert!(run.is_some() && collector.events.iter().all(|e| e.run_id == *run));
+        assert_eq!(collector.events[0].agent_id.as_deref(), Some(agent.id()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_cut_run_ends_with_an_error_event() {
+        let provider = MockLlmProvider::new();
+        provider.add_error(Error::llm("down"));
+        let (handler, collector) = collecting();
+        let error = handler.run_agent(&agent(provider), "hi").await.unwrap_err();
+        assert!(error.to_string().contains("down"));
+        assert!(collector
+            .lock()
+            .unwrap()
+            .get_error()
+            .unwrap()
+            .contains("down"));
+
+        let (handler, collector) = collecting();
+        let cut = futures::stream::iter([Ok(AgentEvent::TextDelta("Hel".into()))]);
+        assert!(handler.drive(cut, StreamConverter::new()).await.is_err());
+        let collector = collector.lock().unwrap();
+        assert!(collector.has_error() && !collector.is_complete());
+        assert_eq!(collector.content, "Hel");
+    }
+
+    #[test]
+    fn model_events_are_converted() {
+        use StreamEventType::*;
+        let mut converter = StreamConverter::new();
+        let delta = converter.llm_event(&LlmEvent::ToolCallDelta {
+            index: 1,
+            id: None,
+            name: None,
+            arguments: "{\"q".into(),
+        });
+        let call = delta[0].tool_call.as_ref().unwrap();
+        assert_eq!((call.index, call.arguments.as_str()), (Some(1), "{\"q"));
+
+        let end = converter.llm_event(&LlmEvent::Completed(LlmResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall::new("c", "echo", "{}")],
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+        }));
+        assert_eq!(
+            types(&end),
+            [ToolCallEnd, StreamEnd],
+            "no text, so no LastToken"
+        );
+    }
+
+    #[test]
+    fn reasoning_is_not_part_of_the_answer() {
+        let mut collector = StreamCollector::new();
+        collector.process(StreamEvent::delta_text("hmm").reasoning(true));
+        collector.process(StreamEvent::delta_text("42"));
+        assert_eq!(collector.get_content(), "42");
     }
 }
