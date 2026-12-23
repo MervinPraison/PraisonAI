@@ -482,3 +482,66 @@ def test_legacy_store_retains_untimed_goal_resume():
 
     agent.run_autonomous = dispatch
     assert agent.run_goal("Fix tests", goal=GOAL) == "ok"
+
+
+@pytest.mark.parametrize("explicit_deadline", [False, True])
+def test_hierarchical_goal_resume_retains_checkpoint(monkeypatch, tmp_path, explicit_deadline):
+    from praisonaiagents.session import store as session_store
+    from praisonaiagents.session.hierarchy import ExtendedSessionData, HierarchicalSessionStore
+
+    store = HierarchicalSessionStore(session_dir=str(tmp_path / "hierarchy"))
+    monkeypatch.setattr(session_store, "_default_store", store)
+    assert store.get_session_strict(SESSION_ID).metadata == {}
+    deadline = _iso(datetime.now(timezone.utc) + timedelta(seconds=600))
+    _seed(deadline, turns_used=2)
+    agent = _make_agent()
+
+    def dispatch(task, **kwargs):
+        assert agent._goal_state.turns_used == 2
+        assert agent._goal_state.deadline_utc == deadline
+        return "ok"
+
+    agent.run_autonomous = dispatch
+    options = {"deadline_utc": deadline} if explicit_deadline else {}
+    assert agent.run_goal("Fix tests", goal=GOAL, **options) == "ok"
+    assert isinstance(store.get_session_strict(SESSION_ID), ExtendedSessionData)
+
+
+def test_hierarchical_strict_resume_preserves_corrupt_checkpoint(monkeypatch, tmp_path):
+    from praisonaiagents.session import store as session_store
+    from praisonaiagents.session.hierarchy import HierarchicalSessionStore
+
+    store = HierarchicalSessionStore(session_dir=str(tmp_path / "hierarchy"))
+    monkeypatch.setattr(session_store, "_default_store", store)
+    _seed(None)
+    path = Path(store._session_file_path(SESSION_ID))
+    path.write_text("{incomplete", encoding="utf-8")
+    agent = _make_agent()
+    agent.run_autonomous = lambda *a, **k: pytest.fail("work without a valid checkpoint")
+
+    with pytest.raises(RuntimeError, match="Could not read goal state") as failure:
+        agent.run_goal("Fix tests", goal=GOAL)
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert path.read_text(encoding="utf-8") == "{incomplete"
+
+
+def test_legacy_subclass_override_retains_untimed_resume(monkeypatch, tmp_path):
+    from praisonaiagents.session import store as session_store
+
+    class LegacyStore(session_store.DefaultSessionStore):
+        def _load_session_from_disk(self, session_id, filepath):
+            return super()._load_session_from_disk(session_id, filepath)
+
+    store = LegacyStore(session_dir=str(tmp_path / "legacy"))
+    monkeypatch.setattr(session_store, "_default_store", store)
+    _seed(None, turns_used=2)
+    agent = _make_agent()
+
+    def dispatch(task, **kwargs):
+        assert agent._goal_state.turns_used == 2
+        return "ok"
+
+    agent.run_autonomous = dispatch
+    assert agent.run_goal("Fix tests", goal=GOAL) == "ok"
+    with pytest.raises(RuntimeError, match="strict session reads"):
+        agent.run_goal("Fix tests", goal=GOAL, deadline_utc="2050-01-01T00:00:00Z")

@@ -283,7 +283,9 @@ class HierarchicalSessionStore(DefaultSessionStore):
         )
 
 
-    def _load_session_from_disk(self, session_id: str, filepath: str) -> ExtendedSessionData:
+    def _load_session_from_disk(
+        self, session_id: str, filepath: str, *, strict: bool = False
+    ) -> ExtendedSessionData:
         """Load extended session JSON from disk (caller must hold FileLock).
 
         Mirrors the base :meth:`DefaultSessionStore._load_session_from_disk`
@@ -299,21 +301,26 @@ class HierarchicalSessionStore(DefaultSessionStore):
           ``IOError`` (an alias of ``OSError``) and returned an empty session,
           silently bypassing the base-class read-error safeguard.
         """
-        if not os.path.exists(filepath):
+        if not strict and not os.path.exists(filepath):
             return ExtendedSessionData(session_id=session_id)
         try:
             with open(filepath, "rb") as f:
                 raw = f.read()
             data = json.loads(raw.decode("utf-8"))
             session = ExtendedSessionData.from_dict(data)
+            if strict and session.session_id != session_id:
+                raise ValueError("Stored session does not match the requested session")
             if not self._owns_file(session_id, filepath, session):
                 return ExtendedSessionData(session_id=session_id)
             # Bind the fingerprint to this parsed object and these exact bytes.
             # A later writer must not certify an older payload via its stats.
-            with self._lock:
-                self._cache_fingerprints[session_id] = (session, hashlib.sha256(raw).digest())
+            if not strict:
+                with self._lock:
+                    self._cache_fingerprints[session_id] = (session, hashlib.sha256(raw).digest())
             return session
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            if strict:
+                raise
             # Invalid UTF-8 (``UnicodeDecodeError``) is handled alongside
             # malformed JSON so a corrupt binary file is quarantined here too
             # rather than propagating and matching the base-store contract.
@@ -328,15 +335,21 @@ class HierarchicalSessionStore(DefaultSessionStore):
             self._fire_corruption_hook(session_id, str(e), quarantine_path)
             return ExtendedSessionData(session_id=session_id)
         except OSError as e:
+            if strict and isinstance(e, FileNotFoundError):
+                return ExtendedSessionData(session_id=session_id)
             logger.error(
                 f"Transient read error loading session {filepath}; "
                 f"refusing to overwrite existing data: {e}"
             )
             raise
         except ValueError as e:
+            if strict:
+                raise
             # Unsupported/damaged references must not turn into a fresh record
             # or a legacy positional snapshot that restores unrelated history.
             raise OSError("invalid snapshot storage; preserving session") from e
+
+    _strict_session_loader = _load_session_from_disk
 
     def _session_to_storage(self, session: SessionData) -> Dict[str, Any]:
         if isinstance(session, ExtendedSessionData):

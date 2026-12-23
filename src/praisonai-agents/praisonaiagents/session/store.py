@@ -1868,8 +1868,23 @@ class DefaultSessionStore:
         """Get full session data."""
         return self._read_session_fresh(session_id)
 
+    # Subclasses with their own loader must explicitly provide strict reads.
+    # The older private loader signature remains valid for ordinary reads.
+    _strict_session_loader = _load_session_from_disk
+
+    def _get_strict_session_reader(self):
+        cls = type(self)
+        if (
+            cls.get_session_strict is DefaultSessionStore.get_session_strict
+            and cls._load_session_from_disk is not cls._strict_session_loader
+        ):
+            return None
+        return self.get_session_strict
+
     def get_session_strict(self, session_id: str) -> SessionData:
         """Read durable session data without using cache or recovering invalid data."""
+        if self._get_strict_session_reader() is None:
+            raise NotImplementedError("This session store does not implement strict reads")
         filepath = self._get_session_path(session_id, strict=True)
         with FileLock(filepath, self.lock_timeout):
             return self._load_session_from_disk(session_id, filepath, strict=True)

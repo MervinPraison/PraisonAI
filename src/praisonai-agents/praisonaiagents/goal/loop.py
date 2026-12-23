@@ -56,7 +56,7 @@ class GoalLoopMixin:
             if required:
                 raise RuntimeError("deadline_utc requires session persistence. Configure a memory session_id.")
             return
-        if required and not callable(getattr(store, "get_session_strict", None)):
+        if required and self._strict_goal_reader(store) is None:
             raise RuntimeError("deadline_utc requires storage with strict session reads")
         try:
             saved = store.update_session_metadata(
@@ -69,6 +69,12 @@ class GoalLoopMixin:
             if required:
                 raise RuntimeError("Could not persist goal deadline") from exc
             logger.debug("Persisting goal state failed: %s", exc)
+
+    @staticmethod
+    def _strict_goal_reader(store):
+        resolver = getattr(store, "_get_strict_session_reader", None)
+        reader = resolver() if callable(resolver) else getattr(store, "get_session_strict", None)
+        return reader if callable(reader) else None
 
     def _ensure_goal_session_store(self, *, required: bool = False) -> None:
         """Resolve storage before generic history recovery can modify a checkpoint."""
@@ -87,7 +93,7 @@ class GoalLoopMixin:
             except OSError as exc:
                 raise RuntimeError("Could not open goal session storage") from exc
             self._session_store = store
-        if store is not None and (required or callable(getattr(store, "get_session_strict", None))):
+        if store is not None and (required or self._strict_goal_reader(store) is not None):
             return
         init_store = getattr(self, "_init_session_store", None)
         if init_store is not None:
@@ -106,8 +112,8 @@ class GoalLoopMixin:
             if required:
                 raise RuntimeError("deadline_utc requires session persistence. Configure a memory session_id.")
             return None
-        strict_reader = getattr(store, "get_session_strict", None)
-        strict = callable(strict_reader)
+        strict_reader = self._strict_goal_reader(store)
+        strict = strict_reader is not None
         if required and not strict:
             raise RuntimeError("deadline_utc requires storage with strict session reads")
         try:
