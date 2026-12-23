@@ -137,7 +137,7 @@ def test_arguments_that_fit_are_shown_in_full(chat):
     # The second line of a value does not look like the argument "path".
     ({"path": "/etc/hosts", "text": "x\npath: /tmp/x"}, "path: /etc/hosts\ntext: x\n  path: /tmp/x"),
     # A chat would drop these, or show the end of the text first.
-    ({"cmd": "a\rb\0c\u200bd\u202ee\ud83d"}, r"cmd: a\rb\x00c\u200bd\u202ee\ud83d"),
+    ({"cmd": "a\rb\0c\xadd\u200be\u202ef\ud83d"}, r"cmd: a\rb\x00c\xadd\u200be\u202ef\ud83d"),
 ], ids=["no arguments", "nested", "markup", "code block", "second line", "hidden characters"])
 @pytest.mark.parametrize("chat", CHATS)
 def test_every_value_is_readable(chat, arguments, block):
