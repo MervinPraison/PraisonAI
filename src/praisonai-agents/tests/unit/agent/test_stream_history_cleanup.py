@@ -2,6 +2,7 @@
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.errors import ToolExecutionError
 
 
 @pytest.fixture
@@ -30,14 +31,15 @@ def test_messages_added_by_others_during_the_stream_are_kept(agent, monkeypatch,
     assert agent.chat_history == [late]
 
 
-def test_a_failure_after_a_tool_ran_tells_callers_not_to_replay(agent, monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError, ToolExecutionError, InterruptedError])
+def test_a_failure_after_a_tool_ran_tells_callers_not_to_replay(agent, monkeypatch, error):
     def respond(**kwargs):
         kwargs["execute_tool_fn"]("lookup", {})
-        raise RuntimeError("connection lost")
+        raise error("connection lost")
         yield
 
     monkeypatch.setattr(agent.llm_instance, "get_response_stream", respond)
     monkeypatch.setattr(agent, "execute_tool", lambda *args, **kwargs: "found")
-    with pytest.raises(RuntimeError, match="connection lost") as caught:
+    with pytest.raises(error, match="connection lost") as caught:
         list(agent.iter_stream("question"))
     assert caught.value._praisonai_tools_ran is True

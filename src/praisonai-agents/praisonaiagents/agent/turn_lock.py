@@ -102,9 +102,12 @@ def _blocked_turn():
     if turn is None or turn.place is not place:
         return None
     if not isinstance(place, threading.Thread):
-        # Not certain if a time limit may cancel the task, or uvloop hides its timers.
-        timers = getattr(place.get_loop(), "_scheduled", None)
-        if timers is None or _has_time_limit(place, timers):
+        # Not certain if a cancel is on its way (asked for, due now or timed), or if
+        # uvloop hides its timers.
+        loop = place.get_loop()
+        timers = getattr(loop, "_scheduled", None)
+        if timers is None or getattr(place, "_must_cancel", False) or _has_time_limit(
+                place, [*timers, *getattr(loop, "_ready", ())]):
             return None
     return turn
 

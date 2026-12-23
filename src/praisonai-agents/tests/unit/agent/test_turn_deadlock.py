@@ -847,6 +847,30 @@ def test_a_deadline_held_by_another_callable_counts_as_a_time_limit(kind):
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("how", ["asked_for", "due_now"])
+def test_a_cancel_that_is_on_its_way_never_closes_a_cycle(how):
+    """The cancel ends a's wait for b, so refusing the call would hide it."""
+    async def main():
+        a, b, a_busy = Bot("a"), Bot("b"), asyncio.Event()
+
+        async def a_calls_b():
+            a_busy.set()
+            await _settle()  # b waits for a
+            cancel = asyncio.current_task().cancel
+            cancel() if how == "asked_for" else asyncio.get_running_loop().call_soon(cancel)
+            return await b.achat()
+
+        async def b_calls_a():
+            await a_busy.wait()
+            return await a.achat()
+
+        a_turn, b_turn = asyncio.create_task(a.achat(a_calls_b)), asyncio.create_task(b.achat(b_calls_a))
+        results = await asyncio.gather(a_turn, b_turn, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError) and results[1] == "a"
+
+    _run_async(main)
+
+
 def test_a_timer_holding_an_object_that_raises_does_not_break_nested_turns():
     class Hostile:
         def __getattr__(self, name):

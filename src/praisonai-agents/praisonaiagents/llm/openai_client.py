@@ -2005,7 +2005,8 @@ class OpenAIClient:
             
         except Exception as e:
             from .error_classifier import _is_fatal_model_error
-            if response_failed(raw) or _is_fatal_model_error(e):
+            from .llm import LLMResponseError
+            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
                 raise
             self.logger.error(f"Error in stream processing: {e}")
             return None
@@ -2303,7 +2304,8 @@ class OpenAIClient:
             raise
         except Exception as e:
             from .error_classifier import _is_fatal_model_error
-            if response_failed(raw) or _is_fatal_model_error(e):
+            from .llm import LLMResponseError
+            if isinstance(e, LLMResponseError) or response_failed(raw) or _is_fatal_model_error(e):
                 raise
             self.logger.error(f"Error in async stream processing: {e}")
             return None

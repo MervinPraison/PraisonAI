@@ -8143,13 +8143,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception:
                             logger.debug("Failed to close native provider stream", exc_info=True)
             
-        except (ToolExecutionError, InterruptedError, BudgetExceededError):
+        except (ToolExecutionError, InterruptedError, BudgetExceededError) as e:
+            e._praisonai_tools_ran = _tools_ran  # callers must not replay the turn
             raise
         except Exception as e:
             self.verbose = original_verbose
+            e._praisonai_tools_ran = _tools_ran
             if _tools_ran or _yielded_text:
                 # Preserve the provider exception after a committed stream.
-                e._praisonai_tools_ran = _tools_ran  # callers must not replay the turn
                 hint = self._endpoint_not_found_hint(e)
                 if hint:
                     if hasattr(e, "add_note"):

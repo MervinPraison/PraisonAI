@@ -37,3 +37,25 @@ def test_a_failed_stream_is_only_retried_when_no_tool_ran(monkeypatch, tools_ran
 
     assert chats == ([] if tools_ran else ["pay the bill"])
     assert ("model failed" in console.export_text()) is tools_ran
+
+
+def test_a_partial_reply_is_marked_as_cut_off(monkeypatch):
+    import praisonaiagents
+    from rich.console import Console
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            pass
+
+        def iter_stream(self, prompt):
+            yield "half an ans"
+            raise RuntimeError("model failed")
+
+        def chat(self, prompt, stream=False):
+            raise AssertionError("a partial reply must not be asked for again")
+
+    monkeypatch.setattr(praisonaiagents, "Agent", FakeAgent)
+    console = Console(record=True, file=io.StringIO())
+    il._process_interactive_prompt(SimpleNamespace(), "hello", [], console)
+
+    assert "[The reply was cut off by an error: RuntimeError]" in console.export_text()

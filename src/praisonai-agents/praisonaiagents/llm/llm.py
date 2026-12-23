@@ -8929,6 +8929,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._close_sync_stream(response_stream)
 
         if not state["ended"]:
+            self._last_stop_reason = "error"
             raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
         tool_calls = self._responses_pending_to_tool_calls(state["tools"])
         response_text = state["text"].getvalue()
@@ -8995,6 +8996,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 await self._aclose_responses_stream(response_stream)
 
         if not state["ended"]:
+            self._last_stop_reason = "error"
             raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
         tool_calls = self._responses_pending_to_tool_calls(state["tools"])
         response_text = state["text"].getvalue()

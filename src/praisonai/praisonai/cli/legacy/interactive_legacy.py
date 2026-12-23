@@ -1874,6 +1874,10 @@ def _start_execution_worker(self, tools_list, console, session_state):
                             # non-streamed path when nothing streamed yet.
                             if response_str:
                                 streamed = True
+                                note = f"\n\n[The reply was cut off by an error: {type(stream_exc).__name__}]"
+                                response_str += note  # not a finished answer
+                                if stream_deltas is not None:
+                                    stream_deltas.put(note)
                             elif getattr(stream_exc, "_praisonai_tools_ran", False):
                                 raise  # a second run would repeat the finished tools
                             else:
@@ -2092,7 +2096,9 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
                 # output followed by a full second answer. Keep the partial
                 # streamed text and just terminate the line.
                 streamed = True
-                console.print()  # Final newline
+                note = f"\n\n[The reply was cut off by an error: {type(stream_exc).__name__}]"
+                response_str += note  # not a finished answer
+                console.print(note, markup=False)
             elif getattr(stream_exc, "_praisonai_tools_ran", False):
                 raise  # a second run would repeat the finished tools
             else:
