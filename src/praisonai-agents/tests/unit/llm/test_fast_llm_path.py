@@ -901,11 +901,44 @@ def test_instrumented_sdk_keeps_the_sdk_route_until_removed(monkeypatch, transpo
         server.close()
 
 
+def test_a_context_manager_around_an_sdk_method_keeps_the_sdk_route(monkeypatch):
+    import contextlib
+    from openai.resources.chat.completions import Completions
+
+    @contextlib.contextmanager
+    def span():
+        yield
+
+    assert not _fast_client._sdk_patched()
+    with monkeypatch.context() as patched:
+        patched.setattr(Completions, "create", span()(Completions.create))
+        assert _fast_client._sdk_patched()
+    assert not _fast_client._sdk_patched()
+
+
+def test_a_base_class_added_later_is_noticed_and_forgotten():
+    from openai.resources.chat.completions import Completions
+
+    class Traced:
+        def _post(self, *args, **kwargs):
+            raise AssertionError
+
+    assert not _fast_client._sdk_patched()
+    bases = Completions.__bases__
+    try:
+        Completions.__bases__ = (Traced, *bases)
+        assert _fast_client._sdk_patched()
+    finally:
+        Completions.__bases__ = bases
+    assert not _fast_client._sdk_patched()
+
+
 @pytest.mark.parametrize("target,name,value", [
     ("openai", "OpenAI", MagicMock()), ("openai", "OpenAI", lambda **kw: None),
     ("openai.resources.chat.completions.Completions", "with_raw_response", types.SimpleNamespace()),
     ("openai.resources.chat.completions.Completions", "with_raw_response", MagicMock()),
     ("openai.OpenAI", "post", staticmethod(lambda *a, **kw: None)),
+    ("openai.resources.chat.completions.Completions", "create", type("Fake", (), {})),
     ("openai.resources.chat.completions.Completions", "create", MagicMock())])
 def test_replaced_sdk_parts_are_noticed_and_forgotten(monkeypatch, target, name, value):
     import openai.resources.chat.completions  # noqa: F401
