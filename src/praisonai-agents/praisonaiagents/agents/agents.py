@@ -387,6 +387,26 @@ def _resolve_coroutine_sync(coro):
 _TERMINAL_ATTEMPT = object()
 
 
+def _agent_tool_runs(task):
+    """Tools the task's agent has ever started; a change means this attempt ran one."""
+    return getattr(getattr(task, "agent", None), "_tool_run_count", 0)
+
+
+def _is_terminal_turn_error(exc) -> bool:
+    """Whether a failed turn must not be started again, raised or swallowed."""
+    from ..errors import LLMError, ToolExecutionError
+    from ..llm import LLMResponseError
+    from ..llm.error_classifier import is_replay_unsafe_chain
+
+    provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
+    return (
+        provider_response
+        or isinstance(exc, (LLMError, LLMResponseError))
+        or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
+        or is_replay_unsafe_chain(exc)
+    )
+
+
 class _TaskStopped(Exception):
     """Internal control-flow signal raised when a failed task stops the team."""
 
@@ -1878,7 +1898,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         Shared by run_task (sync) and arun_task (async) so the lifecycle hooks
         and variable propagation stay consistent across both paths.
         """
-        task._last_agent_error = None
+        task._last_agent_error = task._last_error = None
         if self.on_task_start:
             try:
                 self.on_task_start(task, task_id)
@@ -2199,48 +2219,67 @@ class AgentTeam(SpawnAnnounceProtocol):
         return bool(getattr(task, 'skip_on_failure', False)) or \
             getattr(task, 'on_error', 'stop') == 'continue'
 
-    def _handle_task_attempt_error(self, task_id, task, exc: Exception):
-        from ..errors import BudgetExceededError, LLMError, ToolExecutionError
-        from ..llm import LLMResponseError
-        from ..llm.error_classifier import is_replay_unsafe_chain
+    def _handle_task_attempt_error(self, task_id, task, exc: Exception, tool_ran=False):
+        from ..errors import BudgetExceededError
 
         if isinstance(exc, (BudgetExceededError, InterruptedError)):
             raise exc
 
-        provider_response = getattr(exc, "status_code", None) is not None and hasattr(exc, "response")
-        terminal = (
-            provider_response
-            or isinstance(exc, (LLMError, LLMResponseError))
-            or (isinstance(exc, ToolExecutionError) and not exc.is_retryable)
-            or is_replay_unsafe_chain(exc)
-        )
-        if terminal:
+        if _is_terminal_turn_error(exc):
             # A task can permit the team to continue without replaying the
             # failed turn. Provider retry policy still belongs to the model.
             if not (self._should_continue_on_dep_failure(task_id) or self._graceful_dependents(task)):
                 raise exc
-            task._last_agent_error = exc
-            task._last_error = exc
-            task.status = "failed"
-            return _TERMINAL_ATTEMPT
+            return self._end_attempts(task, exc)
 
-        task._last_error = exc
         logger.warning(f"Task {task_id} attempt failed: {exc}")
+        if tool_ran:
+            return self._end_attempts(task, exc)
+        task._last_error = exc
+        return None
+
+    @staticmethod
+    def _end_attempts(task, exc):
+        """Fail the task with ``exc`` and tell the attempt loop not to try again."""
+        task._last_agent_error = task._last_error = exc
+        task.status = "failed"
+        return _TERMINAL_ATTEMPT
+
+    def _check_attempt_output(self, task, task_output, tool_ran):
+        """Retry an attempt without output only if its turn is safe to start again.
+
+        The agent returns None for a failed LLM call instead of raising, so the
+        terminal rule is applied here to the error it kept. A new turn would
+        also repeat any tool this one ran.
+        """
+        if task_output is not None:
+            return task_output
+        error = task._last_agent_error
+        if tool_ran or (error is not None and _is_terminal_turn_error(error)):
+            return self._end_attempts(task, error or RuntimeError(
+                "Agent did not produce any output after running a tool; "
+                "not retried, because that would run the tool again."
+            ))
+        task._last_error = error
         return None
 
     def _attempt_execute_task(self, task_id, task):
         """Run one sync attempt of ``task_id``, turning non-fatal errors into retries."""
+        runs = _agent_tool_runs(task)
         try:
-            return self.execute_task(task_id)
+            task_output = self.execute_task(task_id)
         except Exception as exc:
-            return self._handle_task_attempt_error(task_id, task, exc)
+            return self._handle_task_attempt_error(task_id, task, exc, _agent_tool_runs(task) != runs)
+        return self._check_attempt_output(task, task_output, _agent_tool_runs(task) != runs)
 
     async def _aattempt_execute_task(self, task_id, task):
         """Run one async attempt of ``task_id``, turning non-fatal errors into retries."""
+        runs = _agent_tool_runs(task)
         try:
-            return await self.aexecute_task(task_id)
+            task_output = await self.aexecute_task(task_id)
         except Exception as exc:
-            return self._handle_task_attempt_error(task_id, task, exc)
+            return self._handle_task_attempt_error(task_id, task, exc, _agent_tool_runs(task) != runs)
+        return self._check_attempt_output(task, task_output, _agent_tool_runs(task) != runs)
 
     def _graceful_dependents(self, failed_task) -> set[int]:
         """Return the direct dependents that opted into continuing."""
@@ -2646,10 +2685,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             result_tasks = self.tasks
 
         # Get results
-        results = {
-            "task_status": {tid: getattr(t, "status", "not started") for tid, t in result_tasks.items()},
-            "task_results": {task_id: self.get_task_result(task_id, result_tasks) for task_id in result_tasks}
-        }
+        results = self._collect_results(result_tasks)
         
         # By default, return only the final agent's response
         if not return_dict and not getattr(self, "_team_stopped", False):
@@ -2929,6 +2965,19 @@ class AgentTeam(SpawnAnnounceProtocol):
             return source[task_id].result
         return None
 
+    def _collect_results(self, tasks):
+        """Results dict of a run; ``task_errors`` holds why each failed task failed."""
+        errors = {
+            tid: getattr(t, "_last_error", None)
+            for tid, t in tasks.items() if getattr(t, "status", None) == "failed"
+        }
+        return {
+            "task_status": {tid: getattr(t, "status", "not started") for tid, t in tasks.items()},
+            "task_results": {tid: self.get_task_result(tid, tasks) for tid in tasks},
+            # Text, so the dict stays JSON-friendly; the exception is on the task.
+            "task_errors": {tid: f"{type(e).__name__}: {e}" for tid, e in errors.items() if e is not None},
+        }
+
     def get_task_details(self, task_id):
         if task_id in self.tasks:
             return str(self.tasks[task_id])
@@ -3207,10 +3256,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             result_tasks = self.tasks
 
         # Get results
-        results = {
-            "task_status": {tid: getattr(t, "status", "not started") for tid, t in result_tasks.items()},
-            "task_results": {task_id: self.get_task_result(task_id, result_tasks) for task_id in result_tasks}
-        }
+        results = self._collect_results(result_tasks)
         
         # By default, return only the final agent's response
         if not return_dict and not getattr(self, "_team_stopped", False):
@@ -3294,7 +3340,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._task_variable_publications = None
         for task in self.tasks.values():
             task.status = "not started"
-            task.result = None
+            task.result = task._last_error = None
             task.validation_feedback = None
             task.non_fatal_errors = []
             if hasattr(task, "retry_count"):
@@ -3331,7 +3377,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             propagated = getattr(self, "_propagated_variables", {})
             for task_id, task in self.tasks.items():
                 task.status = "not started"
-                task.result = None
+                task.result = task._last_error = None
                 task.validation_feedback = None
                 task.non_fatal_errors = []
                 if hasattr(task, "retry_count"):
