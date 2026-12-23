@@ -1034,7 +1034,7 @@ def test_pending_import_hook_on_the_sdk_keeps_the_sdk_route(tmp_path, hooked):
     assert done.stdout.strip() == expected, done.stderr[-2000:]
 
 
-_SDK_MODULES = ("openai", "httpx", "httpx2")
+_SDK_MODULES = ("openai", "httpx", "httpx2", "httpcore", "httpcore2")
 
 
 @pytest.fixture
