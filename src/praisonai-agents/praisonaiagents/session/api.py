@@ -165,6 +165,8 @@ class Session:
         if self._memory is None:
             from ..memory.memory import Memory
             self._memory = Memory(config=self.memory_config)
+            # search_memory() is scoped to this user, so direct writes must carry the id too.
+            self._memory.owner_id = self.user_id
         return self._memory
 
     @property
@@ -676,8 +678,8 @@ class Session:
             List of memory results
         """
         if memory_type == "short":
-            return self.memory.search_short_term(query, limit=limit)
-        return self.memory.search_long_term(query, limit=limit)
+            return self.memory.search_short_term(query, limit=limit, user_id=self.user_id)
+        return self.memory.search_long_term(query, limit=limit, user_id=self.user_id)
 
     def add_knowledge(self, source: str) -> None:
         """
@@ -699,7 +701,9 @@ class Session:
         Returns:
             List of knowledge results
         """
-        return self.knowledge.search(query, agent_id=self.session_id, limit=limit)
+        return self.knowledge.search(
+            query, user_id=self.user_id, agent_id=self.session_id, limit=limit
+        )
 
     def clear_memory(self, memory_type: str = "all") -> None:
         """
