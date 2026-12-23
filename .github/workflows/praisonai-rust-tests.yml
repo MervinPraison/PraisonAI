@@ -42,7 +42,7 @@ jobs:
         with:
           workspaces: src/praisonai-rust
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   # Only the crates that are clean. `praisonai` still has warnings.
   clippy:

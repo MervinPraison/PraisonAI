@@ -13,7 +13,7 @@
 mod commands;
 mod output;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::num::NonZeroU64;
 use std::process::ExitCode;
 
@@ -96,9 +96,12 @@ fn init_logging(verbose: bool) {
         Ok(directives) if !directives.trim().is_empty() => EnvFilter::new(directives),
         _ => EnvFilter::new(default),
     };
+    // Colours are for people: no escape codes in files, nor if NO_COLOR is set.
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal() && !no_color)
         // Reporting a failed write uses `eprintln!`, which panics on a closed stderr.
         .log_internal_errors(false)
         .init();

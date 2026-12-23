@@ -191,6 +191,7 @@ async fn logs_go_to_stderr_and_rust_log_decides_about_them() {
     command.env("RUST_LOG", "trace");
     let output = finish(command.spawn().unwrap()).await;
     assert!(err(&output).contains("TRACE"), "{}", err(&output));
+    assert!(!err(&output).contains('\u{1b}'), "colour codes in a pipe");
     assert!(!err(&output).contains(KEY));
     assert_eq!(out(&output), "gpt-6-luna heard: hello\n");
 }
