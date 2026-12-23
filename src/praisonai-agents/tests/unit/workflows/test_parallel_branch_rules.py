@@ -2,8 +2,8 @@
 
 1. ``chat()`` returning None (a failed model call) fails a nested step and the
    run, as it already did for a plain sequential step.
-2. Every ``parallel()`` branch gets the default prompt a plain agent would get
-   in the block's place, not one picked by its branch number.
+2. Every ``parallel()`` branch gets the same default prompt, not one picked by
+   its branch number: the input, plus the previous output when there is one.
 """
 
 import pytest
@@ -48,6 +48,23 @@ def test_partial_ok_stops_when_no_branch_produced_anything():
     result = _run(parallel([_Agent("b0", ok=False), _Agent("b1", ok=False)]), after)
     assert result["status"] == "failed"
     assert after.prompts == []
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda a: loop(a, over="items"),
+    lambda a: loop(a, over="items", parallel=True),
+    lambda a: parallel([a, _Agent("peer", ok=False)]),
+], ids=["loop", "parallel_loop", "parallel"])
+def test_a_nested_pattern_with_no_output_is_no_partial_result(wrap):
+    """Its joined text ("None\\nNone") must not pass for a real answer."""
+    after = _Agent("after")
+    result = _run(parallel([wrap(_Agent("b0", ok=False)), wrap(_Agent("b1", ok=False))]),
+                  after, items=["x", "y"])
+    assert result["status"] == "failed"
+    assert after.prompts == []
+
+    _run(parallel([wrap(_Agent("bad", ok=False)), _Agent("good")]), after, items=["x", "y"])
+    assert after.prompts == ["good-out"]
 
 
 @pytest.mark.parametrize("mode", ["fail_all", "fail_fast"])
@@ -106,32 +123,64 @@ def test_first_parallel_sends_the_input_to_every_branch():
     assert _prompts(agents) == [["INPUT"]] * 3
 
 
-def test_mid_flow_parallel_matches_a_plain_agent_in_that_place():
-    plain, agents = _Agent("plain"), _three()
-    _run(_Agent("first"), plain)
+BOTH = "INPUT\n\nContext from previous step:\nfirst-out"
+
+
+def test_mid_flow_every_branch_gets_the_input_and_the_previous_output():
+    """Branch 1 always did; no branch may lose the user's request."""
+    agents = _three()
     _run(_Agent("first"), parallel(agents))
-    assert plain.prompts == ["first-out"]
-    assert _prompts(agents) == [plain.prompts] * 3
+    assert _prompts(agents) == [[BOTH]] * 3
+
+
+def test_readme_flow_shows_the_ticket_to_reviewer_and_tester():
+    bug, reviewer, tester = _Agent("bug"), _Agent("reviewer"), _Agent("tester")
+    _run(_Agent("classifier"), route({"default": [bug]}), parallel([reviewer, tester]))
+    want = "INPUT\n\nContext from previous step:\nbug-out"
+    assert reviewer.prompts == tester.prompts == [want]
+
+
+def test_specialized_branches_process_only_the_previous_output():
+    """A text-to-speech branch must not read the user's request aloud too."""
+    class AudioAgent:
+        name = "voice"
+
+        def __init__(self):
+            self.spoken = []
+
+        def speech(self, text, **kwargs):
+            self.spoken.append(text)
+            return "file.mp3"
+
+    voices = [AudioAgent(), AudioAgent()]
+    _run(_Agent("first"), parallel(voices))
+    assert [v.spoken for v in voices] == [["first-out"]] * 2
 
 
 @pytest.mark.parametrize("wrap", [
     lambda s: route({"default": [s]}),
     lambda s: when("1 == 1", then_steps=[s]),
-    lambda s: repeat(s, max_iterations=2),
     lambda s: loop(s, over="items"),
     lambda s: loop(s, over="items", parallel=True),
     lambda s: parallel([s]),
-], ids=["route", "when", "repeat", "loop", "parallel_loop", "parallel"])
+], ids=["route", "when", "loop", "parallel_loop", "parallel"])
 @pytest.mark.parametrize("before", [False, True], ids=["first", "mid_flow"])
-def test_nested_parallel_matches_a_plain_agent_in_that_place(wrap, before):
+def test_nested_parallel_matches_a_plain_agent_leading_that_pattern(wrap, before):
     lead = [_Agent("first")] if before else []
-    # Same name, so an iteration that feeds its output back sees equal text.
+    # Same name, so an item that sees the previous item's output sees equal text.
     plain, branch = _Agent("same"), _Agent("same")
     silent = Task(name="silent", handler=lambda ctx: StepResult(output=None), max_retries=0)
     silent.should_run = lambda ctx: False
     _run(*lead, wrap(plain), items=["x", "y"])
     _run(*lead, wrap(parallel([silent, branch])), items=["x", "y"])
     assert plain.prompts and sorted(branch.prompts) == sorted(plain.prompts)
+
+
+def test_repeated_parallel_keeps_showing_the_input_to_every_branch():
+    agents = [_Agent("a"), _Agent("b")]
+    _run(repeat(parallel(agents), max_iterations=2))
+    again = "INPUT\n\nContext from previous step:\na-out\n---\nb-out"
+    assert _prompts(agents) == [["INPUT", again]] * 2
 
 
 def test_no_agent_is_sent_the_bare_placeholder_after_an_empty_step():
@@ -158,7 +207,7 @@ steps:
 
 
 @pytest.mark.parametrize("lead, default", [
-    ("", "INPUT"), ("  - agent: lead\n", "lead-out"),
+    ("", "INPUT"), ("  - agent: lead\n", "INPUT\n\nContext from previous step:\nlead-out"),
 ], ids=["first", "mid_flow"])
 def test_yaml_branches_share_the_default_and_keep_explicit_actions(monkeypatch, lead, default):
     from praisonaiagents import Agent

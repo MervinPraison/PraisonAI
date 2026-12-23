@@ -400,6 +400,23 @@ def _produced_nothing(step: Any, output: Any) -> bool:
     )
 
 
+# Agents run through their own method (speech, generate, extract, research), not
+# chat(). Their default prompt is the data to process, not a conversation.
+_SPECIALIZED_AGENTS = frozenset(
+    {"AudioAgent", "VideoAgent", "ImageAgent", "OCRAgent", "DeepResearchAgent"}
+)
+
+
+def _branch_prompt_position(step: Any, block_position: int) -> int:
+    """Position that picks a Parallel branch's default prompt.
+
+    Every chat branch is prompted like the first step of any other pattern: the
+    workflow input plus the previous output. A specialized agent takes only the
+    previous output when there is one, so it never reads the request aloud, say.
+    """
+    return block_position if type(step).__name__ in _SPECIALIZED_AGENTS else 0
+
+
 def _nested_record(name: str, output: Any, failure: Optional[dict] = None) -> dict:
     """Result entry for a step run by a pattern.
 
@@ -423,6 +440,18 @@ def _nested_failure(pattern_result: dict) -> Optional[str]:
     """
     reasons = [r["error"] for r in pattern_result.get("steps") or [] if r.get("error")]
     return "; ".join(dict.fromkeys(reasons)) or None
+
+
+def _nested_output(pattern_result: dict) -> Any:
+    """Output of a nested loop/parallel, or None when it failed with none at all.
+
+    Joining only missing outputs gives text such as "None\nNone", which the
+    enclosing pattern would take for a real answer.
+    """
+    steps = pattern_result.get("steps") or []
+    if pattern_result.get("failed") and all(r.get("output") is None for r in steps):
+        return None
+    return pattern_result.get("output", "")
 
 
 def _substitute_action_variables(
@@ -2081,8 +2110,7 @@ class AgentFlow:
             elif isinstance(step, Parallel):
                 # Parallel execution
                 parallel_result = self._execute_parallel(
-                    step, previous_output, input, all_variables, model, verbose, stream, _replay_index=i,
-                    position=i,
+                    step, previous_output, input, all_variables, model, verbose, stream, _replay_index=i
                 )
                 results.extend(parallel_result["steps"])
                 previous_output = parallel_result["output"]
@@ -3258,8 +3286,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         """Normalize a single step to Task.
 
         ``position`` picks an Agent's default prompt when it differs from
-        ``index``: a Parallel branch is numbered by branch but prompted like a
-        plain agent standing where the Parallel block stands.
+        ``index``: a Parallel branch is numbered by branch, but its prompt must
+        not depend on that number (see :func:`_branch_prompt_position`).
         
         Supports:
         - Task objects (passed through)
@@ -3522,7 +3550,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
             )
             return {
                 "step": f"loop_{index}",
-                "output": loop_result.get("output", ""),
+                "output": _nested_output(loop_result),
                 # Propagate a nested stop request so an on_error="stop" step
                 # inside the loop halts the enclosing workflow, not just the loop.
                 "stop": loop_result.get("stop", False),
@@ -3533,12 +3561,11 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         if isinstance(step, Parallel):
             parallel_result = self._execute_parallel(
-                step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index,
-                position=index if position is None else position,
+                step, previous_output, input, all_variables, model, verbose, stream, depth=depth+1, _replay_index=index
             )
             return {
                 "step": f"parallel_{index}",
-                "output": parallel_result.get("output", ""),
+                "output": _nested_output(parallel_result),
                 # Propagate a nested stop request so an on_error="stop" step
                 # inside the parallel block halts the enclosing workflow.
                 "stop": parallel_result.get("stop", False),
@@ -4190,17 +4217,10 @@ CONCISE SUMMARY:"""
         model: str,
         verbose: bool,
         stream: bool = True,
-        depth: int = 0,
-        position: Optional[int] = None,
+        depth: int = 0
     ) -> Dict[str, Any]:
-        """Execute steps in parallel using ThreadPoolExecutor.
-
-        ``position`` is where this block stands in its enclosing sequence. Every
-        branch gets the default prompt a plain agent would get there.
-        """
+        """Execute steps in parallel using ThreadPoolExecutor."""
         import concurrent.futures
-        if position is None:
-            position = 0 if previous_output is None else 1
         
         results = []
         outputs = []
@@ -4302,7 +4322,7 @@ CONCISE SUMMARY:"""
                     try:
                         return self._execute_single_step_internal(
                             step, opt_prev, input, branch_vars, model, False, idx, stream, depth=depth+1,
-                            position=position,
+                            position=_branch_prompt_position(step, 1 if opt_prev else 0),
                         )
                     finally:
                         _BRANCH_AGENTS.reset(token)

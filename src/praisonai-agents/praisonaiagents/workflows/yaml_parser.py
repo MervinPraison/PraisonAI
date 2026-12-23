@@ -16,7 +16,7 @@ from pathlib import Path
 from .._logging import get_logger
 from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
-from .workflows import Workflow, route, parallel, loop, repeat, Include, include
+from .workflows import Workflow, route, parallel, loop, repeat, Include, include, _branch_prompt_position
 from ..task.task import Task
 
 logger = get_logger(__name__)
@@ -949,7 +949,7 @@ class YAMLWorkflowParser:
         """Bind step settings to a Task while retaining the configured agent.
 
         ``position`` picks the default prompt when it differs from ``index``
-        (a parallel branch is prompted by where its parallel block stands).
+        (a parallel branch's prompt must not depend on its branch number).
         """
         agent_id = step_data["agent"]
         if agent_id not in self._agents:
@@ -1097,7 +1097,10 @@ class YAMLWorkflowParser:
         parallel_steps = []
         for item in parallel_config:
             if isinstance(item, dict) and item.get('agent') in self._agents:
-                parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=index))
+                parallel_steps.append(self._parse_agent_step(
+                    item, len(parallel_steps),
+                    position=_branch_prompt_position(self._agents[item['agent']], index),
+                ))
 
         # Forward optional fan-out controls so YAML has parity with the Python
         # API. context defaults to "full" (exact pass-through, no data loss);
