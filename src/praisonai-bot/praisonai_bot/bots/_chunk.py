@@ -205,9 +205,8 @@ def _split_fence_block(
     # Reserve room for the wrapping fences on each emitted piece.
     wrapper = f"{marker}{reopen}\n\n{' ' * len(marker)}{fence}"
     inner_cap = max_length - _calculate_length(wrapper, length_unit)
-    if inner_cap < 2:
-        # The opening line alone fills the cap, so it cannot be repeated. One
-        # character can take two UTF-16 units.
+    if inner_cap < 1:
+        # The opening line alone fills the cap, so it cannot be repeated.
         return _split_long_paragraph(text, max_length, length_unit)
 
     # Body excludes the opening fence and a trailing closing fence if present.
@@ -216,13 +215,14 @@ def _split_fence_block(
         body_lines = body_lines[:-1]
     body = "\n".join(body_lines)
 
-    pieces = [piece for piece in _split_lines(body, inner_cap, length_unit) if piece]
-    if not pieces:
-        # An empty block; callers expect at least one chunk.
-        return _split_long_paragraph(text, max_length, length_unit)
+    # Callers expect at least one chunk, also for an empty block.
+    pieces = [p for p in _split_lines(body, inner_cap, length_unit) if p] or [""]
     blocks = [f"{reopen}\n{piece}\n{fence}" for piece in pieces]
     if marker:
         blocks[0] = f"{marker}{reopen}\n{pieces[0]}\n{' ' * len(marker)}{fence}"
+    if any(_calculate_length(block, length_unit) > max_length for block in blocks):
+        # One character can take two UTF-16 units where only one is left.
+        return _split_long_paragraph(text, max_length, length_unit)
     return blocks
 
 

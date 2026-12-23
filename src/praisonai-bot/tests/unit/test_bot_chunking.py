@@ -238,10 +238,13 @@ class TestEnforceHardCap:
         result = self._cap(["```\n" + "\n".join(lines) + "\n```"], 20)
         assert "".join(p[len("```\n"):-len("\n```")] for p in result).count(" ") == 12
 
-    def test_empty_fence_over_the_cap_returns_chunks(self):
+    def test_empty_fence_over_the_cap_returns_an_empty_fence(self):
         """Callers use the first chunk, so there is always one."""
-        result = self._cap(["```\n" + "`" * 200], 100)
-        assert result and all(len(piece) <= 100 for piece in result)
+        assert self._cap(["```\n" + "`" * 200], 100) == ["```\n\n```"]
+
+    def test_fence_with_room_for_one_character_stays_balanced(self):
+        """The pieces are fences as long as every character fits."""
+        assert self._cap(["```\nab\n```"], 9) == ["```\na\n```", "```\nb\n```"]
 
     @pytest.mark.parametrize("unit", ["codepoints", "utf16"])
     def test_split_lines_fill_each_piece(self, unit):
