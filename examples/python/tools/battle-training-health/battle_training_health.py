@@ -19,7 +19,9 @@ from typing import Any
 
 API = "https://api.battle.training"
 MAX_SOURCE_BYTES = 256 * 1024
+MAX_RESPONSE_BYTES = 1024 * 1024
 _FORBIDDEN = ("fetch(", "XMLHttpRequest", "eval(", "Function(", "require(", "import(")
+_MISSING = object()
 
 
 def _validate_redirect_url(newurl: str) -> None:
@@ -63,7 +65,10 @@ def _get_json(path: str, timeout: float = 10.0) -> Any:
         headers={"Accept": "application/json", "Accept-Encoding": "identity"},
     )
     with _OPENER.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        body = resp.read(MAX_RESPONSE_BYTES + 1)
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"response exceeds {MAX_RESPONSE_BYTES} byte cap")
+    return json.loads(body.decode("utf-8"))
 
 
 def bot_context(name: str) -> dict[str, Any]:
@@ -92,6 +97,56 @@ def bot_context(name: str) -> dict[str, Any]:
     }
 
 
+def _strip_js_comments(source: str) -> str:
+    """Blank out // and /* */ comments, leaving strings untouched.
+
+    Keeps newlines so positions stay roughly aligned. A hook or a
+    forbidden token mentioned only in a comment must neither satisfy
+    a required-hook check nor fail the forbidden-token check.
+    """
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(source[i])
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        elif ch == "/" and nxt == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.extend("  ")
+            i += 2
+            while i < n and source[i:i + 2] != "*/":
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.extend("  ")
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+# A hook assigned a literal (draft: 42, tick: "x", hello: {}) is present
+# but not callable; a function, arrow, or bare identifier reference is.
+_NON_FUNCTION = r"""(?:null|undefined|true|false|-?\d|['"`]|\[|\{)"""
+
+
 def preflight_controller(source: str) -> dict[str, Any]:
     """Offline static checks for a controller before upload. No execution."""
     if not isinstance(source, str):
@@ -100,23 +155,28 @@ def preflight_controller(source: str) -> dict[str, Any]:
     warnings: list[str] = []
     size = len(source.encode("utf-8"))
     if size > MAX_SOURCE_BYTES:
+        # Fail fast: no regex scans over an oversized source.
         issues.append(f"source {size} bytes exceeds {MAX_SOURCE_BYTES} byte cap")
+        return {"ok": False, "bytes": size, "issues": issues, "warnings": warnings}
+    code = _strip_js_comments(source)
     # hello()/tick() are required; draft() is optional (default squad plays).
     for hook in ("hello", "tick"):
-        if not re.search(rf"\b{hook}\s*\(", source):
+        if re.search(rf"\b{hook}\s*[:=]\s*{_NON_FUNCTION}", code):
+            issues.append(f"{hook} is not a function; define {hook}()")
+        elif not re.search(rf"\b{hook}\s*\(", code):
             issues.append(f"missing {hook}() hook")
     # draft absent = warning (default squad); draft present but broken
     # (null/undefined/non-function, or empty body) = issue, not a pass.
-    if re.search(r"\bdraft\s*[:=]\s*(null|undefined)\b", source):
-        issues.append("draft is null/undefined; remove it or define draft()")
-    elif not re.search(r"\bdraft\s*\(", source):
+    if re.search(rf"\bdraft\s*[:=]\s*{_NON_FUNCTION}", code):
+        issues.append("draft is not a function; remove it or define draft()")
+    elif not re.search(r"\bdraft\s*\(", code):
         warnings.append("no draft() hook; the default squad will play")
-    elif re.search(r"\bdraft\s*\([^)]*\)\s*\{\s*\}", source):
+    elif re.search(r"\bdraft\s*\([^)]*\)\s*\{\s*\}", code):
         issues.append("draft() has an empty body; return a squad or remove it")
     for token in _FORBIDDEN:
-        if token in source:
+        if token in code:
             issues.append(f"forbidden token in sandbox: {token}")
-    if "Math.random" in source:
+    if "Math.random" in code:
         issues.append("Math.random is non-deterministic; prefer seeded RNG")
     return {"ok": not issues, "bytes": size, "issues": issues, "warnings": warnings}
 
@@ -133,11 +193,17 @@ def _record_result(record: dict[str, Any], side: int) -> str:
     result = record.get("result")
     if isinstance(result, str) and result in ("win", "loss", "draw"):
         return result
+    # winner may sit under "result" (official replay) or at top level.
     if isinstance(result, dict) and "winner" in result:
         winner = result["winner"]
+    elif "winner" in record:
+        winner = record["winner"]
+    else:
+        winner = _MISSING
+    if winner is not _MISSING:
         if winner is None:
             return "draw"
-        if winner in (0, 1):
+        if type(winner) is int and winner in (0, 1):
             return "win" if winner == side else "loss"
     raise ValueError(f"unrecognized replay record format: keys={sorted(record)}")
 
