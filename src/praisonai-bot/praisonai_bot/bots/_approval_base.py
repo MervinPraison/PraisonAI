@@ -56,6 +56,16 @@ def normalize_approvers(
     return {str(a).strip() for a in allowed_approvers if str(a).strip()}
 
 
+def finalize_chat_approval_decision(request: Any, decision: Any) -> Any:
+    """Apply fail-closed truncation policy before returning an approval decision."""
+    try:
+        from praisonaiagents.approval.utils import block_approval_when_display_truncated
+
+        return block_approval_when_display_truncated(request, decision)
+    except ImportError:
+        return decision
+
+
 def is_authorized_actor(
     actor: Optional[str],
     allowed_approvers: Optional[Set[str]],

@@ -32,6 +32,7 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    finalize_chat_approval_decision,
     is_authorized_actor,
     normalize_approvers,
     sync_wrapper,
@@ -152,6 +153,13 @@ class DiscordApproval(DurableApprovalMixin):
 
         await self._persist_pending(request, self._timeout)
 
+        try:
+            from praisonaiagents.approval.utils import annotate_approval_display_context
+
+            annotate_approval_display_context(request)
+        except ImportError:
+            pass
+
         channel_id = self._channel_id
         if not channel_id:
             decision = ApprovalDecision(
@@ -221,13 +229,22 @@ class DiscordApproval(DurableApprovalMixin):
             "low": 0x00FF00,
         }
 
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"`{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "_(none)_"
+        try:
+            from praisonaiagents.approval.utils import build_approval_argument_preview
+
+            preview = build_approval_argument_preview(
+                request.arguments,
+                none_label="_(none)_",
+                line_template="`{key}`: `{value}`",
+            )
+            args_text = "\n".join(preview.lines)
+            if preview.truncated:
+                args_text += (
+                    f"\n\n⚠️ Arguments shortened — yes/approve will be rejected. "
+                    f"Digest `{preview.args_digest}`."
+                )
+        except ImportError:
+            args_text = "_(none)_"
 
         fields = [
             {"name": "Tool", "value": f"`{request.tool_name}`", "inline": True},
@@ -309,11 +326,14 @@ class DiscordApproval(DurableApprovalMixin):
                     kw = classify_keyword(text)
 
                     if kw == "approve":
-                        return ApprovalDecision(
-                            approved=True,
-                            reason=f"Approved via Discord by {username}",
-                            approver=user_id,
-                            metadata={"platform": "discord", "message_id": msg.get("id")},
+                        return finalize_chat_approval_decision(
+                            request,
+                            ApprovalDecision(
+                                approved=True,
+                                reason=f"Approved via Discord by {username}",
+                                approver=user_id,
+                                metadata={"platform": "discord", "message_id": msg.get("id")},
+                            ),
                         )
                     if kw == "deny":
                         return ApprovalDecision(
@@ -332,17 +352,20 @@ class DiscordApproval(DurableApprovalMixin):
                                 arguments=request.arguments,
                                 risk_level=request.risk_level,
                             )
-                            return ApprovalDecision(
-                                approved=llm_result["approved"],
-                                reason=llm_result["reason"],
-                                approver=user_id,
-                                modified_args=llm_result.get("modified_args", {}),
-                                metadata={
-                                    "platform": "discord",
-                                    "message_id": msg.get("id"),
-                                    "llm_classified": True,
-                                    "original_text": text,
-                                },
+                            return finalize_chat_approval_decision(
+                                request,
+                                ApprovalDecision(
+                                    approved=llm_result["approved"],
+                                    reason=llm_result["reason"],
+                                    approver=user_id,
+                                    modified_args=llm_result.get("modified_args", {}),
+                                    metadata={
+                                        "platform": "discord",
+                                        "message_id": msg.get("id"),
+                                        "llm_classified": True,
+                                        "original_text": text,
+                                    },
+                                ),
                             )
                         except Exception as llm_err:
                             logger.warning(f"LLM classification failed: {llm_err}")

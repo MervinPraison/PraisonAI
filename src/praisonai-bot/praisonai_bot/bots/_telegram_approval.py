@@ -33,6 +33,7 @@ from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
     DurableApprovalMixin,
     classify_keyword,
+    finalize_chat_approval_decision,
     classify_with_llm,
     is_authorized_actor,
     normalize_approvers,
@@ -140,6 +141,13 @@ class TelegramApproval(DurableApprovalMixin):
 
         await self._persist_pending(request, self._timeout)
 
+        try:
+            from praisonaiagents.approval.utils import annotate_approval_display_context
+
+            self._approval_preview = annotate_approval_display_context(request)
+        except ImportError:
+            self._approval_preview = None
+
         chat_id = self._chat_id
         if not chat_id:
             decision = ApprovalDecision(
@@ -212,13 +220,24 @@ class TelegramApproval(DurableApprovalMixin):
         }
         emoji = risk_emoji.get(request.risk_level, "⚪")
 
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"  `{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "  _(none)_"
+        try:
+            from praisonaiagents.approval.utils import build_approval_argument_preview
+
+            preview = build_approval_argument_preview(request.arguments)
+        except ImportError:
+            preview = None
+
+        if preview is not None:
+            args_text = "\n".join(preview.lines)
+            truncated_note = ""
+            if preview.truncated:
+                truncated_note = (
+                    f"\n\n⚠️ _Arguments shortened — Approve disabled. "
+                    f"Digest `{preview.args_digest}`_"
+                )
+        else:
+            args_text = "  _(none)_"
+            truncated_note = ""
 
         agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
 
@@ -226,12 +245,19 @@ class TelegramApproval(DurableApprovalMixin):
             f"🔒 *Tool Approval Required*\n\n"
             f"*Tool:* `{request.tool_name}`\n"
             f"*Risk:* {emoji} {request.risk_level.upper()}{agent_line}\n"
-            f"*Arguments:*\n{args_text}\n\n"
+            f"*Arguments:*\n{args_text}{truncated_note}\n\n"
             f"_Timeout: {int(self._timeout)}s_"
         )
 
     def _build_inline_keyboard(self, request) -> Dict[str, Any]:
         """Build Telegram InlineKeyboardMarkup JSON."""
+        truncated = bool((getattr(request, "context", None) or {}).get("approval_display_truncated"))
+        if truncated:
+            return {
+                "inline_keyboard": [
+                    [{"text": "❌ Deny (args not fully shown)", "callback_data": "deny"}],
+                ]
+            }
         return {
             "inline_keyboard": [
                 [
@@ -314,11 +340,14 @@ class TelegramApproval(DurableApprovalMixin):
                             }, session=session)
 
                             if cb_data == "approve":
-                                return ApprovalDecision(
-                                    approved=True,
-                                    reason=f"Approved via Telegram by @{username}",
-                                    approver=user_id,
-                                    metadata={"platform": "telegram", "message_id": message_id},
+                                return finalize_chat_approval_decision(
+                                    request,
+                                    ApprovalDecision(
+                                        approved=True,
+                                        reason=f"Approved via Telegram by @{username}",
+                                        approver=user_id,
+                                        metadata={"platform": "telegram", "message_id": message_id},
+                                    ),
                                 )
                             else:
                                 return ApprovalDecision(
@@ -353,11 +382,14 @@ class TelegramApproval(DurableApprovalMixin):
                             kw = classify_keyword(text)
 
                             if kw == "approve":
-                                return ApprovalDecision(
-                                    approved=True,
-                                    reason=f"Approved via Telegram by user {user_id}",
-                                    approver=user_id,
-                                    metadata={"platform": "telegram", "message_id": message_id},
+                                return finalize_chat_approval_decision(
+                                    request,
+                                    ApprovalDecision(
+                                        approved=True,
+                                        reason=f"Approved via Telegram by user {user_id}",
+                                        approver=user_id,
+                                        metadata={"platform": "telegram", "message_id": message_id},
+                                    ),
                                 )
                             if kw == "deny":
                                 return ApprovalDecision(
@@ -376,17 +408,20 @@ class TelegramApproval(DurableApprovalMixin):
                                         arguments=request.arguments,
                                         risk_level=request.risk_level,
                                     )
-                                    return ApprovalDecision(
-                                        approved=llm_result["approved"],
-                                        reason=llm_result["reason"],
-                                        approver=user_id,
-                                        modified_args=llm_result.get("modified_args", {}),
-                                        metadata={
-                                            "platform": "telegram",
-                                            "message_id": message_id,
-                                            "llm_classified": True,
-                                            "original_text": text,
-                                        },
+                                    return finalize_chat_approval_decision(
+                                        request,
+                                        ApprovalDecision(
+                                            approved=llm_result["approved"],
+                                            reason=llm_result["reason"],
+                                            approver=user_id,
+                                            modified_args=llm_result.get("modified_args", {}),
+                                            metadata={
+                                                "platform": "telegram",
+                                                "message_id": message_id,
+                                                "llm_classified": True,
+                                                "original_text": text,
+                                            },
+                                        ),
                                     )
                                 except Exception as llm_err:
                                     logger.warning(f"LLM classification failed: {llm_err}")

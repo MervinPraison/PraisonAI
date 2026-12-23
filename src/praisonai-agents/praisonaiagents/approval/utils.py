@@ -7,7 +7,8 @@ across the approval system.
 
 import hashlib
 import json
-from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TypeVar
 
 T = TypeVar('T')
 
@@ -20,6 +21,90 @@ def get_active_approval_turn(backend: object) -> Optional[int]:
     if turn is not None and backend is not None and getattr(turn[0], "_approval_backend", None) is backend:
         return id(turn)
     return None
+
+
+DEFAULT_CHAT_APPROVAL_ARG_PREVIEW_LEN = 100
+
+_TRUNCATED_APPROVAL_REASON = (
+    "Approval blocked: one or more tool arguments were shortened in the message. "
+    "Approve is disabled until the full payload is visible. "
+    "Full-args digest: {digest}."
+)
+
+
+@dataclass(frozen=True)
+class ApprovalArgumentPreview:
+    """Rendered approval argument lines plus truncation metadata."""
+
+    lines: List[str]
+    truncated: bool
+    args_digest: str
+
+
+def build_approval_argument_preview(
+    arguments: Optional[Dict[str, Any]],
+    *,
+    max_value_len: int = DEFAULT_CHAT_APPROVAL_ARG_PREVIEW_LEN,
+    none_label: str = "  _(none)_",
+    line_template: str = "  `{key}`: `{value}`",
+) -> ApprovalArgumentPreview:
+    """Format tool arguments for human review, marking whether any value was cut."""
+    args = arguments or {}
+    lines: List[str] = []
+    truncated = False
+    for key, value in args.items():
+        val_str = str(value)
+        if len(val_str) > max_value_len:
+            truncated = True
+            val_str = val_str[: max(0, max_value_len - 3)] + "..."
+        lines.append(line_template.format(key=key, value=val_str))
+    if not lines:
+        lines = [none_label]
+    return ApprovalArgumentPreview(
+        lines=lines,
+        truncated=truncated,
+        args_digest=hash_tool_args(args),
+    )
+
+
+def annotate_approval_display_context(
+    request: Any,
+    *,
+    max_value_len: int = DEFAULT_CHAT_APPROVAL_ARG_PREVIEW_LEN,
+) -> ApprovalArgumentPreview:
+    """Store truncation/digest flags on ``request.context`` for resolution gates."""
+    preview = build_approval_argument_preview(
+        getattr(request, "arguments", None),
+        max_value_len=max_value_len,
+    )
+    ctx = getattr(request, "context", None)
+    if not isinstance(ctx, dict):
+        ctx = {}
+        try:
+            request.context = ctx
+        except Exception:
+            ctx = {}
+    ctx["approval_display_truncated"] = preview.truncated
+    ctx["approval_args_digest"] = preview.args_digest
+    return preview
+
+
+def block_approval_when_display_truncated(request: Any, decision: Any) -> Any:
+    """Fail closed when a truncated chat preview was approved anyway (#7946)."""
+    if not getattr(decision, "approved", False):
+        return decision
+    ctx = getattr(request, "context", None) or {}
+    if not ctx.get("approval_display_truncated"):
+        return decision
+    from .protocols import ApprovalDecision
+
+    digest = str(ctx.get("approval_args_digest") or "unknown")
+    return ApprovalDecision(
+        approved=False,
+        reason=_TRUNCATED_APPROVAL_REASON.format(digest=digest),
+        approver=getattr(decision, "approver", None),
+        metadata=getattr(decision, "metadata", None),
+    )
 
 
 def hash_tool_args(arguments: Optional[Dict[str, Any]]) -> str:

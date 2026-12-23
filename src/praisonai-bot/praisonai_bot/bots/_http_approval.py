@@ -215,10 +215,13 @@ class HTTPApproval(DurableApprovalMixin):
         args_html = ""
         for k, v in arguments.items():
             val_str = html_module.escape(str(v))
-            if len(val_str) > 200:
-                val_str = val_str[:197] + "..."
             key_str = html_module.escape(str(k))
-            args_html += f"<tr><td><code>{key_str}</code></td><td><code>{val_str}</code></td></tr>"
+            args_html += (
+                f"<tr><td><code>{key_str}</code></td>"
+                f"<td><pre style=\"white-space:pre-wrap;word-break:break-all;"
+                f"margin:0;background:#2a2a4a;padding:8px;border-radius:4px\">"
+                f"{val_str}</pre></td></tr>"
+            )
 
         risk_colors = {
             "critical": "#FF0000", "high": "#FF8C00",

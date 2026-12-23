@@ -28,6 +28,7 @@ from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
     DurableApprovalMixin,
     classify_keyword,
+    finalize_chat_approval_decision,
     classify_with_llm,
     is_authorized_actor,
     normalize_approvers,
@@ -153,6 +154,13 @@ class SlackApproval(DurableApprovalMixin):
 
         await self._persist_pending(request, self._timeout)
 
+        try:
+            from praisonaiagents.approval.utils import annotate_approval_display_context
+
+            annotate_approval_display_context(request)
+        except ImportError:
+            pass
+
         channel = self._channel
         async with aiohttp.ClientSession() as session:
             if not channel:
@@ -231,14 +239,20 @@ class SlackApproval(DurableApprovalMixin):
         emoji = risk_emoji.get(request.risk_level, "⚪")
         risk_upper = request.risk_level.upper()
 
-        # Format arguments
-        args_lines = []
-        for key, value in request.arguments.items():
-            val_str = str(value)
-            if len(val_str) > 100:
-                val_str = val_str[:97] + "..."
-            args_lines.append(f"  `{key}`: `{val_str}`")
-        args_text = "\n".join(args_lines) if args_lines else "  _(none)_"
+        try:
+            from praisonaiagents.approval.utils import build_approval_argument_preview
+
+            preview = build_approval_argument_preview(request.arguments)
+            args_text = "\n".join(preview.lines)
+            truncated_note = ""
+            if preview.truncated:
+                truncated_note = (
+                    f"\n\n⚠️ _Arguments shortened — reply *no* or ask the agent to "
+                    f"split the command. Digest `{preview.args_digest}`._"
+                )
+        except ImportError:
+            args_text = "  _(none)_"
+            truncated_note = ""
 
         agent_line = f"\n*Agent:* {request.agent_name}" if request.agent_name else ""
 
@@ -246,7 +260,7 @@ class SlackApproval(DurableApprovalMixin):
             f"🔒 *Tool Approval Required*\n\n"
             f"*Tool:* `{request.tool_name}`\n"
             f"*Risk:* {emoji} {risk_upper}{agent_line}\n"
-            f"*Arguments:*\n{args_text}"
+            f"*Arguments:*\n{args_text}{truncated_note}"
         )
 
         blocks = [
@@ -261,10 +275,21 @@ class SlackApproval(DurableApprovalMixin):
                     {
                         "type": "mrkdwn",
                         "text": (
-                            f"Reply *yes* to approve or *no* to deny. "
-                            f"You can also reply with modifications "
-                            f"(e.g. _yes, but use ~/Downloads_) "
-                            f"(timeout: {int(self._timeout) if self._timeout is not None else '∞'}s)"
+                            (
+                                (
+                                    "Arguments were shortened — *yes* / Approve will be rejected. "
+                                    "Reply *no* or ask the agent to split the command. "
+                                )
+                                if (getattr(request, "context", None) or {}).get(
+                                    "approval_display_truncated"
+                                )
+                                else (
+                                    f"Reply *yes* to approve or *no* to deny. "
+                                    f"You can also reply with modifications "
+                                    f"(e.g. _yes, but use ~/Downloads_) "
+                                )
+                            )
+                            + f"(timeout: {int(self._timeout) if self._timeout is not None else '∞'}s)"
                         ),
                     }
                 ],
@@ -357,11 +382,14 @@ class SlackApproval(DurableApprovalMixin):
                     kw = classify_keyword(text)
 
                     if kw == "approve":
-                        return ApprovalDecision(
-                            approved=True,
-                            reason=f"Approved via Slack by <@{user}>",
-                            approver=user,
-                            metadata={"platform": "slack", "message_ts": msg.get("ts")},
+                        return finalize_chat_approval_decision(
+                            request,
+                            ApprovalDecision(
+                                approved=True,
+                                reason=f"Approved via Slack by <@{user}>",
+                                approver=user,
+                                metadata={"platform": "slack", "message_ts": msg.get("ts")},
+                            ),
                         )
                     if kw == "deny":
                         return ApprovalDecision(
@@ -380,17 +408,20 @@ class SlackApproval(DurableApprovalMixin):
                                 arguments=request.arguments,
                                 risk_level=request.risk_level,
                             )
-                            return ApprovalDecision(
-                                approved=llm_result["approved"],
-                                reason=llm_result["reason"],
-                                approver=user,
-                                modified_args=llm_result.get("modified_args", {}),
-                                metadata={
-                                    "platform": "slack",
-                                    "message_ts": msg.get("ts"),
-                                    "llm_classified": True,
-                                    "original_text": text,
-                                },
+                            return finalize_chat_approval_decision(
+                                request,
+                                ApprovalDecision(
+                                    approved=llm_result["approved"],
+                                    reason=llm_result["reason"],
+                                    approver=user,
+                                    modified_args=llm_result.get("modified_args", {}),
+                                    metadata={
+                                        "platform": "slack",
+                                        "message_ts": msg.get("ts"),
+                                        "llm_classified": True,
+                                        "original_text": text,
+                                    },
+                                ),
                             )
                         except Exception as llm_err:
                             logger.warning(f"LLM classification failed: {llm_err}")
