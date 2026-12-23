@@ -492,9 +492,9 @@ def _substitute_action_variables(
     Performs, in order:
     - ``{{key}}`` substitution for each key/value in ``all_variables``
     - ``{{previous_output}}`` in-place replacement when present, otherwise
-      appending a "Context from previous step" section if enabled. A prompt
-      that is only ``{{previous_output}}`` falls back to the input when there is
-      no previous output, so the model is never sent the literal placeholder
+      appending a "Context from previous step" section if enabled. With no
+      previous output it stays as written: the input is not used instead, as an
+      earlier step may have returned nothing to withhold it
     - ``{{input}}`` substitution
 
     Returns the rendered action string.
@@ -507,8 +507,6 @@ def _substitute_action_variables(
         elif append_context:
             # Auto-append context if not explicitly referenced
             action = f"{action}\n\nContext from previous step:\n{previous_output}"
-    elif append_context and action.strip() == "{{previous_output}}":
-        action = "{{input}}"
     return action.replace("{{input}}", task_input)
 
 def _extract_from_schema_echo(data: dict) -> Any:

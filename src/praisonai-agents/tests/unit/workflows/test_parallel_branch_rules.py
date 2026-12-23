@@ -138,7 +138,10 @@ def test_every_item_failing_under_continue_is_not_fed_on_as_text(make_pattern):
     task = Task(name="t", agent=_Agent("bad", ok=False), action="go", on_error="continue")
     result = _run(make_pattern(task), after, items=[1, 2])
     assert result["status"] == "failed"
-    assert after.prompts == ["INPUT"], "as after a plain step that continued with no output"
+    plain = _Agent("plain")
+    _run(task, plain, items=[1, 2])
+    assert after.prompts == plain.prompts, "as after a plain step that continued with no output"
+    assert "None" not in after.prompts[0]
 
 
 def _halt():
@@ -289,10 +292,14 @@ def test_repeated_parallel_keeps_showing_the_input_to_every_branch():
     assert _prompts(agents) == [["INPUT", again]] * 2
 
 
-def test_no_agent_is_sent_the_bare_placeholder_after_an_empty_step():
+@pytest.mark.parametrize("withheld", ["", None], ids=repr)
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+def test_an_agent_that_reads_only_the_previous_output_is_not_given_the_input(withheld, explicit):
+    """A filter step that returns nothing must not lead to the raw input being sent on."""
     agent = _Agent("a")
-    _run(Task(name="quiet", handler=lambda ctx: StepResult(output=""), max_retries=0), agent)
-    assert agent.prompts == ["INPUT"]
+    step = Task(name="t", agent=agent, action="{{previous_output}}", max_retries=0) if explicit else agent
+    _run(Task(name="filter", handler=lambda ctx: StepResult(output=withheld), max_retries=0), step)
+    assert len(agent.prompts) == 1 and "INPUT" not in agent.prompts[0]
 
 
 def _returns(value):
