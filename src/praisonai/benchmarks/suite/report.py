@@ -96,6 +96,12 @@ def _spread(xs: list) -> str:
     return f" [{_fmt(float(min(xs)), 'ms')}-{_fmt(float(max(xs)), 'ms')}]" if len(xs) > 1 else ""
 
 
+def _bad(m: dict, level: str) -> str:
+    """What the timing beside it leaves unsaid: wrong or failed replies, and runs left out of the median."""
+    bad, failed = (m.get("bad_replies") or {}).get(level), m.get("failed_runs")
+    return (f" · **{bad} wrong or failed**" if bad else "") + (f" · **{failed} failed runs left out**" if failed else "")
+
+
 def _scenarios(fws: dict) -> list[str]:
     """The opt-in scenario tables; empty when none ran (every older results file)."""
     ids = [i for i in fws if any(k in fws[i].get("metrics", {}) for k, _ in SCENARIO_ROWS + MANY_ROWS)]
@@ -109,7 +115,7 @@ def _scenarios(fws: dict) -> list[str]:
         ms = [get(i, key) for i in ids]
         if any(ms):
             L.append(f"| {name} | " + " | ".join(
-                "not run" if not m else _cell(fws[i], key, "ms") + _spread(m.get("samples") or [])
+                "not run" if not m else _cell(fws[i], key, "ms") + _spread(m.get("samples") or []) + _bad(m, "all")
                 for i, m in zip(ids, ms)) + " |")
     L.append("")
     rows = []
@@ -122,9 +128,8 @@ def _scenarios(fws: dict) -> list[str]:
                 if v is None:
                     cells.append("n/a" if (m.get("status") or "").startswith("n/a") else m.get("status", "not run")[:40])
                     continue
-                bad = m["bad_replies"][n]
                 times = f" · {v / m['ideal_ms']:.1f}x ideal" if m["ideal_ms"] else ""
-                cells.append(f"{v:,.0f}{_spread(m['samples'][n])}{times}" + (f" · **{bad} wrong or failed**" if bad else ""))
+                cells.append(f"{v:,.0f}{_spread(m['samples'][n])}{times}" + _bad(m, n))
             ideal = next(m["ideal_ms"] for m in (get(i, key) or {} for i in ids) if m.get("value"))
             rows.append(f"| {name} | {n} | {ideal:,.0f} | " + " | ".join(cells) + " |")
     if rows:
@@ -552,6 +557,9 @@ def health(b: dict, c: dict) -> list[tuple[str, str, str, str]]:
             y = (gc.get("bad_replies") or {}).get(lvl) or 0
             if y > x and "_exit" not in key:
                 out.append(("+", f"{name}: wrong or failed replies ({lvl})", str(x), str(y)))
+        fb, fc = gb.get("failed_runs") or 0, gc.get("failed_runs") or 0
+        if fc > fb and "_exit" not in key:  # left out of the median, as for the core workloads above
+            out.append(("+", f"{name}: failed runs", str(fb), str(fc)))
     vb = ((b.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
     vc = ((c.get("metrics") or {}).get("m14_throughput_tasks_per_s") or {}).get("value")
     if isinstance(vb, dict) and isinstance(vc, dict):

@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -163,3 +164,63 @@ def test_scenarios_never_run_by_default():
 def test_each_round_starts_with_another_target():
     assert [bench.rotated([1, 2, 3], r)[0] for r in range(4)] == [1, 2, 3, 1]
     assert bench.rotated([], 2) == []
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the one-shot command needs a pseudo-terminal")
+
+
+@pytest.fixture
+def oneshot(tmp_path, mock):
+    """Runs a shell script as if it were a target's one-shot command."""
+    def run(script, **kw):
+        exe = tmp_path / "venv" / "bin" / "x"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        if script:
+            exe.write_text("#!/bin/sh\n" + script)
+            exe.chmod(0o755)
+        t = type("T", (), {"dir": tmp_path, "venv": tmp_path / "venv", "cwd": tmp_path, "mock": mock,
+                           "spec": {"oneshot": ["x"]}, "base_env": lambda self: bench.env_with()})()
+        return scenarios.run_oneshot(t, "custom", tmp_path / "log", **kw)
+    return run
+
+
+@posix_only
+def test_exit_time_is_the_commands_own_even_when_a_child_keeps_the_terminal_open(oneshot):
+    res = oneshot("echo Hello world\nsleep 3 &\nsleep 0.6\nexit 0\n")
+    assert res["status"] == "ok" and res["answer_ms"] < 600 <= res["exit_ms"] < 950, res
+
+
+@posix_only
+def test_a_command_that_hangs_is_stopped_with_its_children(oneshot, tmp_path):
+    res = oneshot("sleep 60 &\necho $! > child\nwait\n", timeout=1)
+    assert "no exit within" in res["error"]
+    child = (tmp_path / "child").read_text().strip()
+    for _ in range(50):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", child], capture_output=True, text=True).stdout.strip()
+        if not state or state.startswith("Z"):
+            return
+        time.sleep(0.1)
+    pytest.fail(f"child {child} still running")
+
+
+@posix_only
+def test_a_missing_command_is_an_error_result_not_an_abort(oneshot):
+    assert "FileNotFoundError" in oneshot(None)["error"]
+
+
+def _first_task(runs):
+    t = type("T", (), {"result": {"label": "x", "metrics": {}, "workloads": {"first_task_stock": runs}}})()
+    t.m = lambda key, value, **kw: t.result["metrics"].__setitem__(key, {"value": value, **kw})
+    scenarios.derive(t)
+    return t.result
+
+
+def test_a_fast_time_from_failed_tasks_or_too_few_runs_is_marked():
+    run = lambda ms, success=True: {"status": "ok", "ready_to_done_ms_since_interpreter_start": ms, "success": success}  # noqa: E731
+    good, wrong = _first_task([run(500)] * 5), _first_task([run(5, False)] * 5)
+    partly = _first_task([run(500)] * 2 + [{"status": "error", "error": "boom"}] * 3)
+    res = {"meta": META, "frameworks": {"good": good, "wrong": wrong, "partly": partly}}
+    row = next(line for line in report.render(res).splitlines() if "only OPENAI_API_KEY set" in line)
+    assert "**5 wrong or failed**" in row and "**3 failed runs left out**" in row and row.count("**") == 4
+    text, flagged = report.compare(res, res, 10.0, "good", "partly")
+    assert flagged and "only OPENAI_API_KEY set: failed runs" in text

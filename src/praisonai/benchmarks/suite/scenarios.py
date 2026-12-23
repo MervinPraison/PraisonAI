@@ -12,8 +12,10 @@ from __future__ import annotations
 import os
 import re
 import select
+import signal
 import statistics
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -154,13 +156,19 @@ def run_oneshot(t, route: str, blocked_log: Path, timeout: float = 120) -> dict:
     try:
         p = subprocess.Popen([str(t.venv / "bin" / exe), *args], stdin=slave, stdout=slave, stderr=slave, env=env,
                              cwd=t.cwd, start_new_session=True)
+    except OSError as e:  # e.g. the command is missing: this scenario fails, not the whole suite
+        os.close(master)
+        return {"status": "error", "error": f"{type(e).__name__}: {e}"[:500]}
     finally:
         os.close(slave)
+    exited = []  # noted at the moment of exit: a background child can hold the terminal open for longer
+    waiter = threading.Thread(target=lambda: (p.wait(), exited.append(time.perf_counter())), daemon=True)
+    waiter.start()
     screen, answer = b"", None
     try:
         while time.perf_counter() - start < timeout:
             if not select.select([master], [], [], 0.5)[0]:
-                if p.poll() is not None:
+                if exited:
                     break
                 continue
             try:
@@ -172,15 +180,14 @@ def run_oneshot(t, route: str, blocked_log: Path, timeout: float = 120) -> dict:
             screen += chunk
             if answer is None and b"Hello world" in _ANSI.sub(b"", screen):
                 answer = (time.perf_counter() - start) * 1e3
-        try:
-            p.wait(max(0.1, timeout - (time.perf_counter() - start)))
-        except subprocess.TimeoutExpired:
+        waiter.join(max(0.1, timeout - (time.perf_counter() - start)))
+        if not exited:
             return {"status": "error", "error": f"no exit within {timeout:.0f} s", "answer_ms": answer}
-        done = (time.perf_counter() - start) * 1e3
+        done = (exited[0] - start) * 1e3
     finally:
-        if p.poll() is None:
-            p.kill()
-            p.wait()
+        if not exited:
+            os.killpg(p.pid, signal.SIGKILL)  # its own session, so this includes its children
+            waiter.join()
         os.close(master)
     if answer is None or p.returncode:
         return {"status": "error", "error": f"exit code {p.returncode}, answer {'shown' if answer else 'never shown'}",
@@ -229,7 +236,7 @@ def derive(t) -> None:
             for key in fields:
                 t.m(key, None, status=status)
             continue
-        common = {"unit": "ms", "served": _merge_served(ok)}
+        common = {"unit": "ms", "served": _merge_served(ok), "failed_runs": len(runs) - len(ok)}
         if wl in MANY:
             by = [[r["levels"][i] for r in ok] for i in range(len(ok[0]["levels"]))]
             samples = {str(ls[0]["agents"]): [x["wall_ms"] for x in ls] for ls in by}
