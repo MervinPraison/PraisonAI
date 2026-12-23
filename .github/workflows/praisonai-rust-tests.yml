@@ -1,9 +1,8 @@
 # Does praisonai-rust still pass its own tests?
 #
-# The workspace has ~500 tests (inline #[cfg(test)] modules plus
-# praisonai/tests/) and until now nothing in CI ran them; AGENTS.md told
-# contributors to run `cargo test` by hand. Narrow like praisonai-ts-tests.yml:
-# runs only when the Rust workspace changes and asserts that its tests pass.
+# Narrow like praisonai-ts-tests.yml: runs only when the Rust workspace changes.
+# Linux, macOS and Windows, because the CLI (signals, pipes), sessions (file
+# modes, names) and MCP (child processes) differ between them.
 name: praisonai-rust tests
 
 on:
@@ -26,8 +25,13 @@ permissions:
 
 jobs:
   tests:
-    name: cargo test
-    runs-on: ubuntu-22.04
+    name: cargo test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: src/praisonai-rust
@@ -39,3 +43,22 @@ jobs:
           workspaces: src/praisonai-rust
       - name: Tests
         run: cargo test --workspace
+
+  # Only the crates that are clean. `praisonai` still has warnings.
+  clippy:
+    name: cargo clippy
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src/praisonai-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/praisonai-rust
+      - name: Clippy
+        run: cargo clippy -p praisonai-cli -p praisonai-derive --all-targets --no-deps -- -D warnings

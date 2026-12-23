@@ -482,7 +482,9 @@ async fn a_wrong_workflow_file_is_rejected_before_any_model_call() {
 async fn the_documented_workflow_files_run() {
     let model = Model::start().await;
     let example = include_str!("../../examples/workflow.yaml");
-    let guide = include_str!("../../AGENTS.md")
+    // Git may check the file out with CRLF.
+    let guide = include_str!("../../AGENTS.md").replace("\r\n", "\n");
+    let guide = guide
         .split("```yaml\n# agents.yaml\n")
         .nth(1)
         .and_then(|rest| rest.split("```").next())
