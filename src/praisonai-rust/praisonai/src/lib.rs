@@ -115,7 +115,9 @@ pub use config::{
     WebSearchProvider,
 };
 pub use error::{Error, LlmErrorKind, LlmFailure, Result};
-pub use hooks::{HookDecision, HookEvent, HookInput, HookRegistry, HookResult, HookRunner};
+pub use hooks::{
+    Hook, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, HookRunner,
+};
 pub use llm::{
     LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmResponse, Message, MockLlmProvider,
     OpenAiProvider, Role, ToolCall, Usage,
@@ -202,7 +204,7 @@ pub use streaming::{
 pub use guardrails::{
     AsyncGuardrail, BlocklistGuardrail, FunctionGuardrail, Guardrail, GuardrailAction as GuardrailsAction,
     GuardrailChain, GuardrailConfig as GuardrailsConfig, GuardrailResult as GuardrailsResult,
-    LengthGuardrail, PatternGuardrail,
+    GuardrailVerdict, LengthGuardrail, LlmGuardrail, PatternGuardrail,
 };
 
 // Thinking system
@@ -296,7 +298,8 @@ pub use context::{
 // Display system
 pub use display::{
     // Types
-    ApprovalDecision, ColorPalette, DisplayEvent, DisplayType, RiskLevel,
+    ApprovalDecision, ApprovalGate, ApprovalRequest, Approver, CallbackApprover, ColorPalette,
+    DisplayEvent, DisplayType, RiskLevel,
     // Callback types (re-exported for convenience)
     // Functions
     add_approval_callback, add_display_callback, callback_count, clean_display_content,

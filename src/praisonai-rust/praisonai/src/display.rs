@@ -24,10 +24,13 @@
 //! display_interaction("assistant", "Hello!", None);
 //! ```
 
+use crate::error::{Error, Result};
+use async_trait::async_trait;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // =============================================================================
 // COLOR PALETTE
@@ -243,8 +246,8 @@ pub enum ApprovalDecision {
     DenyAll,
 }
 
-/// Risk level for operations requiring approval
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Risk level for operations requiring approval, in ascending order
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
     /// Low risk operation
@@ -261,14 +264,154 @@ pub enum RiskLevel {
 pub type ApprovalCallback = Box<dyn Fn(&str, &serde_json::Value, RiskLevel) -> ApprovalDecision + Send + Sync>;
 
 // =============================================================================
+// APPROVAL
+// =============================================================================
+
+/// An operation that needs someone's approval.
+///
+/// Not `Debug` on purpose: the arguments may hold secrets.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ApprovalRequest {
+    /// The tool, or the hook event when it is not about a tool
+    pub tool_name: String,
+    /// The exact arguments it will run with
+    pub arguments: serde_json::Value,
+    /// How dangerous it is
+    pub risk_level: RiskLevel,
+    /// Why approval is needed
+    pub reason: Option<String>,
+    /// The agent that wants to do it
+    pub agent_name: Option<String>,
+    /// The session it belongs to
+    pub session_id: Option<String>,
+}
+
+impl ApprovalRequest {
+    /// Create a request
+    pub fn new(
+        tool_name: impl Into<String>,
+        arguments: serde_json::Value,
+        risk_level: RiskLevel,
+    ) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            arguments,
+            risk_level,
+            reason: None,
+            agent_name: None,
+            session_id: None,
+        }
+    }
+}
+
+/// Decides about operations that need approval.
+///
+/// Implementations may wait as long as they need, e.g. for a person.
+#[async_trait]
+pub trait Approver: Send + Sync {
+    /// Decide about one operation.
+    async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision;
+}
+
+/// The approver that uses the callback set with [`register_approval_callback`].
+/// Denies when none is set.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallbackApprover;
+
+#[async_trait]
+impl Approver for CallbackApprover {
+    async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
+        let request = request.clone();
+        // The callback may wait for keyboard input, which would stall the
+        // runtime. A panic in it denies.
+        tokio::task::spawn_blocking(move || {
+            request_approval(&request.tool_name, &request.arguments, request.risk_level)
+        })
+        .await
+        .unwrap_or(ApprovalDecision::Deny)
+    }
+}
+
+/// One agent's approver, together with its "approve all" and "deny all"
+/// answers.
+///
+/// Those answers apply to later calls of the same tool. "Approve all" covers
+/// calls up to the risk level it was given for; riskier ones are asked again.
+pub struct ApprovalGate {
+    approver: Arc<dyn Approver>,
+    /// Per tool: the highest approved risk, or `None` when always denied.
+    remembered: Mutex<HashMap<String, Option<RiskLevel>>>,
+}
+
+impl ApprovalGate {
+    /// Create a gate for one agent
+    pub fn new(approver: impl Approver + 'static) -> Self {
+        Self {
+            approver: Arc::new(approver),
+            remembered: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `Ok` if the operation may go ahead, otherwise an error saying that it
+    /// was denied.
+    pub async fn authorize(&self, request: &ApprovalRequest) -> Result<()> {
+        let tool = &request.tool_name;
+        let known = self.remembered().get(tool).copied();
+        let approved = match known {
+            Some(None) => false,
+            Some(Some(risk)) if request.risk_level <= risk => true,
+            _ => match self.approver.approve(request).await {
+                ApprovalDecision::Approve => true,
+                ApprovalDecision::Deny => false,
+                ApprovalDecision::ApproveAll => {
+                    let mut remembered = self.remembered();
+                    let entry = remembered
+                        .entry(tool.clone())
+                        .or_insert(Some(request.risk_level));
+                    // A "deny all" given meanwhile stands.
+                    *entry = entry.map(|risk| risk.max(request.risk_level));
+                    true
+                }
+                ApprovalDecision::DenyAll => {
+                    self.remembered().insert(tool.clone(), None);
+                    false
+                }
+            },
+        };
+        if approved {
+            return Ok(());
+        }
+        let reason = match &request.reason {
+            Some(reason) => format!(" ({reason})"),
+            None => String::new(),
+        };
+        Err(Error::tool(format!("approval for '{tool}' was denied{reason}")))
+    }
+
+    fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<RiskLevel>>> {
+        self.remembered.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Default for ApprovalGate {
+    fn default() -> Self {
+        Self::new(CallbackApprover)
+    }
+}
+
+// =============================================================================
 // CALLBACK REGISTRY
 // =============================================================================
 
-/// Global callback registry
+/// Global callback registry.
+///
+/// Callbacks are `Arc`s so that they can be called after the lock is released:
+/// one may register or clear callbacks, or wait for a person.
 struct CallbackRegistry {
-    sync_callbacks: HashMap<DisplayType, Vec<SyncDisplayCallback>>,
-    async_callbacks: HashMap<DisplayType, Vec<AsyncDisplayCallback>>,
-    approval_callback: Option<ApprovalCallback>,
+    sync_callbacks: HashMap<DisplayType, Vec<Arc<SyncDisplayCallback>>>,
+    async_callbacks: HashMap<DisplayType, Vec<Arc<AsyncDisplayCallback>>>,
+    approval_callback: Option<Arc<ApprovalCallback>>,
 }
 
 impl CallbackRegistry {
@@ -284,6 +427,14 @@ impl CallbackRegistry {
 static CALLBACK_REGISTRY: Lazy<RwLock<CallbackRegistry>> =
     Lazy::new(|| RwLock::new(CallbackRegistry::new()));
 
+fn read_registry() -> RwLockReadGuard<'static, CallbackRegistry> {
+    CALLBACK_REGISTRY.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_registry() -> RwLockWriteGuard<'static, CallbackRegistry> {
+    CALLBACK_REGISTRY.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 // =============================================================================
 // CALLBACK REGISTRATION
 // =============================================================================
@@ -293,12 +444,12 @@ pub fn register_display_callback<F>(display_type: DisplayType, callback: F)
 where
     F: Fn(&DisplayEvent) + Send + Sync + 'static,
 {
-    let mut registry = CALLBACK_REGISTRY.write().unwrap();
+    let mut registry = write_registry();
     registry
         .sync_callbacks
         .entry(display_type)
-        .or_insert_with(Vec::new)
-        .push(Box::new(callback));
+        .or_default()
+        .push(Arc::new(Box::new(callback)));
 }
 
 /// Register an asynchronous display callback
@@ -307,15 +458,12 @@ where
     F: Fn(&DisplayEvent) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let mut registry = CALLBACK_REGISTRY.write().unwrap();
+    let mut registry = write_registry();
     registry
         .async_callbacks
         .entry(display_type)
-        .or_insert_with(Vec::new)
-        .push(Box::new(move |event| {
-            let fut = callback(event);
-            Box::pin(fut)
-        }));
+        .or_default()
+        .push(Arc::new(Box::new(move |event| Box::pin(callback(event)))));
 }
 
 /// Register an approval callback for dangerous operations
@@ -323,8 +471,8 @@ pub fn register_approval_callback<F>(callback: F)
 where
     F: Fn(&str, &serde_json::Value, RiskLevel) -> ApprovalDecision + Send + Sync + 'static,
 {
-    let mut registry = CALLBACK_REGISTRY.write().unwrap();
-    registry.approval_callback = Some(Box::new(callback));
+    let mut registry = write_registry();
+    registry.approval_callback = Some(Arc::new(Box::new(callback)));
 }
 
 /// Alias for register_display_callback (consistent naming)
@@ -345,14 +493,14 @@ where
 
 /// Clear all callbacks for a display type
 pub fn clear_display_callbacks(display_type: DisplayType) {
-    let mut registry = CALLBACK_REGISTRY.write().unwrap();
+    let mut registry = write_registry();
     registry.sync_callbacks.remove(&display_type);
     registry.async_callbacks.remove(&display_type);
 }
 
 /// Clear all callbacks
 pub fn clear_all_callbacks() {
-    let mut registry = CALLBACK_REGISTRY.write().unwrap();
+    let mut registry = write_registry();
     registry.sync_callbacks.clear();
     registry.async_callbacks.clear();
     registry.approval_callback = None;
@@ -364,27 +512,25 @@ pub fn clear_all_callbacks() {
 
 /// Execute synchronous callbacks for a display event
 pub fn execute_sync_callbacks(event: &DisplayEvent) {
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if let Some(callbacks) = registry.sync_callbacks.get(&event.display_type) {
-        for callback in callbacks {
-            callback(event);
-        }
+    let callbacks = read_registry()
+        .sync_callbacks
+        .get(&event.display_type)
+        .cloned()
+        .unwrap_or_default();
+    for callback in callbacks {
+        callback(event);
     }
 }
 
 /// Execute asynchronous callbacks for a display event
 pub async fn execute_async_callbacks(event: &DisplayEvent) {
-    let callbacks: Vec<_> = {
-        let registry = CALLBACK_REGISTRY.read().unwrap();
-        registry
-            .async_callbacks
-            .get(&event.display_type)
-            .map(|cbs| cbs.iter().map(|cb| cb(event)).collect())
-            .unwrap_or_default()
-    };
-
-    for fut in callbacks {
-        fut.await;
+    let callbacks = read_registry()
+        .async_callbacks
+        .get(&event.display_type)
+        .cloned()
+        .unwrap_or_default();
+    for callback in callbacks {
+        callback(event).await;
     }
 }
 
@@ -394,18 +540,19 @@ pub async fn execute_callbacks(event: &DisplayEvent) {
     execute_async_callbacks(event).await;
 }
 
-/// Request approval for a dangerous operation
+/// Request approval for a dangerous operation from the registered callback.
+///
+/// Denies if there is none. `ApproveAll` and `DenyAll` are returned as given;
+/// [`ApprovalGate`] is what remembers them.
 pub fn request_approval(
     function_name: &str,
     arguments: &serde_json::Value,
     risk_level: RiskLevel,
 ) -> ApprovalDecision {
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if let Some(callback) = &registry.approval_callback {
-        callback(function_name, arguments, risk_level)
-    } else {
-        // Default to deny if no callback is registered
-        ApprovalDecision::Deny
+    let callback = read_registry().approval_callback.clone();
+    match callback {
+        Some(callback) => callback(function_name, arguments, risk_level),
+        None => ApprovalDecision::Deny,
     }
 }
 
@@ -413,31 +560,40 @@ pub fn request_approval(
 // DISPLAY FUNCTIONS
 // =============================================================================
 
+/// Pass the event to the callbacks, or print it if there are none.
+///
+/// A failed write is ignored: `println!` would panic on a closed pipe.
+fn emit(event: &DisplayEvent, print: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
+    let handled = read_registry()
+        .sync_callbacks
+        .contains_key(&event.display_type);
+    if handled {
+        execute_sync_callbacks(event);
+    } else if event.display_type == DisplayType::Error {
+        let _ = print(&mut io::stderr().lock());
+    } else {
+        let _ = print(&mut io::stdout().lock());
+    }
+}
+
 /// Display an agent interaction
 pub fn display_interaction(agent_name: &str, content: &str, response_type: Option<&str>) {
     let event = DisplayEvent::new(DisplayType::Interaction, content)
         .agent(agent_name)
         .meta("response_type", response_type.unwrap_or("response"));
 
-    execute_sync_callbacks(&event);
-
-    // Default console output if no callbacks registered
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::Interaction).is_none() {
-        println!("[{}] {}", agent_name, content);
-    }
+    emit(&event, |out| {
+        writeln!(out, "[{}] {}", agent_name, content)
+    });
 }
 
 /// Display an instruction
 pub fn display_instruction(agent_name: &str, instruction: &str) {
     let event = DisplayEvent::new(DisplayType::Instruction, instruction).agent(agent_name);
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::Instruction).is_none() {
-        println!("📋 [{}] Instruction: {}", agent_name, instruction);
-    }
+    emit(&event, |out| {
+        writeln!(out, "📋 [{}] Instruction: {}", agent_name, instruction)
+    });
 }
 
 /// Display a tool call
@@ -456,15 +612,13 @@ pub fn display_tool_call(
         event = event.result(r);
     }
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::ToolCall).is_none() {
-        println!("🔧 [{}] Tool: {} with args: {}", agent_name, tool_name, arguments);
+    emit(&event, |out| {
+        writeln!(out, "🔧 [{}] Tool: {} with args: {}", agent_name, tool_name, arguments)?;
         if let Some(r) = result {
-            println!("   Result: {}", r);
+            writeln!(out, "   Result: {}", r)?;
         }
-    }
+        Ok(())
+    });
 }
 
 /// Display an error
@@ -475,28 +629,23 @@ pub fn display_error(agent_name: Option<&str>, error_message: &str) {
         event = event.agent(name);
     }
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::Error).is_none() {
+    emit(&event, |out| {
         if let Some(name) = agent_name {
-            eprintln!("❌ [{}] Error: {}", name, error_message);
+            writeln!(out, "❌ [{}] Error: {}", name, error_message)?;
         } else {
-            eprintln!("❌ Error: {}", error_message);
+            writeln!(out, "❌ Error: {}", error_message)?;
         }
-    }
+        Ok(())
+    });
 }
 
 /// Display generating/working status
 pub fn display_generating(agent_name: &str, status: &str) {
     let event = DisplayEvent::new(DisplayType::Generating, status).agent(agent_name);
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::Generating).is_none() {
-        println!("⏳ [{}] {}", agent_name, status);
-    }
+    emit(&event, |out| {
+        writeln!(out, "⏳ [{}] {}", agent_name, status)
+    });
 }
 
 /// Display reasoning steps
@@ -506,15 +655,13 @@ pub fn display_reasoning_steps(agent_name: &str, steps: &[String]) {
         .agent(agent_name)
         .meta("step_count", steps.len());
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::Reasoning).is_none() {
-        println!("🧠 [{}] Reasoning:", agent_name);
+    emit(&event, |out| {
+        writeln!(out, "🧠 [{}] Reasoning:", agent_name)?;
         for (i, step) in steps.iter().enumerate() {
-            println!("   {}. {}", i + 1, step);
+            writeln!(out, "   {}. {}", i + 1, step)?;
         }
-    }
+        Ok(())
+    });
 }
 
 /// Display working status with animation frame
@@ -527,14 +674,10 @@ pub fn display_working_status(agent_name: &str, phase_index: usize, frame_index:
         .meta("phase_index", phase_index)
         .meta("frame_index", frame_index);
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::Working).is_none() {
-        print!("\r{} [{}] {}", frame, agent_name, phase);
-        use std::io::Write;
-        std::io::stdout().flush().ok();
-    }
+    emit(&event, |out| {
+        write!(out, "\r{} [{}] {}", frame, agent_name, phase)?;
+        out.flush()
+    });
 }
 
 /// Display self-reflection output
@@ -543,37 +686,35 @@ pub fn display_self_reflection(agent_name: &str, reflection: &str, iteration: us
         .agent(agent_name)
         .meta("iteration", iteration);
 
-    execute_sync_callbacks(&event);
-
-    let registry = CALLBACK_REGISTRY.read().unwrap();
-    if registry.sync_callbacks.get(&DisplayType::SelfReflection).is_none() {
-        println!("🔄 [{}] Reflection (iteration {}): {}", agent_name, iteration, reflection);
-    }
+    emit(&event, |out| {
+        writeln!(out, "🔄 [{}] Reflection (iteration {}): {}", agent_name, iteration, reflection)
+    });
 }
 
 // =============================================================================
 // HELPER FUNCTIONS
 // =============================================================================
 
-/// Clean content for display (truncate if too long)
+/// Clean content for display (truncate if longer than `max_length` characters)
 pub fn clean_display_content(content: &str, max_length: usize) -> String {
-    if content.len() <= max_length {
-        content.to_string()
-    } else {
-        format!("{}...", &content[..max_length - 3])
+    if content.chars().count() <= max_length {
+        return content.to_string();
     }
+    let dots = &"..."[..max_length.min(3)];
+    let kept: String = content.chars().take(max_length - dots.len()).collect();
+    kept + dots
 }
 
 /// Check if callbacks are registered for a display type
 pub fn has_callbacks(display_type: DisplayType) -> bool {
-    let registry = CALLBACK_REGISTRY.read().unwrap();
+    let registry = read_registry();
     registry.sync_callbacks.contains_key(&display_type)
         || registry.async_callbacks.contains_key(&display_type)
 }
 
 /// Get the number of registered callbacks for a display type
 pub fn callback_count(display_type: DisplayType) -> usize {
-    let registry = CALLBACK_REGISTRY.read().unwrap();
+    let registry = read_registry();
     let sync_count = registry
         .sync_callbacks
         .get(&display_type)
@@ -690,5 +831,68 @@ mod tests {
     fn test_working_frames() {
         assert_eq!(WORKING_FRAMES.len(), 4);
         assert_eq!(WORKING_PHASES.len(), 4);
+    }
+
+    /// Gives the answers in order and fails if asked more often.
+    struct Answers(Mutex<Vec<ApprovalDecision>>);
+
+    #[async_trait]
+    impl Approver for Answers {
+        async fn approve(&self, _: &ApprovalRequest) -> ApprovalDecision {
+            self.0.lock().unwrap().remove(0)
+        }
+    }
+
+    fn gate(answers: &[ApprovalDecision]) -> ApprovalGate {
+        ApprovalGate::new(Answers(Mutex::new(answers.to_vec())))
+    }
+
+    fn request(tool: &str, risk: RiskLevel) -> ApprovalRequest {
+        ApprovalRequest::new(tool, serde_json::json!({}), risk)
+    }
+
+    #[tokio::test]
+    async fn approve_all_covers_the_same_tool_up_to_its_risk() {
+        use ApprovalDecision::*;
+        let gate = gate(&[ApproveAll, Deny, Deny]);
+        let medium = request("write", RiskLevel::Medium);
+        assert!(gate.authorize(&medium).await.is_ok());
+        assert!(gate.authorize(&medium).await.is_ok());
+        assert!(gate.authorize(&request("write", RiskLevel::Low)).await.is_ok());
+        assert!(gate.authorize(&request("write", RiskLevel::High)).await.is_err());
+        assert!(gate.authorize(&request("delete", RiskLevel::Low)).await.is_err());
+        // Another agent has its own gate.
+        assert!(self::gate(&[Deny]).authorize(&medium).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deny_all_is_remembered_and_approve_is_not() {
+        use ApprovalDecision::*;
+        let low = request("write", RiskLevel::Low);
+        let denying = gate(&[DenyAll]);
+        assert!(denying.authorize(&low).await.is_err());
+        assert!(denying.authorize(&low).await.is_err());
+
+        let once = gate(&[Approve, Deny]);
+        assert!(once.authorize(&low).await.is_ok());
+        assert!(once.authorize(&low).await.is_err());
+    }
+
+    #[test]
+    fn the_default_gate_uses_the_callback_and_denies_without_one() {
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ask = || {
+            let request = request("rm", RiskLevel::High);
+            runtime.block_on(async { ApprovalGate::default().authorize(&request).await })
+        };
+
+        clear_all_callbacks();
+        assert!(ask().is_err());
+        register_approval_callback(|_, _, _| ApprovalDecision::Approve);
+        assert!(ask().is_ok());
+        register_approval_callback(|_, _, _| panic!("callback bug"));
+        assert!(ask().is_err());
+        clear_all_callbacks();
     }
 }
