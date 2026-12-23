@@ -13,7 +13,7 @@ import uuid
 import re
 import yaml
 from praisonaiagents._logging import get_logger
-from datetime import datetime
+from datetime import date, datetime, time
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any, Literal
 
@@ -21,9 +21,11 @@ logger = get_logger(__name__)
 
 
 def _parse_timestamp(value: Any) -> Optional[datetime]:
-    """Read a frontmatter timestamp (ISO string or YAML datetime)."""
+    """Read an ISO string or YAML date or timestamp."""
     if isinstance(value, datetime):
         return value
+    if isinstance(value, date):
+        return datetime.combine(value, time.min)
     if isinstance(value, str) and value:
         try:
             return datetime.fromisoformat(value)

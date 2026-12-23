@@ -186,20 +186,23 @@ class PlanStorage:
                 try:
                     plan = self.load_plan_from_file(path)
                     if plan:
-                        plans.append({
+                        created_at = plan.created_at
+                        # Legacy naive timestamps come from datetime.now() in
+                        # local time. Compare instants and keep the saved offset
+                        # in the returned metadata.
+                        sort_key = created_at.timestamp() if created_at else float("-inf")
+                        plans.append((sort_key, {
                             "id": plan.id,
                             "name": plan.name,
                             "status": plan.status,
-                            "created_at": plan.created_at.isoformat() if plan.created_at else None,
-                            "file_path": path
-                        })
+                            "created_at": created_at.isoformat() if created_at else None,
+                            "file_path": path,
+                        }))
                 except Exception as e:
                     logger.warning(f"Failed to load plan from {path}: {e}")
                     
-        # Sort by creation date (newest first)
-        plans.sort(key=lambda p: p.get("created_at", ""), reverse=True)
-        
-        return plans
+        plans.sort(key=lambda entry: entry[0], reverse=True)
+        return [metadata for _, metadata in plans]
     
     def delete_plan(self, plan_id: str) -> bool:
         """

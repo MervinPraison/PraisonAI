@@ -1,6 +1,6 @@
 """Regression tests for Plan markdown round-trips and PlanStorage ordering (#7969)."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from praisonaiagents.planning import Plan, PlanStep
 from praisonaiagents.planning.storage import PlanStorage
@@ -52,3 +52,29 @@ def test_storage_orders_and_cleans_up_by_created_at(tmp_path):
     storage.cleanup_old_plans(keep_count=3)
 
     assert sorted(p["id"] for p in storage.list_plans()) == ["p0", "p1", "p2"]
+
+
+def test_from_markdown_preserves_yaml_date_only_values():
+    loaded = Plan.from_markdown(
+        "---\ncreated_at: 2026-01-01\napproved_at: 2026-01-03\n---\n"
+    )
+
+    assert loaded.created_at == datetime(2026, 1, 1)
+    assert loaded.approved_at == datetime(2026, 1, 3)
+
+
+def test_storage_sorts_mixed_timestamps_by_instant(tmp_path):
+    storage = PlanStorage(base_path=str(tmp_path))
+    utc = timezone.utc
+    older_local = datetime.fromtimestamp(datetime(2026, 1, 1, 7, tzinfo=utc).timestamp())
+    by_offset = datetime(2026, 1, 1, 15, tzinfo=timezone(timedelta(hours=7)))
+    latest = datetime(2026, 1, 1, 9, tzinfo=utc)
+    for plan_id, created_at in (("offset", by_offset), ("legacy", older_local), ("latest", latest)):
+        storage.save_plan(Plan(name="demo", id=plan_id, created_at=created_at))
+
+    plans = storage.list_plans()
+    assert [plan["id"] for plan in plans] == ["latest", "offset", "legacy"]
+    assert plans[1]["created_at"] == by_offset.isoformat()
+
+    storage.cleanup_old_plans(keep_count=2)
+    assert [plan["id"] for plan in storage.list_plans()] == ["latest", "offset"]
