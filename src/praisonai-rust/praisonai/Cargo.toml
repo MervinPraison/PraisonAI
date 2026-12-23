@@ -30,6 +30,9 @@ reqwest = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
+# File names for session ids that are not safe as they are (same as Python)
+sha2 = "0.10"
+
 # UUID
 uuid = { workspace = true }
 
