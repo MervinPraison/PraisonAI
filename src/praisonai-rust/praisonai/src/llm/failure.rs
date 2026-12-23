@@ -70,7 +70,10 @@ pub(crate) fn find_error(body: &Value) -> Option<&Value> {
 /// it was an error itself, and `None` for an error inside a 2xx reply.
 pub(crate) fn failure_from_error(error: &Value, status: Option<StatusCode>) -> LlmFailure {
     let text = |name: &str| error.get(name)?.as_str().filter(|s| !s.is_empty());
-    let number = error.get("code").and_then(Value::as_u64);
+    // LiteLLM writes the number as a string.
+    let number = error
+        .get("code")
+        .and_then(|code| code.as_u64().or_else(|| code.as_str()?.parse().ok()));
     // Gateways put the upstream status in `code` of an error inside a 200.
     let status = status.or_else(|| {
         StatusCode::from_u16(u16::try_from(number?).ok()?)
@@ -180,6 +183,9 @@ fn says_context_is_full(message: &str) -> bool {
         "exceeds the available context size",
         "prompt is too long",
         "exceeds the maximum number of tokens",
+        // Anthropic and vLLM.
+        "exceed context limit",
+        "longer than the maximum model length",
     ]
     .iter()
     .any(|phrase| message.contains(phrase))
@@ -264,6 +270,7 @@ mod tests {
                 RateLimited,
             ),
             (None, json!({"code": 502, "message": "upstream"}), Server),
+            (None, json!({"code": "502", "message": "upstream"}), Server),
             (None, json!({"type": "server_error"}), Server),
             (None, json!({"message": "?"}), InvalidResponse),
         ];

@@ -11,6 +11,11 @@ use crate::error::{LlmErrorKind, LlmFailure};
 
 /// Read a complete (non-streamed) reply.
 pub(crate) fn parse_reply(body: &[u8]) -> Result<LlmResponse, LlmFailure> {
+    read_reply(body, false)
+}
+
+/// Read a complete reply. `may_be_empty`: see [`Reply::finish`].
+pub(super) fn read_reply(body: &[u8], may_be_empty: bool) -> Result<LlmResponse, LlmFailure> {
     let body: Value = serde_json::from_slice(body)
         .map_err(|e| invalid(format!("the reply is not valid JSON: {e}")))?;
     if let Some(error) = find_error(&body) {
@@ -24,6 +29,7 @@ pub(crate) fn parse_reply(body: &[u8]) -> Result<LlmResponse, LlmFailure> {
     let mut reply = Reply {
         finish_reason: string(choice.get("finish_reason")),
         usage: usage(&body),
+        may_be_empty,
         ..Default::default()
     };
     if let Some(message) = choice.get("message") {
@@ -46,6 +52,13 @@ pub(super) struct StreamedReply {
 }
 
 impl StreamedReply {
+    /// `may_be_empty`: see [`Reply::finish`].
+    pub fn new(may_be_empty: bool) -> Self {
+        let mut new = Self::default();
+        new.reply.may_be_empty = may_be_empty;
+        new
+    }
+
     /// Add one chunk and report what is new in it.
     pub fn apply(&mut self, chunk: &Value) -> Result<Vec<LlmEvent>, LlmFailure> {
         if let Some(error) = find_error(chunk) {
@@ -102,6 +115,7 @@ struct Reply {
     calls: Vec<PartialCall>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
+    may_be_empty: bool,
 }
 
 /// A tool call, possibly still missing parts.
@@ -111,6 +125,7 @@ struct PartialCall {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    extra_content: Option<Value>,
 }
 
 impl PartialCall {
@@ -121,7 +136,32 @@ impl PartialCall {
             id: string(call.get("id")),
             name: string(function.and_then(|f| f.get("name"))),
             arguments: arguments(function.and_then(|f| f.get("arguments"))),
+            extra_content: call.get("extra_content").filter(|e| !e.is_null()).cloned(),
         }
+    }
+
+    /// Whether a streamed fragment continues this call.
+    ///
+    /// Servers are less strict than the documentation: some number every
+    /// parallel call 0 or not at all, some send no IDs, and some invent a new
+    /// ID for every fragment. What they agree on is that only the first
+    /// fragment of a call has to name the function.
+    fn continues_with(&self, new: &Self) -> bool {
+        let differs = |new: &Option<String>, old: &Option<String>| matches!((new, old), (Some(new), Some(old)) if new != old);
+        let same_index = new.wire_index.is_some() && new.wire_index == self.wire_index;
+        if new.name.is_none() {
+            return match new.wire_index {
+                Some(_) => same_index,
+                None => !differs(&new.id, &self.id),
+            };
+        }
+        if differs(&new.id, &self.id) || differs(&new.name, &self.name) {
+            return false;
+        }
+        let same_id = new.id.is_some() && new.id == self.id;
+        // More arguments after a complete object are those of another call.
+        let is_next = !same_id && !new.arguments.trim().is_empty() && is_object(&self.arguments);
+        (same_index && !is_next) || (new.wire_index.is_none() && same_id)
     }
 
     fn finish(self) -> Result<ToolCall, LlmFailure> {
@@ -139,7 +179,9 @@ impl PartialCall {
         } else {
             self.arguments
         };
-        Ok(ToolCall::new(id, name, arguments))
+        let mut call = ToolCall::new(id, name, arguments);
+        call.extra_content = self.extra_content;
+        Ok(call)
     }
 }
 
@@ -147,20 +189,16 @@ impl Reply {
     /// Merge a streamed tool-call fragment into the call it belongs to.
     fn add_fragment(&mut self, fragment: &Value) -> LlmEvent {
         let new = PartialCall::new(fragment);
-        let found = self.calls.iter().rposition(|call| {
-            // Some servers number every parallel call 0, or not at all. A
-            // different ID then marks the next call, and without IDs a
-            // different name does.
-            let differs = |new: &Option<String>, old: &Option<String>| {
-                matches!((new, old), (Some(new), Some(old)) if new != old)
-            };
-            if differs(&new.id, &call.id) || differs(&new.name, &call.name) {
-                return false;
-            }
-            match new.wire_index {
-                Some(index) => call.wire_index == Some(index),
-                None => (new.id.is_some() && new.id == call.id) || new.name.is_none(),
-            }
+        // An ID that is already known settles it.
+        let known = |call: &PartialCall| new.id.is_some() && call.id == new.id;
+        let found = (self
+            .calls
+            .iter()
+            .rposition(|call| known(call) && call.continues_with(&new)))
+        .or_else(|| {
+            self.calls
+                .iter()
+                .rposition(|call| call.continues_with(&new))
         });
         let (id, name, arguments) = (new.id.clone(), new.name.clone(), new.arguments.clone());
         let index = match found {
@@ -169,6 +207,7 @@ impl Reply {
                 call.arguments.push_str(&new.arguments);
                 call.id = call.id.take().or(new.id);
                 call.name = call.name.take().or(new.name);
+                call.extra_content = call.extra_content.take().or(new.extra_content);
                 index
             }
             None => {
@@ -191,14 +230,26 @@ impl Reply {
     /// `InvalidResponse`. The exception is `finish_reason: "length"`, which
     /// is passed on even when empty: a reasoning model that spent all of
     /// `max_tokens` thinking did answer, and the caller can raise the limit.
+    ///
+    /// With `may_be_empty`, a model that says it is done need not say more.
+    /// That is for replies to tool results, where Claude and others often have
+    /// nothing to add: failing then would throw away the work of the tools.
     fn finish(self) -> Result<LlmResponse, LlmFailure> {
         let finish_reason = self.finish_reason.as_deref();
+        // OpenRouter's mark for an upstream failure, sometimes without details.
+        if finish_reason == Some("error") {
+            return Err(LlmFailure::new(
+                LlmErrorKind::Server,
+                "the provider stopped the reply because of an error",
+            ));
+        }
         if self.content.is_empty() && self.calls.is_empty() {
             if !self.refusal.is_empty() {
                 return Err(LlmFailure::new(LlmErrorKind::Refusal, self.refusal));
             }
             match finish_reason {
-                Some("length") => {}
+                Some("length" | "max_tokens") => {}
+                Some("stop" | "end_turn") if self.may_be_empty => {}
                 Some("content_filter") => {
                     return Err(LlmFailure::new(
                         LlmErrorKind::ContentFilter,
@@ -224,6 +275,10 @@ impl Reply {
             usage: self.usage,
         })
     }
+}
+
+fn is_object(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
 }
 
 fn invalid(message: impl Into<String>) -> LlmFailure {
@@ -536,5 +591,66 @@ mod tests {
         let both = json!({"choices": [chunk(1, "a"), chunk(2, "X")]});
         reply.apply(&both).unwrap();
         assert_eq!(reply.complete().unwrap().content, "a");
+    }
+
+    #[test]
+    fn fragments_belong_together_by_index_when_ids_are_unreliable() {
+        let call = |fragment: Value| json!({"delta": {"tool_calls": [fragment]}});
+        // A new ID with every fragment.
+        let (_, reply) = stream(&[
+            call(json!({"index": 0, "id": "r1", "function": {"name": "f"}})),
+            call(json!({"index": 0, "id": "r2", "function": {"arguments": "{\"x\""}})),
+            call(json!({"index": 1, "id": "r3", "function": {"name": "g", "arguments": "{}"}})),
+            call(json!({"index": 0, "id": "r4", "function": {"arguments": ":1}"}})),
+        ]);
+        let calls = reply.unwrap().tool_calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            (calls[0].id.as_str(), calls[0].arguments()),
+            ("r1", "{\"x\":1}")
+        );
+
+        // Two calls of one function, both numbered 0 and without IDs.
+        let whole = |n: u8| {
+            let arguments = format!("{{\"n\":{n}}}");
+            call(json!({"index": 0, "id": "", "function": {"name": "f", "arguments": arguments}}))
+        };
+        let (_, reply) = stream(&[whole(1), whole(2)]);
+        let calls = reply.unwrap().tool_calls;
+        let arguments: Vec<_> = calls.iter().map(|c| c.arguments()).collect();
+        assert_eq!(arguments, ["{\"n\":1}", "{\"n\":2}"]);
+    }
+
+    #[test]
+    fn what_a_gateway_attached_to_a_call_is_kept() {
+        let extra = json!({"google": {"thought_signature": "sig"}});
+        let call = json!({"index": 0, "id": "a", "extra_content": extra,
+            "function": {"name": "f", "arguments": "{}"}});
+        let whole = parse(json!({"tool_calls": [call]}), json!("tool_calls")).unwrap();
+        let (_, streamed) = stream(&[json!({"delta": {"tool_calls": [call]}})]);
+        for reply in [whole, streamed.unwrap()] {
+            let sent = serde_json::to_value(&reply.tool_calls[0]).unwrap();
+            assert_eq!(sent["extra_content"], extra);
+        }
+        let plain = serde_json::to_value(ToolCall::new("a", "f", "{}")).unwrap();
+        assert!(plain.get("extra_content").is_none());
+    }
+
+    #[test]
+    fn a_reply_that_ended_in_an_error_is_not_an_answer() {
+        let half = json!({"content": "half an ans"});
+        assert_eq!(kind(half, json!("error")), LlmErrorKind::Server);
+    }
+
+    #[test]
+    fn only_a_finished_reply_to_tool_results_may_be_empty() {
+        let read = |reason: &str, may_be_empty| {
+            let body = json!({"choices": [{"message": {"content": ""}, "finish_reason": reason}]});
+            read_reply(body.to_string().as_bytes(), may_be_empty)
+        };
+        assert_eq!(read("stop", true).unwrap().content, "");
+        assert!(read("stop", false).is_err());
+        assert!(read("content_filter", true).is_err());
+        assert!(read("", true).is_err());
     }
 }

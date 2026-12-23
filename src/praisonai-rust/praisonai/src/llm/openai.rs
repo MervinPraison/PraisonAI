@@ -1,6 +1,7 @@
 //! Provider for OpenAI and every server that speaks its Chat Completions API.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -8,16 +9,16 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::Response;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::endpoint::{read_whole, timed_out, within, Endpoint};
 use super::failure::{failure_from_error, find_error, sanitize, ResponseMeta};
 use super::http::{reply_too_large, transport_failure, MAX_REPLY_BYTES};
-use super::reply::{parse_reply, StreamedReply};
+use super::reply::{read_reply, StreamedReply};
 use super::retry::with_retries;
 use super::{
     default_temperature, events_from_response, text_of, LlmConfig, LlmEvent, LlmEventStream,
-    LlmProvider, LlmResponse, Message,
+    LlmProvider, LlmResponse, Message, Role,
 };
 use crate::error::{self, Error, LlmErrorKind, LlmFailure};
 use crate::sse::{SseDecoder, SseEvent};
@@ -27,15 +28,53 @@ use crate::tools::ToolDefinition;
 ///
 /// Failed calls return [`Error::LlmFailure`]. Kinds that can pass are retried
 /// first, see [`LlmConfig::max_retries`]. A reply with neither text nor tool
-/// calls is a failure too, unless its `finish_reason` is `"length"`.
+/// calls is a failure too, unless its `finish_reason` is `"length"` or it
+/// answers tool results and the model says that it is done.
 ///
 /// OpenAI itself needs an API key and a plain model name (an `openai/` prefix
 /// is removed). For any other base URL the key is optional and the model name
 /// is sent as given, since gateways route on its prefix.
 pub struct OpenAiProvider {
     config: LlmConfig,
-    /// Set once the server has rejected `stream_options`.
-    no_stream_usage: AtomicBool,
+    /// Which of [`FALLBACKS`] the server has turned out to need.
+    needed: [AtomicBool; FALLBACKS.len()],
+}
+
+/// A parameter that some servers or models refuse although the caller did not
+/// ask for it, and what to send instead. Names cannot tell which ones do: an
+/// Azure deployment may have any name, and new models drop old parameters.
+struct Fallback {
+    /// Any of these in the message of an `InvalidRequest` failure means this.
+    signs: &'static [&'static str],
+    /// Changes the request. Returns false if there was nothing to change.
+    change: fn(&LlmConfig, &mut Map<String, Value>) -> bool,
+}
+
+const FALLBACKS: [Fallback; 3] = [
+    Fallback {
+        signs: &["stream_options", "include_usage"],
+        change: |_, body| body.remove("stream_options").is_some(),
+    },
+    // Claude 4.7 and later, and OpenAI's reasoning models. A temperature that
+    // the caller chose is never dropped silently.
+    Fallback {
+        signs: &["temperature"],
+        change: |config, body| {
+            !has_custom_temperature(config) && body.remove("temperature").is_some()
+        },
+    },
+    // The same limit under its newer name.
+    Fallback {
+        signs: &["max_completion_tokens"],
+        change: |_, body| match body.remove("max_tokens") {
+            Some(limit) => body.insert("max_completion_tokens".into(), limit).is_none(),
+            None => false,
+        },
+    },
+];
+
+fn has_custom_temperature(config: &LlmConfig) -> bool {
+    config.temperature_explicit || (config.temperature - default_temperature()).abs() > f32::EPSILON
 }
 
 impl OpenAiProvider {
@@ -45,7 +84,7 @@ impl OpenAiProvider {
         // it, so a provider built in sync code works under any runtime.
         Self {
             config,
-            no_stream_usage: AtomicBool::new(false),
+            needed: Default::default(),
         }
     }
 
@@ -85,8 +124,7 @@ impl OpenAiProvider {
         });
 
         let has_tools = tools.is_some_and(|t| !t.is_empty());
-        let custom_temp = self.config.temperature_explicit
-            || (self.config.temperature - default_temperature()).abs() > f32::EPSILON;
+        let custom_temp = has_custom_temperature(&self.config);
 
         if let Some(ref eff) = self.config.reasoning_effort {
             body["reasoning_effort"] = serde_json::json!(eff);
@@ -120,7 +158,7 @@ impl OpenAiProvider {
                             "function": {
                                 "name": t.name,
                                 "description": t.description,
-                                "parameters": t.parameters,
+                                "parameters": wire_schema(&t.parameters),
                             }
                         })
                     })
@@ -131,6 +169,24 @@ impl OpenAiProvider {
 
         body
     }
+}
+
+/// The parameter schema as OpenAI demands it: an object schema that lists its
+/// properties. Tools without parameters, many MCP tools among them, often
+/// leave that out, and one such tool makes OpenAI reject the whole request.
+fn wire_schema(schema: &Value) -> Value {
+    let mut schema = match schema {
+        Value::Object(fields) => fields.clone(),
+        _ => Map::new(),
+    };
+    let kind = schema.entry("type").or_insert_with(|| "object".into());
+    if kind == "object" {
+        let properties = schema.entry("properties").or_insert(Value::Null);
+        if properties.is_null() {
+            *properties = Value::Object(Map::new());
+        }
+    }
+    schema.into()
 }
 
 /// Whether `model` is `family` or a variant of it: `o1` covers `o1-mini` and
@@ -145,6 +201,8 @@ fn in_family(model: &str, family: &str) -> bool {
 struct Call {
     endpoint: Endpoint,
     body: Value,
+    /// Whether the model is answering tool results and may have nothing to add.
+    may_be_empty: bool,
 }
 
 impl OpenAiProvider {
@@ -176,8 +234,59 @@ impl OpenAiProvider {
                 ));
             }
             body["model"] = model.into();
+            // Another provider's, from before a switch. OpenAI refuses it.
+            for message in body["messages"].as_array_mut().into_iter().flatten() {
+                let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+                for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    call.remove("extra_content");
+                }
+            }
         }
-        Ok(Call { endpoint, body })
+        Ok(Call {
+            endpoint,
+            body,
+            may_be_empty: messages.last().is_some_and(|m| m.role == Role::Tool),
+        })
+    }
+
+    /// Send `body` with `send`, and again with each of [`FALLBACKS`] that the
+    /// answer calls for. What was learned is used from the start next time.
+    async fn negotiate<T, Fut>(
+        &self,
+        body: &Value,
+        send: impl Fn(Value) -> Fut,
+    ) -> Result<T, LlmFailure>
+    where
+        Fut: Future<Output = Result<T, LlmFailure>>,
+    {
+        let mut body = body.clone();
+        let change = |fallback: &Fallback, body: &mut Value| {
+            let body = body.as_object_mut();
+            body.is_some_and(|body| (fallback.change)(&self.config, body))
+        };
+        for (fallback, needed) in FALLBACKS.iter().zip(&self.needed) {
+            if needed.load(Ordering::Relaxed) {
+                change(fallback, &mut body);
+            }
+        }
+        // Ends, because each change can be made only once.
+        loop {
+            let failure = match send(body.clone()).await {
+                Err(failure) if failure.kind == LlmErrorKind::InvalidRequest => failure,
+                result => return result,
+            };
+            let mut changed = false;
+            for (fallback, needed) in FALLBACKS.iter().zip(&self.needed) {
+                let named = |sign: &&str| failure.message.contains(*sign);
+                if fallback.signs.iter().any(named) && change(fallback, &mut body) {
+                    needed.store(true, Ordering::Relaxed);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Err(failure);
+            }
+        }
     }
 
     /// One attempt at a stream, up to and including its first event: until
@@ -200,7 +309,12 @@ impl OpenAiProvider {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
         if is_json {
-            let reply = within(limit, "complete reply", read_whole(response, parse_reply)).await?;
+            let reply = within(
+                limit,
+                "complete reply",
+                read_whole(response, |bytes| read_reply(bytes, call.may_be_empty)),
+            )
+            .await?;
             return Ok(events_from_response(reply));
         }
 
@@ -213,7 +327,7 @@ impl OpenAiProvider {
             decoder: SseDecoder::new(MAX_REPLY_BYTES),
             received: 0,
             finished_at: None,
-            reply: StreamedReply::default(),
+            reply: StreamedReply::new(call.may_be_empty),
             pending: VecDeque::new(),
             ended: false,
         };
@@ -347,14 +461,6 @@ fn is_json(text: &str) -> bool {
     serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
 }
 
-/// Whether the server refused the request because of `stream_options`.
-fn rejects_stream_options(failure: &LlmFailure) -> bool {
-    failure.kind == LlmErrorKind::InvalidRequest
-        && ["stream_options", "include_usage"]
-            .iter()
-            .any(|name| failure.message.contains(name))
-}
-
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
     async fn chat(
@@ -364,7 +470,11 @@ impl LlmProvider for OpenAiProvider {
     ) -> error::Result<LlmResponse> {
         let call = self.prepare(messages, tools)?;
         let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
-            call.endpoint.call(&call.body, limit, parse_reply)
+            let call = &call;
+            self.negotiate(&call.body, move |body| async move {
+                let parse = |bytes: &[u8]| read_reply(bytes, call.may_be_empty);
+                call.endpoint.call(&body, limit, parse).await
+            })
         })
         .await;
         reply.map_err(|failure| call.endpoint.sanitize(failure).into())
@@ -391,26 +501,14 @@ impl LlmProvider for OpenAiProvider {
     ) -> error::Result<LlmEventStream> {
         let mut call = self.prepare(messages, tools)?;
         call.body["stream"] = true.into();
-        let mut with_usage = call.body.clone();
-        with_usage["stream_options"] = serde_json::json!({"include_usage": true});
+        call.body["stream_options"] = serde_json::json!({"include_usage": true});
 
-        let (call, with_usage) = (&call, &with_usage);
-        let events = with_retries(
-            self.config.max_retries,
-            self.config.timeout,
-            |limit| async move {
-                if self.no_stream_usage.load(Ordering::Relaxed) {
-                    return self.open_stream(call, &call.body, limit).await;
-                }
-                match self.open_stream(call, with_usage, limit).await {
-                    Err(failure) if rejects_stream_options(&failure) => {
-                        self.no_stream_usage.store(true, Ordering::Relaxed);
-                        self.open_stream(call, &call.body, limit).await
-                    }
-                    result => result,
-                }
-            },
-        )
+        let call = &call;
+        let events = with_retries(self.config.max_retries, self.config.timeout, |limit| {
+            self.negotiate(&call.body, move |body| async move {
+                self.open_stream(call, &body, limit).await
+            })
+        })
         .await;
         events.map_err(|failure| call.endpoint.sanitize(failure).into())
     }
@@ -1018,5 +1116,102 @@ mod tests {
             .as_f64()
             .expect("temperature present");
         assert!((temp - 0.2).abs() < 1e-6);
+    }
+
+    /// The request bodies of two calls to a server that answers `first` once.
+    async fn bodies_after(message: &str, config: impl Fn(LlmConfig) -> LlmConfig) -> Vec<Value> {
+        let refuse = failing("400 Bad Request", json!({"error": {"message": message}}));
+        let server = TestServer::start([refuse, answer("ok"), answer("ok")]).await;
+        let provider = OpenAiProvider::new(config(super::tests::config(&server).max_retries(0)));
+        for _ in 0..2 {
+            let _ = provider.chat(&[Message::user("Hi")], None).await;
+        }
+        let requests = server.requests();
+        requests.iter().map(|r| r.body.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_refused_default_temperature_is_left_out_but_a_chosen_one_is_not() {
+        let refusal = "`temperature` is deprecated for this model.";
+        let sent = |bodies: &[Value]| -> Vec<bool> {
+            let has = |body: &Value| body.get("temperature").is_some();
+            bodies.iter().map(has).collect()
+        };
+        let default = bodies_after(refusal, |config| config).await;
+        assert_eq!(sent(&default), [true, false, false]);
+        let chosen = bodies_after(refusal, |config| config.temperature(0.2)).await;
+        assert_eq!(sent(&chosen), [true, true], "the first call failed");
+    }
+
+    #[tokio::test]
+    async fn the_token_limit_is_renamed_where_the_server_asks_for_it() {
+        let refusal = "Unsupported parameter: 'max_tokens' is not supported with this model. \
+                       Use 'max_completion_tokens' instead.";
+        let bodies = bodies_after(refusal, |config| config.max_tokens(9)).await;
+        assert_eq!(bodies.len(), 3);
+        for body in &bodies[1..] {
+            assert!(body.get("max_tokens").is_none());
+            assert_eq!(body["max_completion_tokens"], 9);
+        }
+    }
+
+    #[test]
+    fn schemas_without_properties_are_completed() {
+        let empty = json!({"type": "object", "properties": {}});
+        for incomplete in [
+            json!(null),
+            json!({}),
+            json!({"type": "object"}),
+            json!({"type": "object", "properties": null}),
+        ] {
+            assert_eq!(wire_schema(&incomplete), empty, "{incomplete}");
+        }
+        let full = json!({"type": "object", "properties": {"a": {}}, "required": ["a"]});
+        assert_eq!(wire_schema(&full), full);
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_to_tool_results_is_an_answer() {
+        let mut asked = Message::assistant("");
+        asked.tool_calls = Some(vec![super::super::ToolCall::new("a", "send", "{}")]);
+        let messages = [Message::user("Hi"), asked, Message::tool("a", "sent")];
+        let nothing =
+            || json!({"choices": [{"message": {"content": null}, "finish_reason": "stop"}]});
+        let server = TestServer::start([
+            Reply::json(nothing()),
+            Reply::sse([delta(json!({}), json!("stop")), DONE.to_string()]),
+            Reply::json(nothing()),
+        ])
+        .await;
+        let provider = OpenAiProvider::new(config(&server));
+        assert_eq!(provider.chat(&messages, None).await.unwrap().content, "");
+        let events = provider.chat_events(&messages, None).await.unwrap();
+        let events: Vec<_> = events.collect().await;
+        assert!(
+            matches!(&events[..], [Ok(LlmEvent::Completed(_))]),
+            "{events:?}"
+        );
+        // To a question it is still none.
+        assert!(provider.chat(&messages[..1], None).await.is_err());
+    }
+
+    #[test]
+    fn extra_content_goes_back_to_gateways_but_not_to_openai() {
+        let mut call = super::super::ToolCall::new("a", "f", "{}");
+        call.extra_content = Some(json!({"google": {"thought_signature": "sig"}}));
+        let mut asked = Message::assistant("");
+        asked.tool_calls = Some(vec![call]);
+        let sent = |base_url: &str| {
+            let config = LlmConfig::new("m").api_key("k").base_url(base_url);
+            let call = OpenAiProvider::new(config).prepare(&[asked.clone()], None);
+            let body = call.unwrap().body;
+            body["messages"][0]["tool_calls"][0]
+                .get("extra_content")
+                .is_some()
+        };
+        assert!(sent(
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        ));
+        assert!(!sent("https://api.openai.com/v1"));
     }
 }

@@ -143,6 +143,10 @@ pub struct ToolCall {
     pub call_type: String,
     /// The function details
     pub function: ToolCallFunction,
+    /// What a gateway attached to the call, returned to it unchanged. Gemini 3
+    /// and later puts a thought signature here and rejects a call without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 impl ToolCall {
@@ -159,6 +163,7 @@ impl ToolCall {
                 name: name.into(),
                 arguments: arguments.into(),
             },
+            extra_content: None,
         }
     }
 

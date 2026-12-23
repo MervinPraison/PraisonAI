@@ -492,6 +492,42 @@ async fn the_whole_turn_is_stored_and_replayed() {
 }
 
 #[tokio::test]
+async fn an_empty_answer_is_not_stored_as_a_message() {
+    // Providers reject empty messages, so it would break every later run.
+    let runs = Arc::new(AtomicUsize::new(0));
+    let empty = reply("", "stop", vec![]);
+    let provider = Script::new([calls(&[("a", "echo", "{}")]), empty, text("second")]);
+    let agent = agent(&provider).tool(echo(&runs)).build().unwrap();
+    assert_eq!(agent.chat("one").await.unwrap(), "");
+    agent.chat("two").await.unwrap();
+
+    use Role::*;
+    let sent = provider.request(2);
+    assert_eq!(roles(&sent), [System, User, Assistant, Tool, User]);
+}
+
+#[tokio::test]
+async fn an_invented_tool_name_is_sent_back_in_a_form_providers_accept() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let provider = Script::new([
+        calls(&[("a", "multi_tool_use.parallel", "{}"), ("b", "echo", "{}")]),
+        text("ok"),
+    ]);
+    let agent = agent(&provider).tool(echo(&runs)).build().unwrap();
+    let output = agent.execute("go").await.unwrap();
+
+    assert_eq!(output.tool_calls[0].result.name, "multi_tool_use.parallel");
+    let sent = provider.request(1);
+    let names: Vec<_> = sent[2]
+        .tool_calls
+        .iter()
+        .flatten()
+        .map(|c| c.name())
+        .collect();
+    assert_eq!(names, ["multi_tool_use_parallel", "echo"]);
+}
+
+#[tokio::test]
 async fn a_failed_run_stores_nothing() {
     let provider = Arc::new(MockLlmProvider::new());
     provider.add_error(Error::llm("down"));

@@ -32,7 +32,7 @@ use crate::guardrails::GuardrailVerdict;
 use crate::hooks::{HookEvent, HookInput};
 use crate::llm::{LlmEvent, LlmProvider, LlmResponse, Message, ToolCall, Usage};
 use crate::memory::Memory;
-use crate::tools::{Tool, ToolDefinition, ToolRegistry, ToolResult};
+use crate::tools::{validate_tool_name, Tool, ToolDefinition, ToolRegistry, ToolResult};
 
 /// How the tools of one reply are run.
 #[derive(Debug, Clone)]
@@ -265,7 +265,11 @@ impl Engine {
                             emit_text(&events, &content).await;
                         }
                         output.content = content.clone();
-                        messages.push(Message::assistant(content));
+                        // Providers reject an empty message, and once stored it
+                        // would be part of every later request.
+                        if !content.trim().is_empty() {
+                            messages.push(Message::assistant(content));
+                        }
                         let stored = (messages.into_iter().enumerate().skip(turn))
                             .filter(|(index, _)| !drafts.contains(index))
                             .map(|(_, message)| message)
@@ -300,7 +304,10 @@ impl Engine {
             }
 
             let calls = with_unique_ids(reply.tool_calls);
-            let mut asked: Vec<ToolCall> = calls.iter().map(replay_form).collect();
+            let mut asked: Vec<ToolCall> = {
+                let tools = self.tools.read().await;
+                calls.iter().map(|call| replay_form(call, &tools)).collect()
+            };
             let was_cut = is_cut(output.finish_reason.as_deref());
             let settled: Vec<(ToolCallRecord, Message)> = futures::stream::iter(calls)
                 .map(|call| Arc::clone(&self).call_tool(call, was_cut, events.clone()))
@@ -517,10 +524,17 @@ fn parse_arguments(raw: &str) -> Result<Value> {
 }
 
 /// The call as it is sent back to the provider. Some reject a conversation
-/// whose tool arguments are not JSON, which would make the bad call fatal; the
-/// tool message tells the model what was wrong with it.
-fn replay_form(call: &ToolCall) -> ToolCall {
+/// whose tool arguments are not JSON, or whose tool names they would not accept
+/// in a definition (models make up names like `multi_tool_use.parallel`). That
+/// would make the bad call fatal; the tool message tells the model what was
+/// wrong with it.
+fn replay_form(call: &ToolCall, tools: &ToolRegistry) -> ToolCall {
     let mut call = call.clone();
+    if !tools.has(call.name()) && validate_tool_name(call.name()).is_err() {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        let name = call.name().chars().take(64);
+        call.function.name = name.map(|c| if allowed(c) { c } else { '_' }).collect();
+    }
     if call.arguments().trim().is_empty() || parse_arguments(call.arguments()).is_err() {
         call.function.arguments = "{}".to_string();
     }
@@ -576,7 +590,11 @@ fn shortened(text: String, limit: usize) -> String {
         return text;
     }
     let tail = limit / 4;
-    let at = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(i, _)| i);
+    let at = |chars: usize| {
+        text.char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(i, _)| i)
+    };
     let (head_end, tail_start) = (at(limit - tail), at(total - tail));
     format!(
         "{}\n[... {} characters left out ...]\n{}",
