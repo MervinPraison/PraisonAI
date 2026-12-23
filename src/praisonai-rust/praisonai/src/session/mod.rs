@@ -783,7 +783,7 @@ impl Session {
             ));
         }
         let max = memory.config().max_messages;
-        let history = crate::context::drop_incomplete_tool_turns(&self.get_history(Some(max)));
+        let history = crate::context::complete_tool_turns(self.get_history(Some(max)));
         memory.clear().await?;
         for message in history {
             memory.store(message).await?;
