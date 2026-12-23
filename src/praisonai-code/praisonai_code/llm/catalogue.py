@@ -719,7 +719,18 @@ class ModelCatalogue:
         when the model list or a name check refreshes the cache.
         """
         ranked = self.rank_models(provider=provider, allow_expired=True)
-        return ranked[0].id if ranked else None
+        if not ranked:
+            return None
+        # Many models can share the top score, and litellm lists them in a random
+        # order. Prefer the provider's fixed default, so the pick is not a lottery.
+        fixed = PROVIDER_ENV_CATALOGUE.get(provider.lower(), ((), "", ""))[1]
+        top = _rank_score(ranked[0])
+        for model in ranked:
+            if _rank_score(model) != top:
+                break
+            if model.id.rsplit("/", 1)[-1] == fixed.rsplit("/", 1)[-1]:
+                return model.id
+        return ranked[0].id
 
     def refresh(self) -> Dict[str, Any]:
         """Rebuild the capability catalogue cache from litellm on demand.
