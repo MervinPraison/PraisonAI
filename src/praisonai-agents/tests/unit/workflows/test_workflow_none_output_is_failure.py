@@ -13,6 +13,8 @@ whether the step was LLM-backed (an output is definitionally expected) or a
 custom ``handler`` (which may legitimately return ``None``).
 """
 
+import pytest
+
 from praisonaiagents import Workflow, StepResult
 from praisonaiagents.task.task import Task
 
@@ -279,6 +281,24 @@ class TestHierarchicalRunsAreJudgedToo:
         result = self._workflow(_NullAgent()).start("go")
         assert result.get("error"), "a failed run must say why under `error`"
         assert "haiku" in result["error"]
+
+    @pytest.mark.parametrize("on_error", ["stop", "continue"])
+    def test_a_step_that_raises_keeps_its_own_error(self, monkeypatch, on_error):
+        """The no-output message must not replace the exception's text."""
+        from praisonaiagents.llm import LLM
+
+        class _RaisingAgent(_NullAgent):
+            def chat(self, *a, **k):
+                raise ValueError("disk is full")
+
+        monkeypatch.setattr(
+            LLM, "get_response", lambda self, *a, **k: "", raising=False
+        )
+        wf = self._workflow(_RaisingAgent())
+        wf.steps[0].on_error = on_error
+        result = wf.start("go")
+        assert result["status"] == "failed"
+        assert "disk is full" in result["error"]
 
     def test_a_manager_outage_does_not_report_success(self, monkeypatch):
         """If the gate cannot run, the gate has not passed."""

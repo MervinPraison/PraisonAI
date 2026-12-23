@@ -2897,11 +2897,13 @@ class AgentFlow:
                 results.append(step_result)
 
                 if execution_failed:
-                    failure_reason = (
-                        f"Step '{step_name}' produced no output (None) -- the "
-                        f"model call most likely failed"
-                        if produced_nothing else step_result_internal.get("error")
-                    )
+                    failure_reason = step_result_internal.get("error")
+                    # A step that raised keeps its own error, even with no output.
+                    if failure_reason in (None, _NO_OUTPUT_ERROR):
+                        failure_reason = (
+                            f"Step '{step_name}' produced no output (None) -- the "
+                            f"model call most likely failed"
+                        )
                     logger.error(failure_reason)
                     self.status = "failed"
                     if hasattr(step, 'status'):
