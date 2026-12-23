@@ -68,9 +68,12 @@ class BotContextTest(unittest.TestCase):
 
 class PreflightEdgeTest(unittest.TestCase):
     def test_oversize_and_random_flagged(self):
-        r = preflight_controller(GOOD + "Math.random();" + "x" * (256 * 1024))
+        # Oversized source fails fast on size alone (no regex scans).
+        r = preflight_controller(GOOD + "x" * (256 * 1024))
         self.assertFalse(r["ok"])
         self.assertTrue(any("exceeds" in i for i in r["issues"]))
+        r = preflight_controller(GOOD + "Math.random();")
+        self.assertFalse(r["ok"])
         self.assertTrue(any("Math.random" in i for i in r["issues"]))
 
 
@@ -116,6 +119,50 @@ class PreflightDraftTest(unittest.TestCase):
     def test_non_string_source_raises(self):
         with self.assertRaises(TypeError):
             preflight_controller(None)  # type: ignore[arg-type]
+
+    def test_non_function_hooks_are_issues(self):
+        for src in ("const c={draft:42,hello(h){},tick(o){}};",
+                    "const c={draft:'x',hello(h){},tick(o){}};",
+                    "const c={hello:{},tick(o){}};",
+                    "const c={hello(h){},tick:true};"):
+            r = preflight_controller(src)
+            self.assertFalse(r["ok"], src)
+
+    def test_comment_mentions_do_not_count(self):
+        # fetch( only in a comment: no forbidden-token issue.
+        r = preflight_controller(GOOD + "// never call fetch( here\n/* eval( */")
+        self.assertTrue(r["ok"], r)
+        # hello( only in a comment: still missing.
+        r = preflight_controller("const c={tick(o){}}; // hello(h){}")
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("hello" in i for i in r["issues"]))
+
+    def test_top_level_winner_and_bool_rejected(self):
+        r = replay_health([{"winner": 0}, {"winner": None}, {"winner": 1}], side=0)
+        self.assertEqual((r["wins"], r["draws"], r["losses"]), (1, 1, 1))
+        with self.assertRaises(ValueError):
+            replay_health([{"winner": True}])
+
+    def test_oversized_response_refused(self):
+        import battle_training_health as m
+
+        class Resp:
+            def read(self, n=-1):
+                return b"x" * n
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        orig = m._OPENER
+        m._OPENER = type("O", (), {"open": staticmethod(lambda req, timeout=10: Resp())})()
+        try:
+            with self.assertRaises(ValueError):
+                m._get_json("/api/bots/x")
+        finally:
+            m._OPENER = orig
 
 
 if __name__ == "__main__":
