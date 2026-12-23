@@ -25,9 +25,9 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Audio | 2 | 12 | 1012 |
 | ✅ Auto Generation | 5 | 12 | 4208 |
 | ✅ Autonomy | 3 | 7 | 3080 |
-| ✅ Bots | 7 | 41 | 17787 |
+| ✅ Bots | 7 | 41 | 17889 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 126 | 40831 |
+| ✅ CLI | 5 | 126 | 40840 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 5071 |
@@ -37,13 +37,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Deep Research | 8 | 2 | 591 |
 | ✅ Display | 6 | 3 | 852 |
 | ✅ Embeddings | 6 | 23 | 2078 |
-| ✅ Evaluation | 1 | 9 | 3799 |
+| ✅ Evaluation | 1 | 9 | 3824 |
 | ✅ Events | 1 | 2 | 795 |
 | ✅ Execution | 3 | 5 | 1882 |
 | ✅ Failover | 2 | 1 | 576 |
 | ✅ Files | 2 | 7 | 2718 |
 | ✅ Flow | 1 | 3 | 811 |
-| ✅ Gateway | 7 | 109 | 43620 |
+| ✅ Gateway | 7 | 110 | 43881 |
 | ✅ Guardrails | 5 | 5 | 2967 |
 | ✅ Handoffs | 11 | 6 | 3007 |
 | ✅ Hooks | 2 | 9 | 5438 |
@@ -70,7 +70,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 430 |
 | ✅ Sandbox | 5 | 7 | 3753 |
 | ✅ Security | 1 | 3 | 3794 |
-| ✅ Sessions | 4 | 20 | 8638 |
+| ✅ Sessions | 4 | 20 | 8644 |
 | ✅ Skills | 6 | 15 | 6077 |
 | ✅ Tasks | 2 | 10 | 3595 |
 | ✅ Telemetry | 1 | 2 | 681 |
@@ -81,7 +81,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Video | 2 | 11 | 1474 |
 | ✅ Vision | 2 | 1 | 329 |
 | ✅ Web | 3 | 10 | 2909 |
-| ✅ Workflows | 5 | 22 | 10076 |
+| ✅ Workflows | 5 | 22 | 10117 |
 
 ## Documentation Without Features
 
