@@ -28,7 +28,6 @@ mod http;
 mod jsonrpc;
 mod server;
 mod session;
-mod sse;
 mod stdio;
 mod tool;
 mod types;

@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 /// One scripted answer: the raw bytes, and what happens after them.
-pub(super) struct Reply {
+pub(crate) struct Reply {
     parts: Vec<Vec<u8>>,
     /// Keep the connection open without sending more.
     hang: bool,
@@ -66,13 +66,13 @@ impl Reply {
     }
 }
 
-pub(super) struct Request {
+pub(crate) struct Request {
     /// Request line and headers.
     pub head: String,
     pub body: Value,
 }
 
-pub(super) struct TestServer {
+pub(crate) struct TestServer {
     pub base_url: String,
     requests: Arc<Mutex<Vec<Request>>>,
 }

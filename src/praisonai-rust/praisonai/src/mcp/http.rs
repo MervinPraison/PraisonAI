@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::config::MCPConfig;
 use super::jsonrpc::{self, Incoming, MAX_MESSAGE_BYTES};
 use super::session::{CallError, CallResult, Connection};
-use super::sse::SseParser;
 use crate::error::{Error, Result};
+use crate::sse::{EventTooLarge, SseDecoder};
 
 const SESSION_ID: &str = "mcp-session-id";
 const PROTOCOL_VERSION: &str = "mcp-protocol-version";
@@ -192,16 +192,23 @@ impl HttpConnection {
     ) -> CallResult<Value> {
         let mut last_id = None;
         loop {
-            let mut parser = SseParser::default();
+            let mut decoder = SseDecoder::new(MAX_MESSAGE_BYTES);
             // A read error is treated like the end of the stream: resume if possible.
             while let Ok(Some(chunk)) = response.chunk().await {
-                for event in parser.push(&chunk)? {
-                    if let Some(answer) = self.receive(id, method, &event).await {
+                decoder.push(&chunk).map_err(|EventTooLarge(limit)| {
+                    Error::tool(format!("event larger than {limit} bytes"))
+                })?;
+                while let Some(event) = decoder.next_event() {
+                    if !matches!(event.name.as_str(), "" | "message") {
+                        continue;
+                    }
+                    let payload = event.data.as_bytes();
+                    if let Some(answer) = self.receive(id, method, payload).await {
                         return answer;
                     }
                 }
             }
-            last_id = parser.last_id.filter(|id| !id.is_empty()).or(last_id);
+            last_id = decoder.last_id().map(str::to_string).or(last_id);
             let Some(resume) = last_id
                 .as_deref()
                 .and_then(|id| HeaderValue::from_str(id).ok())
@@ -210,7 +217,7 @@ impl HttpConnection {
                     Error::tool(format!("{method}: the stream ended before the answer")).into(),
                 );
             };
-            tokio::time::sleep(parser.retry.unwrap_or(DEFAULT_RETRY).max(MIN_RETRY)).await;
+            tokio::time::sleep(decoder.retry().unwrap_or(DEFAULT_RETRY).max(MIN_RETRY)).await;
             let mut headers = self.headers();
             headers.insert(ACCEPT, HeaderValue::from_static(EVENT_STREAM));
             headers.insert(LAST_EVENT_ID, resume);

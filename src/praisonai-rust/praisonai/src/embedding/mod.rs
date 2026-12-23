@@ -22,6 +22,9 @@ use std::cmp::Ordering;
 use std::time::Duration;
 
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
+use crate::llm::{
+    printable_url, with_retries, Endpoint, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RETRIES,
+};
 
 /// Turns text into vectors. Implemented by [`EmbeddingAgent`]; implement it to
 /// plug a local model or another service into `knowledge`.
@@ -38,11 +41,13 @@ pub struct EmbeddingConfig {
     pub dimensions: Option<usize>,
     /// Encoding format: "float" or "base64"
     pub encoding_format: String,
-    /// Timeout in seconds
+    /// Timeout of one attempt, in seconds
     pub timeout: u64,
     /// Custom API base URL
     pub api_base: Option<String>,
-    /// API key for authentication
+    /// API key for authentication. When absent, `OPENAI_API_KEY` from the
+    /// environment is used, also for a custom `api_base`. An empty key sends
+    /// none, which every server but OpenAI's own may accept.
     pub api_key: Option<String>,
 }
 
@@ -66,7 +71,7 @@ impl std::fmt::Debug for EmbeddingConfig {
             .field("dimensions", &self.dimensions)
             .field("encoding_format", &self.encoding_format)
             .field("timeout", &self.timeout)
-            .field("api_base", &self.api_base.as_deref().map(without_credentials))
+            .field("api_base", &self.api_base.as_deref().map(printable_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .finish()
     }
@@ -328,7 +333,8 @@ impl EmbeddingAgent {
     /// # Errors
     ///
     /// A failed request is reported as [`Error::LlmFailure`], so callers can
-    /// use [`Error::is_retryable`]. Nothing is retried here.
+    /// use [`Error::is_retryable`]. Rate limits, server errors, timeouts and
+    /// lost connections were retried by then, as for chat models.
     pub async fn embed_batch(&self, texts: &[&str]) -> Result<EmbeddingResult> {
         let mut embeddings = Vec::with_capacity(texts.len());
         let mut usage = EmbeddingUsage::default();
@@ -336,12 +342,16 @@ impl EmbeddingAgent {
         if !texts.is_empty() {
             // The fields are public, so `build` is not the only way in.
             self.config.validate()?;
-            let api_key = non_blank(self.config.api_key.clone())
-                .or_else(|| non_blank(std::env::var("OPENAI_API_KEY").ok()))
-                .ok_or_else(|| Error::config("No API key provided for embeddings"))?;
+            let endpoint = Endpoint::new(
+                self.config.api_base.as_deref(),
+                &["embeddings"],
+                self.config.api_key.as_deref(),
+                DEFAULT_CONNECT_TIMEOUT,
+            )
+            .map_err(|failure| Error::config(format!("embeddings: {}", failure.message)))?;
 
             for batch in split_batches(texts, MAX_BATCH_INPUTS, MAX_BATCH_BYTES) {
-                let (vectors, batch_usage) = self.request(batch, &api_key).await?;
+                let (vectors, batch_usage) = self.request(batch, &endpoint).await?;
                 embeddings.extend(vectors);
                 usage.prompt_tokens = usage.prompt_tokens.saturating_add(batch_usage.prompt_tokens);
                 usage.total_tokens = usage.total_tokens.saturating_add(batch_usage.total_tokens);
@@ -360,9 +370,8 @@ impl EmbeddingAgent {
     async fn request(
         &self,
         texts: &[&str],
-        api_key: &str,
+        endpoint: &Endpoint,
     ) -> Result<(Vec<Vec<f32>>, EmbeddingUsage)> {
-        let api_base = crate::llm::resolve_base_url(self.config.api_base.as_deref());
         let mut body = serde_json::json!({
             "model": self.model,
             "input": texts,
@@ -374,30 +383,17 @@ impl EmbeddingAgent {
             body["encoding_format"] = serde_json::json!(self.config.encoding_format);
         }
 
-        let response = crate::llm::shared_http_client()?
-            .post(format!("{api_base}/embeddings"))
-            .bearer_auth(api_key)
-            .timeout(Duration::from_secs(self.config.timeout))
-            .json(&body)
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if !response.status().is_success() {
-            return Err(api_error(response, api_key).await);
-        }
-
-        let bytes = response.bytes().await.map_err(transport_error)?;
-        let reply: ApiReply = serde_json::from_slice(&bytes)
-            .map_err(|e| invalid_response(format!("unexpected reply: {e}")))?;
-        let tokens = |name: &str| {
-            let count = reply.usage[name].as_u64().unwrap_or(0);
-            u32::try_from(count).unwrap_or(u32::MAX)
-        };
-        let usage = EmbeddingUsage {
-            prompt_tokens: tokens("prompt_tokens"),
-            total_tokens: tokens("total_tokens"),
-        };
-        Ok((in_input_order(reply.data, texts.len())?, usage))
+        let timeout = Duration::from_secs(self.config.timeout);
+        let parse = |bytes: &[u8]| read_vectors(bytes, texts.len());
+        with_retries(DEFAULT_MAX_RETRIES, timeout, |limit| {
+            endpoint.call(&body, limit, parse)
+        })
+        .await
+        .map_err(|failure| {
+            let mut failure = endpoint.sanitize(failure);
+            failure.message.insert_str(0, "embeddings: ");
+            failure.into()
+        })
     }
 
     /// Vectors of different lengths cannot be compared with each other.
@@ -409,9 +405,10 @@ impl EmbeddingAgent {
             .unwrap_or(0);
         match embeddings.iter().find(|v| v.len() != expected) {
             Some(vector) => Err(invalid_response(format!(
-                "expected {expected} dimensions, got {}",
+                "embeddings: expected {expected} dimensions, got {}",
                 vector.len()
-            ))),
+            ))
+            .into()),
             None => Ok(()),
         }
     }
@@ -581,9 +578,30 @@ fn floats_or_base64<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_any(Floats)
 }
 
+/// Read a reply to a request with `expected` texts.
+fn read_vectors(
+    bytes: &[u8],
+    expected: usize,
+) -> std::result::Result<(Vec<Vec<f32>>, EmbeddingUsage), LlmFailure> {
+    let reply: ApiReply = serde_json::from_slice(bytes)
+        .map_err(|e| invalid_response(format!("unexpected reply: {e}")))?;
+    let tokens = |name: &str| {
+        let count = reply.usage[name].as_u64().unwrap_or(0);
+        u32::try_from(count).unwrap_or(u32::MAX)
+    };
+    let usage = EmbeddingUsage {
+        prompt_tokens: tokens("prompt_tokens"),
+        total_tokens: tokens("total_tokens"),
+    };
+    Ok((in_input_order(reply.data, expected)?, usage))
+}
+
 /// Put the vectors in the order of the inputs. The API numbers them, and the
 /// order of the list itself is not promised.
-fn in_input_order(data: Vec<ApiEmbedding>, expected: usize) -> Result<Vec<Vec<f32>>> {
+fn in_input_order(
+    data: Vec<ApiEmbedding>,
+    expected: usize,
+) -> std::result::Result<Vec<Vec<f32>>, LlmFailure> {
     if data.len() != expected {
         return Err(invalid_response(format!(
             "sent {expected} texts, got {} vectors",
@@ -614,78 +632,8 @@ fn non_blank(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
 }
 
-/// A URL without its user name, password and query.
-fn without_credentials(url: &str) -> String {
-    let Ok(mut url) = reqwest::Url::parse(url) else {
-        return "[invalid URL]".to_string();
-    };
-    // These fail only for URLs that cannot have a user name.
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.to_string()
-}
-
-fn invalid_response(message: String) -> Error {
-    LlmFailure::new(LlmErrorKind::InvalidResponse, format!("embeddings: {message}")).into()
-}
-
-fn transport_error(error: reqwest::Error) -> Error {
-    // The URL can hold credentials.
-    let error = error.without_url();
-    let kind = if error.is_builder() {
-        // For example a base URL that is not a URL. Sending it again won't help.
-        return Error::config(format!("cannot build the embeddings request: {error}"));
-    } else if error.is_timeout() {
-        LlmErrorKind::Timeout
-    } else {
-        LlmErrorKind::Connection
-    };
-    LlmFailure::new(kind, format!("embeddings: {error}")).into()
-}
-
-/// Describe a non-2xx answer. The key is removed from the text, because some
-/// servers repeat it when they reject it.
-async fn api_error(response: reqwest::Response, api_key: &str) -> Error {
-    const MAX_DETAIL_CHARS: usize = 500;
-
-    let status = response.status().as_u16();
-    let header = |name: &str| {
-        let value = response.headers().get(name)?.to_str().ok()?;
-        Some(value.trim().to_string())
-    };
-    let retry_after = header("retry-after")
-        .and_then(|v| v.parse().ok())
-        .map(Duration::from_secs);
-    let request_id = header("x-request-id");
-
-    let text = response.text().await.unwrap_or_default();
-    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    let detail = body["error"]["message"].as_str().unwrap_or(&text);
-    let code = body["error"]["code"].as_str().map(str::to_string);
-
-    let kind = match (status, code.as_deref()) {
-        (_, Some("insufficient_quota")) => LlmErrorKind::QuotaExceeded,
-        (_, Some("context_length_exceeded")) => LlmErrorKind::ContextLength,
-        (401, _) => LlmErrorKind::Authentication,
-        (403, _) => LlmErrorKind::PermissionDenied,
-        (404, _) => LlmErrorKind::NotFound,
-        (429, _) => LlmErrorKind::RateLimited,
-        (408 | 409 | 500.., _) => LlmErrorKind::Server,
-        (400.., _) => LlmErrorKind::InvalidRequest,
-        _ => LlmErrorKind::InvalidResponse,
-    };
-    let detail: String = detail
-        .replace(api_key, "[redacted]")
-        .chars()
-        .take(MAX_DETAIL_CHARS)
-        .collect();
-    let mut failure = LlmFailure::new(kind, format!("embeddings: {detail}"));
-    failure.status = Some(status);
-    failure.code = code;
-    failure.retry_after = retry_after;
-    failure.request_id = request_id;
-    failure.into()
+fn invalid_response(message: String) -> LlmFailure {
+    LlmFailure::new(LlmErrorKind::InvalidResponse, message)
 }
 
 /// Calculate cosine similarity between two vectors (-1.0 to 1.0).
@@ -836,7 +784,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Answers each connection with the next reply and returns the request
-    /// bodies it received.
+    /// bodies it received. Repeat a reply for a failure that is retried.
     async fn mock_server(
         replies: Vec<(&'static str, String)>,
     ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
@@ -937,7 +885,8 @@ mod tests {
     #[tokio::test]
     async fn api_errors_are_typed_and_hide_the_key() {
         let body = r#"{"error":{"message":"slow down, sk-secret","code":"rate_limit_exceeded"}}"#;
-        let head = "429 Too Many Requests\r\nretry-after: 7\r\nx-request-id: req_1";
+        // Longer than the retries wait, so it is returned at once.
+        let head = "429 Too Many Requests\r\nretry-after: 70\r\nx-request-id: req_1";
         let (url, _server) = mock_server(vec![(head, body.to_string())]).await;
         let error = agent(&url).embed("a").await.unwrap_err();
 
@@ -946,7 +895,7 @@ mod tests {
         let failure = error.llm_failure().unwrap();
         assert_eq!(failure.kind, LlmErrorKind::RateLimited);
         assert_eq!(failure.status, Some(429));
-        assert_eq!(failure.retry_after, Some(Duration::from_secs(7)));
+        assert_eq!(failure.retry_after, Some(Duration::from_secs(70)));
         assert_eq!(failure.request_id.as_deref(), Some("req_1"));
 
         for (head, body, kind) in [
@@ -959,10 +908,33 @@ mod tests {
                 LlmErrorKind::QuotaExceeded,
             ),
         ] {
-            let (url, _server) = mock_server(vec![(head, body.to_string())]).await;
+            let (url, _server) = mock_server(vec![(head, body.to_string()); 3]).await;
             let error = agent(&url).embed("a").await.unwrap_err();
             assert_eq!(error.llm_failure().unwrap().kind, kind, "{head}");
         }
+    }
+
+    #[tokio::test]
+    async fn passing_failures_are_retried() {
+        let ok = r#"{"data":[{"index":0,"embedding":[1]}]}"#.to_string();
+        let busy = ("503 Unavailable\r\nretry-after-ms: 1", String::new());
+        let (url, server) = mock_server(vec![busy.clone(), busy, ("200 OK", ok)]).await;
+        assert_eq!(agent(&url).embed("a").await.unwrap(), [1.0]);
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_custom_server_needs_no_key_but_openai_does() {
+        let ok = r#"{"data":[{"index":0,"embedding":[1]}]}"#.to_string();
+        let (url, _server) = mock_server(vec![("200 OK", ok)]).await;
+        let mut agent = agent(&format!("{url}/v1/?api-version=1"));
+        agent.config.api_key = Some(String::new());
+        assert_eq!(agent.embed("a").await.unwrap(), [1.0]);
+
+        agent.config.api_base = Some("https://api.openai.com/v1".into());
+        let error = agent.embed("a").await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{error}");
+        assert!(error.to_string().contains("OPENAI_API_KEY"), "{error}");
     }
 
     #[tokio::test]
