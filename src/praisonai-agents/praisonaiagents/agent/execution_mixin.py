@@ -1965,7 +1965,6 @@ Write the complete compiled report:"""
                         awaitable.close()
                     raise asyncio.CancelledError()
                 token = _hook_awaitable_resolver.set(None)
-                _hook_depth.set(depth + 1)  # this task's own context
                 try:
                     return await awaitable
                 finally:
@@ -2015,6 +2014,7 @@ Write the complete compiled report:"""
             return ToolResponse(tool_name=req.tool_name, result=result)
 
         def _run_chain():
+            _hook_depth.set(depth + 1)  # in this chain's own context copy, which its tasks inherit
             token = _hook_awaitable_resolver.set(_submit)
             try:
                 return manager.execute_tool_call(request, _final_handler)
