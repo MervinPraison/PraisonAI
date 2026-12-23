@@ -453,8 +453,10 @@ impl FileSessionStore {
         }
         // Older versions named the file by the replaced id alone. It may be
         // another session's, so it counts only if it says it is this one.
-        let old_path = self.path(&readable_stem(session_id));
-        if old_path != path {
+        let old_stem = readable_stem(session_id);
+        let old_path = self.path(&old_stem);
+        // On Windows `com1.json` is the serial port, and reading it can block.
+        if old_path != path && !is_reserved_name(&old_stem) {
             match Self::read(&old_path) {
                 Ok(Some(data)) if data.session_id == session_id => {
                     return Ok(Some((old_path, data)))
